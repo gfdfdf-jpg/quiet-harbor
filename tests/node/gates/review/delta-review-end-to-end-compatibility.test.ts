@@ -104,7 +104,10 @@ test('bounded mode matrix admits leaf-test and local-code repairs and determinis
     assert.equal(assess({ consecutiveDeltaReviews: policy.max_consecutive_delta_reviews }).mode, 'FULL');
     assert.equal(assess({ changedFilesCount: policy.max_delta_changed_files + 1 }).mode, 'FULL');
     assert.equal(assess({ changedLinesTotal: null }).mode, 'FULL');
-    assert.equal(assess({ reviewType: 'architecture-boundary' }).mode, 'FULL');
+    // An ineligible lane is excluded per lane; it does not force FULL on the other lanes.
+    const ineligibleLane = assess({ reviewType: 'architecture-boundary' });
+    assert.equal(ineligibleLane.mode, 'DELTA');
+    assert.equal(ineligibleLane.delta_eligible_review_types.includes('architecture-boundary'), false);
     assert.equal(assess({ taskCriteriaChanged: true }).mode, 'FULL');
     assert.equal(assess({ policyChanged: true }).mode, 'FULL');
     assert.equal(assess({ scopeMembershipChanged: true }).mode, 'FULL');

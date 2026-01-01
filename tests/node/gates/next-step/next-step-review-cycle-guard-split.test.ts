@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fx from './next-step-review-cycle-fixtures';
+import { UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND } from '../../../../src/core/constants';
+import { loadTaskFullSuiteConfig } from '../../../../src/gates/full-suite/task-full-suite-config';
+import { FIXTURE_TASK_TEST_COMMAND, selectConfiguredTaskTests } from '../../task-test-selection-fixtures';
 import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
 import {
     materializeSplitRequiredLatch
@@ -277,7 +280,7 @@ describe('gates/next-step review cycle guard split', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
         assert.equal(result.commands[1]?.label, 'Record review-cycle split decision');
         assert.match(result.commands[1]?.command || '', /gate record-review-cycle-split-decision/);
@@ -334,9 +337,11 @@ describe('gates/next-step review cycle guard split', () => {
         assert.equal(commandResult.exitCode, 0);
         assert.equal(result.status, 'SPLIT_REQUIRED', result.reason);
         assert.equal(result.next_gate, 'split-required-latch');
-        assert.equal(result.commands.length, 0);
+        assert.equal(result.commands.length, 1, 'a work-package latch offers the materialize command');
+        assert.match(result.commands[0].command, new RegExp(` gate materialize-decomposition-children --task-id "?${result.task_id}"? `
+            + '--work-package-contract-path "<root-cause-work-package-contract\\.json>" --repo-root "\\."$', 'u'));
         assert.ok(result.reason.includes(`TASK.md marks "${TASK_ID}" as SPLIT_REQUIRED`));
-        assert.ok(result.reason.includes('cannot continue through classify, compile, review, full-suite, completion, or final closeout gates'));
+        assert.ok(result.reason.includes('cannot continue through classify, compile, review, task test validation, completion, or final closeout gates'));
         assert.ok(taskMd.includes(`| ${TASK_ID} | 🟫 SPLIT_REQUIRED |`));
         assert.ok(events.includes('"event_type":"REVIEW_CYCLE_SPLIT_DECISION_RECORDED"'));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_LATCHED"'));
@@ -439,6 +444,87 @@ describe('gates/next-step review cycle guard split', () => {
             () => resolveReviewCycleContinuationArtifactPath(repoRoot, TASK_ID, path.join(linkDir, 'artifact.json')),
             /runtime review evidence directory/
         );
+    });
+
+    function splitWithoutProjectCommand(dirty: boolean, selectTests = false) {
+        const repoRoot = makeTempRepo();
+        const config = buildDefaultWorkflowConfig();
+        const configPath = path.join(repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+        config.full_suite_validation.enabled = false;
+        config.full_suite_validation.command = UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND;
+        config.review_cycle_guard.max_failed_non_test_reviews = 10;
+        config.review_cycle_guard.auto_split_enabled = true;
+        writeJson(configPath, config);
+        seedStartedTask(repoRoot, TASK_ID, undefined, ['src/app.ts']);
+        initGitRepo(repoRoot);
+        if (dirty) fs.writeFileSync(path.join(repoRoot, 'src/app.ts'), 'export const value = 2;\n');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, { changedFiles: dirty ? ['src/app.ts'] : [] });
+        if (selectTests) {
+            // New selections require an enabled gate. Keep the signed selection while removing the project default.
+            writeJson(configPath, { ...config, full_suite_validation: {
+                ...config.full_suite_validation, enabled: true, command: FIXTURE_TASK_TEST_COMMAND
+            } });
+            selectConfiguredTaskTests(repoRoot, TASK_ID);
+            writeJson(configPath, config);
+            assert.equal(loadTaskFullSuiteConfig(repoRoot, TASK_ID).selection.status, 'current');
+        }
+        // The parallel default mode raises the effective limit to ceil(10 * 1.5) = 15.
+        for (let round = 1; round <= 15; round++) {
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'FAIL', {
+                review_type: 'code', reviewer_identity: `agent:split-${round}`,
+                review_context_sha256: sha256Text(`split-${round}`)
+            });
+        }
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.status, 'SPLIT_REQUIRED');
+        const prompt = result.review_cycle_block?.auto_split_prompt;
+        assert.ok(prompt);
+        const text = fs.readFileSync(path.join(repoRoot, prompt.artifact_path), 'utf8');
+        return { prompt, text };
+    }
+
+    it('auto split records a skipped advisory check without a command after suspending parent work', () => {
+        const { prompt, text } = splitWithoutProjectCommand(true);
+        assert.equal(prompt.current_state, 'suspended_manifest');
+        assert.equal(prompt.state_next_action, 'preview_restore');
+        assert.match(prompt.next_action_command, /restore-split-required-wip .*--dry-run/u);
+        assert.ok(!text.includes(UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND));
+        assert.match(text, /StateRoute\[validation_lane\]: next_action=skip_validation_lane; reason=no_validation_command/u);
+        assert.doesNotMatch(text, /run_validation_lane|\{\{[A-Z_]+\}\}/u);
+        assert.ok(prompt.instructions.includes('skip_validation_lane_no_command'));
+        assert.ok(!prompt.instructions.includes('run_validation_lane_before_child_creation'));
+        assert.match(text, /ordinary child tasks sequentially through their own .*mandatory gates/u);
+    });
+
+    it('auto split without a command inspects a clean scope before child creation', () => {
+        const { prompt, text } = splitWithoutProjectCommand(false);
+        assert.equal(prompt.current_state, 'no_diff');
+        assert.equal(prompt.state_next_action, 'inspect_split_scope');
+        assert.equal(prompt.next_action_command, 'git status --short');
+        assert.ok(!JSON.stringify(prompt).includes(UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND));
+        assert.match(text, /StateRoute\[no_diff\]: next_action=inspect_split_scope; command=`git status --short`/u);
+        assert.match(text, /skip_validation_lane; reason=no_validation_command/u);
+        assert.match(text, /WorkPackageContractPath/u);
+        assert.doesNotMatch(text, /run_validation_lane|__FULL_SUITE_COMMAND_UNCONFIGURED__/u);
+    });
+
+    it('auto split keeps a current task selection after the project command becomes unconfigured', () => {
+        const { prompt, text } = splitWithoutProjectCommand(false, true);
+        assert.equal(prompt.current_state, 'no_diff');
+        assert.equal(prompt.state_next_action, 'run_validation_lane');
+        assert.equal(prompt.next_action_command, FIXTURE_TASK_TEST_COMMAND);
+        assert.ok(text.includes(`StateRoute[validation_lane]: next_action=run_validation_lane; command=\`${FIXTURE_TASK_TEST_COMMAND}\``));
+        assert.ok(prompt.instructions.includes('run_validation_lane_before_child_creation'));
+        assert.ok(!text.includes(UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND));
+    });
+
+    it('auto split previews suspended work before using the selected task baseline', () => {
+        const { prompt, text } = splitWithoutProjectCommand(true, true);
+        assert.equal(prompt.current_state, 'suspended_manifest');
+        assert.equal(prompt.state_next_action, 'preview_restore');
+        assert.match(prompt.next_action_command, /restore-split-required-wip .*--dry-run/u);
+        assert.ok(text.includes(`StateRoute[validation_lane]: next_action=run_validation_lane; command=\`${FIXTURE_TASK_TEST_COMMAND}\``));
+        assert.ok(!text.includes(UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND));
     });
 
     it('latches split-required and materializes auto-split prompt when review cycle auto split is enabled', () => {
@@ -611,7 +697,7 @@ describe('gates/next-step review cycle guard split', () => {
             preflightPath,
             guardDetails: { action: 'BLOCK_FOR_OPERATOR_DECISION' }
         });
-        const rerunPrompt = materializeReviewCycleAutoSplitPrompt({
+        const promptOptions = {
             repoRoot,
             reviewsRoot: reviewsRoot(repoRoot),
             taskId: TASK_ID,
@@ -620,7 +706,8 @@ describe('gates/next-step review cycle guard split', () => {
             latchResult: rerunLatch,
             cliPrefix: 'node bin/garda.js',
             fullSuiteCommand: workflowConfig.full_suite_validation.command
-        });
+        };
+        const rerunPrompt = materializeReviewCycleAutoSplitPrompt(promptOptions);
         const rerunPromptText = fs.readFileSync(path.join(repoRoot, rerunPrompt.artifact_path), 'utf8');
 
         assert.equal(rerunLatch.wip_capture?.status, 'ALREADY_CAPTURED');
@@ -633,6 +720,19 @@ describe('gates/next-step review cycle guard split', () => {
         assert.ok(rerunPrompt.next_action_command.includes('gate restore-split-required-wip'));
         assert.ok(rerunPrompt.next_action_command.includes('--dry-run'));
         assert.ok(rerunPromptText.includes(`WipCapture: status=ALREADY_CAPTURED; manifest=${latch.wip_capture?.manifest_path}; captured_files=src/app.ts`));
+        for (const fullSuiteCommand of ['', '  \t ', ' ' + UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND + ' ']) {
+            const checkpoint = materializeReviewCycleAutoSplitPrompt({
+                ...promptOptions, latchResult: { ...rerunLatch, wip_capture: null }, fullSuiteCommand
+            });
+            assert.equal(checkpoint.current_state, 'checkpoint');
+            assert.equal(checkpoint.state_next_action, 'inspect_checkpoint_scope');
+            assert.equal(checkpoint.next_action_command, 'git status --short');
+            assert.ok(checkpoint.instructions.includes('skip_validation_lane_no_command'));
+            assert.ok(!checkpoint.instructions.includes('run_validation_lane_before_child_creation'));
+            const rendered = fs.readFileSync(path.join(repoRoot, checkpoint.artifact_path), 'utf8');
+            assert.match(rendered, /skip_validation_lane; reason=no_validation_command/u);
+            assert.doesNotMatch(rendered, /run_validation_lane|__FULL_SUITE_COMMAND_UNCONFIGURED__/u);
+        }
         assert.equal(runGitFixtureCommand(repoRoot, ['status', '--short', '--', 'src/app.ts']).stdout.trim(), '');
     });
 

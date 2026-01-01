@@ -69,28 +69,6 @@ export function readJsonObject(filePath: string): Record<string, unknown> | null
     }
 }
 
-export function formatDurationMs(durationMs: number | null): string | null {
-    if (durationMs == null) {
-        return null;
-    }
-    if (durationMs < 1000) {
-        return `${durationMs} ms`;
-    }
-    const secondsText = (seconds: number): string => seconds.toFixed(1).replace(/\.0$/, '');
-    const totalSeconds = durationMs / 1000;
-    if (totalSeconds < 60) {
-        return `${secondsText(totalSeconds)}s`;
-    }
-    const totalMinutes = Math.floor(totalSeconds / 60);
-    const remainingSeconds = totalSeconds - totalMinutes * 60;
-    if (totalMinutes < 60) {
-        return `${totalMinutes}m ${secondsText(remainingSeconds)}s`;
-    }
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = totalMinutes % 60;
-    return `${hours}h ${minutes}m ${secondsText(remainingSeconds)}s`;
-}
-
 export function formatSizeBytes(sizeBytes: number): string {
     if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
         return '0 B';

@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import { lstatFileIdentitySync } from '../../core/file-stat';
 
 import { runGit } from '../../core/git-helpers';
-import { parseNumstatZ, splitNulRecords } from '../../core/git-path-output';
+import { splitNulRecords } from '../../core/git-path-output';
 import { isPlainRecord } from '../../core/records';
 import {
     normalizePath
@@ -13,9 +13,7 @@ import {
     resolveRepoPath
 } from './full-suite-repair-contracts';
 import type {
-    CapturedPatchEvidence,
     CapturedUntrackedFileEvidence,
-    PatchPathRecord,
     RepairWipManifest,
     RestoreMutationInspection,
     RestorePatchSnapshots
@@ -34,9 +32,15 @@ import {
     runGitStatus,
     sameFileIdentity,
     sameFileSnapshot,
-    validateManifestRelativePath,
     validatePhysicalRepoContainment
 } from './full-suite-repair-manifest';
+import { parsePatchNumstatRecords } from './full-suite-repair-patch-paths';
+
+export {
+    decodeGitExtendedHeaderPath,
+    parsePatchExtendedPathRecords,
+    parsePatchNumstatRecords
+} from './full-suite-repair-patch-paths';
 
 export function ensureCleanTrackedWorkspace(repoRoot: string): string[] {
     const violations: string[] = [];
@@ -49,180 +53,6 @@ export function ensureCleanTrackedWorkspace(repoRoot: string): string[] {
         violations.push(`staged changes exist: ${staged.join(', ')}`);
     }
     return violations;
-}
-export function decodeGitExtendedHeaderPath(rawValue: string): string {
-    if (!rawValue.startsWith('"')) {
-        return rawValue;
-    }
-    if (!rawValue.endsWith('"') || rawValue.length < 2) {
-        throw new Error(`malformed quoted Git path: ${rawValue}`);
-    }
-    const bytes: number[] = [];
-    const content = rawValue.slice(1, -1);
-    for (let index = 0; index < content.length;) {
-        const character = content[index];
-        if (character !== '\\') {
-            const codePoint = content.codePointAt(index);
-            if (codePoint === undefined) {
-                break;
-            }
-            bytes.push(...Buffer.from(String.fromCodePoint(codePoint), 'utf8'));
-            index += codePoint > 0xFFFF ? 2 : 1;
-            continue;
-        }
-        index += 1;
-        if (index >= content.length) {
-            throw new Error(`malformed Git path escape: ${rawValue}`);
-        }
-        const escaped = content[index];
-        if (/[0-7]/u.test(escaped)) {
-            let octal = escaped;
-            index += 1;
-            while (index < content.length && octal.length < 3 && /[0-7]/u.test(content[index])) {
-                octal += content[index];
-                index += 1;
-            }
-            const octalByte = Number.parseInt(octal, 8);
-            if (octalByte > 0xFF) {
-                throw new Error(`Git path octal escape exceeds one byte: ${rawValue}`);
-            }
-            bytes.push(octalByte);
-            continue;
-        }
-        const simpleEscapes: Record<string, number> = {
-            a: 0x07,
-            b: 0x08,
-            t: 0x09,
-            n: 0x0A,
-            v: 0x0B,
-            f: 0x0C,
-            r: 0x0D,
-            '"': 0x22,
-            '\\': 0x5C
-        };
-        if (!(escaped in simpleEscapes)) {
-            throw new Error(`unsupported Git path escape \\${escaped}: ${rawValue}`);
-        }
-        bytes.push(simpleEscapes[escaped]);
-        index += 1;
-    }
-    const rawBytes = Buffer.from(bytes);
-    const decoded = rawBytes.toString('utf8');
-    if (!Buffer.from(decoded, 'utf8').equals(rawBytes)) {
-        throw new Error(`Git path is not valid UTF-8: ${rawValue}`);
-    }
-    return decoded;
-}
-
-export function parsePatchExtendedPathRecords(repoRoot: string, patchContent: Buffer, label: string): {
-    records: PatchPathRecord[];
-    violations: string[];
-} {
-    const records: PatchPathRecord[] = [];
-    const violations: string[] = [];
-    let pending: { kind: 'rename' | 'copy'; path: string } | null = null;
-    const lines = patchContent.toString('utf8').replace(/\r\n/gu, '\n').split('\n');
-    for (const line of lines) {
-        const fromMatch = /^(rename|copy) from (.+)$/u.exec(line);
-        if (fromMatch) {
-            if (pending) {
-                violations.push(`${label} has an incomplete ${pending.kind} path pair.`);
-            }
-            try {
-                pending = {
-                    kind: fromMatch[1] as 'rename' | 'copy',
-                    path: normalizeGitPath(decodeGitExtendedHeaderPath(fromMatch[2]))
-                };
-            } catch (error: unknown) {
-                violations.push(error instanceof Error ? error.message : String(error));
-                pending = null;
-            }
-            continue;
-        }
-        const toMatch = /^(rename|copy) to (.+)$/u.exec(line);
-        if (!toMatch) {
-            continue;
-        }
-        const kind = toMatch[1] as 'rename' | 'copy';
-        if (!pending || pending.kind !== kind) {
-            violations.push(`${label} has an unmatched ${kind} destination path.`);
-            pending = null;
-            continue;
-        }
-        try {
-            const destinationPath = normalizeGitPath(decodeGitExtendedHeaderPath(toMatch[2]));
-            const pair = [pending.path, destinationPath];
-            pair.forEach((entry, index) => {
-                violations.push(...validateManifestRelativePath(
-                    repoRoot,
-                    entry,
-                    `${label} ${kind} path ${records.length + 1}.${index + 1}`
-                ));
-            });
-            records.push({ paths: pair });
-        } catch (error: unknown) {
-            violations.push(error instanceof Error ? error.message : String(error));
-        }
-        pending = null;
-    }
-    if (pending) {
-        violations.push(`${label} has an incomplete ${pending.kind} path pair.`);
-    }
-    return { records, violations };
-}
-
-export function parsePatchNumstatRecords(
-    repoRoot: string,
-    patch: CapturedPatchEvidence,
-    patchContent: Buffer | null,
-    label: string
-): {
-    records: PatchPathRecord[];
-    violations: string[];
-} {
-    if (!hasPatchContent(patch)) {
-        return { records: [], violations: [] };
-    }
-    if (!patchContent) {
-        return { records: [], violations: [`${label} validated content snapshot is unavailable.`] };
-    }
-    const args = ['apply', '--numstat', '-z', '-'];
-    const result = runGitStatus(repoRoot, args, patchContent);
-    if (result.status !== 0) {
-        return { records: [], violations: [gitFailureMessage(args, result)] };
-    }
-    const records: PatchPathRecord[] = [];
-    const violations: string[] = [];
-    let entries: ReturnType<typeof parseNumstatZ> = [];
-    try {
-        entries = parseNumstatZ(result.stdout);
-    } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        violations.push(message.includes('invalid counters')
-            ? `${label} has invalid numstat counters.`
-            : message.includes('incomplete rename/copy')
-                ? `${label} has incomplete rename/copy path evidence.`
-                : `${label} has malformed git apply --numstat output.`);
-    }
-    for (const entry of entries) {
-        const rawPaths = entry.previousPath === null ? [entry.path] : [entry.previousPath, entry.path];
-        const normalizedPaths = rawPaths.map(normalizeGitPath);
-        normalizedPaths.forEach((entry, pathIndex) => {
-            violations.push(...validateManifestRelativePath(
-                repoRoot,
-                entry,
-                `${label} changed path ${records.length + 1}.${pathIndex + 1}`
-            ));
-        });
-        records.push({ paths: normalizedPaths });
-    }
-    if (records.length === 0 && violations.length === 0) {
-        violations.push(`${label} declares content but contains no changed paths.`);
-    }
-    const extendedRecords = parsePatchExtendedPathRecords(repoRoot, patchContent, label);
-    records.push(...extendedRecords.records);
-    violations.push(...extendedRecords.violations);
-    return { records, violations };
 }
 
 export function validateManifestPatchBindings(
@@ -481,6 +311,63 @@ export function rollbackFullSuiteRepairRestore(params: {
     return violations;
 }
 
+interface ManifestArtifactReference {
+    label: string;
+    artifactPath: string;
+    expectedSha256: string;
+    expectedBytes?: number;
+    expectedEmpty?: boolean;
+    expectedMode?: number;
+}
+
+/** The content is returned only when it matches everything the manifest declares about the artifact. */
+function validateManifestArtifact(repoRoot: string, reference: ManifestArtifactReference): {
+    content: Buffer | null;
+    violations: string[];
+} {
+    const { label, artifactPath, expectedSha256, expectedBytes, expectedEmpty, expectedMode } = reference;
+    const violations = validatePhysicalRepoContainment(repoRoot, artifactPath, label);
+    if (violations.length > 0) {
+        return { content: null, violations };
+    }
+    if (!expectedSha256) {
+        return { content: null, violations: [`${label} sha256 is missing.`] };
+    }
+    if (!fs.existsSync(artifactPath)) {
+        return { content: null, violations: [`${label} artifact is missing: ${normalizePath(artifactPath)}`] };
+    }
+    let artifactSnapshot: CaptureFileSnapshot;
+    try {
+        artifactSnapshot = readImmutableRegularFileSnapshot({
+            repoRoot,
+            filePath: artifactPath,
+            label: `${label} artifact`
+        });
+        if (expectedMode !== undefined
+            && (artifactSnapshot.identity.mode & 0o777) !== expectedMode) {
+            violations.push(
+                `${label} mode mismatch: expected=${expectedMode.toString(8)}; actual=${(artifactSnapshot.identity.mode & 0o777).toString(8)}`
+            );
+        }
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        violations.push(`${label} artifact cannot be read: ${message}`);
+        return { content: null, violations };
+    }
+    const content = artifactSnapshot.content;
+    if (expectedBytes !== undefined && content.byteLength !== expectedBytes) {
+        violations.push(`${label} byte count mismatch: expected=${expectedBytes}; actual=${content.byteLength}`);
+    }
+    if (expectedEmpty !== undefined && expectedEmpty !== (content.byteLength === 0)) {
+        violations.push(`${label} empty flag does not match artifact size.`);
+    }
+    const actualSha256 = createHash('sha256').update(content).digest('hex');
+    if (actualSha256 !== expectedSha256) {
+        violations.push(`${label} sha256 mismatch: expected=${expectedSha256}; actual=${actualSha256}`);
+    }
+    return { content: violations.length === 0 ? content : null, violations };
+}
+
 export function validateManifestFileReferences(repoRoot: string, manifest: RepairWipManifest): {
     violations: string[];
     patchSnapshots: RestorePatchSnapshots;
@@ -498,70 +385,17 @@ export function validateManifestFileReferences(repoRoot: string, manifest: Repai
             patchSnapshots
         };
     }
-    const validateArtifactHash = (params: {
-        label: string;
-        artifactPath: string;
-        expectedSha256: string;
-        expectedBytes?: number;
-        expectedEmpty?: boolean;
-        expectedMode?: number;
-    }): Buffer | null => {
-        const initialViolationCount = violations.length;
-        const containmentViolations = validatePhysicalRepoContainment(repoRoot, params.artifactPath, params.label);
-        if (containmentViolations.length > 0) {
-            violations.push(...containmentViolations);
-            return null;
-        }
-        if (!params.expectedSha256) {
-            violations.push(`${params.label} sha256 is missing.`);
-            return null;
-        }
-        if (!fs.existsSync(params.artifactPath)) {
-            violations.push(`${params.label} artifact is missing: ${normalizePath(params.artifactPath)}`);
-            return null;
-        }
-        let artifactSnapshot: CaptureFileSnapshot;
-        try {
-            artifactSnapshot = readImmutableRegularFileSnapshot({
-                repoRoot,
-                filePath: params.artifactPath,
-                label: `${params.label} artifact`
-            });
-            if (params.expectedMode !== undefined
-                && (artifactSnapshot.identity.mode & 0o777) !== params.expectedMode) {
-                violations.push(
-                    `${params.label} mode mismatch: expected=${params.expectedMode.toString(8)}; actual=${(artifactSnapshot.identity.mode & 0o777).toString(8)}`
-                );
-            }
-        } catch (error: unknown) {
-            const message = error instanceof Error ? error.message : String(error);
-            violations.push(`${params.label} artifact cannot be read: ${message}`);
-            return null;
-        }
-        const artifactBytes = artifactSnapshot.content;
-        if (params.expectedBytes !== undefined && artifactBytes.byteLength !== params.expectedBytes) {
-            violations.push(`${params.label} byte count mismatch: expected=${params.expectedBytes}; actual=${artifactBytes.byteLength}`);
-        }
-        if (params.expectedEmpty !== undefined && params.expectedEmpty !== (artifactBytes.byteLength === 0)) {
-            violations.push(`${params.label} empty flag does not match artifact size.`);
-        }
-        const actualSha256 = createHash('sha256').update(artifactBytes).digest('hex');
-        if (actualSha256 !== params.expectedSha256) {
-            violations.push(`${params.label} sha256 mismatch: expected=${params.expectedSha256}; actual=${actualSha256}`);
-        }
-        return violations.length === initialViolationCount ? artifactBytes : null;
-    };
     for (const [label, artifactPathValue, expectedSha256] of [
         ['preflight', manifest.preflight_path, manifest.preflight_sha256],
-        ['full-suite validation', manifest.full_suite_artifact_path, manifest.full_suite_artifact_sha256]
+        ['task-test validation', manifest.full_suite_artifact_path, manifest.full_suite_artifact_sha256]
     ] as const) {
         try {
             const artifactPath = resolveInputPathInsideRepo(repoRoot, artifactPathValue, `${label} artifact`);
-            validateArtifactHash({
+            violations.push(...validateManifestArtifact(repoRoot, {
                 label: `${label} artifact`,
                 artifactPath,
                 expectedSha256
-            });
+            }).violations);
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error);
             violations.push(message);
@@ -573,13 +407,15 @@ export function validateManifestFileReferences(repoRoot: string, manifest: Repai
     ] as const) {
         try {
             const patchPath = resolveInputPathInsideRepo(repoRoot, patch.path, label);
-            patchSnapshots[kind] = validateArtifactHash({
+            const validated = validateManifestArtifact(repoRoot, {
                 label,
                 artifactPath: patchPath,
                 expectedSha256: patch.sha256,
                 expectedBytes: patch.bytes,
                 expectedEmpty: patch.empty
             });
+            violations.push(...validated.violations);
+            patchSnapshots[kind] = validated.content;
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error);
             violations.push(message);
@@ -588,13 +424,13 @@ export function validateManifestFileReferences(repoRoot: string, manifest: Repai
     for (const entry of manifest.untracked_files || []) {
         try {
             const artifactPath = resolveInputPathInsideRepo(repoRoot, entry.artifact_path, `untracked artifact ${entry.path}`);
-            validateArtifactHash({
+            violations.push(...validateManifestArtifact(repoRoot, {
                 label: `untracked artifact ${entry.path}`,
                 artifactPath,
                 expectedSha256: entry.sha256,
                 expectedBytes: entry.bytes,
                 expectedMode: entry.mode
-            });
+            }).violations);
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error);
             violations.push(message);

@@ -1,15 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LOCAL_UI_LANGUAGES, LOCAL_UI_PROJECT_MEMORY_STATUS_TEXT } from '../../../src/reports/ui';
-import {
-    buildProjectMemoryStatusTextCatalog,
-    listProjectMemoryStatusTextCatalogIds
-} from '../../../src/reports/ui/project-memory-status-text/catalog';
+import { buildProjectMemoryStatusTextCatalog } from '../../../src/reports/ui/project-memory-status-text/catalog';
 import { loadProjectMemoryStatusTextTranslations } from '../../../src/reports/ui/project-memory-status-text/load-translations';
 import {
     assertProjectMemoryStatusTextPackComplete,
+    listProjectMemoryStatusTextCatalogIds,
     validateProjectMemoryStatusTextPack
-} from '../../../src/reports/ui/project-memory-status-text/validate';
+} from './project-memory-status-text-validation';
 
 const PROJECT_MEMORY_STATUS_TEXT_CATALOG = buildProjectMemoryStatusTextCatalog();
 const EXPECTED_STATUS_IDS = listProjectMemoryStatusTextCatalogIds(PROJECT_MEMORY_STATUS_TEXT_CATALOG);

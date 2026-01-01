@@ -15,10 +15,15 @@ import {
     buildReviewDependencyDiagnostics,
     type ReviewDependencyTimelineEvent
 } from '../../../../../../src/gates/review/review-dependencies';
+import { resolveNextStep } from '../../../../../../src/gates/next-step';
 
 const TASK_ID = 'T-969-3';
 const REVIEWER_IDENTITY = 'agent:empty-scope-test-provider';
 const PROVIDER_INVOCATION_ID = 'test-empty-scope-invocation';
+const SOURCE_PATH = 'src/app.ts';
+const TEST_PATH = 'tests/node/existing.test.ts';
+const DOC_PATH = 'tests/plan.md';
+const TASK_INTENT = 'Change local diagnostics';
 
 async function runNativeGate(repoRoot: string, args: string[]): Promise<void> {
     const result = await runCliWithCapturedOutput(['gate', ...args, '--repo-root', repoRoot], { cwd: repoRoot });
@@ -29,34 +34,81 @@ function resolveFixturePath(repoRoot: string, filePath: string): string {
     return path.isAbsolute(filePath) ? filePath : path.resolve(repoRoot, filePath);
 }
 
-test('native empty-scope report preserves launch chronology and rejects stale result replay', { concurrency: false }, async () => {
-    const repoRoot = createTempRepo();
+function prepareReviewTask(repoRoot: string): string {
     seedTaskQueue(repoRoot, TASK_ID);
     const taskPath = path.join(repoRoot, 'TASK.md');
     const taskText = fs.readFileSync(taskPath, 'utf8').replace('| fixture |', '| fixture. Required reviews: code, test. |');
     assert.match(taskText, /Required reviews: code, test\./u);
     fs.writeFileSync(taskPath, taskText, 'utf8');
     seedInitAnswers(repoRoot, 'Codex');
-    const existingTestPath = 'tests/node/existing.test.ts';
     fs.mkdirSync(path.join(repoRoot, 'tests', 'node'), { recursive: true });
-    fs.writeFileSync(path.join(repoRoot, existingTestPath),
+    fs.writeFileSync(path.join(repoRoot, TEST_PATH),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('existing baseline', () => { assert.ok(true); });\n", 'utf8');
+    fs.writeFileSync(path.join(repoRoot, DOC_PATH), '# Test plan\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator/live/config/paths.json'),
+        JSON.stringify({ ordinary_doc_paths: [DOC_PATH] }), 'utf8');
     const preflightPath = writePreflight(repoRoot, TASK_ID);
     initializeGitRepo(repoRoot);
     const entry = runEnterTaskMode({
         repoRoot, taskId: TASK_ID, provider: 'Codex',
-        taskSummary: 'Review the current src/app.ts with independent code and test review.',
-        plannedChangedFiles: ['src/app.ts', existingTestPath]
+        taskSummary: TASK_INTENT,
+        plannedChangedFiles: [SOURCE_PATH, TEST_PATH, DOC_PATH]
     });
     assert.equal(entry.exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, TASK_ID).exitCode, 0);
     runHandshakeForTask(repoRoot, TASK_ID, 'Codex');
     runShellSmokeForTask(repoRoot, TASK_ID, 'Codex');
+    return preflightPath;
+}
+
+async function classifyReviewScope(repoRoot: string, preflightPath: string, changedFiles: string[]) {
     await runNativeGate(repoRoot, [
         'classify-change', '--task-id', TASK_ID,
-        '--task-intent', 'Review the current src/app.ts with independent code and test review.',
-        '--changed-file', 'src/app.ts', '--changed-file', existingTestPath, '--output-path', preflightPath
+        '--task-intent', TASK_INTENT,
+        ...changedFiles.flatMap(file => ['--changed-file', file]), '--output-path', preflightPath
     ]);
+    return JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+}
+
+test('declared review lanes follow the files in the diff', { concurrency: false }, async (t) => {
+    const repoRoot = createTempRepo(t);
+    const preflightPath = prepareReviewTask(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, DOC_PATH), '\nDescribe the diagnostics change.\n');
+
+    const docsOnly = await classifyReviewScope(repoRoot, preflightPath, [SOURCE_PATH, TEST_PATH, DOC_PATH]);
+    assert.deepEqual(docsOnly.changed_files, [DOC_PATH]);
+    assert.equal(docsOnly.required_reviews.test, false);
+    assert.deepEqual(docsOnly.task_required_review_declaration.skipped_empty_scope_reviews, ['test']);
+    const next = resolveNextStep({ repoRoot, taskId: TASK_ID });
+    assert.notEqual(next.next_gate, 'task-metadata-validation', next.reason);
+    assert.ok(!next.review.required_reviews.includes('test'), next.review.required_reviews.join(','));
+
+    // Tests can live inside source files, so a source change keeps the declared test lane.
+    fs.appendFileSync(path.join(repoRoot, SOURCE_PATH), '\nconsole.log(a);\n');
+    const sourceAndDocs = await classifyReviewScope(repoRoot, preflightPath, [SOURCE_PATH, TEST_PATH, DOC_PATH]);
+    assert.deepEqual(sourceAndDocs.changed_files, [SOURCE_PATH, DOC_PATH]);
+    assert.equal(sourceAndDocs.required_reviews.code, true);
+    assert.equal(sourceAndDocs.required_reviews.test, true);
+    assert.deepEqual(sourceAndDocs.task_required_review_declaration, {
+        source: 'task_queue_notes',
+        declared_reviews: ['code', 'test'],
+        applied_reviews: ['code', 'test']
+    });
+
+    fs.appendFileSync(path.join(repoRoot, TEST_PATH), "test('added case', () => { assert.equal(2 + 2, 4); });\n");
+    const sourceAndTest = await classifyReviewScope(repoRoot, preflightPath, [SOURCE_PATH, TEST_PATH, DOC_PATH]);
+    assert.deepEqual(sourceAndTest.changed_files, [SOURCE_PATH, TEST_PATH, DOC_PATH]);
+    assert.equal(sourceAndTest.required_reviews.code, true);
+    assert.equal(sourceAndTest.required_reviews.test, true);
+    assert.deepEqual(sourceAndTest.task_required_review_declaration.applied_reviews, ['code', 'test']);
+});
+
+test('native zero-diff review preserves launch chronology and rejects stale result replay', { concurrency: false }, async (t) => {
+    const repoRoot = createTempRepo(t);
+    const preflightPath = prepareReviewTask(repoRoot);
+    const preflight = await classifyReviewScope(repoRoot, preflightPath, [SOURCE_PATH, TEST_PATH]);
+    assert.equal(preflight.zero_diff_guard.status, 'BASELINE_ONLY');
+    assert.equal(preflight.zero_diff_guard.completion_requires_audited_no_op, true);
     const postPreflightRules = ['00-core', '15-project-memory', '40-commands', '80-task-workflow', '90-skill-catalog']
         .flatMap((name) => ['--loaded-rule-file', `garda-agent-orchestrator/live/docs/agent-rules/${name}.md`]);
     await runNativeGate(repoRoot, [

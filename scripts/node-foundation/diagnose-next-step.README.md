@@ -7,7 +7,7 @@ This opt-in recorder lives outside `src`. It is not compiled into `dist`, is not
 From the source checkout, create a session **outside the measured project**:
 
 ```powershell
-node scripts/node-foundation/build-scripts.cjs diagnose-next-step.js init-session --repo-root "X:/workspace/OnlineSample" --output-dir "X:/workspace/GardaDiagnostics" --label "OnlineSample live task"
+node scripts/node-foundation/build-scripts.cjs diagnose-next-step.js init-session --repo-root "X:/workspace/my-project" --output-dir "X:/workspace/GardaDiagnostics" --label "my-project live task"
 ```
 
 This only creates an external session. It does not invoke Garda or change the project. The printed session directory contains a standalone recorder and `next-step.cjs`. It remains usable independently of later source worktree builds.
@@ -21,6 +21,10 @@ node "<session>/next-step.cjs" T-006-2
 Run the single command suggested by Garda normally, then call this wrapper again. Even when the shell batch contains a preceding gate, the recorder's measured interval covers only its own navigator child process. The wrapper itself launches **only** `node <launcher> next-step <task> --repo-root <root> --as-json` and sets `GARDA_NEXT_STEP_TIMING=1` only in that child's environment. It never executes suggested gates/effects, changes their arguments or authorizes task actions.
 
 For a selected slow call, add `--cpu-profile`. This records Node's CPU profile in the external session. Profiling changes overhead; profiled and unprofiled observations are never pooled.
+
+For plain process timings, invoke the recorder directly with `--repo-root`,
+`--task-id`, `--output-dir`, and `--plain`. The child runs without
+`GARDA_NEXT_STEP_TIMING` and records wall time only. Use a separate run for phases.
 
 The session can record several tasks. Each invocation gets a unique run directory, and every sample retains task, caller label, actual route/review lane, result hash, exact argv, timestamps, native exit/signal/timeout, stdout/stderr, full timing JSON and runtime descriptors. Direct use supports `--repeat 1..100` and `--timeout-ms`; normal live-task use records one invocation at a time. Every repetition starts a fresh Node process; the first is not guaranteed to have cold OS caches.
 

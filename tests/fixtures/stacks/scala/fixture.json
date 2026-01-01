@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "id": "scala",
+  "title": "Scala / Maven",
+  "adapter": null,
+  "technologies": [
+    {
+      "id": "scala",
+      "executable": "mvnw",
+      "compileArgv": [
+        "-B",
+        "-f",
+        "pom.xml",
+        "test-compile"
+      ],
+      "firstArgv": [
+        "-B",
+        "-f",
+        "pom.xml",
+        "-pl",
+        "orders",
+        "test",
+        "-Dtest=example.OrderServiceTest"
+      ],
+      "allArgv": [
+        "-B",
+        "-f",
+        "pom.xml",
+        "-pl",
+        "orders,partners",
+        "test",
+        "-Dtest=example.OrderServiceTest,example.PartnerServiceTest"
+      ],
+      "broadArgv": [
+        "-B",
+        "-f",
+        "pom.xml",
+        "test"
+      ],
+      "report": "text",
+      "secondArgv": [
+        "-B",
+        "-f",
+        "pom.xml",
+        "-pl",
+        "partners",
+        "test",
+        "-Dtest=example.PartnerServiceTest"
+      ]
+    }
+  ],
+  "suites": [
+    {
+      "id": "orders",
+      "technology": "scala",
+      "source": "orders/src/main/scala/example/OrderService.scala",
+      "target": "orders/src/test/scala/example/OrderServiceTest.scala",
+      "case": "task-contract",
+      "comment": "//"
+    },
+    {
+      "id": "partners",
+      "technology": "scala",
+      "source": "partners/src/main/scala/example/PartnerService.scala",
+      "target": "partners/src/test/scala/example/PartnerServiceTest.scala",
+      "case": "task-contract",
+      "comment": "//"
+    }
+  ],
+  "helpers": []
+}

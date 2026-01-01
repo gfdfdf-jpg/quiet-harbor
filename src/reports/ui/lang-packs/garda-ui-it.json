@@ -5,6 +5,13 @@
     "nativeLabel": "Italiano"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Verifica lo stato del sistema",
+    "systemStateCheckHelp": "La verifica legge tutte le attività e può richiedere un po’ di tempo.",
+    "systemStateCollecting": "Raccolta delle informazioni…",
+    "systemStateCheckingIntegrity": "Verifica dell’integrità del sistema…",
+    "systemStateCheckError": "Impossibile verificare lo stato del sistema.",
+    "systemStateRetry": "Riprova",
+    "taskDetailLoadError": "Impossibile caricare i dettagli dell’attività.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Caricamento del report sull'area di lavoro...",
     "tasksTab": "Compiti",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Media",
     "profileFindingLow": "Bassa",
     "profileFindingResidualRisk": "Rischio residuo",
+    "profileFindingFixTogether": "Se un problema blocca la revisione, correggere tutti i problemi della stessa revisione",
     "profileFollowUpTaskProfileTitle": "Profilo delle attività successive",
     "profileFollowUpTaskProfileHelp": "Scegli il profilo per le attività F generate. Un livello più leggero segue rigoroso → bilanciato → rapido; rapido resta rapido. I profili personalizzati e solo documentazione ereditano in sicurezza il profilo padre.",
     "profileFollowUpTaskProfileMode": "Modalità di selezione",
@@ -252,9 +260,13 @@
     "events": "Eventi",
     "gatePass": "Gate superati",
     "gateFail": "Gate falliti",
-    "fullSuiteState": "Stato della validazione completa",
-    "fullSuiteDuration": "Durata della validazione completa",
-    "fullSuiteTitle": "Validazione completa",
+    "fullSuiteState": "Stato dei test dell’attività",
+    "fullSuiteDuration": "Durata dei test dell’attività",
+    "fullSuiteTitle": "Validazione dei test dell’attività",
+    "fullSuiteTimelinePassed": "I test dell’attività sono riusciti.",
+    "fullSuiteTimelineFailed": "I test dell’attività non sono riusciti.",
+    "fullSuiteTimelineWarned": "La validazione dei test dell’attività ha registrato un avviso.",
+    "fullSuiteTimelineSkipped": "La validazione dei test dell’attività è stata saltata.",
     "fullSuiteCommand": "Comando",
     "fullSuitePlacement": "Posizione",
     "fullSuiteFreshness": "Aggiornamento",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Correzione:",
     "taskCommandDiscard": "Chiudi senza esecuzione",
     "taskCommandDiscardDescription": "Chiude questa attività come DONE tramite il gate protetto task-reset dopo aver pulito gli artefatti runtime. Se necessario, la UI locale prepara la disponibilità audit di task-reset per questa azione confermata e ripristina l’impostazione disabilitata precedente.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Timeout consigliato per il comando full-suite:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Timeout consigliato per il comando dei test dell’attività:",
     "fullSuiteTimeoutForecastRecentRuns": "ultime",
     "fullSuiteTimeoutForecastRunsAverage": "esecuzione/i, media",
     "fullSuiteTimeoutForecastMaximum": "massimo",
     "fullSuiteTimeoutForecastSafetyMargin": "margine di sicurezza sopra il massimo",
     "fullSuiteTimeoutForecastMinimum": "20%, ma almeno 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "nessuna cronologia recente compatibile della durata full-suite; viene usato il timeout configurato",
+    "fullSuiteTimeoutForecastConfiguredReason": "Nessuna durata recente dei test dell’attività corrisponde; si usa il timeout configurato",
     "fullSuiteTimeoutBlocker": "Il timeout blocca l’attività",
     "fullSuiteTimeoutRetryCount": "Numero di tentativi dopo timeout",
     "fullSuiteTimeoutMaxAttempts": "Tentativi massimi dopo timeout",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "File modificati",
     "qualityGateAnswers": "Risposte alle regole",
     "qualityGateTimelineEvents": "Eventi timeline"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Timeout dei test dell’attività ripetuti sono riportati come avviso e non bloccano il completamento."
+        },
+        "false": {
+          "description": "Timeout dei test dell’attività ripetuti bloccano il completamento e propongono una riparazione."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

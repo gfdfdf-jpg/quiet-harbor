@@ -123,9 +123,3 @@ export function buildCleanupSettingTextCatalog(): Readonly<Record<CleanupSetting
         }
     });
 }
-
-export function listCleanupSettingTextCatalogIds(
-    catalog: Readonly<Record<string, LocalUiLocalizedText>> = buildCleanupSettingTextCatalog()
-): string[] {
-    return Object.keys(catalog).sort();
-}

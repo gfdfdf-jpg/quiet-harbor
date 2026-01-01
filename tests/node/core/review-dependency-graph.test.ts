@@ -126,8 +126,8 @@ describe('review dependency graph compilation', () => {
         },
         {
             mode: 'code_first_optional',
-            dependencies: { code: [], security: [], api: ['code'], test: ['code', 'security', 'api'] },
-            batches: [['code', 'security'], ['api'], ['test']]
+            dependencies: { code: [], security: ['code'], api: ['code'], test: ['code', 'security', 'api'] },
+            batches: [['code'], ['security', 'api'], ['test']]
         },
         {
             mode: 'strict_sequential',
@@ -140,6 +140,67 @@ describe('review dependency graph compilation', () => {
             batches: [['code'], ['security'], ['api'], ['test']]
         }
     ] as const;
+
+    it('compiles code_first_optional as code, then every specialist lane in one batch, then test', () => {
+        const graph = compileReviewDependencyGraph({
+            catalogLaneIds: BUILT_IN_LANES,
+            activeLaneIds: BUILT_IN_LANES,
+            requiredReviewIds: ['code', 'db', 'security', 'api', 'test'],
+            mode: 'code_first_optional'
+        });
+
+        assert.deepEqual(graph.dependencies, {
+            code: [],
+            db: ['code'],
+            security: ['code'],
+            api: ['code'],
+            test: ['code', 'db', 'security', 'api']
+        });
+        assert.deepEqual(graph.preparation_batches, [['code'], ['db', 'security', 'api'], ['test']]);
+    });
+
+    it('runs a required custom lane with the specialist batch after code and before test under code_first_optional', () => {
+        const lanes = [...BUILT_IN_LANES, 'custom-quality'];
+        const graph = compileReviewDependencyGraph({
+            catalogLaneIds: lanes,
+            activeLaneIds: lanes,
+            requiredReviewIds: ['code', 'custom-quality', 'security', 'test'],
+            mode: 'code_first_optional'
+        });
+
+        assert.deepEqual(graph.dependencies, {
+            code: [],
+            security: ['code'],
+            test: ['code', 'security', 'custom-quality'],
+            'custom-quality': ['code']
+        });
+        assert.deepEqual(graph.preparation_batches, [['code'], ['security', 'custom-quality'], ['test']]);
+
+        const withoutCode = compileReviewDependencyGraph({
+            catalogLaneIds: lanes,
+            activeLaneIds: lanes,
+            requiredReviewIds: ['custom-quality', 'security', 'test'],
+            mode: 'code_first_optional'
+        });
+        assert.deepEqual(withoutCode.preparation_batches, [['security', 'custom-quality'], ['test']]);
+    });
+
+    it('keeps code_first_optional specialist lanes in one batch when no code review is required', () => {
+        const graph = compileReviewDependencyGraph({
+            catalogLaneIds: BUILT_IN_LANES,
+            activeLaneIds: BUILT_IN_LANES,
+            requiredReviewIds: ['db', 'security', 'refactor', 'test'],
+            mode: 'code_first_optional'
+        });
+
+        assert.deepEqual(graph.dependencies, {
+            db: [],
+            security: [],
+            refactor: [],
+            test: ['db', 'security', 'refactor']
+        });
+        assert.deepEqual(graph.preparation_batches, [['db', 'security', 'refactor'], ['test']]);
+    });
 
     for (const scenario of compatibilityScenarios) {
         it(`keeps ${scenario.mode} compiled-graph compatibility behavior-equivalent`, () => {

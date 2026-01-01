@@ -28,6 +28,40 @@ export interface NextStepBlockedReviewLaneSummary {
     reason: string;
 }
 
+export interface NextStepReviewerLaneRequest {
+    reviewType: string;
+    phase: 'started' | 'returned';
+}
+
+export function selectParallelReviewLane(
+    plan: ReviewLaunchPlan,
+    request: NextStepReviewerLaneRequest | undefined,
+    isWaitingForReviewer: (reviewType: string) => boolean
+): string | null {
+    const first = plan.next_review_type;
+    if (request && plan.launchable_review_types.includes(request.reviewType)) {
+        return request.reviewType;
+    }
+    if (!first || plan.launchable_review_types.length < 2 || !isWaitingForReviewer(first)) {
+        return first;
+    }
+    return plan.launchable_review_types.find(reviewType => reviewType !== first && !isWaitingForReviewer(reviewType)) ?? first;
+}
+
+export function selectReturnedParallelReviewLane(
+    plan: ReviewLaunchPlan,
+    requiredReviewTypes: readonly string[],
+    failedReviewType: string,
+    request: NextStepReviewerLaneRequest | undefined,
+    hasCurrentReturn: (reviewType: string) => boolean
+): string | undefined {
+    if (request?.phase === 'started') return undefined;
+    return requiredReviewTypes.find(reviewType => reviewType !== failedReviewType
+        && (!request || reviewType === request.reviewType)
+        && !plan.blocked_review_lanes.some(lane => lane.review_type === reviewType)
+        && hasCurrentReturn(reviewType));
+}
+
 export function buildNextStepReviewLaunchPlan(params: {
     requiredReviewTypes: string[];
     policyMode: EffectiveReviewExecutionPolicyMode;
@@ -91,32 +125,12 @@ export function applyFullSuiteReadinessToReviewLaunchPlan(
     };
 }
 
-export function shouldRunFullSuiteAfterCompileBeforeReviews(
-    enabled: boolean,
-    placement: FullSuiteValidationPlacement,
-    fullSuiteNotRequiredForCurrentScope: boolean
-): boolean {
-    return enabled
-        && placement === 'after_compile_before_reviews'
-        && !fullSuiteNotRequiredForCurrentScope;
-}
-
-export function shouldRunFullSuiteBeforeTestReview(
-    enabled: boolean,
-    placement: FullSuiteValidationPlacement,
-    fullSuiteNotRequiredForCurrentScope: boolean
-): boolean {
-    return enabled
-        && placement === 'before_test_review'
-        && !fullSuiteNotRequiredForCurrentScope;
-}
-
 export function toNextStepBlockedReviewLanes(launchPlan: ReviewLaunchPlan): NextStepBlockedReviewLaneSummary[] {
     return launchPlan.blocked_review_lanes.map((lane) => ({
         review_type: lane.review_type,
         blocked_by: lane.blocked_by,
         reason: lane.blocked_by.includes('full-suite-validation')
-            ? 'Waiting for current full-suite validation evidence before launching test review.'
+            ? 'Waiting for current task test validation evidence before launching test review.'
             : lane.blocked_by.length > 0
             ? `Waiting for current-cycle ${lane.blocked_by.join(', ')} review artifacts and receipts to pass.`
             : 'Waiting for review launch dependencies to clear.'

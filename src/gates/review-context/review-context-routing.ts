@@ -1,3 +1,4 @@
+import { normalizeExecutionProviderId } from '../../core/provider/execution-provider';
 import { normalizeRuntimeIdentitySource, normalizeSourceOfTruthValue } from '../review/reviewer-routing';
 
 function hasOwn(record: Record<string, unknown> | null, key: string): boolean {
@@ -25,9 +26,9 @@ export function resolveReviewContextRoutingIdentity(options: {
         : null;
     const legacySourceOfTruth = normalizeSourceOfTruthValue(reviewerRouting?.source_of_truth);
     const canonicalSourceOfTruth = normalizeSourceOfTruthValue(reviewerRouting?.canonical_source_of_truth);
-    const explicitExecutionProvider = normalizeSourceOfTruthValue(reviewerRouting?.execution_provider);
+    const explicitExecutionProvider = normalizeExecutionProviderId(reviewerRouting?.execution_provider);
     const explicitExecutionProviderSource = normalizeRuntimeIdentitySource(reviewerRouting?.execution_provider_source);
-    const runtimeExecutionProvider = normalizeSourceOfTruthValue(options.executionProvider);
+    const runtimeExecutionProvider = normalizeExecutionProviderId(options.executionProvider);
     const identityStatus = String(reviewerRouting?.identity_status || '').trim().toLowerCase() || null;
     const explicitSplitIdentityPresent = [
         'canonical_source_of_truth',

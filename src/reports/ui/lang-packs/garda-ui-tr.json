@@ -5,6 +5,13 @@
     "nativeLabel": "Türkçe"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Sistem durumunu kontrol et",
+    "systemStateCheckHelp": "Bu kontrol tüm görevleri okur ve biraz zaman alabilir.",
+    "systemStateCollecting": "Bilgiler toplanıyor…",
+    "systemStateCheckingIntegrity": "Sistem bütünlüğü kontrol ediliyor…",
+    "systemStateCheckError": "Sistem durumu kontrol edilemedi.",
+    "systemStateRetry": "Yeniden dene",
+    "taskDetailLoadError": "Görev ayrıntıları yüklenemedi.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Çalışma alanı raporu yükleniyor...",
     "tasksTab": "Görevler",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Orta",
     "profileFindingLow": "Düşük",
     "profileFindingResidualRisk": "Artık risk",
+    "profileFindingFixTogether": "Bir bulgu incelemeyi engelliyorsa o incelemedeki tüm bulguları birlikte düzelt",
     "profileFollowUpTaskProfileTitle": "Takip görevi profili",
     "profileFollowUpTaskProfileHelp": "Oluşturulan F görevleri için profili seçin. Bir seviye hafif seçeneği katı → dengeli → hızlı sırasını kullanır; hızlı, hızlı kalır. Özel ve yalnızca dokümantasyon profilleri güvenli biçimde üst profili devralır.",
     "profileFollowUpTaskProfileMode": "Seçim modu",
@@ -252,9 +260,13 @@
     "events": "Olaylar",
     "gatePass": "Başarılı gate’ler",
     "gateFail": "Başarısız gate’ler",
-    "fullSuiteState": "Tam doğrulama durumu",
-    "fullSuiteDuration": "Tam doğrulama süresi",
-    "fullSuiteTitle": "Tam doğrulama",
+    "fullSuiteState": "Görev testlerinin durumu",
+    "fullSuiteDuration": "Görev testlerinin süresi",
+    "fullSuiteTitle": "Görev testlerinin doğrulanması",
+    "fullSuiteTimelinePassed": "Görev testleri başarılı oldu.",
+    "fullSuiteTimelineFailed": "Görev testleri başarısız oldu.",
+    "fullSuiteTimelineWarned": "Görev testi doğrulaması bir uyarı kaydetti.",
+    "fullSuiteTimelineSkipped": "Görev testi doğrulaması atlandı.",
     "fullSuiteCommand": "Komut",
     "fullSuitePlacement": "Konum",
     "fullSuiteFreshness": "Güncellik",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Düzeltme:",
     "taskCommandDiscard": "Çalıştırmadan kapat",
     "taskCommandDiscardDescription": "Runtime artefaktlarını temizledikten sonra bu görevi korunan task-reset kapısı üzerinden DONE olarak kapatır. Gerekirse yerel UI bu onaylı eylem için denetimli task-reset hazırlar ve önceki devre dışı ayarı geri yükler.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Onerilen full-suite komut zaman asimi:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Görev testi komutu için önerilen zaman aşımı:",
     "fullSuiteTimeoutForecastRecentRuns": "son",
     "fullSuiteTimeoutForecastRunsAverage": "calistirma ortalamasi",
     "fullSuiteTimeoutForecastMaximum": "maksimum",
     "fullSuiteTimeoutForecastSafetyMargin": "maksimum uzerinde guvenlik payi",
     "fullSuiteTimeoutForecastMinimum": "20%, ancak en az 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "eslesen guncel full-suite sure gecmisi yok; yapilandirilmis zaman asimi kullaniliyor",
+    "fullSuiteTimeoutForecastConfiguredReason": "Eşleşen yakın tarihli görev testi süresi kaydı yok; yapılandırılmış zaman aşımı kullanılıyor",
     "fullSuiteTimeoutBlocker": "Zaman aşımı görevi engeller",
     "fullSuiteTimeoutRetryCount": "Zaman aşımı yeniden deneme sayısı",
     "fullSuiteTimeoutMaxAttempts": "Zaman aşımı azami deneme sayısı",
@@ -424,6 +436,18 @@
     "repair-locks-cleanup-stale": {
       "label": "Eski lockları temizle",
       "description": "Yalnızca Garda tarafından eski olarak sınıflandırılan task-event ve review-artifact locklarını kaldırır."
+    }
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Tekrarlanan görev testi zaman aşımları uyarı olarak bildirilir ve tamamlamayı engellemez."
+        },
+        "false": {
+          "description": "Tekrarlanan görev testi zaman aşımları tamamlamayı engeller ve onarım görevi önerir."
+        }
+      }
     }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {

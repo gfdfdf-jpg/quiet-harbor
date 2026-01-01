@@ -5,6 +5,13 @@
     "nativeLabel": "Українська"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Перевірити стан системи",
+    "systemStateCheckHelp": "Перевірка зчитує всі завдання й може тривати деякий час.",
+    "systemStateCollecting": "Збирання інформації…",
+    "systemStateCheckingIntegrity": "Перевірка цілісності системи…",
+    "systemStateCheckError": "Не вдалося перевірити стан системи.",
+    "systemStateRetry": "Спробувати ще раз",
+    "taskDetailLoadError": "Не вдалося завантажити деталі задачі.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Завантаження звіту про робочу область...",
     "tasksTab": "Задачі",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Середня",
     "profileFindingLow": "Низька",
     "profileFindingResidualRisk": "Залишковий ризик",
+    "profileFindingFixTogether": "Якщо є блокувальне зауваження, виправляти всі зауваження цього рев’ю разом",
     "profileFollowUpTaskProfileTitle": "Профіль для F-завдань",
     "profileFollowUpTaskProfileHelp": "Виберіть профіль для створюваних F-завдань. На рівень легше: строгий → збалансований → швидкий; швидкий залишається швидким. Користувацькі профілі та профіль лише для документації безпечно успадковують батьківський.",
     "profileFollowUpTaskProfileMode": "Режим вибору",
@@ -252,9 +260,13 @@
     "events": "Події",
     "gatePass": "Успішні gate-перевірки",
     "gateFail": "Провалені gate-перевірки",
-    "fullSuiteState": "Стан full-suite",
-    "fullSuiteDuration": "Тривалість full-suite",
-    "fullSuiteTitle": "Перевірка повного набору",
+    "fullSuiteState": "Стан тестів задачі",
+    "fullSuiteDuration": "Тривалість тестів задачі",
+    "fullSuiteTitle": "Перевірка тестів задачі",
+    "fullSuiteTimelinePassed": "Тести задачі пройшли.",
+    "fullSuiteTimelineFailed": "Тести задачі завершилися помилкою.",
+    "fullSuiteTimelineWarned": "Під час перевірки тестів задачі записано попередження.",
+    "fullSuiteTimelineSkipped": "Перевірку тестів задачі пропущено.",
     "fullSuiteCommand": "Команда",
     "fullSuitePlacement": "Розміщення",
     "fullSuiteFreshness": "Свіжість",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Виправлення:",
     "taskCommandDiscard": "Закрити без виконання",
     "taskCommandDiscardDescription": "Закриває це завдання як DONE через захищений шлюз task-reset після очищення runtime-артефактів. За потреби локальний UI готує перевірену готовність task-reset для цієї підтвердженої дії та повертає попередній вимкнений стан налаштування.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Рекомендований таймаут команди повної перевірки:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Рекомендований таймаут команди тестів задачі:",
     "fullSuiteTimeoutForecastRecentRuns": "останні",
     "fullSuiteTimeoutForecastRunsAverage": "запуск(ів), середнє",
     "fullSuiteTimeoutForecastMaximum": "максимум",
     "fullSuiteTimeoutForecastSafetyMargin": "запас понад максимум",
     "fullSuiteTimeoutForecastMinimum": "20%, але щонайменше 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "немає нещодавньої відповідної історії тривалості повної перевірки; використовується налаштований таймаут",
+    "fullSuiteTimeoutForecastConfiguredReason": "Немає відповідних нещодавніх даних про тривалість тестів задачі; використовується налаштований таймаут",
     "fullSuiteTimeoutBlocker": "Таймаут блокує задачу",
     "fullSuiteTimeoutRetryCount": "Повтори після таймауту",
     "fullSuiteTimeoutMaxAttempts": "Максимум спроб під час таймауту",
@@ -372,7 +384,18 @@
     "qualityGateAnswers": "Відповіді правил",
     "qualityGateTimelineEvents": "Події timeline"
   },
-  "LOCAL_UI_SETTING_TEXT": {},
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Повторні таймаути тестів задачі потрапляють у попередження й не блокують завершення."
+        },
+        "false": {
+          "description": "Повторні таймаути тестів задачі блокують завершення задачі й пропонують задачу на виправлення."
+        }
+      }
+    }
+  },
   "LOCAL_UI_INIT_SETTING_TEXT": {},
   "LOCAL_UI_INSTRUCTION_TEXT": {
     "backups": {

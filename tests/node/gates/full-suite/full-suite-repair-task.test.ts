@@ -1,5 +1,6 @@
 import { readTaskQueueStatusToken } from '../../../../src/core/task-queue/task-queue-status';
 import { resolveActiveTaskIds } from '../../../../src/core/active-task-state';
+import { buildGitChangeClassificationEvidence, classifyGitChanges } from '../../../../src/core/git-change-classification';
 import { parseCanonicalActiveTaskQueue, parseTaskMdTableRow, replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
 import { afterEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,6 +15,7 @@ import {
     readFullSuiteRepairTaskMaterializationEvidence
 } from '../../../../src/gates/full-suite/full-suite-repair-materialization';
 import {
+    isRestoredFullSuiteRepairParent,
     restoreFullSuiteRepairWip
 } from '../../../../src/gates/full-suite/full-suite-repair-task';
 import { hasFullSuiteRepairRestoreClearedEvidence, readSplitRequiredLatchEvidence } from '../../../../src/gates/next-step/next-step-split-required-latch';
@@ -230,6 +232,25 @@ function assertMaterializationControlPlaneRolledBack(repoRoot: string, originalT
 }
 
 describe('full-suite repair task materialization', () => {
+    it('materializes a single task-owned failure repair child without refs or an audit verdict', () => {
+        const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        const artifact = readJson(fullSuitePath);
+        Object.assign(artifact, { status: 'FAILED', timed_out: false });
+        delete artifact.timeout_policy;
+        writeJson(fullSuitePath, artifact);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').split('\n')
+            .filter(line => !line.startsWith(`| ${SECOND_CHILD_TASK_ID} |`))
+            .map(line => line.replace(`, \`${SECOND_CHILD_TASK_ID}\``, '')).join('\n'));
+        fs.writeFileSync(path.join(repoRoot, 'src/app.ts'), 'export const value = 2;\n');
+        const result = materializeFullSuiteRepairTask({ repoRoot, taskId: TASK_ID, preflightPath,
+            fullSuiteArtifactPath: fullSuitePath });
+        assert.equal(result.status, 'MATERIALIZED', result.violations.join('\n'));
+        assert.deepEqual(result.child_task_ids, [CHILD_TASK_ID]);
+        assert.ok(result.wip_manifest_path);
+        assert.equal(runGit(repoRoot, ['diff', 'HEAD']).trim(), '');
+    });
+
     it('materializes blocking out-of-scope failures through the existing scoped repair handoff', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
         const artifact = readJson(fullSuitePath);
@@ -312,10 +333,47 @@ describe('full-suite repair task materialization', () => {
         assert.match(fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8'), /Bounded timeout repair/);
     });
 
-    it('rejects a repair proposal from a full-suite artifact that did not time out', () => {
+    it('routes the restored parent of an unattributed broad failure to revalidation only after its repair child completed', () => {
+        const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        const artifact = readJson(fullSuitePath);
+        Object.assign(artifact, { status: 'FAILED', timed_out: false, exit_code: 1,
+            out_of_scope_failure_detected: false, out_of_scope_failure_refs: [] });
+        delete artifact.timeout_policy;
+        writeJson(fullSuitePath, artifact);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').split('\n')
+            .filter(line => !line.startsWith(`| ${SECOND_CHILD_TASK_ID} |`))
+            .map(line => line.replace(`, \`${SECOND_CHILD_TASK_ID}\``, '')).join('\n'));
+        fs.writeFileSync(path.join(repoRoot, 'src/app.ts'), 'export const value = 2;\n');
+        const reviewsRoot = path.dirname(fullSuitePath);
+        const eventsRoot = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events');
+        const restoredParent = (current: unknown = readJson(fullSuitePath), taskId = TASK_ID) => isRestoredFullSuiteRepairParent({
+            repoRoot, reviewsRoot, eventsRoot, taskId, fullSuiteArtifactPath: fullSuitePath, artifact: current });
+        assert.equal(restoredParent(), false, 'No handoff was materialized yet');
+
+        const materialized = materializeFullSuiteRepairTask({ repoRoot, taskId: TASK_ID, preflightPath,
+            fullSuiteArtifactPath: fullSuitePath });
+        assert.equal(materialized.status, 'MATERIALIZED', materialized.violations.join('\n'));
+        assert.equal(restoredParent(), false, 'An unfinished repair child keeps the parent suspended');
+        fs.appendFileSync(path.join(repoRoot, 'README.md'), 'Bounded repair.\n');
+        runGit(repoRoot, ['add', 'README.md']);
+        runGit(repoRoot, ['commit', '-qm', 'Complete bounded repair in disposable fixture']);
+        setTaskStatus(repoRoot, CHILD_TASK_ID, 'DONE');
+        const restored = restoreMaterializedWip({ repoRoot, fullSuitePath, manifestPath: materialized.wip_manifest_path! });
+        assert.equal(restored.status, 'RESTORED', restored.output_lines.join('\n'));
+
+        assert.equal(restoredParent(), true, 'The failure that qualified the handoff also qualifies the restored-parent revalidation');
+        assert.equal(restoredParent(readJson(fullSuitePath), 'T-OTHER'), false, 'Another task cannot reuse the handoff');
+        assert.equal(restoredParent({ ...readJson(fullSuitePath), status: 'PASSED' }), false, 'Only a repair-qualified failure revalidates');
+        writeJson(fullSuitePath, { ...readJson(fullSuitePath), exit_code: 2 });
+        assert.equal(restoredParent(), false, 'A different failure is not bound to the completed handoff');
+    });
+
+    it('rejects a repair proposal from successful validation', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
         const fullSuiteArtifact = readJson(fullSuitePath);
         fullSuiteArtifact.timed_out = false;
+        fullSuiteArtifact.status = 'PASSED';
         writeJson(fullSuitePath, fullSuiteArtifact);
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
@@ -330,7 +388,7 @@ describe('full-suite repair task materialization', () => {
 
         assert.equal(materialized.status, 'BLOCKED');
         assert.equal(materialized.wip_manifest_path, null);
-        assert.match(materialized.violations.join('\n'), /timed_out=true/);
+        assert.match(materialized.violations.join('\n'), /failed non-timeout run.*exhausted blocking timeout/);
         assert.match(fs.readFileSync(taskPath, 'utf8'), new RegExp(`\\| ${TASK_ID} \\| IN_PROGRESS \\|`));
         assert.match(runGit(repoRoot, ['diff', '--cached', '--', 'src/app.ts']), /\+export const value = 2;/);
     });
@@ -1222,6 +1280,26 @@ describe('full-suite repair task materialization', () => {
         assertMaterializationControlPlaneRolledBack(repoRoot, originalTaskQueue);
     });
 
+    it('keeps a child linked by another writer before the repair handoff writes the queue', (t) => {
+        const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const updated = fs.readFileSync(taskPath, 'utf8');
+        fs.writeFileSync(taskPath, updated.replace(`, \`${SECOND_CHILD_TASK_ID}\``, ''));
+        const control = require('../../../../src/gates/full-suite/full-suite-repair-control-plane') as typeof import('../../../../src/gates/full-suite/full-suite-repair-control-plane');
+        const snapshot = control.snapshotRepairControlPlane;
+        t.mock.method(control, 'snapshotRepairControlPlane', (paths: Parameters<typeof snapshot>[0]) => {
+            const before = snapshot(paths);
+            fs.writeFileSync(taskPath, updated);
+            return before;
+        });
+        const result = materializeFullSuiteRepairTask({
+            repoRoot, taskId: TASK_ID, preflightPath, fullSuiteArtifactPath: fullSuitePath
+        });
+        assert.equal(result.status, 'BLOCKED');
+        assert.match(result.violations.join('\n'), /decomposition_changed/u);
+        assertMaterializationControlPlaneRolledBack(repoRoot, updated);
+    });
+
     it('aborts and rolls back when the repair decomposition changes under the task-queue lock', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
@@ -1262,7 +1340,7 @@ describe('full-suite repair task materialization', () => {
         );
         assert.equal(fs.readFileSync(appPath, 'utf8'), 'export const value = 2;\n');
         assert.match(runGit(repoRoot, ['diff', '--cached', '--', 'src/app.ts']), /\+export const value = 2;/);
-        assertMaterializationControlPlaneRolledBack(repoRoot, originalTaskQueue);
+        assertMaterializationControlPlaneRolledBack(repoRoot, driftedTaskQueue);
     });
 
     it('aborts and rolls back when the repair decomposition changes before WIP suspension', () => {
@@ -2445,6 +2523,38 @@ describe('full-suite repair task materialization', () => {
         assert.equal(runGit(repoRoot, ['diff', '--cached', '--name-only', '--', relativePath]).trim(), relativePath);
     });
 
+    for (const target of ['src/new.ts', 'src/App.ts']) {
+        const undone = target === 'src/new.ts';
+        it(`refuses a ${undone ? 'reverted' : 'case-only'} rename for repair without removing the file`, () => {
+            const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+            runGit(repoRoot, ['mv', 'src/app.ts', target]);
+            writeJson(preflightPath, { ...readJson(preflightPath), changed_files: [target],
+                git_change_classification: buildGitChangeClassificationEvidence(classifyGitChanges(repoRoot)) });
+            if (undone) runGit(repoRoot, ['mv', target, 'src/app.ts']);
+            const file = path.join(repoRoot, undone ? 'src/app.ts' : target);
+            fs.writeFileSync(file, 'export const other = true;\n');
+            const result = materializeFullSuiteRepairTask({
+                repoRoot, taskId: TASK_ID, preflightPath, fullSuiteArtifactPath: fullSuitePath
+            });
+            assert.equal(fs.readFileSync(file, 'utf8'), 'export const other = true;\n');
+            assert.equal(result.status, 'BLOCKED');
+            assert.match(result.violations.join('\n'), /tracked changes outside current preflight scope: src\/app\.ts/u);
+        });
+    }
+
+    it('captures a classified rename for repair when only the destination is listed', () => {
+        const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        runGit(repoRoot, ['mv', 'src/app.ts', 'src/new.ts']);
+        writeJson(preflightPath, { ...readJson(preflightPath), changed_files: ['src/new.ts'],
+            git_change_classification: buildGitChangeClassificationEvidence(classifyGitChanges(repoRoot)) });
+        const result = materializeFullSuiteRepairTask({
+            repoRoot, taskId: TASK_ID, preflightPath, fullSuiteArtifactPath: fullSuitePath
+        });
+        assert.equal(result.status, 'MATERIALIZED', result.output_lines.join('\n'));
+        const manifest = readJson(result.wip_manifest_path!);
+        assert.deepEqual((manifest.tracked_files as { path: string }[]).map(file => file.path), ['src/app.ts', 'src/new.ts']);
+    });
+
     it('restores a staged rename plus an unstaged edit from NUL rename records', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
         const previousPath = 'src/rename-before.ts';
@@ -3095,7 +3205,7 @@ describe('full-suite repair task materialization', () => {
         });
 
         assert.equal(evidence.materialized, false);
-        assert.equal(evidence.reason, 'full-suite repair WIP manifest sha256 mismatch');
+        assert.equal(evidence.reason, 'task-test repair WIP manifest sha256 mismatch');
     });
 
     it('rejects legacy singular child_task_id materialization evidence', () => {
@@ -3253,7 +3363,7 @@ describe('full-suite repair task materialization', () => {
         });
 
         assert.equal(restored.status, 'BLOCKED');
-        assert.ok(restored.violations.some((violation) => violation.includes('not the current materialized full-suite repair WIP manifest')));
+        assert.ok(restored.violations.some((violation) => violation.includes('not the current materialized task-test repair WIP manifest')));
     });
 
     it('blocks restore when the requested manifest path escapes the repo root', () => {
@@ -3267,5 +3377,122 @@ describe('full-suite repair task materialization', () => {
         assert.equal(restored.status, 'BLOCKED');
         assertBlockedOperatorOutputHasNoNavigatorCommand(restored.output_lines);
         assert.ok(restored.violations.some((violation) => violation.includes('ManifestPath escapes repo root')));
+    });
+
+    function materialize(fixture: ReturnType<typeof makeRepo>) {
+        return materializeFullSuiteRepairTask({ repoRoot: fixture.repoRoot, taskId: TASK_ID,
+            preflightPath: fixture.preflightPath, fullSuiteArtifactPath: fixture.fullSuitePath });
+    }
+
+    function failMaterializedEvent(beforeFailure: () => void) {
+        const taskEventsIo = require('../../../../src/gate-runtime/timeline/task-events-io') as typeof import('../../../../src/gate-runtime/timeline/task-events-io');
+        const originalAppend = taskEventsIo.appendMandatoryTaskEvent;
+        let injected = false;
+        return mock.method(taskEventsIo, 'appendMandatoryTaskEvent', ((...args: Parameters<typeof originalAppend>) => {
+            if (!injected && args[2] === 'FULL_SUITE_REPAIR_TASK_MATERIALIZED') {
+                injected = true;
+                beforeFailure();
+                throw new Error('injected materialized-event failure');
+            }
+            return originalAppend(...args);
+        }) as typeof originalAppend);
+    }
+
+    it('keeps a parallel change of another task when a failed handoff is rolled back', () => {
+        const fixture = makeRepo();
+        const taskPath = path.join(fixture.repoRoot, 'TASK.md');
+        fs.appendFileSync(taskPath, '| T-OTHER | TODO | P1 | workflow | Other task | gpt-5.5 | 2026-06-30 | strict | Work in parallel. |\n');
+        const parentRow = (queue: string) => parseCanonicalActiveTaskQueue(queue).rows.find((row) => row.taskId === TASK_ID)?.rawLine;
+        const queueBefore = fs.readFileSync(taskPath, 'utf8');
+        fs.writeFileSync(path.join(fixture.repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
+        const failure = failMaterializedEvent(() => setTaskStatus(fixture.repoRoot, 'T-OTHER', 'IN_PROGRESS'));
+        try {
+            assert.equal(materialize(fixture).status, 'BLOCKED');
+        } finally {
+            failure.mock.restore();
+        }
+
+        const queueAfter = fs.readFileSync(taskPath, 'utf8');
+        assert.equal(parentRow(queueAfter), parentRow(queueBefore));
+        assert.deepEqual(parseCanonicalActiveTaskQueue(queueAfter).rows.map((row) => [row.taskId, readTaskQueueStatusToken(row.status)]), [
+            [TASK_ID, 'IN_PROGRESS'], [CHILD_TASK_ID, 'TODO'], [SECOND_CHILD_TASK_ID, 'TODO'], ['T-OTHER', 'IN_PROGRESS']
+        ]);
+    });
+
+    /** Suspends the parent WIP for the first repair child, then links the second one. */
+    function suspendThenLinkSecondChild() {
+        const fixture = makeRepo();
+        const taskPath = path.join(fixture.repoRoot, 'TASK.md');
+        const secondLink = `, \`${SECOND_CHILD_TASK_ID}\``;
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace(secondLink, ''), 'utf8');
+        const appPath = path.join(fixture.repoRoot, 'src', 'app.ts');
+        fs.writeFileSync(appPath, 'export const value = 2;\n', 'utf8');
+        const first = materialize(fixture);
+        assert.equal(first.status, 'MATERIALIZED', first.output_lines.join('\n'));
+        assert.deepEqual(first.child_task_ids, [CHILD_TASK_ID]);
+        const childLink = `child tasks: \`${CHILD_TASK_ID}\``;
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace(childLink, childLink + secondLink), 'utf8');
+        return { fixture, appPath, manifestPath: first.wip_manifest_path! };
+    }
+
+    it('keeps the first WIP copy when another repair child is linked and restores the parent work from it', () => {
+        const { fixture, appPath, manifestPath } = suspendThenLinkSecondChild();
+        const { repoRoot, fullSuitePath } = fixture;
+        const second = materialize(fixture);
+
+        assert.equal(second.status, 'MATERIALIZED', second.output_lines.join('\n'));
+        assert.equal(second.wip_manifest_path, manifestPath);
+        assert.deepEqual(readJson(manifestPath).child_task_ids, CHILD_TASK_IDS);
+        assert.equal(fs.readdirSync(getRepairCaptureParent(repoRoot)).length, 1);
+        setTaskStatus(repoRoot, CHILD_TASK_ID, 'DONE');
+        assert.equal(restoreMaterializedWip({ repoRoot, fullSuitePath, manifestPath }).status, 'BLOCKED');
+        setTaskStatus(repoRoot, SECOND_CHILD_TASK_ID, 'DONE');
+        const restored = restoreMaterializedWip({ repoRoot, fullSuitePath, manifestPath });
+        assert.equal(restored.status, 'RESTORED', restored.output_lines.join('\n'));
+        assert.deepEqual(restored.restored_files, ['src/app.ts']);
+        assert.equal(normalizeNewlines(fs.readFileSync(appPath, 'utf8')), 'export const value = 2;\n');
+        const eventsRoot = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events');
+        const latchEvidence = readSplitRequiredLatchEvidence({ eventsRoot, reviewsRoot: path.dirname(fullSuitePath), taskId: TASK_ID });
+        assert.equal(hasFullSuiteRepairRestoreClearedEvidence({ eventsRoot, taskId: TASK_ID, latchEvidence }), true);
+    });
+
+    it('refuses a repeated handoff over new parent changes and leaves them and the first WIP copy in place', () => {
+        const { fixture, appPath, manifestPath } = suspendThenLinkSecondChild();
+        const manifestBefore = fs.readFileSync(manifestPath);
+        const queueBefore = fs.readFileSync(path.join(fixture.repoRoot, 'TASK.md'), 'utf8');
+        fs.writeFileSync(appPath, 'export const value = 9;\n', 'utf8');
+        const second = materialize(fixture);
+
+        assert.equal(second.status, 'BLOCKED', second.output_lines.join('\n'));
+        assert.match(second.violations.join('\n'), /already suspended .*src\/app\.ts/);
+        assert.equal(fs.readFileSync(appPath, 'utf8'), 'export const value = 9;\n');
+        assert.deepEqual(fs.readFileSync(manifestPath), manifestBefore);
+        assert.equal(fs.readFileSync(path.join(fixture.repoRoot, 'TASK.md'), 'utf8'), queueBefore);
+    });
+
+    it('refuses another repair child whose scope overlaps the suspended parent WIP', () => {
+        const { fixture, manifestPath } = suspendThenLinkSecondChild();
+        const taskPath = path.join(fixture.repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('src/repair-child-two.ts', 'src/app.ts'), 'utf8');
+        const manifestBefore = fs.readFileSync(manifestPath);
+
+        assert.equal(materialize(fixture).status, 'BLOCKED');
+        assert.deepEqual(fs.readFileSync(manifestPath), manifestBefore);
+    });
+
+    it('keeps the first WIP copy unchanged when a repeated handoff fails and lets the retry reuse it', () => {
+        const { fixture, manifestPath } = suspendThenLinkSecondChild();
+        const manifestBefore = fs.readFileSync(manifestPath);
+        const failure = failMaterializedEvent(() => undefined);
+        try {
+            assert.equal(materialize(fixture).status, 'BLOCKED');
+        } finally {
+            failure.mock.restore();
+        }
+
+        assert.deepEqual(fs.readFileSync(manifestPath), manifestBefore);
+        const retried = materialize(fixture);
+        assert.equal(retried.status, 'MATERIALIZED', retried.output_lines.join('\n'));
+        assert.equal(retried.wip_manifest_path, manifestPath);
     });
 });

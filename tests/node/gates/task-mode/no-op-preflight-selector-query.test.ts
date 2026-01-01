@@ -40,7 +40,7 @@ function parity(f: Fixture, explicit: unknown = '') {
     return expected;
 }
 
-test('latest exact task-entry/classification order and original outcome checks are unchanged', () => {
+test('selects only the latest classification of the current task entry and checks only the entry outcome', () => {
     const cases: Array<{ seed(f: Fixture): void; error?: RegExp }> = [
         { seed(f) { f.mode(); f.classify(f.first); f.append('COMPLETION_GATE_PASSED'); f.mode(); f.classify(); } },
         { seed(f) { f.classify(); f.mode(); }, error: /current task-mode cycle/ },
@@ -49,8 +49,7 @@ test('latest exact task-entry/classification order and original outcome checks a
         { seed(f) { f.mode(); f.classify(); f.append('PREFLIGHT_STARTED'); }, error: /superseded/ },
         { seed(f) { f.mode(); f.classify(); f.append('PREFLIGHT_FAILED'); }, error: /superseded/ },
         { seed(f) { f.mode(); f.append('PREFLIGHT_FAILED'); f.append('PREFLIGHT_STARTED'); f.classify(); } },
-        // The selector historically checks entry outcome only. Do not add a new
-        // classified-outcome rejection in an optimization of that selector.
+        // The selector checks the entry outcome only, not the classification outcome.
         { seed(f) { f.mode(); f.classify(f.latest, 'PREFLIGHT_CLASSIFIED', 'FAILED'); } }
     ];
     for (const scenario of cases) {
@@ -139,8 +138,7 @@ test('selected-file changes and explicit-path checks remain live with a retained
         assert.deepEqual(parity(f, f.latest), { value: f.latest });
         const foreign = parity(f, f.first);
         assert.ok('error' in foreign); assert.match(foreign.error, /must match the latest native classification/);
-        // This selector has never authenticated preflight bytes. Preserve that
-        // contract; downstream validators still own content authentication.
+        // The selector does not authenticate preflight bytes; downstream validators do.
         fs.writeFileSync(f.latest, '{"changed":true}');
         assert.deepEqual(parity(f), { value: f.latest });
         withTaskTimelineReadSnapshot(f.eventsRoot, f.taskId, () => {

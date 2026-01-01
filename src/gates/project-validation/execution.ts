@@ -10,6 +10,7 @@ import type { FrozenValidationRecipe, ValidationAttempt } from '../../core/proje
 import { withFilesystemLockAsync } from '../../gate-runtime/timeline/task-events-locking';
 import { freezeValidationRecipe, validationPaths } from './authority';
 import { readValidationEvents, recordValidationEvent, writeValidationFact } from './attempt-evidence';
+import { bindValidationExecutionLock, describeRunningValidationCheck, findRunningValidationCheck, recordValidationCheckProcess } from './execution-lock';
 
 function assertCurrent(repoRoot: string, snapshot: FrozenValidationRecipe): void {
     readValidationEvents(repoRoot, snapshot.task_id);
@@ -55,6 +56,7 @@ async function runAttempt(repoRoot: string, snapshot: FrozenValidationRecipe, si
         assertCurrent(repoRoot, snapshot); assertExistingPathIdentity(cwdBinding);
         const argv = recipe.argv.map(arg => typeof arg === 'string' ? arg : recipe.targets.find(target => target.id === arg.target)!.selector);
         result = await spawnStreamed(snapshot.tool.path, argv, { cwd, signal, env: recipe.environment, envMode: 'replace',
+            onSpawn: child => recordValidationCheckProcess(repoRoot, relative, child.pid, recipe.timeout_ms),
             timeoutMs: recipe.timeout_ms, maxBuffer: recipe.max_output_bytes,
             capturePolicy: { mode: 'full-buffer', maxBytes: recipe.max_output_bytes } });
     } catch (error) { violations.push(String(error)); }
@@ -75,16 +77,21 @@ async function runAttempt(repoRoot: string, snapshot: FrozenValidationRecipe, si
     return attempt;
 }
 
+export function countValidationRecipeRuns(events: ReturnType<typeof readValidationEvents>, recipeId: string): number {
+    return events.filter(event => event.event_type === 'PROJECT_VALIDATION_STARTED' && event.details?.recipe_id === recipeId).length;
+}
+
 export async function executeValidationRecipe(options: { repoRoot: string; taskId: string; recipeId: string; signal?: AbortSignal }): Promise<ValidationAttempt> {
     const { repoRoot, taskId, recipeId } = options, paths = validationPaths(repoRoot, taskId);
     const directory = path.join(repoRoot, paths.attempts); ensureContainedDirectory(repoRoot, directory);
-    const lock = bindContainedDestination(repoRoot, path.join(directory, '.execution.lock'));
+    const lock = bindValidationExecutionLock(repoRoot, taskId);
     const locked = await withFilesystemLockAsync(lock.path, {}, async () => {
-        assertExistingPathIdentity(lock);
+        lock.assertCurrent();
         const events = readValidationEvents(repoRoot, taskId), snapshot = freezeValidationRecipe(repoRoot, taskId, recipeId);
         if (snapshot.recipe.required_capabilities.length) throw new Error(`No enforcing provider is installed for: ${snapshot.recipe.required_capabilities.join(', ')}. Local hashes are not capability attestation.`);
-        const used = events.filter(event => event.event_type === 'PROJECT_VALIDATION_STARTED' && event.details?.recipe_id === recipeId).length;
-        if (used >= snapshot.recipe.max_attempts) throw new Error('Frozen recipe attempt budget exhausted');
+        const running = findRunningValidationCheck(repoRoot, taskId, events);
+        if (running) throw new Error(describeRunningValidationCheck(running));
+        if (countValidationRecipeRuns(events, recipeId) >= snapshot.recipe.max_attempts) throw new Error('Frozen recipe attempt budget exhausted');
         return runAttempt(repoRoot, snapshot, options.signal);
     });
     return locked.result;

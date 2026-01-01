@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Comando compile-gate",
-    "description": "Comando eseguito da compile-gate per la validazione di compilazione, build e type-check. Se non è impostato in workflow-config, compile-gate fallisce in modalità fail-closed finché non viene configurato un comando specifico del progetto."
+    "description": "Comando eseguito da compile-gate per la validazione di compilazione, build e type-check. Se non è impostato in workflow-config, compile-gate fallisce in modalità fail-closed finché non viene configurato un comando specifico del progetto. Le modifiche nell’interfaccia locale usano lo stesso percorso verificato `garda workflow set` delle impostazioni dei test dell’attività e richiedono una conferma esplicita."
   },
   "compile-gate-command-fallback": {
     "description": "Non impostato in workflow-config; compile-gate fallisce in modalità fail-closed finché non viene configurato un comando specifico del progetto."
   },
   "full-suite-enabled": {
-    "label": "Validazione completa obbligatoria",
-    "description": "Determina se il comando di test completo configurato fa parte del ciclo di vita del task.",
+    "label": "Validazione obbligatoria dei test dell’attività",
+    "description": "Determina se il comando dei test dell’attività configurato fa parte del ciclo di vita del task.",
     "options": {
       "true": {
         "label": "Attivo",
-        "description": "Il comando di suite completa configurato è obbligatorio nel ciclo di vita del task."
+        "description": "Il comando dei test dell’attività configurato è obbligatorio nel ciclo di vita del task."
       },
       "false": {
         "label": "Disattivo",
-        "description": "Il gate della suite completa viene saltato salvo che un altro percorso del workflow lo richieda."
+        "description": "Il gate dei test dell’attività viene saltato salvo che un altro percorso del workflow lo richieda."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Comando suite completa",
-    "description": "Comando eseguito dal gate della suite completa quando la validazione completa obbligatoria è attiva."
+    "label": "Comando dei test dell’attività",
+    "description": "Comando eseguito dal gate dei test dell’attività quando la validazione obbligatoria dei test dell’attività è attiva."
   },
   "full-suite-timeout-ms": {
-    "label": "Timeout suite completa",
-    "description": "Tempo massimo di esecuzione del comando di suite completa, in millisecondi."
+    "label": "Timeout dei test dell’attività",
+    "description": "Tempo massimo di esecuzione del comando dei test dell’attività, in millisecondi."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Dimensione riepilogo riuscito",
-    "description": "Quante righe di output riuscito della suite completa restano visibili nelle prove compatte del task."
+    "description": "Quante righe di output riuscito dei test dell’attività restano visibili nelle prove compatte del task."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Dimensione blocco errore",
-    "description": "Quante righe fallite della suite completa vengono conservate per ogni blocco di errore compatto."
+    "description": "Quante righe fallite dei test dell’attività vengono conservate per ogni blocco di errore compatto."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Errori fuori dallo scope del task",
-    "description": "Cosa fa il workflow quando la suite completa rileva un errore fuori dallo scope del task corrente.",
+    "description": "Cosa fa il workflow quando i test dell’attività rilevano un errore fuori dallo scope del task corrente.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Registra e blocca",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Posizione della suite completa",
-    "description": "In quale fase del ciclo di vita del task viene eseguito il gate obbligatorio della suite completa.",
+    "label": "Posizione dei test dell’attività",
+    "description": "In quale fase del ciclo di vita del task viene eseguito il gate obbligatorio dei test dell’attività.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Dopo la compilazione, prima dei review",
-        "description": "Esegue la suite completa dopo una compilazione riuscita e prima dell'inizio dei review."
+        "description": "Esegue i test dell’attività dopo una compilazione riuscita e prima dell'inizio dei review."
       },
       "before_test_review": {
         "label": "Prima del review test",
-        "description": "Esegue la suite completa subito prima che la review lane test richieda le proprie prove."
+        "description": "Esegue i test dell’attività subito prima che la review lane test richieda le proprie prove."
       },
       "before_completion": {
         "label": "Prima del completamento",
-        "description": "Rimanda la suite completa al percorso finale di completamento."
+        "description": "Rimanda i test dell’attività al percorso finale di completamento."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code prima per gli opzionali",
-        "description": "API, performance, infra e dependency attendono un PASS code; test resta downstream di tutti i review upstream richiesti."
+        "description": "Il review code viene eseguito per primo; dopo il PASS code tutti gli altri review specialistici richiesti vengono eseguiti in parallelo; test resta downstream di tutti i review upstream richiesti."
       },
       "strict_sequential": {
         "label": "Strettamente sequenziale",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Limite review non-test falliti",
-    "description": "Numero massimo di tentativi di review non-test falliti prima che reagisca il controllo."
+    "description": "Numero massimo di tentativi di review non-test falliti prima che reagisca il controllo. Nelle modalità di review in parallelo (tutte tranne strict_sequential) il limite effettivo è questo valore × 1,5, arrotondato per eccesso."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Limite totale review non-test",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Blocco timeout full-suite",
-    "description": "Controlla se timeout full-suite ripetuti bloccano l’attività e propongono una riparazione, o proseguono come avviso finale.",
+    "label": "Blocco timeout dei test dell’attività",
+    "description": "Controlla se timeout dei test dell’attività ripetuti bloccano l’attività e propongono una riparazione, o proseguono come avviso finale.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Timeout full-suite ripetuti bloccano il completamento e propongono una riparazione."
+        "description": "Timeout dei test dell’attività ripetuti bloccano il completamento e propongono una riparazione."
       },
       "false": {
         "label": "false",
-        "description": "Timeout full-suite ripetuti sono riportati come avviso e non bloccano il completamento."
+        "description": "Timeout dei test dell’attività ripetuti sono riportati come avviso e non bloccano il completamento."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Retry timeout full-suite",
-    "description": "Quante volte il comando full-suite viene ritentato dopo un timeout prima di applicare la policy."
+    "label": "Retry timeout dei test dell’attività",
+    "description": "Quante volte il comando dei test dell’attività viene ritentato dopo un timeout prima di applicare la policy."
   },
   "optional-checks-enabled": {
     "label": "Controlli qualità opzionali",
-    "description": "Controlla se le regole consultive di autoverifica vengono eseguite prima di compilazione, review e validazione full-suite. Le modifiche alle regole usano lo stesso percorso auditato workflow set.",
+    "description": "Controlla se le regole consultive di autoverifica vengono eseguite prima di compilazione, review e validazione dei test dell’attività. Le modifiche alle regole usano lo stesso percorso auditato workflow set.",
     "options": {
       "true": {
         "label": "Attivo",
-        "description": "Gli agenti eseguono le regole consultive configurate prima dei gate costosi."
+        "description": "Quando servono prove per la lista di controllo, gli agenti eseguono le regole consultive di autoverifica prima della compilazione, della revisione o dei test dell’attività."
       },
       "false": {
         "label": "Disattivo",
-        "description": "Il gate opzionale quality-checklist viene saltato senza sostituire i gate obbligatori di compilazione, review o full-suite."
+        "description": "Il gate opzionale quality-checklist viene saltato senza sostituire i gate obbligatori di compilazione, review o dei test dell’attività."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Disattivo",
         "description": "Chiudere automaticamente dopo l’accettazione delle sottoattività."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Disattiva la delega delle review",
+    "description": "Se attivo, le review obbligatorie non possono essere delegate ad agenti revisori e i controlli di attività e di review si fermano in modo sicuro invece di eseguire le review.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "La delega delle review è disattivata; i controlli che richiedono una review si fermano."
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Le review obbligatorie sono delegate ad agenti revisori."
       }
     }
   }

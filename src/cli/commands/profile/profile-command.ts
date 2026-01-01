@@ -66,6 +66,7 @@ const PROFILE_POLICY_DEFINITIONS = {
     '--medium': { key: 'medium', type: 'string' },
     '--low': { key: 'low', type: 'string' },
     '--residual-risk': { key: 'residualRisk', type: 'string' },
+    '--fix-all-on-blocking': { key: 'fixAllOnBlocking', type: 'string' },
     '--expected-policy-sha256': { key: 'expectedPolicySha256', type: 'string' },
     '--expected-plan-sha256': { key: 'expectedPlanSha256', type: 'string' },
     '--expected-config-sha256': { key: 'expectedConfigSha256', type: 'string' },

@@ -5,6 +5,13 @@
     "nativeLabel": "简体中文"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "检查系统状态",
+    "systemStateCheckHelp": "此检查会读取所有任务，可能需要一些时间。",
+    "systemStateCollecting": "正在收集信息…",
+    "systemStateCheckingIntegrity": "正在检查系统完整性…",
+    "systemStateCheckError": "无法检查系统状态。",
+    "systemStateRetry": "重试",
+    "taskDetailLoadError": "无法加载任务详情。",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "正在加载工作区报告...",
     "tasksTab": "任务",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "中",
     "profileFindingLow": "低",
     "profileFindingResidualRisk": "剩余风险",
+    "profileFindingFixTogether": "如有阻塞项，一并修复本次评审发现的所有问题",
     "profileFollowUpTaskProfileTitle": "后续任务配置文件",
     "profileFollowUpTaskProfileHelp": "选择生成的 F 任务所用的配置文件。降低一级按严格 → 均衡 → 快速处理；快速保持不变。自定义和仅文档配置文件会安全地继承父配置文件。",
     "profileFollowUpTaskProfileMode": "选择模式",
@@ -252,9 +260,13 @@
     "events": "活动",
     "gatePass": "通过的 gate",
     "gateFail": "失败的 gate",
-    "fullSuiteState": "完整验证状态",
-    "fullSuiteDuration": "完整验证耗时",
-    "fullSuiteTitle": "完整验证",
+    "fullSuiteState": "任务测试状态",
+    "fullSuiteDuration": "任务测试耗时",
+    "fullSuiteTitle": "任务测试验证",
+    "fullSuiteTimelinePassed": "任务测试已通过。",
+    "fullSuiteTimelineFailed": "任务测试失败。",
+    "fullSuiteTimelineWarned": "任务测试验证记录了一条警告。",
+    "fullSuiteTimelineSkipped": "已跳过任务测试验证。",
     "fullSuiteCommand": "命令",
     "fullSuitePlacement": "位置",
     "fullSuiteFreshness": "新鲜度",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "修复:",
     "taskCommandDiscard": "不执行直接关闭",
     "taskCommandDiscardDescription": "清理运行时产物后，通过受保护的 task-reset 门将此任务关闭为 DONE。如有需要，本地 UI 会为此确认操作准备已审计的 task-reset 就绪状态，并恢复先前禁用的设置。",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "建议的完整检查命令超时:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "任务测试命令的建议超时：",
     "fullSuiteTimeoutForecastRecentRuns": "最近",
     "fullSuiteTimeoutForecastRunsAverage": "次运行平均",
     "fullSuiteTimeoutForecastMaximum": "最大值",
     "fullSuiteTimeoutForecastSafetyMargin": "高于最大值的安全余量",
     "fullSuiteTimeoutForecastMinimum": "20%，但至少 30 秒",
-    "fullSuiteTimeoutForecastConfiguredReason": "没有最近匹配的完整检查耗时历史；使用已配置的超时",
+    "fullSuiteTimeoutForecastConfiguredReason": "没有匹配的近期任务测试耗时记录；使用已配置的超时设置",
     "fullSuiteTimeoutBlocker": "超时会阻止任务",
     "fullSuiteTimeoutRetryCount": "超时重试次数",
     "fullSuiteTimeoutMaxAttempts": "超时最大尝试次数",
@@ -424,6 +436,18 @@
     "repair-locks-cleanup-stale": {
       "label": "清理过期锁",
       "description": "只移除 Garda 分类为过期的 task-event 和 review-artifact 锁。"
+    }
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "重复任务测试超时会作为警告报告，不阻止完成。"
+        },
+        "false": {
+          "description": "重复任务测试超时会阻止任务完成并建议修复任务。"
+        }
+      }
     }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {

@@ -5,6 +5,13 @@
     "nativeLabel": "Bahasa Indonesia"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Periksa status sistem",
+    "systemStateCheckHelp": "Pemeriksaan ini membaca semua tugas dan mungkin memerlukan waktu.",
+    "systemStateCollecting": "Mengumpulkan informasi…",
+    "systemStateCheckingIntegrity": "Memeriksa integritas sistem…",
+    "systemStateCheckError": "Status sistem tidak dapat diperiksa.",
+    "systemStateRetry": "Coba lagi",
+    "taskDetailLoadError": "Detail tugas tidak dapat dimuat.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Memuat laporan ruang kerja...",
     "tasksTab": "Tugas",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Sedang",
     "profileFindingLow": "Rendah",
     "profileFindingResidualRisk": "Risiko residual",
+    "profileFindingFixTogether": "Jika satu temuan menghambat tinjauan, perbaiki semua temuan dalam tinjauan itu",
     "profileFollowUpTaskProfileTitle": "Profil tugas tindak lanjut",
     "profileFollowUpTaskProfileHelp": "Pilih profil untuk tugas F yang dibuat. Satu tingkat lebih ringan mengikuti ketat → seimbang → cepat; cepat tetap cepat. Profil khusus dan khusus dokumentasi mewarisi profil induk dengan aman.",
     "profileFollowUpTaskProfileMode": "Mode pemilihan",
@@ -252,9 +260,13 @@
     "events": "Acara",
     "gatePass": "Gate berhasil",
     "gateFail": "Gate gagal",
-    "fullSuiteState": "Status validasi penuh",
-    "fullSuiteDuration": "Durasi validasi penuh",
-    "fullSuiteTitle": "Validasi penuh",
+    "fullSuiteState": "Status pengujian tugas",
+    "fullSuiteDuration": "Durasi pengujian tugas",
+    "fullSuiteTitle": "Validasi pengujian tugas",
+    "fullSuiteTimelinePassed": "Pengujian tugas berhasil.",
+    "fullSuiteTimelineFailed": "Pengujian tugas gagal.",
+    "fullSuiteTimelineWarned": "Validasi pengujian tugas mencatat peringatan.",
+    "fullSuiteTimelineSkipped": "Validasi pengujian tugas dilewati.",
     "fullSuiteCommand": "Perintah",
     "fullSuitePlacement": "Penempatan",
     "fullSuiteFreshness": "Kebaruan",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Perbaikan:",
     "taskCommandDiscard": "Tutup tanpa eksekusi",
     "taskCommandDiscardDescription": "Menutup tugas ini sebagai DONE melalui gate task-reset yang dilindungi setelah membersihkan artefak runtime. Jika perlu, UI lokal menyiapkan kesiapan task-reset teraudit untuk tindakan terkonfirmasi ini dan memulihkan setting nonaktif sebelumnya.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Timeout perintah full-suite yang direkomendasikan:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Batas waktu yang disarankan untuk perintah pengujian tugas:",
     "fullSuiteTimeoutForecastRecentRuns": "terakhir",
     "fullSuiteTimeoutForecastRunsAverage": "run rata-rata",
     "fullSuiteTimeoutForecastMaximum": "maksimum",
     "fullSuiteTimeoutForecastSafetyMargin": "margin keamanan di atas maksimum",
     "fullSuiteTimeoutForecastMinimum": "20%, tetapi minimal 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "tidak ada riwayat durasi full-suite terbaru yang cocok; memakai timeout terkonfigurasi",
+    "fullSuiteTimeoutForecastConfiguredReason": "Tidak ada riwayat durasi pengujian tugas terbaru yang cocok; batas waktu terkonfigurasi digunakan",
     "fullSuiteTimeoutBlocker": "Timeout memblokir tugas",
     "fullSuiteTimeoutRetryCount": "Jumlah percobaan ulang timeout",
     "fullSuiteTimeoutMaxAttempts": "Percobaan timeout maksimum",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "File berubah",
     "qualityGateAnswers": "Jawaban aturan",
     "qualityGateTimelineEvents": "Peristiwa timeline"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Timeout pengujian tugas berulang dilaporkan sebagai peringatan dan tidak memblokir penyelesaian."
+        },
+        "false": {
+          "description": "Timeout pengujian tugas berulang memblokir penyelesaian tugas dan mengusulkan tugas perbaikan."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

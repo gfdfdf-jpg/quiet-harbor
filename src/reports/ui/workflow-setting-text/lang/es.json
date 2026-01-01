@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Comando compile-gate",
-    "description": "Comando que ejecuta compile-gate para validación de compilación, build y type-check. Si no está configurado en workflow-config, compile-gate falla en modo fail-closed hasta que se configure un comando específico del proyecto."
+    "description": "Comando que ejecuta compile-gate para validación de compilación, build y type-check. Si no está configurado en workflow-config, compile-gate falla en modo fail-closed hasta que se configure un comando específico del proyecto. Los cambios en la interfaz local usan la misma ruta auditada `garda workflow set` que los ajustes de pruebas de la tarea y requieren confirmación explícita."
   },
   "compile-gate-command-fallback": {
     "description": "No configurado en workflow-config; compile-gate falla en modo fail-closed hasta que se configure un comando específico del proyecto."
   },
   "full-suite-enabled": {
-    "label": "Validación completa obligatoria",
-    "description": "Determina si el comando de prueba completa configurado forma parte del ciclo de vida de la tarea.",
+    "label": "Validación obligatoria de las pruebas de la tarea",
+    "description": "Determina si el comando de pruebas de la tarea configurado forma parte del ciclo de vida de la tarea.",
     "options": {
       "true": {
         "label": "Activado",
-        "description": "El comando de suite completa configurado es obligatorio en el ciclo de vida de la tarea."
+        "description": "El comando de las pruebas de la tarea configurado es obligatorio en el ciclo de vida de la tarea."
       },
       "false": {
         "label": "Desactivado",
-        "description": "El gate de suite completa se omite salvo que otro camino del workflow lo requiera."
+        "description": "El gate de las pruebas de la tarea se omite salvo que otro camino del workflow lo requiera."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Comando de suite completa",
-    "description": "Comando que ejecuta el gate de suite completa cuando la validación completa obligatoria está activada."
+    "label": "Comando de las pruebas de la tarea",
+    "description": "Comando que ejecuta el gate de las pruebas de la tarea cuando la validación obligatoria de las pruebas de la tarea está activada."
   },
   "full-suite-timeout-ms": {
-    "label": "Tiempo de espera de suite completa",
-    "description": "Tiempo máximo de ejecución del comando de suite completa, en milisegundos."
+    "label": "Tiempo de espera de las pruebas de la tarea",
+    "description": "Tiempo máximo de ejecución del comando de las pruebas de la tarea, en milisegundos."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Tamaño del resumen exitoso",
-    "description": "Cuántas líneas de salida exitosa de la suite completa se conservan en las pruebas compactas de la tarea."
+    "description": "Cuántas líneas de salida exitosa de las pruebas de la tarea se conservan en las pruebas compactas de la tarea."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Tamaño del bloque de error",
-    "description": "Cuántas líneas fallidas de la suite completa se guardan por bloque de error compacto."
+    "description": "Cuántas líneas fallidas de las pruebas de la tarea se guardan por bloque de error compacto."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Fallos fuera del alcance de la tarea",
-    "description": "Qué hace el workflow cuando la suite completa detecta un fallo fuera del alcance de la tarea actual.",
+    "description": "Qué hace el workflow cuando las pruebas de la tarea detectan un fallo fuera del alcance de la tarea actual.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Auditar y bloquear",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Ubicación de la suite completa",
-    "description": "En qué punto del ciclo de vida de la tarea se ejecuta el gate obligatorio de suite completa.",
+    "label": "Ubicación de las pruebas de la tarea",
+    "description": "En qué punto del ciclo de vida de la tarea se ejecuta el gate obligatorio de las pruebas de la tarea.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Después de compilar, antes de reviews",
-        "description": "Ejecuta la suite completa tras una compilación exitosa y antes de iniciar los reviews."
+        "description": "Ejecuta las pruebas de la tarea tras una compilación exitosa y antes de iniciar los reviews."
       },
       "before_test_review": {
         "label": "Antes del review test",
-        "description": "Ejecuta la suite completa justo antes de que la review lane test necesite sus pruebas."
+        "description": "Ejecuta las pruebas de la tarea justo antes de que la review lane test necesite sus pruebas."
       },
       "before_completion": {
         "label": "Antes de completar",
-        "description": "Aplaza la suite completa hasta la ruta final de finalización."
+        "description": "Aplaza las pruebas de la tarea hasta la ruta final de finalización."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code primero para opcionales",
-        "description": "API, performance, infra y dependency esperan un PASS de code; test queda downstream de todos los reviews upstream requeridos."
+        "description": "El review de code se ejecuta primero; tras el PASS de code, todos los demás reviews especializados requeridos se ejecutan en paralelo; test queda downstream de todos los reviews upstream requeridos."
       },
       "strict_sequential": {
         "label": "Estrictamente secuencial",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Límite de reviews no-test fallidos",
-    "description": "Número máximo de intentos de review no-test fallidos antes de que reaccione el control."
+    "description": "Número máximo de intentos de review no-test fallidos antes de que reaccione el control. En los modos de review en paralelo (todos salvo strict_sequential) el límite efectivo es este valor × 1,5, redondeado hacia arriba."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Límite total de reviews no-test",
@@ -474,22 +474,22 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Bloqueador de tiempo agotado de full-suite",
-    "description": "Controla si los tiempos agotados repetidos de full-suite bloquean la tarea y proponen una tarea de reparación, o continúan como advertencia final.",
+    "label": "Bloqueador de tiempo agotado de las pruebas de la tarea",
+    "description": "Controla si los tiempos agotados repetidos de las pruebas de la tarea bloquean la tarea y proponen una tarea de reparación, o continúan como advertencia final.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Los tiempos agotados repetidos de full-suite bloquean la finalización y proponen una tarea de reparación."
+        "description": "Los tiempos agotados repetidos de las pruebas de la tarea bloquean la finalización y proponen una tarea de reparación."
       },
       "false": {
         "label": "false",
-        "description": "Los tiempos agotados repetidos de full-suite se informan como advertencia y no bloquean la finalización."
+        "description": "Los tiempos agotados repetidos de las pruebas de la tarea se informan como advertencia y no bloquean la finalización."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Reintentos por tiempo agotado de full-suite",
-    "description": "Cuántas veces se reintenta el comando full-suite después de un tiempo agotado antes de aplicar la política."
+    "label": "Reintentos por tiempo agotado de las pruebas de la tarea",
+    "description": "Cuántas veces se reintenta el comando de pruebas de la tarea después de un tiempo agotado antes de aplicar la política."
   },
   "optional-checks-enabled": {
     "label": "Comprobaciones de calidad opcionales",
@@ -497,11 +497,11 @@
     "options": {
       "true": {
         "label": "Activado",
-        "description": "Los agentes ejecutan las reglas consultivas configuradas antes de las puertas costosas."
+        "description": "Cuando se necesitan pruebas de la lista de comprobación, los agentes ejecutan las reglas consultivas de autoevaluación antes de la compilación, la revisión o las pruebas de la tarea."
       },
       "false": {
         "label": "Desactivado",
-        "description": "Se omite la puerta opcional de quality-checklist sin sustituir las puertas obligatorias de compilación, revisión o suite completa."
+        "description": "Se omite la puerta opcional de quality-checklist sin sustituir las puertas obligatorias de compilación, revisión o validación de pruebas de la tarea."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Desactivado",
         "description": "Cerrar automáticamente al aceptar todas las subtareas."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Desactivar la delegación de reviews",
+    "description": "Si está activado, las reviews obligatorias no se pueden delegar a agentes revisores y las compuertas de tarea y de review se detienen de forma segura en lugar de ejecutar reviews.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "La delegación de reviews está desactivada; las compuertas que necesitan una review se detienen."
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Las reviews obligatorias se delegan a agentes revisores."
       }
     }
   }

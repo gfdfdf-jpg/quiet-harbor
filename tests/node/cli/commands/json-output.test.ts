@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getLifecycleOperationLockPath } from '../../../../src/lifecycle/lock/lifecycle-lock';
 import { createRollbackSnapshot, writeRollbackRecords } from '../../../../src/lifecycle/common';
 
 import {
@@ -460,6 +461,49 @@ test('rollback --json emits valid JSON to stdout in dry-run mode', () => {
         assert.equal(parsed.dryRun, true);
         assert.ok('rollbackMode' in parsed);
         assert.ok('previewAffectedItems' in parsed);
+    } finally {
+        fixture.cleanup();
+    }
+});
+
+for (const args of [['rollback'], ['uninstall'], ['cleanup'], ['gc'], ['init'], ['install'], ['off'],
+    ['check-update', '--source-path', REPO_ROOT, '--trust-override', '--no-prompt'],
+    ['update', '--source-path', REPO_ROOT, '--trust-override', '--no-prompt']]) {
+    test(`${args[0]} --dry-run leaves every workspace file and directory untouched`, () => {
+        const fixture = createDeployedWorkspaceFixture();
+        try {
+            if (['init', 'install'].includes(args[0])) {
+                fs.cpSync(path.join(REPO_ROOT, 'template'), path.join(fixture.bundleRoot, 'template'), { recursive: true });
+                fs.mkdirSync(path.join(fixture.bundleRoot, 'live'));
+            }
+            // A directory timestamp reveals a lock that was created and removed again.
+            const snapshot = () => fs.readdirSync(fixture.workspaceRoot, { recursive: true, encoding: 'utf8' }).sort().map((entry) => {
+                const stat = fs.statSync(path.join(fixture.workspaceRoot, entry));
+                return `${entry} ${stat.size} ${stat.mtimeMs}`;
+            });
+            const before = new Set(snapshot());
+            const result = runCliJson([...args, '--target-root', fixture.workspaceRoot, '--dry-run']);
+            assert.equal(result.status, 0, formatCliJsonResult(result));
+            assert.deepEqual(snapshot().filter((entry) => !before.has(entry)), []);
+        } finally {
+            fixture.cleanup();
+        }
+    });
+}
+
+test('init --dry-run refuses to read a workspace that another operation is changing', () => {
+    const fixture = createDeployedWorkspaceFixture();
+    try {
+        fs.cpSync(path.join(REPO_ROOT, 'template'), path.join(fixture.bundleRoot, 'template'), { recursive: true });
+        fs.mkdirSync(path.join(fixture.bundleRoot, 'live'));
+        const lockPath = getLifecycleOperationLockPath(fixture.workspaceRoot);
+        fs.mkdirSync(lockPath);
+        fs.writeFileSync(path.join(lockPath, 'owner.json'), JSON.stringify({ lock_id: 'held', pid: process.pid,
+            hostname: os.hostname(), operation: 'update', acquired_at_utc: new Date().toISOString(), target_root: fixture.workspaceRoot }));
+        const result = runCliJson(['init', '--target-root', fixture.workspaceRoot, '--dry-run']);
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /Another lifecycle operation is already running/u);
+        assert.equal(fs.existsSync(lockPath), true);
     } finally {
         fixture.cleanup();
     }

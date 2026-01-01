@@ -34,7 +34,28 @@
       "type": "array",
       "items": { "$ref": "#/definitions/residual_risk" }
     },
-    "reviewer_notes": { "type": "array", "items": { "type": "string" } }
+    "reviewer_notes": { "type": "array", "items": { "type": "string" } },
+    "resolved_related_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "location"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*:F-[0-9]{3}:[a-f0-9]{64}$"
+          },
+          "location": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
   },
   "definitions": {
     "evidence": {
@@ -108,7 +129,7 @@
         "execution_sha256": {"type":"string","pattern":"^[a-f0-9]{64}$"},
         "output_sha256": {"type":"string","pattern":"^[a-f0-9]{64}$"},
         "outcome": {"type":"string","enum":["PASSED","FAILED","SKIPPED","UNRESOLVED"]},
-        "failure_kind": {"type":"string","enum":["ASSERTION","PROCESS","DEPENDENCY","UNKNOWN"]},
+        "failure_kind": {"type":"string","enum":["ASSERTION","TESTED_CODE_EXCEPTION","PROCESS","DEPENDENCY","UNKNOWN"]},
         "evidence_quote": {"type":"string","maxLength":4096},
         "reasoning": {"type":"string","minLength":1,"maxLength":8192}
       }
@@ -154,6 +175,7 @@
       "required": ["id", "title", "description", "evidence", "coverage_obligation_ids"],
       "properties": {
         "id": { "type": "string", "pattern": "^F-\\d{3}$" },
+        "minimum_fix_profile": { "type": "string", "enum": ["free", "fast", "balanced"] },
         "title": { "type": "string", "minLength": 1 },
         "description": { "type": "string", "minLength": 1 },
         "evidence": {

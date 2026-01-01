@@ -10,10 +10,12 @@ import { parseCanonicalActiveTaskQueue } from '../../core/task-md-table';
 import { parseTaskQueueEntriesFromContent, withTaskQueueReadSnapshot, type TaskQueueEntry } from '../../core/task-queue-read';
 import { readTaskQueueStatusToken } from '../../core/active-task-state';
 import { readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
-import { resolveTaskHistoryLedgerPath } from '../../gate-runtime/task-history-ledger';
-import { buildTaskAuditSummary, type TaskAuditSummaryResult } from '../../gates/task-audit/task-audit-summary';
+import { resolveTaskHistoryLedgerPath } from '../../gate-runtime/timeline/task-history-ledger-reader';
+import { parentAuditReads } from '../../gates/parent-audit/parent-audit-state';
+import { buildTaskAuditSummary } from '../../gates/task-audit/task-audit-summary-reader';
+import type { TaskAuditSummaryResult } from '../../gates/task-audit/task-audit-summary-types';
 import {
-    isLocalControlPlaneCommitPath, readPostDoneAuditedScopeFingerprint, resolveCommittableChangedFiles
+    isLocalControlPlaneCommitPath, readAuditedScopeFingerprint, resolveCommittableChangedFiles
 } from '../../gates/task-audit/task-audit-summary-drift';
 import {
     computeSnapshotFingerprint, createWorkspaceSnapshotRequest, type WorkspaceSnapshotRequest
@@ -32,7 +34,7 @@ const RESTART_EVENTS = new Set([
     'TASK_RESET', 'COHERENT_CYCLE_RESTARTED', 'REVIEW_CYCLE_RESTARTED'
 ]);
 
-export interface CompletedTaskEvidenceOptions {
+interface CompletedTaskEvidenceOptions {
     repoRoot: string;
     taskId: string;
     requireCommittedScope?: boolean;
@@ -61,55 +63,6 @@ interface CompletedEvidenceBatch {
     headSha: string | null;
     hashes: Map<string, string>;
     scopes: Array<{ audit: TaskAuditSummaryResult; scope: Record<string, unknown> }>;
-}
-
-interface CompletedEvidenceReadSnapshot {
-    repoRoot: string;
-    entries: Map<string, { options: CompletedTaskEvidenceOptions; proof: CompletedTaskEvidence }>;
-}
-
-let activeCompletedEvidenceReadSnapshot: CompletedEvidenceReadSnapshot | null = null;
-
-function copyCompletedEvidence(proof: CompletedTaskEvidence): CompletedTaskEvidence {
-    return { ...proof, reasons: [...proof.reasons] };
-}
-
-function assertCompletedEvidenceReadCurrent(snapshot: CompletedEvidenceReadSnapshot, repoRoot: string): void {
-    if (canonicalPath(fs.realpathSync.native(repoRoot)) !== snapshot.repoRoot) {
-        throw new Error('Completed evidence read snapshot repository route changed.');
-    }
-    for (const requireCommittedScope of [true, false]) {
-        const entries = [...snapshot.entries.values()].filter(entry =>
-            (entry.options.requireCommittedScope !== false) === requireCommittedScope);
-        const current = inspectCompletedTaskEvidenceBatch({ repoRoot, requireCommittedScope,
-            taskIds: entries.map(entry => entry.options.taskId) });
-        for (const entry of entries) {
-            if (JSON.stringify(current.get(entry.options.taskId)) !== JSON.stringify(entry.proof)) {
-                throw new Error('Completed evidence changed before read snapshot publication.');
-            }
-        }
-    }
-}
-
-/** Pure synchronous reads only. Full native proofs are reconstructed before the result can escape;
- * callers must keep effects outside this boundary and revalidate under their mutation locks. */
-export function withCompletedTaskEvidenceReadSnapshot<T>(repoRoot: string, read: () => T): T {
-    const resolvedRoot = path.resolve(repoRoot), root = canonicalPath(fs.realpathSync.native(resolvedRoot));
-    if (activeCompletedEvidenceReadSnapshot?.repoRoot === root) return read();
-    const previous = activeCompletedEvidenceReadSnapshot;
-    const snapshot: CompletedEvidenceReadSnapshot = { repoRoot: root, entries: new Map() };
-    let result: T;
-    try {
-        activeCompletedEvidenceReadSnapshot = snapshot;
-        result = read();
-        if (result && typeof (result as { then?: unknown }).then === 'function') {
-            throw new Error('Completed evidence read snapshots require a synchronous read.');
-        }
-    } finally {
-        activeCompletedEvidenceReadSnapshot = previous;
-    }
-    assertCompletedEvidenceReadCurrent(snapshot, resolvedRoot);
-    return result;
 }
 
 function canonicalPath(value: string): string {
@@ -265,7 +218,7 @@ function verifyAcceptedTaskScope(repoRoot: string, audit: TaskAuditSummaryResult
     }
     const expectedContent = scope.worktree_scope_content_sha256 === undefined
         ? scope.scope_content_sha256 : scope.worktree_scope_content_sha256;
-    const current = readPostDoneAuditedScopeFingerprint(repoRoot, audit.changed_files, scope);
+    const current = readAuditedScopeFingerprint(repoRoot, audit.changed_files, scope);
     if (typeof expectedContent !== 'string' || !HASH_PATTERN.test(expectedContent)
         || typeof scope.changed_files_sha256 !== 'string' || !HASH_PATTERN.test(scope.changed_files_sha256)
         || current.changed_files_sha256 !== scope.changed_files_sha256
@@ -292,7 +245,7 @@ function readTerminalQueueSnapshot(repoRoot: string): TerminalQueueSnapshot {
 function readAcceptedAudit(repoRoot: string, taskId: string, batch: CompletedEvidenceBatch): TaskAuditSummaryResult {
     const audit = buildTaskAuditSummary({
         repoRoot, taskId, taskQueueEntries: batch.queue.entries, workspaceSnapshotRequest: batch.workspace
-    });
+    }, parentAuditReads);
     if (audit.status !== 'PASS' || audit.integrity_status !== 'PASS'
         || audit.point_in_time_snapshot.status !== 'STABLE' || audit.final_closeout.status !== 'READY') {
         throw new Error(`Current native task audit does not accept closeout: ${audit.blockers.map(blocker => blocker.gate).join(', ') || audit.status}.`);
@@ -472,22 +425,4 @@ export function inspectCompletedTaskEvidenceBatch(options: {
         });
     }
     return results;
-}
-
-/** A read-only proof; removal must revalidate this binding under its mutation locks. */
-export function inspectCompletedTaskEvidence(options: CompletedTaskEvidenceOptions): CompletedTaskEvidence {
-    const snapshot = activeCompletedEvidenceReadSnapshot;
-    const fresh = () => inspectCompletedTaskEvidenceBatch({ ...options, taskIds: [options.taskId] }).get(options.taskId)!;
-    if (!snapshot) return fresh();
-    let root: string;
-    try { root = canonicalPath(fs.realpathSync.native(path.resolve(options.repoRoot))); }
-    catch { return fresh(); }
-    const key = JSON.stringify([options.taskId, options.requireCommittedScope !== false]);
-    if (snapshot?.repoRoot === root) {
-        const existing = snapshot.entries.get(key);
-        if (existing) return copyCompletedEvidence(existing.proof);
-    }
-    const proof = fresh();
-    if (snapshot?.repoRoot === root) snapshot.entries.set(key, { options: { ...options }, proof: copyCompletedEvidence(proof) });
-    return proof;
 }

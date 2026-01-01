@@ -5,6 +5,13 @@
     "nativeLabel": "Deutsch"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Systemstatus prüfen",
+    "systemStateCheckHelp": "Bei dieser Prüfung werden alle Aufgaben gelesen. Das kann eine Weile dauern.",
+    "systemStateCollecting": "Informationen werden gesammelt…",
+    "systemStateCheckingIntegrity": "Die Systemintegrität wird geprüft…",
+    "systemStateCheckError": "Der Systemstatus konnte nicht geprüft werden.",
+    "systemStateRetry": "Erneut versuchen",
+    "taskDetailLoadError": "Aufgabendetails konnten nicht geladen werden.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Arbeitsbereichsbericht wird geladen...",
     "tasksTab": "Aufgaben",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Mittel",
     "profileFindingLow": "Niedrig",
     "profileFindingResidualRisk": "Restrisiko",
+    "profileFindingFixTogether": "Bei einem blockierenden Befund alle Befunde dieser Prüfung zusammen beheben",
     "profileFollowUpTaskProfileTitle": "Profil für Folgeaufgaben",
     "profileFollowUpTaskProfileHelp": "Wählen Sie das Profil für erzeugte F-Aufgaben. Eine Stufe leichter verwendet streng → ausgewogen → schnell; schnell bleibt schnell. Benutzerdefinierte und reine Dokumentationsprofile erben sicher das übergeordnete Profil.",
     "profileFollowUpTaskProfileMode": "Auswahlmodus",
@@ -252,9 +260,13 @@
     "events": "Veranstaltungen",
     "gatePass": "Erfolgreiche Gates",
     "gateFail": "Fehlgeschlagene Gates",
-    "fullSuiteState": "Status der vollständigen Prüfung",
-    "fullSuiteDuration": "Dauer der vollständigen Prüfung",
-    "fullSuiteTitle": "Vollständige Validierung",
+    "fullSuiteState": "Status der Aufgabentests",
+    "fullSuiteDuration": "Dauer der Aufgabentests",
+    "fullSuiteTitle": "Aufgabentest-Validierung",
+    "fullSuiteTimelinePassed": "Die Aufgabentests waren erfolgreich.",
+    "fullSuiteTimelineFailed": "Die Aufgabentests sind fehlgeschlagen.",
+    "fullSuiteTimelineWarned": "Bei der Aufgabentest-Validierung wurde eine Warnung erfasst.",
+    "fullSuiteTimelineSkipped": "Die Aufgabentest-Validierung wurde übersprungen.",
     "fullSuiteCommand": "Befehl",
     "fullSuitePlacement": "Position",
     "fullSuiteFreshness": "Aktualität",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Behebung:",
     "taskCommandDiscard": "Ohne Ausführung schließen",
     "taskCommandDiscardDescription": "Schließt diese Aufgabe nach dem Löschen der Laufzeitartefakte über das geschützte Task-Reset-Gate als DONE. Falls nötig, bereitet die lokale UI geprüfte Task-Reset-Bereitschaft für diese bestätigte Aktion vor und stellt die vorher deaktivierte Einstellung wieder her.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Empfohlenes Timeout fuer den Full-Suite-Befehl:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Empfohlenes Zeitlimit für den Aufgabentest-Befehl:",
     "fullSuiteTimeoutForecastRecentRuns": "letzte",
     "fullSuiteTimeoutForecastRunsAverage": "Lauf/Laeufe, Durchschnitt",
     "fullSuiteTimeoutForecastMaximum": "Maximum",
     "fullSuiteTimeoutForecastSafetyMargin": "Sicherheitsaufschlag ueber Maximum",
     "fullSuiteTimeoutForecastMinimum": "20%, aber mindestens 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "keine aktuelle passende Full-Suite-Dauerhistorie; konfiguriertes Timeout wird verwendet",
+    "fullSuiteTimeoutForecastConfiguredReason": "Kein passender aktueller Verlauf zur Dauer der Aufgabentests; das konfigurierte Zeitlimit wird verwendet",
     "fullSuiteTimeoutBlocker": "Zeitüberschreitung blockiert Aufgabe",
     "fullSuiteTimeoutRetryCount": "Wiederholungen bei Zeitüberschreitung",
     "fullSuiteTimeoutMaxAttempts": "Maximale Timeout-Versuche",
@@ -424,6 +436,18 @@
     "repair-locks-cleanup-stale": {
       "label": "Veraltete Locks bereinigen",
       "description": "Entfernt nur Task-Event- und Review-Artifact-Locks, die Garda als veraltet einstuft."
+    }
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Wiederholte Aufgabentest-Zeitüberschreitungen werden als Warnung gemeldet und blockieren den Abschluss nicht."
+        },
+        "false": {
+          "description": "Wiederholte Aufgabentest-Zeitüberschreitungen blockieren den Abschluss und schlagen eine Reparaturaufgabe vor."
+        }
+      }
     }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {

@@ -10,8 +10,8 @@ import {
     resolveCompletedCloseoutDecisionRoute,
     resolveDelegatedReviewDecisionRoute,
     resolveFullSuiteDecisionRoute,
+    resolveFullSuiteRepairChildDecisionRoute,
     resolveOptionalSkillSelectionDecisionRoute,
-    resolvePendingOptionalSkillDecisionRoute,
     resolvePreGuardDecisionRoute,
     resolveStartupDecisionRoute,
     resolveTaskIdCaseMismatchDecisionRoute,
@@ -25,9 +25,10 @@ import {
 import type {
     ScopeBudgetGuardEvaluation
 } from '../../../../src/core/scope-budget-guard';
-import type {
-    NextStepReviewCycleBlock,
-    ReviewCycleGuardEvaluation
+import {
+    buildReviewCycleOperatorBlock,
+    type NextStepReviewCycleBlock,
+    type ReviewCycleGuardEvaluation
 } from '../../../../src/gates/next-step/next-step-review-cycle-guard';
 import type {
     SplitRequiredLatchResult
@@ -284,7 +285,7 @@ test('resolveScopeBudgetGuardDecisionRoute materializes a blocking latch and pre
     });
 
     assert.equal(decision.route?.status, 'BLOCKED');
-    assert.equal(decision.route?.nextGate, 'split-required-latch');
+    assert.equal(decision.route?.nextGate, 'task-status-sync');
     assert.match(decision.route?.reason || '', /status update failed/);
     assert.equal(decision.warnings.length, 1);
 });
@@ -353,6 +354,69 @@ test('resolveReviewCycleGuardDecisionRoute accepts one active continuation witho
     assert.equal(decision.route, null);
     assert.equal(decision.warnings.length, 1);
     assert.match(decision.warnings[0] || '', /one-shot continuation active/);
+});
+
+test('review-cycle auto-split does not split a child that an auto-split created again', () => {
+    const runtime = makeTempRuntime();
+    const parent = 'T-572';
+    const child = 'T-572-1';
+    const strictChild = 'T-573-1';
+    try {
+        fs.writeFileSync(path.join(runtime.repoRoot, 'TASK.md'), [
+            '# TASK.md', '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${parent} | DECOMPOSED | P1 | gates | Parent | agent | 2026-12-14 | strict | Parent notes. |`,
+            `| ${child} | IN_PROGRESS | P1 | gates | Child | agent | 2026-12-14 | strict | Parent: ${parent} (work package 1 of 2; contract sha256 0123456789ab). Root cause area: a. |`,
+            `| ${strictChild} | IN_PROGRESS | P1 | gates | Strict child | agent | 2026-12-14 | strict | Parent: T-573 (work package 1 of 2; contract sha256 0123456789ab). Root cause area: b. |`,
+            ''
+        ].join('\n'), 'utf8');
+        fs.writeFileSync(path.join(runtime.reviewsRoot, `${parent}-decomposition-children.json`), JSON.stringify({
+            task_id: parent, source: 'split-required-latch', child_task_ids: [child, `${parent}-2`]
+        }));
+        fs.writeFileSync(path.join(runtime.reviewsRoot, 'T-573-decomposition-children.json'), JSON.stringify({
+            task_id: 'T-573', source: 'strict-decomposition-decision', child_task_ids: [strictChild, 'T-573-2']
+        }));
+        const evaluation = makeReviewCycleEvaluation({
+            auto_split_enabled: true,
+            violations: [{ metric: 'failed_non_test_review_count', actual: 10, limit: 10 }],
+            counts_by_review_type: {},
+            attempt_diagnostics: {}
+        });
+        const blockFor = (taskId: string) => buildReviewCycleOperatorBlock(evaluation, null,
+            { cliPrefix: 'node bin/garda.js', taskId, ...runtime });
+
+        // A first-level task and a strict-decomposition child still auto-split.
+        assert.equal(blockFor(parent).auto_split_enabled, true);
+        assert.equal(blockFor(strictChild).auto_split_enabled, true);
+
+        const block = blockFor(child);
+        assert.equal(block.auto_split_enabled, false);
+        assert.equal(block.wait_for_operator, true);
+        assert.equal(block.operator_decision_required, true);
+        assert.match(block.reason, /no repeated auto-split: T-572-1 was itself created by the auto-split of T-572/u);
+        assert.ok(block.choices.includes('split_task') && block.choices.includes('mark_blocked'));
+
+        const decision = resolveReviewCycleGuardDecisionRoute({
+            evaluation,
+            getPendingRequiredReviewTypes: () => ['code'],
+            assessContinuation: () => ({ status: 'MISSING', reason: 'none', artifact_path: '', artifact_sha256: null,
+                artifact: null, remaining_total_non_test_review_attempts: 0, remaining_failed_non_test_reviews: 0 }) as never,
+            buildOperatorBlock: () => blockFor(child),
+            materializeLatch: noopCommand,
+            materializeAutoSplitPrompt: noopCommand,
+            buildContinuationCommand: () => 'continue',
+            buildSplitDecisionCommand: () => 'split',
+            formatArtifactPath: (artifactPath) => artifactPath,
+            presentArtifacts: [],
+            defaultMissingArtifacts: []
+        });
+        assert.equal(decision.route?.status, 'BLOCKED');
+        assert.equal(decision.route?.nextGate, 'review-cycle-attempt-guard');
+        assert.deepEqual(decision.route?.commands.map((command) => command.command), ['continue', 'split']);
+    } finally {
+        fs.rmSync(runtime.repoRoot, { recursive: true, force: true });
+    }
 });
 
 test('resolveReviewCycleGuardDecisionRoute does not read review evidence for a nonblocking guard', () => {
@@ -580,6 +644,35 @@ test('resolveValidationDecisionRoute preserves quality, baseline implementation,
     })?.nextGate, 'full-suite-validation');
 });
 
+test('returned sibling, no-op rebind and unchanged review failure precede lazy validation in that order', () => {
+    const fix = { status: 'BLOCKED' as const, nextGate: 'implementation', title: 'Fix', reason: 'Rejected', commands: [] };
+    const rebind = { ...fix, nextGate: 'record-no-op' };
+    const validation = { ...fix, nextGate: 'compile-gate' };
+    const unexpected = (): never => assert.fail('Validation read before review recovery');
+    const pending = {
+        auditedNoOpRebindRoute: rebind, unchangedScopeFixNowRoute: fix,
+        resolveDeclaredValidationRoute: unexpected, resolveChecklistFocusedRunRoute: unexpected,
+        resolveTestFirstExpectedFailureRoute: unexpected,
+        resolveQualityChecklistRoute: unexpected, resolveCompileGateRoute: unexpected,
+        resolveBaselineOnlyPreImplementationRoute: unexpected, resolveAuditedNoOpState: unexpected,
+        resolveFullSuiteValidationRoute: unexpected
+    };
+    assert.equal(resolveValidationDecisionRoute({
+        ...pending, returnedSibling: 'test', get lifecycleGateIds(): never { return unexpected(); }
+    }), null);
+    assert.equal(resolveValidationDecisionRoute({
+        ...pending, get lifecycleGateIds(): never { return unexpected(); }
+    }), rebind);
+    assert.equal(resolveValidationDecisionRoute({
+        ...pending, auditedNoOpRebindRoute: null, get lifecycleGateIds(): never { return unexpected(); }
+    }), fix);
+    assert.equal(resolveValidationDecisionRoute({
+        ...pending, auditedNoOpRebindRoute: null, unchangedScopeFixNowRoute: null,
+        resolveTestFirstExpectedFailureRoute: () => null,
+        resolveBaselineOnlyPreImplementationRoute: () => null, resolveDeclaredValidationRoute: () => validation
+    }), validation);
+});
+
 test('resolveValidationDecisionRoute does not evaluate lower-priority resolvers', () => {
     let lowerPriorityReads = 0;
     const route = resolveValidationDecisionRoute({
@@ -717,6 +810,47 @@ test('resolveTaskIdCaseMismatchDecisionRoute preserves terminal casing recovery 
     assert.equal(route.commands[0]?.command, 'node bin/garda.js next-step "T-1" --repo-root "."');
 });
 
+test('resolveFullSuiteRepairChildDecisionRoute reads the given events root and keeps preflight files lazy', () => {
+    const runtime = makeTempRuntime();
+    try {
+        const entry = { status: 'TODO', area: 'workflow/test', profile: 'strict' };
+        const options = {
+            ...runtime,
+            taskId: 'T-1-1',
+            cliPrefix: 'node bin/garda.js',
+            taskEntries: new Map([
+                ['T-1', { ...entry, taskId: 'T-1', title: 'Repair parent', notes: 'child tasks: `T-1-1`.' }],
+                ['T-1-1', { ...entry, taskId: 'T-1-1', title: 'Repair child', notes: '' }]
+            ]),
+            readPreflightChangedFiles: noopCommand
+        };
+        const customEventsRoot = path.join(runtime.repoRoot, 'custom-runtime', 'task-events');
+        fs.mkdirSync(customEventsRoot, { recursive: true });
+        fs.writeFileSync(path.join(customEventsRoot, 'T-1.jsonl'), JSON.stringify({
+            timestamp_utc: '2026-01-01T00:00:00.000Z',
+            task_id: 'T-1',
+            event_type: 'FULL_SUITE_VALIDATION_FAILED',
+            outcome: 'FAIL',
+            details: { timed_out: false }
+        }) + '\n', 'utf8');
+
+        assert.equal(resolveFullSuiteRepairChildDecisionRoute(options), null);
+
+        const route = resolveFullSuiteRepairChildDecisionRoute({ ...options, eventsRoot: customEventsRoot });
+        assert.ok(route);
+        assert.deepEqual(Object.keys(route).sort(), ['commands', 'nextGate', 'reason', 'status', 'title']);
+        assert.equal(route.status, 'BLOCKED');
+        assert.equal(route.nextGate, 'full-suite-repair-child-handoff');
+        assert.match(route.reason, /T-1 is missing despite durable timeout repair lifecycle evidence/);
+        assert.deepEqual(route.commands, [{
+            label: 'Continue repair parent handoff',
+            command: 'node bin/garda.js next-step "T-1" --repo-root "."'
+        }]);
+    } finally {
+        fs.rmSync(runtime.repoRoot, { recursive: true, force: true });
+    }
+});
+
 test('resolveStartupDecisionRoute preserves fresh task-mode startup command', () => {
     const route = resolveStartupDecisionRoute({
         enterTaskModePassed: false,
@@ -811,8 +945,6 @@ test('resolveCompletedCloseoutDecisionRoute preserves final audit materializatio
     const route = resolveCompletedCloseoutDecisionRoute({
         completionGatePassed: true,
         latestCompletionCurrent: true,
-        postDoneDriftBlocked: false,
-        postDoneDriftReason: '',
         finalReportContractReady: true,
         finalReportContractBlocker: '',
         finalReport: null,
@@ -968,10 +1100,23 @@ test('resolvePreGuardDecisionRoute preserves stale-cycle refresh ahead of later 
     assert.match(route.reason, /older than task-mode evidence/);
 });
 
-test('resolvePendingOptionalSkillDecisionRoute preserves activation command contract', () => {
-    const route = resolvePendingOptionalSkillDecisionRoute({
-        skillId: 'node-backend',
-        command: 'node bin/garda.js gate activate-optional-skill --skill-id "node-backend"'
+test('pre-guard preserves the pending skill activation command', () => {
+    const route = resolvePreGuardDecisionRoute({
+        preflightCycleReadiness: { ready: true, reason: '' },
+        preflightCycleRefreshCommand: '',
+        protectedControlPlane: {
+            touched: false, taskModeHasOrchestratorWork: false, selfGuardDeny: false,
+            selfGuardGuidance: '', maintenanceInspectionCommand: '', orchestratorWorkRestartCommand: ''
+        },
+        workspaceReadiness: { ready: true, reason: '' },
+        workspaceRefreshCommand: '',
+        coherentCycleReadiness: { ready: true, reason: '' },
+        navigatorCommand: '',
+        postPreflightRulePack: { ready: true, reason: '', stage: null, canBind: false, loadCommand: '', bindCommand: '' },
+        optionalSkillActivation: {
+            skillId: 'node-backend',
+            command: 'node bin/garda.js gate activate-optional-skill --skill-id "node-backend"'
+        }
     });
 
     assert.ok(route);
@@ -1008,7 +1153,7 @@ test('resolveFullSuiteDecisionRoute preserves after-compile full-suite routing',
 
     assert.ok(route);
     assert.equal(route.nextGate, 'full-suite-validation');
-    assert.equal(route.commands[0]?.label, 'Run full-suite validation');
+    assert.equal(route.commands[0]?.label, 'Run task test validation');
     assert.match(route.reason, /before launching independent reviewers/);
 });
 
@@ -1091,6 +1236,10 @@ test('resolveDelegatedReviewDecisionRoute preserves missing routing recovery bef
             recordDelegationStarted: {
                 label: 'Record delegated reviewer start',
                 command: 'node bin/garda.js gate record-reviewer-delegation-started --task-id "T-1"'
+            },
+            recordLaunchFailed: {
+                label: 'Record the failed launch',
+                command: 'node bin/garda.js gate record-reviewer-launch-failed --task-id "T-1"'
             },
             completeLaunch: {
                 label: 'Complete delegated reviewer launch metadata',

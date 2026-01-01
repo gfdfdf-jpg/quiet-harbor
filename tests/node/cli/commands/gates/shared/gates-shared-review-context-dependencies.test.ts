@@ -344,7 +344,7 @@ function attestReviewerInvocationForTest(options: {
 
 
 
-describe('cli/commands/gates', () => {
+describe('review context dependencies between reviews', () => {
     it('build-review-context blocks downstream test review until current-cycle code review is recorded', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-904b-sequenced-test-review';

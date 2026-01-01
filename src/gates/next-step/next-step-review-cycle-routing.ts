@@ -1,10 +1,10 @@
 import type {
     NextStepCommand,
-    NextStepStatus
+    NextStepRouteStatus
 } from './';
 
 export interface NextStepReviewCycleRoute {
-    status: NextStepStatus;
+    status: NextStepRouteStatus;
     nextGate: string;
     title: string;
     reason: string;

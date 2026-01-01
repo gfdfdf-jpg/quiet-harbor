@@ -12,8 +12,6 @@ export const KNOWN_REVIEW_TYPE_IDS = Object.freeze([
 
 export type KnownReviewTypeId = typeof KNOWN_REVIEW_TYPE_IDS[number];
 
-export const EXCLUDED_REVIEW_TYPE_SETTING_ID = 'review-cycle-excluded-review-types';
-
 const KNOWN_REVIEW_TYPE_LABELS: Readonly<Record<KnownReviewTypeId, string>> = Object.freeze({
     code: 'Code review',
     db: 'Database review',
@@ -34,8 +32,4 @@ export const EXCLUDED_REVIEW_TYPE_LEGACY_OPTION_DESCRIPTION =
 export function getKnownReviewTypeLabel(reviewType: string): string {
     const normalized = reviewType.trim().toLowerCase();
     return KNOWN_REVIEW_TYPE_LABELS[normalized as KnownReviewTypeId] || reviewType;
-}
-
-export function isKnownReviewTypeId(reviewType: string): reviewType is KnownReviewTypeId {
-    return (KNOWN_REVIEW_TYPE_IDS as readonly string[]).includes(reviewType.trim().toLowerCase());
 }

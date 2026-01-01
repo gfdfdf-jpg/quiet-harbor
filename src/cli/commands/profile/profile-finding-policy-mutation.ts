@@ -1,7 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatFileIdentitySync } from '../../../core/file-stat';
 
 import {
     parseOperatorConfirmationYes,
@@ -12,9 +11,7 @@ import { normalizePathValue } from '../cli-helpers';
 import {
     assertProfileBundleRootOwnership,
     assertProfileBundleRootOwnershipCurrent,
-    fsyncProfilesDirectoryBestEffort,
     getCompletedProfilesOperationResult,
-    profileFileIdentityMatches,
     readProfilesData,
     resolveProfilesPath,
     type ProfileBundleRootOwnership,
@@ -27,10 +24,24 @@ import {
     type ProfileFindingPolicyMutationRequest,
     type ProfileFindingPolicyPlan
 } from './profile-finding-policy';
+import {
+    appendAuditRecordDurably,
+    assertAuditRecordFits,
+    recoverPendingProfileFindingPolicyAudits,
+    resolveMutationAuditPath
+} from './profile-finding-policy-audit-journal';
+import {
+    buildProfileFindingPolicyPayload,
+    type ProfileFindingPolicyCommandPayload
+} from './profile-finding-policy-output';
 import type { ParsedOptionsRecord, ProfilesData } from './profile-types';
 
-const MAX_AUDIT_RECOVERY_BYTES = 256 * 1024;
-const MAX_AUDIT_RECORD_BYTES = 2 * 1024;
+export { recoverPendingProfileFindingPolicyAudits } from './profile-finding-policy-audit-journal';
+export {
+    formatProfileFindingPolicyCommandOutput,
+    type ProfileFindingPolicyCommandPayload
+} from './profile-finding-policy-output';
+
 const MAX_AUDIT_ERROR_CHARS = 256;
 
 interface ExpectedMutationHashes {
@@ -47,30 +58,6 @@ interface LockedPolicyMutationOptions {
     shippedData: ProfilesData | null;
     expectedHashes: ExpectedMutationHashes;
     activeTaskAudit: ReturnType<typeof resolveActiveTaskAudit>;
-}
-
-export interface ProfileFindingPolicyCommandPayload {
-    action: 'profile_policy';
-    mode: 'preview' | 'apply';
-    status: 'PREVIEW' | 'APPLIED' | 'NO_CHANGE';
-    operation: ProfileFindingPolicyPlan['operation'];
-    target_profile: string;
-    source_profile: string | null;
-    policy: ProfileFindingPolicyPlan['policy'];
-    policy_sha256: string;
-    plan_sha256: string;
-    before_policy_sha256: string;
-    before_config_sha256: string;
-    after_config_sha256: string;
-    changed: boolean;
-    migration: ProfileFindingPolicyPlan['migration'];
-    diagnostics: string[];
-    task_effect: {
-        scope: 'future_tasks_only';
-        active_task_snapshots_changed: false;
-    };
-    config_path: string;
-    audit_path: string | null;
 }
 
 function sha256Text(text: string): string {
@@ -135,210 +122,6 @@ function resolveActiveTaskAudit(ownership: ProfileBundleRootOwnership): {
     }
 }
 
-function resolveMutationAuditPath(bundleRoot: string): string {
-    return path.join(bundleRoot, 'runtime', 'profile-finding-policy-audit.jsonl');
-}
-
-function pathExistsWithoutFollowing(filePath: string): boolean {
-    try {
-        fs.lstatSync(filePath);
-        return true;
-    } catch (error: unknown) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw error;
-    }
-}
-
-function assertAuditDirectoryBoundary(
-    auditPath: string,
-    ownership?: ProfileBundleRootOwnership
-): void {
-    const auditDirectory = path.dirname(auditPath);
-    const bundleRoot = path.dirname(auditDirectory);
-    const bundleIdentity = fs.lstatSync(bundleRoot);
-    if (!bundleIdentity.isDirectory() || bundleIdentity.isSymbolicLink()) {
-        throw new Error('Profile policy bundle root must remain a real directory.');
-    }
-    const directoryIdentity = fs.lstatSync(auditDirectory);
-    if (!directoryIdentity.isDirectory() || directoryIdentity.isSymbolicLink()) {
-        throw new Error('Profile policy audit directory must be a real directory inside the bundle.');
-    }
-    if (ownership) {
-        if (path.resolve(bundleRoot) !== path.resolve(ownership.bundleRoot)) {
-            throw new Error('Profile policy audit path does not belong to the validated bundle.');
-        }
-        assertProfileBundleRootOwnershipCurrent(ownership);
-    }
-    const realBundleRoot = fs.realpathSync.native(bundleRoot);
-    const realAuditDirectory = fs.realpathSync.native(auditDirectory);
-    const expectedAuditDirectory = path.join(realBundleRoot, path.basename(auditDirectory));
-    if (path.resolve(realAuditDirectory) !== path.resolve(expectedAuditDirectory)) {
-        throw new Error('Profile policy audit directory resolves outside the bundle.');
-    }
-}
-
-function assertOpenedAuditIdentity(
-    auditPath: string,
-    fd: number,
-    ownership?: ProfileBundleRootOwnership
-): void {
-    const openedIdentity = fs.fstatSync(fd);
-    const pathIdentity = lstatFileIdentitySync(auditPath);
-    if (!openedIdentity.isFile() || !pathIdentity.isFile() || pathIdentity.isSymbolicLink()) {
-        throw new Error('Profile policy audit must be a regular file.');
-    }
-    if (openedIdentity.nlink !== 1 || pathIdentity.nlink !== 1) {
-        throw new Error('Profile policy audit must not have additional hard links.');
-    }
-    if (!profileFileIdentityMatches(openedIdentity, pathIdentity)) {
-        throw new Error('Profile policy audit path changed while it was opened.');
-    }
-    assertAuditDirectoryBoundary(auditPath, ownership);
-}
-
-function openAuditFileSecurely(
-    auditPath: string,
-    flags: number,
-    ownership?: ProfileBundleRootOwnership
-): number {
-    assertAuditDirectoryBoundary(auditPath, ownership);
-    const fd = fs.openSync(auditPath, flags | fs.constants.O_NOFOLLOW, 0o600);
-    try {
-        assertOpenedAuditIdentity(auditPath, fd, ownership);
-        return fd;
-    } catch (error: unknown) {
-        fs.closeSync(fd);
-        throw error;
-    }
-}
-
-function appendAuditRecordDurably(
-    auditPath: string,
-    record: Record<string, unknown>,
-    ownership?: ProfileBundleRootOwnership
-): void {
-    const auditDirectory = path.dirname(auditPath);
-    if (ownership) assertProfileBundleRootOwnershipCurrent(ownership);
-    const auditFileExisted = pathExistsWithoutFollowing(auditPath);
-    fs.mkdirSync(auditDirectory, { recursive: true });
-    const fd = openAuditFileSecurely(
-        auditPath,
-        fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT,
-        ownership
-    );
-    let persisted = false;
-    try {
-        const serializedRecord = `${JSON.stringify(record)}\n`;
-        assertAuditRecordFits(serializedRecord);
-        fs.writeFileSync(fd, serializedRecord, 'utf8');
-        fs.fsyncSync(fd);
-        persisted = true;
-    } finally {
-        fs.closeSync(fd);
-    }
-    if (persisted && !auditFileExisted) fsyncProfilesDirectoryBestEffort(auditDirectory);
-}
-
-function assertAuditRecordFits(serializedRecord: string): void {
-    if (Buffer.byteLength(serializedRecord, 'utf8') > MAX_AUDIT_RECORD_BYTES) {
-        throw new Error(`Profile policy audit record exceeds ${MAX_AUDIT_RECORD_BYTES} bytes.`);
-    }
-}
-
-function readRecoverableAuditRecords(
-    auditPath: string,
-    ownership?: ProfileBundleRootOwnership
-): Array<Record<string, unknown>> {
-    if (ownership) assertProfileBundleRootOwnershipCurrent(ownership);
-    if (!pathExistsWithoutFollowing(auditPath)) return [];
-    const fd = openAuditFileSecurely(auditPath, fs.constants.O_RDWR, ownership);
-    try {
-        const size = fs.fstatSync(fd).size;
-        const readStart = Math.max(0, size - MAX_AUDIT_RECOVERY_BYTES);
-        const tail = Buffer.alloc(size - readStart);
-        if (tail.length > 0) fs.readSync(fd, tail, 0, tail.length, readStart);
-
-        let windowOffset = 0;
-        if (readStart > 0) {
-            const firstLineEnd = tail.indexOf(0x0a);
-            if (firstLineEnd < 0) {
-                throw new Error(`Profile policy audit record exceeds ${MAX_AUDIT_RECOVERY_BYTES} recovery bytes.`);
-            }
-            windowOffset = firstLineEnd + 1;
-        }
-
-        const records: Array<Record<string, unknown>> = [];
-        let lineStart = windowOffset;
-        while (lineStart < tail.length) {
-            const lineEnd = tail.indexOf(0x0a, lineStart);
-            const terminalLine = lineEnd < 0;
-            const end = terminalLine ? tail.length : lineEnd;
-            const line = tail.subarray(lineStart, end).toString('utf8').trim();
-            if (line) {
-                try {
-                    records.push(JSON.parse(line) as Record<string, unknown>);
-                    if (terminalLine) {
-                        fs.writeSync(fd, '\n', size, 'utf8');
-                        fs.fsyncSync(fd);
-                    }
-                } catch (error: unknown) {
-                    if (!terminalLine) {
-                        throw new Error(`Profile policy audit contains invalid non-terminal JSON: ${getErrorMessage(error)}`);
-                    }
-                    fs.ftruncateSync(fd, readStart + lineStart);
-                    fs.fsyncSync(fd);
-                }
-            }
-            if (terminalLine) break;
-            lineStart = lineEnd + 1;
-        }
-        return records;
-    } finally {
-        fs.closeSync(fd);
-    }
-}
-
-function recoverPendingMutationAudits(
-    auditPath: string,
-    currentConfigSha256: string,
-    ownership?: ProfileBundleRootOwnership
-): void {
-    const latestByTransaction = new Map<string, Record<string, unknown>>();
-    for (const record of readRecoverableAuditRecords(auditPath, ownership)) {
-        if (record.event_source !== 'profile-finding-policy-mutation') continue;
-        const transactionId = String(record.transaction_id || '').trim();
-        if (transactionId) latestByTransaction.set(transactionId, record);
-    }
-    for (const [transactionId, record] of latestByTransaction.entries()) {
-        if (record.transaction_state !== 'PREPARED') continue;
-        const beforeSha256 = String(record.before_config_sha256 || '');
-        const afterSha256 = String(record.after_config_sha256 || '');
-        let transactionState: 'COMMITTED' | 'ABORTED';
-        if (currentConfigSha256 === afterSha256) {
-            transactionState = 'COMMITTED';
-        } else if (currentConfigSha256 === beforeSha256) {
-            transactionState = 'ABORTED';
-        } else {
-            throw new Error(`Cannot recover profile policy audit transaction '${transactionId}': config hash diverged.`);
-        }
-        appendAuditRecordDurably(auditPath, {
-            ...record,
-            timestamp_utc: new Date().toISOString(),
-            transaction_state: transactionState,
-            status: transactionState === 'COMMITTED' ? record.intended_status : 'ABORTED',
-            recovered: true
-        }, ownership);
-    }
-}
-
-export function recoverPendingProfileFindingPolicyAudits(
-    bundleRoot: string,
-    currentData: ProfilesData,
-    ownership?: ProfileBundleRootOwnership
-): void {
-    recoverPendingMutationAudits(resolveMutationAuditPath(bundleRoot), hashProfilesData(currentData), ownership);
-}
-
 function buildMutationAuditRecord(
     configPath: string,
     plan: ProfileFindingPolicyPlan,
@@ -371,47 +154,13 @@ function buildMutationAuditRecord(
     };
 }
 
-function buildPayload(
-    plan: ProfileFindingPolicyPlan,
-    mode: 'preview' | 'apply',
-    status: ProfileFindingPolicyCommandPayload['status'],
-    configPath: string,
-    auditPath: string | null
-): ProfileFindingPolicyCommandPayload {
-    const migration = mode === 'apply'
-        ? {
-            required: false,
-            reason: 'Persisted review_finding_policy is current.',
-            target_policy_id: plan.policy.policy_id
-        }
-        : plan.migration;
-    return {
-        action: 'profile_policy',
-        mode,
-        status,
-        operation: plan.operation,
-        target_profile: plan.target_profile,
-        source_profile: plan.source_profile,
-        policy: plan.policy,
-        policy_sha256: plan.policy_sha256,
-        plan_sha256: plan.plan_sha256,
-        before_policy_sha256: plan.before_policy_sha256,
-        before_config_sha256: plan.before_config_sha256,
-        after_config_sha256: plan.after_config_sha256,
-        changed: plan.changed,
-        migration,
-        diagnostics: plan.diagnostics,
-        task_effect: {
-            scope: 'future_tasks_only',
-            active_task_snapshots_changed: false
-        },
-        config_path: normalizePathValue(configPath).replace(/\\/gu, '/'),
-        audit_path: auditPath
-    };
-}
-
 function requestFromOptions(targetProfile: string, options: ParsedOptionsRecord): ProfileFindingPolicyMutationRequest {
+    const together = options.fixAllOnBlocking;
+    if (together !== undefined && together !== 'true' && together !== 'false') {
+        throw new Error('--fix-all-on-blocking must be true or false.');
+    }
     return {
+        fixAllOnBlocking: together === undefined ? undefined : together === 'true',
         targetProfile,
         preset: typeof options.preset === 'string' ? options.preset : undefined,
         copyFrom: typeof options.copyFrom === 'string' ? options.copyFrom : undefined,
@@ -622,7 +371,7 @@ function runLockedPolicyMutation(options: LockedPolicyMutationOptions): ProfileF
                 plan,
                 activeTaskAudit: options.activeTaskAudit
             });
-            return buildPayload(plan, 'apply', result.status, options.configPath, result.auditPath);
+            return buildProfileFindingPolicyPayload(plan, 'apply', result.status, options.configPath, result.auditPath);
         }, options.ownership);
     } catch (error: unknown) {
         const completed = getCompletedProfilesOperationResult<ProfileFindingPolicyCommandPayload>(error);
@@ -653,7 +402,7 @@ export function runProfileFindingPolicyCommand(options: {
     const shippedData = request.reset ? readShippedProfiles(ownedRoots.bundleRoot, ownedRoots) : null;
     const plan = buildProfileFindingPolicyPlan(readProfilesData(configPath, ownedRoots), request, shippedData);
     if (options.mode === 'preview') {
-        return buildPayload(plan, 'preview', 'PREVIEW', configPath, null);
+        return buildProfileFindingPolicyPayload(plan, 'preview', 'PREVIEW', configPath, null);
     }
     if (plan.operation === 'inspect') {
         throw new Error('profile policy apply requires --preset, --copy-from, --reset, or a legacy profile migration.');
@@ -668,33 +417,4 @@ export function runProfileFindingPolicyCommand(options: {
         expectedHashes: readExpectedMutationHashes(options.parsedOptions),
         activeTaskAudit: resolveActiveTaskAudit(ownedRoots)
     });
-}
-
-export function formatProfileFindingPolicyCommandOutput(
-    payload: ProfileFindingPolicyCommandPayload,
-    jsonMode: boolean
-): string {
-    if (jsonMode) {
-        return JSON.stringify(payload, null, 2);
-    }
-    return [
-        'GARDA_PROFILE_POLICY',
-        `Mode: ${payload.mode}`,
-        `Status: ${payload.status}`,
-        `Operation: ${payload.operation}`,
-        `TargetProfile: ${payload.target_profile}`,
-        `SourceProfile: ${payload.source_profile || 'none'}`,
-        `PolicyId: ${payload.policy.policy_id}`,
-        `PolicySha256: ${payload.policy_sha256}`,
-        `PlanSha256: ${payload.plan_sha256}`,
-        `BeforeConfigSha256: ${payload.before_config_sha256}`,
-        `AfterConfigSha256: ${payload.after_config_sha256}`,
-        `Changed: ${payload.changed}`,
-        `MigrationRequired: ${payload.migration.required}`,
-        `MigrationReason: ${payload.migration.reason || 'none'}`,
-        `Diagnostics: ${payload.diagnostics.length > 0 ? payload.diagnostics.join(' | ') : 'none'}`,
-        'TaskEffect: future_tasks_only; active_task_snapshots_changed=false',
-        `ConfigPath: ${payload.config_path}`,
-        `AuditPath: ${payload.audit_path || 'none'}`
-    ].join('\n');
 }

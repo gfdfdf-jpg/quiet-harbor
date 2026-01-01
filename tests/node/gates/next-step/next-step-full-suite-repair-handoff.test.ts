@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { startProjectPeer } from './project-workspace-peer';
+import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
 import { parseTaskMdTableRow, replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
 
 import {
@@ -102,7 +104,7 @@ describe('next-step full-suite repair child handoff', () => {
 
         const result = resolveNextStep({ taskId: childTaskId, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'full-suite-repair-child-handoff');
         assert.match(result.reason, /materialization artifact is missing/);
         assert.ok(result.commands[0].command.includes(`next-step "${TASK_ID}"`));
@@ -198,7 +200,7 @@ describe('next-step full-suite repair child handoff', () => {
         assert.match(result.reason, /no longer matches durable timeout repair lifecycle evidence/);
     });
 
-    it('blocks direct child startup when the current repair artifact did not time out', () => {
+    it('requires parent materialization before task-owned failure repair child startup', () => {
         const repoRoot = makeTempRepo();
         const { fullSuitePath } = seedExhaustedTimeout(repoRoot);
         const childTaskIds = [`${TASK_ID}-F1`, `${TASK_ID}-F2`];
@@ -210,7 +212,7 @@ describe('next-step full-suite repair child handoff', () => {
         const result = resolveNextStep({ taskId: childTaskIds[0], repoRoot });
 
         assert.equal(result.next_gate, 'full-suite-repair-child-handoff');
-        assert.match(result.reason, /no longer matches durable timeout repair lifecycle evidence/);
+        assert.match(result.reason, /authenticated one-or-more-child repair handoff is not current.*materialization artifact is missing/);
     });
 
     it('uses the active reviews root for repair child handoff discovery', () => {
@@ -252,6 +254,20 @@ describe('next-step full-suite repair child handoff', () => {
             parseTaskMdTableRow(line)[0]?.trimmed === childTaskId ? replaceTaskMdTableCell(line, 1, ' DONE ')! : line).join('\n'));
         const completed = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.equal(completed.next_gate, 'restore-full-suite-repair-wip', completed.reason);
+
+        initGitRepo(repoRoot, { gitignoreContent: 'TASK.md\ngarda-agent-orchestrator/\n' });
+        const file = startProjectPeer(repoRoot);
+        const next = () => resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(next().next_gate, 'restore-full-suite-repair-wip');
+        assert.equal(runGitFixtureCommand(repoRoot, ['add', '--', file]).status, 0);
+        const wait = next();
+        assert.equal(wait.next_gate, 'await-project-workspace', wait.reason);
+        assert.match(wait.reason, /T-820.*separate\.ts/u);
+        assert.deepEqual(wait.commands, []);
+        assert.equal(runGitFixtureCommand(repoRoot, ['commit', '-m', 'Accept separate file']).status, 0);
+        assert.equal(next().next_gate, 'restore-full-suite-repair-wip');
+        fs.appendFileSync(path.join(repoRoot, file), '// pending unstaged work\n');
+        assert.equal(next().next_gate, 'await-project-workspace');
     });
 
     it('allows child task startup only after the multi-child handoff is materialized', () => {

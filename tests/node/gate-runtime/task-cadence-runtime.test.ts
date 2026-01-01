@@ -145,7 +145,7 @@ test('forged rehashed cadence bits and old head certificates cannot bypass legac
     assert.equal(f.read(), null, 'The generic append must never bootstrap an invalid present admission');
 });
 
-test('A1 rejects a consumed head replacement after the cadence decision', t => {
+test('replacing the cadence head file after it was used is detected', t => {
     const f = fixture(t); f.append('REVIEW_RECORDED', f.details());
     assert.throws(() => withInvocationReadObservation(() => {
         assert.ok(readTaskTimelineCadenceWindow(f.timeline, f.taskId));

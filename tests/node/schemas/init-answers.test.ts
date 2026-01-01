@@ -3,14 +3,11 @@ import assert from 'node:assert/strict';
 
 import {
     getCanonicalEntrypointForSource,
+    persistedInitAnswers,
     serializeInitAnswers,
     validateInitAnswers
 } from '../../../src/schemas/init-answers';
 
-import {
-    initAnswersSchema,
-    validateAgainstSchema
-} from '../../../src/schemas/config-schemas';
 import {
     SOURCE_OF_TRUTH_VALUES
 } from '../../../src/core/constants';
@@ -83,34 +80,8 @@ test('validateInitAnswers rejects unsupported source-of-truth values', () => {
     );
 });
 
-
-test('initAnswersSchema has standard JSON Schema draft-07 metadata', () => {
-    assert.equal(initAnswersSchema.$schema, 'http://json-schema.org/draft-07/schema#');
-    assert.equal(initAnswersSchema.$id, 'garda-agent-orchestrator/init-answers.schema.json');
-    assert.equal(initAnswersSchema.title, 'Init Answers');
-    assert.equal(initAnswersSchema.type, 'object');
-    assert.ok((initAnswersSchema.description as string).length > 0);
-});
-
-test('initAnswersSchema declares all required properties', () => {
-    const required = initAnswersSchema.required as string[];
-    for (const key of [
-        'AssistantLanguage', 'AssistantBrevity', 'SourceOfTruth',
-        'EnforceNoAutoCommit', 'ClaudeOrchestratorFullAccess', 'TokenEconomyEnabled',
-        'CollectedVia'
-    ]) {
-        assert.ok(required.includes(key), `${key} should be required`);
-    }
-    assert.ok(!required.includes('ActiveAgentFiles'), 'ActiveAgentFiles should be optional');
-});
-
-test('initAnswersSchema disallows additional properties', () => {
-    assert.equal(initAnswersSchema.additionalProperties, false);
-});
-
-
-test('serialized init-answers validates against initAnswersSchema', () => {
-    const serialized = serializeInitAnswers({
+test('persisted init answers validate again and keep the same meaning', () => {
+    const answers = {
         AssistantLanguage: 'English',
         AssistantBrevity: 'concise',
         SourceOfTruth: 'Codex',
@@ -119,218 +90,44 @@ test('serialized init-answers validates against initAnswersSchema', () => {
         TokenEconomyEnabled: true,
         CollectedVia: 'AGENT_INIT_PROMPT.md',
         ActiveAgentFiles: 'AGENTS.md, CLAUDE.md'
-    });
+    };
+    const serialized = serializeInitAnswers(answers);
+    assert.deepEqual(serializeInitAnswers(serialized), serialized);
 
-    const result = validateAgainstSchema(serialized, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, true, `Unexpected errors: ${JSON.stringify(result.errors)}`);
+    const shared = persistedInitAnswers({ ...serialized, ActiveAgentFiles: 'AGENTS.md' });
+    assert.equal('SourceOfTruth' in shared, false);
+    assert.equal(validateInitAnswers(shared).ClaudeOrchestratorFullAccess, false);
+
+    const withoutFiles = serializeInitAnswers({ ...answers, ActiveAgentFiles: undefined });
+    assert.equal('ActiveAgentFiles' in withoutFiles, false);
+    assert.deepEqual(serializeInitAnswers(withoutFiles), withoutFiles);
 });
 
-test('serialized init-answers without ActiveAgentFiles validates against initAnswersSchema', () => {
-    const serialized = serializeInitAnswers({
+test('validateInitAnswers accepts every SourceOfTruth value and rejects invalid fields', () => {
+    const answers = {
         AssistantLanguage: 'English',
-        AssistantBrevity: 'detailed',
-        SourceOfTruth: 'GitHubCopilot',
-        EnforceNoAutoCommit: false,
-        ClaudeOrchestratorFullAccess: true,
-        TokenEconomyEnabled: false,
-        CollectedVia: 'CLI_INTERACTIVE'
-    });
-
-    const result = validateAgainstSchema(serialized, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, true, `Unexpected errors: ${JSON.stringify(result.errors)}`);
-});
-
-test('all SourceOfTruth enum values pass schema validation', () => {
+        AssistantBrevity: 'concise',
+        SourceOfTruth: 'Claude',
+        EnforceNoAutoCommit: 'true',
+        ClaudeOrchestratorFullAccess: 'false',
+        TokenEconomyEnabled: 'true',
+        CollectedVia: 'AGENT_INIT_PROMPT.md'
+    };
     for (const source of SOURCE_OF_TRUTH_VALUES) {
-        const doc = {
-            AssistantLanguage: 'English',
-            AssistantBrevity: 'concise',
-            SourceOfTruth: source,
-            EnforceNoAutoCommit: 'true',
-            ClaudeOrchestratorFullAccess: 'false',
-            TokenEconomyEnabled: 'true',
-            CollectedVia: 'AGENT_INIT_PROMPT.md'
-        };
-        const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-        assert.equal(result.valid, true, `SourceOfTruth '${source}' should be valid: ${JSON.stringify(result.errors)}`);
+        assert.equal(validateInitAnswers({ ...answers, SourceOfTruth: source }).SourceOfTruth, source);
     }
-});
-
-
-test('initAnswersSchema rejects missing required properties', () => {
-    const result = validateAgainstSchema({}, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.length >= 7);
-});
-
-test('initAnswersSchema rejects invalid SourceOfTruth enum value', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Unknown',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('SourceOfTruth')));
-});
-
-test('initAnswersSchema rejects invalid AssistantBrevity enum value', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'verbose',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('AssistantBrevity')));
-});
-
-test('initAnswersSchema rejects additional properties', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md',
-        UnknownField: 'surprise'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.message.includes("Additional property 'UnknownField'")));
-});
-
-test('initAnswersSchema rejects invalid CollectedVia enum value', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'UNKNOWN'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('CollectedVia')));
-});
-
-test('initAnswersSchema rejects invalid boolean-like string', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'yes',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('EnforceNoAutoCommit')));
-});
-
-test('initAnswersSchema rejects invalid ClaudeOrchestratorFullAccess value', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'maybe',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('ClaudeOrchestratorFullAccess')));
-});
-
-test('initAnswersSchema rejects invalid TokenEconomyEnabled value', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'on',
-        CollectedVia: 'AGENT_INIT_PROMPT.md'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('TokenEconomyEnabled')));
-});
-
-test('initAnswersSchema rejects empty AssistantLanguage', () => {
-    const doc = {
-        AssistantLanguage: '',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md'
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('AssistantLanguage')));
-});
-
-test('initAnswersSchema rejects non-string ActiveAgentFiles', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md',
-        ActiveAgentFiles: 42
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('ActiveAgentFiles')));
-});
-
-test('initAnswersSchema rejects empty-string ActiveAgentFiles', () => {
-    const doc = {
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Claude',
-        EnforceNoAutoCommit: 'true',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'AGENT_INIT_PROMPT.md',
-        ActiveAgentFiles: ''
-    };
-    const result = validateAgainstSchema(doc, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((e) => e.path.includes('ActiveAgentFiles')));
-});
-
-test('live runtime init-answers.json validates against initAnswersSchema when present', () => {
-    const fs = require('node:fs');
-    const path = require('node:path');
-
-    let repoRoot = process.cwd();
-    if (!fs.existsSync(path.join(repoRoot, 'package.json'))) {
-        repoRoot = path.resolve(__dirname, '..', '..', '..');
+    for (const [field, value] of [
+        ['AssistantLanguage', ''],
+        ['AssistantLanguage', undefined],
+        ['AssistantBrevity', 'verbose'],
+        ['AssistantBrevity', undefined],
+        ['EnforceNoAutoCommit', 'maybe'],
+        ['EnforceNoAutoCommit', undefined],
+        ['ClaudeOrchestratorFullAccess', 'maybe'],
+        ['TokenEconomyEnabled', 'maybe'],
+        ['CollectedVia', 'UNKNOWN'],
+        ['ActiveAgentFiles', 42]
+    ] as const) {
+        assert.throws(() => validateInitAnswers({ ...answers, [field]: value }), new RegExp(field, 'u'), field);
     }
-
-    const liveAnswersPath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json');
-    if (!fs.existsSync(liveAnswersPath)) {
-        return;
-    }
-
-    const raw = JSON.parse(fs.readFileSync(liveAnswersPath, 'utf8'));
-    const result = validateAgainstSchema(raw, initAnswersSchema as Record<string, unknown>);
-    assert.equal(result.valid, true, `Live init-answers.json failed schema: ${JSON.stringify(result.errors)}`);
 });

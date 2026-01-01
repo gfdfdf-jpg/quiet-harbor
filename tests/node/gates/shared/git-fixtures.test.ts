@@ -60,6 +60,40 @@ describe('gates/git-fixtures', () => {
         assert.match(status, /^ M src\/app\.ts/u);
     });
 
+    it('keeps a fixture repo separate from an outer repo named by inherited Git environment', () => {
+        const outerRoot = makeTempRepo();
+        initGitRepo(outerRoot);
+        const outerGitDir = path.join(outerRoot, '.git');
+        const outerConfig = fs.readFileSync(path.join(outerGitDir, 'config'), 'utf8');
+        const outerHead = runGitFixtureCommand(outerRoot, ['rev-parse', 'HEAD']).stdout.trim();
+        const inherited = {
+            GIT_DIR: outerGitDir,
+            GIT_WORK_TREE: outerRoot,
+            GIT_INDEX_FILE: path.join(outerGitDir, 'index'),
+            GIT_COMMON_DIR: outerGitDir,
+            GIT_OBJECT_DIRECTORY: path.join(outerGitDir, 'objects'),
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(outerGitDir, 'objects')
+        };
+        const previous = Object.fromEntries(Object.keys(inherited).map((name) => [name, process.env[name]]));
+        const fixtureRoot = makeTempRepo();
+        try {
+            Object.assign(process.env, inherited);
+            initGitRepo(fixtureRoot);
+        } finally {
+            for (const [name, value] of Object.entries(previous)) {
+                if (value === undefined) delete process.env[name];
+                else process.env[name] = value;
+            }
+        }
+
+        assert.equal(fs.readFileSync(path.join(outerGitDir, 'config'), 'utf8'), outerConfig);
+        assert.equal(runGitFixtureCommand(outerRoot, ['rev-parse', 'HEAD']).stdout.trim(), outerHead);
+        assert.equal(runGitFixtureCommand(outerRoot, ['rev-list', '--count', 'HEAD']).stdout.trim(), '1');
+        assert.match(fs.readFileSync(path.join(fixtureRoot, '.git', 'config'), 'utf8'), /bare = false/u);
+        assert.equal(runGitFixtureCommand(fixtureRoot, ['rev-list', '--count', 'HEAD']).stdout.trim(), '1');
+        assert.equal(runGitFixtureCommand(fixtureRoot, ['status', '--porcelain']).stdout.trim(), '');
+    });
+
     it('retries transient Windows git init config failures', () => {
         const repoRoot = makeTempRepo();
         let calls = 0;

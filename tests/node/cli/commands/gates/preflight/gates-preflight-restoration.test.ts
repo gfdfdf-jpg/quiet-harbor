@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { splitCommandLine } from '../../../../../../src/core/command-line';
 import { runClassifyChangeCommand } from '../../../../../../src/cli/commands/gates';
+import { runClassifyChangeWithRulePackRebind } from '../../../../../../src/cli/commands/gate-flows/compile/classify-change-rule-pack-rebind';
 import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
 import { resolveNextStep } from '../../../../../../src/gates/next-step';
 import { preflightSnapshotPath, readLostPreflightSnapshot } from '../../../../../../src/gates/preflight/preflight-restoration';
@@ -109,6 +110,33 @@ test('a changed tree, changed classification or unauthenticated snapshot does no
     }
 });
 
+test('after a recorded review the standalone gate returns the lost preflight and leaves a later change to the review restart', () => {
+    for (const mutation of ['review recorded', 'gate passed', 'no review', 'snapshot', 'restart', 'override']) {
+        const f = fixture();
+        try {
+            const original = fs.readFileSync(f.preflightPath, 'utf8');
+            if (mutation !== 'no review') {
+                appendTaskEvent(getOrchestratorRoot(f.repoRoot), f.taskId,
+                    mutation === 'gate passed' ? 'REVIEW_GATE_PASSED' : 'REVIEW_RECORDED', 'PASS', 'Reviewed.', {});
+            }
+            fs.unlinkSync(f.preflightPath);
+            fs.appendFileSync(path.join(f.repoRoot, 'src/app.ts'), '// changed after the reviews\n');
+            if (mutation === 'snapshot') fs.writeFileSync(preflightSnapshotPath(f.preflightPath), '{tampered');
+            if (mutation === 'restart') runClassifyChangeCommand(f.options);
+            else runClassifyChangeWithRulePackRebind(mutation === 'override' ? { ...f.options, forceAllDomainReviews: true } : f.options);
+            const events = readTaskTimelineEvents(f.repoRoot, f.taskId).map(event => event.event_type);
+            const restored = ['review recorded', 'gate passed'].includes(mutation);
+            assert.equal(fs.readFileSync(f.preflightPath, 'utf8') === original, restored, mutation);
+            assert.equal(events.filter(type => type === 'PREFLIGHT_EVIDENCE_RESTORED').length, Number(restored), mutation);
+            assert.equal(events.filter(type => type === 'PREFLIGHT_CLASSIFIED').length, restored ? 1 : 2, mutation);
+            if (restored) {
+                runClassifyChangeWithRulePackRebind(f.options);
+                assert.notEqual(fs.readFileSync(f.preflightPath, 'utf8'), original, 'A present preflight is classified as before');
+            }
+        } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+    }
+});
+
 test('next-step refreshes a parseable stale preflight whose scope still matches', () => {
     const f = fixture();
     try {
@@ -159,4 +187,34 @@ test('an older classification can reconstruct exact preflight bytes from an auth
             else assert.notEqual(fs.readFileSync(f.preflightPath, 'utf8'), original);
         } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
     }
+});
+
+test('a lost preflight rebuilt from the compile record keeps its classified task intent, not the task title', () => {
+    const intent = 'Preserve the classified wording across a compile reconstruction';
+    const f = fixture(intent);
+    try {
+        const original = fs.readFileSync(f.preflightPath, 'utf8');
+        const payload = JSON.parse(original) as Record<string, unknown>;
+        const classified = [...readTaskTimelineEvents(f.repoRoot, f.taskId)].reverse().find(event => event.event_type === 'PREFLIGHT_CLASSIFIED');
+        assert.ok(classified);
+        const legacyDetails = { ...(classified.details as Record<string, unknown>) };
+        delete legacyDetails.output_sha256;
+        appendTaskEvent(getOrchestratorRoot(f.repoRoot), f.taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', 'legacy classification', legacyDetails);
+        appendTaskEvent(getOrchestratorRoot(f.repoRoot), f.taskId, 'COMPILE_GATE_PASSED', 'PASS', 'legacy compile', {
+            preflight_path: f.preflightPath.replace(/\\/gu, '/'),
+            preflight_hash_sha256: createHash('sha256').update(original).digest('hex'),
+            preflight_detection_source: payload.detection_source,
+            scope_authorized_files: payload.authorized_files,
+            scope_changed_files: payload.changed_files
+        });
+        fs.unlinkSync(preflightSnapshotPath(f.preflightPath));
+        fs.unlinkSync(f.preflightPath);
+        const candidate = readLostPreflightSnapshot(f.repoRoot, f.taskId, f.preflightPath);
+        assert.ok(candidate);
+        assert.equal(candidate.text, null, 'the retained snapshot is gone; only the compile binding authenticates the bytes');
+        const route = resolveNextStep({ repoRoot: f.repoRoot, taskId: f.taskId });
+        assert.equal(route.next_gate, 'classify-change', route.reason);
+        const argv = splitCommandLine(route.commands[0].command);
+        assert.equal(argv[argv.indexOf('--task-intent') + 1], intent, route.commands[0].command);
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });

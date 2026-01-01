@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { handleTask } from '../../../../src/cli/commands/task-command';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { DEFAULT_BUNDLE_NAME } from '../../../../src/core/constants';
+import { parseCanonicalActiveTaskQueue } from '../../../../src/core/task-md-table';
 
 const PACKAGE_JSON = { name: 'garda-agent-orchestrator-test', version: '0.0.0-test' };
 
@@ -67,6 +68,52 @@ test('handleTask routes task stats to per-task stats without aggregate mode', as
     assert.ok(text.includes('Task: T-100'));
     assert.ok(text.includes('Events: 1'));
     assert.ok(!text.includes('GARDA_STATS'));
+});
+
+test('task show prints only the exact row and task archive moves only a DONE row', async () => {
+    const root = makeTmpDir();
+    const queue = path.join(root, 'TASK.md');
+    const archive = path.join(root, 'TASK-ARCHIVE.md');
+    const finished = '| T-006-F1 | 🟩 DONE | P2 | docs | Follow-up | | | balanced | Keep \\| escaped pipe |';
+    const active = '| T-006-6-1 | TODO | P2 | docs | Nested child | | | balanced | Child of T-006-6 |';
+    const head = '## Active Queue\n\n| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n|---|---|---|---|---|---|---|---|---|';
+    fs.writeFileSync(queue, [head, active, finished, '', '## Task Candidates', '| CAND-1 | example |', ''].join('\n'));
+    const args = ['--repo-root', root];
+    try {
+        assert.equal(await captureOutput(() => handleTask(['T-006-6-1', 'show', ...args], PACKAGE_JSON)), active);
+        assert.equal(await captureOutput(() => handleTask(['T-006-F1', 'show', ...args], PACKAGE_JSON)), finished);
+        await assert.rejects(() => handleTask(['T-006-6-1', 'archive', ...args], PACKAGE_JSON), /Only a DONE/);
+        assert.equal(fs.existsSync(archive), false);
+        await captureOutput(() => handleTask(['T-006-F1', 'archive', ...args], PACKAGE_JSON));
+        assert.deepEqual(parseCanonicalActiveTaskQueue(fs.readFileSync(archive, 'utf8')).rows.map(row => row.rawLine), [finished]);
+        assert.equal(fs.readFileSync(queue, 'utf8'), [head, active, '', '## Task Candidates', '| CAND-1 | example |', ''].join('\n'));
+        assert.equal(
+            await captureOutput(() => handleTask(['T-006-F1', 'show', ...args], PACKAGE_JSON)),
+            `Task T-006-F1 is archived in TASK-ARCHIVE.md: ${finished}`
+        );
+        await assert.rejects(() => handleTask(['T-006-F2', 'show', ...args], PACKAGE_JSON), /not found in the Active Queue/);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('task archive keeps a DONE row while any ancestor row is still in the Active Queue', async () => {
+    const root = makeTmpDir();
+    const queue = path.join(root, 'TASK.md');
+    const parent = '| T-007 | 🟩 DONE | P2 | docs | Parent | | | balanced | |';
+    const child = '| T-007-1 | 🟩 DONE | P2 | docs | Child | | | balanced | |';
+    const head = '## Active Queue\n\n| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n|---|---|---|---|---|---|---|---|---|';
+    fs.writeFileSync(queue, [head, parent, child, ''].join('\n'));
+    const args = ['--repo-root', root];
+    try {
+        await assert.rejects(() => handleTask(['T-007-1', 'archive', ...args], PACKAGE_JSON), /Archive T-007 before T-007-1/);
+        assert.equal(fs.existsSync(path.join(root, 'TASK-ARCHIVE.md')), false);
+        await captureOutput(() => handleTask(['T-007', 'archive', ...args], PACKAGE_JSON));
+        await captureOutput(() => handleTask(['T-007-1', 'archive', ...args], PACKAGE_JSON));
+        assert.equal(fs.readFileSync(queue, 'utf8'), [head, ''].join('\n'));
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });
 
 test('handleTask routes task events to read-only task event summary', async () => {

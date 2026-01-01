@@ -5,6 +5,13 @@
     "nativeLabel": "العربية"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "التحقق من حالة النظام",
+    "systemStateCheckHelp": "يقرأ هذا الفحص جميع المهام وقد يستغرق بعض الوقت.",
+    "systemStateCollecting": "جارٍ جمع المعلومات…",
+    "systemStateCheckingIntegrity": "جارٍ التحقق من سلامة النظام…",
+    "systemStateCheckError": "تعذر التحقق من حالة النظام.",
+    "systemStateRetry": "إعادة المحاولة",
+    "taskDetailLoadError": "تعذّر تحميل تفاصيل المهمة.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "جارٍ تحميل تقرير مساحة العمل...",
     "tasksTab": "المهام",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "متوسط",
     "profileFindingLow": "منخفض",
     "profileFindingResidualRisk": "المخاطر المتبقية",
+    "profileFindingFixTogether": "أصلح جميع الملاحظات معًا إذا كانت إحداها تمنع اجتياز المراجعة",
     "profileFollowUpTaskProfileTitle": "ملف مهام المتابعة",
     "profileFollowUpTaskProfileHelp": "اختر الملف للمهام F المُنشأة. المستوى الأخف يتبع صارم ← متوازن ← سريع؛ ويبقى السريع سريعًا. ترث الملفات المخصصة وملفات التوثيق فقط ملف المهمة الأصلية بأمان.",
     "profileFollowUpTaskProfileMode": "وضع الاختيار",
@@ -252,9 +260,13 @@
     "events": "الأحداث",
     "gatePass": "عمليات تحقق ناجحة",
     "gateFail": "عمليات تحقق فاشلة",
-    "fullSuiteState": "حالة الفحص الكامل",
-    "fullSuiteDuration": "مدة الفحص الكامل",
-    "fullSuiteTitle": "التحقق الكامل",
+    "fullSuiteState": "حالة اختبارات المهمة",
+    "fullSuiteDuration": "مدة اختبارات المهمة",
+    "fullSuiteTitle": "التحقق باختبارات المهمة",
+    "fullSuiteTimelinePassed": "نجحت اختبارات المهمة.",
+    "fullSuiteTimelineFailed": "فشلت اختبارات المهمة.",
+    "fullSuiteTimelineWarned": "سجّل التحقق باختبارات المهمة تحذيرًا.",
+    "fullSuiteTimelineSkipped": "تم تخطي التحقق باختبارات المهمة.",
     "fullSuiteCommand": "أمر",
     "fullSuitePlacement": "الموضع",
     "fullSuiteFreshness": "مدى الحداثة",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "الإصلاح:",
     "taskCommandDiscard": "إغلاق بدون تنفيذ",
     "taskCommandDiscardDescription": "يغلق هذه المهمة كـ DONE عبر بوابة task-reset المحمية بعد تنظيف آثار التشغيل. إذا لزم الأمر، تجهز واجهة المستخدم المحلية جاهزية task-reset المدققة لهذا الإجراء المؤكد وتعيد الإعداد المعطل السابق.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "مهلة أمر الاختبار الكامل الموصى بها:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "المهلة الموصى بها لأمر اختبارات المهمة:",
     "fullSuiteTimeoutForecastRecentRuns": "آخر",
     "fullSuiteTimeoutForecastRunsAverage": "تشغيلات، متوسط",
     "fullSuiteTimeoutForecastMaximum": "الحد الأقصى",
     "fullSuiteTimeoutForecastSafetyMargin": "هامش أمان فوق الحد الأقصى",
     "fullSuiteTimeoutForecastMinimum": "20% ولكن 30 ثانية على الأقل",
-    "fullSuiteTimeoutForecastConfiguredReason": "لا يوجد سجل حديث مطابق لمدة الاختبار الكامل؛ يتم استخدام المهلة المضبوطة",
+    "fullSuiteTimeoutForecastConfiguredReason": "لا يوجد سجل حديث مطابق لمدة اختبارات المهمة؛ تُستخدم المهلة المضبوطة",
     "fullSuiteTimeoutBlocker": "مهلة الانتظار تمنع المهمة",
     "fullSuiteTimeoutRetryCount": "عدد إعادة المحاولة عند انتهاء المهلة",
     "fullSuiteTimeoutMaxAttempts": "الحد الأقصى لمحاولات المهلة",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "ملفات متغيرة",
     "qualityGateAnswers": "إجابات القواعد",
     "qualityGateTimelineEvents": "أحداث الخط الزمني"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "تسجل مهلات اختبارات المهمة المتكررة كتحذير ولا تحجب الإكمال."
+        },
+        "false": {
+          "description": "مهلات اختبارات المهمة المتكررة تحجب إكمال المهمة وتقترح مهمة إصلاح."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

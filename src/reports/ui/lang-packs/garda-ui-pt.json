@@ -5,6 +5,13 @@
     "nativeLabel": "Português"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Verificar o estado do sistema",
+    "systemStateCheckHelp": "Esta verificação lê todas as tarefas e pode demorar algum tempo.",
+    "systemStateCollecting": "A recolher informações…",
+    "systemStateCheckingIntegrity": "A verificar a integridade do sistema…",
+    "systemStateCheckError": "Não foi possível verificar o estado do sistema.",
+    "systemStateRetry": "Tentar novamente",
+    "taskDetailLoadError": "Não foi possível carregar os detalhes da tarefa.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Carregando relatório do espaço de trabalho...",
     "tasksTab": "Tarefas",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Média",
     "profileFindingLow": "Baixa",
     "profileFindingResidualRisk": "Risco residual",
+    "profileFindingFixTogether": "Se um problema bloquear a revisão, corrigir todos os problemas dessa revisão",
     "profileFollowUpTaskProfileTitle": "Perfil das tarefas de seguimento",
     "profileFollowUpTaskProfileHelp": "Escolha o perfil para as tarefas F geradas. Um nível mais leve segue estrito → equilibrado → rápido; rápido mantém-se rápido. Perfis personalizados e apenas de documentação herdam com segurança o perfil principal.",
     "profileFollowUpTaskProfileMode": "Modo de seleção",
@@ -252,9 +260,13 @@
     "events": "Eventos",
     "gatePass": "Gates aprovados",
     "gateFail": "Gates falhados",
-    "fullSuiteState": "Estado da validação completa",
-    "fullSuiteDuration": "Duração da validação completa",
-    "fullSuiteTitle": "Validação completa",
+    "fullSuiteState": "Estado dos testes da tarefa",
+    "fullSuiteDuration": "Duração dos testes da tarefa",
+    "fullSuiteTitle": "Validação dos testes da tarefa",
+    "fullSuiteTimelinePassed": "Os testes da tarefa passaram.",
+    "fullSuiteTimelineFailed": "Os testes da tarefa falharam.",
+    "fullSuiteTimelineWarned": "A validação dos testes da tarefa registou um aviso.",
+    "fullSuiteTimelineSkipped": "A validação dos testes da tarefa foi ignorada.",
     "fullSuiteCommand": "Comando",
     "fullSuitePlacement": "Posição",
     "fullSuiteFreshness": "Atualidade",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Correção:",
     "taskCommandDiscard": "Fechar sem execução",
     "taskCommandDiscardDescription": "Fecha esta tarefa como DONE pelo gate protegido task-reset depois de limpar artefactos de runtime. Se necessário, a UI local prepara a prontidão auditada de task-reset para esta ação confirmada e restaura a definição desativada anterior.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Tempo limite recomendado para o comando full-suite:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Tempo limite recomendado para o comando de testes da tarefa:",
     "fullSuiteTimeoutForecastRecentRuns": "ultimas",
     "fullSuiteTimeoutForecastRunsAverage": "execucao(oes), media",
     "fullSuiteTimeoutForecastMaximum": "maximo",
     "fullSuiteTimeoutForecastSafetyMargin": "margem de seguranca acima do maximo",
     "fullSuiteTimeoutForecastMinimum": "20%, mas pelo menos 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "sem historico recente correspondente de duracao full-suite; usando o tempo limite configurado",
+    "fullSuiteTimeoutForecastConfiguredReason": "Não existe histórico recente compatível de duração dos testes da tarefa; é usado o tempo limite configurado",
     "fullSuiteTimeoutBlocker": "O timeout bloqueia a tarefa",
     "fullSuiteTimeoutRetryCount": "Número de novas tentativas por timeout",
     "fullSuiteTimeoutMaxAttempts": "Máximo de tentativas por timeout",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "Ficheiros alterados",
     "qualityGateAnswers": "Respostas das regras",
     "qualityGateTimelineEvents": "Eventos da cronologia"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Timeouts dos testes da tarefa repetidos são relatados como aviso e não bloqueiam a conclusão."
+        },
+        "false": {
+          "description": "Timeouts dos testes da tarefa repetidos bloqueiam a conclusão e propõem uma tarefa de reparo."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

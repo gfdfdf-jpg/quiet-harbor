@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { collectFullSuiteValidationEvidence } from '../../../../src/gates/completion/completion-full-suite-evidence';
 import { getChangedTestPaths, getFullSuiteTestSelectionViolations } from '../../../../src/gates/full-suite/full-suite-test-selection';
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
 
 describe('current task test selection', () => {
     it('keeps declared test roles mandatory and honors an explicit source role over filename patterns', t => {
@@ -25,6 +26,27 @@ describe('current task test selection', () => {
         assert.ok(violations[0].includes('checks/order.case'));
         assert.deepEqual(getFullSuiteTestSelectionViolations(root, 'node --test checks/order.case', ['checks/order.case']), []);
     });
+    it('a test file created or deleted during one invocation fails it instead of reusing a stale existence answer', t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-test-existence-'));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
+        const kept = path.join(root, 'tests/kept.test.ts');
+        const created = path.join(root, 'tests/created.test.ts');
+        const changed = ['tests/kept.test.ts', 'tests/created.test.ts'];
+        for (const mutate of [() => fs.rmSync(kept), () => fs.writeFileSync(created, '// test\n')]) {
+            fs.writeFileSync(kept, '// test\n');
+            fs.rmSync(created, { force: true });
+            assert.throws(() => withInvocationReadObservation(() => {
+                assert.deepEqual(getChangedTestPaths(root, changed), ['tests/kept.test.ts']);
+                mutate();
+                // The invocation keeps its memoized answer; its exit check must refuse the changed existence.
+                assert.deepEqual(getChangedTestPaths(root, changed), ['tests/kept.test.ts']);
+            }), /Changed test existence changed during invocation/u);
+        }
+        fs.writeFileSync(kept, '// test\n');
+        fs.rmSync(created, { force: true });
+        assert.deepEqual(withInvocationReadObservation(() => getChangedTestPaths(root, changed)), ['tests/kept.test.ts']);
+    });
     it('rejects both assignment and separate-argument skip selectors even without changed tests', t => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-skip-selection-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -34,7 +56,7 @@ describe('current task test selection', () => {
         }
         assert.deepEqual(getFullSuiteTestSelectionViolations(root, 'mvn verify -DskipTests=false', []), []);
     });
-    it('rejects the OnlineSample previous-task selector instead of accepting its green exit', t => {
+    it('rejects a test selector left over from a previous task instead of accepting its green exit', t => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-test-selection-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         const files = ['backend/partners-module/src/test/java/com/example/PartnerCustomerCrmServiceTest.java',
@@ -78,6 +100,6 @@ it('completion rejects a retained PASS that selected a different task test', t =
         taskId: 'T-CURRENT', repoRoot: root, timelinePath: path.join(root, 'events.jsonl'),
         orderedEvents: [{ event_type: 'FULL_SUITE_VALIDATION_PASSED', outcome: 'PASS', timestamp_utc: new Date().toISOString(), sequence: 0, details: {} }],
         expectedPreflightPath: preflight, expectedPreflightSha256: 'a'.repeat(64), expectedCompileGateTimestamp: null,
-        expectedCommand: 'node --test tests/old.test.ts', fullSuiteNotRequiredForDocsOnly: false, errors });
-    assert.ok(result.violations.some(message => message.includes('explicitly excludes current changed tests')));
+        expectedCommand: 'node --test tests/current.test.ts', fullSuiteNotRequiredForDocsOnly: false, errors });
+    assert.ok(result.violations.some(message => message.includes('command does not match the current effective task command')));
 });

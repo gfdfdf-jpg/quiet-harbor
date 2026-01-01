@@ -30,7 +30,7 @@ function git(root: string, args: string[]): void {
     assert.equal(result.status, 0, result.stderr);
 }
 
-test('review lanes share common facts, preserve projections and return independent mutable results', t => {
+test('review lanes share the common scope facts and return independent results', t => {
     const root = fixture(t), files = ['src/main.ts', 'tests/main.test.ts', 'README.md', 'perf/bench.ts'];
     for (const file of files) write(root, file, file + '\n');
     const preflight = { task_id: 'T-SCOPE', changed_files: files, detection_source: 'explicit_changed_files' };
@@ -55,7 +55,7 @@ test('review lanes share common facts, preserve projections and return independe
     assert.equal(result.work['file_hash:' + path.join(root, 'README.md')], undefined);
 });
 
-test('relevant-only scope keeps code facts lazy and closeout projections distinct', t => {
+test('the review-relevant scope alone does not compute code facts and keeps closeout files as a separate scope', t => {
     const root = fixture(t), files = ['tests/main.test.ts', 'TASK.md'];
     for (const file of files) write(root, file, file + '\n');
     const preflight = { changed_files: files, detection_source: 'explicit_changed_files' };
@@ -70,7 +70,7 @@ test('relevant-only scope keeps code facts lazy and closeout projections distinc
     assert.equal(result.work['derive:review_without_closeout_scope'], 1);
 });
 
-test('scope keys bind mutable preflight, explicit configuration and staged-map values', t => {
+test('a change of the preflight, configuration or staged files inside one call changes the computed scope', t => {
     const root = fixture(t); write(root, 'src/main.ts', 'worktree'); write(root, 'src/other.ts', 'other');
     const config = getClassificationConfig(root);
     const preflight = { changed_files: ['src/main.ts'], detection_source: 'git_staged_only' };
@@ -90,7 +90,7 @@ test('scope keys bind mutable preflight, explicit configuration and staged-map v
     });
 });
 
-test('classification config remains mutable publicly and rejects changed or newly created dependencies', t => {
+test('callers may change the returned classification configuration, but a changed or new configuration file is refused', t => {
     const root = fixture(t), relative = 'garda-agent-orchestrator/live/config/paths.json';
     const file = write(root, relative, '{}');
     const expected = getClassificationConfig(root);
@@ -106,7 +106,7 @@ test('classification config remains mutable publicly and rejects changed or newl
     }), /Invocation .*changed/u);
 });
 
-test('neutral workflow comparison observes its selected worktree bytes until invocation exit', t => {
+test('a workflow configuration file changed after its comparison is refused at the end of the call', t => {
     const root = fixture(t), relative = 'garda-agent-orchestrator/live/config/workflow-config.json';
     const file = write(root, relative, '{"review_cycle_guard":{"max_total_non_test_reviews":5}}');
     git(root, ['init', '-q']); git(root, ['add', '.']);
@@ -122,7 +122,7 @@ test('neutral workflow comparison observes its selected worktree bytes until inv
 });
 
 
-test('scope and classification memo keys never evaluate irrelevant accessors or toJSON', t => {
+test('scope and configuration lookups never run unrelated getters or toJSON of their input', t => {
     const root = fixture(t); write(root, 'src/main.ts', 'source');
     let getterCalls = 0, serializationCalls = 0;
     const preflight = { changed_files: ['src/main.ts'], detection_source: 'explicit_changed_files' };
@@ -142,7 +142,7 @@ test('scope and classification memo keys never evaluate irrelevant accessors or 
     assert.equal(getterCalls, 0); assert.equal(serializationCalls, 0);
 });
 
-test('opaque preflight proxies retain native property-access behavior', t => {
+test('a preflight behind a proxy is read with the same property accesses inside and outside a call', t => {
     const root = fixture(t); write(root, 'src/main.ts', 'source');
     const run = (observed: boolean) => {
         const traps: string[] = [];
@@ -158,7 +158,7 @@ test('opaque preflight proxies retain native property-access behavior', t => {
     assert.deepEqual(run(true), run(false));
 });
 
-test('custom staged get remains native and no added iterator is invoked', t => {
+test('a staged file map with its own get method is read every time and never iterated', t => {
     const root = fixture(t);
     const config = getClassificationConfig(root);
     const preflight = { changed_files: ['src/main.ts'], detection_source: 'git_staged_only' };

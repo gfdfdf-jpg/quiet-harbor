@@ -31,6 +31,11 @@ export function walkNonGitWorkspaceFingerprint(root: string): string {
     return hash.digest('hex');
 }
 
+/** Names the effects of a plan without its changing hash. Only the printed reason exists in both the coverage and the native replay. */
+export function plannedEffects(reason: string): string {
+    return /ordered effect\(s\): (.*)/su.exec(reason)?.[1] ?? '';
+}
+
 /** Metadata events and changing command hashes cannot make an unchanged multi-gate cycle look like progress. */
 export class WalkProgressGuard {
     private readonly visits = new Map<string, number>();
@@ -45,8 +50,8 @@ export class WalkProgressGuard {
         this.adoptedPolicies.add(key);
         this.policyEpochs.set(taskId, digest);
     }
-    observe(workspace: string, gate: string | null, lane: string, action: string, taskId = ''): boolean {
-        const key = JSON.stringify([taskId, this.policyEpochs.get(taskId), workspace, gate, lane, action]);
+    observe(workspace: string, gate: string | null, lane: string, action: string, taskId = '', classification = ''): boolean {
+        const key = JSON.stringify([taskId, this.policyEpochs.get(taskId), workspace, classification, gate, lane, action]);
         const count = (this.visits.get(key) ?? 0) + 1;
         this.visits.set(key, count);
         return count > this.limit;

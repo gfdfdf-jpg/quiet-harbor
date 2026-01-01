@@ -9,6 +9,9 @@ import {
     NextStepEffectPlanStaleError
 } from '../../../../src/gates/next-step/next-step-effects';
 import * as fx from './next-step-review-cycle-fixtures';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
+import { captureAndSuspendSplitRequiredWip } from '../../../../src/gates/split-required/split-required-wip';
+import { initGitRepo } from '../git-fixtures';
 import {
     buildStrictDecompositionDecisionArtifact,
     executeNextStepEffects,
@@ -236,8 +239,10 @@ describe('gates/next-step split-required latch status', () => {
         }), true);
     });
 
-    it('executes guarded effects through the CLI and rejects forged or standalone plan hashes', async () => {
+    for (const customPack of [false, true]) it('executes guarded effects through the CLI and rejects forged or standalone plan hashes'
+        + (customPack ? ' with a custom rule pack' : ''), async () => {
         const repoRoot = makeTempRepo();
+        const rulePackPath = customPack ? path.join(reviewsRoot(repoRoot), `${TASK_ID}-custom-rule-pack.json`) : undefined;
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
             '',
@@ -268,7 +273,7 @@ describe('gates/next-step split-required latch status', () => {
         for (const filePath of changedFiles) {
             fs.writeFileSync(path.join(repoRoot, filePath), 'export const value = 1;\n', 'utf8');
         }
-        seedStartedTask(repoRoot, TASK_ID);
+        seedStartedTask(repoRoot, TASK_ID, rulePackPath);
         const snapshot = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, changedFiles);
         const preflightPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`);
         writeJson(preflightPath, {
@@ -304,7 +309,7 @@ describe('gates/next-step split-required latch status', () => {
         appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_CLASSIFIED', 'INFO', {
             output_path: normalizeForTimeline(preflightPath)
         });
-        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath, '', rulePackPath);
         writeStrictDecompositionDecision(repoRoot, TASK_ID, {
             decision: 'single-cycle',
             taskSummary: 'Seeded next-step task',
@@ -788,8 +793,10 @@ describe('gates/next-step split-required latch status', () => {
         assert.equal(preflightPath.endsWith(`${TASK_ID}-preflight.json`), true);
         assert.equal(result.status, 'SPLIT_REQUIRED');
         assert.equal(result.next_gate, 'split-required-latch');
-        assert.equal(result.commands.length, 0);
-        assert.ok(result.reason.includes('cannot continue through classify, compile, review, full-suite, completion, or final closeout gates'));
+        assert.equal(result.commands.length, 1, 'a work-package latch offers the materialize command');
+        assert.match(result.commands[0].command, new RegExp(` gate materialize-decomposition-children --task-id "?${result.task_id}"? `
+            + '--work-package-contract-path "<root-cause-work-package-contract\\.json>" --repo-root "\\."$', 'u'));
+        assert.ok(result.reason.includes('cannot continue through classify, compile, review, task test validation, completion, or final closeout gates'));
         assert.ok(text.includes('Status: SPLIT_REQUIRED'));
     });
 
@@ -845,6 +852,65 @@ describe('gates/next-step split-required latch status', () => {
         assert.ok(taskMd.includes(`| ${parentTaskId} | 🟪 DECOMPOSED |`));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_RESTORED"'));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_CLEARED"'));
+    });
+
+    it('decomposes a latched parent whose WIP went stale after other commits and retires that WIP', () => {
+        const repoRoot = makeTempRepo();
+        const parentTaskId = 'T-640';
+        const childTaskId = 'T-641';
+        const secondChildTaskId = 'T-642';
+        const config = buildDefaultWorkflowConfig();
+        config.full_suite_validation.enabled = false;
+        config.full_suite_validation.command = 'npm test';
+        config.review_execution_policy = { mode: 'code_first_optional' };
+        config.scope_budget_guard.max_files = 999999;
+        config.scope_budget_guard.max_changed_lines = 999999;
+        config.scope_budget_guard.max_required_reviews = 999999;
+        config.scope_budget_guard.max_review_tokens = 999999;
+        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json'), config);
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${parentTaskId} | TODO | P1 | workflow/scope-budget | Add decomposition guard | gpt-5.4 | 2026-05-03 | strict | Child tasks: \`${childTaskId}\` and \`${secondChildTaskId}\`. |`,
+            `| ${childTaskId} | TODO | P1 | workflow/parser | Implement parser boundary | gpt-5.4 | 2026-05-03 | strict | Parse the bounded child contract. Child of ${parentTaskId}. |`,
+            `| ${secondChildTaskId} | TODO | P1 | workflow/validation | Validate routing boundary | gpt-5.4 | 2026-05-03 | strict | Validate the independent routing contract. Child of ${parentTaskId}. |`,
+            ''
+        ].join('\n'), 'utf8');
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, parentTaskId);
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
+        const preflightPath = writePreflight(repoRoot, parentTaskId, { ...ALL_REVIEW_FLAGS, code: true });
+        seedSplitRequiredLatchEvidence(repoRoot, parentTaskId);
+        const captured = captureAndSuspendSplitRequiredWip({
+            repoRoot, taskId: parentTaskId, preflightPath, guardKind: 'scope_budget', guardReason: 'scope budget latched in test'
+        });
+        assert.equal(captured.status, 'CAPTURED', captured.violations.join('\n'));
+        const manifestPath = captured.manifest_path!;
+        // Another task commits after the capture, so the suspended WIP can no longer be restored.
+        execFileSync('git', ['-C', repoRoot, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'other task'],
+            { stdio: 'pipe' });
+
+        const inspection = inspectNextStep({ taskId: parentTaskId, repoRoot });
+        const planSha256 = (inspection.commands[0]?.command || '')
+            .match(/--effect-plan-sha256\s+["']?([a-f0-9]{64})/u)?.[1] || '';
+        assert.equal(inspection.next_gate, 'next-step-effect', inspection.reason);
+        const result = executeNextStepEffects({ taskId: parentTaskId, repoRoot }, planSha256);
+        const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
+        const events = fs.readFileSync(path.join(eventsRoot(repoRoot), `${parentTaskId}.jsonl`), 'utf8');
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+        assert.equal(result.status, 'DECOMPOSED', result.reason);
+        assert.equal(result.next_gate, 'child-task');
+        assert.match(result.reason, /^Warning: T-640 parent WIP .* is stale \(captured at [0-9a-f]{12}, HEAD is now [0-9a-f]{12}\) and is not restored; child tasks start from the current HEAD\. It was retired/u);
+        assert.ok(taskMd.includes(`| ${parentTaskId} | 🟪 DECOMPOSED |`));
+        assert.equal(manifest.status, 'retired');
+        assert.match(manifest.retired_reason, /^Stale after HEAD moved from [0-9a-f]{40} to [0-9a-f]{40}/u);
+        assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_WIP_RETIRED"'));
+        assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_CLEARED"'));
+        // The stale WIP is not restored: the file keeps the committed content.
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'src', 'app.ts'), 'utf8').replace(/\r\n/gu, '\n'), 'export const value = 1;\n');
     });
 
     it('keeps strict-decomposition WIP capture and status transition inspection side-effect free', () => {
@@ -935,7 +1001,7 @@ describe('gates/next-step split-required latch status', () => {
 
         const captured = executeNextStepEffects({ taskId: TASK_ID, repoRoot }, planSha256);
 
-        assert.equal(captured.status, 'BLOCKED', captured.reason);
+        assert.equal(captured.status, 'READY', captured.reason);
         assert.equal(captured.next_gate, 'strict-decomposition-split-routing');
         assert.match(captured.reason, /missing linked proposed child tasks/u);
         assert.equal(fs.readFileSync(taskPath, 'utf8'), taskBeforeInspection);
@@ -1012,7 +1078,9 @@ describe('gates/next-step split-required latch status', () => {
 
         assert.equal(result.status, 'SPLIT_REQUIRED');
         assert.equal(result.next_gate, 'split-required-latch');
-        assert.equal(result.commands.length, 0);
+        assert.equal(result.commands.length, 1, 'a work-package latch offers the materialize command');
+        assert.match(result.commands[0].command, new RegExp(` gate materialize-decomposition-children --task-id "?${result.task_id}"? `
+            + '--work-package-contract-path "<root-cause-work-package-contract\\.json>" --repo-root "\\."$', 'u'));
         assert.ok(result.reason.includes('permanent for this task attempt'));
         assert.ok(taskMd.includes(`| ${TASK_ID} | 🟫 SPLIT_REQUIRED |`));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_RESTORED"'));
@@ -1114,10 +1182,11 @@ describe('gates/next-step split-required latch status', () => {
 
         const result = resolveNextStep({ taskId: 'T-634', repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'split-required-latch');
         assert.match(result.reason, /latch evidence is invalid/i);
-        assert.equal(result.commands.length, 0);
+        // An operator decision carries only the read-only reopen preview, never an unscoped classify.
+        assert.deepEqual(result.commands.map(entry => entry.label), [SAFE_EXIT_LABEL]);
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-634 | 🟫 SPLIT_REQUIRED |'));
     });
 
@@ -1164,7 +1233,7 @@ describe('gates/next-step split-required latch status', () => {
 
         const result = resolveNextStep({ taskId, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'split-required-latch');
         assert.match(result.reason, /status_sync\.next_status is not SPLIT_REQUIRED/i);
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-632 | 🟫 SPLIT_REQUIRED |'));
@@ -1259,8 +1328,8 @@ describe('gates/next-step split-required latch status', () => {
 
         const result = resolveNextStep({ taskId, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'split-required-latch');
+        assert.equal(result.status, 'READY');
+        assert.equal(result.next_gate, 'task-status-sync');
         assert.match(result.reason, /TASK\.md status sync failed/i);
         const latch = JSON.parse(fs.readFileSync(path.join(reviewsRoot(repoRoot), `${taskId}-split-required.json`), 'utf8')) as Record<string, unknown>;
         assert.deepEqual(latch.status_sync, {
@@ -1330,8 +1399,8 @@ describe('gates/next-step split-required latch status', () => {
         assert.equal(inspection.next_gate, 'next-step-effect', inspection.reason);
         assert.match(inspection.reason, /contains 2 ordered effect\(s\)/u);
         const refused = executeNextStepEffects({ taskId, repoRoot }, planSha256);
-        assert.equal(refused.status, 'BLOCKED');
-        assert.equal(refused.next_gate, 'split-required-latch');
+        assert.equal(refused.status, 'READY');
+        assert.equal(refused.next_gate, 'task-status-sync');
         assert.match(refused.reason, /TASK.md status sync failed.*task_not_found/iu);
         assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), `${taskId}-review-cycle-auto-split-prompt.md`)), false);
         const latch = JSON.parse(fs.readFileSync(path.join(reviewsRoot(repoRoot), `${taskId}-split-required.json`), 'utf8')) as Record<string, unknown>;

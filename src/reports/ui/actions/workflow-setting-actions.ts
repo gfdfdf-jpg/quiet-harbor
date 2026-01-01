@@ -1,6 +1,7 @@
 import { buildWorkflowConfigTab } from '../../report-data-contract';
 import { compactSettingsFromConfig } from '../../../core/compact/setting-definitions';
 import { getBaselineOptionalQualityCheckRule, isBaselineOptionalQualityCheckRuleId } from '../../../core/workflow-config';
+import { normalizeQualityCheckRuleId } from '../../../core/trust-boundary-analysis';
 import { validateCompileGateCommand } from '../../../gates/compile/compile-gate';
 import {
     WORKFLOW_SETTING_DEFINITIONS,
@@ -27,19 +28,19 @@ function buildWarningOnlyTimeoutContinuationSetting(settings: ReturnType<typeof 
         id: 'full-suite-timeout-warning-continuation',
         key: timeoutBlocker.key,
         label: 'Warning-only timeout continuation',
-        description: 'Controls the same timeout policy as full-suite timeout blocker from the warning-only perspective. Turning this on applies --full-suite-timeout-blocker false; turning it off applies --full-suite-timeout-blocker true.',
+        description: 'Controls the same timeout policy as task-test timeout blocker from the warning-only perspective. Turning this on applies --task-test-timeout-blocker false; turning it off applies --task-test-timeout-blocker true.',
         flag: timeoutBlocker.flag,
         value_type: 'boolean',
         options: [
             {
                 value: 'true',
                 label: 'On',
-                description: 'Repeated full-suite timeouts continue as warning-only evidence and do not block completion.'
+                description: 'Repeated task-test timeouts continue as warning-only evidence and do not block completion.'
             },
             {
                 value: 'false',
                 label: 'Off',
-                description: 'Repeated full-suite timeouts block task completion and propose a repair task.'
+                description: 'Repeated task-test timeouts block task completion and propose a repair task.'
             }
         ],
         current_value: timeoutBlocker.value === false,
@@ -248,7 +249,7 @@ export function buildUiSettingAction(
 }
 
 function normalizeRuleId(value: unknown): string {
-    const ruleId = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    const ruleId = typeof value === 'string' ? normalizeQualityCheckRuleId(value) : '';
     if (!ruleId) {
         throw new Error('Optional quality-check rule id must not be empty.');
     }

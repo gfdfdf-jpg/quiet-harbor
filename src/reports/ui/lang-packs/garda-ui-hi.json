@@ -5,6 +5,13 @@
     "nativeLabel": "हिन्दी"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "सिस्टम की स्थिति जाँचें",
+    "systemStateCheckHelp": "यह जाँच सभी कार्यों को पढ़ती है और इसमें कुछ समय लग सकता है।",
+    "systemStateCollecting": "जानकारी इकट्ठा की जा रही है…",
+    "systemStateCheckingIntegrity": "सिस्टम की अखंडता जाँची जा रही है…",
+    "systemStateCheckError": "सिस्टम की स्थिति की जाँच नहीं हो सकी।",
+    "systemStateRetry": "फिर से कोशिश करें",
+    "taskDetailLoadError": "कार्य का विवरण लोड नहीं हो सका।",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "कार्यस्थान रिपोर्ट लोड हो रही है...",
     "tasksTab": "कार्य",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "मध्यम",
     "profileFindingLow": "निम्न",
     "profileFindingResidualRisk": "अवशिष्ट जोखिम",
+    "profileFindingFixTogether": "अगर कोई समस्या समीक्षा रोकती है, तो उस समीक्षा की सभी समस्याएँ एक साथ ठीक करें",
     "profileFollowUpTaskProfileTitle": "फ़ॉलो-अप टास्क प्रोफ़ाइल",
     "profileFollowUpTaskProfileHelp": "बनाए गए F टास्क के लिए प्रोफ़ाइल चुनें। एक स्तर हल्का क्रम सख़्त → संतुलित → तेज़ है; तेज़, तेज़ ही रहता है। कस्टम और केवल-दस्तावेज़ प्रोफ़ाइल सुरक्षित रूप से मूल प्रोफ़ाइल अपनाती हैं।",
     "profileFollowUpTaskProfileMode": "चयन मोड",
@@ -252,9 +260,13 @@
     "events": "घटनाएँ",
     "gatePass": "सफल gates",
     "gateFail": "विफल gates",
-    "fullSuiteState": "पूर्ण जाँच की स्थिति",
-    "fullSuiteDuration": "पूर्ण जाँच की अवधि",
-    "fullSuiteTitle": "पूर्ण सत्यापन",
+    "fullSuiteState": "कार्य के परीक्षणों की स्थिति",
+    "fullSuiteDuration": "कार्य के परीक्षणों की अवधि",
+    "fullSuiteTitle": "कार्य के परीक्षणों का सत्यापन",
+    "fullSuiteTimelinePassed": "कार्य के परीक्षण सफल रहे।",
+    "fullSuiteTimelineFailed": "कार्य के परीक्षण विफल रहे।",
+    "fullSuiteTimelineWarned": "कार्य के परीक्षणों के सत्यापन में एक चेतावनी दर्ज हुई।",
+    "fullSuiteTimelineSkipped": "कार्य के परीक्षणों का सत्यापन छोड़ दिया गया।",
     "fullSuiteCommand": "कमांड",
     "fullSuitePlacement": "स्थान",
     "fullSuiteFreshness": "अद्यतनता",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "उपाय:",
     "taskCommandDiscard": "बिना निष्पादन बंद करें",
     "taskCommandDiscardDescription": "runtime artifacts साफ करने के बाद सुरक्षित task-reset gate के जरिए इस task को DONE के रूप में बंद करता है। जरूरत होने पर local UI इस confirmed action के लिए audited task-reset readiness तैयार करता है और पिछली disabled setting वापस करता है।",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "पूर्ण जांच कमांड का अनुशंसित टाइमआउट:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "कार्य के परीक्षण की कमांड के लिए अनुशंसित समय सीमा:",
     "fullSuiteTimeoutForecastRecentRuns": "अंतिम",
     "fullSuiteTimeoutForecastRunsAverage": "रन औसत",
     "fullSuiteTimeoutForecastMaximum": "अधिकतम",
     "fullSuiteTimeoutForecastSafetyMargin": "अधिकतम से ऊपर सुरक्षा मार्जिन",
     "fullSuiteTimeoutForecastMinimum": "20%, लेकिन कम से कम 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "हाल का मेल खाता पूर्ण जांच अवधि इतिहास नहीं मिला; कॉन्फिगर किया गया टाइमआउट उपयोग हो रहा है",
+    "fullSuiteTimeoutForecastConfiguredReason": "कार्य के परीक्षणों की अवधि का कोई मेल खाता हालिया रिकॉर्ड नहीं है; कॉन्फ़िगर की गई समय सीमा का उपयोग हो रहा है",
     "fullSuiteTimeoutBlocker": "टाइमआउट कार्य को रोकता है",
     "fullSuiteTimeoutRetryCount": "टाइमआउट पुनः प्रयास संख्या",
     "fullSuiteTimeoutMaxAttempts": "टाइमआउट अधिकतम प्रयास",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "बदली फाइलें",
     "qualityGateAnswers": "नियम उत्तर",
     "qualityGateTimelineEvents": "टाइमलाइन घटनाएं"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "बार-बार कार्य के परीक्षणों का टाइमआउट चेतावनी के रूप में रिपोर्ट होते हैं और पूर्णता नहीं रोकते।"
+        },
+        "false": {
+          "description": "बार-बार कार्य के परीक्षणों का टाइमआउट कार्य पूर्णता रोकते हैं और सुधार कार्य सुझाते हैं।"
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

@@ -20,7 +20,7 @@ export interface ResolvedCanonicalReviewPaths {
 }
 
 function assertArtifactPathRealpathInsideRepo(repoRoot: string, artifactPath: string, label: string): void {
-    if (!gateHelpers.isPathRealpathInsideRoot(artifactPath, repoRoot)) {
+    if (!gateHelpers.isPathRealpathInsideRoot(artifactPath, repoRoot, { allowMissing: true })) {
         throw new Error(
             `${label} must resolve inside repo root without symlink or junction escape: ` +
             `${normalizePath(artifactPath)}.`
@@ -53,7 +53,7 @@ export function resolveCanonicalReviewPaths(
     }
     const preflightPath = resolvedPreflightPath;
     if (!fs.existsSync(preflightPath) || !fs.statSync(preflightPath).isFile()) {
-        throw new Error(`Preflight artifact not found: ${preflightPath}`);
+        throw new Error(`Preflight artifact not found: ${normalizePath(preflightPath)}. Run next-step to rebuild it.`);
     }
 
     const reviewsRoot = path.dirname(preflightPath);
@@ -81,7 +81,7 @@ export function resolveCanonicalPreflightArtifactPath(repoRoot: string, taskId: 
     const preflightPath = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews', `${taskId}-preflight.json`));
     assertArtifactPathRealpathInsideRepo(repoRoot, preflightPath, 'PreflightPath');
     if (!fs.existsSync(preflightPath) || !fs.statSync(preflightPath).isFile()) {
-        throw new Error(`Preflight artifact not found: ${normalizePath(preflightPath)}.`);
+        throw new Error(`Preflight artifact not found: ${normalizePath(preflightPath)}. Run next-step to rebuild it.`);
     }
     return preflightPath;
 }

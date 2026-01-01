@@ -1,3 +1,4 @@
+import { readInvocationTextFile } from '../invocation-file-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -6,7 +7,7 @@ import { joinOrchestratorPath } from '../orchestrator-paths';
 import { assertWorkflowTransactionReadable } from '../workflow-transaction-state';
 import { validateWorkflowConfig } from '../../schemas/config-artifacts';
 import { isPlainRecord } from '../records';
-import { statFileIdentitySync } from '../file-stat';
+import { lstatFileIdentitySync, statFileIdentitySync } from '../file-stat';
 import { observedInvocationValue, readInvocationFileContent, readInvocationPathObservation } from '../invocation-file-observation';
 import type { InvocationObservedValue } from '../invocation-file-observation';
 import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead,
@@ -45,7 +46,7 @@ const PERMISSION_WORKSPACE_IDENTITIES = createInvocationReadMemoKey<InvocationOb
 function capturePermissionWorkspaceIdentity(root: string): InvocationObservedValue<PermissionWorkspaceIdentity> {
     try {
         // The authentication protocol uses raw stat values, including a zero Windows dev.
-        // Descriptor-completed Q2 identities protect paths but are not HMAC payload fields.
+        // Identities completed by the invocation observation protect paths but are not HMAC payload fields.
         const identity = fs.statSync(root, { bigint: true });
         return Object.freeze({ value: Object.freeze({ dev: identity.dev, ino: identity.ino, birthtimeNs: identity.birthtimeNs }) });
     } catch (error: unknown) {
@@ -87,7 +88,7 @@ function readPermissionText(filePath: string, observeReads: boolean): string {
     const content = observeReads ? readInvocationFileContent(filePath) : null;
     if (!content) return fs.readFileSync(filePath, 'utf8');
     if (content.size <= 128 * 1024 * 1024) return content.copyBytes().toString('utf8');
-    // Preserve the native reader's size contract; Q2 retains only a digest above its byte bound.
+    // Preserve the native reader's size contract; the invocation observation retains only a digest above its byte bound.
     const bytes = fs.readFileSync(filePath);
     if (createHash('sha256').update(bytes).digest('hex') !== content.sha256)
         throw new Error('Permission input changed during invocation capture.');
@@ -159,7 +160,7 @@ function initializePermissionKey(context: PermissionContext): Buffer {
         const assertIdentity = () => {
             assertExistingPathIdentity(parent);
             const binding = bindContainedDestination(context.gitDirectory, context.keyPath);
-            const observed = fs.lstatSync(context.keyPath, { bigint: true });
+            const observed = lstatFileIdentitySync(context.keyPath, { bigint: true });
             if (observed.dev !== identity.dev || observed.ino !== identity.ino
                 || observed.birthtimeNs !== identity.birthtimeNs || observed.mode !== identity.mode) {
                 throw new Error('Local commit authentication key changed during initialization.');
@@ -348,7 +349,7 @@ export function resolveLocalCommitAvailability(repoRoot: string): LocalCommitAva
     try {
         assertWorkflowTransactionReadable(path.dirname(path.dirname(path.dirname(configPath))));
         bindContainedDestination(repoRoot, configPath);
-        const text = fs.readFileSync(configPath, 'utf8');
+        const text = readInvocationTextFile(configPath);
         const config = validateWorkflowConfig(JSON.parse(text));
         result.configuredEnabled = isPlainRecord(config.local_commit) && config.local_commit.enabled === true;
         if (!result.configuredEnabled) result.disabledReason = 'workflow-config.local_commit.enabled is false or omitted';

@@ -88,154 +88,147 @@ function freezeRecord(value: Record<string, unknown>): Record<string, unknown> {
     return Object.freeze(value);
 }
 
-export function createReviewAttemptArtifactIndex(
-    reviewsRoot: string,
-    taskId: string
-): ReviewAttemptArtifactIndex {
-    return createReviewAttemptArtifactIndexInternal(reviewsRoot, taskId, false);
+/** Null when the candidate does not name exactly the expected file of the review directory. */
+function resolveExpectedSnapshotPath(reviewsRoot: string, candidatePath: unknown, expectedFileName: string): string | null {
+    const normalizedCandidate = String(candidatePath || '').trim();
+    if (!normalizedCandidate || path.basename(expectedFileName) !== expectedFileName) return null;
+    const expectedPath = path.resolve(reviewsRoot, expectedFileName);
+    const candidateResolvedPath = path.isAbsolute(normalizedCandidate)
+        ? path.resolve(normalizedCandidate)
+        : path.resolve(reviewsRoot, normalizedCandidate);
+    return candidateResolvedPath === expectedPath ? expectedPath : null;
 }
 
-class CurrentReviewIndexNativeFallback extends Error {}
-
-/** Null means retain the existing complete catalog path. No history enumeration API is exposed. */
-export function createCurrentReviewAttemptArtifactIndex(reviewsRoot: string, taskId: string): ReviewAttemptSnapshotReader | null {
-    if (!canReadCurrentReviewArtifactEntries(reviewsRoot, taskId)) return null;
-    const reader = createReviewAttemptArtifactIndexInternal(reviewsRoot, taskId, true);
-    const stillCurrent = () => canReadCurrentReviewArtifactEntries(reviewsRoot, taskId);
-    return Object.freeze({ reviews_root: reader.reviews_root, task_id: reader.task_id,
-        readTextSnapshot(candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ReviewAttemptTextSnapshot {
-            return withReviewArtifactReadBarrier(reviewsRoot, () => {
-                const native = () => createReviewAttemptArtifactIndex(reviewsRoot, taskId)
-                    .readTextSnapshot(candidatePath, expectedFileName, expectedSha256);
-                if (!stillCurrent()) return native();
-                try {
-                    const result = reader.readTextSnapshot(candidatePath, expectedFileName, expectedSha256);
-                    return stillCurrent() ? result : native();
-                } catch (error: unknown) {
-                    if (error instanceof CurrentReviewIndexNativeFallback) return native();
-                    throw error;
-                }
-            });
-        },
-        readJsonSnapshot(candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ReviewAttemptJsonSnapshot {
-            return withReviewArtifactReadBarrier(reviewsRoot, () => {
-                const native = () => createReviewAttemptArtifactIndex(reviewsRoot, taskId)
-                    .readJsonSnapshot(candidatePath, expectedFileName, expectedSha256);
-                if (!stillCurrent()) return native();
-                try {
-                    const result = reader.readJsonSnapshot(candidatePath, expectedFileName, expectedSha256);
-                    return stillCurrent() ? result : native();
-                } catch (error: unknown) {
-                    if (error instanceof CurrentReviewIndexNativeFallback) return native();
-                    throw error;
-                }
-            });
-        }
-    });
-}
-
-function createReviewAttemptArtifactIndexInternal(reviewsRoot: string, taskId: string, currentOnly: boolean): ReviewAttemptArtifactIndex {
-    const resolvedReviewsRoot = path.resolve(reviewsRoot);
-    const safeTaskId = assertCanonicalTaskId(taskId);
-    const taskEntries = currentOnly ? [] : entriesForTask(loadTaskIndex(resolvedReviewsRoot, safeTaskId).index, safeTaskId);
-    const entriesByFileName = new Map<string, ReviewsIndexEntry>();
-    const duplicateFileNames = new Set<string>();
-    for (const entry of taskEntries) {
-        countNextStepWork('visit:attempt_index_entry');
-        if (entriesByFileName.has(entry.fileName)) {
-            duplicateFileNames.add(entry.fileName);
-        } else {
-            entriesByFileName.set(entry.fileName, entry);
-        }
+function authenticateSnapshotFile(expectedPath: string, expectedSha256: string): CachedSnapshotRead {
+    try {
+        const beforeRead = fs.lstatSync(expectedPath);
+        // Index metadata is only a hint: copying or touching an unchanged snapshot can
+        // change it without changing the evidence. Always authenticate the actual bytes.
+        if (!beforeRead.isFile() || beforeRead.isSymbolicLink()) return { valid: false, sha256: null };
+        const actualSha256 = readReviewArtifactFileSha256(expectedPath);
+        if (!actualSha256) return { valid: false, sha256: null };
+        const afterRead = fs.lstatSync(expectedPath);
+        return { valid: sameFileIdentity(beforeRead, afterRead) && actualSha256 === expectedSha256, sha256: actualSha256 };
+    } catch {
+        return { valid: false, sha256: null };
     }
+}
 
+function readAuthenticatedText(filePath: string, sha256: string): ReviewAttemptTextSnapshot {
+    const sharedSnapshot = readReviewArtifactTextSnapshot(filePath);
+    if (sharedSnapshot.active) {
+        const valid = sharedSnapshot.valid
+            && sharedSnapshot.value !== null
+            && sharedSnapshot.sha256 === sha256;
+        return {
+            content: valid ? sharedSnapshot.value : null,
+            valid,
+            sha256: valid ? sha256 : null
+        };
+    }
+    try {
+        const content = fs.readFileSync(filePath);
+        const actualSha256 = createHash('sha256').update(content).digest('hex');
+        const valid = actualSha256 === sha256;
+        return {
+            content: valid ? content.toString('utf8') : null,
+            valid,
+            sha256: valid ? actualSha256 : null
+        };
+    } catch {
+        return { content: null, valid: false, sha256: null };
+    }
+}
+
+function readAuthenticatedJson(filePath: string, sha256: string): ReviewAttemptJsonSnapshot {
+    const sharedSnapshot = readReviewArtifactJsonSnapshot(filePath);
+    if (sharedSnapshot.active) {
+        const record = sharedSnapshot.valid
+            && sharedSnapshot.sha256 === sha256
+            && isPlainRecord(sharedSnapshot.value)
+            ? sharedSnapshot.value
+            : null;
+        return {
+            record,
+            valid: record !== null,
+            sha256: record === null ? null : sha256
+        };
+    }
+    try {
+        const content = fs.readFileSync(filePath);
+        const actualSha256 = createHash('sha256').update(content).digest('hex');
+        const parsed = actualSha256 === sha256
+            ? JSON.parse(content.toString('utf8')) as unknown
+            : null;
+        const record = isPlainRecord(parsed) ? freezeRecord(parsed) : null;
+        return {
+            record,
+            valid: record !== null,
+            sha256: record === null ? null : actualSha256
+        };
+    } catch {
+        return { record: null, valid: false, sha256: null };
+    }
+}
+
+/** Reads only snapshots that `findEntry` knows; each file is authenticated once and rehashed on later reads. */
+function createSnapshotReader(
+    reviewsRoot: string,
+    taskId: string,
+    findEntry: (fileName: string) => ReviewsIndexEntry | null
+): ReviewAttemptSnapshotReader {
     const cachedReads = new Map<string, CachedSnapshotRead>();
-
-    const readCurrentEntry = (fileName: string): ReviewsIndexEntry | null => {
-        const entry = readCurrentReviewArtifactIndexEntry(resolvedReviewsRoot, safeTaskId, fileName);
-        if (!entry || !('nativeFallback' in entry)) return entry;
-        countNextStepWork('attempt_current_native_fallback');
-        throw new CurrentReviewIndexNativeFallback();
-    };
-
-    const readSnapshot = (
-        candidatePath: unknown,
-        expectedFileName: string,
-        expectedSha256: unknown
-    ): ResolvedSnapshotRead => {
+    const readSnapshot = (candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ResolvedSnapshotRead => {
         const normalizedExpectedSha256 = normalizeSha256(expectedSha256);
-        const normalizedCandidate = String(candidatePath || '').trim();
-        if (
-            !normalizedExpectedSha256
-            || !normalizedCandidate
-            || path.basename(expectedFileName) !== expectedFileName
-        ) {
-            return { expectedPath: null, valid: false, sha256: null };
-        }
-        const expectedPath = path.resolve(resolvedReviewsRoot, expectedFileName);
-        const candidateResolvedPath = path.isAbsolute(normalizedCandidate)
-            ? path.resolve(normalizedCandidate)
-            : path.resolve(resolvedReviewsRoot, normalizedCandidate);
-        if (candidateResolvedPath !== expectedPath) {
+        const expectedPath = normalizedExpectedSha256 && resolveExpectedSnapshotPath(reviewsRoot, candidatePath, expectedFileName);
+        if (!normalizedExpectedSha256 || !expectedPath) {
             return { expectedPath: null, valid: false, sha256: null };
         }
         const cacheKey = `${expectedFileName}|${normalizedExpectedSha256}`;
         const cached = cachedReads.get(cacheKey);
-        if (cached) {
-            if (cached.valid) {
-                const currentSha256 = readReviewArtifactFileSha256(expectedPath);
-                if (currentSha256 !== cached.sha256) {
-                    const divergent = { valid: false, sha256: null };
-                    cachedReads.set(cacheKey, divergent);
-                    return { expectedPath, ...divergent };
-                }
-            }
+        if (cached && (!cached.valid || readReviewArtifactFileSha256(expectedPath) === cached.sha256)) {
             return { expectedPath, ...cached };
         }
-        const indexEntry = currentOnly
-            ? readCurrentEntry(expectedFileName)
-            : entriesByFileName.get(expectedFileName);
-        if (!indexEntry || duplicateFileNames.has(expectedFileName)) {
-            const missing = { valid: false, sha256: null };
-            cachedReads.set(cacheKey, missing);
-            return { expectedPath, ...missing };
-        }
-        try {
-            const beforeRead = fs.lstatSync(expectedPath);
-            // Index metadata is only a hint: copying or touching an unchanged snapshot can
-            // change it without changing the evidence. Always authenticate the actual bytes.
-            if (!beforeRead.isFile() || beforeRead.isSymbolicLink()) {
-                const divergent = { valid: false, sha256: null };
-                cachedReads.set(cacheKey, divergent);
-                return { expectedPath, ...divergent };
-            }
-            const actualSha256 = readReviewArtifactFileSha256(expectedPath);
-            if (!actualSha256) {
-                const unreadable = { valid: false, sha256: null };
-                cachedReads.set(cacheKey, unreadable);
-                return { expectedPath, ...unreadable };
-            }
-            const afterRead = fs.lstatSync(expectedPath);
-            const valid = sameFileIdentity(beforeRead, afterRead)
-                && actualSha256 === normalizedExpectedSha256;
-            const result: CachedSnapshotRead = {
-                valid,
-                sha256: actualSha256
-            };
-            cachedReads.set(cacheKey, result);
-            return { expectedPath, ...result };
-        } catch {
-            const unreadable = { valid: false, sha256: null };
-            cachedReads.set(cacheKey, unreadable);
-            return { expectedPath, ...unreadable };
+        const result = !cached && findEntry(expectedFileName)
+            ? authenticateSnapshotFile(expectedPath, normalizedExpectedSha256)
+            : { valid: false, sha256: null };
+        cachedReads.set(cacheKey, result);
+        return { expectedPath, ...result };
+    };
+    return {
+        reviews_root: reviewsRoot,
+        task_id: taskId,
+        readTextSnapshot(candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ReviewAttemptTextSnapshot {
+            const result = readSnapshot(candidatePath, expectedFileName, expectedSha256);
+            return result.valid && result.expectedPath && result.sha256
+                ? readAuthenticatedText(result.expectedPath, result.sha256)
+                : { content: null, valid: false, sha256: result.sha256 };
+        },
+        readJsonSnapshot(candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ReviewAttemptJsonSnapshot {
+            const result = readSnapshot(candidatePath, expectedFileName, expectedSha256);
+            return result.valid && result.expectedPath && result.sha256
+                ? readAuthenticatedJson(result.expectedPath, result.sha256)
+                : { record: null, valid: false, sha256: result.sha256 };
         }
     };
+}
 
+export function createReviewAttemptArtifactIndex(
+    reviewsRoot: string,
+    taskId: string
+): ReviewAttemptArtifactIndex {
+    const resolvedReviewsRoot = path.resolve(reviewsRoot);
+    const safeTaskId = assertCanonicalTaskId(taskId);
+    const taskEntries = entriesForTask(loadTaskIndex(resolvedReviewsRoot, safeTaskId).index, safeTaskId);
+    // A file name listed twice is ambiguous and is never read.
+    const entriesByFileName = new Map<string, ReviewsIndexEntry | null>();
+    for (const entry of taskEntries) {
+        countNextStepWork('visit:attempt_index_entry');
+        entriesByFileName.set(entry.fileName, entriesByFileName.has(entry.fileName) ? null : entry);
+    }
     return Object.freeze({
-        reviews_root: resolvedReviewsRoot,
-        task_id: safeTaskId,
+        ...createSnapshotReader(resolvedReviewsRoot, safeTaskId, (fileName) => entriesByFileName.get(fileName) ?? null),
         listReceiptSnapshotFileNames(reviewType: string): readonly string[] {
-            if (currentOnly) throw new Error('Exact current review readers cannot enumerate historical receipts.');
             const normalizedReviewType = normalizeReviewType(reviewType);
             const prefix = `${safeTaskId}-${normalizedReviewType}-receipt-`;
             return Object.freeze(taskEntries
@@ -246,77 +239,41 @@ function createReviewAttemptArtifactIndexInternal(reviewsRoot: string, taskId: s
                     && SHA256_PATTERN.test(fileName.slice(prefix.length, -'.json'.length))
                 ))
                 .sort());
+        }
+    });
+}
+
+class CurrentReviewIndexNativeFallback extends Error {}
+
+/** Null means retain the existing complete catalog path. No history enumeration API is exposed. */
+export function createCurrentReviewAttemptArtifactIndex(reviewsRoot: string, taskId: string): ReviewAttemptSnapshotReader | null {
+    const stillCurrent = () => canReadCurrentReviewArtifactEntries(reviewsRoot, taskId);
+    if (!stillCurrent()) return null;
+    const resolvedReviewsRoot = path.resolve(reviewsRoot);
+    const safeTaskId = assertCanonicalTaskId(taskId);
+    const currentReader = createSnapshotReader(resolvedReviewsRoot, safeTaskId, (fileName) => {
+        const entry = readCurrentReviewArtifactIndexEntry(resolvedReviewsRoot, safeTaskId, fileName);
+        if (!entry || !('nativeFallback' in entry)) return entry;
+        countNextStepWork('attempt_current_native_fallback');
+        throw new CurrentReviewIndexNativeFallback();
+    });
+    const readCurrent = <T>(read: (reader: ReviewAttemptSnapshotReader) => T): T => withReviewArtifactReadBarrier(reviewsRoot, () => {
+        const native = () => read(createReviewAttemptArtifactIndex(reviewsRoot, taskId));
+        if (!stillCurrent()) return native();
+        try {
+            const result = read(currentReader);
+            return stillCurrent() ? result : native();
+        } catch (error: unknown) {
+            if (error instanceof CurrentReviewIndexNativeFallback) return native();
+            throw error;
+        }
+    });
+    return Object.freeze({ reviews_root: resolvedReviewsRoot, task_id: safeTaskId,
+        readTextSnapshot(candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ReviewAttemptTextSnapshot {
+            return readCurrent((reader) => reader.readTextSnapshot(candidatePath, expectedFileName, expectedSha256));
         },
-        readTextSnapshot(
-            candidatePath: unknown,
-            expectedFileName: string,
-            expectedSha256: unknown
-        ): ReviewAttemptTextSnapshot {
-            const result = readSnapshot(candidatePath, expectedFileName, expectedSha256);
-            if (!result.valid || !result.expectedPath || !result.sha256) {
-                return { content: null, valid: false, sha256: result.sha256 };
-            }
-            const sharedSnapshot = readReviewArtifactTextSnapshot(result.expectedPath);
-            if (sharedSnapshot.active) {
-                const valid = sharedSnapshot.valid
-                    && sharedSnapshot.value !== null
-                    && sharedSnapshot.sha256 === result.sha256;
-                return {
-                    content: valid ? sharedSnapshot.value : null,
-                    valid,
-                    sha256: valid ? result.sha256 : null
-                };
-            }
-            try {
-                const content = fs.readFileSync(result.expectedPath);
-                const actualSha256 = createHash('sha256').update(content).digest('hex');
-                const valid = actualSha256 === result.sha256;
-                return {
-                    content: valid ? content.toString('utf8') : null,
-                    valid,
-                    sha256: valid ? actualSha256 : null
-                };
-            } catch {
-                return { content: null, valid: false, sha256: null };
-            }
-        },
-        readJsonSnapshot(
-            candidatePath: unknown,
-            expectedFileName: string,
-            expectedSha256: unknown
-        ): ReviewAttemptJsonSnapshot {
-            const result = readSnapshot(candidatePath, expectedFileName, expectedSha256);
-            if (!result.valid || !result.expectedPath || !result.sha256) {
-                return { record: null, valid: false, sha256: result.sha256 };
-            }
-            const sharedSnapshot = readReviewArtifactJsonSnapshot(result.expectedPath);
-            if (sharedSnapshot.active) {
-                const record = sharedSnapshot.valid
-                    && sharedSnapshot.sha256 === result.sha256
-                    && isPlainRecord(sharedSnapshot.value)
-                    ? sharedSnapshot.value
-                    : null;
-                return {
-                    record,
-                    valid: record !== null,
-                    sha256: record === null ? null : result.sha256
-                };
-            }
-            try {
-                const content = fs.readFileSync(result.expectedPath);
-                const actualSha256 = createHash('sha256').update(content).digest('hex');
-                const parsed = actualSha256 === result.sha256
-                    ? JSON.parse(content.toString('utf8')) as unknown
-                    : null;
-                const record = isPlainRecord(parsed) ? freezeRecord(parsed) : null;
-                return {
-                    record,
-                    valid: record !== null,
-                    sha256: record === null ? null : actualSha256
-                };
-            } catch {
-                return { record: null, valid: false, sha256: null };
-            }
+        readJsonSnapshot(candidatePath: unknown, expectedFileName: string, expectedSha256: unknown): ReviewAttemptJsonSnapshot {
+            return readCurrent((reader) => reader.readJsonSnapshot(candidatePath, expectedFileName, expectedSha256));
         }
     });
 }

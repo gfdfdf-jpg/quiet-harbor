@@ -10,8 +10,10 @@ import {
 } from '../../../../core/constants';
 import { readWorkflowConfigForMerge } from '../../../../core/workflow-config';
 import { parseTaskMdTableRow } from '../../../../core/task-md-table';
-import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../../../core/subprocess';
+import { DEFAULT_GIT_TIMEOUT_MS } from '../../../../core/subprocess';
+import { createGitPathSelector, GIT_PATH_LISTING_MAX_BUFFER_BYTES, runGitDiffWithHeadFallback } from '../../../../core/git-helpers';
 import { parseNameStatusZ } from '../../../../core/git-path-output';
+import { buildProtectedOperatorConfirmationCommandParts } from '../../../../gates/next-step/next-step-task-mode-entry-commands';
 import { classifyChange } from '../../../../gates/preflight/classify-change';
 import { getTaskModeEvidence } from '../../../../gates/task-mode/task-mode';
 import { parseSplitCheckpointDetectionSource } from '../../../../gates/split-required/split-checkpoint-scope';
@@ -38,7 +40,7 @@ export function appendNextStepRecoveryHint(message: string, repoRoot: string, ta
     if (!trimmed || !taskId || /\bnext-step\b/.test(trimmed)) {
         return trimmed;
     }
-    return `${trimmed} NextStep: run ${buildNextStepRecoveryCommand(repoRoot, taskId)} and follow its single recommended command before retrying compile-gate.`;
+    return `${trimmed} NextStep: run ${buildNextStepRecoveryCommand(repoRoot, taskId)} and run its recommended composite command when offered, otherwise its single-step command, before retrying compile-gate.`;
 }
 
 export function readConfiguredFullSuiteCommandForCompileGate(repoRoot: string): string | null {
@@ -78,7 +80,7 @@ export function readConfiguredCompileGateCommandForCompileGate(repoRoot: string)
     return { command, configPath: workflowConfigPath };
 }
 
-export function buildUnconfiguredCompileGateCommandMessage(repoRoot: string, configPath: string): string {
+export function buildUnconfiguredCompileGateCommandMessage(repoRoot: string, configPath: string, taskId = '<task-id>'): string {
     const cliPrefix = gateHelpers.isOrchestratorSourceCheckout(repoRoot)
         ? getSourceCliCommand()
         : getBundleCliCommand(resolveBundleNameForTarget(repoRoot));
@@ -86,8 +88,9 @@ export function buildUnconfiguredCompileGateCommandMessage(repoRoot: string, con
     return [
         `Compile gate command is unconfigured in ${normalizedConfigPath}.`,
         'Compile-gate is fail-closed and will not read 40-commands.md as a fallback because compile/build/type-check commands are project-specific.',
-        `Set a real compile/build/type-check command with: ${cliPrefix} workflow set --compile-gate-command "<command>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --target-root ".".`,
-        'If this workspace has not been initialized, rerun agent-init/project discovery so it can record the project-specific compile-gate command.'
+        `Declare this task's command with: ${cliPrefix} gate compile-gate --task-id "${taskId}" --compile-command "<task-compile-command>" --repo-root ".".`,
+        `For a stack without a separate compile phase: ${cliPrefix} gate compile-gate --task-id "${taskId}" --compile-not-applicable-reason "<why this stack has no separate compile phase>" --repo-root ".".`,
+        'These declarations apply only to this task and do not change the shared workflow.'
     ].join(' ');
 }
 
@@ -108,9 +111,9 @@ export function buildDomainReviewSurface(result: ClassificationResult): Record<s
     };
 }
 
+/** An empty diff has nothing to review, whatever lanes the task declares or the project surface offers. */
 export function isZeroDiffBaselineOnlyNoReviewableScope(
     result: ClassificationResult,
-    domainSurface: Record<string, boolean>,
     plannedChangedFiles: string[],
     dirtyWorkspaceBaselineChangedFiles: string[],
     authenticatedNoOpScope = false
@@ -130,8 +133,7 @@ export function isZeroDiffBaselineOnlyNoReviewableScope(
         && zeroDiffGuard?.zero_diff_detected === true
         && zeroDiffGuard?.status === 'BASELINE_ONLY'
         && zeroDiffGuard?.completion_requires_audited_no_op === true
-        && result.triggers.protected_control_plane_changed !== true
-        && !Object.values(domainSurface).some((value) => value === true);
+        && result.triggers.protected_control_plane_changed !== true;
 }
 
 export function getClassificationRenameCount(repoRoot: string, detectionSource: string, changedFiles: string[]): number {
@@ -140,8 +142,6 @@ export function getClassificationRenameCount(repoRoot: string, detectionSource: 
     }
 
     const args = [
-        '-C',
-        repoRoot,
         'diff',
         '--no-ext-diff',
         '--no-textconv',
@@ -151,29 +151,26 @@ export function getClassificationRenameCount(repoRoot: string, detectionSource: 
         '--diff-filter=ACDMRTUXB'
     ];
     const splitCheckpointRange = parseSplitCheckpointDetectionSource(detectionSource);
+    let pathspecs: string[] = [];
     if (splitCheckpointRange) {
-        args.push(splitCheckpointRange.base_commit, splitCheckpointRange.checkpoint_commit, '--', ...changedFiles);
+        args.push(splitCheckpointRange.base_commit, splitCheckpointRange.checkpoint_commit);
+        pathspecs = changedFiles;
     } else if (detectionSource === 'git_staged_only' || detectionSource === 'git_staged_plus_untracked') {
         args.push('--cached');
     } else {
         args.push('HEAD');
-        if (detectionSource === 'explicit_changed_files' && changedFiles.length > 0) {
-            args.push('--', ...changedFiles);
+        if (detectionSource === 'explicit_changed_files') {
+            pathspecs = changedFiles;
         }
     }
 
-    const result = spawnSyncWithTimeout('git', args, {
-        cwd: repoRoot,
-        windowsHide: true,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeoutMs: DEFAULT_GIT_TIMEOUT_MS
-    });
-    if (result.error || result.status !== 0) {
-        return 0;
-    }
-
-    return parseNameStatusZ(String(result.stdout || '')).filter((entry) => /^R\d*$/iu.test(entry.status)).length;
+    // The whole diff is filtered here, so a long list never reaches the command line and a rename keeps both sides.
+    // A rename with either side in the scope counts, as every rename of the workspace counts in git_auto mode.
+    const selected = pathspecs.length > 0 ? createGitPathSelector(pathspecs) : null;
+    return parseNameStatusZ(runGitDiffWithHeadFallback(repoRoot, args,
+        { maxBuffer: GIT_PATH_LISTING_MAX_BUFFER_BYTES, timeoutMs: DEFAULT_GIT_TIMEOUT_MS }))
+        .filter((entry) => /^R\d*$/iu.test(entry.status)
+            && (!selected || selected(entry.path) || (entry.previousPath !== null && selected(entry.previousPath)))).length;
 }
 
 export function getTaskModeEntryTimestampMs(taskModeEvidencePath: string | null): number | null {
@@ -280,13 +277,6 @@ export function resolveClassifyChangeOutputPath(
 
 export function quotePowerShellCliValue(value: string): string {
     return `"${String(value).replace(/`/g, '``').replace(/\$/g, '`$').replace(/"/g, '`"')}"`;
-}
-
-function buildProtectedOperatorConfirmationCommandParts(): string[] {
-    return [
-        '--operator-confirmed yes',
-        '--operator-confirmed-at-utc "<ISO-8601 timestamp>"'
-    ];
 }
 
 export function buildClassifyChangeOrchestratorWorkRestartCommand(params: {

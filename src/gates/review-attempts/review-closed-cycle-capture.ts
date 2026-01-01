@@ -5,7 +5,6 @@ import { resolveTaskModeArtifactPath } from '../task-mode/task-mode-artifact';
 /** Native composition. Full replay is reachable only from captureClosedReviewGate(). */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { cloneJson } from '../../core/immutable-json';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { readInvocationFileContent, readInvocationPathObservation } from '../../core/invocation-file-observation';
 import { isInvocationReadObservationActive } from '../../core/invocation-read-observation';
@@ -15,11 +14,10 @@ import { joinOrchestratorPath } from '../../core/orchestrator-paths';
 import { readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
 import { readTaskTimelineClosedReviewQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import { captureTaskTimelineReadSnapshotSha256, withTaskTimelineFileReadSnapshot } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
-import type { CapturedClosedReviewEvent, ClosedReviewVerifiedCapture } from '../../gate-runtime/timeline/task-closed-review-query';
+import type { CapturedClosedReviewEvent } from '../../gate-runtime/timeline/task-closed-review-query';
 import { withReviewArtifactReadBarrier } from '../../gate-runtime/review-artifacts';
-import { invalidateIndex } from '../../gate-runtime/reviews-index';
-import { resolveWorkflowConfigPath } from '../full-suite/full-suite-validation';
-import { readNormalizedReviewCycleGuardConfig } from '../next-step/next-step-review-cycle-guard-config';
+import { resolveWorkflowConfigPath } from '../../core/full-suite-validation-config';
+import { readTaskReviewCycleGuardConfig } from '../next-step/next-step-review-cycle-guard-config';
 import { readCurrentReviewCyclePreflightFingerprints } from '../next-step/next-step-review-cycle-scope';
 import type { ReviewCycleGuardReadEvaluationResult } from '../next-step/next-step-review-cycle-guard-types';
 import type { TimelineEventEntry } from '../completion/completion-evidence';
@@ -28,8 +26,8 @@ import { createCurrentReviewAttemptArtifactIndex, createReviewAttemptArtifactInd
 import { getReviewHistoryIntegrityViolations, resolveValidatedReviewCycleArtifactForVerdict,
     getReviewCycleValidationArtifactVerdict } from './review-history-integrity';
 import { closedReviewDigest, resolveClosedReviewAuthentication } from './review-closed-cycle-auth';
-import { makeClosedReviewBinding, type ClosedReviewGateCapture, type ClosedReviewGateCaptureRequest } from './review-closed-cycle-gate-hooks';
-import { readClosedReviewHistory, type PublishClosedReviewInput } from './review-closed-cycle-storage';
+import type { ClosedReviewGateCapture, ClosedReviewGateCaptureRequest } from './review-closed-cycle-gate-hooks';
+import { makeClosedReviewBinding, readClosedReviewHistory, type PublishClosedReviewInput } from './review-closed-cycle-storage';
 import { validateClosedReviewOutcome } from './review-closed-cycle-facts';
 import type { ValidatedReviewOutcome } from './review-closed-cycle-summary';
 import { reviewCadenceFailedFromDetails, validateReviewCadenceAdmission } from './review-cadence-admission';
@@ -63,7 +61,7 @@ function assertFilesCurrent(files: readonly CapturedFile[]): void {
             throw new Error('History capture input changed before publication: ' + before.file);
     }
 }
-/** Fixed Q5 policy owners. Late/unattested startup leaves optional acceleration unavailable. */
+/** Fixed policy owners of closed-cycle summaries. Late/unattested startup leaves optional acceleration unavailable. */
 function captureProducerModules() {
     const roots = ['./review-closed-cycle-capture', './review-closed-cycle-storage', './review-closed-cycle-summary',
         './review-history-integrity', '../next-step/next-step-review-cycle-guard-attempts', './review-attempt-artifact-index'];
@@ -128,8 +126,8 @@ function captureInputs(repoRoot: string, eventsRoot: string, taskId: string, con
     const timelinePath = path.join(eventsRoot, taskId + '.jsonl');
     const captured = readTaskTimelineClosedReviewQuery(timelinePath, taskId);
     if (!captured) throw new Error('History capture needs a complete valid canonical timeline.');
-    // Small public clones only; the verifier already retains/freeze-counts the underlying records.
-    const queryCapture = cloneJson(captured) as ClosedReviewVerifiedCapture;
+    // The canonical verifier owns this frozen graph; neither producer nor reader mutates it.
+    const queryCapture = captured;
     const timelineSha = captureTaskTimelineReadSnapshotSha256(timelinePath);
     const auth = resolveClosedReviewAuthentication(repoRoot, producer);
     const reviewsRoot = path.resolve(eventsRoot, '..', 'reviews');
@@ -154,7 +152,7 @@ export const captureClosedReviewGate: ClosedReviewGateCapture = (request): Publi
     if (isInvocationReadObservationActive()) throw new Error('History publication must not run inside a read-only navigation invocation.');
     const eventsRoot = joinOrchestratorPath(request.repoRoot, 'runtime/task-events');
     return withTaskTimelineFileReadSnapshot(path.join(eventsRoot, request.taskId + '.jsonl'), () => {
-        const config = readNormalizedReviewCycleGuardConfig(request.repoRoot);
+        const config = readTaskReviewCycleGuardConfig(request.repoRoot, eventsRoot, request.taskId);
         const captured = captureInputs(request.repoRoot, eventsRoot, request.taskId, config, true);
         if (captured.queryCapture.query.source.sha256 !== request.sourceEventSha256) throw new Error('A newer semantic source superseded this producing gate.');
         nativeSourceAllowed(request, captured.queryCapture.sourceEvent, captured.files);
@@ -209,12 +207,7 @@ export const captureClosedReviewGate: ClosedReviewGateCapture = (request): Publi
     });
 };
 
-/** Deliberate authorized producer invalidation, after the complete native index owner finished. */
-export function prepareClosedReviewCurrentIndex(repoRoot: string): void {
-    // Native invalidation takes its existing index lock. Absence selects native rebuild parity;
-    // it never ignores a pre-existing valid cache omission in a reader.
-    invalidateIndex(joinOrchestratorPath(repoRoot, 'runtime/reviews'));
-}
+export { prepareClosedReviewCurrentIndex } from './review-closed-cycle-gate-hooks';
 
 export function readCapturedClosedReviewGuard(input: { repoRoot: string; eventsRoot: string; taskId: string;
     config: ReviewCycleGuardConfig }): ReviewCycleGuardReadEvaluationResult | null {

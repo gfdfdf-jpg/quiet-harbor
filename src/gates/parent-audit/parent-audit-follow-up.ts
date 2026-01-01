@@ -5,24 +5,14 @@ import { parseCanonicalActiveTaskQueue, formatActiveTaskQueueTable } from '../..
 import { withTaskQueueTransaction, writeTaskQueueFile } from '../../core/task-queue/task-queue-repository';
 import { withTaskPlanMutationLock } from '../../core/task-plan-save';
 import { resolveCanonicalTaskPlanPath } from '../../core/task-plan-read';
-import { serializeTaskPlan, validateTaskPlan, type TaskPlan } from '../../schemas/task-plan';
+import { serializeTaskPlan, validateTaskPlan } from '../../schemas/task-plan';
 import { readParentAuditProofBytes } from '../task-audit/task-audit-summary-decomposed-parent-proofs';
 import { parentDigest, parentRecordDigest, publishParentRecord, readParentRecord, writeParentAuditArtifact } from './parent-audit-auth';
-import { readParentQueue } from './parent-audit-contract';
+import { readParentQueue, type ParentAuditFollowUp } from './parent-audit-queue';
 import type { ParentReviewObservation } from './parent-audit-evidence';
-import type { ParentCompletionContract, ParentRecord, ParentReviewInput } from './parent-audit-types';
+import type { ParentCompletionContract, ParentReviewInput } from './parent-audit-types';
 
-export interface ParentAuditFollowUp extends ParentRecord {
-    kind: 'follow-up';
-    observation_sha256: string;
-    follow_up_task_id: string;
-    profile: string;
-    title: string;
-    notes: string;
-    plan: TaskPlan;
-    plan_bytes_sha256: string;
-    status: 'PREPARED' | 'MATERIALIZED';
-}
+export { isParentAuditFollowUp, readParentAuditFollowUp, type ParentAuditFollowUp } from './parent-audit-queue';
 
 function cell(value: string): string {
     return value.replace(/\r?\n/gu, ' ').replace(/\|/gu, '\\|');
@@ -78,19 +68,4 @@ export function materializeParentAuditFollowUp(root: string, contract: ParentCom
     });
     if (record.status !== 'MATERIALIZED') publishParentRecord(root, { ...record, status: 'MATERIALIZED' });
     return record.follow_up_task_id;
-}
-
-export function readParentAuditFollowUp(root: string, taskId: string): ParentAuditFollowUp | null {
-    const record = readParentRecord<ParentAuditFollowUp>(root, taskId, 'follow-up');
-    if (!record) return null;
-    const entry = readParentQueue(root).entries.get(record.follow_up_task_id);
-    if (record.status !== 'MATERIALIZED' || !entry || entry.title !== record.title || entry.profile !== record.profile
-        || !entry.notes?.includes(record.notes)) throw new Error('Grouped correction was not natively materialized or its acceptance binding changed.');
-    readParentAuditProofBytes(root, resolveCanonicalTaskPlanPath(root, record.follow_up_task_id), record.plan_bytes_sha256);
-    return record;
-}
-
-export function isParentAuditFollowUp(root: string, taskId: string): boolean {
-    const parentId = taskId.replace(/-F[1-9][0-9]*$/u, '');
-    return parentId !== taskId && readParentAuditFollowUp(root, parentId)?.follow_up_task_id === taskId;
 }

@@ -5,6 +5,13 @@
     "nativeLabel": "Español"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Comprobar el estado del sistema",
+    "systemStateCheckHelp": "Esta comprobación lee todas las tareas y puede tardar un poco.",
+    "systemStateCollecting": "Recopilando información…",
+    "systemStateCheckingIntegrity": "Comprobando la integridad del sistema…",
+    "systemStateCheckError": "No se pudo comprobar el estado del sistema.",
+    "systemStateRetry": "Reintentar",
+    "taskDetailLoadError": "No se pudieron cargar los detalles de la tarea.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Cargando informe del espacio de trabajo...",
     "tasksTab": "Tareas",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Medio",
     "profileFindingLow": "Bajo",
     "profileFindingResidualRisk": "Riesgo residual",
+    "profileFindingFixTogether": "Si un hallazgo bloquea la revisión, corregir todos los hallazgos de esa revisión",
     "profileFollowUpTaskProfileTitle": "Perfil de tareas de seguimiento",
     "profileFollowUpTaskProfileHelp": "Elija el perfil para las tareas F generadas. Un nivel más ligero sigue estricto → equilibrado → rápido; rápido se mantiene rápido. Los perfiles personalizados y solo documentación heredan de forma segura el perfil principal.",
     "profileFollowUpTaskProfileMode": "Modo de selección",
@@ -252,9 +260,13 @@
     "events": "Eventos",
     "gatePass": "Gates superados",
     "gateFail": "Gates fallidos",
-    "fullSuiteState": "Estado de la validación completa",
-    "fullSuiteDuration": "Duración de la validación completa",
-    "fullSuiteTitle": "Validación completa",
+    "fullSuiteState": "Estado de las pruebas de la tarea",
+    "fullSuiteDuration": "Duración de las pruebas de la tarea",
+    "fullSuiteTitle": "Validación de las pruebas de la tarea",
+    "fullSuiteTimelinePassed": "Las pruebas de la tarea se completaron correctamente.",
+    "fullSuiteTimelineFailed": "Las pruebas de la tarea fallaron.",
+    "fullSuiteTimelineWarned": "La validación de las pruebas de la tarea registró una advertencia.",
+    "fullSuiteTimelineSkipped": "Se omitió la validación de las pruebas de la tarea.",
     "fullSuiteCommand": "Comando",
     "fullSuitePlacement": "Ubicación",
     "fullSuiteFreshness": "Vigencia",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Corrección:",
     "taskCommandDiscard": "Cerrar sin ejecución",
     "taskCommandDiscardDescription": "Cierra esta tarea como DONE mediante la puerta protegida task-reset después de limpiar los artefactos de ejecución. Si hace falta, la UI local prepara la disponibilidad auditada de task-reset para esta acción confirmada y restaura la configuración deshabilitada anterior.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Tiempo de espera recomendado para la comprobacion completa:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Tiempo de espera recomendado para el comando de pruebas de la tarea:",
     "fullSuiteTimeoutForecastRecentRuns": "ultimas",
     "fullSuiteTimeoutForecastRunsAverage": "ejecucion(es), promedio",
     "fullSuiteTimeoutForecastMaximum": "maximo",
     "fullSuiteTimeoutForecastSafetyMargin": "margen de seguridad sobre el maximo",
     "fullSuiteTimeoutForecastMinimum": "20%, pero al menos 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "no hay historial reciente compatible de duracion completa; se usa el tiempo de espera configurado",
+    "fullSuiteTimeoutForecastConfiguredReason": "No hay un historial reciente de duración de pruebas de la tarea que coincida; se usa el tiempo de espera configurado",
     "fullSuiteTimeoutBlocker": "El tiempo agotado bloquea la tarea",
     "fullSuiteTimeoutRetryCount": "Reintentos por tiempo agotado",
     "fullSuiteTimeoutMaxAttempts": "Intentos máximos por tiempo agotado",
@@ -424,6 +436,18 @@
     "repair-locks-cleanup-stale": {
       "label": "Limpiar bloqueos obsoletos",
       "description": "Elimina solo bloqueos de task-event y review-artifact que Garda clasifica como obsoletos."
+    }
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Los tiempos agotados repetidos de las pruebas de la tarea se informan como advertencia y no bloquean la finalización."
+        },
+        "false": {
+          "description": "Los tiempos agotados repetidos de las pruebas de la tarea bloquean la finalización y proponen una tarea de reparación."
+        }
+      }
     }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {

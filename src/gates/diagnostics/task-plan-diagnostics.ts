@@ -1,9 +1,10 @@
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readBoundedTaskPlanFile, TASK_PLAN_READ_MAX_BYTES } from '../../core/task-plan-read';
-import { computeTaskPlanDigest, validateTaskPlan } from '../../schemas/task-plan';
+import { computeTaskPlanDigest, validateTaskPlan, type TaskPlan } from '../../schemas/task-plan';
 import { joinOrchestratorPath, normalizePath, resolvePathInsideRepo } from '../shared/helpers';
 import type { TaskModeArtifact } from '../task-mode/task-mode-contracts';
+import { getCurrentTaskModeEvidence } from '../task-mode/task-mode-evidence';
 
 export interface TaskPlanDiagnostics {
     state: 'attached_json' | 'markdown_guidance' | 'none' | 'invalid';
@@ -20,26 +21,50 @@ function displayPath(repoRoot: string, file: string): string {
         .replace(/[\u0000-\u001f\u007f]/gu, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
-function inspectAttachment(repoRoot: string, taskId: string, entry: EntryPlanMetadata): TaskPlanDiagnostics['evidence'] {
+function inspectAttachment(repoRoot: string, taskId: string, entry: EntryPlanMetadata): {
+    evidence: TaskPlanDiagnostics['evidence']; plan?: TaskPlan;
+} {
     const metadata = entry.plan || entry.markdown_working_plan;
-    if (!metadata) return 'not_attached';
+    if (!metadata) return { evidence: 'not_attached' };
     const file = 'plan_path' in metadata ? metadata.plan_path : metadata.working_plan_path;
     try {
         const resolved = resolvePathInsideRepo(file, repoRoot, { allowMissing: true, enforceInside: true })!;
         const content = readBoundedTaskPlanFile(repoRoot, resolved, TASK_PLAN_READ_MAX_BYTES);
-        if (content === null) return 'attachment_missing';
+        if (content === null) return { evidence: 'attachment_missing' };
         if (!entry.plan) {
-            return createHash('sha256').update(content, 'utf8').digest('hex') === entry.markdown_working_plan!.working_plan_sha256
-                ? 'current' : 'attachment_changed';
+            return { evidence: createHash('sha256').update(content, 'utf8').digest('hex') === entry.markdown_working_plan!.working_plan_sha256
+                ? 'current' : 'attachment_changed' };
         }
         const plan = validateTaskPlan(JSON.parse(content));
-        if (plan.task_id !== taskId || plan.status !== 'approved') return 'attachment_invalid';
+        if (plan.task_id !== taskId || plan.status !== 'approved') return { evidence: 'attachment_invalid' };
         const digest = computeTaskPlanDigest(plan);
-        if (plan.plan_sha256 && plan.plan_sha256 !== digest) return 'attachment_invalid';
-        return digest === entry.plan.plan_sha256 ? 'current' : 'attachment_changed';
+        if (plan.plan_sha256 && plan.plan_sha256 !== digest) return { evidence: 'attachment_invalid' };
+        return digest === entry.plan.plan_sha256 ? { evidence: 'current', plan } : { evidence: 'attachment_changed' };
     } catch {
-        return 'attachment_invalid';
+        return { evidence: 'attachment_invalid' };
     }
+}
+
+export function readRequiredTaskPlanValidationCommands(repoRoot: string, taskId: string, entry: EntryPlanMetadata): string[] {
+    const current = getCurrentTaskModeEvidence(repoRoot, taskId);
+    if (current.evidence_status !== 'PASS') {
+        throw new Error(`Required task validation cannot be resolved from current task-entry evidence (${current.evidence_status}).`);
+    }
+    if (entry.plan?.plan_path !== current.plan?.plan_path || entry.plan?.plan_sha256 !== current.plan?.plan_sha256) {
+        throw new Error('Required task validation plan does not match the current task entry.');
+    }
+    if (!current.plan) return [];
+    const result = inspectAttachment(repoRoot, taskId, current);
+    if (!result.plan) {
+        if (current.plan.has_required_validation_commands === false) return [];
+        throw new Error(`Required task validation cannot be resolved from the approved JSON plan (${result.evidence}). Restore the original task-entry attachment.`);
+    }
+    const commands = result.plan.required_validation_commands ?? [];
+    if (!commands.length && current.plan.has_required_validation_commands === true) {
+        throw new Error('The approved JSON plan does not match the required validation declared at task entry.');
+    }
+    // Verify the exact approved plan first, then match the command runner's trimming.
+    return commands.map(command => command.trim());
 }
 
 /** Read only the entry attachment; never discover or attach a second plan after start. */
@@ -56,7 +81,7 @@ export function buildTaskPlanDiagnostics(
         try {
             file = resolvePathInsideRepo(entry.plan?.plan_path || entry.markdown_working_plan!.working_plan_path,
                 repoRoot, { allowMissing: true, enforceInside: true })!;
-            evidence = inspectAttachment(repoRoot, taskId, entry);
+            evidence = inspectAttachment(repoRoot, taskId, entry).evidence;
         } catch {
             evidence = 'attachment_invalid';
         }

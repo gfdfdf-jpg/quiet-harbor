@@ -384,32 +384,3 @@ export function buildBudgetComparison(
         summary_line: parts.length > 0 ? parts.join(', ') : 'no forecast data'
     };
 }
-
-export function formatBudgetForecastText(forecast: BudgetForecast): string {
-    const lines: string[] = [];
-    lines.push('Budget Forecast:');
-    if (forecast.depth_escalated) {
-        lines.push(`  Depth: ${forecast.requested_depth} -> ${forecast.effective_depth} (escalated)`);
-    } else {
-        lines.push(`  Depth: ${forecast.effective_depth}`);
-    }
-    lines.push(`  PathMode: ${forecast.path_mode}`);
-    lines.push(`  Scope: ${forecast.changed_files_count} files, ${forecast.changed_lines_total} lines`);
-    lines.push(`  Required reviews: ${forecast.required_reviews.length > 0 ? forecast.required_reviews.join(', ') : 'none'}`);
-
-    if (forecast.review_budget_estimates.length > 0) {
-        for (const est of forecast.review_budget_estimates) {
-            lines.push(`    ${est.review_type}: ~${est.estimated_tokens} tokens (${est.basis})`);
-        }
-    }
-
-    lines.push(`  Compile gate: ~${forecast.compile_gate_estimated_tokens} tokens`);
-    lines.push(`  Total forecast: ~${forecast.total_forecast_tokens} tokens`);
-
-    if (forecast.token_economy_active_for_depth) {
-        lines.push(`  Token economy savings estimate: ~${forecast.forecast_savings_estimate} tokens`);
-        lines.push(`  Effective forecast: ~${forecast.effective_forecast_tokens} tokens`);
-    }
-
-    return lines.join('\n');
-}

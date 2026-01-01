@@ -9,6 +9,7 @@ import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../../../src/core/project
 import { OPTIONAL_QUALITY_CHECKS_ENABLED_NOTICE } from '../../../../src/core/workflow-config';
 import { printUpdateAnnouncementSections } from '../../../../src/cli/commands/shared-command-utils';
 import { withLifecycleOperationLock } from '../../../../src/lifecycle/lock/lifecycle-lock';
+import { latestReleasedRetiredSkillCopy, readTree, writeRetiredSkillCopy } from '../../runtime/retired-skill-fixtures';
 
 type UpdateCommandModule = typeof import('../../../../src/cli/commands/update-command');
 
@@ -1229,6 +1230,86 @@ test('handleUpdateGit uses latest applied version for announcements when lifecyc
         } finally {
             reloaded.restore();
             restoreCachedModule(fixture.bundleUpdateModulePath, originalBundleModule);
+        }
+    } finally {
+        fixture.cleanup();
+    }
+});
+
+test('handleCheckUpdate without apply reports what an update would do with retired skill copies and changes nothing', async () => {
+    const packageJson: PackageJsonLike = { name: 'garda-agent-orchestrator', version: '1.0.0' };
+    const checkUpdateModulePath = require.resolve('../../../../src/lifecycle/check-update');
+    const fixture = makeTempBundleFixture();
+    try {
+        const bundleRoot = path.join(fixture.workspaceRoot, 'garda-agent-orchestrator');
+        const shippedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration'));
+        const modifiedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration-depth1'));
+        fs.appendFileSync(path.join(modifiedRoot, 'SKILL.md'), 'Edited locally.\n');
+        const before = [readTree(shippedRoot), readTree(modifiedRoot)];
+        const reloaded = loadFreshUpdateCommandWithStubs({
+            [checkUpdateModulePath]: {
+                async runCheckUpdate() {
+                    return {
+                        targetRoot: fixture.workspaceRoot, sourceType: 'path', sourceReference: 'fixture',
+                        currentVersion: '1.1.0', latestVersion: '1.2.0', updateAvailable: true, updateApplied: false,
+                        checkUpdateResult: 'UPDATE_AVAILABLE', trustPolicy: 'overridden', trustOverrideUsed: true, trustOverrideSource: 'cli'
+                    };
+                }
+            }
+        });
+        try {
+            const lines = plainLines(await captureConsoleLogsWithNoColor(async () => {
+                await reloaded.module.handleCheckUpdate(['--target-root', fixture.workspaceRoot, '--no-prompt', '--trust-override'], packageJson);
+            }));
+            assertPlainLine(lines, 'Retired skills (planned for update apply; nothing changed)');
+            assertPlainLine(lines, '  orchestration: would remove (unmodified copy shipped by an earlier release)');
+            assert.ok(lines.some((line) => line.startsWith('  orchestration-depth1: would keep (modified or unrecognised copy; ignored and still content-scanned (')),
+                lines.join('\n'));
+            const json = JSON.parse((await captureConsoleLogs(async () => {
+                await reloaded.module.handleCheckUpdate(['--target-root', fixture.workspaceRoot, '--no-prompt', '--trust-override', '--json'], packageJson);
+            })).join('\n'));
+            assert.deepEqual(json.retiredSkillCopies.map((entry: { action: string }) => entry.action), ['would-remove', 'would-keep']);
+            assert.equal(json.retiredSkillCopiesPlanned, true);
+            assert.deepEqual([readTree(shippedRoot), readTree(modifiedRoot)], before);
+        } finally {
+            reloaded.restore();
+        }
+    } finally {
+        fixture.cleanup();
+    }
+});
+
+test('handleCheckUpdate --apply says retired skill copies were not handled when the applying runtime returned no outcomes', async () => {
+    const packageJson: PackageJsonLike = { name: 'garda-agent-orchestrator', version: '1.0.0' };
+    const checkUpdateModulePath = require.resolve('../../../../src/lifecycle/check-update');
+    const fixture = makeTempBundleFixture();
+    try {
+        const bundleRoot = path.join(fixture.workspaceRoot, 'garda-agent-orchestrator');
+        const shippedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration'));
+        const before = readTree(shippedRoot);
+        const reloaded = loadFreshUpdateCommandWithStubs({
+            [checkUpdateModulePath]: {
+                async runCheckUpdate() {
+                    // An applying runtime that does not report retired skill outcomes (no lifecycle result).
+                    return {
+                        targetRoot: fixture.workspaceRoot, sourceType: 'path', sourceReference: 'fixture',
+                        currentVersion: '1.0.0', latestVersion: '1.1.0', updateAvailable: true, updateApplied: true,
+                        checkUpdateResult: 'UPDATED', trustPolicy: 'overridden', trustOverrideUsed: true, trustOverrideSource: 'cli'
+                    };
+                }
+            }
+        });
+        try {
+            const lines = plainLines(await captureConsoleLogsWithNoColor(async () => {
+                await reloaded.module.handleCheckUpdate(
+                    ['--target-root', fixture.workspaceRoot, '--apply', '--no-prompt', '--trust-override'], packageJson);
+            }));
+            assertPlainLine(lines, 'Retired skills (not handled by the runtime that applied this update; the next update with this version handles it)');
+            assertPlainLine(lines, '  orchestration: would remove (unmodified copy shipped by an earlier release)');
+            assert.ok(!lines.includes('Retired skills (planned for update apply; nothing changed)'), lines.join('\n'));
+            assert.deepEqual(readTree(shippedRoot), before);
+        } finally {
+            reloaded.restore();
         }
     } finally {
         fixture.cleanup();

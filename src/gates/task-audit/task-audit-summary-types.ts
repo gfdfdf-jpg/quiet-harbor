@@ -25,8 +25,10 @@ import type { ReviewFindingsAuditSummary } from './task-audit-summary-review-fin
 import type { TaskQueueEntry } from '../../core/task-queue-read';
 import type { FinalCloseoutOrchestratorDefectCaptureSummary } from './task-audit-summary-orchestrator-defects';
 import type { WorkspaceSnapshotRequest } from '../workspace/workspace-snapshot-cache';
+import type { TaskTestEvidenceFormatSummary } from '../../core/task-test-evidence-format';
 
 export interface TaskAuditSummaryOptions {
+    isolatedTaskCommit?: boolean;
     taskId: string;
     repoRoot: string;
     eventsRoot?: string | null;
@@ -45,6 +47,7 @@ export interface ParentAuditEventReference {
 export type DecomposedParentRequiredProof =
     | 'authenticated-decomposition'
     | 'source-qualified-child-acceptance'
+    | 'native-child-completion'
     | 'preserved-parent-wip'
     | 'full-suite-composition'
     | 'parent-memory-impact'
@@ -59,6 +62,7 @@ export interface DecomposedParentAuditFacts {
     childGraphComplete: boolean;
     decomposition: ParentAuditEventReference | null;
     completion: ParentAuditEventReference | null;
+    childCompletions?: readonly ParentAuditEventReference[];
     historicalFailures: readonly string[];
     fullSuiteRequired: boolean;
     projectMemoryRequired: boolean | null;
@@ -72,10 +76,26 @@ export interface DecomposedParentAuditRequirements {
     violations: string[];
 }
 
+/**
+ * Check results confirmed for the audited files. Gate statuses come from the current-cycle lifecycle outcomes;
+ * selected checks list distinct commands of authenticated passing runs bound to the current preflight and file
+ * content. `count_complete` is false when the bounded read could not see every run, so no count is reported.
+ */
+export interface FinalCloseoutCheckResults {
+    compile_gate: 'PASS' | 'FAIL' | 'MISSING' | 'NOT_REQUIRED';
+    task_test_gate: 'PASS' | 'FAIL' | 'MISSING' | 'NOT_REQUIRED';
+    selected_checks: {
+        status: 'CONFIRMED' | 'NONE' | 'UNAVAILABLE';
+        commands: string[];
+        count_complete: boolean;
+    };
+}
+
 export interface FinalCloseoutArtifact {
     schema_version: 1;
     event_source: 'task-audit-summary';
     task_id: string;
+    opened_by?: string;
     generated_utc: string;
     audit_status: 'PASS' | 'BLOCKED' | 'INCOMPLETE';
     status: 'READY' | 'NOT_READY';
@@ -101,11 +121,15 @@ export interface FinalCloseoutArtifact {
         review_execution_policy_summary_line?: string | null;
         full_suite_timeout?: FinalCloseoutFullSuiteTimeoutSummary | null;
         workflow_config_audit?: FinalCloseoutWorkflowConfigAuditSummary | null;
+        task_test_evidence?: TaskTestEvidenceFormatSummary | null;
+        check_results?: FinalCloseoutCheckResults | null;
     } | null;
     docs: FinalCloseoutDocsSummary;
     project_memory?: FinalCloseoutProjectMemorySummary | null;
     orchestrator_defect_capture?: FinalCloseoutOrchestratorDefectCaptureSummary;
     known_non_blocking_signals?: KnownNonBlockingSignal[];
+    /** Present only for a decomposed parent: the children whose native completion or SOURCE proves acceptance. */
+    aggregate_acceptance?: FinalCloseoutAggregateAcceptance | null;
     token_economy: ReturnType<typeof buildTokenEconomySummary> | null;
     task_cycle_diagnostics?: FinalCloseoutTaskCycleDiagnostics;
     task_queue_status_contract?: TaskQueueStatusContract;
@@ -118,6 +142,14 @@ export interface FinalCloseoutArtifact {
     commit_command_template: string;
     commit_command_suggestion: string;
     commit_question: string;
+}
+
+export interface FinalCloseoutAggregateAcceptance {
+    /** ACCEPTED only when the aggregate audit passed; otherwise the listed children are what was proven so far. */
+    status: 'ACCEPTED' | 'INCOMPLETE';
+    child_task_ids: string[];
+    accepted_children: Array<{ task_id: string; basis: 'commit' | 'audited-no-op'; commit_sha: string }
+        | { task_id: string; basis: 'native-completion'; completion_event_sha256: string }>;
 }
 
 export interface FinalCloseoutTaskCycleDiagnostics {
@@ -133,6 +165,7 @@ export interface FinalCloseoutTaskCycleDiagnostics {
 }
 
 export interface FinalCloseoutFullSuiteTimeoutSummary {
+    task_selection?: boolean;
     artifact_present: boolean;
     status: string | null;
     timed_out: boolean | null;
@@ -219,6 +252,9 @@ export interface FinalCloseoutReviewTimingAuditEntry {
     review_type: string;
     reviewer_identity: string | null;
     reviewer_execution_mode: string | null;
+    /** Present only when the receipt carries the operator-declared reviewer provider/model. */
+    reviewer_provider?: string;
+    reviewer_model?: string;
     reused_existing_review: boolean;
     receipt_path: string;
     receipt_sha256: string | null;

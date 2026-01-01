@@ -1,4 +1,6 @@
 import { collectRemediationOriginCandidates } from '../review-remediation/review-remediation-origin';
+import type { NextStepReviewerBookkeepingOperation } from './next-step-command-execution';
+import type { NextStepDecisionRoutePayload } from './next-step-decision-route-groups';
 import type { ReviewArtifactState } from './next-step-review-artifact-readers';
 
 /**
@@ -8,14 +10,19 @@ import type { ReviewArtifactState } from './next-step-review-artifact-readers';
  * The operator's rules treat such a change like a fix after a failed review: a passed review the change does not
  * reach is kept, a small fix inside its scope repeats it in DELTA, a large one in FULL, and a change that cannot
  * be authenticated or classified repeats every review in FULL. A reviewer that had already finished is a passed
- * review too: its result is recorded first, against the tree it reviewed.
+ * review too: its result is recorded first, against the tree it reviewed. A reviewer that is still working is not
+ * abandoned for a file it does not review, such as a new document: it finishes and is recorded, then the change counts.
  */
 export interface ScopeChangeAfterReviewRecovery {
-    nextGate: 'record-review-result' | 'restart-review-cycle';
+    nextGate: 'complete-reviewer-launch' | 'record-review-invocation' | 'record-review-result' | 'restart-review-cycle';
     title: string;
     label: string;
     reason: string;
     command: string;
+    /** The typed step of a finished review that is recorded first. */
+    returnedReview?: NextStepReviewerBookkeepingOperation | null;
+    /** The bound commands of a review that is still running; they replace `label` and `command`. */
+    commands?: NextStepDecisionRoutePayload['commands'];
 }
 
 /**
@@ -50,6 +57,7 @@ export function resolvePassedReviewRemediationOrigin(options: {
 export function buildRecordFinishedReviewRecovery(options: {
     reviewType: string;
     command: string;
+    operation?: NextStepReviewerBookkeepingOperation | null;
 }): ScopeChangeAfterReviewRecovery {
     return {
         nextGate: 'record-review-result',
@@ -60,7 +68,27 @@ export function buildRecordFinishedReviewRecovery(options: {
             + 'it is bound to the tree it reviewed, not to the changed workspace. Then rerun next-step: the change is '
             + 'measured against the recorded review, which is kept when the change does not reach its scope and repeats '
             + 'in DELTA or FULL when it does.',
-        command: options.command
+        command: options.command,
+        returnedReview: options.operation
+    };
+}
+
+export function buildFinishRunningReviewRecovery(review: {
+    reviewType: string;
+    gate: Exclude<ScopeChangeAfterReviewRecovery['nextGate'], 'restart-review-cycle'>;
+    commands: NextStepDecisionRoutePayload['commands'];
+}): ScopeChangeAfterReviewRecovery {
+    return {
+        // Literal gates keep the route visible to the navigator's source route inventory.
+        nextGate: review.gate === 'complete-reviewer-launch' ? 'complete-reviewer-launch'
+            : review.gate === 'record-review-invocation' ? 'record-review-invocation' : 'record-review-result',
+        title: `Let the running '${review.reviewType}' reviewer finish before handling the change.`,
+        label: review.commands[0].label,
+        reason: `Files were added while the '${review.reviewType}' reviewer was working, but every file it reviews is unchanged, `
+            + 'so its review stays valid. Do not start another reviewer and do not change the reviewed files. Wait for its report, '
+            + 'then run the command below and record the result. After that next-step handles the added files.',
+        command: review.commands[0].command,
+        commands: review.commands
     };
 }
 
@@ -72,8 +100,7 @@ export function buildPassedReviewRemediationRecovery(options: {
     return {
         nextGate: 'restart-review-cycle',
         title: 'Restart the review cycle for the change made after passed reviews.',
-        label: 'Restart the review cycle for the change: replace all eight <analysis> fields with task-specific details '
-            + '(at least 120 characters total; name an affected file)',
+        label: 'Restart the review cycle for the change',
         reason: `Files changed after review(s) ${options.passedReviewTypes.map((reviewType) => `'${reviewType}'`).join(', ')} `
             + 'passed and before the review gate closed. restart-review-cycle measures the change against the authenticated '
             + `'${options.originReviewType}' review baseline: a review the change does not reach is kept, a small fix inside a `

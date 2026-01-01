@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -71,6 +72,7 @@ function setupUpdateWorkspace(repoRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     const answers = {
@@ -673,7 +675,6 @@ describe('runRollback (snapshot mode)', () => {
     it('preserves project-memory user content across snapshot rollback', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Initial materialization
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -682,7 +683,6 @@ describe('runRollback (snapshot mode)', () => {
                 skipManifestValidation: true
             });
 
-            // Add user content to project-memory
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             fs.mkdirSync(pmDir, { recursive: true });
             fs.writeFileSync(path.join(pmDir, 'context.md'),
@@ -713,7 +713,6 @@ describe('runRollback (snapshot mode)', () => {
 
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '9.9.9');
 
-            // Rollback to previous version
             const rollbackResult = await runRollback({
                 targetRoot: projectRoot,
                 bundleRoot
@@ -797,7 +796,6 @@ describe('runRollback (version mode)', () => {
     it('rolls back to a specific version via sourcePath', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Run initial update so the workspace is materialized
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -811,7 +809,6 @@ describe('runRollback (version mode)', () => {
             copyDirRecursive(bundleRoot, olderSource);
             injectBundleUpdate(olderSource, 'OLDER_VERSION_MARKER', '1.0.0');
 
-            // Now update to a "newer" version
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'NEWER_VERSION_MARKER', '9.9.9');
@@ -834,7 +831,6 @@ describe('runRollback (version mode)', () => {
 
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '9.9.9');
 
-            // Rollback to version 1.0.0 via sourcePath
             const rollbackResult = await runRollback({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -986,7 +982,6 @@ describe('runRollback (version mode)', () => {
     it('finds and uses a matching rollback snapshot when the requested version exists in snapshots', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Initial materialization
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1057,7 +1052,6 @@ describe('runRollback (version mode)', () => {
 
             const currentVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim();
 
-            // Create a source at the same version
             const sameVersionSource = path.join(projectRoot, 'same-version-source');
             copyDirRecursive(bundleRoot, sameVersionSource);
 
@@ -1120,7 +1114,6 @@ describe('runRollback (version mode)', () => {
                 skipManifestValidation: true
             });
 
-            // Update to newer version
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'NEWER_MARKER', '9.9.9');
@@ -1143,7 +1136,6 @@ describe('runRollback (version mode)', () => {
 
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '9.9.9');
 
-            // Create older source
             const olderSource = path.join(projectRoot, 'older-source');
             copyDirRecursive(bundleRoot, olderSource);
             fs.writeFileSync(path.join(olderSource, 'VERSION'), '1.0.0\n', 'utf8');
@@ -1163,7 +1155,6 @@ describe('runRollback (version mode)', () => {
             assert.equal((dryResult as Record<string, unknown>).syncStatus, 'SKIPPED_DRY_RUN');
             assert.equal((dryResult as Record<string, unknown>).installStatus, 'SKIPPED_DRY_RUN');
             assert.equal(dryResult.safetySnapshotCreated, false);
-            // VERSION should be unchanged
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '9.9.9');
         } finally {
             removePathRecursive(projectRoot);
@@ -1181,7 +1172,6 @@ describe('runRollback (version mode)', () => {
                 skipManifestValidation: true
             });
 
-            // Update to newer version
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'NEWER_MARKER', '9.9.9');
@@ -1205,7 +1195,6 @@ describe('runRollback (version mode)', () => {
             const preRollbackVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim();
             assert.equal(preRollbackVersion, '9.9.9');
 
-            // Create source for 1.0.0
             const olderSource = path.join(projectRoot, 'older-source');
             copyDirRecursive(bundleRoot, olderSource);
             fs.writeFileSync(path.join(olderSource, 'VERSION'), '1.0.0\n', 'utf8');

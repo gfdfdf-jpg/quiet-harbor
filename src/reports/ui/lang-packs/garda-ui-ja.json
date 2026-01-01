@@ -5,6 +5,13 @@
     "nativeLabel": "日本語"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "システムの状態を確認",
+    "systemStateCheckHelp": "すべてのタスクを読み取るため、確認に時間がかかることがあります。",
+    "systemStateCollecting": "情報を収集しています…",
+    "systemStateCheckingIntegrity": "システムの整合性を確認しています…",
+    "systemStateCheckError": "システムの状態を確認できませんでした。",
+    "systemStateRetry": "再試行",
+    "taskDetailLoadError": "タスクの詳細を読み込めませんでした。",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "ワークスペース レポートを読み込んでいます...",
     "tasksTab": "タスク",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "中",
     "profileFindingLow": "低",
     "profileFindingResidualRisk": "残存リスク",
+    "profileFindingFixTogether": "レビューをブロックする指摘があれば、そのレビューの全指摘をまとめて修正",
     "profileFollowUpTaskProfileTitle": "フォローアップタスクのプロファイル",
     "profileFollowUpTaskProfileHelp": "生成される F タスクのプロファイルを選択します。1 段階軽くする場合は厳格 → バランス → 高速となり、高速はそのままです。カスタムおよびドキュメント専用プロファイルは安全のため親を継承します。",
     "profileFollowUpTaskProfileMode": "選択モード",
@@ -252,9 +260,13 @@
     "events": "イベント",
     "gatePass": "成功したゲート",
     "gateFail": "失敗したゲート",
-    "fullSuiteState": "完全検証の状態",
-    "fullSuiteDuration": "完全検証の所要時間",
-    "fullSuiteTitle": "完全検証",
+    "fullSuiteState": "タスクのテストの状態",
+    "fullSuiteDuration": "タスクのテストの実行時間",
+    "fullSuiteTitle": "タスクのテスト検証",
+    "fullSuiteTimelinePassed": "タスクのテストに合格しました。",
+    "fullSuiteTimelineFailed": "タスクのテストに失敗しました。",
+    "fullSuiteTimelineWarned": "タスクのテスト検証で警告が記録されました。",
+    "fullSuiteTimelineSkipped": "タスクのテスト検証はスキップされました。",
     "fullSuiteCommand": "コマンド",
     "fullSuitePlacement": "実行位置",
     "fullSuiteFreshness": "鮮度",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "修復:",
     "taskCommandDiscard": "実行せずに閉じる",
     "taskCommandDiscardDescription": "実行時アーティファクトを消去した後、保護された task-reset ゲートでこのタスクを DONE として閉じます。必要な場合、ローカル UI がこの確認済みアクション用に監査済み task-reset 準備状態を整え、以前の無効設定を復元します。",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "推奨されるフルスイートコマンドのタイムアウト:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "タスクのテストコマンドに推奨されるタイムアウト：",
     "fullSuiteTimeoutForecastRecentRuns": "直近",
     "fullSuiteTimeoutForecastRunsAverage": "回の平均",
     "fullSuiteTimeoutForecastMaximum": "最大",
     "fullSuiteTimeoutForecastSafetyMargin": "最大値に対する安全マージン",
     "fullSuiteTimeoutForecastMinimum": "20%、ただし最低30秒",
-    "fullSuiteTimeoutForecastConfiguredReason": "一致する最近のフルスイート実行時間履歴がないため、設定済みタイムアウトを使用します",
+    "fullSuiteTimeoutForecastConfiguredReason": "一致する最近のタスクテストの実行時間履歴がないため、設定済みのタイムアウトを使用します",
     "fullSuiteTimeoutBlocker": "タイムアウトでタスクをブロック",
     "fullSuiteTimeoutRetryCount": "タイムアウト再試行回数",
     "fullSuiteTimeoutMaxAttempts": "タイムアウト最大試行回数",
@@ -424,6 +436,18 @@
     "repair-locks-cleanup-stale": {
       "label": "古いlockを削除",
       "description": "Gardaが古いと分類したtask-eventとreview-artifactのlockだけを削除します。"
+    }
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "繰り返しのタスクのテストタイムアウトは警告として報告され、完了をブロックしません。"
+        },
+        "false": {
+          "description": "繰り返しのタスクのテストタイムアウトはタスク完了をブロックし、修復タスクを提案します。"
+        }
+      }
     }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {

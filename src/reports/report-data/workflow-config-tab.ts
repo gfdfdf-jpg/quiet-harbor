@@ -29,7 +29,7 @@ import { readJsonObject } from './shared';
 import type { ReportDataUnavailableEntry, ReportWorkflowConfigTab, ReportWorkflowSetting } from './types';
 
 const KNOWN_REVIEW_TYPES: readonly string[] = KNOWN_REVIEW_TYPE_IDS;
-const FALLBACK_PROFILE_IDS = ['balanced', 'fast', 'strict', 'docs-only'];
+const FALLBACK_PROFILE_IDS = ['balanced', 'fast', 'free', 'strict', 'docs-only'];
 const OPTIONAL_SKILL_SELECTION_POLICY_KEY = 'optional_skill_selection_policy.mode';
 const LEGACY_OPTIONAL_SKILL_SELECTION_POLICY_MODES = new Set(['advisory', 'required', 'strict']);
 

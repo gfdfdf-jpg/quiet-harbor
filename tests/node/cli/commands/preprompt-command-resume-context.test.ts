@@ -65,9 +65,6 @@ function seedInstructionCorpus(repoRoot: string): void {
         fs.copyFileSync(path.join(SOURCE_ROOT, 'template/docs/agent-rules', name),
             path.join(bundleRoot, 'live/docs/agent-rules', name));
     }
-    const skillRoot = path.join(bundleRoot, 'live/skills/orchestration');
-    fs.mkdirSync(skillRoot, { recursive: true });
-    fs.copyFileSync(path.join(SOURCE_ROOT, 'template/skills/orchestration/SKILL.md'), path.join(skillRoot, 'SKILL.md'));
     const router = path.join(repoRoot, '.agents/workflows/start-task.md');
     fs.mkdirSync(path.dirname(router), { recursive: true });
     fs.writeFileSync(router, buildSharedStartTaskWorkflowContent('AGENTS.md'));
@@ -231,6 +228,10 @@ function runResumeScenario(t: TestContext, scenario: Scenario): ReturnType<typeo
     const selected = recipeFootprint(repoRoot, selection.controller_read_set);
     const effective = selected.missing.length ? full : selected;
     assert.deepEqual(full.missing, []);
+    assert.deepEqual(selected.missing, [], 'every selected controller source and section must exist');
+    for (const source of [...selection.controller_read_set, ...selection.before_code_edit_read_set]) {
+        assert.ok(!source.path.includes('/live/skills/orchestration'), `retired skill read: ${source.path}`);
+    }
     t.diagnostic(`GARDA_RESUME_CONTEXT_MEASUREMENT ${JSON.stringify({
         scenario, phase: selection.phase, gate: current.next_gate, fixture_root_chars: repoRoot.length,
         emitted_json: { chars: json.length, utf8_bytes: Buffer.byteLength(json), sha256: hash(json) },

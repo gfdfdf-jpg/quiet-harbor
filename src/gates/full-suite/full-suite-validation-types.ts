@@ -90,6 +90,7 @@ export interface FullSuiteTimeoutAttemptEvidence {
 
 export interface FullSuiteTimeoutRepairTaskProposal {
     suggested_task_id: string;
+    preview_unavailable?: boolean;
     title: string;
     area: string;
     rationale: string;
@@ -156,6 +157,7 @@ export interface FullSuiteValidationResult {
     command: string;
     placement?: FullSuiteValidationPlacement;
     exit_code: number | null;
+    command_executed?: false;
     timed_out: boolean;
     output_artifact_path: string | null;
     output_retention?: RawOutputRetentionEvidence | null;
@@ -163,7 +165,9 @@ export interface FullSuiteValidationResult {
     failure_chunks: string[][];
     out_of_scope_failure_policy: OutOfScopeFailurePolicy;
     out_of_scope_failure_detected: boolean;
+    in_scope_failure_detected?: boolean;
     out_of_scope_failure_refs?: string[];
+    out_of_scope_failed_tests?: Array<{ file: string; name: string }>;
     out_of_scope_audit_verdict: 'BLOCKED' | 'WARNED' | 'NOT_APPLICABLE';
     harness_failure_detected?: boolean;
     harness_failure_audit_verdict?: 'WARNED' | 'NOT_APPLICABLE';
@@ -182,6 +186,10 @@ export interface FullSuiteValidationResult {
     failure_evidence?: FullSuiteFailureEvidence | null;
     report_attempts?: FullSuiteReportAttempt[];
     task_test_execution_proof?: import('../../core/validation-report-contract').ValidationReportCapture[];
+    task_test_process_evidence?: import('../../core/task-validation-plan').TaskValidationProcessEvidence;
+    task_test_validation_plan?: import('../../core/task-validation-plan').TaskValidationPlan;
+    reused_intermediate_execution?: import('./task-test-intermediate-reuse').ReusedIntermediateTaskTestExecution;
+    reused_intermediate_executions?: import('./task-test-intermediate-reuse').ReusedIntermediateTaskTestExecution[];
 }
 
 export interface FullSuiteFailureEvidenceCopiedLog {
