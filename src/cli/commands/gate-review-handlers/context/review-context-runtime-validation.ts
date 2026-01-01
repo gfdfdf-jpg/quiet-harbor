@@ -7,6 +7,7 @@ import { isAuthenticatedReviewRestartBoundary } from '../../../../gate-runtime/r
 import {
     normalizeCompatibilityReviewerExecutionMode
 } from '../../../../gate-runtime/review-context';
+import { findLatestTimelineSequence } from '../../../../gates/required-reviews/required-reviews-check-dependencies';
 import {
     REVIEW_EVIDENCE_REQUIRED_EXECUTION_MODE
 } from '../../../../gates/review/review-evidence-contract';
@@ -200,8 +201,12 @@ export function assertReviewContextContractOrThrow(options: {
     preflightPayload?: Record<string, unknown> | null;
     requireStrictBindingMetadata?: boolean;
     repoRoot?: string;
+    allowFinishedReviewOfChangedFiles?: boolean;
 }): void {
     const coverageRequired = options.preflightPayload?.review_coverage_contract_required === true;
+    if (options.reviewContext?.review_execution_preserved_by !== undefined) {
+        throw new Error('Preserved review execution is historical reuse evidence only; it cannot authorize a new reviewer launch or result. Rebuild the current review context through next-step.');
+    }
     const reviewContextSchemaVersion = Number(options.reviewContext?.schema_version);
     if (coverageRequired && (!Number.isInteger(reviewContextSchemaVersion) || reviewContextSchemaVersion < 3)) {
         throw new Error(
@@ -246,6 +251,7 @@ export function assertReviewContextContractOrThrow(options: {
         expectedPreflightPayload: options.preflightPayload,
         repoRoot: options.repoRoot || null,
         expectedReviewExecutionValidationAuthority: reviewExecutionValidationAuthority ?? undefined,
+        allowFinishedReviewOfChangedFiles: options.allowFinishedReviewOfChangedFiles,
         ...diffExpectations
     });
     if (options.repoRoot) {
@@ -282,8 +288,7 @@ export function assertExplicitReviewContextRuntimeIdentity(options: {
     const runtimeIdentity = resolveRuntimeReviewerIdentity({
         repoRoot: options.repoRoot,
         taskId: options.taskId,
-        taskModePath: String(options.taskModePath || '').trim(),
-        allowLegacyFallback: true
+        taskModePath: String(options.taskModePath || '').trim()
     });
     if (runtimeIdentity.identity_status !== 'resolved') {
         throw new Error(
@@ -297,8 +302,7 @@ export function assertExplicitReviewContextRuntimeIdentity(options: {
     const resolvedRoutingIdentity = resolveReviewContextRoutingIdentity({
         reviewerRouting: options.reviewerRouting,
         canonicalSourceOfTruth: runtimeIdentity.canonical_source_of_truth,
-        executionProvider: runtimeIdentity.execution_provider,
-        allowLegacyCompatibility: runtimeIdentity.task_mode_identity_backfilled
+        executionProvider: runtimeIdentity.execution_provider
     });
     const reviewContextExecutionProviderSource = normalizeRuntimeIdentitySource(options.reviewerRouting?.execution_provider_source);
     if (!runtimeIdentity.canonical_source_of_truth) {
@@ -409,18 +413,6 @@ function matchesRoutingEvent(
         && !reviewerFallbackReason;
 }
 
-function findLatestTimelineSequence(
-    events: readonly ReviewDependencyTimelineEvent[],
-    predicate: (entry: ReviewDependencyTimelineEvent) => boolean
-): number | null {
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-        if (predicate(events[index])) {
-            return events[index].sequence;
-        }
-    }
-    return null;
-}
-
 export function findMatchingRoutingEvent(
     timelineEvents: readonly ReviewDependencyTimelineEvent[],
     reviewType: string,
@@ -429,7 +421,10 @@ export function findMatchingRoutingEvent(
     reviewerFallbackReason: string | null
 ): ReviewDependencyTimelineEvent | null {
     const normalizedReviewType = String(reviewType || '').trim().toLowerCase();
-    const cycleFloorSequence = resolveReviewCycleFloorSequence(timelineEvents, normalizedReviewType);
+    // A restart of the lane retires its routing, so a launch attempt it abandoned can never be continued or recorded.
+    const cycleFloorSequence = resolveReviewCycleFloorSequence(
+        timelineEvents, normalizedReviewType, timelineEvents.at(-1)?.task_id
+    );
     if (cycleFloorSequence == null) {
         return null;
     }
@@ -464,7 +459,7 @@ function resolveReviewCycleFloorSequence(
     const latestCompilePassSequence = resolveReviewCompileFloorSequence(timelineEvents, findLatestTimelineSequence(
         timelineEvents,
         (entry) => entry.event_type === 'COMPILE_GATE_PASSED'
-    ));
+    ), normalizedReviewType);
     const latestReviewPhaseSequence = findLatestTimelineSequence(
         timelineEvents,
         (entry) => (
@@ -522,7 +517,7 @@ export function findMatchingReviewerInvocationAttestationEvent(
     const normalizedReviewTreeStateSha256 = String(options.reviewTreeStateSha256 || '').trim().toLowerCase();
     const normalizedRoutingEventSha256 = String(options.routingEventSha256 || '').trim().toLowerCase();
     const latestCompileSequence = findLatestTimelineSequence(timelineEvents, entry => entry.event_type === 'COMPILE_GATE_PASSED');
-    const replayFloor = resolveReviewCompileFloorSequence(timelineEvents, latestCompileSequence);
+    const replayFloor = resolveReviewCompileFloorSequence(timelineEvents, latestCompileSequence, normalizedReviewType);
     const needsReplayAttestation = latestCompileSequence != null && replayFloor != null && replayFloor < latestCompileSequence;
     for (let index = timelineEvents.length - 1; index >= 0; index -= 1) {
         const entry = timelineEvents[index];

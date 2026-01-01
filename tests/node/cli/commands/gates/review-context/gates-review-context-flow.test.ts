@@ -17,7 +17,9 @@ import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events'
 import {
     resolveAuthoritativeReviewRemediationDecision
 } from '../../../../../../src/gates/review-remediation/review-remediation-recovery-routing';
+import { getEffectiveDepthForPostPreflightRules } from '../../../../../../src/gates/next-step/next-step-lifecycle-command-builders';
 import { fileSha256, normalizePath } from '../../../../../../src/gates/shared/helpers';
+import { getTaskModeEvidence } from '../../../../../../src/gates/task-mode/task-mode';
 import {
     createTempRepo,
     getReviewsRoot,
@@ -390,6 +392,10 @@ describe('gate build-review-context CLI flow binding', () => {
                 }
             }]
         }, null, 2)}\n`, 'utf8');
+        const workflowPath = path.join(configRoot, 'workflow-config.json');
+        const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+        workflow.review_execution_policy = { mode: 'parallel_all' };
+        fs.writeFileSync(workflowPath, JSON.stringify(workflow, null, 2) + '\n', 'utf8');
         initializeGitRepo(repoRoot);
         fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 7;\n', 'utf8');
         const preflightPath = writePreflight(repoRoot, taskId);
@@ -523,10 +529,25 @@ describe('gate build-review-context CLI flow binding', () => {
                 authoritative_review_classification: authoritativeClassification
             }
         );
-        const currentCycleReuse = await runBuildReviewContextCommand({
+        // The task mode and preflight prescribe depth 2, the depth the code review was recorded at and the depth
+        // next-step passes to build-review-context. Depth 3 is prescribed by nothing, so the tolerant remediation
+        // path is refused for it; that refusal must not block the prescribed-depth reuse that follows.
+        assert.equal(getEffectiveDepthForPostPreflightRules(
+            JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>,
+            getTaskModeEvidence(repoRoot, taskId) as unknown as Record<string, unknown>
+        ), 2, 'precondition: the fixture prescribes review depth 2');
+        const unprescribedDepthBuild = await runBuildReviewContextCommand({
             repoRoot,
             reviewType: 'code',
             depth: '3',
+            preflightPath
+        });
+        assert.equal(unprescribedDepthBuild.reusedReviewEvidence, false, unprescribedDepthBuild.outputLines.join('\n'));
+        assert.match(unprescribedDepthBuild.outputLines.join('\n'), /scope_tolerant_depth=false/u);
+        const currentCycleReuse = await runBuildReviewContextCommand({
+            repoRoot,
+            reviewType: 'code',
+            depth: '2',
             preflightPath
         });
         assert.equal(
@@ -572,10 +593,10 @@ describe('gate build-review-context CLI flow binding', () => {
         const rematerializedReuse = await runBuildReviewContextCommand({
             repoRoot,
             reviewType: 'code',
-            depth: '3',
+            depth: '2',
             preflightPath
         });
-        assert.equal(rematerializedReuse.reusedReviewEvidence, true);
+        assert.equal(rematerializedReuse.reusedReviewEvidence, true, rematerializedReuse.outputLines.join('\n'));
         const rematerializedContext = JSON.parse(fs.readFileSync(codeReviewContextPath, 'utf8')) as Record<string, unknown>;
         assert.equal(
             (rematerializedContext.review_execution as Record<string, unknown>).source,

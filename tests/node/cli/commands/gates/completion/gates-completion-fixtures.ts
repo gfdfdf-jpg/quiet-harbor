@@ -151,31 +151,6 @@ function buildFixtureFindingsContent(options: {
     return `${JSON.stringify(report, null, 2)}\n`;
 }
 
-function createReviewerRoutingFixture(
-    sourceOfTruth: string,
-    executionProviderSource: 'provider_entrypoint' | 'provider_bridge' = 'provider_entrypoint',
-    overrides: Record<string, unknown> = {}
-): Record<string, unknown> {
-    const normalizedSourceOfTruth = String(sourceOfTruth).trim() || 'Codex';
-    const routingPolicy = resolveReviewerRoutingPolicy(normalizedSourceOfTruth, executionProviderSource);
-    return {
-        source_of_truth: normalizedSourceOfTruth,
-        canonical_source_of_truth: normalizedSourceOfTruth,
-        execution_provider: normalizedSourceOfTruth,
-        execution_provider_source: executionProviderSource,
-        identity_status: 'resolved',
-        capability_level: routingPolicy.capability_level,
-        delegation_required: routingPolicy.delegation_required,
-        expected_execution_mode: routingPolicy.expected_execution_mode,
-        fallback_allowed: routingPolicy.fallback_allowed,
-        fallback_reason_required: routingPolicy.fallback_reason_required,
-        actual_execution_mode: null,
-        reviewer_session_id: null,
-        fallback_reason: null,
-        ...overrides
-    };
-}
-
 function resolveReviewerExecutionFixture(
     _taskId: string,
     sourceOfTruth = 'Codex',
@@ -783,8 +758,6 @@ function seedReusableReviewEvidence(
     reviewContextPath: string,
     reviewerIdentity = 'agent:test-reviewer',
     options: {
-        legacyReviewContextIdentity?: boolean;
-        legacyReviewContextSourceOfTruth?: string;
         taskModePath?: string | null;
         sourceOfTruth?: string;
         executionProviderSource?: 'provider_entrypoint' | 'provider_bridge';
@@ -831,23 +804,6 @@ function seedReusableReviewEvidence(
         reviewerSessionId: execution.reviewerIdentity,
         fallbackReason: execution.reviewerFallbackReason
     });
-    if (options.legacyReviewContextIdentity) {
-        const legacyReviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8')) as Record<string, unknown>;
-        const reviewerRouting = legacyReviewContext.reviewer_routing
-            && typeof legacyReviewContext.reviewer_routing === 'object'
-            && !Array.isArray(legacyReviewContext.reviewer_routing)
-            ? legacyReviewContext.reviewer_routing as Record<string, unknown>
-            : {};
-        if (options.legacyReviewContextSourceOfTruth) {
-            reviewerRouting.source_of_truth = options.legacyReviewContextSourceOfTruth;
-        }
-        delete reviewerRouting.canonical_source_of_truth;
-        delete reviewerRouting.execution_provider;
-        delete reviewerRouting.execution_provider_source;
-        delete reviewerRouting.identity_status;
-        legacyReviewContext.reviewer_routing = reviewerRouting;
-        fs.writeFileSync(reviewContextPath, JSON.stringify(legacyReviewContext, null, 2) + '\n', 'utf8');
-    }
     const reviewContextText = fs.readFileSync(reviewContextPath, 'utf8');
     const reviewContext = JSON.parse(reviewContextText) as Record<string, unknown>;
     const reviewTreeStateSha256 = resolveReviewTreeStateSha256(reviewContext);
@@ -1123,6 +1079,7 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
     fs.writeFileSync(path.join(reviewsRoot, `${taskId}-handshake.json`), JSON.stringify({
         schema_version: 1,
         timestamp_utc: new Date().toISOString(),
+        can_launch_subagents: true,
         event_source: 'handshake-diagnostics',
         task_id: taskId,
         status: 'PASSED',
@@ -1136,6 +1093,7 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
         provider_bridge_exists: providerBridgePath !== null,
         routed_to: routedTo,
         execution_provider_source: 'explicit_provider',
+        reviewer_subagent_launch_status: 'launchable',
         runtime_identity_status: 'resolved',
         start_task_router_path: '.agents/workflows/start-task.md',
         start_task_router_exists: true,
@@ -1329,38 +1287,28 @@ function runShellSmokeForTask(repoRoot: string, taskId: string, provider = 'Code
 }
 
 export {
-    PROVIDER_ENTRYPOINT_BY_SOURCE,
-    PROVIDER_BRIDGE_BY_SOURCE,
     escapeRegExp,
-    createReviewerRoutingFixture,
-    resolveReviewerExecutionFixture,
     captureExpectedAsyncError,
     createTempRepo,
-    withDefaultTaskModeRouting,
     runEnterTaskMode,
-    seedRuleFiles,
     getReviewsRoot,
     getOrchestratorRoot,
     loadTaskEventsIoModule,
     loadTimelineSummaryModule,
     writePreflight,
-    appendPreflightClassifiedEvent,
     writeCompilePassEvidence,
     runRequiredReviewsCheckCommand,
-    prepareReviewDiffFixture,
     writeReceiptBackedReviewArtifact,
     writeCleanReviewArtifact,
     seedReusableReviewEvidence,
     seedTaskQueue,
     readTaskQueueStatusFromTaskFile,
     seedInitAnswers,
-    writeHandshakeArtifact,
     runGit,
     initializeGitRepo,
     readTaskTimelineEvents,
     loadTaskEntryRulePack,
     loadPostPreflightRulePack,
     runHandshakeForTask,
-    writeShellSmokeArtifact,
     runShellSmokeForTask
 };

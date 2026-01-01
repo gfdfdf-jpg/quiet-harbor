@@ -42,7 +42,7 @@ function seedNodeFoundationFocusedWrapperFixture(repoRoot: string): void {
     );
 }
 
-function seedExpectedRedPreflight(repoRoot: string, taskId: string): string {
+function seedExpectedRedPreflight(repoRoot: string, taskId: string, target = 'tests/node/gates/focused-command.test.ts'): string {
     const taskPath = path.join(repoRoot, 'TASK.md');
     fs.writeFileSync(
         taskPath,
@@ -64,12 +64,16 @@ function seedExpectedRedPreflight(repoRoot: string, taskId: string): string {
     loadTaskEntryRulePack(repoRoot, taskId);
     runHandshakeForTask(repoRoot, taskId);
     runShellSmokeForTask(repoRoot, taskId);
-    fs.appendFileSync(path.join(repoRoot, 'tests/node/gates/focused-command.test.ts'), '// changed test input\n');
+    fs.appendFileSync(path.join(repoRoot, target), '// changed test input\n');
     runClassifyChangeCommand({ repoRoot, taskId, taskIntent: 'Expected-red wrapper owning fixture',
-        changedFiles: ['tests/node/gates/focused-command.test.ts'], outputPath: preflightPath, emitMetrics: false });
+        changedFiles: [target], outputPath: preflightPath, emitMetrics: false });
     assert.equal(JSON.parse(fs.readFileSync(preflightPath, 'utf8')).scope_category, 'test-only');
     return preflightPath;
 }
+
+/** Without a current preflight only the conventional focused forms run; the refusal names what is missing and how to get it. */
+const MISSING_PREFLIGHT_REJECTION = new RegExp('^Reason: This command requires a current preflight for --command-source targeted-test\\. '
+    + 'No --preflight-path was supplied\\. Run .+ next-step "T-INTERMEDIATE" .+ --preflight-path "<current-preflight>"\\.$', 'mu');
 
 describe('cli/commands/gates intermediate command wrapper', () => {
     it('preserves a nonzero exit and the full redacted log while showing only the last 50 lines', async (t) => {
@@ -103,7 +107,8 @@ describe('cli/commands/gates intermediate command wrapper', () => {
         assert.equal(rawLines[0], 'failure-line-0');
         assert.equal(rawLines[74], 'failure-line-74');
         assert.ok(!raw.includes('secret-value'));
-        assert.deepEqual(result.outputLines.slice(7, 57), rawLines.slice(-50));
+        assert.match(result.outputLines[7], /^Diagnose this failure in the current task\./u);
+        assert.deepEqual(result.outputLines.slice(8, 58), rawLines.slice(-50));
         assert.ok(!result.outputLines.includes('failure-line-0'));
         assert.ok(!result.outputLines.join('\n').includes('secret-value'));
         assert.equal(details.output_artifact_sha256, createHash('sha256').update(raw).digest('hex'));
@@ -264,7 +269,7 @@ describe('cli/commands/gates intermediate command wrapper', () => {
         }
     });
 
-    it('records a bounded nonzero focused test as explicit expected-red evidence', async () => {
+    it('records a bounded nonzero focused test as expected-red pending semantic review', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-EXPECTED-RED';
         try {
@@ -287,25 +292,42 @@ describe('cli/commands/gates intermediate command wrapper', () => {
             });
 
             assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
-            assert.match(result.outputLines.join('\n'), /TEST_FIRST_EXPECTED_FAILURE_RECORDED/u);
+            assert.match(result.outputLines.join('\n'), /TEST_FIRST_ASSERTION_SEMANTICS_PENDING/u);
             const event = readTaskTimelineEvents(repoRoot, taskId)
                 .find((candidate) => candidate.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED');
             assert.ok(event);
-            assert.equal(event.outcome, 'PASS');
+            assert.equal(event.outcome, 'PENDING');
             const details = event.details as Record<string, unknown>;
             assert.equal(details.expected_failure, true);
-            assert.equal(details.recorded_status, 'EXPECTED_FAILURE');
+            assert.equal(details.recorded_status, 'PENDING_REVIEW');
             assert.equal(details.exit_code, 1);
             const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
             assert.equal(details.test_scope_sha256, preflight.metrics.scope_content_sha256);
             const artifact = JSON.parse(fs.readFileSync(String(details.artifact_path), 'utf8')) as Record<string, unknown>;
-            assert.equal(artifact.status, 'EXPECTED_FAILURE');
+            assert.equal(artifact.status, 'PENDING_REVIEW');
             assert.equal(artifact.exit_code, 1);
             assert.equal(artifact.timed_out, false);
             assert.equal(artifact.cancelled, false);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
+    });
+
+    it('records a nonzero focused test in a dot-prefixed directory', async t => {
+        const repoRoot = createTempRepo();
+        t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        const taskId = 'T-EXPECTED-RED';
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot);
+        seedNodeFoundationFocusedWrapperFixture(repoRoot);
+        const target = '.ci/tests/cart.test.cjs';
+        fs.mkdirSync(path.dirname(path.join(repoRoot, target)), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, target), "require('node:test')('cart', () => require('node:assert').equal(1, 2));\n");
+        const preflightPath = seedExpectedRedPreflight(repoRoot, taskId, target);
+        const result = await runIntermediateCommandCommand({ repoRoot, taskId, commandSource: 'targeted-test',
+            command: 'node scripts/node-foundation/build-scripts.cjs test.js ' + target, preflightPath, expectFailure: true, timeoutMs: 60_000 });
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.match(result.outputLines.join('\n'), /TEST_FIRST_ASSERTION_SEMANTICS_PENDING/u);
     });
 
     it('fails closed when an expected-red focused test unexpectedly passes', async () => {
@@ -383,7 +405,7 @@ describe('cli/commands/gates intermediate command wrapper', () => {
         }
     });
 
-    it('rejects foreign, non-test-only, stale, and unrelated expected-red bindings before execution', async () => {
+    it('rejects foreign, stale, and unrelated expected-red bindings before execution', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-INVALID-RED-BINDING';
         try {
@@ -414,8 +436,8 @@ describe('cli/commands/gates intermediate command wrapper', () => {
             writePreflight({ task_id: 'T-FOREIGN' });
             await assert.rejects(invoke, /preflight task_id must match/u);
 
-            writePreflight({ scope_category: 'mixed' });
-            await assert.rejects(invoke, /current test-only preflight scope/u);
+            // A mixed scope is not refused here; a present fix makes the test pass,
+            // so the run itself refuses the RED (see expected-red-opaque-production-inputs.test.ts).
 
             writePreflight({});
             await assert.rejects(
@@ -640,7 +662,7 @@ describe('cli/commands/gates intermediate command wrapper', () => {
             assert.equal(result.exitCode, EXIT_GATE_FAILURE);
             assert.ok(output.includes('INTERMEDIATE_COMMAND_REJECTED'));
             assert.ok(output.includes('CommandSource: targeted-test'));
-            assert.ok(output.includes('not eligible'));
+            assert.match(output, MISSING_PREFLIGHT_REJECTION);
             const timelinePath = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'task-events', `${taskId}.jsonl`);
             const events = fs.existsSync(timelinePath) ? readTaskTimelineEvents(repoRoot, taskId) : [];
             assert.equal(events.some((event) => event.event_type === 'INTERMEDIATE_COMMAND_RUN'), false);
@@ -714,7 +736,7 @@ describe('cli/commands/gates intermediate command wrapper', () => {
                 const output = result.outputLines.join('\n');
                 assert.ok(output.includes('INTERMEDIATE_COMMAND_REJECTED'), command);
                 assert.ok(output.includes('CommandSource: targeted-test'), command);
-                assert.ok(output.includes('not eligible'), command);
+                assert.match(output, MISSING_PREFLIGHT_REJECTION, command);
             }
 
             const timelinePath = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'task-events', `${taskId}.jsonl`);

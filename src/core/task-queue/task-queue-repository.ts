@@ -1,6 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { writeFileAtomically } from '../filesystem';
+import { TASK_QUEUE_FILENAME } from '../orchestration-constants';
+import {
+    formatOpenLowReviewFindingsEntry,
+    OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK,
+    openLowReviewFindingsEntryPrefix,
+    rewriteOpenLowReviewFindings
+} from '../task-md-table';
 import { readTransactionBytes } from '../file-transaction-journal';
 import {
     acquireFilesystemLock,
@@ -143,4 +150,59 @@ export function writeTaskQueueFile(taskPath: string, content: string | Buffer): 
     const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
     writeFileAtomically(canonicalPath, bytes);
     transaction.expectedContent = bytes;
+}
+
+/** Updates the Open LOW review findings section of TASK.md under the queue transaction. */
+function updateTaskQueueFile(repoRoot: string, update: (entries: string[]) => string[]): void {
+    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
+    if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) return;
+    withTaskQueueTransaction(taskPath, (message) => { throw new Error(message); }, () => {
+        const bytes = readQueueBytes(canonicalQueuePath(taskPath));
+        if (bytes === null) return;
+        const content = bytes.toString('utf8');
+        const next = rewriteOpenLowReviewFindings(content, update);
+        if (next !== content) writeTaskQueueFile(taskPath, next);
+    });
+}
+
+/**
+ * Sets (any low finding or residual risk) or clears the line of one task and review type. `isCurrent` is re-checked inside the queue
+ * transaction; when it returns false TASK.md is left unchanged.
+ */
+export function recordOpenLowReviewFindings(repoRoot: string, options: {
+    taskId: string;
+    reviewType: string;
+    lowCount: number;
+    residualRiskCount?: number;
+    dispositionArtifactPath: string;
+    isCurrent?: () => boolean;
+}): void {
+    const prefix = openLowReviewFindingsEntryPrefix(options.taskId, options.reviewType);
+    const relativePath = path.relative(repoRoot, path.resolve(repoRoot, options.dispositionArtifactPath));
+    const residualRiskCount = options.residualRiskCount ?? 0;
+    const entry = options.lowCount > 0 || residualRiskCount > 0
+        ? formatOpenLowReviewFindingsEntry(options.taskId, options.reviewType, options.lowCount, relativePath, residualRiskCount)
+        : null;
+    updateTaskQueueFile(repoRoot, (entries) => {
+        if (options.isCurrent && !options.isCurrent()) return entries;
+        const index = entries.findIndex((line) => line.startsWith(prefix));
+        if (index < 0) return entry ? [...entries, entry] : entries;
+        return entry
+            ? entries.map((line, lineIndex) => (lineIndex === index ? entry : line))
+            : entries.filter((_, lineIndex) => lineIndex !== index);
+    });
+}
+
+/** Adds the recheck mark to the line of a reused review; without a line there is nothing to mark. A new review rewrites the line. */
+export function markOpenLowReviewFindingsForRecheck(repoRoot: string, taskId: string, reviewType: string, isCurrent: () => boolean): void {
+    const prefix = openLowReviewFindingsEntryPrefix(taskId, reviewType);
+    updateTaskQueueFile(repoRoot, (entries) => !isCurrent() ? entries : entries.map((line) => (
+        line.startsWith(prefix) && !line.endsWith(OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK) ? line + OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK : line
+    )));
+}
+
+/** task-reset removes the task's lines: its review artifacts are deleted with them. */
+export function removeOpenLowReviewFindingsForTask(repoRoot: string, taskId: string): void {
+    const prefix = openLowReviewFindingsEntryPrefix(taskId);
+    updateTaskQueueFile(repoRoot, (entries) => entries.filter((line) => !line.startsWith(prefix)));
 }

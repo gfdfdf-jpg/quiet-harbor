@@ -20,7 +20,7 @@ const sha256 = (value: string | Buffer) => createHash('sha256').update(value).di
 const mutationError = /(?:Task timeline snapshot|Invocation (?:file|Windows ACL) observation changed)/iu;
 
 function fixture(t: TestContext, preserved = false, accepted = true) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q6-authority-'));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-remediation-authority-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const bundleRoot = path.join(root, 'garda-agent-orchestrator');
     const reviewsRoot = path.join(bundleRoot, 'runtime', 'reviews');
@@ -116,7 +116,7 @@ function measured(action: () => void): NextStepMeasurement {
     return result!;
 }
 
-test('reuses the existing verified immutable timeline and one authority derivation at one and five consumers', t => {
+test('repeated remediation authority lookups verify the history and compute the authority once', t => {
     const f = fixture(t);
     const expected = resolveAuthority(f.options);
     assert.equal(expected?.acceptedCurrentPassReplacement, true);
@@ -148,7 +148,7 @@ test('reuses the existing verified immutable timeline and one authority derivati
     assert.equal(measurements[1].work['visit:timeline_cloned_event'] || 0, 0);
 });
 
-test('detects invalid timeline or classification bytes present before the invocation', t => {
+test('a history or classification damaged before the call gives no authority', t => {
     for (const input of ['timeline', 'classification']) {
         const f = fixture(t);
         if (input === 'timeline') {
@@ -158,7 +158,7 @@ test('detects invalid timeline or classification bytes present before the invoca
     }
 });
 
-test('retains one authority after a same-byte timeline replacement and rejects before returning the invocation', t => {
+test('a history file replaced during the call keeps the first answer and is refused at the end', t => {
     const f = fixture(t);
     let secondConsumerCompleted = false;
     assert.throws(() => withInvocationReadObservation(() => {
@@ -171,7 +171,7 @@ test('retains one authority after a same-byte timeline replacement and rejects b
     assert.equal(secondConsumerCompleted, true);
 });
 
-test('retains receipt context classification and review bytes but rejects their mid-call replacements', t => {
+test('a receipt, context, classification or report replaced during the call is refused at the end', t => {
     for (const input of ['receipt', 'context', 'classification', 'report']) {
         const f = fixture(t, true);
         const file = input === 'receipt' ? f.options.receiptPath!
@@ -186,7 +186,7 @@ test('retains receipt context classification and review bytes but rejects their 
     }
 });
 
-test('retains a consumed missing receipt and rejects its appearance', t => {
+test('a receipt that appears during the call is refused at the end', t => {
     const f = fixture(t, true);
     const bytes = fs.readFileSync(f.options.receiptPath!);
     fs.unlinkSync(f.options.receiptPath!);
@@ -197,7 +197,7 @@ test('retains a consumed missing receipt and rejects its appearance', t => {
     }), mutationError);
 });
 
-test('isolates mode lane preflight path scope and preserved-pending-reuse options in the full contract key', t => {
+test('authority is not shared between different lanes, modes, preflights or scopes', t => {
     const f = fixture(t, true, false);
     withInvocationReadObservation(() => {
         assert.equal(resolveAuthority(f.options), null);
@@ -221,7 +221,7 @@ test('isolates mode lane preflight path scope and preserved-pending-reuse option
     });
 });
 
-test('an authenticated append changes the memo key and preserves the explicit live append precondition', t => {
+test('an added event is read again, and an append refuses a replaced history', t => {
     const f = fixture(t);
     const measurement = measured(() => {
         const first = resolveAuthority(f.options);
@@ -238,7 +238,7 @@ test('an authenticated append changes the memo key and preserves the explicit li
     }), mutationError);
 });
 
-test('authority calls outside invocation observation keep live native reads and checks', t => {
+test('outside a navigation call the authority is always read again', t => {
     const f = fixture(t, true);
     assert.ok(resolveAuthority(f.options));
     fs.appendFileSync(f.options.receiptPath!, ' ');

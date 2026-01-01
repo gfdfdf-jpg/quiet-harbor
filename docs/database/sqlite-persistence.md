@@ -1,11 +1,10 @@
 # SQLite Persistence Contract
 
-Status: Accepted derived-projection contract after the staged T-1000 sequence.
+Status: Accepted. SQLite is a derived projection; canonical files are authoritative.
 
 This ADR defines the ownership, compatibility, migration, recovery, and
-measurement contract for Garda's SQLite work. It does not make SQLite an
-authoritative store. The T-1000-6 cutover review retained canonical-file
-authority, so SQLite remains a disposable, rebuildable projection.
+measurement contract for Garda's SQLite catalog. SQLite is not an authoritative
+store. It is a disposable projection that can be rebuilt from canonical files.
 
 ## Decision
 
@@ -19,7 +18,7 @@ authority, so SQLite remains a disposable, rebuildable projection.
 - The supported embedded driver is the built-in `node:sqlite` module using
   `DatabaseSync`, behind an internal persistence adapter.
 - The adapter must use only APIs available on the minimum supported Node line,
-  Node 22.13+, and must capability-probe the module before enabling SQLite.
+  Node 24+, and must capability-probe the module before enabling SQLite.
 - SQLite access runs inside the Garda Node process. There is no database server,
   daemon, port, or separately managed service.
 - A missing, unavailable, locked, incompatible, or corrupt projection must not
@@ -31,17 +30,16 @@ copy, removal, backup, and rebuild operations confined to one workspace.
 
 ## Scope And Non-Goals
 
-This contract covers the derived orchestration catalog introduced by the first
-four T-1000 stages and the later project-memory search index. It deliberately
-does not:
+This contract covers the derived orchestration catalog and its project-memory
+search index. It deliberately does not:
 
 - replace canonical files;
 - move raw logs, diffs, reviewer output bodies, configuration, locks,
   sentinels, or recovery archives into SQLite;
 - permit SQLite-only completion, security, or review decisions;
 - introduce a networked or machine-global database;
-- authorize an authoritative-state cutover; T-1000-6 completed with canonical
-  files retained as the trust and recovery boundary.
+- authorize an authoritative-state cutover; canonical files remain the trust and
+  recovery boundary.
 
 ## Source-Of-Truth Matrix
 
@@ -54,22 +52,21 @@ does not:
 | Retention and cleanup state | Canonical retention artifacts and the source-owned cleanup contract | Queryable eligibility and inventory rows | Recompute from canonical artifacts; SQLite alone must never authorize deletion. |
 | Metrics | `runtime/metrics.jsonl` and other canonical metric streams | Typed samples and aggregates with source offsets/hashes | Replay the canonical stream; aggregates are disposable. |
 | Live configuration | `live/config/**` | Selected immutable snapshots or hashes needed to explain a projection | Reload files; never use a stale database value to override live config. |
-| Project memory | Approved Markdown under `live/docs/project-memory/**` | Later hash-bound FTS documents and bounded relationship rows | Re-index approved Markdown; SQLite must not rewrite it. |
+| Project memory | Approved Markdown under `live/docs/project-memory/**` | Hash-bound FTS documents and bounded relationship rows | Re-index approved Markdown; SQLite must not rewrite it. |
 | Git state | Git worktree, index, and `HEAD` | Optional observation metadata for query correlation | Ask Git again for any trust or completion decision. |
 | Locks, sentinels, and process/run markers | Filesystem and live process state | None, except non-authoritative historical observations | Resolve through the owning lock/recovery surface, never through a database-only flag. |
 | Backups and rollback snapshots | Files under their existing recovery roots | Inventory metadata and hashes only | Validate the actual files before use. |
 
-The initial logical catalog contains normalized task rows, lifecycle events,
-review attempts and receipts, artifact paths and hashes, task ledgers, retention
-state, and metrics. Later stages may add project-memory FTS and relationship
-tables. Every imported row must retain enough provenance to identify its
+The logical catalog contains normalized task rows, lifecycle events, review
+attempts and receipts, artifact paths and hashes, task ledgers, retention state,
+metrics, and project-memory FTS and relationship tables. Every imported row must retain enough provenance to identify its
 canonical source, ordering position where applicable, timestamp, and content
 hash.
 
-### Derived Catalog Schema v2
+### Derived Catalog Schema
 
-T-1000-2 implements the internal adapter under
-`src/runtime/sqlite-catalog/`. Schema version 1 contains:
+The internal adapter is under `src/runtime/sqlite-catalog/`. The current schema is
+version 3. Version 1 contains:
 
 - `canonical_sources` for workspace-relative source identity, observation time,
   and whole-source content hashes;
@@ -81,26 +78,28 @@ T-1000-2 implements the internal adapter under
 - `schema_migrations` for immutable migration checksums and application-version
   provenance.
 
-T-1000-3 adds schema version 2, which stores the last reconciled canonical
-runtime mutation generation in `catalog_state`. Existing canonical writers
+Version 2 stores the last reconciled canonical runtime mutation generation in
+`catalog_state`. Existing canonical writers
 advance the integrity-checked generation journal only after their file write
 commits. They do not need to open SQLite. If a projection refresh is skipped or
 fails, the generation mismatch makes the catalog ineligible for trusted reads
 and preserves canonical file fallback until reconciliation catches up.
+
+Version 3 adds the project-memory index: its state, documents, entities,
+relationships and an FTS5 table.
 
 Every domain row references `canonical_sources` and separately retains its
 record hash plus source sequence, byte offset, and source timestamp where those
 values exist. The adapter replaces a complete projection inside one bounded
 `BEGIN IMMEDIATE` transaction only when the normalized projection contains at
 most 10,000 rows, including source and metric-label rows. Larger inputs return
-`rebuild_required` before a writer transaction starts. T-1000-3 must handle that
+`rebuild_required` before a writer transaction starts. The caller must handle that
 result through the explicit, progress-reported rebuild outside the interactive
 write path. Failed or contended bounded writes roll back and return a deferred result.
 Initial schema migration also holds the workspace catalog maintenance lock and
-uses the contract's five-second maximum maintenance wait. This stage does not
-scan canonical files, change any command's read path, or make SQLite
-authoritative. T-1000-3 adds the scanner and maintenance orchestration without
-changing query authority; hot read-path adoption remains T-1000-4.
+uses the contract's five-second maximum maintenance wait. Scanning canonical files
+and maintenance belong to the reconciliation layer. Neither layer makes SQLite
+authoritative.
 
 ## Canonical-First Write And Read Ordering
 
@@ -124,8 +123,7 @@ filesystem entries, and no live connection lease exists. Exceeding either
 bound, a live connection, or unsafe metadata returns `deferred` before file
 content is read and leaves the generation stale for explicit reconciliation or
 rebuild. This bound keeps a full-history or large-artifact scan out of
-established-project write latency while T-1000-4 owns benchmark-qualified
-incremental query adoption. Scheduling never changes the canonical result: an
+established-project write latency. Scheduling never changes the canonical result: an
 unavailable SQLite runtime or malformed input inside the bounded envelope emits
 a bounded diagnostic. Normal writes do not create a missing catalog implicitly;
 an explicit repair or rebuild bootstraps it before write-through reconciliation
@@ -139,7 +137,7 @@ values back to canonical files.
 
 ### Reconciliation And Maintenance Commands
 
-T-1000-3 projects the canonical active task table, integrity-checked per-task
+Reconciliation projects the canonical active task table, integrity-checked per-task
 event streams, task ledgers, retention state, bounded review metadata referenced
 by those streams, and runtime metrics. A stable snapshot hash covers the sorted
 canonical source identities and content hashes. Normal reconciliation validates
@@ -186,7 +184,7 @@ canonical files.
 ## Driver And Runtime Compatibility
 
 `node:sqlite` is selected over a third-party native add-on because Garda already
-requires Node 22.13+, the module is available there without a feature flag, and
+requires Node 24+, the module is available there without a feature flag, and
 it adds no package installation, native ABI, or database-service dependency.
 `DatabaseSync` also fits Garda's short-lived local CLI process model.
 
@@ -198,7 +196,7 @@ selects file fallback with a diagnostic.
 
 Module availability does not guarantee that the embedded SQLite library was
 built with FTS5. Missing FTS5 is a supported capability limitation, including
-on the Node 22.13 compatibility floor: Garda does not create or open the
+on supported Node 24+ builds: Garda does not create or open the
 workspace catalog in that case and continues through the canonical-file
 readers. FTS5-dependent integration tests run only when the same runtime probe
 succeeds; the unavailable and canonical-fallback paths remain mandatory tests.
@@ -383,8 +381,8 @@ before the catalog becomes eligible for reads.
 - SQL values are parameterized; schema identifiers are fixed in code.
 - Raw logs, diffs, prompts, reviewer output bodies, secrets, and arbitrary
   project files are not copied into the catalog.
-- Project-memory indexing is allowlisted, hash-bound, and separately scoped by
-  T-1000-5.
+- Project-memory indexing is hash-bound and limited to the defined project-memory
+  files.
 
 ## Benchmark Baseline And Adoption Gates
 
@@ -428,12 +426,9 @@ Query adoption requires all of the following:
 - deterministic rebuild, corruption fallback, concurrency, and migration tests;
 - bounded lock behavior and a working canonical-file fallback.
 
-Any path that misses its gate remains on the canonical reader. T-1000-4 records
-the before/after evidence; T-1000-6 considered authority and rejected the
-cutover because sustained reliability plus tested export, backup, restore,
-downgrade, and rollback paths were not available.
+Any path that misses its gate remains on the canonical reader.
 
-The T-1000-4 local benchmark and the resulting adaptive adoption boundary are
+The local benchmark and the resulting adaptive adoption boundary are
 recorded in [SQLite Query Adoption Evidence](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/database/sqlite-query-adoption-evidence.md).
 
 ## Authority Cutover Decision
@@ -462,14 +457,14 @@ tests. Until then, canonical files remain the recovery and trust boundary, and
 SQLite-only completion, security, review, cleanup, or configuration decisions
 remain prohibited.
 
-## Staged Rollout
+## Current State
 
-1. T-1000-2 builds the derived catalog without changing read authority.
-2. T-1000-3 adds canonical-first ingestion, parity, repair, and rebuild.
-3. T-1000-4 adopts only benchmark-qualified hot queries with file fallback.
-4. T-1000-5 adds hash-bound project-memory search indexing.
-5. T-1000-6 retains canonical-file authority because the cutover prerequisites
-   are not satisfied.
+- The derived catalog, canonical-first ingestion, parity checks, repair and rebuild
+  are available. None of them changes read authority.
+- Only the benchmark-qualified bulk task-activity query reads from SQLite, with file
+  fallback. Every other reader uses canonical files.
+- The project-memory index can be built and searched through the internal adapter. No
+  command uses it yet.
 
 ## Primary References
 

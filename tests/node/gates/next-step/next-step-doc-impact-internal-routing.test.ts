@@ -88,6 +88,27 @@ test('generated mixed closeout command routes internal evidence separately and t
     } finally { removeTempRepoWithRetry(f.repoRoot); }
 });
 
+test('generated doc-impact does not declare build or data files with a txt name as updated documents', () => {
+    const f = fixture(['cpp-cmake/CMakeLists.txt', 'docs/CMakeLists.txt', 'docs/requirements.txt', 'meson_options.txt', 'src/app.cpp', 'docs/guide.md', 'LICENSE.txt']);
+    try {
+        const plan = generate(f);
+        assert.deepEqual(declaredDocs(plan.command), ['LICENSE.txt', 'docs/guide.md']);
+        assert.match(plan.command, /--behavior-changed true/u);
+    } finally { removeTempRepoWithRetry(f.repoRoot); }
+});
+
+test('doc-impact excludes requirements lists and CMake by name with custom dependency patterns', () => {
+    const f = fixture(['docs/requirements/base.txt', 'docs/requirements-dev.txt', 'docs/CMakeLists.txt', 'docs/guide.txt']);
+    try {
+        const config = path.resolve(getReviewsRoot(f.repoRoot), '../../live/config/paths.json');
+        fs.mkdirSync(path.dirname(config), { recursive: true });
+        fs.writeFileSync(config, JSON.stringify({ triggers: { dependency: ['guide[.]txt$'] } }));
+        const plan = generate(f);
+        assert.deepEqual(declaredDocs(plan.command), ['docs/guide.txt']);
+        assert.match(plan.command, /--behavior-changed true/u);
+    } finally { removeTempRepoWithRetry(f.repoRoot); }
+});
+
 test('generated internal-only command has no user docs and retains explicit internal fields', async () => {
     const f = fixture(['TASK.md', internalChangelog, memoryFile]);
     try {
@@ -158,5 +179,42 @@ test('optional task-scoped memory evidence excludes another task while preservin
             assert.equal(result.status, 'PASSED');
             assert.deepEqual(result.internal_closeout_evidence.project_memory_files, []);
         }
+    } finally { removeTempRepoWithRetry(f.repoRoot); }
+});
+
+test('generated doc-impact lets the recorded project-memory status win over a project-memory path in scope', async () => {
+    const f = fixture(['src/app.ts', memoryFile]);
+    try {
+        const plan = (status: string | null) => buildDocImpactCommandPlan('node bin/garda.js', taskId, f.preflightPath,
+            f.preflight, f.repoRoot, [], status).command;
+        assert.match(plan('NO_UPDATE_NEEDED'), /--project-memory-update-not-needed true/u);
+        assert.doesNotMatch(plan('NO_UPDATE_NEEDED'), /--project-memory-updated true/u);
+        assert.match(plan('UPDATED'), /--project-memory-updated true/u);
+        assert.match(plan(null), /--project-memory-updated true/u, 'without a recorded status the path in scope still decides');
+        // The offered command is not a dead end: the real gate accepts not-needed with a project-memory path in scope.
+        const result = await runCliWithCapturedOutput(splitCommandLine(plan('NO_UPDATE_NEEDED')).slice(2), { cwd: f.repoRoot });
+        assert.equal(result.exitCode, 0, [...result.logs, ...result.errors].join('\n'));
+        const artifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(f.repoRoot), `${taskId}-doc-impact.json`), 'utf8'));
+        assert.equal(artifact.project_memory_update_not_needed, true);
+        assert.equal(artifact.project_memory_updated, false);
+    } finally { removeTempRepoWithRetry(f.repoRoot); }
+});
+
+test('pending memory check uses actual changelog evidence without claiming an update', async () => {
+    const f = fixture(['src/app.ts', memoryFile]);
+    try {
+        const plan = buildDocImpactCommandPlan('node bin/garda.js', taskId, f.preflightPath,
+            f.preflight, f.repoRoot, [], 'UPDATE_NEEDED');
+        assert.doesNotMatch(plan.command, /--project-memory-/u);
+        assert.match(plan.command, /--internal-changelog-updated true/u);
+        const file = path.join(f.repoRoot, internalChangelog);
+        const original = fs.readFileSync(file, 'utf8');
+        fs.writeFileSync(file, '- T-2: unrelated change.\n');
+        const rejected = await runCliWithCapturedOutput(splitCommandLine(plan.command).slice(2), { cwd: f.repoRoot });
+        assert.notEqual(rejected.exitCode, 0);
+        assert.match([...rejected.logs, ...rejected.errors].join('\n'), /task-scoped durable evidence/u);
+        fs.writeFileSync(file, original);
+        const result = await runCliWithCapturedOutput(splitCommandLine(plan.command).slice(2), { cwd: f.repoRoot });
+        assert.equal(result.exitCode, 0, [...result.logs, ...result.errors].join('\n'));
     } finally { removeTempRepoWithRetry(f.repoRoot); }
 });

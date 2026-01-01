@@ -25,7 +25,7 @@ import {
 const DOCUMENTATION_FILES = [
     'CHANGELOG.md',
     'docs/usage.md',
-    'template/skills/orchestration/SKILL.md'
+    'template/skills/code-review/SKILL.md'
 ];
 const DOCUMENTATION_TEST = 'tests/node/docs/usage.test.ts';
 const TASK_ID = 'T-136-docs-scope-regression';
@@ -464,7 +464,7 @@ for (const reviewType of ['code', 'test', 'security', 'refactor', 'architecture-
 import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
 
-test('Q3 coverage selections and contracts derive once for repeated consumers and preserve lane boundaries', t => {
+test('repeated coverage requests are computed once per review lane', t => {
     const repoRoot = createTempRepo(t);
     const preflight = { task_id: TASK_ID, detection_source: 'explicit_changed_files', changed_files: ['src/app.ts'], scope_category: 'code' };
     fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });

@@ -11,7 +11,6 @@ import {
     buildCommandHelpText,
     buildHelpText,
     COMMAND_SUMMARY,
-    convertSourceOfTruthToEntrypoint,
     copyPath,
     DEPLOY_ITEMS,
     deployFreshBundle,
@@ -41,12 +40,13 @@ import {
     shouldSkipPath,
     supportsColor,
     syncBundleItems,
-    toPosixPath,
     tryNormalizeAssistantBrevity,
     tryNormalizeSourceOfTruth,
     tryParseBooleanText
 } from '../../../../src/cli/commands/cli-helpers';
 import { dispatchCliCommand } from '../../../../src/cli/commands/command-dispatch';
+import { WORKFLOW_SET_DEFINITIONS } from '../../../../src/cli/commands/workflow/workflow-command-types';
+import { RUN_INTERMEDIATE_COMMAND_DEFINITIONS } from '../../../../src/cli/commands/gate-task-handlers';
 import { handleUninstall } from '../../../../src/cli/commands/workspace/workspace-maintenance-command';
 import { DEFAULT_SOURCE_OF_TRUTH } from '../../../../src/core/constants';
 import { PUBLIC_BUNDLE_ASSETS, RETIRED_PUBLIC_BUNDLE_ASSETS } from '../../../../src/core/public-bundle-assets';
@@ -302,6 +302,8 @@ test('normalizeSourceOfTruth normalizes case-insensitive values', () => {
 
 test('normalizeSourceOfTruth throws for invalid values', () => {
     assert.throws(() => normalizeSourceOfTruth('Other'), /must be one of/);
+    // An execution provider outside the registry may record its own name, but SourceOfTruth stays registry-only.
+    assert.throws(() => normalizeSourceOfTruth('Dot'), /must be one of/);
 });
 
 test('tryNormalizeSourceOfTruth returns fallback for empty', () => {
@@ -365,19 +367,6 @@ test('normalizeAgentEntrypointToken returns null for unknown', () => {
     assert.equal(normalizeAgentEntrypointToken('99'), null);
 });
 
-test('convertSourceOfTruthToEntrypoint maps known values', () => {
-    assert.equal(convertSourceOfTruthToEntrypoint('Claude'), 'CLAUDE.md');
-    assert.equal(convertSourceOfTruthToEntrypoint('Codex'), 'AGENTS.md');
-    assert.equal(convertSourceOfTruthToEntrypoint('Cursor'), 'AGENTS.md');
-    assert.equal(convertSourceOfTruthToEntrypoint('Qwen'), 'QWEN.md');
-    assert.equal(convertSourceOfTruthToEntrypoint('GitHubCopilot'), '.github/copilot-instructions.md');
-});
-
-test('convertSourceOfTruthToEntrypoint returns null for unknown', () => {
-    assert.equal(convertSourceOfTruthToEntrypoint('Unknown'), null);
-    assert.equal(convertSourceOfTruthToEntrypoint(''), null);
-});
-
 test('normalizeActiveAgentFiles includes canonical entrypoint for source', () => {
     const result = normalizeActiveAgentFiles(null, 'Claude');
     assert.ok(result!.includes('CLAUDE.md'));
@@ -435,11 +424,6 @@ test('parseRequiredText returns trimmed text', () => {
 test('padRight pads to minimum width', () => {
     assert.equal(padRight('hi', 5), 'hi   ');
     assert.equal(padRight('hello', 3), 'hello');
-});
-
-test('toPosixPath converts backslashes', () => {
-    assert.equal(toPosixPath('a\\b\\c'), 'a/b/c');
-    assert.equal(toPosixPath('a/b/c'), 'a/b/c');
 });
 
 test('normalizePathValue resolves to absolute', () => {
@@ -1044,7 +1028,7 @@ test('buildCommandHelpText renders command-specific stats help', () => {
 test('buildCommandHelpText renders update lifecycle help instead of the global help', () => {
     const updateText = stripAnsi(buildCommandHelpText('update'));
     assert.ok(updateText.includes('GARDA_COMMAND_HELP'));
-    assert.ok(updateText.includes('garda update git [--repo-url URL]'));
+    assert.ok(updateText.includes('garda update git [options]'));
     assert.ok(updateText.includes('the official repository does not, so use plain update for releases'));
     assert.ok(!updateText.includes('Commands:'));
     assert.ok(stripAnsi(buildCommandHelpText('check-update')).includes('check-update is read-only'));
@@ -1308,10 +1292,9 @@ test('buildHelpText documents aggregate retention override', () => {
     assert.ok(text.includes('aggregate task-event lines'));
 });
 
-test('buildHelpText documents working-plan retention override', () => {
+test('buildHelpText omits retired count overrides', () => {
     const text = buildHelpText({ name: 'test', version: '1.0.0' });
-    assert.ok(text.includes('--max-working-plans'));
-    assert.ok(text.includes('working plans'));
+    for (const flag of ['--max-working-plans', '--max-reviews', '--max-task-events']) assert.ok(!text.includes(flag));
 });
 
 test('buildHelpText renders cleanup retention defaults from policy metadata', () => {
@@ -1407,6 +1390,9 @@ test('runCliMain prints command help for the user-facing invocation matrix', asy
         for (const { command, expectedUsage } of commands) {
             const invocations = [
                 ['help', command],
+                ['help', 'help', command],
+                ['--help', command],
+                ['-h', command],
                 [command, 'help'],
                 [command, '--help'],
                 [command, '-h']
@@ -1420,6 +1406,46 @@ test('runCliMain prints command help for the user-facing invocation matrix', asy
         }
     } finally {
         fs.rmSync(sourceCheckoutRoot, { recursive: true, force: true });
+    }
+});
+
+test('every advertised command has usage and an example, with parser options on scoped help', async () => {
+    const cwd = createSourceCheckoutWithoutDeployedBundle();
+    try {
+        for (const [command] of COMMAND_SUMMARY) {
+            const text = stripAnsi(await captureRunCliMain([...command.split(' '), '--help'], { cwd }));
+            assert.match(text, /GARDA_COMMAND_HELP[\s\S]*Usage[\s\S]*Example/u, command);
+        }
+        for (const [argv, definitions] of [
+            [['update', 'git'], { '--repo-url': {}, '--check-only': {} }],
+            [['workflow', 'set'], WORKFLOW_SET_DEFINITIONS],
+            [['gate', 'run-intermediate-command'], RUN_INTERMEDIATE_COMMAND_DEFINITIONS]
+        ] as const) {
+            const text = stripAnsi(await captureRunCliMain([...argv, '--help'], { cwd }));
+            for (const name of Object.keys(definitions)) assert.ok(text.includes(name), `${argv.join(' ')} ${name}`);
+        }
+    } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+    }
+});
+
+test('CLI typos suggest a registered command or option with a help pointer', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-typo-'));
+    try {
+        for (const [args, suggestion] of [
+            [['stauts'], 'status'],
+            [['ui', '--action'], '--actions'],
+            [['ui', '-action'], '--actions'],
+            [['ui', 'action'], '--actions']
+        ] as const) {
+            await assert.rejects(() => dispatchCliCommand({
+                commandName: args[0], commandArgv: ['--target-root', root, ...args.slice(1)],
+                packageJson: { name: 'garda-agent-orchestrator', version: '1.0.0' },
+                packageRoot: root, globalFlags: { offline: false, forceNetwork: false }
+            }), error => String(error).includes(`Did you mean ${suggestion}?`) && String(error).includes('--help'));
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
     }
 });
 

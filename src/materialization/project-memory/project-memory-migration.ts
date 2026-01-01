@@ -4,6 +4,7 @@ import { pathExists, readTextFile } from '../../core/filesystem';
 import {
     LEGACY_BOOTSTRAP_CODE_STYLE_TEMPLATE,
     MEANINGFUL_DIFF_THRESHOLD,
+    countLegacyBootstrapNovelLines,
     countMeaningfulAddedLines,
     extractNonEmptySections,
     getMeaningfulLines,
@@ -107,15 +108,6 @@ function buildCodeStyleBaselineLines(heading: string, templateContent: string): 
         ...getMeaningfulLines((legacySections.get(heading) || []).join('\n')),
         ...getMeaningfulLines((templateSections.get(heading) || []).join('\n'))
     ]);
-}
-
-function countLegacyBootstrapNovelLines(content: string, templateContent: string): number {
-    const meaningfulLines = getMeaningfulLines(content);
-    const knownBootstrapLines = new Set([
-        ...getMeaningfulLines(LEGACY_BOOTSTRAP_CODE_STYLE_TEMPLATE),
-        ...getMeaningfulLines(templateContent)
-    ]);
-    return meaningfulLines.filter((line) => !knownBootstrapLines.has(line)).length;
 }
 
 function buildCodeStyleSectionBlocks(lines: string[]): string[][] {

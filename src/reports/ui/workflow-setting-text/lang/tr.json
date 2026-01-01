@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Compile-gate komutu",
-    "description": "Derleme, build ve type-check doğrulaması için compile-gate'in çalıştırdığı komut. workflow-config'de ayarlanmamışsa, proje özel bir komut yapılandırılana kadar compile-gate güvenli şekilde başarısız olur."
+    "description": "Derleme, build ve type-check doğrulaması için compile-gate'in çalıştırdığı komut. workflow-config'de ayarlanmamışsa, proje özel bir komut yapılandırılana kadar compile-gate güvenli şekilde başarısız olur. Yerel arayüz değişiklikleri, görev testi ayarlarıyla aynı denetlenen `garda workflow set` yolunu kullanır ve açık onay gerektirir."
   },
   "compile-gate-command-fallback": {
     "description": "workflow-config'de ayarlanmamış; proje özel bir komut yapılandırılana kadar compile-gate güvenli şekilde başarısız olur."
   },
   "full-suite-enabled": {
-    "label": "Zorunlu tam paket doğrulaması",
-    "description": "Yapılandırılmış tam paket test komutunun görev yaşam döngüsünün zorunlu parçası olup olmayacağını belirler.",
+    "label": "Zorunlu görev testi doğrulaması",
+    "description": "Yapılandırılmış görev testi komutunun görev yaşam döngüsünün zorunlu parçası olup olmayacağını belirler.",
     "options": {
       "true": {
         "label": "Açık",
-        "description": "Yapılandırılmış tam paket komutu görev yaşam döngüsünde zorunludur."
+        "description": "Yapılandırılmış görev testi komutu görev yaşam döngüsünde zorunludur."
       },
       "false": {
         "label": "Kapalı",
-        "description": "Başka bir workflow yolu gerektirmedikçe tam paket kapısı atlanır."
+        "description": "Başka bir workflow yolu gerektirmedikçe görev testi kapısı atlanır."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Tam paket komutu",
-    "description": "Zorunlu tam paket doğrulaması etkin olduğunda tam paket kapısının çalıştırdığı komut."
+    "label": "Görev testi komutu",
+    "description": "Zorunlu görev testi doğrulaması etkin olduğunda görev testi kapısının çalıştırdığı komut."
   },
   "full-suite-timeout-ms": {
-    "label": "Tam paket zaman aşımı",
-    "description": "Tam paket komutunun milisaniye cinsinden maksimum çalışma süresi."
+    "label": "Görev testi zaman aşımı",
+    "description": "Görev testi komutunun milisaniye cinsinden maksimum çalışma süresi."
   },
   "full-suite-green-summary-max-lines": {
-    "label": "Başarılı tam paket özet uzunluğu",
-    "description": "Kompakt görev kanıtlarında kaç başarılı tam paket çıktı satırının görünür kalacağı."
+    "label": "Başarılı görev testi özet uzunluğu",
+    "description": "Kompakt görev kanıtlarında kaç başarılı görev testi çıktı satırının görünür kalacağı."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Hata çıktısı parça uzunluğu",
-    "description": "Her kompakt hata parçasında kaç başarısız tam paket satırının saklanacağı."
+    "description": "Her kompakt hata parçasında kaç başarısız görev testi satırının saklanacağı."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Kapsam dışı hata işleme",
-    "description": "Tam paket çıktısı mevcut görev kapsamı dışında bir hata gösterdiğinde workflow'un ne yapacağı.",
+    "description": "Görev testi çıktısı mevcut görev kapsamı dışında bir hata gösterdiğinde workflow'un ne yapacağı.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Denetle ve engelle",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Tam paket yerleşimi",
-    "description": "Zorunlu tam paket kapısının görev yaşam döngüsünde nerede çalışacağı.",
+    "label": "Görev testi yerleşimi",
+    "description": "Zorunlu görev testi kapısının görev yaşam döngüsünde nerede çalışacağı.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Derlemeden sonra, incelemelerden önce",
-        "description": "Derleme geçtikten sonra ve inceleme çalışması başlamadan önce tam paketi çalıştırır."
+        "description": "Derleme geçtikten sonra ve inceleme çalışması başlamadan önce görev testlerini çalıştırır."
       },
       "before_test_review": {
         "label": "Test incelemesinden önce",
-        "description": "Test inceleme hattının kanıta ihtiyaç duymasından hemen önce tam paketi çalıştırır."
+        "description": "Test inceleme hattının kanıta ihtiyaç duymasından hemen önce görev testlerini çalıştırır."
       },
       "before_completion": {
         "label": "Tamamlamadan önce",
-        "description": "Tam paketi son tamamlama yoluna kadar erteler."
+        "description": "Görev testlerini son tamamlama yoluna kadar erteler."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "İsteğe bağlılar için önce kod",
-        "description": "API, performance, infra ve dependency kod PASS'ini bekler; test tüm gerekli üst incelemelerin altında kalır."
+        "description": "Önce kod incelemesi çalışır; kod PASS'inden sonra diğer tüm gerekli uzman incelemeleri paralel çalışır; test tüm gerekli üst incelemelerin altında kalır."
       },
       "strict_sequential": {
         "label": "Katı sıralı",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Başarısız non-test inceleme limiti",
-    "description": "İnceleme döngüsü koruması tepki vermeden önceki maksimum başarısız non-test inceleme denemesi."
+    "description": "İnceleme döngüsü koruması tepki vermeden önceki maksimum başarısız non-test inceleme denemesi. Paralel inceleme modlarında (strict_sequential dışındaki tümü) geçerli sınır bu değer × 1,5 olup yukarı yuvarlanır."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Toplam non-test inceleme limiti",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Full-suite zaman aşımı engelleyici",
-    "description": "Tekrarlanan full-suite zaman aşımlarının görevi engelleyip onarım görevi önermesini ya da son uyarı olarak devam etmesini kontrol eder.",
+    "label": "Görev testi zaman aşımı engelleyici",
+    "description": "Tekrarlanan görev testi zaman aşımlarının görevi engelleyip onarım görevi önermesini ya da son uyarı olarak devam etmesini kontrol eder.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Tekrarlanan full-suite zaman aşımları tamamlamayı engeller ve onarım görevi önerir."
+        "description": "Tekrarlanan görev testi zaman aşımları tamamlamayı engeller ve onarım görevi önerir."
       },
       "false": {
         "label": "false",
-        "description": "Tekrarlanan full-suite zaman aşımları uyarı olarak bildirilir ve tamamlamayı engellemez."
+        "description": "Tekrarlanan görev testi zaman aşımları uyarı olarak bildirilir ve tamamlamayı engellemez."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Full-suite zaman aşımı tekrarları",
-    "description": "Zaman aşımından sonra politika uygulanmadan önce full-suite komutunun kaç kez tekrar deneneceği."
+    "label": "Görev testi zaman aşımı tekrarları",
+    "description": "Zaman aşımından sonra politika uygulanmadan önce görev testi komutunun kaç kez tekrar deneneceği."
   },
   "optional-checks-enabled": {
     "label": "İsteğe bağlı kalite kontrolleri",
-    "description": "Danışma amaçlı öz denetim kurallarının compile, review ve full-suite doğrulamasından önce çalışıp çalışmayacağını denetler. Aşağıdaki kural düzenlemeleri aynı denetimli workflow set yolunu kullanır.",
+    "description": "Danışma amaçlı öz denetim kurallarının compile, review ve görev testi doğrulamasından önce çalışıp çalışmayacağını denetler. Aşağıdaki kural düzenlemeleri aynı denetimli workflow set yolunu kullanır.",
     "options": {
       "true": {
         "label": "Açık",
-        "description": "Ajanlar pahalı gate aşamalarından önce yapılandırılmış danışma öz denetim kurallarını çalıştırır."
+        "description": "Kontrol listesi kanıtı gerektiğinde ajanlar, yapılandırılmış danışma amaçlı öz denetimleri derleme, inceleme veya görev testlerinden önce çalıştırır."
       },
       "false": {
         "label": "Kapalı",
-        "description": "İsteğe bağlı quality-checklist gate atlanır; zorunlu compile, review veya full-suite gate yerine geçmez."
+        "description": "İsteğe bağlı quality-checklist gate atlanır; zorunlu compile, review veya görev testi gate yerine geçmez."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Kapalı",
         "description": "Tüm alt görevler kabul edilince otomatik kapat."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "İnceleme devrini kapat",
+    "description": "Açıkken zorunlu incelemeler inceleyici ajanlara devredilemez; görev ve inceleme kapıları inceleme çalıştırmak yerine güvenli biçimde durur.",
+    "options": {
+      "true": {
+        "label": "Açık",
+        "description": "İnceleme devri kapalı; inceleme gerektiren kapılar durur."
+      },
+      "false": {
+        "label": "Kapalı",
+        "description": "Zorunlu incelemeler inceleyici ajanlara devredilir."
       }
     }
   }

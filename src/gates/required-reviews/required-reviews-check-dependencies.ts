@@ -1,5 +1,11 @@
 // Extracted from required-reviews-check.ts; keep behavior changes in the facade tests.
+import {
+    getReviewDependencyTimelineOrderViolations,
+    resolveCompiledReviewDependencyGraphFromPreflight
+} from '../../core/review-dependency-graph';
+import { resolveReviewExecutionPolicyModeFromPreflight } from '../../core/review-execution-policy';
 import { readTaskTimelineJsonlEntries, taskTimelineAwareFileExists } from '../../gate-runtime/task-events';
+import { isMatchingVerifiedTaskTimeline } from '../../gate-runtime/timeline/task-timeline-integrity-match';
 import { withTaskTimelineFileReadSnapshot } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
 import {
     normalizeCompatibilityReviewerExecutionMode,
@@ -9,7 +15,7 @@ import {
 import { buildPlannedReviewerIdentity } from '../../gate-runtime/review/reviewer-identity-contract';
 import { type ReviewDependencyTimelineEvent } from '../review/review-dependencies';
 import { normalizeSha256String } from './required-reviews-check-evidence';
-import { resolveReviewCompileFloorSequence } from '../review/review-artifact-recovery';
+import { readAuthenticatedCompileReplay, resolveReviewCompileFloorSequence } from '../review/review-artifact-recovery';
 
 function timestampProvenanceMatchesEventDetails(
     details: Record<string, unknown> | null | undefined,
@@ -105,7 +111,7 @@ export function findMatchingRoutingEvent(
     const latestCompilePassSequence = resolveReviewCompileFloorSequence(timelineEvents, findLatestTimelineSequence(
         timelineEvents,
         (entry) => entry.event_type === 'COMPILE_GATE_PASSED'
-    ));
+    ), normalizedReviewType);
     const latestReviewPhaseSequence = findLatestTimelineSequence(
         timelineEvents,
         (entry) => (
@@ -218,7 +224,7 @@ export function findLatestRoutingEventForReviewType(
     const latestCompilePassSequence = resolveReviewCompileFloorSequence(timelineEvents, findLatestTimelineSequence(
         timelineEvents,
         (entry) => entry.event_type === 'COMPILE_GATE_PASSED'
-    ));
+    ), normalizedReviewType);
     const latestReviewPhaseSequence = findLatestTimelineSequence(
         timelineEvents,
         (entry) => (
@@ -343,4 +349,68 @@ export function findMatchingInvocationAttestationEvent(
         }
     }
     return null;
+}
+
+function formatDependencyOrderViolation(
+    violation: ReturnType<typeof getReviewDependencyTimelineOrderViolations>[number]
+): string {
+    const { downstream_review_id: downstream, upstream_review_id: upstream } = violation;
+    switch (violation.code) {
+        case 'missing_upstream_record':
+            return `Required review '${downstream}' cannot start before upstream review ` +
+                `'${upstream}' is recorded for the current cycle.`;
+        case 'unaccepted_upstream_record':
+            return `Required review '${downstream}' depends on upstream review ` +
+                `'${upstream}', but the latest recorded result is not accepted.`;
+        case 'stale_upstream_record':
+            return `Required review '${downstream}' depends on upstream review ` +
+                `'${upstream}', but its evidence predates COMPILE_GATE_PASSED.`;
+        default:
+            return `Required review '${downstream}' started before upstream review ` +
+                `'${upstream}' completed. Downstream review dependency order is invalid.`;
+    }
+}
+
+/** Whether the lanes of the current cycle started in the order of the dependency graph frozen in the preflight. */
+export function checkReviewDependencyOrder(options: {
+    preflightPayload: Record<string, unknown>;
+    timelineEvents: readonly ReviewDependencyTimelineEvent[];
+    timelinePath: string | null;
+    taskId: string | null;
+}): { graphSha256: string | null; violations: string[] } {
+    const { preflightPayload, timelineEvents, timelinePath, taskId } = options;
+    const violations: string[] = [];
+    let graphSha256: string | null = null;
+    try {
+        const graph = resolveCompiledReviewDependencyGraphFromPreflight(
+            preflightPayload,
+            resolveReviewExecutionPolicyModeFromPreflight(preflightPayload)
+        );
+        graphSha256 = graph?.graph_sha256 || null;
+        if (graph) {
+            const dependencyOrderTimeline = timelineEvents.map((event) => ({
+                ...event,
+                sequence: event.integrity?.task_sequence ?? event.sequence
+            }));
+            const evidenceOnlyRestart = dependencyOrderTimeline.some(event =>
+                event.event_type === 'REVIEW_CYCLE_RESTARTED'
+                && event.details?.detection_source === 'review_evidence_only');
+            const verifiedTimeline = evidenceOnlyRestart && !!timelinePath && !!taskId
+                && isMatchingVerifiedTaskTimeline({
+                    timelinePath, taskId, expectedEvents: timelineEvents,
+                    readEvents: () => readReviewDependencyTimelineEvents(timelinePath)
+                });
+            for (const violation of getReviewDependencyTimelineOrderViolations(
+                graph,
+                dependencyOrderTimeline,
+                { verifiedTimeline, replayFloor: lane => verifiedTimeline && timelinePath && taskId
+                    ? readAuthenticatedCompileReplay(timelinePath, taskId, lane)?.firstSequence ?? null : null }
+            )) {
+                violations.push(formatDependencyOrderViolation(violation));
+            }
+        }
+    } catch (error) {
+        violations.push(error instanceof Error ? error.message : String(error));
+    }
+    return { graphSha256, violations };
 }

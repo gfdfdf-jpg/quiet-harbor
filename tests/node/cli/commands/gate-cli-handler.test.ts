@@ -201,7 +201,7 @@ test('runGateCliHandler normalizes mapping and synchronous finalization errors t
     await assert.rejects(formattingPromise, formattingError);
 });
 
-test('migrated public handlers preserve representative output, positional, raw-argv, and async contracts', async () => {
+test('public handlers preserve representative output, positional, raw-argv, and async contracts', async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-handler-parity-'));
     fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
         '# TASK.md',

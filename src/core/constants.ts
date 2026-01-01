@@ -1,34 +1,30 @@
-import { readInvocationPathObservation } from './invocation-file-observation';
+import { invocationPathExists, readInvocationPathObservation } from './invocation-file-observation';
 import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead, registerInvocationDependency } from './invocation-read-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getProviderIds, getProviderEntrypointMap, getProviderEntrypointFiles } from './provider-registry';
 
-export const NODE_ENGINE_RANGE = '^22.13.0 || >=24.0.0';
-export const NODE_BASELINE_LABEL = 'Node 24 LTS primary; Node 22.13+ compatibility';
+export const NODE_ENGINE_RANGE = '>=24.0.0';
+export const NODE_BASELINE_LABEL = 'Node 24 LTS primary; Node 26 tested';
 export const PRODUCT_NAME = 'Garda Agent Orchestrator';
 export const PRODUCT_ACRONYM = 'GARDA';
 export const PRODUCT_ACRONYM_EXPANSION = 'Governed Agent Runtime, Deployment, and Audit';
 export const PRIMARY_PACKAGE_NAME = 'garda-agent-orchestrator';
-export const LEGACY_PACKAGE_NAMES: readonly string[] = Object.freeze([]);
 export const ALL_PACKAGE_NAMES: readonly string[] = Object.freeze([
     PRIMARY_PACKAGE_NAME
 ]);
 export const DEFAULT_BUNDLE_NAME = 'garda-agent-orchestrator';
-export const LEGACY_BUNDLE_NAMES: readonly string[] = Object.freeze([]);
 export const ALL_BUNDLE_NAMES: readonly string[] = Object.freeze([
     DEFAULT_BUNDLE_NAME
 ]);
 export const PRIMARY_CLI_NAME = 'garda';
 export const PRIMARY_CLI_SHORT_ALIAS = 'gao';
-export const LEGACY_CLI_NAMES: readonly string[] = Object.freeze([]);
 export const ALL_CLI_NAMES: readonly string[] = Object.freeze([
     PRIMARY_CLI_NAME,
     PRIMARY_CLI_SHORT_ALIAS,
     PRIMARY_PACKAGE_NAME
 ]);
 export const PRIMARY_CLI_ENTRYPOINT = 'bin/garda.js';
-export const LEGACY_CLI_ENTRYPOINT = PRIMARY_CLI_ENTRYPOINT;
 export const CLI_ENTRYPOINT_CANDIDATES: readonly string[] = Object.freeze([
     PRIMARY_CLI_ENTRYPOINT
 ]);
@@ -43,11 +39,6 @@ export function resolveBundleName(_override?: string): string {
 const BUNDLE_ROOT_OBSERVATIONS = createInvocationReadMemoKey<boolean>('bundle-root-selection');
 const BUNDLE_NAME_OBSERVATIONS = createInvocationReadMemoKey<string>('bundle-name-selection');
 
-function bundleInputExists(filePath: string): boolean {
-    readInvocationPathObservation(filePath);
-    return fs.existsSync(filePath);
-}
-
 export function isBundleRootLike(candidateRoot: string): boolean {
     if (!isInvocationReadObservationActive()) return inspectBundleRootLike(candidateRoot);
     return memoizeInvocationRead(BUNDLE_ROOT_OBSERVATIONS, path.resolve(candidateRoot),
@@ -57,17 +48,17 @@ export function isBundleRootLike(candidateRoot: string): boolean {
 function inspectBundleRootLike(candidateRoot: string): boolean {
     try {
         const normalizedRoot = path.resolve(candidateRoot);
-        if (!bundleInputExists(normalizedRoot) || !fs.statSync(normalizedRoot).isDirectory()) {
+        if (!invocationPathExists(normalizedRoot) || !fs.statSync(normalizedRoot).isDirectory()) {
             return false;
         }
-        if (!bundleInputExists(path.join(normalizedRoot, 'VERSION'))) {
+        if (!invocationPathExists(path.join(normalizedRoot, 'VERSION'))) {
             return false;
         }
-        if (!bundleInputExists(path.join(normalizedRoot, 'package.json'))) {
+        if (!invocationPathExists(path.join(normalizedRoot, 'package.json'))) {
             return false;
         }
         return CLI_ENTRYPOINT_CANDIDATES.some(function (entrypoint) {
-            return bundleInputExists(path.join(normalizedRoot, entrypoint));
+            return invocationPathExists(path.join(normalizedRoot, entrypoint));
         });
     } catch {
         return false;
@@ -158,14 +149,6 @@ export function buildTargetBundleRelativePath(targetRoot: string, relativePath: 
 export function resolveBundleRootForTarget(targetRoot: string, bundleName?: string): string {
     const explicitBundleName = bundleName ? String(bundleName).trim() : '';
     return path.join(path.resolve(targetRoot), explicitBundleName || resolveBundleNameForTarget(targetRoot));
-}
-
-export function getLegacySourceCliCommand(): string {
-    return getSourceCliCommand();
-}
-
-export function getLegacyBundleCliCommand(bundleName?: string): string {
-    return getBundleCliCommand(bundleName);
 }
 
 export function resolveInitAnswersRelativePath(override?: string): string {
@@ -281,16 +264,8 @@ export const MANAGED_CONFIG_NAMES: readonly string[] = Object.freeze([
     'workflow-config'
 ]);
 
-export const LEGACY_FULL_SUITE_VALIDATION_COMMAND = 'npm test';
 export const UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND = '__FULL_SUITE_COMMAND_UNCONFIGURED__';
 export const UNCONFIGURED_COMPILE_GATE_COMMAND = '__COMPILE_GATE_COMMAND_UNCONFIGURED__';
 
 export const DEFAULT_METRICS_FILE_NAME = 'metrics.jsonl';
-
-export const TOXIN_METRIC_TYPES: readonly string[] = Object.freeze([
-    'disk_artifact_growth',
-    'stale_locks',
-    'cleanup_candidates',
-    'gate_overhead',
-    'noisy_outputs'
-]);
+export const LATEST_FULL_SUITE_VALIDATION_POINTER_PATH = 'runtime/metrics/full-suite-validation-latest.json';

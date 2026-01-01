@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { runGit } from '../../../src/core/git-helpers';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,6 +9,7 @@ import * as os from 'node:os';
 import { runUpdate } from '../../../src/lifecycle/update';
 import { runContractMigrations } from '../../../src/lifecycle/contract-migrations';
 import { migrateLegacyOutputCompactionGuidance } from '../../../src/materialization/rule-materialization';
+import { MANAGED_END, MANAGED_START } from '../../../src/materialization/content-builders';
 import { removePathRecursive } from '../../../src/lifecycle/common';
 import { formatManifestResult, formatVerifyResult, runVerify, validateManifest } from '../../../src/validators';
 import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../cli/commands/gate-test-repo-bootstrap';
@@ -100,7 +102,7 @@ function readTemplateOptionalQualityCheckRuleIds(repoRoot: string): string[] {
 
 
 function seedHistoricalCommands(repoRoot: string, liveRuleDir: string, compileCommand?: string): void {
-    let content = fs.readFileSync(path.join(repoRoot, 'tests/node/fixtures/online-sample-installed-rules/40-commands.md'), 'utf8');
+    let content = fs.readFileSync(path.join(repoRoot, 'tests/node/fixtures/earlier-installed-rules/40-commands.md'), 'utf8');
     if (compileCommand) content = content.replace(
         /(^### Compile Gate \(Mandatory\)[\s\S]*?\x60\x60\x60[^\r\n]*\r?\n)[\s\S]*?(\r?\n\x60\x60\x60)/mu,
         (_raw, head: string, tail: string) => head + compileCommand + tail
@@ -113,22 +115,17 @@ function setupUpdateWorkspace(repoRoot: string) {
     const bundle = path.join(tmpDir, 'garda-agent-orchestrator');
     fs.mkdirSync(bundle, { recursive: true });
 
-    // Copy VERSION
     fs.copyFileSync(path.join(repoRoot, 'VERSION'), path.join(bundle, 'VERSION'));
     seedExecutableBundleSurface(repoRoot, bundle);
 
-    // Copy template
     copyDirRecursive(path.join(repoRoot, 'template'), path.join(bundle, 'template'));
 
-    // Create live dir
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     seedWorkflowConfigCompileGateCommand(bundle);
 
-    // Create runtime dir
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
 
-    // Write init-answers.json
     const answers = {
         AssistantLanguage: 'English',
         AssistantBrevity: 'concise',
@@ -141,7 +138,8 @@ function setupUpdateWorkspace(repoRoot: string) {
     const answersPath = path.join(bundle, 'runtime', 'init-answers.json');
     fs.writeFileSync(answersPath, JSON.stringify(answers, null, 2));
 
-    // Create .git dir for install
+    // A real repository: the installed-bundle guard queries Git and refuses a fake .git directory.
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     return {
@@ -179,6 +177,8 @@ function setupSyncedUpdateWorkspace(repoRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     seedWorkflowConfigCompileGateCommand(bundle);
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
+    // A real repository: the installed-bundle guard queries Git and refuses a fake .git directory.
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     const answers = {
@@ -202,6 +202,42 @@ function setupSyncedUpdateWorkspace(repoRoot: string) {
 
 describe('runUpdate', () => {
     const repoRoot = findRepoRoot();
+    it('replaces the legacy Claude block and retires only an unmodified provider profile', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        const copilot = path.join(projectRoot, '.github/agents/orchestrator.md');
+        const junie = path.join(projectRoot, '.junie/agents/orchestrator.md');
+        const legacyCopilot = fs.readFileSync(path.join(repoRoot, 'tests/node/fixtures/retired-copilot-orchestrator.md'), 'utf8');
+        const customized = legacyCopilot.replaceAll('GitHub Copilot', 'Junie')
+            .replaceAll('.github/agents/orchestrator.md', '.junie/agents/orchestrator.md') + '\nProject note.\n';
+        try {
+            for (const [file, content] of [[copilot, legacyCopilot], [junie, customized]]) {
+                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.writeFileSync(file, content);
+            }
+            fs.writeFileSync(path.join(projectRoot, 'CLAUDE.md'), `${MANAGED_START}\nPrevious guidance\n${MANAGED_END}\n`);
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true });
+            assert.equal(fs.existsSync(path.join(projectRoot, 'CLAUDE.md')), false);
+            assert.match(fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8'), /## Rule Routing/u);
+            assert.equal(fs.existsSync(copilot), false);
+            assert.equal(fs.readFileSync(junie, 'utf8'), customized);
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+    it('retires an unmodified provider profile installed by 1.4.4', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        const copilot = path.join(projectRoot, '.github/agents/orchestrator.md');
+        // Generated by the 1.4.4 builder for a Claude install, whose canonical entrypoint was CLAUDE.md.
+        const shipped = fs.readFileSync(path.join(repoRoot, 'tests/node/fixtures/retired-copilot-orchestrator-1.4.4.md'), 'utf8');
+        try {
+            fs.mkdirSync(path.dirname(copilot), { recursive: true });
+            fs.writeFileSync(copilot, shipped.replace(/\r?\n/gu, '\r\n'));
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true });
+            assert.equal(fs.existsSync(copilot), false);
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
     const legacyReportingLine = '- At `depth=1` and `depth=2`, the implementation summary must include an output-compaction line; at `depth=3` it is optional. Use chars as the primary unit, keep approximate percentage when baseline is known, keep spaced breakdown formatting, and include token estimate only as a secondary note when available: `Suppressed output: ~3528 chars (~67%) (code review context ~3296 chars + DB review context ~100 chars + compile gate output ~132 chars). Token estimate: ~882.`';
     it('rematerializes stale live/ content during update', () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
@@ -233,10 +269,11 @@ describe('runUpdate', () => {
             const liveSkillsDir = path.join(bundleRoot, 'live', 'skills');
             fs.mkdirSync(liveSkillsDir, { recursive: true });
             fs.writeFileSync(path.join(liveSkillsDir, 'stale-marker.txt'), 'STALE');
+            const retiredSkillText = 'The final summary must include Suppressed output:';
             for (const skill of ['orchestration', 'orchestration-depth1']) {
                 const skillDir = path.join(liveSkillsDir, skill);
                 fs.mkdirSync(skillDir, { recursive: true });
-                fs.writeFileSync(path.join(skillDir, 'SKILL.md'), 'The final summary must include Suppressed output:');
+                fs.writeFileSync(path.join(skillDir, 'SKILL.md'), retiredSkillText);
             }
             const memoryPath = path.join(bundleRoot, 'live', 'docs', 'project-memory', 'commands.md');
             const userMemory = '# Commands\n\nUser-owned validation command: npm run user-check.\n';
@@ -259,10 +296,13 @@ describe('runUpdate', () => {
             assert.ok(coreRuleContent !== 'STALE_CORE_RULE', 'Core rule should be refreshed from template');
             assert.ok(coreRuleContent.length > 10, 'Core rule should have real content');
 
+            // Retired baseline skills are no longer shipped: update leaves an
+            // installed copy on disk untouched instead of deleting or rewriting it.
+            for (const skill of ['orchestration', 'orchestration-depth1']) {
+                assert.equal(fs.readFileSync(path.join(liveSkillsDir, skill, 'SKILL.md'), 'utf8'), retiredSkillText, skill);
+            }
             for (const relativePath of [
-                'docs/agent-rules/80-task-workflow.md',
-                'skills/orchestration/SKILL.md',
-                'skills/orchestration-depth1/SKILL.md'
+                'docs/agent-rules/80-task-workflow.md'
             ]) {
                 const content = fs.readFileSync(path.join(bundleRoot, 'live', relativePath), 'utf8');
                 assert.ok(content.includes('Do not add an agent-authored output-compaction line'), relativePath);
@@ -310,11 +350,9 @@ describe('runUpdate', () => {
     it('rematerializes config files from template during update', () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Ensure live/config has stale content
             const liveConfigDir = path.join(bundleRoot, 'live', 'config');
             fs.mkdirSync(liveConfigDir, { recursive: true });
 
-            // Write a minimal stale token-economy config
             fs.writeFileSync(
                 path.join(liveConfigDir, 'token-economy.json'),
                 JSON.stringify({ enabled: false, staleFlag: true }, null, 2)
@@ -399,7 +437,7 @@ describe('runUpdate', () => {
                 enabled: true,
                 mode: 'update',
                 run_before_final_closeout: true,
-                require_user_approval_for_writes: true,
+                require_user_approval_for_writes: false,
                 max_compact_summary_chars: 12000,
                 read_strategy: 'index_first',
                 impact_artifact_retention_days: 30
@@ -409,6 +447,42 @@ describe('runUpdate', () => {
                 workflowConfig.optional_quality_checks.rules.map((rule: { id: string }) => rule.id),
                 readTemplateOptionalQualityCheckRuleIds(repoRoot)
             );
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    for (const { name, journal, enabled } of [
+        { name: 'turns task tests on when the settings journal is missing', journal: null, enabled: true },
+        { name: 'turns task tests on when the journal holds only other changes', enabled: true, journal: [
+            { event_source: 'workflow-config-set', mutation_source: 'cli', changed_fields: ['compile_gate.command'] },
+            { event_source: 'workflow-config-set', mutation_source: 'lifecycle', changed_fields: ['lifecycle.managed_defaults'] }
+        ].map(record => JSON.stringify(record)).join('\n') },
+        { name: 'keeps task tests off when somebody changed the setting', enabled: false, journal: JSON.stringify(
+            { event_source: 'workflow-config-set', mutation_source: 'local-ui', changed_fields: ['full_suite_validation.enabled'] }) + '\n' },
+        { name: 'keeps task tests off when the settings journal is unreadable', enabled: false, journal: '{"changed_fields":\n' }
+    ]) it(`${name} during update`, () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+            const auditPath = path.join(bundleRoot, 'runtime', 'workflow-config-audit.jsonl');
+            const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            config.full_suite_validation = { enabled: false, command: 'npm test', timeout_ms: 123456 };
+            fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+            if (journal !== null) fs.writeFileSync(auditPath, journal);
+
+            const result = runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true });
+
+            const updated = JSON.parse(fs.readFileSync(configPath, 'utf8')).full_suite_validation;
+            assert.deepEqual([updated.enabled, updated.command, updated.timeout_ms], [enabled, 'npm test', 123456]);
+            if (enabled) {
+                // The migration record starts its own line even when the last record had no line end.
+                const records = fs.readFileSync(auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+                assert.equal(records.at(-1).mutation_source, 'lifecycle');
+                assert.ok(records.length > (journal?.split('\n').length ?? 0));
+            }
+            assert.match(String(result.workflowConfigMergeStatus), new RegExp(`full_suite_validation\\.enabled=${enabled} `));
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -906,7 +980,7 @@ describe('runUpdate', () => {
                 result.workflowConfigMergeStatus,
                 'existing_values_preserved_and_missing_keys_filled path=garda-agent-orchestrator/live/config/workflow-config.json full_suite_validation.enabled=true project_memory_maintenance.enabled=true project_memory_maintenance.mode=update review_cycle_guard.max_failed_non_test_reviews=10 review_cycle_guard.max_total_non_test_reviews=30 review_cycle_guard.limit_status=missing_keys_filled_from_template'
             );
-            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=true');
+            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=false');
 
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8'));
             assert.equal(workflowConfig.project_memory_maintenance.enabled, true);
@@ -1081,12 +1155,12 @@ describe('runUpdate', () => {
             assert.equal(result.materializationStatus, 'PASS');
             assert.equal(
                 result.workflowConfigMergeStatus,
-                'live_config_missing_template_applied path=garda-agent-orchestrator/live/config/workflow-config.json full_suite_validation.enabled=false project_memory_maintenance.enabled=true project_memory_maintenance.mode=update review_cycle_guard.max_failed_non_test_reviews=10 review_cycle_guard.max_total_non_test_reviews=30 review_cycle_guard.limit_status=template_default_applied'
+                'live_config_missing_template_applied path=garda-agent-orchestrator/live/config/workflow-config.json full_suite_validation.enabled=true project_memory_maintenance.enabled=true project_memory_maintenance.mode=update review_cycle_guard.max_failed_non_test_reviews=10 review_cycle_guard.max_total_non_test_reviews=30 review_cycle_guard.limit_status=template_default_applied'
             );
 
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8'));
             assert.deepEqual(workflowConfig.full_suite_validation, {
-                enabled: false,
+                enabled: true,
                 command: '__FULL_SUITE_COMMAND_UNCONFIGURED__',
                 timeout_ms: 900000,
                 green_summary_max_lines: 5,
@@ -1399,7 +1473,6 @@ describe('runUpdate', () => {
                 /rollback completed successfully.*Simulated materialization failure/
             );
 
-            // CLAUDE.md should be restored by rollback
             assert.ok(fs.existsSync(path.join(projectRoot, 'CLAUDE.md')));
             assert.equal(
                 fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'),
@@ -1413,7 +1486,6 @@ describe('runUpdate', () => {
     it('does not rematerialize live/ in dry-run mode', () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Seed stale live/ content
             const liveRuleDir = path.join(bundleRoot, 'live', 'docs', 'agent-rules');
             fs.mkdirSync(liveRuleDir, { recursive: true });
             fs.writeFileSync(path.join(liveRuleDir, '00-core.md'), 'STALE_DRY_RUN');
@@ -1513,7 +1585,7 @@ describe('runUpdate', () => {
                 'Honest execution and strict workflow compliance outrank speed, autonomy, context preservation, and token economy.',
                 '',
                 '## Notes',
-                'Mandatory gate failure means stop or `BLOCKED`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
+                'Mandatory gate failure means fix its stated cause and rerun `next-step`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
                 'Agent-authored scripts may automate ordinary repository work, but they must not batch, loop over, or green-light orchestrator gates or write review, receipt, routing, telemetry, status, or commit-readiness evidence unless the task itself is to change orchestrator code.',
                 'Fabricated review artifacts, receipts, routing metadata, telemetry, task statuses, or commit-readiness claims are critical workflow violations.',
                 'If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.',
@@ -1648,7 +1720,7 @@ describe('runUpdate', () => {
             assert.ok(compileSection.includes('.\\gradlew.bat clean testClasses --console=plain'));
             assert.ok(!/```bash\r?\nnpm run build\r?\n```/.test(compileSection));
             assert.ok(compileSection.includes('must be a compile/build/type-check command'));
-            assert.ok(compileSection.includes('Do not use full-suite test commands here'));
+            assert.ok(compileSection.includes('Do not use test commands here'));
 
             const workflowConfigPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as Record<string, unknown>;
@@ -1689,7 +1761,7 @@ describe('runUpdate', () => {
             assert.ok(compileSection.includes('npm run build'));
             assert.ok(!compileSection.includes('.\\gradlew.bat assemble'));
             assert.ok(compileSection.includes('must be a compile/build/type-check command'));
-            assert.ok(compileSection.includes('Do not use full-suite test commands here'));
+            assert.ok(compileSection.includes('Do not use test commands here'));
 
             const workflowConfigPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as Record<string, unknown>;
@@ -1954,8 +2026,8 @@ describe('runUpdate', () => {
             assert.equal(capturedCalled, true, 'materializationRunner should receive update-provided init options');
             const capturedOptions = captured!;
             assert.equal(capturedOptions.claudeOrchestratorFullAccess, true);
-            assert.equal(capturedOptions.providerMinimalism, false);
-            assert.equal(capturedOptions.activeAgentFilesSeed, 'CLAUDE.md, AGENTS.md');
+            assert.equal(capturedOptions.providerMinimalism, true);
+            assert.equal(capturedOptions.activeAgentFilesSeed, 'AGENTS.md');
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -1963,7 +2035,7 @@ describe('runUpdate', () => {
 });
 
 
-describe('G1 tracked installed bundle warning', () => {
+describe('tracked installed bundle warning', () => {
     it('runUpdate reports the exact untrack command without changing project Git', () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(findRepoRoot());
         try {

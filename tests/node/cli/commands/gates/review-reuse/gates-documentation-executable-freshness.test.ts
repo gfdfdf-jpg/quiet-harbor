@@ -9,6 +9,7 @@ import {
     getWorkspaceSnapshot
 } from './gates-review-reuse-fixtures';
 import { writeBalancedProfilesConfig, writeBudgetOutputFilters } from '../../gate-test-helpers';
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { buildDefaultWorkflowConfig } from '../../../../../../src/core/workflow-config';
 import { buildSharedStartTaskWorkflowContent } from '../../../../../../src/materialization/content-builders';
 import {
@@ -52,6 +53,7 @@ async function exerciseFreshness(
     const reviewsRoot = getReviewsRoot(repoRoot);
     seedTaskQueue(repoRoot, taskId, 'TODO', 'balanced');
     seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     writeBalancedProfilesConfig(repoRoot);
     const outputFiltersPath = writeBudgetOutputFilters(repoRoot);
     fs.cpSync(path.join(SOURCE_ROOT, 'template', 'skills', 'code-review'),
@@ -86,7 +88,7 @@ async function exerciseFreshness(
     initializeGitRepo(repoRoot);
     assert.equal(runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Documentation executable freshness fixture' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    assert.equal(runHandshakeDiagnosticsCommand({ repoRoot, taskId }).exitCode, 0);
+    assert.equal(runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId }).exitCode, 0);
     assert.equal(runShellSmokePreflightCommand({ repoRoot, taskId }).exitCode, 0);
     writeFile(repoRoot, 'src/app.js', 'const value = 2;\n');
     if (staged) runGit(repoRoot, ['add', '--', 'src/app.js']);

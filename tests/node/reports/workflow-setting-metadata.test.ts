@@ -153,19 +153,36 @@ test('review-cycle adapter preserves six ordered definitions and its existing de
 });
 
 test('typed full-suite projection preserves the entire existing report contract and interleaved order', () => {
-    // Independent pre-migration contract: all 61 definitions at accepted source HEAD 9a7d0374.
     const existingDefinitions = WORKFLOW_SETTING_DEFINITIONS.filter(
         entry => entry.id !== 'task-test-selection-require-operator-confirmation' && entry.id !== 'parent-audit-enabled'
+            && entry.id !== 'review-delegation-no-delegate'
     );
-    // OP-031 deliberately changed only these two presentation strings. Keep the
-    // independent pre-migration digest for every other field and definition.
+    // The historical projection keeps two copy exceptions; the digest covers the current task-test labels and
+    // descriptions.
     const localCommit = existingDefinitions.find(entry => entry.id === 'local-commit-enabled');
     assert.ok(localCommit);
     assert.equal(localCommit.description, 'An explicit audited ON grants this workspace durable permission to commit completed and audited task scope. OFF revokes durable permission and requires fresh operator confirmation for each native task commit. Reviews, tests and post-commit audit remain required; no push or CI permission is granted.');
     const protectedOption = localCommit.options.find(option => option.value === 'false');
     assert.ok(protectedOption);
     assert.equal(protectedOption.description, 'Require fresh operator confirmation for each native task commit and revoke durable grants.');
-    const baselineDefinitions = existingDefinitions.map(entry => entry.id !== localCommit.id ? entry : {
+    // The code_first_optional description was reworded; the historical projection keeps the earlier text.
+    const reviewExecution = existingDefinitions.find(entry => entry.id === 'review-execution-policy');
+    assert.ok(reviewExecution);
+    assert.equal(reviewExecution.options.find(option => option.value === 'code_first_optional')?.description,
+        'Code review runs first; after code PASS every other required specialist review runs in parallel; test remains downstream of all required upstream reviews.');
+    // The current copy names the parallel-review factor of the failed limit; the historical projection keeps the earlier copy.
+    const failedLimit = existingDefinitions.find(entry => entry.id === 'review-cycle-max-failed-non-test-reviews');
+    assert.ok(failedLimit);
+    assert.equal(failedLimit.description, 'Maximum failed non-test review attempts before the review-cycle guard reacts. Under parallel review modes (all except strict_sequential) the effective limit is this value × 1.5, rounded up.');
+    const baselineDefinitions = existingDefinitions.map(entry => entry.id === reviewExecution.id ? {
+        ...entry,
+        options: entry.options.map(option => option.value !== 'code_first_optional' ? option : {
+            ...option, description: 'API, performance, infra, and dependency wait for code PASS; test remains downstream of all required upstream reviews.'
+        })
+    } : entry.id === failedLimit.id ? {
+        ...entry,
+        description: 'Maximum failed non-test review attempts before the review-cycle guard reacts.'
+    } : entry.id !== localCommit.id ? entry : {
         ...entry,
         description: 'An explicit audited ON grants this workspace durable permission to commit completed and audited task scope. OFF revokes it. Reviews, tests and post-commit audit remain required; no push or CI permission is granted.',
         options: entry.options.map(option => option.value !== 'false' ? option : {
@@ -174,8 +191,8 @@ test('typed full-suite projection preserves the entire existing report contract 
     });
     const digest = createHash('sha256').update(JSON.stringify(canonical(baselineDefinitions))).digest('hex');
     assert.equal(existingDefinitions.length, 61);
-    assert.equal(WORKFLOW_SETTING_DEFINITIONS.length, 63);
-    assert.equal(digest, '5b5a817e07d37c55b65bcbd419cab2852ac33e604dbeeb39394bcef6681db370');
+    assert.equal(WORKFLOW_SETTING_DEFINITIONS.length, 64);
+    assert.equal(digest, '36b8bc658ba6325849bfb4063e204bc70440c2264e1fb797cfd351f411eba746');
     const ids = WORKFLOW_SETTING_DEFINITIONS.map(entry => entry.id);
     assert.ok(ids.indexOf('full-suite-enabled') < ids.indexOf('optional-checks-enabled'));
     assert.equal(ids.indexOf('optional-checks-review-failure-cadence-interval'), ids.indexOf('optional-checks-enabled') + 1);
@@ -263,7 +280,8 @@ test('review-execution report retains choices and position without lane or froze
     const ids = WORKFLOW_SETTING_DEFINITIONS.map(definition => definition.id);
     assert.equal(ids.indexOf(report.id), ids.indexOf('full-suite-placement') + 1);
     assert.equal(ids.indexOf('parent-audit-enabled'), ids.indexOf(report.id) + 1);
-    assert.equal(ids.indexOf('scope-budget-enabled'), ids.indexOf(report.id) + 2);
+    assert.equal(ids.indexOf('review-delegation-no-delegate'), ids.indexOf(report.id) + 2);
+    assert.equal(ids.indexOf('scope-budget-enabled'), ids.indexOf(report.id) + 3);
 });
 
 test('report lookup keeps full-suite shapes while scalar and materialization authority stay in the registry', () => {

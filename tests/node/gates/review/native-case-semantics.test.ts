@@ -4,7 +4,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runClassifyChangeCommand, runIntermediateCommandCommand } from '../../../../src/cli/commands/gates';
 import { readValidationFile, validationDigest } from '../../../../src/core/project-validation-identity';
-import { readNativeCaseObligations, getNativeCaseResolutionViolations } from '../../../../src/gates/review/native-case-semantics';
+import { canRetainNativeReport, omitsNamedCase, readNativeCaseObligations, getNativeCaseResolutionViolations } from '../../../../src/gates/review/native-case-semantics';
+import { withoutElapsedTimes } from '../../../../src/gates/review/native-case-output';
+import { inspectQualityValidationPhases } from '../../../../src/gates/quality-checklist/quality-checklist-validation-phases';
+import { resolveFocusedRunBeforeChecklistRoute } from '../../../../src/gates/next-step/next-step-validation-routes';
+import { unresolvedTerminalCases } from '../../../../src/gates/next-step/next-step-case-evidence-recovery';
+import { readExpectedRedVerdict, readFocusedCommandHints } from '../../../../src/gates/test-first/expected-red-evidence';
 import { buildNativeCaseReviewCoverageContract } from '../../../../src/gates/review-context/review-context-coverage';
 import { classifyReviewOutputCorrectionDiagnostics } from '../../../../src/gates/review/review-output-correction';
 import { validateReviewFindingsContract } from '../../../../src/gates/review/review-findings-artifact-verdict';
@@ -21,82 +26,59 @@ import { readReviewPolicyAdoption } from '../../../../src/gates/required-reviews
 import { classifiedContentFingerprint, readImmutableValidationEventSnapshot } from '../../../../src/gates/project-validation/attempt-evidence';
 import { pathListSha256 } from '../../../../src/gates/shared/canonical-path-list';
 import { runCliWithCapturedOutput } from '../../cli/commands/gate-test-cli-capture';
+import { runGit } from '../../cli/commands/gate-test-helpers';
 import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode,
     runHandshakeForTask, runShellSmokeForTask, seedInitAnswers, seedTaskQueue } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
+import { TASK, SOURCE, CASE, SECOND_SOURCE, SECOND_CASE, XML, SECOND_XML, prepareFixture, fixture } from './native-case-fixtures';
 
-const TASK = 'T-NATIVE-CASE', SOURCE = 'custom/Кейс.case', CASE = 'Оплата::rejectsEmptyPayment';
-const XML = `<результат случай="${CASE}">успех</результат>`;
-const SECOND_SOURCE = 'custom/Другой.case', SECOND_CASE = 'Возврат::rejectsInvalidRefund';
-const SECOND_XML = `<результат случай="${SECOND_CASE}">успех</результат>`;
+test('a preflight refresh that changes only its timestamp keeps the recorded case run', async t => {
+    const f = await fixture();
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    const original = f.obligations[0].case_execution!;
+    const record = fs.readFileSync(original.record_path), output = fs.readFileSync(original.output_path);
+    const before = structuredClone(f.preflight);
+    runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK, taskIntent: 'Native case source and report',
+        changedFiles: [SOURCE], outputPath: f.preflightPath });
+    const currentBytes = fs.readFileSync(f.preflightPath), current = JSON.parse(currentBytes.toString('utf8'));
+    const currentSha256 = validationDigest(currentBytes);
+    assert.notEqual(currentSha256, f.preflightSha256);
+    delete before.budget_forecast.timestamp_utc;
+    const comparable = structuredClone(current);
+    delete comparable.budget_forecast.timestamp_utc;
+    assert.deepEqual(comparable, before, 'The native producer changes only the permitted timestamp.');
+    let obligations: ReturnType<typeof readNativeCaseObligations> = [];
+    assert.doesNotThrow(() => {
+        obligations = readNativeCaseObligations({ repoRoot: f.repoRoot, taskId: TASK,
+            preflightPath: f.preflightPath, preflightSha256: currentSha256,
+            scopeContentSha256: current.metrics.scope_content_sha256, sources: f.sources });
+    }, 'A timestamp-only authenticated refresh must retain the original selected-case execution.');
+    assert.equal(obligations.length, 1);
+    assert.equal(obligations[0].snapshot_sha256, currentSha256);
+    assert.equal(obligations[0].case_execution?.record_sha256, original.record_sha256);
+    assert.deepEqual(fs.readFileSync(original.record_path), record);
+    assert.deepEqual(fs.readFileSync(original.output_path), output);
+});
 
-async function fixture(missingCase = false, withSecondCase = false, symbolic = false, concurrent = false) {
-    const repoRoot = createTempRepo();
-    const config = path.join(repoRoot, 'garda-agent-orchestrator/live/config');
-    fs.mkdirSync(config, { recursive: true });
-    fs.copyFileSync(path.resolve('template/config/profiles.json'), path.join(config, 'profiles.json'));
-    seedTaskQueue(repoRoot, TASK); seedInitAnswers(repoRoot); initializeGitRepo(repoRoot);
-    const entry = runEnterTaskMode({ repoRoot, taskId: TASK, entryMode: 'EXPLICIT_TASK_EXECUTION',
-        requestedDepth: 2, taskSummary: 'Native case source and report', provider: 'Codex' });
-    assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
-    loadTaskEntryRulePack(repoRoot, TASK); runHandshakeForTask(repoRoot, TASK); runShellSmokeForTask(repoRoot, TASK);
-    fs.mkdirSync(path.join(repoRoot, 'custom'));
-    fs.writeFileSync(path.join(repoRoot, SOURCE), [
-        "const assert = require('node:assert/strict');",
-        ...(concurrent ? [
-            "const fs = require('node:fs');",
-            "const hold = process.argv.find(value => value === '--hold-a' || value === '--hold-b');",
-            "if (hold) {",
-            "  const root = 'garda-agent-orchestrator/runtime/tmp/case-overlap/';",
-            "  fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(root + hold + '.ready', 'ready');",
-            "  const deadline = Date.now() + 30000;",
-            "  while (!fs.existsSync(root + hold + '.release')) {",
-            "    if (Date.now() > deadline) throw new Error('release timed out');",
-            "    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);",
-            "  }",
-            "}",
-            "const report = process.argv.find(value => value.startsWith('--report='));",
-            `if (report && !process.argv.includes('--skip-report')) { fs.writeFileSync(report.slice(9), ${JSON.stringify(XML)}`
-                + " + (process.argv.includes('--large-report') ? ' '.repeat(9 * 1024 * 1024) : ''));",
-            "  if (process.argv.includes('--delete-report')) fs.unlinkSync(report.slice(9)); }"
-        ] : []),
-        "function pay(value) { if (!value) throw new Error('empty payment'); return value; }",
-        "function rejectsEmptyPayment() { assert.throws(() => pay(''), /empty payment/); }",
-        ...(missingCase ? ["console.log('runner ready');"] : [
-            `assert.equal(process.argv.at(-1), ${JSON.stringify(CASE)});`,
-            'rejectsEmptyPayment();', `console.log(process.argv.includes('--file-only') ? 'runner ready' : ${JSON.stringify(XML)});`
-        ]), ''
-    ].join('\n'));
-    if (withSecondCase) fs.writeFileSync(path.join(repoRoot, SECOND_SOURCE), [
-        "const assert = require('node:assert/strict');",
-        `assert.equal(process.argv.at(-1), ${JSON.stringify(SECOND_CASE)});`,
-        "assert.throws(() => { throw new Error('invalid refund'); }, /invalid refund/);",
-        `console.log(${JSON.stringify(SECOND_XML)});`, ''
-    ].join('\n'));
-    const helper = 'custom/Runner.unfamiliar';
-    if (symbolic) fs.writeFileSync(path.join(repoRoot, helper), [
-        "const assert = require('node:assert/strict');",
-        `assert.equal(process.argv[2], ${JSON.stringify(`--история=${CASE}`)});`,
-        `process.argv.push(${JSON.stringify(CASE)});`, "require('./Кейс.case');", ''
-    ].join('\n'));
-    const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews',
-        symbolic ? 'native-preflight.json' : `${TASK}-preflight.json`);
-    const classified = runClassifyChangeCommand({ repoRoot, taskId: TASK, taskIntent: 'Native case source and report',
-        changedFiles: [SOURCE, ...(withSecondCase ? [SECOND_SOURCE] : []), ...(symbolic ? [helper] : [])], outputPath: preflightPath });
-    assert.ok(fs.existsSync(preflightPath), classified.outputText);
-    const preflightFile = fs.readFileSync(preflightPath);
-    const preflight = JSON.parse(preflightFile.toString('utf8'));
-    const command = symbolic ? `node ${helper} --история=${CASE}` : `node ${SOURCE} --select ${CASE}`;
-    const selectedCases = symbolic ? [{ source: SOURCE, case_id: CASE, selector: CASE }] : undefined;
-    const result = await runIntermediateCommandCommand({ repoRoot, taskId: TASK, commandSource: 'targeted-test',
-        command, selectedCases, preflightPath });
-    assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
-    const sources = [{ source_identity: readValidationFile(repoRoot, SOURCE).identity,
-        case_id: CASE, selector: CASE, syntax_status: 'UNRESOLVED' as const }];
-    const obligations = readNativeCaseObligations({ repoRoot, taskId: TASK, preflightPath,
-        preflightSha256: validationDigest(preflightFile), scopeContentSha256: preflight.metrics.scope_content_sha256, sources });
-    return { repoRoot, obligations, preflightPath, preflight, preflightSha256: validationDigest(preflightFile), sources,
-        command, selectedCases };
-}
+test('retained outputs of the same result differ only in elapsed times', () => {
+    const output = (elapsed: string, count = 1) => `\u001b[90m✔ case (${elapsed}ms)\u001b[39m\nℹ pass ${count}\nℹ duration_ms ${elapsed}\n`
+        + `ok   example/case ${elapsed}s\n3 passed in ${elapsed}s\nTime elapsed: ${elapsed} s\n<testcase name="case" time="${elapsed}"/>`;
+    assert.equal(withoutElapsedTimes(output('0.51')), withoutElapsedTimes(output('12.4')));
+    assert.notEqual(withoutElapsedTimes(output('0.51')), withoutElapsedTimes(output('0.51', 2)));
+    assert.notEqual(withoutElapsedTimes('# token lives 60s'), withoutElapsedTimes('# token lives 3600s'), 'A value the project prints itself still counts.');
+});
+
+test('a run of a whole file does not count as a run of a case that the file does not name', async t => {
+    const f = await fixture();
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    assert.equal(f.obligations[0].execution, 'OBSERVED');
+    assert.equal(fs.readFileSync(path.join(f.repoRoot, SOURCE), 'utf8').includes(SOURCE), false);
+    const forged = { repoRoot: f.repoRoot, taskId: TASK, preflightPath: f.preflightPath,
+        preflightSha256: f.preflightSha256, scopeContentSha256: f.preflight.metrics.scope_content_sha256,
+        sources: [{ ...f.sources[0], case_id: SOURCE, selector: SOURCE }], allowImplicitFileSelection: true };
+    assert.throws(() => readNativeCaseObligations(forged), /Cannot bind source.+custom/u);
+    // A passing file-only run is no RED: the one TDD verdict derives no RED/GREEN obligation from it.
+    assert.equal(readExpectedRedVerdict(forged).state, 'missing');
+});
 
 function rebindCycle(f: Awaited<ReturnType<typeof fixture>>, adopt: boolean, retainCarry = true) {
     const snapshot = readImmutableValidationEventSnapshot(f.repoRoot, TASK);
@@ -141,7 +123,7 @@ function currentObligations(f: Awaited<ReturnType<typeof fixture>>) {
         preflightSha256: snapshot.preflight_sha256, scopeContentSha256: snapshot.scope_content_sha256, sources: f.sources });
 }
 
-for (const selected of [false, true]) test(`adopted policy carries ${selected ? 'selected' : 'opaque'} execution and its exact review obligations through recovery`, async t => {
+for (const selected of [false, true]) test(`an approved policy change keeps the ${selected ? 'selected' : 'opaque'} run and its review obligations after a restart`, async t => {
     const f = await fixture(false, false, selected);
     t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     rebindCycle(f, true);
@@ -158,7 +140,7 @@ for (const selected of [false, true]) test(`adopted policy carries ${selected ? 
         'a newer failed attempt supersedes carried PASS even with another preflight binding');
 });
 
-test('legacy adoption reruns once and carries only that fresh execution through recovery', async t => {
+test('without a carried run the policy change needs one new run, which later restarts keep', async t => {
     const f = await fixture(false, false, true);
     t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     rebindCycle(f, true, false);
@@ -175,7 +157,7 @@ test('legacy adoption reruns once and carries only that fresh execution through 
     assert.ok(carry.source_mode_sequence > 1, 'no pre-adoption execution can be revived');
 });
 
-test('criteria changed before adoption cannot seed a validation carry from the older classification', async t => {
+test('a run is not carried over a policy change when the task criteria changed first', async t => {
     const f = await fixture();
     t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     const queue = path.join(f.repoRoot, 'TASK.md');
@@ -184,7 +166,7 @@ test('criteria changed before adoption cannot seed a validation carry from the o
     assert.equal(capturePolicyValidationCarry(f.repoRoot, TASK, true), null);
 });
 
-for (const symbolic of [false, true]) test(`adoption then successful ${symbolic ? 'symbolic/custom-preflight' : 'native'} rerun survives recovery and second adoption`, async t => {
+for (const symbolic of [false, true]) test(`a successful ${symbolic ? 'symbolic/custom-preflight' : 'native'} rerun after an approved policy change survives a restart and a second policy change`, async t => {
     const f = await fixture(false, false, symbolic);
     t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     rebindCycle(f, true);
@@ -209,7 +191,7 @@ for (const symbolic of [false, true]) test(`adoption then successful ${symbolic 
     assert.deepEqual(inspectReviewerFocusedValidationCommand(f.command, f.repoRoot, TASK).violations, []);
 });
 
-test('carry records a repository-relative preflight and requires the original classification hash', async t => {
+test('a carried run names its preflight relative to the repository and needs its original hash', async t => {
     const f = await fixture();
     t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     const captured = capturePolicyValidationCarry(f.repoRoot, TASK)!;
@@ -229,8 +211,35 @@ test('carry records a repository-relative preflight and requires the original cl
     assert.equal(readPolicyValidationCarry(f.repoRoot, TASK, snapshot), null);
 });
 
+for (const rename of [false, true]) test('only retained completed evidence survives staging identical files after adoption, rename=' + rename, async t => {
+    const f = await fixture(false, false, true);
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    if (rename) {
+        const old = 'custom/previous.case';
+        fs.copyFileSync(path.join(f.repoRoot, SOURCE), path.join(f.repoRoot, old));
+        assert.equal(runGit(f.repoRoot, ['add', '--', old]).status, 0);
+        assert.equal(runGit(f.repoRoot, ['commit', '-qm', 'Seed prior case name']).status, 0);
+        fs.unlinkSync(path.join(f.repoRoot, old));
+        f.preflight.changed_files.push(old);
+        rebindCycle(f, false);
+    }
+    rebindCycle(f, true);
+    const snapshot = readImmutableValidationEventSnapshot(f.repoRoot, TASK);
+    const retained = { ...snapshot, inspection: 'retained_completed' as const };
+    const carry = readPolicyValidationCarry(f.repoRoot, TASK, snapshot);
+    assert.ok(carry?.worktree_state_sha256);
+    assert.equal(runGit(f.repoRoot, ['add', '--', ...snapshot.changed_files]).status, 0);
+    if (rename) assert.match(runGit(f.repoRoot, ['status', '--porcelain=v1', '-z']).stdout, /R  custom\//u);
+    assert.equal(readPolicyValidationCarry(f.repoRoot, TASK, snapshot), null);
+    assert.deepEqual(readPolicyValidationCarry(f.repoRoot, TASK, retained), carry);
+    fs.appendFileSync(path.join(f.repoRoot, SOURCE), '// later edit\n');
+    assert.equal(readPolicyValidationCarry(f.repoRoot, TASK, retained), null);
+    assert.equal(runGit(f.repoRoot, ['add', '--', SOURCE]).status, 0);
+    assert.equal(readPolicyValidationCarry(f.repoRoot, TASK, retained), null);
+});
+
 for (const mutation of ['ordinary-reentry', 'source', 'input', 'scope', 'output', 'criteria', 'unfinished'] as const)
-    test(`policy carry refuses ${mutation}`, async t => {
+    test(`a carried run is refused after ${mutation}`, async t => {
         const f = await fixture(false, false, true);
         t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
         rebindCycle(f, mutation !== 'ordinary-reentry');
@@ -438,7 +447,9 @@ test('binds a symbolic selector without runner, option or source-extension gramm
 
 test('selected-source metadata rejects foreign, duplicate, oversized and linked inputs before any execution claim', t => {
     const repoRoot = createTempRepo(); t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
-    fs.mkdirSync(path.join(repoRoot, 'custom')); fs.writeFileSync(path.join(repoRoot, SOURCE), 'source bytes\n');
+    fs.mkdirSync(path.join(repoRoot, 'custom'));
+    // Keep the valid control claim bound while testing the unrelated admission and freshness checks.
+    fs.writeFileSync(path.join(repoRoot, SOURCE), CASE + '\n');
     const descriptor = inspectValidationCommand(`widget-check --чужая-опция=${CASE}`, 'test').descriptor!;
     const claim = { source: SOURCE, case_id: CASE, selector: CASE };
     const capture = (input: unknown) => captureIntermediateSelection(repoRoot, descriptor, input);
@@ -477,6 +488,199 @@ test('rejects absent selectors and replaced symbolic source identities while pre
     assert.equal(record.exit_code, 0);
     assert.equal(record.status, 'PASSED');
     assert.ok(fs.readFileSync(execution.output_path, 'utf8').includes(XML));
+});
+
+test('focused hints ignore timeouts, cancellations, partial file selections and selections with extra cases', async t => {
+    const f = prepareFixture(false, true, false, true);
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    const cases = [{ source: SOURCE, case_id: CASE, selector: CASE },
+        { source: SECOND_SOURCE, case_id: SECOND_CASE, selector: SECOND_CASE }];
+    const sources = cases.map(item => item.source);
+    const commands = cases.map(item => 'node ' + item.source + ' --select ' + item.case_id);
+    const run = (command: string, selectedCases: unknown[], limits: { timeoutMs?: number; signal?: AbortSignal } = {}) =>
+        runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK, preflightPath: f.preflightPath,
+            commandSource: 'targeted-test', command, selectedCases, ...limits });
+    for (const [index, command] of commands.entries()) assert.equal((await run(command, [cases[index]])).exitCode, 0);
+    const combined = 'node ' + SOURCE + ' ' + SECOND_SOURCE + ' ' + SECOND_CASE + ' ' + CASE;
+    assert.equal((await run(combined, cases)).exitCode, 0);
+    const first = readFocusedCommandHints(f.repoRoot, TASK, { sources: [SOURCE], cases: [cases[0]] });
+    assert.deepEqual(first?.map(item => item.command), [commands[0]]);
+    assert.equal((await run(commands[0], [SOURCE])).exitCode, 0);
+    const blocked = combined.replace('node ' + SOURCE, 'node ' + SOURCE + ' --hold-a');
+    assert.notEqual((await run(blocked, cases, { timeoutMs: 500 })).exitCode, 0);
+    assert.notEqual((await run(blocked, cases, { signal: AbortSignal.abort() })).exitCode, 0);
+    const hints = readFocusedCommandHints(f.repoRoot, TASK, { sources, cases });
+    assert.deepEqual(hints?.map(item => item.command), [combined]);
+    assert.deepEqual(readFocusedCommandHints(f.repoRoot, TASK, { sources })?.map(item => item.command), [combined]);
+    assert.equal((await run(commands[1], [cases[1]])).exitCode, 0);
+    const grouped = readFocusedCommandHints(f.repoRoot, TASK, { sources, cases });
+    assert.deepEqual(grouped?.map(item => item.command), commands);
+    assert.deepEqual(grouped?.map(hint => hint.cases.map(item => item.case_id)), cases.map(item => [item.case_id]));
+});
+
+test('only a command that names sibling cases leaves an unnamed case out', () => {
+    const file = 'tests/cart.test.js';
+    const ids = ['adds', 'adds twice', 'removes (all)', 'cart'];
+    const known = ids.map(case_id => ({ source: file, case_id }));
+    const selection = { schema_version: 1 as const, cases: [],
+        sources: [{ path: file, sha256: 'a'.repeat(64), size: 1, identity: 'file' }] };
+    const omitted = (command: string, cases: Array<{ source: string; case_id: string; selector: string }> = []) =>
+        ids.filter(id => omitsNamedCase({ ...selection, cases }, command, file, id, known));
+    assert.deepEqual(omitted(`runner ${file} --only "^(adds|removes \\(all\\))$"`), ['adds twice']);
+    assert.deepEqual(omitted(`runner ${file} --only "adds twice"`), ['adds', 'removes (all)']);
+    assert.deepEqual(omitted('runner --only "^adds$"'), ['adds twice', 'removes (all)']);
+    for (const filter of ['--test-skip-pattern=adds', '--test-skip-pattern=^adds$', '--deselect adds', '-k "not adds"']) {
+        assert.deepEqual(omitted('runner ' + filter), ['adds'], filter);
+    }
+    assert.deepEqual(omitted(`runner ${file}::adds`), ['removes (all)'], 'a shorter name may select the longer case as well');
+    assert.deepEqual(omitted(`runner ${file}`), []);
+    assert.deepEqual(omitted('runner --suite cart'), [], 'a file-level name selects the whole file');
+    assert.deepEqual(omitted(`runner ${file} --quiet other`), []);
+    assert.deepEqual(omitted(`runner ${file} --only adds`, [{ source: file, case_id: 'adds', selector: 'adds' }]), [],
+        'an explicit claim decides on its own');
+});
+
+test('a passing named filter covers only the cases it names; the rest are requested before review', async t => {
+    const f = prepareFixture();
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    const ids = ['addsItem', 'removesItem', 'clearsCart', 'keepsTotal'];
+    fs.writeFileSync(path.join(f.repoRoot, SOURCE), `// ${ids.join(', ')}\nprocess.exitCode = process.argv.includes('--fail') ? 1 : 0;\n`);
+    runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK, taskIntent: 'Native case source and report',
+        changedFiles: [SOURCE], outputPath: f.preflightPath });
+    const bytes = fs.readFileSync(f.preflightPath);
+    const matrix = [{ boundary_id: 'TB-FILTER', boundary: 'Command to native case evidence',
+        authority_source: 'Task preflight', mutable_inputs: ['source and output'], integrity_evidence: ['source hashes'],
+        canonical_reconstruction: 'Read genuine command evidence.', toctou_replay: 'Reject superseded executions.',
+        negative_paths: [{ kind: 'other', scenario: 'Partial filter', expected_behavior: 'Request the missing cases.',
+            evidence_files: ids.map(id => `${SOURCE}#${id}`) }] }];
+    const phases = () => inspectQualityValidationPhases({ repoRoot: f.repoRoot, taskId: TASK, matrix, matrixRequired: true,
+        preflight: JSON.parse(bytes.toString('utf8')), preflightSha256: validationDigest(bytes) })!.phases;
+    const states = () => Object.fromEntries(phases().obligations.map(item => [item.target_id, item.execution]));
+    const run = async (command: string, cases?: string[]) => (await runIntermediateCommandCommand({ repoRoot: f.repoRoot,
+        taskId: TASK, commandSource: 'targeted-test', command, preflightPath: f.preflightPath,
+        selectedCases: cases?.map(id => ({ source: SOURCE, case_id: id, selector: id })) })).exitCode;
+    const hints = () => readFocusedCommandHints(f.repoRoot, TASK, { sources: [SOURCE],
+        cases: ids.map(case_id => ({ source: SOURCE, case_id })) });
+
+    assert.equal(await run(`node ${SOURCE} --only "^(addsItem|removesItem)$"`), 0);
+    const partial = phases();
+    assert.equal(partial.execution, 'PENDING');
+    assert.deepEqual(states(), { addsItem: 'OBSERVED', removesItem: 'OBSERVED', clearsCart: 'PENDING', keepsTotal: 'PENDING' });
+    const route = resolveFocusedRunBeforeChecklistRoute({ phases: partial, cliPrefix: 'garda', taskId: TASK,
+        preflightPath: f.preflightPath });
+    assert.ok(route?.reason.includes('clearsCart') && route.reason.includes('keepsTotal') && !route.reason.includes('addsItem'));
+    assert.equal(hints(), null, 'the partial filter is not offered again');
+
+    assert.equal(await run(`node ${SOURCE} --only clearsCart,keepsTotal`, ['clearsCart', 'keepsTotal']), 0);
+    assert.equal(phases().execution, 'OBSERVED');
+
+    const whole = `node ${SOURCE}`;
+    assert.equal(await run(whole), 0);
+    assert.equal(phases().execution, 'OBSERVED', 'a silent whole-file command still covers every case');
+    assert.deepEqual(hints()?.map(item => item.command), [whole]);
+
+    assert.notEqual(await run(`node ${SOURCE} --fail --only addsItem`), 0);
+    assert.deepEqual([...new Set(Object.values(states()))], ['REJECTED'], 'a failed implicit run still supersedes every case');
+});
+
+test('a filter attached to one suite speaks only for the cases of that suite', () => {
+    const cart = 'app/src/test/java/shop/CartTest.java', order = 'app/src/test/java/shop/OrderTest.java';
+    const known = [[cart, 'addsItem'], [cart, 'rejectsEmpty'], [order, 'rejectsEmpty'], [order, 'cancels'], [order, 'late cancel']]
+        .map(([source, case_id]) => ({ source, case_id }));
+    const selection = { schema_version: 1 as const, cases: [],
+        sources: [cart, order].map(path => ({ path, sha256: 'a'.repeat(64), size: 1, identity: path })) };
+    const omitted = (command: string) => known.filter(item => omitsNamedCase(selection, command, item.source, item.case_id, known))
+        .map(item => `${item.source === cart ? 'cart' : 'order'} ${item.case_id}`);
+    // The command names an order case the checklist does not cite: the cited order cases still did not run.
+    // A free-form title cannot be compared with a method name, so it is left to the review.
+    for (const command of ['mvn -Dtest=CartTest#addsItem+rejectsEmpty,OrderTest#ships test',
+        'gradle test --tests shop.CartTest --tests shop.OrderTest.ships'])
+        assert.deepEqual(omitted(command), ['order rejectsEmpty', 'order cancels'], command);
+    // The same case name in another suite is a different case.
+    assert.deepEqual(omitted('mvn -Dtest=CartTest#rejectsEmpty,OrderTest#cancels test'), ['cart addsItem', 'order rejectsEmpty', 'order late cancel']);
+    assert.deepEqual(omitted('gradle test --tests shop.CartTest.rejectsEmpty --tests shop.OrderTest.cancels'),
+        ['cart addsItem', 'order rejectsEmpty', 'order late cancel']);
+    assert.deepEqual(omitted('mvn -Dtest=CartTest#rejectsEmpty,OrderTest test'), ['cart addsItem'], 'a bare suite runs all its cases');
+    assert.deepEqual(omitted('mvn -Dtest=CartTest,OrderTest test'), []);
+    assert.deepEqual(omitted('mvn -Dtest=CartTest#*Item,OrderTest test'), [], 'a pattern can select any case');
+    assert.deepEqual(omitted(`pytest ${cart}::addsItem ${order}::rejectsEmpty`), ['cart rejectsEmpty', 'order cancels', 'order late cancel']);
+    assert.deepEqual(omitted(`pytest ${cart}::Nested ${order}`), [], 'a nested container can hold any case');
+});
+
+test('a suite filter keeps the selection rules of its own runner', () => {
+    const omitted = (command: string, source: string, ids: string[], others: string[] = []) => {
+        const known = [...ids.map(case_id => ({ source, case_id })), ...others.map(case_id => ({ source: 'tests/test_order.py', case_id }))];
+        const selection = { schema_version: 1 as const, cases: [], sources: [...new Set(known.map(item => item.source))]
+            .map(path => ({ path, sha256: 'a'.repeat(64), size: 1, identity: path })) };
+        return ids.filter(id => omitsNamedCase(selection, command, source, id, known));
+    };
+    // Cargo takes the case filter as a separate argument.
+    assert.deepEqual(omitted('cargo test --test cart adds', 'tests/cart.rs', ['adds', 'removes']), ['removes']);
+    assert.deepEqual(omitted('cargo test --test cart', 'tests/cart.rs', ['adds', 'removes']), []);
+    // Gradle repeats --tests, and a pattern can select further cases of the same suite.
+    const cart = 'src/test/java/shop/CartTest.java';
+    for (const pattern of ['*.CartTest.removes', 'shop.CartTest.rem*', '*.removes', '*removes', '*Cart*removes'])
+        assert.deepEqual(omitted(`gradle test --tests shop.CartTest.adds --tests "${pattern}"`, cart, ['adds', 'removes', 'ships']), ['ships'], pattern);
+    assert.deepEqual(omitted('gradle test --tests shop.CartTest.adds --tests "*.OrderTest.rem*"', cart, ['adds', 'removes']), ['removes']);
+    assert.deepEqual(omitted('gradle test --tests shop.CartTest.adds --tests "shop.*"', cart, ['adds', 'removes']), []);
+    assert.deepEqual(omitted('gradle test --tests shop.CartTest.adds', cart, ['addsItem']), ['addsItem'], 'a literal method is exact');
+    // A pytest function is one case; a class holds any number of them.
+    const python = 'tests/test_cart.py';
+    assert.deepEqual(omitted(`pytest ${python}::test_add tests/test_order.py::test_remove`, python, ['test_remove', 'test_clear'], ['test_remove']),
+        ['test_remove', 'test_clear']);
+    assert.deepEqual(omitted(`pytest ${python}::TestCart::test_add[zero]`, python, ['test_add', 'test_clear']), ['test_clear']);
+    assert.deepEqual(omitted(`pytest ${python}::TestCart tests/test_order.py::test_remove`, python, ['test_remove', 'test_clear'], ['test_remove']), []);
+    assert.deepEqual(omitted('swift test --filter CartTests/testAdds', 'Tests/CartTests.swift', ['testAddsItem', 'testClears']), ['testClears']);
+    // .NET filters ignore case, and their contains operator also selects longer names.
+    assert.deepEqual(omitted('dotnet test --filter FullyQualifiedName~CartTests.adds', 'tests/CartTests.cs', ['AddsItem', 'Cancels']), ['Cancels']);
+    assert.deepEqual(omitted('dotnet test --filter FullyQualifiedName=CartTests.adds', 'tests/CartTests.cs', ['AddsItem']), ['AddsItem']);
+    assert.deepEqual(omitted('dotnet test --filter FullyQualifiedName~CartTests.addsitem', 'tests/CartTests.cs', ['AddsItem', 'Cancels']), ['Cancels']);
+});
+
+test('a reused suite filter that never selected the cited cases stops before the review is prepared', async t => {
+    const f = prepareFixture();
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    const suites = { 'tests/CartTest.java': ['addsItem', 'removesItem'], 'tests/OrderTest.java': ['cancels', 'refunds', 'ships'] };
+    const runner = 'custom/suite-runner.js';
+    fs.mkdirSync(path.join(f.repoRoot, 'tests'), { recursive: true });
+    for (const [file, ids] of Object.entries(suites)) fs.writeFileSync(path.join(f.repoRoot, file), `// ${ids.join(', ')}\n`);
+    fs.writeFileSync(path.join(f.repoRoot, runner), "console.log('selected cases passed');\n");
+    runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK, taskIntent: 'Native case source and report',
+        changedFiles: [SOURCE, runner, ...Object.keys(suites)], outputPath: f.preflightPath });
+    const bytes = fs.readFileSync(f.preflightPath);
+    const preflight = JSON.parse(bytes.toString('utf8'));
+    const cited = Object.entries(suites).flatMap(([source, ids]) => ids.filter(id => id !== 'ships').map(case_id => ({ source, case_id })));
+    const matrix = [{ boundary_id: 'TB-SUITE', boundary: 'Command to native case evidence',
+        authority_source: 'Task preflight', mutable_inputs: ['source and output'], integrity_evidence: ['source hashes'],
+        canonical_reconstruction: 'Read genuine command evidence.', toctou_replay: 'Reject superseded executions.',
+        negative_paths: [{ kind: 'other', scenario: 'Partial suite filter', expected_behavior: 'Request the missing cases.',
+            evidence_files: cited.map(item => `${item.source}#${item.case_id}`) }] }];
+    const phases = () => inspectQualityValidationPhases({ repoRoot: f.repoRoot, taskId: TASK, matrix, matrixRequired: true,
+        preflight, preflightSha256: validationDigest(bytes) })!.phases;
+    const run = async (filter: string) => (await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK,
+        commandSource: 'targeted-test', command: `node ${runner} ${filter}`, preflightPath: f.preflightPath })).exitCode;
+    const prepare = () => buildNativeCaseReviewCoverageContract({ repoRoot: f.repoRoot, reviewType: 'test', preflight,
+        preflightPath: f.preflightPath, preflightSha256: validationDigest(bytes), sources: cited.map(item => ({
+            source_identity: readValidationFile(f.repoRoot, item.source).identity, case_id: item.case_id,
+            selector: item.case_id, syntax_status: 'UNRESOLVED' as const })) });
+
+    assert.equal(await run('CartTest#addsItem+removesItem,OrderTest#ships'), 0);
+    const partial = phases();
+    assert.deepEqual(partial.obligations.map(item => [item.target_id, item.execution]),
+        [['addsItem', 'OBSERVED'], ['removesItem', 'OBSERVED'], ['cancels', 'PENDING'], ['refunds', 'PENDING']]);
+    const route = resolveFocusedRunBeforeChecklistRoute({ phases: partial, cliPrefix: 'garda', taskId: TASK,
+        preflightPath: f.preflightPath });
+    assert.equal(route?.nextGate, 'run-intermediate-command');
+    assert.ok(route.reason.includes('OrderTest.java#cancels') && route.reason.includes('OrderTest.java#refunds')
+        && !route.reason.includes('CartTest.java#'), route.reason);
+    assert.throws(prepare, /cancels is not an authenticated successful execution/u);
+    assert.equal(readFocusedCommandHints(f.repoRoot, TASK, { sources: Object.keys(suites), cases: cited }), null);
+
+    assert.equal(await run('CartTest,OrderTest'), 0);
+    const complete = phases();
+    assert.equal(complete.execution, 'OBSERVED');
+    assert.equal(new Set(complete.obligations.map(item => item.attempt_id)).size, 1, 'one complete run is reused for every case');
+    assert.equal(prepare().validationObligations.length, cited.length);
 });
 
 test('binds each case to its latest matching native execution and preserves unrelated successful cases after failure', async t => {
@@ -614,6 +818,15 @@ test('rejects forged and changed native case evidence for opaque XML and Unicode
     assert.notEqual(inspect(resolution).length, 0);
 });
 
+test('preserves reviewed and carried reports only when the capture binding is unchanged', () => {
+    const report = { declarations: [{ path: 'report.xml', max_bytes: 4096 }], start_sha256: 'a'.repeat(64), evidence_directory: 'retained' };
+    assert.ok(canRetainNativeReport(report, undefined));
+    assert.ok(canRetainNativeReport(report, structuredClone(report)));
+    assert.equal(canRetainNativeReport(undefined, report), false);
+    assert.equal(canRetainNativeReport(report, { ...report, start_sha256: 'b'.repeat(64) }), false);
+    assert.equal(canRetainNativeReport(report, { ...report, declarations: [{ path: 'new.xml', max_bytes: 4096 }] }), false);
+});
+
 test('rejects missing selected-case execution despite exit zero', async t => {
     const f = await fixture(true); t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     const binding = f.obligations[0], execution = binding.case_execution!;
@@ -625,4 +838,50 @@ test('rejects missing selected-case execution despite exit zero', async t => {
         } }], requirePassed: true });
     assert.ok(result.some(item => item.includes('UNRESOLVED')));
     assert.equal(binding.result_status, 'UNRESOLVED');
+    const { contract } = buildNativeCaseReviewCoverageContract({ ...f, reviewType: 'test' });
+    assert.deepEqual(unresolvedTerminalCases(result, contract), [binding]);
+    assert.deepEqual(unresolvedTerminalCases([...result, 'Malformed JSON'], contract), []);
+    assert.deepEqual(unresolvedTerminalCases([result[0].replace(binding.id.toUpperCase(), '0'.repeat(64))], contract), []);
+    assert.deepEqual(unresolvedTerminalCases([result[0].replace('UNRESOLVED', 'FAILED')], contract), []);
+});
+
+test('a passing run of one command that did not bind a case neither proves nor hides it; a newer failed run still does', async t => {
+    // One class-level command serves the RED/GREEN class case and the checklist method cases.
+    const SHARED = 'custom/Набор.case', X = 'Набор::acceptsCard', Y = 'Набор::rejectsCard', RUNNER = 'custom/Набор.runner';
+    const repoRoot = createTempRepo(); t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+    const config = path.join(repoRoot, 'garda-agent-orchestrator/live/config');
+    fs.mkdirSync(config, { recursive: true });
+    fs.copyFileSync(path.resolve('template/config/profiles.json'), path.join(config, 'profiles.json'));
+    seedTaskQueue(repoRoot, TASK); seedInitAnswers(repoRoot); initializeGitRepo(repoRoot);
+    assert.equal(runEnterTaskMode({ repoRoot, taskId: TASK, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2,
+        taskSummary: 'Shared command cases', provider: 'Codex' }).exitCode, 0);
+    loadTaskEntryRulePack(repoRoot, TASK); runHandshakeForTask(repoRoot, TASK); runShellSmokeForTask(repoRoot, TASK);
+    fs.mkdirSync(path.join(repoRoot, 'custom'));
+    fs.writeFileSync(path.join(repoRoot, SHARED), `// ${X}\n// ${Y}\n`);
+    // The case source is not an operand: only an explicit --selected-case binds it, as with a Maven -Dtest class.
+    fs.writeFileSync(path.join(repoRoot, RUNNER), "process.exitCode = require('node:fs').existsSync('shared-fails') ? 3 : 0;\n");
+    const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', `${TASK}-preflight.json`);
+    runClassifyChangeCommand({ repoRoot, taskId: TASK, taskIntent: 'Shared command cases', changedFiles: [SHARED, RUNNER], outputPath: preflightPath });
+    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+    const command = `node ${RUNNER} ${X} ${Y}`;
+    const run = (caseId?: string) => runIntermediateCommandCommand({ repoRoot, taskId: TASK, commandSource: 'targeted-test', command,
+        selectedCases: caseId ? [{ source: SHARED, case_id: caseId, selector: caseId }] : undefined, preflightPath });
+    const read = (caseIds: string[]) => readNativeCaseObligations({ repoRoot, taskId: TASK, preflightPath,
+        preflightSha256: validationDigest(fs.readFileSync(preflightPath)), scopeContentSha256: preflight.metrics.scope_content_sha256,
+        sources: caseIds.map(case_id => ({ source_identity: readValidationFile(repoRoot, SHARED).identity, case_id, selector: case_id,
+            syntax_status: 'UNRESOLVED' as const })) });
+    const records: string[] = [];
+    for (const caseId of [X, Y, undefined]) {
+        const result = await run(caseId);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        records.push(result.outputLines.find(line => line.startsWith('ArtifactPath: '))!.slice(14));
+    }
+    const [forX, forY] = read([X, Y]);
+    assert.equal(path.resolve(forX.case_execution!.record_path), path.resolve(records[0]), 'X keeps its own passing run');
+    assert.equal(path.resolve(forY.case_execution!.record_path), path.resolve(records[1]), 'Y keeps its own passing run');
+    fs.writeFileSync(path.join(repoRoot, 'shared-fails'), 'fail');
+    assert.notEqual((await run(Y)).exitCode, 0);
+    assert.throws(() => read([X]), /latest matching command.+not an authenticated successful execution/u,
+        'a newer failed run of the same command supersedes the older PASS even when it selected another case');
+    assert.throws(() => read([Y]), /latest matching command.+not an authenticated successful execution/u);
 });

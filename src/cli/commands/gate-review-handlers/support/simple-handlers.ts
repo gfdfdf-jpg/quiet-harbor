@@ -1,3 +1,6 @@
+import * as path from 'node:path';
+import { EXIT_GATE_FAILURE } from '../../../exit-codes';
+import { readOutOfOrderReviewsCheckRefusal } from '../../gate-flows/support/out-of-order-gate-guard';
 import {
     runDocImpactGateCommand,
     runRequiredReviewsCheckCommand
@@ -19,9 +22,6 @@ export async function handleRequiredReviewsCheck(gateArgv: string[]): Promise<vo
         '--performance-review-verdict': { key: 'performanceReviewVerdict', type: 'string' },
         '--infra-review-verdict': { key: 'infraReviewVerdict', type: 'string' },
         '--dependency-review-verdict': { key: 'dependencyReviewVerdict', type: 'string' },
-        '--skip-reviews': { key: 'skipReviews', type: 'string' },
-        '--skip-reason': { key: 'skipReason', type: 'string' },
-        '--override-artifact-path': { key: 'overrideArtifactPath', type: 'string' },
         '--compile-evidence-path': { key: 'compileEvidencePath', type: 'string' },
         '--reviews-root': { key: 'reviewsRoot', type: 'string' },
         '--review-evidence-path': { key: 'reviewEvidencePath', type: 'string' },
@@ -33,6 +33,12 @@ export async function handleRequiredReviewsCheck(gateArgv: string[]): Promise<vo
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
     const { options } = parseOptions(gateArgv, defs);
+    const early = readOutOfOrderReviewsCheckRefusal(path.resolve(String(options.repoRoot || '.')), options);
+    if (early) {
+        process.stdout.write(`REQUIRED_REVIEWS_CHECK_REFUSED\nTaskId: ${early.taskId}\n${early.refusal}\n`);
+        process.exitCode = EXIT_GATE_FAILURE;
+        return;
+    }
     const result = runRequiredReviewsCheckCommand(options);
     process.stdout.write(`${result.outputLines.join('\n')}\n`);
     if (result.exitCode !== 0) {

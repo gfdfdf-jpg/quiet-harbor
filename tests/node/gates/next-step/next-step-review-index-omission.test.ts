@@ -8,7 +8,7 @@ import { createAuthenticatedNextStepHistoryFixture } from './next-step-authentic
 import { measureHistoryRoute } from './next-step-authenticated-budget-fixture';
 import { getReviewsRoot, readTaskTimelineEvents } from '../../cli/commands/gates/review-cycle/gates-review-cycle-fixtures';
 
-test('self-consistent derived-index omission preserves a real navigator rejection', { timeout: 600_000 }, async () => {
+test('a review missing from a valid index still stops the navigator', { timeout: 600_000 }, async () => {
     const fixture = await createAuthenticatedNextStepHistoryFixture(1, 1);
     const before = measureHistoryRoute(fixture, 'before-index-omission');
     assert.equal(before.nextGate, 'required-reviews-check', before.reason);

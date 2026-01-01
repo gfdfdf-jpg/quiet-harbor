@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import { readInvocationTextFile } from '../core/invocation-file-observation';
 
 import { pathExists } from '../core/filesystem';
 import { bindContainedDestination, writeContainedFile } from '../core/contained-filesystem';
@@ -63,20 +63,6 @@ export function ensureSkillsHeadlinesCurrent(bundleRoot: string): SkillsHeadline
     };
 }
 
-export function readSkillsHeadlines(bundleRoot: string): SkillsHeadlinesData {
-    const { headlinesPath, sha256, payload } = ensureSkillsHeadlinesCurrent(bundleRoot);
-    const normalizedPayload = asObjectRecord(payload);
-    if (!isValidSkillsHeadlinesPayload(normalizedPayload)) {
-        throw new Error(`Skills headlines have an invalid shape: ${headlinesPath}`);
-    }
-
-    return {
-        headlinesPath,
-        sha256,
-        payload: normalizedPayload as unknown as SkillsHeadlinesPayload
-    };
-}
-
 export function readSkillsHeadlinesIfPresent(bundleRoot: string): SkillsHeadlinesData | null {
     const headlinesPath = getSkillsHeadlinesConfigPath(bundleRoot);
     if (!pathExists(headlinesPath)) {
@@ -84,7 +70,7 @@ export function readSkillsHeadlinesIfPresent(bundleRoot: string): SkillsHeadline
     }
 
     try {
-        const fileText = fs.readFileSync(headlinesPath, 'utf8');
+        const fileText = readInvocationTextFile(headlinesPath);
         const normalizedPayload = asObjectRecord(JSON.parse(fileText));
         if (!isValidSkillsHeadlinesPayload(normalizedPayload)) {
             return null;

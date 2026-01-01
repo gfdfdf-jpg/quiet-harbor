@@ -8,8 +8,72 @@ import { getWorkspaceSnapshot } from '../../../src/gates/compile/compile-gate';
 import { buildScopedDiff } from '../../../src/gates/preflight/build-scoped-diff';
 import { buildGitDiffSummary } from '../../../src/gates/review-context/review-context-diff';
 import { assertReviewTreeStateFresh, buildReviewTreeState } from '../../../src/gates/review/review-tree-state';
+import { DEFAULT_BUNDLE_NAME } from '../../../src/core/constants';
+import { saveTaskPlan } from '../../../src/core/task-plan-save';
+import { runEnterTaskModeCommand } from '../../../src/cli/commands/gate-flows/task-mode/task-mode-flow';
+import { initializeGitRepo, seedInitAnswers, seedTaskQueue } from '../cli/commands/gate-test-seed-helpers';
 
-test('T-404 build output does not alter scope fingerprints, scoped diff, review diff or tree', () => {
+for (const authoringSignal of ['entry', 'approved plan'] as const) {
+    test(`a planned source file under bin/ stays visible in the workspace snapshot, diffs and review tree (${authoringSignal})`, t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-planned-output-'));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const write = (file: string, text: string) => {
+            fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+            fs.writeFileSync(path.join(root, file), text);
+        };
+        const taskId = 'T-928';
+        write('package.json', JSON.stringify({ name: 'planned-source-fixture' }));
+        write('AGENTS.md', '# Rules\n');
+        write('src/main.ts', 'export const baseline = true;\n');
+        write('.gitignore', `${DEFAULT_BUNDLE_NAME}/runtime/\n`);
+        for (const name of ['00-core.md', '15-project-memory.md', '40-commands.md', '80-task-workflow.md', '90-skill-catalog.md']) {
+            write(`${DEFAULT_BUNDLE_NAME}/live/docs/agent-rules/${name}`, `# ${name}\n`);
+        }
+        seedInitAnswers(root);
+        seedTaskQueue(root, taskId);
+        initializeGitRepo(root);
+        if (authoringSignal === 'approved plan') {
+            const inputFile = `${DEFAULT_BUNDLE_NAME}/runtime/plan-input.json`;
+            write(inputFile, JSON.stringify({
+                schema_version: 1, task_id: taskId, status: 'approved', goal: 'Write the release script',
+                scope_files: ['bin/release.sh'], risk_level: 'low', steps: [{ id: 'one', title: 'Write script' }],
+                acceptance_criteria: ['Review the script'], verification_expectations: ['Focused scope test'],
+                out_of_scope: ['Generated files']
+            }));
+            saveTaskPlan(root, taskId, path.join(root, inputFile));
+        }
+        const entered = runEnterTaskModeCommand({
+            repoRoot: root, taskId, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2,
+            taskSummary: 'Write the release script', provider: 'Codex', emitMetrics: false,
+            plannedChangedFiles: authoringSignal === 'entry' ? ['bin/release.sh'] : []
+        });
+        assert.equal(entered.exitCode, 0);
+        write('bin/release.sh', '#!/bin/sh\nprintf release\n');
+        write('bin/Debug/app.dll', 'generated binary\n');
+        const snapshot = getWorkspaceSnapshot(root, 'git_auto', true, []);
+        assert.ok(snapshot.changed_files.includes('bin/release.sh'), 'native task-planned source must remain visible');
+        assert.ok(!snapshot.changed_files.includes('bin/Debug/app.dll'), 'unplanned output must remain excluded');
+        const files = ['bin/release.sh', 'bin/Debug/app.dll'];
+        const preflight = { task_id: taskId, detection_source: 'git_auto', changed_files: files };
+        const preflightPath = path.join(root, DEFAULT_BUNDLE_NAME, 'runtime', 'scope.json');
+        const pathsConfigPath = path.join(root, DEFAULT_BUNDLE_NAME, 'runtime', 'scope-paths.json');
+        fs.writeFileSync(preflightPath, JSON.stringify(preflight));
+        fs.writeFileSync(pathsConfigPath, JSON.stringify({ triggers: { code: ['.'] } }));
+        const diff = buildGitDiffSummary(root, files, preflight, preflightPath);
+        assert.match(diff.diff!, /bin\/release\.sh/);
+        assert.doesNotMatch(diff.diff!, /app\.dll|generated binary/);
+        const outputPath = path.join(root, DEFAULT_BUNDLE_NAME, 'runtime', 'scope.diff');
+        buildScopedDiff({ repoRoot: root, preflightPath, pathsConfigPath, reviewType: 'code', outputPath,
+            metadataPath: `${outputPath}.json` });
+        assert.match(fs.readFileSync(outputPath, 'utf8'), /bin\/release\.sh/);
+        assert.doesNotMatch(fs.readFileSync(outputPath, 'utf8'), /app\.dll|generated binary/);
+        const tree = buildReviewTreeState({ repoRoot: root, detectionSource: 'git_auto', includeUntracked: true,
+            changedFiles: files });
+        assert.deepEqual(tree.changed_files, ['bin/release.sh']);
+    });
+}
+
+test('build output does not change the workspace snapshot, scoped diff, review diff or review tree', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-scope-'));
     const control = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-control-'));
     const write = (file: string, text: string) => {
@@ -49,7 +113,7 @@ test('T-404 build output does not alter scope fingerprints, scoped diff, review 
 });
 
 for (const operation of ['deletion', 'rename'] as const) {
-    test(`T-404 preserves committed build-directory ${operation} across checkpoint review consumers`, async t => {
+    test(`a committed ${operation} under a build directory stays in the diffs and review tree of a split checkpoint`, async t => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-checkpoint-'));
         const control = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-checkpoint-control-'));
         try {
@@ -101,7 +165,7 @@ for (const operation of ['deletion', 'rename'] as const) {
 }
 
 for (const policy of [[], ['^generated/']]) {
-    test(`T-404 nested project scoped diff uses its own ${policy.length ? 'custom' : 'empty'} build policy`, () => {
+    test(`the scoped diff of a nested project uses its own ${policy.length ? 'custom' : 'empty'} build-output policy`, () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-nested-'));
         const project = path.join(root, 'project'), control = path.join(root, 'control');
         const write = (file: string, text: string) => {
@@ -139,7 +203,7 @@ for (const policy of [[], ['^generated/']]) {
 }
 
 for (const operation of ['deletion', 'rename'] as const) {
-    test(`T-404 nested project preserves staged build-directory ${operation} endpoints`, () => {
+    test(`a nested project keeps every path of a staged ${operation} under a build directory`, () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-nested-staged-'));
         const project = path.join(root, 'project'), control = path.join(root, 'control');
         try {
@@ -170,7 +234,7 @@ for (const operation of ['deletion', 'rename'] as const) {
     });
 }
 
-test('T-404 excluded-only scope never expands to unrelated tracked or untracked changes', () => {
+test('a scope with only build output never expands to unrelated tracked or untracked changes', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-empty-'));
     const control = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-output-empty-control-'));
     try {

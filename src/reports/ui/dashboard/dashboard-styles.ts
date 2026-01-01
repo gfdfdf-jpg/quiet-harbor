@@ -315,6 +315,11 @@ tr.selected { background: var(--accent-soft); }
 .file-open-row button { min-width: 104px; }
 .value-with-open { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
 button.file-open-inline, .file-open-inline { min-width: auto; width: auto; min-height: 24px; padding: 2px 8px; font-size: 12px; line-height: 1.2; }
+.system-state-check { margin-bottom: 14px; }
+.system-state-check p { margin-top: 6px; }
+#system-state-stage::before { content: ''; display: inline-block; width: .9em; height: .9em; margin-inline-end: .5em; vertical-align: -.1em; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: system-state-spin .8s linear infinite; }
+@keyframes system-state-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #system-state-stage::before { animation: none; } }
 .system-state-panel { margin-bottom: 14px; }
 .system-state-panel:empty { display: none; margin: 0; }
 .system-health-summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px; margin-bottom: 12px; border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; background: var(--accent-soft-subtle); }

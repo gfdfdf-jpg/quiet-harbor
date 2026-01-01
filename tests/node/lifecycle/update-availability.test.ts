@@ -226,6 +226,23 @@ test('bounded cache eviction preserves daily automatic throttling while manual r
     assert.equal((JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { entries: unknown[] }).entries.length, 1);
 });
 
+test('a momentary reader of the cache file does not lose a finished check', async t => {
+    const root = fixture(t);
+    const nativeFs = require('node:fs') as typeof fs;
+    const rename = nativeFs.renameSync;
+    let refusals = 0;
+    const service = createUpdateAvailabilityService(root, { automaticEnabled: true, queryMetadata: async () => { refusals = 2; return metadata; } });
+    t.mock.method(nativeFs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        if (path.basename(String(to)) === 'cache.json' && refusals > 0) {
+            refusals--;
+            throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+        return rename(from, to);
+    });
+    assert.equal((await service.check()).status, 'available');
+    assert.equal(refusals, 0);
+});
+
 test('configuration changes during a request discard its metadata instead of reviving a stale notice', async t => {
     const root = fixture(t);
     let calls = 0;
@@ -246,6 +263,7 @@ test('waiting for a pending launch uses bounded cache polling without rediscover
     const previous = process.env.GARDA_UPDATE_CHECK;
     process.env.GARDA_UPDATE_CHECK = '1';
     t.after(() => { if (previous === undefined) delete process.env.GARDA_UPDATE_CHECK; else process.env.GARDA_UPDATE_CHECK = previous; });
+    fs.mkdirSync(updateCachePaths(resolveUpdateAvailabilitySource(root)).directory, { recursive: true });
     assert.ok((await prepareBackgroundUpdateAvailability(root)).claim);
     const cachePath = updateCachePaths(resolveUpdateAvailabilitySource(root)).file;
     const nativeFs = require('node:fs') as typeof fs;

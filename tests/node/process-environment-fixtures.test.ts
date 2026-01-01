@@ -6,7 +6,7 @@ import { isolateTestRunnerEnvironment, TEST_RUNNER_ENV_KEYS } from './process-en
 test('runner environment fixtures clear hostile inherited controls and restore every original value', () => {
     const environment: NodeJS.ProcessEnv = {
         UNRELATED_SETTING: 'preserved',
-        GARDA_EXECUTION_PROVIDER: 'Codex',
+        GARDA_TEST_MARKER: 'kept',
         GARDA_NODE_FOUNDATION_FUTURE_CONTROL: 'inherited future value'
     };
     for (const key of TEST_RUNNER_ENV_KEYS) environment[key] = `hostile ${key}`;
@@ -14,7 +14,7 @@ test('runner environment fixtures clear hostile inherited controls and restore e
     const inherited = { ...environment };
     const restore = isolateTestRunnerEnvironment(environment);
     try {
-        assert.deepEqual({ ...environment }, { UNRELATED_SETTING: 'preserved', GARDA_EXECUTION_PROVIDER: 'Codex' });
+        assert.deepEqual({ ...environment }, { UNRELATED_SETTING: 'preserved', GARDA_TEST_MARKER: 'kept' });
         environment.GARDA_NODE_FOUNDATION_TEST_SHARDS = '2';
         environment.GARDA_NODE_FOUNDATION_NEW_CONTROL = 'created by test';
     } finally {

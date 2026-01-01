@@ -34,6 +34,10 @@ export function normalizeSha256String(value: unknown): string | null {
     return normalized || null;
 }
 
+export function stringOrNull(value: unknown): string | null {
+    return typeof value === 'string' ? value : null;
+}
+
 export function resolveReviewContextTreeStateSha256(reviewContext?: Record<string, unknown>): string | null {
     const treeState = toPlainRecord(reviewContext?.tree_state);
     return normalizeSha256String(treeState?.tree_state_sha256);

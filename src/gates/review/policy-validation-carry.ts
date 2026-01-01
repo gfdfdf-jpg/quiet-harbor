@@ -16,16 +16,26 @@ export interface PolicyValidationCarry {
     scope_sha256: string;
     scope_content_sha256: string;
     state_sha256: string;
+    worktree_state_sha256?: string;
 }
 
-function stateBinding(repoRoot: string, taskId: string, current: Snapshot): string {
+function stateBinding(repoRoot: string, taskId: string, current: Snapshot) {
     const preflight = JSON.parse(readValidationFile(repoRoot,
         path.relative(repoRoot, current.preflight_path).replace(/\\/gu, '/')).bytes.toString('utf8')) as Record<string, unknown>;
     const tree = buildReviewTreeState({ repoRoot, detectionSource: preflight.detection_source,
         includeUntracked: true, changedFiles: current.changed_files });
-    // Entries bind both index and worktree bytes/status without making review-lane policy part of code identity.
-    return validationDigest({ use_staged: tree.use_staged, files: [...current.changed_files].sort(),
-        entries: tree.entries, criteria: computeTaskCriteriaBinding({ repoRoot, taskId, preflight }).sha256 });
+    const scope = { use_staged: tree.use_staged, files: [...current.changed_files].sort(),
+        criteria: computeTaskCriteriaBinding({ repoRoot, taskId, preflight }).sha256 };
+    const state_sha256 = validationDigest({ ...scope, entries: tree.entries });
+    // Only a completed worktree review can survive staging. Never carry a mixed index
+    // or an unstaged edit at commit time. The commit audit checks the staged blobs.
+    if (tree.use_staged || tree.mixed_staged_worktree_files.length
+        || tree.entries.length !== scope.files.length
+        || tree.entries.some(entry => !['file', 'missing'].includes(String(entry.worktree.status))
+            || (current.inspection === 'retained_completed' && (entry.has_unstaged_change
+                || ![' ', 'A', 'M', 'D', 'R', 'C'].includes(entry.index_status))))) return { state_sha256 };
+    return { state_sha256, worktree_state_sha256: validationDigest({ ...scope,
+        entries: tree.entries.map(({ path, worktree }) => ({ path, worktree })) }) };
 }
 
 /** Read the carry recorded by task-mode gates in an operator-approved policy epoch.
@@ -76,8 +86,11 @@ export function readPolicyValidationCarry(repoRoot: string, taskId: string, curr
         || classified.details?.output_sha256 !== carry.source_preflight_sha256
         || classified.details?.scope_sha256 !== carry.scope_sha256
         || classified.details?.scope_content_sha256 !== carry.scope_content_sha256
-        || current.scope_content_sha256 !== carry.scope_content_sha256
-        || stateBinding(repoRoot, taskId, current) !== carry.state_sha256) return null;
+        || current.scope_content_sha256 !== carry.scope_content_sha256) return null;
+    const binding = stateBinding(repoRoot, taskId, current);
+    if (binding.state_sha256 !== carry.state_sha256
+        && !(current.inspection === 'retained_completed' && binding.worktree_state_sha256
+            && binding.worktree_state_sha256 === carry.worktree_state_sha256)) return null;
     return carry;
 }
 
@@ -135,7 +148,7 @@ export function capturePolicyValidationCarry(repoRoot: string, taskId: string, r
         return { source_mode_sequence: mode.integrity.task_sequence, source_preflight_sequence: current.preflight_sequence,
             source_preflight_path: path.relative(repoRoot, current.preflight_path).replace(/\\/gu, '/'), source_preflight_sha256: current.preflight_sha256,
             scope_sha256: scope, scope_content_sha256: current.scope_content_sha256,
-            state_sha256: stateBinding(repoRoot, taskId, current) };
+            ...stateBinding(repoRoot, taskId, current) };
     } catch {
         // Missing/stale evidence grants no carry authority and keeps normal task-mode entry behavior.
         return null;

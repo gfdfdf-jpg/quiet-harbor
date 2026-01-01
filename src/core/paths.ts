@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { observeDerivationInput, fingerprintObservationData, markDerivationNonCacheable } from './derivation-observation-recorder';
+import { withDerivationIoPermit } from './derivation-observation-recorder';
 import { countNextStepWork } from './next-step-measurement';
 import { observedInvocationValue, readInvocationPathObservation, type InvocationObservedValue } from './invocation-file-observation';
 import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead, registerInvocationDependency } from './invocation-read-observation';
@@ -16,24 +16,26 @@ function nativeRealpathErrorCode(error: unknown): string {
     return String((error as NodeJS.ErrnoException)?.code || error);
 }
 
-/** Native realpath has its own result and error semantics; never substitute Q2's JS realpath. */
+/** Native realpath has its own result and error semantics; never substitute the invocation observation's JS realpath. */
 export function readNativeRealpath(pathValue: string): string {
     if (!isInvocationReadObservationActive()) return fs.realpathSync.native(pathValue);
     const resolved = path.resolve(pathValue);
+    const pathObservation = readInvocationPathObservation(resolved)!;
+    // Regular Windows files already use native realpath in the shared path
+    // observation, including its original error and final freshness validation.
+    if (process.platform === 'win32' && 'value' in pathObservation.stat && pathObservation.stat.value.isFile()) {
+        return observedInvocationValue(pathObservation.realPath);
+    }
+    return readObservedNativeRealpath(pathValue);
+}
+
+/** Native lookup for callers that already own their separate path and identity checks. */
+export function readObservedNativeRealpath(pathValue: string): string {
+    if (!isInvocationReadObservationActive()) return fs.realpathSync.native(pathValue);
+    const resolved = path.resolve(pathValue);
     const observation = memoizeInvocationRead(NATIVE_REALPATH_OBSERVATIONS, resolved, () => {
-        readInvocationPathObservation(resolved);
         countNextStepWork('native_realpath_observation:' + resolved);
-        const original = observeDerivationInput('native-realpath', 1, { path: resolved },
-            () => captureNativeRealpath(pathValue), result => {
-                if ('value' in result) return fingerprintObservationData({ value: result.value });
-                const code = result.error && typeof result.error === 'object'
-                    ? Object.getOwnPropertyDescriptor(result.error, 'code') : null;
-                if (!code || !('value' in code) || typeof code.value !== 'string') {
-                    markDerivationNonCacheable('opaque-native-realpath-error');
-                    return fingerprintObservationData({ error: null });
-                }
-                return fingerprintObservationData({ error: code.value });
-            });
+        const original = withDerivationIoPermit(() => captureNativeRealpath(pathValue));
         registerInvocationDependency(original, () => {
             countNextStepWork('native_realpath_final_validation:' + resolved);
             const current = captureNativeRealpath(pathValue);
@@ -55,6 +57,20 @@ export interface RealpathContainmentOptions {
 
 export function getPathModule(platform: string = process.platform): typeof path.win32 | typeof path.posix {
     return platform === 'win32' ? path.win32 : path.posix;
+}
+
+/** Compare bound paths without changing their serialized spelling or accepting other aliases. */
+export function hasSameBoundPath(
+    left: string | null,
+    right: string | null,
+    platform: string = process.platform
+): boolean {
+    if (left === right) return true;
+    if (platform !== 'win32' || typeof left !== 'string' || typeof right !== 'string') return false;
+    const absoluteDriveRoot = /^[A-Za-z]:[\\/]/u;
+    return absoluteDriveRoot.test(left) && absoluteDriveRoot.test(right)
+        && left[0].toLowerCase() === right[0].toLowerCase()
+        && left.slice(1) === right.slice(1);
 }
 
 export function normalizeRelativePath(value: string): string {

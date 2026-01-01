@@ -205,9 +205,9 @@ test('materialized paths template matches the shared stack-neutral defaults', ()
     assert.deepEqual(template.triggers.performance, DEFAULT_PERFORMANCE_TRIGGER_REGEXES);
 });
 
-test('all round-2 test and feature patterns remain unchanged before the restored layouts', () => {
+test('the test path defaults still start with all patterns of the previous defaults', () => {
     const previous = JSON.parse(fs.readFileSync(
-        path.join(getRepoRoot(), 'tests/node/materialization/fixtures/round-2-path-defaults.json'), 'utf8'
+        path.join(getRepoRoot(), 'tests/node/materialization/fixtures/previous-path-defaults.json'), 'utf8'
     ));
     assert.deepEqual(DEFAULT_TEST_PATH_REGEXES.slice(0, previous.test.length), previous.test);
     assert.deepEqual(DEFAULT_TEST_REFACTOR_STRUCTURAL_PATH_REGEXES.slice(0, previous.test_refactor_structural.length),

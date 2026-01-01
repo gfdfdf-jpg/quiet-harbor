@@ -67,6 +67,8 @@ Flat paths such as `gate-runtime/task-events`,
 deprecated for new imports. They remain one-line compatibility facades for
 existing cross-domain callers and materialized bundles during the transition;
 they must not become implementation owners again.
+The package publishes only its `bin` commands, so a facade path or export with no
+caller in the product, its scripts or its living tests may be removed.
 
 ## Facade Classification
 
@@ -92,7 +94,7 @@ The current one-line compatibility re-exports fall into two classes:
   should prefer the canonical `src/gate-runtime/review/**` and
   `src/gate-runtime/timeline/**` owner paths when the root file is only a
   facade. All task-event helpers, integrity, IO, lock support, and timeline
-  summary implementations are owned by `timeline/**`; their root files are
+  summary implementations are owned by `timeline/**`. The remaining root files are
   deprecated compatibility facades only.
 - Gate-runtime real root modules: `hash.ts`, `output-filters.ts`,
   `output-log-retention.ts`, `output-compaction-reporting.ts`, `text-utils.ts`,
@@ -138,8 +140,8 @@ updated in the same child task.
 Internal-only source helper paths are not public compatibility contracts by
 default. Gate CLI parsing, artifact, formatting, and subprocess helpers use the
 canonical `src/cli/gate-cli/**` owner path. The former
-`src/cli/commands/gates/**` helper paths are one-release compatibility
-re-exports only; new source and test imports must use `src/cli/gate-cli/**`.
+`src/cli/commands/gates/**` helper files have been removed. Source and test
+imports must use `src/cli/gate-cli/**`.
 The preserved contract is CLI/gate behavior, output, exit codes, artifact
 schemas, and documented public entrypoints, not arbitrary historical source
 file locations.
@@ -166,10 +168,10 @@ the current public contract.
 | Standalone CLI command splits | Command-specific tests for profile, stats, setup, update, repair, workspace maintenance, and dispatch. |
 | Gate runtime layout | `tests/node/gate-runtime/**`, review artifact/reuse tests, timeline/status tests. |
 | Lifecycle layout | `tests/node/lifecycle/**`, update/check-update tests, cleanup tests, protected-manifest tests. |
-| Validators/materialization/core | `tests/node/validators/**`, `tests/node/materialization/**`, `tests/node/core/**`, plus affected provider/materialization tests. For source-layout-only facade moves, keep the nearest domain tests path-targetable and rely on compile/full-suite gates for broad import compatibility. |
+| Validators/materialization/core | `tests/node/validators/**`, `tests/node/materialization/**`, `tests/node/core/**`, plus affected provider/materialization tests. For source-layout-only facade moves, keep the nearest domain tests path-targetable and rely on compile/task test gates for broad import compatibility. |
 
 Every child task must still finish through the normal orchestrator gates:
-compile, required reviews, doc-impact, full-suite when enabled, completion, and
+compile, required reviews, doc-impact, task-test validation when enabled, completion, and
 final audit.
 
 ## Guardrails

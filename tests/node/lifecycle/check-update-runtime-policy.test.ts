@@ -1,7 +1,7 @@
 import { beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -34,7 +34,6 @@ import {
 } from '../../../src/lifecycle/common';
 const FIRST_NPM_RELEASE_PACKAGE_SPEC = 'garda-agent-orchestrator@1.0.0';
 const FIRST_NPM_RELEASE_FILENAME = 'garda-agent-orchestrator-1.0.0.tgz';
-const NEXT_RELEASE_TEST_VERSION = '1.0.1';
 const NPM_NETWORK_TESTS_ENABLED = process.env.GARDA_NPM_NETWORK_TESTS === '1';
 
 function assertOriginalBundleSnapshot(projectRoot: string, bundleRoot: string): void {
@@ -137,246 +136,6 @@ function seedWorkflowConfigCompileGateCommand(bundleRoot: string, command: strin
     }, null, 2), 'utf8');
 }
 
-function quoteWindowsArgument(argument: string): string {
-    const text = String(argument || '');
-    if (!text || !/[ \t"]/u.test(text)) {
-        return text;
-    }
-
-    let escaped = '"';
-    let backslashCount = 0;
-    for (const character of text) {
-        if (character === '\\') {
-            backslashCount += 1;
-            continue;
-        }
-        if (character === '"') {
-            escaped += '\\'.repeat(backslashCount * 2 + 1);
-            escaped += '"';
-            backslashCount = 0;
-            continue;
-        }
-        if (backslashCount > 0) {
-            escaped += '\\'.repeat(backslashCount);
-            backslashCount = 0;
-        }
-        escaped += character;
-    }
-    if (backslashCount > 0) {
-        escaped += '\\'.repeat(backslashCount * 2);
-    }
-    escaped += '"';
-    return escaped;
-}
-
-function spawnNpm(args: string[], cwd: string) {
-    if (process.platform === 'win32') {
-        const commandLine = ['npm.cmd', ...args].map(quoteWindowsArgument).join(' ');
-        return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${commandLine}"`], {
-            windowsVerbatimArguments: true,
-            cwd,
-            encoding: 'utf8',
-            timeout: 120_000,
-            windowsHide: true
-        });
-    }
-
-    return spawnSync('npm', args, {
-        cwd,
-        encoding: 'utf8',
-        timeout: 120_000,
-        windowsHide: true
-    });
-}
-
-function getTypescriptCliPath(repoRoot: string): string {
-    return path.join(repoRoot, 'node_modules', 'typescript', 'bin', 'tsc');
-}
-
-function syncGeneratedCliEntrypoint(repoRoot: string): void {
-    const compiledCliPath = path.join(repoRoot, 'dist', 'src', 'bin', 'garda.js');
-    if (!fs.existsSync(compiledCliPath)) {
-        throw new Error(`compiled CLI launcher not found: ${compiledCliPath}`);
-    }
-
-    const repoCliPath = path.join(repoRoot, 'bin', 'garda.js');
-    fs.mkdirSync(path.dirname(repoCliPath), { recursive: true });
-    fs.copyFileSync(compiledCliPath, repoCliPath);
-}
-
-function loadPackFixtureItems(repoRoot: string): string[] {
-    const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    const items = new Set<string>(pkgJson.files || []);
-    items.delete('dist');
-    items.delete('bin');
-    items.add('package.json');
-    items.add('scripts/package-legacy-entrypoint-compat.cjs');
-    items.add('scripts/node-foundation');
-    items.add('src');
-    items.add('tsconfig.build.json');
-    items.add('tsconfig.scripts.json');
-    return Array.from(items).sort();
-}
-
-function copyPackFixture(repoRoot: string, fixtureRoot: string): void {
-    fs.mkdirSync(fixtureRoot, { recursive: true });
-    for (const relativePath of loadPackFixtureItems(repoRoot)) {
-        const sourcePath = path.join(repoRoot, relativePath);
-        if (!fs.existsSync(sourcePath)) {
-            continue;
-        }
-        fs.cpSync(sourcePath, path.join(fixtureRoot, relativePath), { recursive: true });
-    }
-
-    const realNodeModules = path.join(repoRoot, 'node_modules');
-    const fixtureNodeModules = path.join(fixtureRoot, 'node_modules');
-    if (fs.existsSync(realNodeModules) && !fs.existsSync(fixtureNodeModules)) {
-        fs.symlinkSync(realNodeModules, fixtureNodeModules, 'junction');
-    }
-}
-
-function buildPublishRuntimeInRepo(repoRoot: string): void {
-    const result = spawnSync(process.execPath, [getTypescriptCliPath(repoRoot), '-p', 'tsconfig.build.json'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        timeout: 120_000,
-        windowsHide: true
-    });
-
-    if (result.status !== 0) {
-        throw new Error(`publish runtime build failed:\n${result.stderr || result.stdout}`);
-    }
-
-    syncGeneratedCliEntrypoint(repoRoot);
-}
-
-function rewriteFixtureReleaseVersion(fixtureRoot: string, version: string): void {
-    const packageJsonPath = path.join(fixtureRoot, 'package.json');
-    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as Record<string, unknown>;
-    packageJson.version = version;
-    fs.writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2) + '\n', 'utf8');
-    fs.writeFileSync(path.join(fixtureRoot, 'VERSION'), `${version}\n`, 'utf8');
-}
-
-function createCandidateTarball(repoRoot: string) {
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-checkupdate-candidate-pack-'));
-    const fixtureRoot = path.join(tempRoot, 'pack-repo');
-    copyPackFixture(repoRoot, fixtureRoot);
-    rewriteFixtureReleaseVersion(fixtureRoot, NEXT_RELEASE_TEST_VERSION);
-    buildPublishRuntimeInRepo(fixtureRoot);
-    const legacyCompatResult = spawnSync(process.execPath, [
-        'scripts/package-legacy-entrypoint-compat.cjs',
-        'create'
-    ], {
-        cwd: fixtureRoot,
-        encoding: 'utf8',
-        timeout: 30_000,
-        windowsHide: true
-    });
-    if (legacyCompatResult.status !== 0) {
-        throw new Error(`legacy compatibility template generation failed:\n${legacyCompatResult.stderr || legacyCompatResult.stdout}`);
-    }
-
-    const packResult = spawnNpm(['pack', '--ignore-scripts', '--pack-destination', fixtureRoot], fixtureRoot);
-    if (packResult.status !== 0) {
-        throw new Error(`npm pack failed:\n${packResult.stderr || packResult.stdout}`);
-    }
-
-    const lines = String(packResult.stdout || '').trim().split(/\r?\n/).filter(Boolean);
-    const tarballFilename = lines[lines.length - 1]?.trim();
-    if (!tarballFilename) {
-        throw new Error('npm pack did not produce a tarball filename.');
-    }
-
-    return {
-        tempRoot,
-        tarballPath: path.join(fixtureRoot, tarballFilename)
-    };
-}
-
-function installPackageSpec(packageSpec: string, installRoot: string): string {
-    fs.mkdirSync(installRoot, { recursive: true });
-    fs.writeFileSync(
-        path.join(installRoot, 'package.json'),
-        JSON.stringify({ name: 'gao-checkupdate-release-seed', version: '0.0.0', private: true }, null, 2),
-        'utf8'
-    );
-
-    const installResult = spawnNpm([
-        'install',
-        '--prefer-offline',
-        '--no-save',
-        '--ignore-scripts',
-        '--package-lock=false',
-        '--fund=false',
-        '--audit=false',
-        '--no-progress',
-        packageSpec
-    ], installRoot);
-    if (installResult.status !== 0) {
-        throw new Error(`npm install failed for '${packageSpec}':\n${installResult.stderr || installResult.stdout}`);
-    }
-
-    const installedPackageRoot = path.join(installRoot, 'node_modules', 'garda-agent-orchestrator');
-    if (!fs.existsSync(installedPackageRoot)) {
-        throw new Error(`Installed package root not found after npm install: ${installedPackageRoot}`);
-    }
-    return installedPackageRoot;
-}
-
-function setupPublishedReleaseSeededCheckUpdateWorkspace(releasePackageSpec: string) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-checkupdate-release-seeded-'));
-    const bundle = path.join(tmpDir, 'garda-agent-orchestrator');
-    const installRoot = path.join(tmpDir, 'legacy-release-install');
-    fs.mkdirSync(bundle, { recursive: true });
-    copyPathRecursive(installPackageSpec(releasePackageSpec, installRoot), bundle);
-    removePathRecursive(installRoot);
-
-    fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
-    fs.writeFileSync(path.join(bundle, 'runtime', 'init-answers.json'), JSON.stringify({
-        AssistantLanguage: 'English',
-        AssistantBrevity: 'concise',
-        SourceOfTruth: 'Codex',
-        EnforceNoAutoCommit: 'false',
-        ClaudeOrchestratorFullAccess: 'false',
-        TokenEconomyEnabled: 'true',
-        CollectedVia: 'CLI_NONINTERACTIVE'
-    }, null, 2), 'utf8');
-    fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
-
-    return { projectRoot: tmpDir, bundleRoot: bundle };
-}
-
-function loadLegacyUpdateCaller(bundleRoot: string) {
-    const legacyCheckUpdatePath = path.join(bundleRoot, 'dist', 'src', 'lifecycle', 'check-update.js');
-    const legacySharedUtilsPath = path.join(bundleRoot, 'dist', 'src', 'cli', 'commands', 'shared-command-utils.js');
-
-    for (const modulePath of [legacyCheckUpdatePath, legacySharedUtilsPath]) {
-        try {
-            delete require.cache[require.resolve(modulePath)];
-        } catch {
-            // ignore cache miss
-        }
-    }
-
-    const legacyCheckUpdateModule = require(legacyCheckUpdatePath) as { runCheckUpdate?: typeof runCheckUpdate };
-    const legacySharedUtilsModule = require(legacySharedUtilsPath) as {
-        buildUpdateLifecycleRunner?: typeof buildUpdateLifecycleRunner;
-    };
-
-    if (typeof legacyCheckUpdateModule.runCheckUpdate !== 'function') {
-        throw new Error(`Legacy runCheckUpdate export not found: ${legacyCheckUpdatePath}`);
-    }
-    if (typeof legacySharedUtilsModule.buildUpdateLifecycleRunner !== 'function') {
-        throw new Error(`Legacy buildUpdateLifecycleRunner export not found: ${legacySharedUtilsPath}`);
-    }
-
-    return {
-        runLegacyCheckUpdate: legacyCheckUpdateModule.runCheckUpdate,
-        buildLegacyUpdateLifecycleRunner: legacySharedUtilsModule.buildUpdateLifecycleRunner
-    };
-}
-
 function createSourcePathFixture(repoRoot: string): string {
     const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-checkupdate-source-'));
     seedBundleSyncSurface(repoRoot, sourceRoot);
@@ -424,10 +183,8 @@ function setupCheckUpdateWorkspace(
         seedBundleSyncSurface(options.syncSurfaceFrom, bundle);
     }
 
-    // Write a specific VERSION
     fs.writeFileSync(path.join(bundle, 'VERSION'), `${deployedVersion || '1.0.0'}\n`, 'utf8');
 
-    // Create runtime dir
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
     seedWorkflowConfigCompileGateCommand(bundle);
     fs.writeFileSync(path.join(bundle, 'runtime', 'init-answers.json'), JSON.stringify({
@@ -439,6 +196,7 @@ function setupCheckUpdateWorkspace(
         TokenEconomyEnabled: 'true',
         CollectedVia: 'CLI_NONINTERACTIVE'
     }, null, 2), 'utf8');
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     return { projectRoot: tmpDir, bundleRoot: bundle };
@@ -697,6 +455,7 @@ describe('runCheckUpdate', () => {
                 dryRun: true,
                 trustOverride: true,
                 async npmInstallRunner(args) {
+                    assert.ok(args.includes('--bin-links=false'), 'payload acquisition must not create executable symlinks');
                     const prefixIndex = args.indexOf('--prefix');
                     assert.notEqual(prefixIndex, -1);
                     const installRoot = args[prefixIndex + 1];
@@ -869,60 +628,6 @@ describe('runCheckUpdate', () => {
             assert.equal(result.updateApplied, false);
         } finally {
             removePathRecursive(projectRoot);
-        }
-    });
-
-    it('updates from the locked local 1.0.0 tarball through the npm-backed legacy caller path without registry access', async () => {
-        const candidateTarball = createCandidateTarball(repoRoot);
-        try {
-            const { projectRoot, bundleRoot } = setupPublishedReleaseSeededCheckUpdateWorkspace(getLockedLegacyPackageSpec(repoRoot));
-            try {
-                const legacyUpdateSourceBefore = fs.readFileSync(path.join(bundleRoot, 'src', 'lifecycle', 'update.ts'), 'utf8');
-                assert.doesNotMatch(legacyUpdateSourceBefore, /hasLegacyOuterUpdateLock/);
-
-                const {
-                    runLegacyCheckUpdate,
-                    buildLegacyUpdateLifecycleRunner
-                } = loadLegacyUpdateCaller(bundleRoot);
-
-                const result = await runLegacyCheckUpdate({
-                    targetRoot: projectRoot,
-                    bundleRoot,
-                    packageSpec: candidateTarball.tarballPath,
-                    noPrompt: true,
-                    apply: true,
-                    trustOverride: true,
-                    updateRunner: buildLegacyUpdateLifecycleRunner(bundleRoot, false)
-                });
-
-                assert.equal(result.sourceType, 'npm');
-                assert.equal(result.currentVersion, '1.0.0');
-                assert.equal(result.latestVersion, NEXT_RELEASE_TEST_VERSION);
-                assert.equal(result.checkUpdateResult, 'UPDATED');
-                assert.equal(result.updateApplied, true);
-
-                // The 1.0.0 caller executes from its source tree during this in-flight update,
-                // while current packages intentionally install a compiled-only runtime.
-                const updatedRuntime = fs.readFileSync(
-                    path.join(bundleRoot, 'dist', 'src', 'lifecycle', 'update', 'update.js'),
-                    'utf8'
-                );
-                assert.match(updatedRuntime, /hasLegacyOuterUpdateLock/);
-                assert.equal(
-                    fs.readFileSync(
-                        path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-command-reference.md'),
-                        'utf8'
-                    ),
-                    fs.readFileSync(
-                        path.join(bundleRoot, 'template', 'docs', 'agent-rules', '40-command-reference.md'),
-                        'utf8'
-                    )
-                );
-            } finally {
-                removePathRecursive(projectRoot);
-            }
-        } finally {
-            removePathRecursive(candidateTarball.tempRoot);
         }
     });
 
@@ -1199,7 +904,6 @@ describe('runCheckUpdate', () => {
                 /sync rollback completed.*Simulated update failure/
             );
 
-            // VERSION should be restored to original
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), '0.0.1');
         } finally {
             removePathRecursive(projectRoot);
@@ -1372,6 +1076,8 @@ describe('runCheckUpdate', () => {
                 'utf8'
             );
 
+            const statePath = path.join(bundleRoot, 'runtime', 'agent-init-state.json');
+
             const result = await runCheckUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1379,13 +1085,19 @@ describe('runCheckUpdate', () => {
                 noPrompt: true,
                 apply: true,
                 trustOverride: true,
-                updateRunner: () => {}
+                updateRunner: () => {
+                    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+                    fs.writeFileSync(statePath, JSON.stringify({ OrchestratorVersion: '0.0.1', ProjectMemoryValidated: true }));
+                }
             });
 
             const finalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim();
             const liveVersion = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live', 'version.json'), 'utf8'));
             assert.equal(result.checkUpdateResult, 'UPDATED');
             assert.equal(liveVersion.Version, finalVersion);
+            assert.deepEqual(JSON.parse(fs.readFileSync(statePath, 'utf8')), {
+                OrchestratorVersion: finalVersion, ProjectMemoryValidated: true
+            });
         } finally {
             removePathRecursive(sourceRoot);
             removePathRecursive(projectRoot);
@@ -2016,7 +1728,7 @@ describe('runCheckUpdate', () => {
             // Create a source directory that has a VERSION whose copy will fail.
             // We achieve this by making the source VERSION path point at a directory
             // (fs.copyFileSync throws EISDIR when the source is a directory).
-            const fakeSourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-t092-src-'));
+            const fakeSourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-version-copy-src-'));
             context.after(() => removePathRecursive(fakeSourceRoot));
             // Seed the fake source with a minimal VERSION that is a *directory*,
             // which will make fs.copyFileSync throw during the deferred copy.

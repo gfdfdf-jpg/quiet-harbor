@@ -36,14 +36,12 @@ describe('failed-review remediation refresh with staged-mode', { concurrency: fa
         const repoRoot = createTempRepo();
         const taskId = 'T-486-staged-remediation';
         const appPath = path.join(repoRoot, 'src', 'app.ts');
-        // Seed AGENTS.md and commit it to baseline
         fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# AGENTS.md\n', 'utf8');
         fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/runtime/\n', 'utf8');
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
 
-        // 1. Initial implementation
         fs.mkdirSync(path.dirname(appPath), { recursive: true });
         fs.writeFileSync(appPath, 'console.log("v1");\n', 'utf8');
         runGit(repoRoot, ['add', 'src/app.ts']);
@@ -60,7 +58,6 @@ describe('failed-review remediation refresh with staged-mode', { concurrency: fa
             runShellSmokeForTask(repoRoot, taskId);
         });
 
-        // 2. Initial preflight (git_auto)
         fs.writeFileSync(appPath, 'console.log("v2 implementation");\n', 'utf8');
         backdateFileMtime(appPath);
         
@@ -79,15 +76,13 @@ describe('failed-review remediation refresh with staged-mode', { concurrency: fa
         assert.equal(preflightV1.detection_source, 'git_auto');
         assert.deepEqual(preflightV1.changed_files, ['src/app.ts']);
 
-        // 3. Simulate remediation fix (staged)
-        // Stage the fix, and have some other dirty file
+        // The remediation fix is staged; another dirty file is not.
         fs.writeFileSync(appPath, 'console.log("v3 remediation fix");\n', 'utf8');
         runGit(repoRoot, ['add', 'src/app.ts']);
         
         const otherFile = path.join(repoRoot, 'src', 'other.ts');
         fs.writeFileSync(otherFile, '// unrelated dirty file\n', 'utf8');
 
-        // 4. Refresh preflight using --use-staged
         const result = runWithRepoCwd(repoRoot, () => {
             return runClassifyChangeCommand({
                 repoRoot,
@@ -107,7 +102,6 @@ describe('failed-review remediation refresh with staged-mode', { concurrency: fa
         assert.equal(preflightV2.detection_source, 'git_staged_only');
         assert.deepEqual(preflightV2.changed_files, ['src/app.ts']);
         
-        // Ensure other.ts (which is dirty but NOT staged) is not in changed_files
         assert.ok(!preflightV2.changed_files.includes('src/other.ts'));
 
         fs.rmSync(repoRoot, { recursive: true, force: true });

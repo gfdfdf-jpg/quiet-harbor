@@ -3,7 +3,7 @@ import { selectRulePackFiles } from '../../../../gates/review-context/review-con
 import { selectTaskEntryRulePackFileNames } from '../../../../gates/rule-pack/rule-pack-selection';
 import { getPreflightContext } from '../../../../gates/compile/compile-gate';
 import { collectOrderedTimelineEvents, findLatestTimelineEvent } from '../../../../gates/completion/completion-evidence';
-import { getLatestPrePreflightCycleAnchor, isTaskEntryRulePackLoadedEvent } from '../../../../gates/preflight/pre-preflight-cycle-anchor';
+import { findClosedReviewCycleBoundary, getLatestPrePreflightCycleAnchor, isTaskEntryRulePackLoadedEvent } from '../../../../gates/preflight/pre-preflight-cycle-anchor';
 import { getTaskModeEvidence } from '../../../../gates/task-mode/task-mode';
 import * as gateHelpers from '../../../../gates/shared/helpers';
 import { expandValueList, parseBooleanOption } from '../../../gate-cli/gates-parser';
@@ -18,12 +18,6 @@ export function getTaskEntryRuleFilesForDepth(effectiveDepth: number | null | un
     return selectTaskEntryRulePackFileNames({ effectiveDepth });
 }
 
-const REVIEW_CYCLE_BOUNDARY_EVENTS = new Set([
-    'REVIEW_GATE_PASSED',
-    'REVIEW_GATE_PASSED_WITH_OVERRIDE',
-    'COMPLETION_GATE_PASSED'
-]);
-
 const REVIEW_CYCLE_PREFLIGHT_REFRESH_BOUNDARY_EVENTS = new Set([
     'REVIEW_PHASE_STARTED',
     'COMPILE_GATE_FAILED',
@@ -36,9 +30,9 @@ function toPlainRecord(value: unknown): Record<string, unknown> | null {
         : null;
 }
 
-function getTaskOwnedReplayChangedFiles(previousPreflight: ReturnType<typeof getPreflightContext>): string[] {
+export function getTaskOwnedReplayChangedFiles(previousPreflight: ReturnType<typeof getPreflightContext>): string[] {
     const changedFiles = normalizeChangedFiles(previousPreflight.changed_files as unknown[]);
-    const triggers = toPlainRecord((previousPreflight as unknown as Record<string, unknown>).triggers);
+    const triggers = toPlainRecord(previousPreflight.preflight?.triggers);
     if (!triggers) {
         return changedFiles;
     }
@@ -77,15 +71,21 @@ export function normalizeRuleFileList(requiredReviews: Record<string, boolean>, 
 
 export function resolveReplayScope(
     options: RestartCoherentCycleCommandOptions,
-    previousPreflight: ReturnType<typeof getPreflightContext>
+    previousPreflight: ReturnType<typeof getPreflightContext>,
+    previousTaskMode?: Pick<ReturnType<typeof getTaskModeEvidence>, 'planned_changed_files'>
 ): ResolvedReplayScope {
     const explicitChangedFilesProvided = options.changedFiles !== undefined;
-    const explicitChangedFiles = normalizeChangedFiles(expandValueList(options.changedFiles || [], { splitDelimiters: true }));
+    const explicitChangedFiles = normalizeChangedFiles(expandValueList(options.changedFiles || []));
     const previousChangedFiles = getTaskOwnedReplayChangedFiles(previousPreflight);
+    // Declarations describe task targets, including unchanged tests; preflight describes actual edits.
+    // Retain the former without adding them to the latter's classification input.
+    const plannedFiles = (files: readonly string[]): string[] => normalizeChangedFiles([
+        ...(previousTaskMode?.planned_changed_files ?? []), ...files
+    ]);
 
     if (explicitChangedFilesProvided) {
         return {
-            plannedChangedFiles: explicitChangedFiles,
+            plannedChangedFiles: plannedFiles(explicitChangedFiles),
             changedFiles: explicitChangedFiles,
             detectionSource: 'explicit_changed_files'
         };
@@ -94,7 +94,7 @@ export function resolveReplayScope(
     if (options.useStaged === true) {
         const includeUntracked = parseBooleanOption(options.includeUntracked, previousPreflight.include_untracked);
         return {
-            plannedChangedFiles: previousChangedFiles,
+            plannedChangedFiles: plannedFiles(previousChangedFiles),
             useStaged: true,
             includeUntracked,
             detectionSource: includeUntracked ? 'git_staged_plus_untracked' : 'git_staged_only'
@@ -104,20 +104,20 @@ export function resolveReplayScope(
     switch (previousPreflight.detection_source) {
         case 'explicit_changed_files':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: plannedFiles(previousChangedFiles),
                 changedFiles: previousChangedFiles,
                 detectionSource: 'explicit_changed_files'
             };
         case 'git_staged_only':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: plannedFiles(previousChangedFiles),
                 useStaged: true,
                 includeUntracked: false,
                 detectionSource: 'git_staged_only'
             };
         case 'git_staged_plus_untracked':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: plannedFiles(previousChangedFiles),
                 useStaged: true,
                 includeUntracked: true,
                 detectionSource: 'git_staged_plus_untracked'
@@ -125,13 +125,13 @@ export function resolveReplayScope(
         default:
             if (previousChangedFiles.length === 0) {
                 return {
-                    plannedChangedFiles: [],
+                    plannedChangedFiles: plannedFiles([]),
                     changedFiles: undefined,
                     detectionSource: 'git_auto_current_workspace'
                 };
             }
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: plannedFiles(previousChangedFiles),
                 changedFiles: previousChangedFiles,
                 detectionSource: 'explicit_changed_files'
             };
@@ -144,14 +144,20 @@ export function resolveReviewCycleReplayScope(
     previousTaskMode: ReturnType<typeof getTaskModeEvidence>
 ): ResolvedReplayScope {
     const explicitChangedFilesProvided = options.changedFiles !== undefined;
-    const explicitChangedFiles = normalizeChangedFiles(expandValueList(options.changedFiles || [], { splitDelimiters: true }));
+    const explicitChangedFiles = normalizeChangedFiles(expandValueList(options.changedFiles || []));
     const previousChangedFiles = getTaskOwnedReplayChangedFiles(previousPreflight);
+    const stagedPlan = normalizeChangedFiles([...previousChangedFiles, ...(previousTaskMode.planned_changed_files ?? [])]);
     const taskStartedDirty = !!previousTaskMode.dirty_workspace_baseline?.changed_files.length;
 
     if (explicitChangedFilesProvided) {
+        const staged = previousPreflight.detection_source === 'git_staged_only'
+            || previousPreflight.detection_source === 'git_staged_plus_untracked';
         return {
-            plannedChangedFiles: explicitChangedFiles,
+            // A remediation target does not disown earlier task edits on a dirty baseline.
+            plannedChangedFiles: staged || !taskStartedDirty ? explicitChangedFiles
+                : normalizeChangedFiles([...stagedPlan, ...explicitChangedFiles]),
             changedFiles: explicitChangedFiles,
+            ...(staged ? { explicitStagedReplay: true } : {}),
             detectionSource: 'explicit_changed_files'
         };
     }
@@ -159,7 +165,7 @@ export function resolveReviewCycleReplayScope(
     if (options.useStaged === true) {
         const includeUntracked = parseBooleanOption(options.includeUntracked, previousPreflight.include_untracked);
         return {
-            plannedChangedFiles: previousChangedFiles,
+            plannedChangedFiles: stagedPlan,
             useStaged: true,
             includeUntracked,
             detectionSource: includeUntracked ? 'git_staged_plus_untracked' : 'git_staged_only'
@@ -169,14 +175,14 @@ export function resolveReviewCycleReplayScope(
     switch (previousPreflight.detection_source) {
         case 'git_staged_only':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: stagedPlan,
                 useStaged: true,
                 includeUntracked: false,
                 detectionSource: 'git_staged_only'
             };
         case 'git_staged_plus_untracked':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: stagedPlan,
                 useStaged: true,
                 includeUntracked: true,
                 detectionSource: 'git_staged_plus_untracked'
@@ -210,7 +216,7 @@ export function getReviewCyclePrePreflightRefreshPlan(
     repoRoot: string,
     taskId: string,
     options: {
-        /** The user approved a new review cycle after REVIEW_GATE_PASSED (operator decision 5); completion stays closed. */
+        /** The user approved a new review cycle after REVIEW_GATE_PASSED; completion stays closed. */
         reviewGateReopenApproved?: boolean;
         /** The caller verified a lost review context and its receipt with an unchanged workspace. */
         verifiedLostReviewContextRecovery?: boolean;
@@ -246,10 +252,7 @@ export function getReviewCyclePrePreflightRefreshPlan(
 
     const latestCycleAnchor = getLatestPrePreflightCycleAnchor(events);
     const lowerBoundExclusive = latestCycleAnchor?.sequence ?? Number.NEGATIVE_INFINITY;
-    const latestCycleBoundary = findLatestTimelineEvent(
-        events,
-        (entry) => entry.sequence > lowerBoundExclusive && REVIEW_CYCLE_BOUNDARY_EVENTS.has(entry.event_type)
-    );
+    const latestCycleBoundary = findClosedReviewCycleBoundary(events, lowerBoundExclusive);
     const mayReopenReviewGate = (options.reviewGateReopenApproved === true
         || (options.verifiedLostReviewContextRecovery === true
             && ['REVIEW_GATE_PASSED', 'REVIEW_GATE_PASSED_WITH_OVERRIDE'].includes(latestCycleBoundary?.event_type || '')))

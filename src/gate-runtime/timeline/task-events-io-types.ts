@@ -11,6 +11,12 @@ export interface TaskEventAppendState {
 
 export interface AppendTaskEventOptions {
     actor?: string;
+    /**
+     * Set it to learn the outcome: without it appendTaskEvent returns null after a commit, an emitOnce duplicate and a
+     * failed append alike, and a caught append failure is only a stderr warning. With it, check the result with
+     * taskEventAppendHasBlockingFailure: a committed event may still carry blocking warnings. Use
+     * appendMandatoryTaskEvent for an event the caller depends on: it throws unless the event is in the log.
+     */
     passThru?: boolean;
     eventsRoot?: string;
     emitOnce?: unknown;
@@ -24,7 +30,9 @@ export interface AppendTaskEventOptions {
     lowNoiseRuntimeWrites?: unknown;
     expectedPreviousState?: TaskEventAppendState;
     /** Must complete synchronously; throwing or returning a promise prevents canonical append. */
-    validateBeforeCanonicalAppend?: () => void;
+    validateBeforeCanonicalAppend?: (event: Readonly<TaskEvent>) => void;
+    /** Synchronous append only. Runs inside the task-event lock and must call append exactly once. */
+    withCanonicalAppend?: (append: () => void) => void;
 }
 
 export interface TaskEventIntegrity {

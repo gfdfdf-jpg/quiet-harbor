@@ -1,11 +1,10 @@
 import * as path from 'node:path';
-import { getFullSuiteTestSelectionViolations } from '../full-suite/full-suite-test-selection';
+import * as fs from 'node:fs';
 import { loadFullSuiteValidationConfig } from '../../core/full-suite-validation-config';
 import { inspectFullSuiteReports } from '../full-suite/full-suite-report-evidence';
-import { taskTestExecutionProofSatisfied } from '../full-suite/task-test-execution-proof';
-import { loadTaskFullSuiteConfig } from '../full-suite/task-full-suite-config';
-
-import { normalizePath } from '../shared/helpers';
+import { taskTestProcessEvidenceViolations } from '../full-suite/task-test-execution-proof';
+import { loadTaskFullSuiteConfig, MISSING_TASK_TEST_SELECTION, STALE_TASK_TEST_SELECTION } from '../full-suite/task-full-suite-config';
+import { normalizePath, stringSha256 } from '../shared/helpers';
 import {
     getCycleBindingSnapshotFromPayload,
     resolveTaskCycleBindingSnapshot,
@@ -15,10 +14,24 @@ import {
     type FullSuiteValidationCycleBinding,
     type FullSuiteValidationResult
 } from '../full-suite/full-suite-validation';
+import type { TimelineEventEntry } from './completion-evidence';
 import {
-    readJsonArtifact,
-    type TimelineEventEntry
-} from './completion-evidence';
+    FULL_SUITE_TERMINAL_EVENT,
+    requiredTaskValidationViolations,
+    taskTestAttemptReference,
+    type RequiredTaskValidationInput,
+    type TaskTestAttemptReference
+} from './completion-required-task-validation';
+
+export {
+    assertRequiredTaskValidation,
+    describeMissingTaskValidation,
+    readMissingRequiredTaskValidations,
+    requiredTaskValidationViolations,
+    RequiredTaskValidationUnavailableError,
+    taskTestAttemptReference,
+    type MissingTaskValidation
+} from './completion-required-task-validation';
 
 export interface CompletionFullSuiteEvidence {
     enabled: boolean;
@@ -26,10 +39,11 @@ export interface CompletionFullSuiteEvidence {
     status: string | null;
     cycle_binding: FullSuiteValidationCycleBinding | null;
     cycle_binding_valid: boolean | null;
+    authenticated_task_test?: TaskTestAttemptReference;
     violations: string[];
 }
 
-export function collectFullSuiteValidationEvidence(input: {
+interface FullSuiteEvidenceInput {
     enabled: boolean;
     required: boolean;
     reviewsRoot: string;
@@ -43,7 +57,33 @@ export function collectFullSuiteValidationEvidence(input: {
     expectedCommand: string;
     fullSuiteNotRequiredForDocsOnly: boolean;
     errors: string[];
-}): CompletionFullSuiteEvidence {
+}
+
+/** Task test evidence of this cycle, its selection, and the commands the approved task plan requires. */
+export function validateCompletionTaskTests(
+    input: FullSuiteEvidenceInput,
+    selection: ReturnType<typeof loadTaskFullSuiteConfig>['selection'],
+    approvedPlan: Pick<RequiredTaskValidationInput, 'taskPlan' | 'preflightPath' | 'preflightSha256'>
+): CompletionFullSuiteEvidence {
+    const evidence = collectFullSuiteValidationEvidence(input);
+    if (input.required && selection.status !== 'current') {
+        const violation = selection.status === 'stale' ? selection.reason || STALE_TASK_TEST_SELECTION : MISSING_TASK_TEST_SELECTION;
+        input.errors.push(violation);
+        evidence.violations.push(violation);
+    }
+
+    const taskTest = evidence.authenticated_task_test;
+    input.errors.push(...requiredTaskValidationViolations({
+        ...approvedPlan, repoRoot: input.repoRoot, taskId: input.taskId,
+        reviewsRoot: input.reviewsRoot, eventsRoot: path.dirname(input.timelinePath),
+        taskTestAttempt: taskTest ? { ...taskTest, passed: evidence.status === 'PASSED'
+            && evidence.cycle_binding_valid === true && !evidence.violations.length
+            && selection.status === 'current' } : null
+    }));
+    return evidence;
+}
+
+export function collectFullSuiteValidationEvidence(input: FullSuiteEvidenceInput): CompletionFullSuiteEvidence {
     const fullSuiteValidationPath = path.join(input.reviewsRoot, `${input.taskId}-full-suite-validation.json`);
     const evidence: CompletionFullSuiteEvidence = {
         enabled: input.enabled,
@@ -59,7 +99,16 @@ export function collectFullSuiteValidationEvidence(input: {
         return evidence;
     }
 
-    const fullSuiteArtifact = readJsonArtifact(fullSuiteValidationPath, 'Full suite validation', input.errors) as FullSuiteValidationResult | null;
+    // Hash the same bytes this reader already needs; do not add another file/hash probe.
+    let artifactHash: string | null = null;
+    let fullSuiteArtifact: FullSuiteValidationResult | null = null;
+    if (!fs.existsSync(fullSuiteValidationPath) || !fs.statSync(fullSuiteValidationPath).isFile())
+        input.errors.push(`Full suite validation artifact not found: ${normalizePath(fullSuiteValidationPath)}`);
+    else try {
+        const bytes = fs.readFileSync(fullSuiteValidationPath, 'utf8');
+        fullSuiteArtifact = JSON.parse(bytes) as FullSuiteValidationResult;
+        artifactHash = stringSha256(bytes);
+    } catch { input.errors.push(`Full suite validation artifact is not valid JSON: ${normalizePath(fullSuiteValidationPath)}`); }
     const timelineEventTypes = new Set(input.orderedEvents.map(e => e.event_type));
     const hasFullSuiteTimelineEvent =
         timelineEventTypes.has('FULL_SUITE_VALIDATION_PASSED')
@@ -78,26 +127,12 @@ export function collectFullSuiteValidationEvidence(input: {
     }
 
     const artifactStatus = String(fullSuiteArtifact.status || '').trim().toUpperCase();
-    if (['PASSED', 'WARNED'].includes(artifactStatus)) {
-        const selection = loadTaskFullSuiteConfig(input.repoRoot, input.taskId).selection;
-        if (!taskTestExecutionProofSatisfied(input.expectedCommand, selection.targets, fullSuiteArtifact.task_test_execution_proof)) {
-            const message = 'Maven target execution proof is missing or invalid. Rerun full-suite validation to capture fresh Surefire/Failsafe reports.';
-            input.errors.push(message); evidence.violations.push(message);
-        }
-        const preflight = readJsonArtifact(input.expectedPreflightPath, 'Full suite current preflight', input.errors);
-        if (preflight && Array.isArray(preflight.changed_files)) {
-            const mismatches = getFullSuiteTestSelectionViolations(input.repoRoot, input.expectedCommand, preflight.changed_files.map(String));
-            input.errors.push(...mismatches); evidence.violations.push(...mismatches);
-        }
-        try {
-            inspectFullSuiteReports({ repoRoot: input.repoRoot, taskId: input.taskId, reviewsRoot: input.reviewsRoot,
-                artifact: fullSuiteArtifact as unknown as Record<string, unknown>,
-                declarations: loadFullSuiteValidationConfig(input.repoRoot).report_files });
-        } catch (error) {
-            const message = `Full-suite report evidence rejected: ${String(error)}`;
-            input.errors.push(message); evidence.violations.push(message);
-        }
+    const native = [...input.orderedEvents].reverse().find(event => FULL_SUITE_TERMINAL_EVENT.test(event.event_type));
+    if (native?.actor === 'gate' && artifactHash && native.details?.artifact_sha256 === artifactHash
+        && native.details?.command === fullSuiteArtifact.command && typeof fullSuiteArtifact.command === 'string') {
+        evidence.authenticated_task_test = taskTestAttemptReference(fullSuiteArtifact.command, artifactHash, fullSuiteArtifact);
     }
+    if (['PASSED', 'WARNED'].includes(artifactStatus)) validateExecutedTaskTest(fullSuiteArtifact, evidence, input);
     evidence.status = artifactStatus || null;
     validateFullSuiteCycleBinding(fullSuiteArtifact, evidence, input);
 
@@ -121,6 +156,29 @@ export function collectFullSuiteValidationEvidence(input: {
     }
 
     return evidence;
+}
+
+/** A finished task test also needs its process proof, its authenticated artifact and its reports. */
+function validateExecutedTaskTest(
+    fullSuiteArtifact: FullSuiteValidationResult,
+    evidence: CompletionFullSuiteEvidence,
+    input: Pick<FullSuiteEvidenceInput, 'repoRoot' | 'taskId' | 'reviewsRoot' | 'errors'>
+): void {
+    const selection = loadTaskFullSuiteConfig(input.repoRoot, input.taskId).selection;
+    const processViolations = taskTestProcessEvidenceViolations(selection.plan, fullSuiteArtifact);
+    if (!evidence.authenticated_task_test)
+        processViolations.push('Task test artifact integrity: hash or authenticated execution binding is missing or differs. Select current own tests and rerun full-suite-validation.');
+    input.errors.push(...processViolations); evidence.violations.push(...processViolations);
+    try {
+        inspectFullSuiteReports({ repoRoot: input.repoRoot, taskId: input.taskId, reviewsRoot: input.reviewsRoot,
+            artifact: fullSuiteArtifact as unknown as Record<string, unknown>,
+            declarations: loadFullSuiteValidationConfig(input.repoRoot).report_files });
+    } catch (error) {
+        if (!selection.plan) {
+            const message = `Full-suite report evidence rejected: ${String(error)}`;
+            input.errors.push(message); evidence.violations.push(message);
+        }
+    }
 }
 
 function validateFullSuiteCycleBinding(
@@ -192,4 +250,3 @@ function validateFullSuiteCycleBinding(
         evidence.violations.push(message);
     }
 }
-

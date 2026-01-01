@@ -133,9 +133,3 @@ export function buildBackupsTabTextCatalog(): Readonly<Record<BackupsTabTextId, 
         }
     });
 }
-
-export function listBackupsTabTextCatalogIds(
-    catalog: Readonly<Record<string, LocalUiLocalizedText>> = buildBackupsTabTextCatalog()
-): string[] {
-    return Object.keys(catalog).sort();
-}

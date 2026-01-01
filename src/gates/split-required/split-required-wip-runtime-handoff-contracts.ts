@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { runGitBinary } from '../../core/git-helpers';
+import { createGitPathSelector, GIT_PATH_LISTING_MAX_BUFFER_BYTES, runGitBinary } from '../../core/git-helpers';
 import { isPlainRecord } from '../../core/records';
 import { assertCanonicalTaskId } from '../../core/task-ids';
 import {
@@ -296,21 +296,52 @@ function assertEvidenceMatchesManifest(
     }
 }
 
+/** Fields before the path in a porcelain v2 record: ordinary `1`, rename or copy `2`, unmerged `u`, `?` and `!`. */
+const PORCELAIN_V2_FIELDS_BEFORE_PATH: Readonly<Record<string, number>> = { '1': 8, '2': 9, u: 10, '?': 1, '!': 1 };
+
+/**
+ * The status records of the restored files, in Git's order. The whole status is read and filtered here, so a long
+ * restored-file list never reaches the command line (ENAMETOOLONG); a rename is kept when either of its paths is restored.
+ */
+function readRestoredFilesStatus(repoRoot: string, restoredFiles: readonly string[]): Buffer {
+    if (restoredFiles.length === 0) return Buffer.alloc(0);
+    const output = runGitBinary(repoRoot, ['status', '--porcelain=v2', '-z', '--untracked-files=all'],
+        { maxBuffer: GIT_PATH_LISTING_MAX_BUFFER_BYTES });
+    const inScope = createGitPathSelector(restoredFiles);
+    const records: Buffer[] = [];
+    for (let start = 0; start < output.length;) {
+        const end = output.indexOf(0, start);
+        if (end < 0) throw new Error('Git status output ends inside a record.');
+        records.push(output.subarray(start, end + 1));
+        start = end + 1;
+    }
+    const text = (record: Buffer) => record.toString('utf8', 0, record.length - 1);
+    const selected: Buffer[] = [];
+    for (let index = 0; index < records.length; index += 1) {
+        const entry = records[index];
+        const record = text(entry);
+        // Header records such as `# stash <N>` (status.showStash) carry no path.
+        if (record.startsWith('#')) continue;
+        const fieldsBeforePath = PORCELAIN_V2_FIELDS_BEFORE_PATH[record.charAt(0)];
+        const fields = record.split(' ');
+        if (fieldsBeforePath === undefined || record.charAt(1) !== ' ' || fields.length <= fieldsBeforePath) {
+            throw new Error(`Git status output contains a malformed record: '${record.slice(0, 20)}'.`);
+        }
+        const source = record.charAt(0) === '2' ? records[++index] : undefined;
+        if (record.charAt(0) === '2' && !source) throw new Error('Git status output omitted a rename source path.');
+        if (inScope(fields.slice(fieldsBeforePath).join(' ')) || (source !== undefined && inScope(text(source)))) {
+            selected.push(entry, ...(source === undefined ? [] : [source]));
+        }
+    }
+    return Buffer.concat(selected);
+}
+
 function workspaceStateSha256(
     repoRoot: string,
     restoredFiles: readonly string[],
     evidence: readonly SplitRequiredWipRestoreFileEvidence[]
 ): string {
-    const status = restoredFiles.length === 0
-        ? Buffer.alloc(0)
-        : runGitBinary(repoRoot, [
-            'status',
-            '--porcelain=v2',
-            '-z',
-            '--untracked-files=all',
-            '--',
-            ...restoredFiles
-        ]);
+    const status = readRestoredFilesStatus(repoRoot, restoredFiles);
     return sha256(Buffer.concat([
         Buffer.from(JSON.stringify(evidence), 'utf8'),
         Buffer.from([0]),

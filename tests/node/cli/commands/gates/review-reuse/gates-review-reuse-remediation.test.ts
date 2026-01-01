@@ -883,7 +883,6 @@ describe('cli/commands/gates - review reuse remediation', () => {
             timelinePath,
             'Qwen',
             'Qwen',
-            false,
             'provider_entrypoint',
             undefined,
             repoRoot
@@ -973,7 +972,6 @@ describe('cli/commands/gates - review reuse remediation', () => {
             timelinePath,
             'Qwen',
             'Qwen',
-            false,
             'provider_entrypoint',
             undefined,
             repoRoot
@@ -1067,7 +1065,6 @@ describe('cli/commands/gates - review reuse remediation', () => {
             timelinePath,
             'Qwen',
             'Qwen',
-            false,
             'provider_entrypoint',
             undefined,
             repoRoot

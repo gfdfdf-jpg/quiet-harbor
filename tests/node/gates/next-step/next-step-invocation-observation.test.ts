@@ -9,7 +9,7 @@ import { createNextStepLongHistoryFixture } from './next-step-long-history-fixtu
 import { eventsRoot, reviewsRoot } from './next-step-review-cycle-fixtures';
 import { measureHistoryRoute } from './next-step-authenticated-budget-fixture';
 
-test('Q2 real next-step shares scope bytes and rejects input replacements after its last consumer', t => {
+test('next-step reads each scope file once and refuses inputs replaced before it returns', t => {
     const fixture = createNextStepLongHistoryFixture(1);
     const { repoRoot, taskId } = fixture;
     t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
@@ -43,7 +43,7 @@ test('Q2 real next-step shares scope bytes and rejects input replacements after 
     }
     const hashes = Object.entries(measurement!.work).filter(([key]) => key.startsWith('file_hash:') && /[\\/]src[\\/]file-\d+\.ts$/u.test(key));
     assert.equal(measurement!.work['timeline_revalidate:' + path.join(eventsRoot(repoRoot), taskId + '.jsonl')], 1,
-        'Q6 validates this task timeline once at invocation exit; other task inputs retain separate checks.');
+        'Garda validates this task timeline once at invocation exit; other task inputs retain separate checks.');
     assert.equal(hashes.length, 64);
     assert.ok(hashes.every(([, value]) => value === 1), JSON.stringify(hashes));
     const normalized = measureHistoryRoute({ ...options,
@@ -69,7 +69,7 @@ test('Q2 real next-step shares scope bytes and rejects input replacements after 
     ]) {
         assert.throws(() => withInvocationReadObservation(() => {
             registerInvocationDependency({}, () => {
-                const replacement = file + '.q2-replacement';
+                const replacement = file + '.replacement';
                 fs.writeFileSync(replacement, fs.readFileSync(file), { mode: fs.statSync(file).mode });
                 fs.renameSync(replacement, file);
             });
