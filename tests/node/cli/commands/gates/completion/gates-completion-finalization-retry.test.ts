@@ -116,7 +116,7 @@ test(`completion-gate classifies child ${scenario.failurePoint} ${scenario.label
         if (secondaryRollbackCode) {
             const originalWrite = filesystem.writeFileAtomically;
             mock.method(filesystem, 'writeFileAtomically', (...args: Parameters<typeof originalWrite>) => {
-                if (!rollbackFailureInjected && injected && path.resolve(args[0]) === taskPath && args[1] === queueSnapshot) {
+                if (!rollbackFailureInjected && injected && path.resolve(args[0]) === taskPath && String(args[1]) === queueSnapshot) {
                     rollbackFailureInjected = true;
                     throw Object.assign(new Error(`${secondaryRollbackCode}: secondary TASK.md snapshot restore failed`), { code: secondaryRollbackCode });
                 }

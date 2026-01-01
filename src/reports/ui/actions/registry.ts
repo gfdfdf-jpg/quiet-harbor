@@ -19,8 +19,3 @@ export function buildUiWorkspaceAndBackupActionDefinitions(repoRoot: string): Ui
         ...buildUiBackupActionDefinitions(repoRoot)
     ];
 }
-
-/** @deprecated Use {@link buildUiWorkspaceAndBackupActionDefinitions} for clarity. */
-export function buildUiActionDefinitions(repoRoot: string): UiActionDefinition[] {
-    return buildUiWorkspaceAndBackupActionDefinitions(repoRoot);
-}

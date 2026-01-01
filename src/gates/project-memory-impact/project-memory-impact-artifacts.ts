@@ -4,6 +4,7 @@ import {
     type ProjectMemoryMaintenanceMode
 } from '../../core/workflow-config';
 import { isPlainObject } from '../../core/config-merge';
+import { hasSameBoundPath } from '../../core/paths';
 import {
     type ProjectMemoryChangedFilesSource,
     type ProjectMemoryImpactArtifact,
@@ -17,11 +18,20 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
     return JSON.stringify(left) === JSON.stringify(right);
 }
 
+function sameJsonWithDriveSpelling<K extends string>(
+    actual: Record<K, string>,
+    expected: Record<K, string>,
+    field: K
+): boolean {
+    return hasSameBoundPath(actual[field], expected[field])
+        && sameJsonValue(actual, { ...expected, [field]: actual[field] });
+}
+
 export function compareImpactArtifactToExpected(
     actual: ProjectMemoryImpactArtifact,
     expected: ProjectMemoryImpactArtifact
 ): string[] {
-    const checks: Array<{ field: string; actual: unknown; expected: unknown }> = [
+    const checks: Array<{ field: string; actual: unknown; expected: unknown } | { field: string; matches: boolean }> = [
         { field: 'schema_version', actual: actual.schema_version, expected: expected.schema_version },
         { field: 'task_id', actual: actual.task_id, expected: expected.task_id },
         { field: 'mode', actual: actual.mode, expected: expected.mode },
@@ -37,22 +47,22 @@ export function compareImpactArtifactToExpected(
             expected: expected.require_user_approval_for_writes
         },
         { field: 'changed_files_source', actual: actual.changed_files_source, expected: expected.changed_files_source },
-        { field: 'preflight_path', actual: actual.preflight_path, expected: expected.preflight_path },
+        { field: 'preflight_path', matches: hasSameBoundPath(actual.preflight_path, expected.preflight_path) },
         { field: 'preflight_hash_sha256', actual: actual.preflight_hash_sha256, expected: expected.preflight_hash_sha256 },
         { field: 'changed_files', actual: actual.changed_files, expected: expected.changed_files },
         { field: 'affected_memory_files', actual: actual.affected_memory_files, expected: expected.affected_memory_files },
         { field: 'affected_memory_file_names', actual: actual.affected_memory_file_names, expected: expected.affected_memory_file_names },
         { field: 'reasons', actual: actual.reasons, expected: expected.reasons },
-        { field: 'validation', actual: actual.validation, expected: expected.validation },
-        { field: 'compact', actual: actual.compact, expected: expected.compact },
-        { field: 'update_evidence', actual: actual.update_evidence, expected: expected.update_evidence },
+        { field: 'validation', matches: sameJsonWithDriveSpelling(actual.validation, expected.validation, 'projectMemoryDir') },
+        { field: 'compact', matches: sameJsonWithDriveSpelling(actual.compact, expected.compact, 'path') },
+        { field: 'update_evidence', matches: sameJsonWithDriveSpelling(actual.update_evidence, expected.update_evidence, 'path') },
         { field: 'impact_fingerprint_sha256', actual: actual.impact_fingerprint_sha256, expected: expected.impact_fingerprint_sha256 },
         { field: 'next_step', actual: actual.next_step, expected: expected.next_step },
         { field: 'violations', actual: actual.violations, expected: expected.violations }
     ];
     const violations: string[] = [];
     for (const check of checks) {
-        if (!sameJsonValue(check.actual, check.expected)) {
+        if (!('matches' in check ? check.matches : sameJsonValue(check.actual, check.expected))) {
             violations.push(`Project memory impact artifact field '${check.field}' is stale or does not match current evidence.`);
         }
     }

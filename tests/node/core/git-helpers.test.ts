@@ -5,7 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { runGit, runGitBinary, splitNulList } from '../../../src/core/git-helpers';
+import { createGitPathSelector, runGit, runGitBinary, splitNulList } from '../../../src/core/git-helpers';
 
 const tempRoots: string[] = [];
 const TRANSIENT_CLEANUP_CODES = new Set(['EBUSY', 'ENOTEMPTY', 'EPERM', 'EACCES']);
@@ -153,5 +153,31 @@ describe('git helpers', () => {
             (error: unknown) => error instanceof Error && error.cause === failure);
         assert.throws(() => runGitBinary('.', ['status'], options),
             (error: unknown) => error instanceof Error && error.cause === failure);
+    });
+
+    it('selects listed paths like literal pathspecs: the path itself and everything below it', () => {
+        const inScope = createGitPathSelector(['src', 'docs/readme.md', 'lib\\win.ts', 'out/', 'a[1].ts', '']);
+        for (const file of ['src', 'src/app.ts', 'src/deep/nested.ts', 'docs/readme.md', 'lib/win.ts', 'out/x.js', 'a[1].ts']) {
+            assert.equal(inScope(file), true, file);
+        }
+        for (const file of ['src-sibling/app.ts', 'srcx', 'docs', 'docs/readme.md.bak', 'lib', 'a1.ts', 'other/src/app.ts']) {
+            assert.equal(inScope(file), false, file);
+        }
+        assert.equal(createGitPathSelector([])('src/app.ts'), false);
+        assert.equal(createGitPathSelector(['.'])('any/path.ts'), true);
+    });
+
+    it('treats a backslash in Git output as a separator only on Windows, like a literal pathspec', () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        try {
+            Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+            const posix = createGitPathSelector(['src']);
+            assert.equal(posix('src\\x.ts'), false);
+            assert.equal(posix('src/x.ts'), true);
+            Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+            assert.equal(createGitPathSelector(['src'])('src\\x.ts'), true);
+        } finally {
+            Object.defineProperty(process, 'platform', platform);
+        }
     });
 });

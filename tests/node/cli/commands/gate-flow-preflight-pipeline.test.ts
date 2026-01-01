@@ -5,8 +5,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import {
-    GATE_FLOW_PREFLIGHT_PIPELINE_MIGRATION_CHECKLIST,
-    GATE_FLOW_PREFLIGHT_PIPELINE_STAGES,
     runGateFlowPreflightPipeline,
     runGateFlowPreflightPipelineSync,
     type GateFlowPreflightPipeline,
@@ -280,25 +278,6 @@ function isUnavailableWindowsJunctionError(error: unknown): boolean {
 }
 
 describe('gate-flow preflight pipeline', () => {
-    it('publishes the canonical stage order', () => {
-        assert.deepEqual(GATE_FLOW_PREFLIGHT_PIPELINE_STAGES, [
-            'parse',
-            'task-mode-evidence',
-            'preflight',
-            'timeline-readiness',
-            'emit'
-        ]);
-    });
-
-    it('tracks the compile pilot and remaining flow migrations', () => {
-        assert.deepEqual(GATE_FLOW_PREFLIGHT_PIPELINE_MIGRATION_CHECKLIST, {
-            compile: 'pilot-migrated',
-            review: 'migrated',
-            'full-suite': 'migrated',
-            recovery: 'migrated'
-        });
-    });
-
     it('runs the canonical parse to emit sequence', async () => {
         const events: string[] = [];
 
@@ -745,7 +724,7 @@ describe('gate-flow preflight pipeline', () => {
     });
 });
 
-describe('compile gate shared preflight pipeline pilot', () => {
+describe('compile gate on the shared preflight pipeline', () => {
     it('preserves compile success output and task-bound evidence wiring', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-932-2-compile-pilot';
@@ -874,7 +853,7 @@ describe('compile gate shared preflight pipeline pilot', () => {
             const failureReason = `Task timeline '${timelinePath}' is missing `
                 + 'SHELL_SMOKE_PREFLIGHT_RECORDED. Run shell-smoke-preflight before compile gate. '
                 + `NextStep: run node garda-agent-orchestrator/bin/garda.js next-step "${taskId}" `
-                + '--repo-root "." and follow its single recommended command before retrying compile-gate.';
+                + '--repo-root "." and run its recommended composite command when offered, otherwise its single-step command, before retrying compile-gate.';
 
             assert.equal(result.exitCode, EXIT_GATE_FAILURE);
             assert.deepEqual(normalizeCompileOutputContract(result.outputLines), [
@@ -891,7 +870,7 @@ describe('compile gate shared preflight pipeline pilot', () => {
     });
 });
 
-describe('review and full-suite shared preflight pipeline migration', () => {
+describe('review and full-suite gates on the shared preflight pipeline', () => {
     it('preserves task-bound preflight, task-mode, rule-pack, and timeline evidence', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-932-3-review-full-suite-migration';
@@ -970,7 +949,7 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             });
             assert.match(
                 fullSuite.timelineReadiness.violations.join(' '),
-                /missing COMPILE_GATE_PASSED\. Run compile-gate before full-suite validation\./
+                /missing COMPILE_GATE_PASSED\. Run compile-gate before task-test validation\./
             );
             assert.equal(fullSuite.timelineReadiness.compileEvidenceCurrent, false);
             assert.equal(fullSuite.cycleBinding.compile_gate_timestamp, null);
@@ -994,11 +973,12 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             const workflowConfig = JSON.parse(
                 fs.readFileSync(workflowConfigPath, 'utf8')
             ) as Record<string, unknown>;
-            fs.writeFileSync(path.join(repoRoot, 'full-suite-fixture.cjs'), 'process.exit(0);\n', 'utf8');
+            fs.writeFileSync(path.join(repoRoot, 'full-suite-fixture.test.cjs'),
+                "require('node:test').test('fixture scope', () => require('node:assert/strict').equal(process.cwd(), __dirname));\n", 'utf8');
             workflowConfig.full_suite_validation = {
                 ...(workflowConfig.full_suite_validation as Record<string, unknown>),
                 enabled: true,
-                command: 'node full-suite-fixture.cjs'
+                command: 'node --test full-suite-fixture.test.cjs'
             };
             fs.writeFileSync(workflowConfigPath, JSON.stringify(workflowConfig, null, 2), 'utf8');
             initializeGitRepo(repoRoot);
@@ -1032,12 +1012,12 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             };
 
             assert.equal(result.exitCode, EXIT_GATE_FAILURE);
-            assert.match(result.outputText, /Full-suite validation requires current compile evidence\./);
+            assert.match(result.outputText, /Task-test validation requires current compile evidence\./);
             assert.equal(artifact.status, 'FAILED');
             assert.equal(artifact.cycle_binding.compile_gate_timestamp, null);
             assert.match(
                 artifact.violations.join(' '),
-                /missing COMPILE_GATE_PASSED\. Run compile-gate before full-suite validation\./
+                /missing COMPILE_GATE_PASSED\. Run compile-gate before task-test validation\./
             );
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -1059,8 +1039,9 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             const workflowConfig = JSON.parse(
                 fs.readFileSync(workflowConfigPath, 'utf8')
             ) as Record<string, unknown>;
-            fs.writeFileSync(path.join(repoRoot, 'full-suite-fixture.cjs'), 'process.exit(0);\n', 'utf8');
-            const command = 'node full-suite-fixture.cjs';
+            fs.writeFileSync(path.join(repoRoot, 'full-suite-fixture.test.cjs'),
+                "require('node:test').test('fixture scope', () => require('node:assert/strict').equal(process.cwd(), __dirname));\n", 'utf8');
+            const command = 'node --test full-suite-fixture.test.cjs';
             workflowConfig.full_suite_validation = {
                 ...(workflowConfig.full_suite_validation as Record<string, unknown>),
                 enabled: true,
@@ -1116,12 +1097,12 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             };
 
             assert.equal(result.exitCode, EXIT_GATE_FAILURE);
-            assert.match(result.outputText, /Full-suite validation requires current compile evidence\./);
+            assert.match(result.outputText, /Task-test validation requires current compile evidence\./);
             assert.equal(artifact.status, 'FAILED');
             assert.equal(artifact.cycle_binding.compile_gate_timestamp, null);
             assert.match(
                 artifact.violations.join(' '),
-                /missing COMPILE_GATE_PASSED\. Run compile-gate before full-suite validation\./
+                /missing COMPILE_GATE_PASSED\. Run compile-gate before task-test validation\./
             );
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -1257,7 +1238,7 @@ describe('review and full-suite shared preflight pipeline migration', () => {
     });
 });
 
-describe('recovery shared preflight pipeline migration', () => {
+describe('recovery on the shared preflight pipeline', () => {
     it('preserves task-bound recovery evidence and preflight paths', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-932-4-recovery-migration';

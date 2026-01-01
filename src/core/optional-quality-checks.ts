@@ -1,22 +1,38 @@
+import { createHash } from 'node:crypto';
 import { cloneJsonValue, isPlainObject } from './config-merge';
 import {
-    LEGACY_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT,
+    EARLIER_TRUST_BOUNDARY_ANALYSIS_RULE_ID,
+    EARLIER_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPTS,
+    EARLIER_TRUST_BOUNDARY_ANALYSIS_RULE_TITLE,
+    normalizeQualityCheckRuleId,
     TRUST_BOUNDARY_ANALYSIS_RULE_ID,
     TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT,
-    TRUST_BOUNDARY_ANALYSIS_RULE_TITLE,
-    TRUST_BOUNDARY_SENSITIVE_CHANGED_FILE_REGEXES
+    TRUST_BOUNDARY_ANALYSIS_RULE_TITLE
 } from './trust-boundary-analysis';
+import {
+    DEFAULT_OPTIONAL_QUALITY_CHECK_RULES,
+    DEPRECATED_OPTIONAL_QUALITY_CHECK_BASELINE_RULE_IDS,
+    getOptionalQualityCheckBaselineRuleById,
+    LEGACY_OPTIONAL_QUALITY_CHECK_RULES,
+    MOVED_GARDA_OPTIONAL_QUALITY_CHECK_CUSTOM_RULE_BY_OLD_ID,
+    MOVED_GARDA_OPTIONAL_QUALITY_CHECK_CUSTOM_RULES,
+    OPS_SHELL_OPTIONAL_QUALITY_CHECK_RULES,
+    PRIOR_SHIPPED_OPS_SHELL_CHANGED_FILE_REGEXES,
+    type OptionalQualityCheckRule
+} from './optional-quality-check-rules';
+import {
+    normalizeOptionalQualityCheckChangedFileRegexes, normalizeOptionalQualityCheckScopeCategories
+} from './optional-quality-check-scope';
 
-export interface OptionalQualityCheckRule {
-    id: string;
-    title: string;
-    prompt: string;
-    enabled: boolean;
-    included_scope_categories?: string[];
-    included_changed_file_regexes?: string[];
-    excluded_scope_categories?: string[];
-    [key: string]: unknown;
-}
+export {
+    DEFAULT_OPTIONAL_QUALITY_CHECK_RULES, LEGACY_OPTIONAL_QUALITY_CHECK_RULES, OPS_SHELL_OPTIONAL_QUALITY_CHECK_RULES,
+    OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_CONFIG_ONLY, OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_TEST_ONLY,
+    getBaselineOptionalQualityCheckRule, isBaselineOptionalQualityCheckRuleId, type OptionalQualityCheckRule
+} from './optional-quality-check-rules';
+export {
+    getOptionalQualityCheckRuleScopeSkipReason, hasOptionalQualityCheckRuleScopeInclusion, isOptionalQualityCheckRuleActiveForScope,
+    isOptionalQualityCheckRuleExcludedForScope, normalizeOptionalQualityCheckChangedFileRegexes, normalizeOptionalQualityCheckScopeCategories
+} from './optional-quality-check-scope';
 
 export interface OptionalQualityChecksConfig {
     enabled: boolean;
@@ -48,306 +64,28 @@ export interface OptionalQualityChecksRuleSetDiagnostics {
 }
 
 export const OPTIONAL_QUALITY_CHECKS_ENABLED_NOTICE = 'Optional quality checks are enabled. Review their settings in the Garda UI before starting.';
-export const OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION = '2026-07-21.t969';
+export const OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION = '2026-11-22.t409';
 export const DEFAULT_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL = 3;
 export const MAX_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL = 100;
 export const OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL_KEY = 'review_failure_cadence_interval';
-export const OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_TEST_ONLY = 'test-only';
-export const OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_CONFIG_ONLY = 'config-only';
-
-const OPS_SHELL_CHANGED_FILE_REGEXES = Object.freeze([
-    '(^|/)[^/]+\\.(?:sh|bash|zsh|ps1|cmd|bat)$',
-    '(^|/)(?:scripts|ops|operations|bin|tools|ci|deploy|deployment|backup|restore)(?:/|$).+\\.(?:sh|bash|zsh|ps1|cmd|bat|js|mjs|cjs|ts|tsx|py|ya?ml|json|conf)$',
-    '(^|/)(?:[^/]*[._-])?(?:deploy|deployment|backup|restore|ops)(?:[._-][^/]*)?\\.(?:sh|bash|zsh|ps1|cmd|bat|js|mjs|cjs|ts|tsx|py|ya?ml|json|conf)$',
-    '(^|/)\\.github/workflows/.*(?:deploy|deployment|backup|restore|release|ops).*\\.ya?ml$'
-] as const);
-
-export const LEGACY_OPTIONAL_QUALITY_CHECK_RULES: readonly OptionalQualityCheckRule[] = Object.freeze([
-    Object.freeze({
-        id: 'code_simplification',
-        title: 'Code simplification',
-        prompt: 'Check whether the changed code can be simplified without weakening behavior, validation, or diagnostics.',
-        enabled: true,
-        excluded_scope_categories: [OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_TEST_ONLY]
-    }),
-    Object.freeze({
-        id: 'project_style_fit',
-        title: 'Project style fit',
-        prompt: 'Check whether the change follows the local project style, naming, module boundaries, and existing helper patterns.',
-        enabled: true
-    }),
-    Object.freeze({
-        id: 'unnecessary_abstraction',
-        title: 'Unnecessary abstraction',
-        prompt: 'Check whether the change introduced abstractions that do not remove real duplication, risk, or complexity.',
-        enabled: true,
-        excluded_scope_categories: [OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_TEST_ONLY]
-    }),
-    Object.freeze({
-        id: 'size_growth',
-        title: 'Class/function/file growth',
-        prompt: 'Check whether touched classes, functions, or files grew enough to need local extraction or clearer ownership.',
-        enabled: true,
-        excluded_scope_categories: [OPTIONAL_QUALITY_CHECK_SCOPE_CATEGORY_TEST_ONLY]
-    }),
-    Object.freeze({
-        id: 'hardcoded_values_contracts',
-        title: 'Hardcoded values and contracts',
-        prompt: 'Check whether new literals, paths, statuses, or messages should be named constants, schema fields, or shared contracts.',
-        enabled: true
-    }),
-    Object.freeze({
-        id: 'duplicated_logic_contracts',
-        title: 'Duplicated logic and contracts',
-        prompt: 'Check whether the change duplicates logic, validation, or contract strings that should stay defined in one place.',
-        enabled: true
-    }),
-    Object.freeze({
-        id: 'test_verification_scope',
-        title: 'Test and verification scope',
-        prompt: 'Check whether the focused tests and mandatory gates cover the behavioral risk without adding unrelated slow coverage.',
-        enabled: true
-    })
-]);
-
-export const OPS_SHELL_OPTIONAL_QUALITY_CHECK_RULES: readonly OptionalQualityCheckRule[] = Object.freeze([
-    Object.freeze({
-        id: 'ops_shell_strict_error_handling',
-        title: 'Ops shell strict error handling',
-        prompt: 'For shell or ops-script changes, check strict shell behavior, error propagation, exit-code handling, traps or cleanup paths, and cross-shell or platform portability.',
-        enabled: true,
-        included_changed_file_regexes: [...OPS_SHELL_CHANGED_FILE_REGEXES]
-    }),
-    Object.freeze({
-        id: 'ops_deploy_backup_idempotency',
-        title: 'Ops deploy and backup idempotency',
-        prompt: 'For deploy, backup, restore, or operations scripts, check idempotency, safe retries, dry-run or confirmation semantics, rollback or cleanup behavior, and restore verification where backup data is involved.',
-        enabled: true,
-        included_changed_file_regexes: [...OPS_SHELL_CHANGED_FILE_REGEXES]
-    }),
-    Object.freeze({
-        id: 'ops_secret_env_loading',
-        title: 'Ops secrets and environment loading',
-        prompt: 'For shell or ops changes, check secret handling, log redaction, env-file loading safety, and whether duplicated environment-loading snippets should reuse or extract a shared helper.',
-        enabled: true,
-        included_changed_file_regexes: [...OPS_SHELL_CHANGED_FILE_REGEXES]
-    })
-]);
-
-export const DEFAULT_OPTIONAL_QUALITY_CHECK_RULES: readonly OptionalQualityCheckRule[] = Object.freeze([
-    ...LEGACY_OPTIONAL_QUALITY_CHECK_RULES,
-    ...OPS_SHELL_OPTIONAL_QUALITY_CHECK_RULES,
-    Object.freeze({
-        id: TRUST_BOUNDARY_ANALYSIS_RULE_ID,
-        title: TRUST_BOUNDARY_ANALYSIS_RULE_TITLE,
-        prompt: TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT,
-        enabled: true,
-        included_changed_file_regexes: [...TRUST_BOUNDARY_SENSITIVE_CHANGED_FILE_REGEXES]
-    })
-]);
-
-const DEFAULT_OPTIONAL_QUALITY_CHECK_RULE_BY_ID = new Map(
-    DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => [rule.id, rule])
-);
-
-const DEPRECATED_OPTIONAL_QUALITY_CHECK_BASELINE_RULE_IDS = new Set([
-    'preflight_review_scope_regressions',
-    'trust_artifact_identity',
-    'doc_impact_closeout_parity',
-    'task_queue_parser_state',
-    'review_cycle_scope_freshness',
-    'zero_diff_noop_preemption',
-    'classifier_intent_edge_cases',
-    'config_materialization_parity',
-    'control_plane_action_safety',
-    'artifact_evidence_binding',
-    'gate_routing_self_regression'
-]);
-
-const MOVED_GARDA_OPTIONAL_QUALITY_CHECK_CUSTOM_RULES: readonly Readonly<{
-    movedRuleId: string;
-    customRule: OptionalQualityCheckRule;
-}>[] = Object.freeze([
-    Object.freeze({
-        movedRuleId: 'classifier_intent_edge_cases',
-        customRule: Object.freeze({
-            id: 'custom_garda_classifier_intent_edge_cases',
-            title: 'Garda classifier intent edge cases',
-            prompt: 'For Garda classifier keyword or regex changes, check acceptance wording, hyphen and space variants, standalone forms, and protocol or numeric suffixes such as OAuth2.',
-            enabled: true
-        })
-    }),
-    Object.freeze({
-        movedRuleId: 'config_materialization_parity',
-        customRule: Object.freeze({
-            id: 'custom_garda_config_materialization_parity',
-            title: 'Garda config materialization parity',
-            prompt: 'For Garda config, default, template, materialization, schema, install, and update changes, check parity while preserving explicit local user choices.',
-            enabled: true
-        })
-    }),
-    Object.freeze({
-        movedRuleId: 'control_plane_action_safety',
-        customRule: Object.freeze({
-            id: 'custom_garda_control_plane_action_safety',
-            title: 'Garda control-plane action safety',
-            prompt: 'For Garda UI, CLI, or control-plane mutations, check audited and validated action paths with confirmation, boundary checks, compact success output, and preserved failure diagnostics.',
-            enabled: true
-        })
-    }),
-    Object.freeze({
-        movedRuleId: 'artifact_evidence_binding',
-        customRule: Object.freeze({
-            id: 'custom_garda_artifact_evidence_binding',
-            title: 'Garda artifact evidence binding',
-            prompt: 'For Garda artifact, history, cache, or telemetry evidence, check identity, freshness, scope or worktree binding, path ownership, and stale or forged negative cases before trust.',
-            enabled: true
-        })
-    }),
-    Object.freeze({
-        movedRuleId: 'gate_routing_self_regression',
-        customRule: Object.freeze({
-            id: 'custom_garda_gate_routing_self_regression',
-            title: 'Garda gate routing self-regression',
-            prompt: 'For Garda gate, guard, or routing changes, check self-regression fixtures where blocking states preempt expensive work, pass states continue, and warning-only states do not block.',
-            enabled: true
-        })
-    })
-]);
-
-const MOVED_GARDA_OPTIONAL_QUALITY_CHECK_CUSTOM_RULE_BY_OLD_ID = new Map(
-    MOVED_GARDA_OPTIONAL_QUALITY_CHECK_CUSTOM_RULES.map((entry) => [entry.movedRuleId, entry.customRule])
-);
-
 function hasOwn(value: Record<string, unknown>, key: string): boolean {
     return Object.prototype.hasOwnProperty.call(value, key);
 }
 
-function normalizeScopeCategory(value: unknown): string {
-    return String(value || '').trim().toLowerCase();
-}
-
-export function normalizeOptionalQualityCheckScopeCategories(value: unknown): string[] {
-    const rawValues = Array.isArray(value)
-        ? value
-        : typeof value === 'string'
-            ? value.split(',')
-            : [];
-    return [...new Set(rawValues
-        .map(normalizeScopeCategory)
-        .filter(Boolean))].sort();
-}
-
-function normalizeOptionalQualityCheckChangedFileRegex(value: unknown): string {
-    return String(value || '').trim();
-}
-
-export function normalizeOptionalQualityCheckChangedFileRegexes(value: unknown): string[] {
-    const rawValues = Array.isArray(value)
-        ? value
-        : typeof value === 'string'
-            ? value.split(',')
-            : [];
-    return [...new Set(rawValues
-        .map(normalizeOptionalQualityCheckChangedFileRegex)
-        .filter(Boolean))].sort();
-}
-
-export function isOptionalQualityCheckRuleExcludedForScope(
-    rule: Pick<OptionalQualityCheckRule, 'excluded_scope_categories'>,
-    scopeCategory: unknown
-): boolean {
-    const normalizedScopeCategory = normalizeScopeCategory(scopeCategory);
-    if (!normalizedScopeCategory) {
+/** Scope filters are project-owned, except an ops list that is exactly the prior shipped default: that one is refreshed. */
+function isPriorShippedOpsRegexList(rule: OptionalQualityCheckRule, value: unknown): boolean {
+    if (!OPS_SHELL_OPTIONAL_QUALITY_CHECK_RULES.some((opsRule) => opsRule.id === rule.id)) {
         return false;
     }
-    return normalizeOptionalQualityCheckScopeCategories(rule.excluded_scope_categories)
-        .includes(normalizedScopeCategory);
-}
-
-export function hasOptionalQualityCheckRuleScopeInclusion(rule: Pick<OptionalQualityCheckRule, 'included_scope_categories' | 'included_changed_file_regexes'>): boolean {
-    return normalizeOptionalQualityCheckScopeCategories(rule.included_scope_categories).length > 0
-        || normalizeOptionalQualityCheckChangedFileRegexes(rule.included_changed_file_regexes).length > 0;
-}
-
-function normalizeChangedFilePath(value: unknown): string {
-    return String(value || '').replace(/\\/g, '/').trim();
-}
-
-function matchesRegex(value: string, pattern: string): boolean {
-    try {
-        return new RegExp(pattern, 'i').test(value);
-    } catch {
-        return false;
-    }
-}
-
-function isOptionalQualityCheckRuleIncludedByScopeCategory(
-    rule: Pick<OptionalQualityCheckRule, 'included_scope_categories'>,
-    scopeCategory: unknown
-): boolean {
-    const normalizedScopeCategory = normalizeScopeCategory(scopeCategory);
-    const includedScopeCategories = normalizeOptionalQualityCheckScopeCategories(rule.included_scope_categories);
-    return includedScopeCategories.length > 0
-        && Boolean(normalizedScopeCategory)
-        && includedScopeCategories.includes(normalizedScopeCategory);
-}
-
-function isOptionalQualityCheckRuleIncludedByChangedFiles(
-    rule: Pick<OptionalQualityCheckRule, 'included_changed_file_regexes'>,
-    changedFiles: readonly unknown[]
-): boolean {
-    const includedChangedFileRegexes = normalizeOptionalQualityCheckChangedFileRegexes(rule.included_changed_file_regexes);
-    if (includedChangedFileRegexes.length === 0) {
-        return false;
-    }
-    const normalizedChangedFiles = changedFiles
-        .map(normalizeChangedFilePath)
-        .filter(Boolean);
-    return normalizedChangedFiles.some((changedFile) => (
-        includedChangedFileRegexes.some((pattern) => matchesRegex(changedFile, pattern))
-    ));
-}
-
-export function getOptionalQualityCheckRuleScopeSkipReason(
-    rule: Pick<OptionalQualityCheckRule, 'enabled' | 'included_scope_categories' | 'included_changed_file_regexes' | 'excluded_scope_categories'>,
-    scopeCategory: unknown,
-    changedFiles: readonly unknown[] = []
-): string | null {
-    if (rule.enabled === false) {
-        return null;
-    }
-    if (hasOptionalQualityCheckRuleScopeInclusion(rule)) {
-        const includedByScopeCategory = isOptionalQualityCheckRuleIncludedByScopeCategory(rule, scopeCategory);
-        const includedByChangedFiles = isOptionalQualityCheckRuleIncludedByChangedFiles(rule, changedFiles);
-        if (!includedByScopeCategory && !includedByChangedFiles) {
-            const includedScopeCategories = normalizeOptionalQualityCheckScopeCategories(rule.included_scope_categories);
-            const includedChangedFileRegexes = normalizeOptionalQualityCheckChangedFileRegexes(rule.included_changed_file_regexes);
-            const inclusionParts = [
-                includedScopeCategories.length > 0 ? `scope categories: ${includedScopeCategories.join(', ')}` : '',
-                includedChangedFileRegexes.length > 0 ? 'changed-file patterns' : ''
-            ].filter(Boolean);
-            return `Rule included only for ${inclusionParts.join(' or ')}; current preflight scope_category '${normalizeScopeCategory(scopeCategory) || 'unknown'}' did not match.`;
-        }
-    }
-    if (isOptionalQualityCheckRuleExcludedForScope(rule, scopeCategory)) {
-        return `Rule excluded for preflight scope_category '${normalizeScopeCategory(scopeCategory) || 'unknown'}'.`;
-    }
-    return null;
-}
-
-export function isOptionalQualityCheckRuleActiveForScope(
-    rule: Pick<OptionalQualityCheckRule, 'enabled' | 'included_scope_categories' | 'included_changed_file_regexes' | 'excluded_scope_categories'>,
-    scopeCategory: unknown,
-    changedFiles: readonly unknown[] = []
-): boolean {
-    return rule.enabled !== false
-        && getOptionalQualityCheckRuleScopeSkipReason(rule, scopeCategory, changedFiles) === null;
+    const installed = normalizeOptionalQualityCheckChangedFileRegexes(value);
+    const prior = normalizeOptionalQualityCheckChangedFileRegexes(PRIOR_SHIPPED_OPS_SHELL_CHANGED_FILE_REGEXES);
+    return installed.length === prior.length && installed.every((entry, index) => entry === prior[index]);
 }
 
 function applyRuleScopeFilters(
     rule: OptionalQualityCheckRule,
-    source: Record<string, unknown>
+    source: Record<string, unknown>,
+    refreshPriorShippedDefaults = false
 ): OptionalQualityCheckRule {
     let normalizedRule = rule;
     if (hasOwn(source, 'included_scope_categories')) {
@@ -356,7 +94,8 @@ function applyRuleScopeFilters(
             included_scope_categories: normalizeOptionalQualityCheckScopeCategories(source.included_scope_categories)
         };
     }
-    if (hasOwn(source, 'included_changed_file_regexes')) {
+    if (hasOwn(source, 'included_changed_file_regexes')
+        && !(refreshPriorShippedDefaults && isPriorShippedOpsRegexList(rule, source.included_changed_file_regexes))) {
         normalizedRule = {
             ...normalizedRule,
             included_changed_file_regexes: normalizeOptionalQualityCheckChangedFileRegexes(source.included_changed_file_regexes)
@@ -384,17 +123,56 @@ function appendMissingMovedProjectCustomRules(
     }
 }
 
-function getOptionalQualityCheckBaselineRuleById(ruleId: string): OptionalQualityCheckRule | null {
-    return DEFAULT_OPTIONAL_QUALITY_CHECK_RULE_BY_ID.get(ruleId.trim().toLowerCase()) || null;
+
+/**
+ * SHA-256 of the canonical (key-sorted, cadence key removed, rule lists deduplicated and sorted as runtime normalization writes them) optional_quality_checks block of each default that a
+ * release or release candidate really shipped, taken from the archived template bytes: v1.2.0, v1.3.0 through v1.4.3
+ * (identical), the 1.4.4 candidate 701962eb, the 2.0 line at 14b36f93 and 2.0.0-rc.24, the last one with the earlier
+ * name of the wrong-input rule. A config holding exactly one of them is a
+ * known earlier default, not a custom config; the update migration brings it to the current default.
+ */
+const ARCHIVED_SHIPPED_OPTIONAL_QUALITY_CHECKS_SHA256 = Object.freeze(new Set([
+    '004d0365c270b6a907481ea0e6594aa4e3fd1491563b4d9ff3c7434b22d8b70f',
+    '02593b34f271108963b0644f1b6656f3d8f812fa7268795494e19951d0b59c07',
+    '0562a8e99fd52ace525f0e1896184b370b9d6b61ef555dcc31660b405c51ae56',
+    '2398f07a451c80c2f19933b9bb3bb90690189235cf4c3c4026b8d01d3e4d2443',
+    '7d53717bbe6386da073889170e9efd27ca1d23a6a3119ab21a443b4c4bbd2ce6'
+]));
+
+const ORDER_INSENSITIVE_RULE_LISTS = ['included_changed_file_regexes', 'included_scope_categories', 'excluded_scope_categories'] as const;
+
+/** Runtime normalization writes these rule lists deduplicated and sorted, so installed bytes never keep template order. */
+function canonicalizeRuleLists(rules: unknown): unknown {
+    if (!Array.isArray(rules)) return rules;
+    return rules.map((rule) => {
+        if (!isPlainObject(rule)) return rule;
+        const next: Record<string, unknown> = { ...rule };
+        for (const key of ORDER_INSENSITIVE_RULE_LISTS) {
+            const list = next[key];
+            if (Array.isArray(list) && list.every((entry) => typeof entry === 'string')) {
+                next[key] = [...new Set(list as string[])].sort();
+            }
+        }
+        return next;
+    });
 }
 
-export function isBaselineOptionalQualityCheckRuleId(ruleId: string): boolean {
-    return getOptionalQualityCheckBaselineRuleById(ruleId) !== null;
+function canonicalJson(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(canonicalJson);
+    if (isPlainObject(value)) {
+        return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalJson(value[key])]));
+    }
+    return value;
 }
 
-export function getBaselineOptionalQualityCheckRule(ruleId: string): OptionalQualityCheckRule | null {
-    const baselineRule = getOptionalQualityCheckBaselineRuleById(ruleId);
-    return baselineRule ? cloneJsonValue(baselineRule) as OptionalQualityCheckRule : null;
+/** Exact match against an archived shipped block. The cadence key is absent in old releases and 3 in newer ones. */
+export function isArchivedShippedOptionalQualityChecksDefault(input: unknown): boolean {
+    if (!isPlainObject(input)) return false;
+    const { review_failure_cadence_interval: cadence, ...rest } = input;
+    if (cadence !== undefined && cadence !== DEFAULT_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL) return false;
+    return ARCHIVED_SHIPPED_OPTIONAL_QUALITY_CHECKS_SHA256.has(
+        createHash('sha256').update(JSON.stringify(canonicalJson({ ...rest, rules: canonicalizeRuleLists(rest.rules) }))).digest('hex')
+    );
 }
 
 export function buildDefaultOptionalQualityChecksConfig(): OptionalQualityChecksConfig {
@@ -410,9 +188,14 @@ function normalizeOptionalQualityCheckRule(input: unknown): OptionalQualityCheck
     if (!isPlainObject(input)) {
         return null;
     }
-    const id = typeof input.id === 'string' ? input.id.trim().toLowerCase() : '';
-    const title = typeof input.title === 'string' ? input.title.trim() : '';
-    const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    const id = typeof input.id === 'string' ? normalizeQualityCheckRuleId(input.id) : '';
+    let title = typeof input.title === 'string' ? input.title.trim() : '';
+    let prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    // An installed config gets the current text in place of an earlier shipped one; a project's own text stays.
+    if (id === TRUST_BOUNDARY_ANALYSIS_RULE_ID) {
+        if (title === EARLIER_TRUST_BOUNDARY_ANALYSIS_RULE_TITLE) title = TRUST_BOUNDARY_ANALYSIS_RULE_TITLE;
+        if (EARLIER_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPTS.includes(prompt)) prompt = TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT;
+    }
     if (!id || !title || !prompt) {
         return null;
     }
@@ -438,11 +221,24 @@ function normalizeOptionalQualityCheckRule(input: unknown): OptionalQualityCheck
     return applyRuleScopeFilters(customRule, input);
 }
 
-function normalizeOptionalQualityCheckRules(input: unknown): OptionalQualityCheckRule[] {
+/**
+ * A config that still holds the built-in rule under its earlier id may have a rule of its own under the current one.
+ * That rule keeps its text and choice under a free id, because the current id now belongs to the built-in rule.
+ */
+function withFreeProjectRuleIds(rules: readonly unknown[]): readonly unknown[] {
+    const idOf = (rule: unknown) => isPlainObject(rule) && typeof rule.id === 'string' ? rule.id.trim().toLowerCase() : '';
+    const taken = new Set(rules.map(idOf));
+    if (!taken.has(EARLIER_TRUST_BOUNDARY_ANALYSIS_RULE_ID) || !taken.has(TRUST_BOUNDARY_ANALYSIS_RULE_ID)) return rules;
+    let freeId = `project_${TRUST_BOUNDARY_ANALYSIS_RULE_ID}`;
+    while (taken.has(freeId)) freeId += '_2';
+    return rules.map(rule => idOf(rule) === TRUST_BOUNDARY_ANALYSIS_RULE_ID ? { ...rule as Record<string, unknown>, id: freeId } : rule);
+}
+
+export function normalizeOptionalQualityCheckRules(input: unknown): OptionalQualityCheckRule[] {
     if (!Array.isArray(input)) {
         return [];
     }
-    return input
+    return withFreeProjectRuleIds(input)
         .map((rule) => normalizeOptionalQualityCheckRule(rule))
         .filter((rule): rule is OptionalQualityCheckRule => rule !== null);
 }
@@ -457,7 +253,7 @@ function normalizeRawEnabledRuleIds(input: unknown): string[] {
         if (!isPlainObject(rule) || rule.enabled === false) {
             continue;
         }
-        const id = typeof rule.id === 'string' ? rule.id.trim().toLowerCase() : '';
+        const id = typeof rule.id === 'string' ? normalizeQualityCheckRuleId(rule.id) : '';
         if (!id || seen.has(id)) {
             continue;
         }
@@ -552,11 +348,10 @@ function mergeOptionalQualityCheckRulesWithBaseline(
                         ...cloneJsonValue(existingRule),
                         id: existingRule.id,
                         title: existingRule.title,
-                        prompt: preserveTrustRule && existingRule.prompt === LEGACY_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT
-                            ? TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT : existingRule.prompt,
+                        prompt: existingRule.prompt,
                         enabled: existingRule.enabled !== false
                     };
-                mergedRules.push(applyRuleScopeFilters(preservedRule, existingRule));
+                mergedRules.push(applyRuleScopeFilters(preservedRule, existingRule, staleBaselineVersion));
                 mergedRuleIds.add(existingRule.id);
             }
             continue;
@@ -683,7 +478,11 @@ export function buildOptionalQualityChecksRuleSetDiagnostics(input: unknown): Op
 
 export function formatOptionalQualityChecksRuleSetDiagnostics(input: unknown): string | null {
     const diagnostics = buildOptionalQualityChecksRuleSetDiagnostics(input);
-    if (!diagnostics.hasMismatch) {
+    // Stale baseline metadata alone is not reported; a dropped or missing enabled rule still is.
+    const rawRules = input !== null && typeof input === 'object' ? (input as { rules?: unknown }).rules : undefined;
+    // A config with no rule list uses the shipped defaults and is not a missing rule.
+    if (diagnostics.droppedEnabledRuleIds.length === 0
+        && (!Array.isArray(rawRules) || diagnostics.rawEnabledRuleIds.length === diagnostics.canonicalEnabledRuleIds.length)) {
         return null;
     }
     const parts: string[] = [];

@@ -11,7 +11,6 @@ import {
 import { runBuildReviewContextCommand } from '../../../../../../src/cli/commands/gate-build-handlers';
 import {
     runCompileGateCommand,
-    runDocImpactGateCommand,
     runRequiredReviewsCheckCommand
 } from '../../../../../../src/cli/commands/gates';
 import {
@@ -27,7 +26,6 @@ import {
     computeReviewContextReuseHash,
     computeReviewReuseCodeScopeFingerprint,
     computeReviewRelevantScopeFingerprint,
-    isNonTestReviewScope,
     resolveReviewContextReuseContractBindings
 } from '../../../../../../src/gates/review-reuse';
 import {
@@ -52,12 +50,9 @@ import {
     seedReusableReviewEvidence,
     seedTaskQueue,
     writeCompilePassEvidence,
-    writeHandshakeArtifact,
     writePreflight,
     writeReceiptBackedReviewArtifact,
     writeReviewCapabilitiesConfig,
-    writeShellSmokeArtifact,
-    appendPreflightClassifiedEvent,
     runGit
 } from '../../gate-test-helpers';
 
@@ -72,19 +67,16 @@ export {
     EXIT_GATE_FAILURE,
     runBuildReviewContextCommand,
     runCompileGateCommand,
-    runDocImpactGateCommand,
     runRequiredReviewsCheckCommand,
     runCliMainWithHandling,
     validateReviewSkillEvidence,
     getWorkspaceSnapshot,
     buildReviewContext,
-    buildScopedDiff,
     applyReviewerRoutingMetadata,
     computeCodeReviewScopeFingerprint,
     computeReviewContextReuseHash,
     computeReviewReuseCodeScopeFingerprint,
     computeReviewRelevantScopeFingerprint,
-    isNonTestReviewScope,
     resolveReviewContextReuseContractBindings,
     appendTaskEvent,
     createTempRepo,
@@ -104,12 +96,9 @@ export {
     seedReusableReviewEvidence,
     seedTaskQueue,
     writeCompilePassEvidence,
-    writeHandshakeArtifact,
     writePreflight,
     writeReceiptBackedReviewArtifact,
     writeReviewCapabilitiesConfig,
-    writeShellSmokeArtifact,
-    appendPreflightClassifiedEvent,
     runGit
 };
 
@@ -160,54 +149,6 @@ export function buildScopedDiffFixture(
         metadataPath: path.join(reviewsRoot, `${taskId}-${reviewType}-scoped.json`),
         repoRoot
     });
-}
-
-export function runGitBestEffort(repoRoot: string, args: string[]): void {
-    childProcess.spawnSync('git', args, {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
-    });
-}
-
-export function ensureReviewDiffFixture(repoRoot: string, preflightPath: string): void {
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    const changedFiles = Array.isArray(preflight.changed_files)
-        ? preflight.changed_files.map((entry) => String(entry || '').replace(/\\/g, '/').trim()).filter(Boolean)
-        : [];
-    if (changedFiles.length === 0) {
-        return;
-    }
-
-    if (!fs.existsSync(path.join(repoRoot, '.git'))) {
-        runGitBestEffort(repoRoot, ['init']);
-    }
-    runGitBestEffort(repoRoot, ['config', 'user.name', 'Garda Tests']);
-    runGitBestEffort(repoRoot, ['config', 'user.email', 'garda-tests@example.com']);
-    const head = childProcess.spawnSync('git', ['rev-parse', '--verify', 'HEAD'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
-    });
-    if (head.status !== 0) {
-        runGitBestEffort(repoRoot, ['commit', '--allow-empty', '-m', 'baseline']);
-    }
-
-    for (const changedFile of changedFiles) {
-        if (
-            changedFile.startsWith('/')
-            || changedFile.startsWith('../')
-            || changedFile.includes('/../')
-            || changedFile.startsWith(':')
-        ) {
-            continue;
-        }
-        const absolutePath = path.join(repoRoot, ...changedFile.split('/'));
-        fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-        if (!fs.existsSync(absolutePath)) {
-            fs.writeFileSync(absolutePath, `// review reuse fixture for ${changedFile}\n`, 'utf8');
-        }
-    }
 }
 
 function rehashTaskTimelineLines(lines: string[]): void {

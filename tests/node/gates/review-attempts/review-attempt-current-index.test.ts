@@ -42,7 +42,7 @@ function customPreflight(reviewTypeId: string): Record<string, unknown> {
     return { task_id: 'T-1', required_reviews: snapshot.required_reviews, effective_review_snapshot: snapshot };
 }
 
-test('current index uses native rebuilt membership without a full review-directory scan', () => {
+test('a review snapshot is found without scanning the whole review directory', () => {
     const value = fixture();
     try {
         const expected = createReviewAttemptArtifactIndex(value.reviewsRoot, value.taskId)
@@ -62,7 +62,7 @@ test('current index uses native rebuilt membership without a full review-directo
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('native reader hashes snapshots despite stale indexed metadata and still rejects tampering', () => {
+test('a snapshot is checked by its content, not by the size and time in the index', () => {
     const value = fixture();
     try {
         const index = rebuildIndex(value.reviewsRoot);
@@ -97,7 +97,7 @@ test('native reader hashes snapshots despite stale indexed metadata and still re
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('valid self-consistent cache omission preserves the old rejection and vetoes the current fast path', () => {
+test('an index that omits a snapshot keeps refusing it and disables the direct lookup', () => {
     const value = fixture();
     try {
         const index = rebuildIndex(value.reviewsRoot);
@@ -119,7 +119,7 @@ test('valid self-consistent cache omission preserves the old rejection and vetoe
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('duplicate and corrupt derived caches retain native rebuild behavior; only exact marker enables direct reads', () => {
+test('a damaged index is rebuilt, and only the exact marker allows the direct lookup', () => {
     const value = fixture();
     try {
         for (const corrupt of ['duplicate', 'hash'] as const) {
@@ -143,7 +143,7 @@ test('duplicate and corrupt derived caches retain native rebuild behavior; only 
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('current reader keeps custom lane authority and overlapping task interpretation', () => {
+test('a custom lane snapshot is read only with its preflight, and each task reads only its own snapshots', () => {
     const value = fixture();
     try {
         const bytes = JSON.stringify({ task_id: value.taskId, review_type: 'architecture-code' });
@@ -168,7 +168,7 @@ test('current reader keeps custom lane authority and overlapping task interpreta
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('current reader rejects wrong filename, missing/replaced bytes and a same-byte symlink', context => {
+test('a snapshot with a wrong name, missing or changed content or behind a link is refused', context => {
     const value = fixture();
     try {
         const reader = createCurrentReviewAttemptArtifactIndex(value.reviewsRoot, value.taskId)!;
@@ -195,7 +195,7 @@ test('current reader rejects wrong filename, missing/replaced bytes and a same-b
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('active transaction and loaded task-index snapshots require the native membership path', () => {
+test('the direct lookup is not used inside a review transaction or after the index was loaded', () => {
     const value = fixture();
     try {
         withReviewArtifactTransactionLock(value.reviewsRoot, () =>
@@ -212,7 +212,7 @@ test('active transaction and loaded task-index snapshots require the native memb
     } finally { fs.rmSync(value.root, { recursive: true, force: true }); }
 });
 
-test('Windows case-insensitive aliases cannot synthesize exact stored catalog membership', { skip: process.platform !== 'win32' }, () => {
+test('on Windows a name that differs only in case does not count as a stored snapshot', { skip: process.platform !== 'win32' }, () => {
     const value = fixture();
     try {
         const actualName = value.fileName.replace('-code-', '-CODE-');

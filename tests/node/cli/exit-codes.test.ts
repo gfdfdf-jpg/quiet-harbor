@@ -11,9 +11,9 @@ import {
     EXIT_PRECONDITION_FAILURE,
     EXIT_OFFLINE_BLOCKED,
     EXIT_SIGNAL_INTERRUPT,
-    classifyErrorExitCode,
-    exitCodeLabel
+    classifyErrorExitCode
 } from '../../../src/cli/exit-codes';
+import { LockFolderWriteDeniedError } from '../../../src/gate-runtime/timeline/lock-folder-permission';
 
 test('exit code constants are stable', () => {
     assert.equal(EXIT_SUCCESS, 0);
@@ -114,6 +114,10 @@ test('classifies file-lock timeout (max retries) as LOCK_CONTENTION', () => {
     );
 });
 
+test('classifies a missing write permission as PRECONDITION_FAILURE, not as lock contention', () => {
+    assert.equal(classifyErrorExitCode(new LockFolderWriteDeniedError('/project/runtime/.reviews-transaction.lock', 'EPERM')), EXIT_PRECONDITION_FAILURE);
+});
+
 test('classifies missing bundle as PRECONDITION_FAILURE', () => {
     assert.equal(
         classifyErrorExitCode(new Error('Deployed bundle not found: /project/garda-agent-orchestrator')),
@@ -181,21 +185,4 @@ test('classifies null/undefined as GENERAL_FAILURE', () => {
 
 test('classifies non-Error throwable as GENERAL_FAILURE', () => {
     assert.equal(classifyErrorExitCode('plain string error'), EXIT_GENERAL_FAILURE);
-});
-
-test('exitCodeLabel returns human label for known codes', () => {
-    assert.equal(exitCodeLabel(EXIT_SUCCESS), 'SUCCESS');
-    assert.equal(exitCodeLabel(EXIT_GENERAL_FAILURE), 'GENERAL_FAILURE');
-    assert.equal(exitCodeLabel(EXIT_USAGE_ERROR), 'USAGE_ERROR');
-    assert.equal(exitCodeLabel(EXIT_GATE_FAILURE), 'GATE_FAILURE');
-    assert.equal(exitCodeLabel(EXIT_VALIDATION_FAILURE), 'VALIDATION_FAILURE');
-    assert.equal(exitCodeLabel(EXIT_LOCK_CONTENTION), 'LOCK_CONTENTION');
-    assert.equal(exitCodeLabel(EXIT_PRECONDITION_FAILURE), 'PRECONDITION_FAILURE');
-    assert.equal(exitCodeLabel(EXIT_OFFLINE_BLOCKED), 'OFFLINE_BLOCKED');
-    assert.equal(exitCodeLabel(EXIT_SIGNAL_INTERRUPT), 'SIGNAL_INTERRUPT');
-});
-
-test('exitCodeLabel returns generic label for unknown codes', () => {
-    assert.equal(exitCodeLabel(42), 'EXIT_42');
-    assert.equal(exitCodeLabel(99), 'EXIT_99');
 });

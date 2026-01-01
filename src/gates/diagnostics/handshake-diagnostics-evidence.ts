@@ -7,11 +7,7 @@ import {
     normalizePath
 } from '../shared/helpers';
 import { resolveHandshakeArtifactPath } from './handshake-diagnostics-paths';
-import { resolveCompatibilityReviewerSubagentLaunchStatus } from './handshake-diagnostics-provider-evidence';
-import {
-    isAttestedReviewerSubagentExecutionSource,
-    normalizeRoutePath
-} from './handshake-diagnostics-routing';
+import { isAttestedReviewerSubagentExecutionSource } from './handshake-diagnostics-routing';
 import { verifyHandshakeTimelineBinding } from './handshake-diagnostics-timeline';
 import type {
     GetHandshakeEvidenceOptions,
@@ -93,20 +89,9 @@ export function getHandshakeEvidence(repoRoot: string, taskId: string | null, ar
 
     const status = String(artifact.status || '').trim().toUpperCase();
     const outcome = String(artifact.outcome || '').trim().toUpperCase();
-    const artifactProvider = String(artifact.execution_provider || artifact.provider || '').trim() || null;
     const executionProviderSource = String(artifact.execution_provider_source || '').trim().toLowerCase() || null;
-    const routedTo = normalizeRoutePath(artifact.routed_to);
     const runtimeIdentityStatus = String(artifact.runtime_identity_status || '').trim().toLowerCase() || null;
-    const reviewerSubagentLaunchStatus = resolveCompatibilityReviewerSubagentLaunchStatus(
-        repoRoot,
-        resolvedTaskId,
-        String(opts.taskModePath || '').trim(),
-        artifactProvider,
-        routedTo,
-        executionProviderSource,
-        runtimeIdentityStatus,
-        String(artifact.reviewer_subagent_launch_status || '').trim()
-    );
+    const reviewerSubagentLaunchStatus = String(artifact.reviewer_subagent_launch_status || '').trim().toLowerCase() || null;
     if (!isAttestedReviewerSubagentExecutionSource(executionProviderSource)) {
         result.evidence_status = 'EVIDENCE_RUNTIME_SESSION_INVALID';
         result.violations.push(
@@ -130,12 +115,15 @@ export function getHandshakeEvidence(repoRoot: string, taskId: string | null, ar
         result.evidence_status = 'EVIDENCE_RUNTIME_SESSION_INVALID';
         result.violations.push(
             `Handshake diagnostics evidence is not usable because reviewer_subagent_launch_status is '${reviewerSubagentLaunchStatus || 'unknown'}'. ` +
-            'Re-enter task mode through a launchable provider route and rerun handshake-diagnostics.'
+            'Re-enter task mode through a launchable provider route and rerun handshake-diagnostics.' +
+            (reviewerSubagentLaunchStatus ? '' : ' If an older Garda version wrote this evidence, ask the operator to reset the task ' +
+                '(garda gate task-reset), then enter it again.')
         );
         return result;
     }
     if (status === 'PASSED' && outcome === 'PASS') {
         result.evidence_status = 'PASS';
+        if (artifact.can_launch_subagents === true) result.can_launch_subagents = true;
         return result;
     }
 

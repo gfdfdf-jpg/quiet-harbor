@@ -1,4 +1,4 @@
-import type { TrustBoundaryMatrixEntry } from '../../core/trust-boundary-analysis';
+import { normalizeQualityCheckRuleId, type TrustBoundaryMatrixEntry } from '../../core/trust-boundary-analysis';
 import { stringSha256 } from '../shared/helpers';
 
 export const QUALITY_CHECKLIST_ID = 'optional_quality_checks';
@@ -6,6 +6,16 @@ export const QUALITY_CHECKLIST_ID = 'optional_quality_checks';
 export const QUALITY_CHECKLIST_ANSWERS_TEMPLATE_EVENT_SOURCE = 'quality-checklist-answers-template';
 export const QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_EVENT_SOURCE = 'quality-checklist-answers-template-binding';
 export const QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED_EVENT = 'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED';
+
+/**
+ * Garda's record on an answer it kept after only tests changed: the preflight the answer was given for and the
+ * non-test content both preflights share. It stands only while the answer still reads as it did then.
+ */
+export interface QualityChecklistTakenOverAnswer {
+    preflight_sha256: string;
+    non_test_scope_content_sha256: string;
+    answer_sha256: string;
+}
 
 export interface QualityChecklistAnswersTemplateAnswer {
     rule_id: string;
@@ -15,6 +25,7 @@ export interface QualityChecklistAnswersTemplateAnswer {
     actions_taken?: string[];
     actions_required?: string[];
     trust_boundary_matrix?: TrustBoundaryMatrixEntry[];
+    taken_over_from?: QualityChecklistTakenOverAnswer;
 }
 
 export interface QualityChecklistAnswersTemplate {
@@ -67,15 +78,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function normalizeRuleId(value: unknown): string {
-    return String(value || '').trim().toLowerCase();
-}
+export const normalizeRuleId = normalizeQualityCheckRuleId;
 
 const RULE_FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/;
 
 export function normalizeRuleFingerprint(value: unknown): string {
     const fingerprint = typeof value === 'string' ? value.trim().toLowerCase() : '';
     return RULE_FINGERPRINT_PATTERN.test(fingerprint) ? fingerprint : '';
+}
+
+export function normalizeTakenOverAnswer(value: unknown): QualityChecklistTakenOverAnswer | null {
+    if (!isRecord(value)) return null;
+    const record = {
+        preflight_sha256: normalizeRuleFingerprint(value.preflight_sha256),
+        non_test_scope_content_sha256: normalizeRuleFingerprint(value.non_test_scope_content_sha256),
+        answer_sha256: normalizeRuleFingerprint(value.answer_sha256)
+    };
+    return Object.values(record).every(Boolean) ? record : null;
 }
 
 export function normalizeActiveRuleIds(value: unknown): string[] | null {

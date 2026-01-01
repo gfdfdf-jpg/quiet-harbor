@@ -89,12 +89,12 @@ async function runStep(
 ): Promise<UiActionRunnerResult> {
     try {
         return normalizeUiActionRunnerResult(action, await options.actionRunner(action, repoRoot));
-    } catch (error: unknown) {
+    } catch {
         return {
             exit_code: 1,
             signal: null,
             stdout: '',
-            stderr: `Failed to launch command: ${error instanceof Error ? error.message : String(error)}`,
+            stderr: 'Failed to launch command.',
             timed_out: false,
             timeout_ms: normalizeUiActionTimeoutMs(action)
         };

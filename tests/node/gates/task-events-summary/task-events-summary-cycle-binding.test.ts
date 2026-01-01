@@ -207,7 +207,6 @@ describe('gates/task-events-summary', () => {
         it('handles empty events file', () => {
             const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-summary-'));
             const eventsRoot = createTaskEvents(tmpDir, 'T-002', []);
-            // Remove the file and create an empty one
             const filePath = path.join(eventsRoot, 'T-002.jsonl');
             fs.writeFileSync(filePath, '\n', 'utf8');
             const summary = buildTaskEventsSummary({ taskId: 'T-002', eventsRoot });

@@ -55,6 +55,19 @@ export function getLatestPrePreflightCycleAnchor<T extends PrePreflightTimelineE
     return latestTaskMode;
 }
 
+/** A new preflight or compile cannot reopen a closed task entry for restart-review-cycle. */
+export function findClosedReviewCycleBoundary<T extends PrePreflightTimelineEventEntry>(
+    events: readonly T[],
+    lowerBoundExclusive = getLatestPrePreflightCycleAnchor(events)?.sequence ?? Number.NEGATIVE_INFINITY
+): T | null {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        const entry = events[index];
+        if (entry.sequence <= lowerBoundExclusive) break;
+        if (PRE_PREFLIGHT_CYCLE_RESET_BOUNDARY_EVENTS.has(entry.event_type)) return entry;
+    }
+    return null;
+}
+
 export function describePrePreflightCycleAnchor(entry: PrePreflightTimelineEventEntry): string {
     if (entry.event_type === 'TASK_MODE_ENTERED') {
         return `latest TASK_MODE_ENTERED (seq ${entry.sequence})`;

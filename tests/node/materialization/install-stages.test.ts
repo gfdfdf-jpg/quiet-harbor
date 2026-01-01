@@ -377,10 +377,8 @@ describe('install materialization stages', () => {
                 fs.readFileSync(path.join(targetRoot, 'AGENTS.md'), 'utf8'),
                 /garda-agent-orchestrator:managed-start/
             );
-            assert.match(
-                fs.readFileSync(path.join(targetRoot, 'CLAUDE.md'), 'utf8'),
-                /This file is a redirect\./
-            );
+            // CLAUDE.md redirects to the canonical file through Claude's import line.
+            assert.equal(fs.readFileSync(path.join(targetRoot, 'CLAUDE.md'), 'utf8').trimEnd(), '@AGENTS.md');
             assert.ok(fs.existsSync(path.join(
                 targetRoot,
                 '.agents',
@@ -421,6 +419,50 @@ describe('install materialization stages', () => {
             assert.match(content, /This file is a redirect\./);
             assert.match(content, /AGENTS\.md/);
             assert.equal(content.includes('legacy managed content'), false);
+        } finally {
+            fs.rmSync(targetRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves unselected provider and review skill bridges and lists the provider bridges in redirects', () => {
+        const targetRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-install-preserve-bridges-'));
+        const managedFiles = [
+            'GEMINI.md',
+            '.windsurf/rules/rules.md',
+            '.windsurf/agents/orchestrator.md',
+            '.antigravity/agents/orchestrator.md',
+            '.github/agents/reviewer.md'
+        ];
+        const userFile = '.github/agents/db-review.md';
+        try {
+            for (const relativePath of managedFiles) writeLegacyManagedEntrypoint(targetRoot, relativePath);
+            fs.writeFileSync(path.join(targetRoot, userFile), 'user content\n', 'utf8');
+            const filesystem = createFilesystemStage(targetRoot);
+
+            const result = runInstallProviderEntrypointStage({
+                targetRoot,
+                canonicalEntryFile: 'AGENTS.md',
+                redirectEntryFiles: [],
+                providerOrchestratorProfiles: [],
+                githubSkillBridgeProfiles: [],
+                providerMinimalism: false,
+                reviewSkillBridgeHostEntrypoint:
+                    getRequiredReviewSkillBridgeHostEntry().entrypointFile,
+                providerBridgePaths: [],
+                filesystem
+            });
+
+            assert.equal(result.preserved, managedFiles.length);
+            assert.equal(filesystem.metrics.aligned, managedFiles.length);
+            const read = (relativePath: string): string => fs.readFileSync(path.join(targetRoot, relativePath), 'utf8');
+            for (const relativePath of managedFiles) {
+                assert.equal(read(relativePath).includes('legacy managed content'), false, relativePath);
+            }
+            for (const bridgePath of ['.windsurf/agents/orchestrator.md', '.antigravity/agents/orchestrator.md']) {
+                assert.ok(read('GEMINI.md').includes(bridgePath), bridgePath);
+            }
+            assert.match(read('.github/agents/reviewer.md'), /## Skill Bridge Contract/);
+            assert.equal(read(userFile), 'user content\n');
         } finally {
             fs.rmSync(targetRoot, { recursive: true, force: true });
         }

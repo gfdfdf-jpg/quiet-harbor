@@ -56,9 +56,7 @@ export {
     resolveBudgetTier
 } from './output-filters/budget';
 
-/**
- * Apply passthrough ceiling, matching Python _apply_passthrough_ceiling.
- */
+/** Caps unfiltered output (60 tail lines unless configured) and prepends a header that reports the cut. */
 export function applyPassthroughCeiling(
     lines: string[],
     config: Record<string, unknown> | null,
@@ -90,9 +88,6 @@ export function applyPassthroughCeiling(
     return [header, ...capped];
 }
 
-/**
- * Apply a named output filter profile, matching Python apply_output_filter_profile.
- */
 export function applyOutputFilterProfile(
     lines: unknown,
     configPath: string,

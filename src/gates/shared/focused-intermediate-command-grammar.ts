@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { indexTaskTestSelectors } from '../../core/task-test-selectors';
 
 function basenameLower(token: string): string {
     return path.basename(token).toLowerCase();
@@ -52,41 +53,6 @@ export function isSafeFocusedTestPath(token: string): boolean {
         || ((inTestTree || /Tests?\.cs$/u.test(basename)) && /\.cs$/iu.test(basename));
 }
 
-export function getJvmFocusedTestSelector(testPath: string): string | null {
-    const normalized = normalizeCommandPathToken(testPath);
-    const match = normalized.match(/(?:^|\/)src\/test\/(?:java|kotlin)\/(.+)\.(?:java|kt)$/iu);
-    return match?.[1]?.replace(/\//g, '.') || null;
-}
-
-export function getGoFocusedPackageTarget(testPath: string): string | null {
-    const normalized = normalizeCommandPathToken(testPath);
-    if (!/_test\.go$/iu.test(path.posix.basename(normalized))) {
-        return null;
-    }
-    const directory = path.posix.dirname(normalized);
-    return directory === '.' ? '.' : `./${directory}`;
-}
-
-export function getRustFocusedIntegrationTarget(testPath: string): string | null {
-    const normalized = normalizeCommandPathToken(testPath);
-    const match = normalized.match(/(?:^|\/)tests\/([^/]+)\.rs$/iu);
-    return match?.[1] || null;
-}
-
-export function getDotnetFocusedClassTarget(testPath: string): string | null {
-    const normalized = normalizeCommandPathToken(testPath);
-    const basename = path.posix.basename(normalized);
-    return /Tests?\.cs$/u.test(basename) ? basename.replace(/\.cs$/iu, '') : null;
-}
-
-export function getFocusedTestPathsFromCommandTokens(tokens: readonly string[]): string[] {
-    return [...new Set(
-        tokens
-            .map(normalizeCommandPathToken)
-            .filter(isSafeFocusedTestPath)
-    )].sort();
-}
-
 export function getChangedTestPathsTargetedByCommandTokens(
     tokens: readonly string[],
     candidatePaths: readonly string[]
@@ -94,45 +60,8 @@ export function getChangedTestPathsTargetedByCommandTokens(
     const candidates = [...new Set(candidatePaths
         .map(normalizeCommandPathToken)
         .filter(isSafeFocusedTestPath))];
-    const directTargets = new Set(getFocusedTestPathsFromCommandTokens(tokens));
-    const matched = new Set(candidates.filter((candidate) => directTargets.has(candidate)));
-
-    const mavenSelector = tokens.find((token) => /^-Dtest=[A-Za-z_$][A-Za-z0-9_$.]*$/u.test(token))
-        ?.slice('-Dtest='.length);
-    const gradleSelectorIndex = tokens.indexOf('--tests');
-    const gradleSelector = gradleSelectorIndex >= 0 ? tokens[gradleSelectorIndex + 1] : undefined;
-    const jvmSelector = mavenSelector || gradleSelector;
-    if (jvmSelector) {
-        candidates
-            .filter((candidate) => getJvmFocusedTestSelector(candidate) === jvmSelector)
-            .forEach((candidate) => matched.add(candidate));
-    }
-
-    if (isBareToolToken(tokens[0] ?? '', ['go', 'go.exe']) && tokens[1] === 'test') {
-        const packageTarget = tokens[2];
-        candidates
-            .filter((candidate) => getGoFocusedPackageTarget(candidate) === packageTarget)
-            .forEach((candidate) => matched.add(candidate));
-    }
-
-    if (isBareToolToken(tokens[0] ?? '', ['cargo', 'cargo.exe']) && tokens[1] === 'test') {
-        const targetIndex = tokens.indexOf('--test');
-        const integrationTarget = targetIndex >= 0 ? tokens[targetIndex + 1] : undefined;
-        candidates
-            .filter((candidate) => getRustFocusedIntegrationTarget(candidate) === integrationTarget)
-            .forEach((candidate) => matched.add(candidate));
-    }
-
-    if (isBareToolToken(tokens[0] ?? '', ['dotnet', 'dotnet.exe']) && tokens[1] === 'test') {
-        const filterIndex = tokens.indexOf('--filter');
-        const filter = filterIndex >= 0 ? tokens[filterIndex + 1] : undefined;
-        const classTarget = filter?.match(/^FullyQualifiedName~([A-Za-z_][A-Za-z0-9_.+]*)$/u)?.[1];
-        candidates
-            .filter((candidate) => getDotnetFocusedClassTarget(candidate) === classTarget)
-            .forEach((candidate) => matched.add(candidate));
-    }
-
-    return [...matched].sort();
+    const selectors = indexTaskTestSelectors(tokens);
+    return candidates.filter(candidate => selectors.match(candidate)).sort();
 }
 
 function isNodeFoundationFocusedTestCommand(binary: string, args: readonly string[]): boolean {

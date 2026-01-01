@@ -12,20 +12,20 @@ import { handleGate } from '../../../src/cli/commands/gate-command';
 import { captureWalkOutput } from './engine/walk-output';
 import type { SweepInjection } from './engine/walk-sweep';
 
-test('coverage policy-change checkpoints each keep one code and one test review', { timeout: 7200000 }, async () => {
-    const scenarios = WALK_SCENARIOS.filter(scenario => scenario.id.startsWith('coverage-policy-change-'));
-    assert.equal(scenarios.length, 3);
+const coveragePolicyChangeScenarios = WALK_SCENARIOS.filter(scenario => scenario.id.startsWith('coverage-policy-change-'));
+assert.equal(coveragePolicyChangeScenarios.length, 3);
+for (const scenario of coveragePolicyChangeScenarios) {
+test(`coverage policy-change checkpoint ${scenario.id} keeps one code and one test review`, { timeout: 7200000 }, async () => {
     const template = await createWalkTemplate(path.resolve('.'));
     try {
-        for (const scenario of scenarios) {
-            const result = await walkTask(template, scenario);
-            assert.equal(result.outcome, 'done', scenario.id + ': ' + result.detail);
-            assert.deepEqual(result.reviewsByLane, { code: 1, test: 1 }, scenario.id);
-            assert.deepEqual(result.reviews.map(review => review.lane + ':' + review.mode), ['code:FULL', 'test:FULL'], scenario.id);
-            assert.ok(!result.steps.some(step => step.gate === 'completion-gate' && step.exitCode), scenario.id);
-        }
+        const result = await walkTask(template, scenario);
+        assert.equal(result.outcome, 'done', scenario.id + ': ' + result.detail);
+        assert.deepEqual(result.reviewsByLane, { code: 1, test: 1 }, scenario.id);
+        assert.deepEqual(result.reviews.map(review => review.lane + ':' + review.mode), ['code:FULL', 'test:FULL'], scenario.id);
+        assert.ok(!result.steps.some(step => step.gate === 'completion-gate' && step.exitCode), scenario.id);
     } finally { fs.rmSync(template, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+}
 
 async function inspectGate(argv: string[]) {
     const output: string[] = [], previousExitCode = process.exitCode;
@@ -200,7 +200,8 @@ test('an approved code-policy change keeps an already recorded custom review', {
     const template = await createWalkTemplate(path.resolve('.'));
     try {
         const result = await walkTask(template, { ...base, id: 'custom-policy-preserves-review', failures: {}, fix: undefined,
-            injection: { seed: 1785881697, baseline: base.id, step: -1, gate: 'build-review-context', checkpoint: { lane: 'test' },
+            // Contexts may be built together. Results are recorded in the declared lane order.
+            injection: { seed: 1785881697, baseline: base.id, step: -1, gate: 'record-review-result', checkpoint: { lane: 'test' },
                 disturbances: [{ kind: 'change-policy' }] } });
         assert.equal(result.outcome, 'done', result.detail);
         assert.deepEqual(result.sweep?.applied, ['change-policy']);

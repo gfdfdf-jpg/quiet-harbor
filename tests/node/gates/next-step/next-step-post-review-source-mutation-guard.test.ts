@@ -1,3 +1,5 @@
+import { isValidationEnvironmentFailure } from '../../../../src/core/validation-environment-failure';
+import { failedCheckAllowsRepair } from '../../../../src/gates/next-step/next-step-validation-repair';
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -5,12 +7,61 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { buildDomainScopeFingerprints } from '../../../../src/gates/scope/domain-scope-fingerprints';
+import { buildDefaultReviewRemediationModePolicy } from '../../../../src/policy/review-remediation-mode-policy';
+import { followUpDeltaAdvice } from '../../../../src/gates/next-step/next-step-scope-change-after-review';
 import {
+    canTryFollowUpDelta,
     evaluatePostReviewSourceMutationGuard,
     hasAuthenticatedFixNowDisposition,
     resolveAuthenticatedFixNowRemediationState
 } from '../../../../src/gates/next-step/next-step-post-review-source-mutation-guard';
 import type { ReviewArtifactState } from '../../../../src/gates/next-step/next-step-review-artifact-readers';
+
+test('a test name is not an environment failure in mandatory command output', () => {
+    const output = ['✓ retries after ECONNREFUSED', 'expect(received).toBe(expected)'];
+    for (const prefix of ['✓', '✕', '✖', '✗', '✘', '×', '1)', 'FAIL', '●', 'not ok 2 -', '# Subtest:']) {
+        assert.equal(isValidationEnvironmentFailure(false, [prefix + ' retries after ECONNREFUSED', output[1]]), false, prefix);
+    }
+    assert.equal(isValidationEnvironmentFailure(false, ['1) Network', '   retries after ECONNREFUSED:', 'TypeError: bad input']), false);
+    assert.equal(isValidationEnvironmentFailure(false, ["  2| test('retries after ECONNREFUSED', () => {", 'TypeError: bad input']), false);
+    assert.equal(isValidationEnvironmentFailure(false, ['1) Network', '   retries after ECONNREFUSED', '     client: succeeds:', 'TypeError: bad input']), false);
+    assert.equal(isValidationEnvironmentFailure(false, ['1) Network', '   Error: connect ECONNREFUSED']), true);
+    assert.equal(isValidationEnvironmentFailure(false, ['1) Network', '   retries:', 'Error: connect ECONNREFUSED']), true);
+    assert.equal(isValidationEnvironmentFailure(false, [...output, 'Error: connect ECONNREFUSED 127.0.0.1']), true);
+    assert.equal(isValidationEnvironmentFailure(false, ['ENOSPC: no space left on device']), true);
+    assert.equal(isValidationEnvironmentFailure(true, output), true);
+});
+
+test('only an executed failed check of the current classification opens repair after review', () => {
+    const gate = { actor: 'gate', outcome: 'FAIL' };
+    const preflight = 'a'.repeat(64);
+    const details = { exit_code: 1, status: 'FAILED', cycle_binding: { preflight_sha256: preflight } };
+    const failure = { ...gate, event_type: 'FULL_SUITE_VALIDATION_FAILED', details };
+    assert.ok(failedCheckAllowsRepair(failure, preflight));
+    const network = { ...details, violations: ['connect ECONNREFUSED'] };
+    assert.equal(failedCheckAllowsRepair({ ...failure, details: network }, preflight), false);
+    assert.ok(failedCheckAllowsRepair({ ...failure, details: { ...network, failure_chunks: [['AssertionError']] } }, preflight));
+    assert.ok(failedCheckAllowsRepair({ ...failure, details: { ...network, in_scope_failure_detected: true } }, preflight));
+    assert.ok(failedCheckAllowsRepair({ ...gate, event_type: 'COMPILE_GATE_FAILED',
+        details: { exit_code: 1, preflight_hash_sha256: preflight, invocation_executions: [{ exit_code: 2 }] } }, preflight));
+    assert.equal(failedCheckAllowsRepair({ ...gate, event_type: 'COMPILE_GATE_FAILED',
+        details: { exit_code: 1, preflight_hash_sha256: preflight, invocation_executions: [] } }, preflight), false);
+    assert.ok(failedCheckAllowsRepair({ ...gate, event_type: 'INTERMEDIATE_COMMAND_RUN', outcome: 'FAILED',
+        details: { exit_code: 1, command_source: 'validation', command: 'npm test', command_executed: true,
+            preflight_sha256: preflight } }, preflight, new Set(['npm test'])));
+    assert.equal(failedCheckAllowsRepair({ ...gate, event_type: 'INTERMEDIATE_COMMAND_RUN', outcome: 'FAILED',
+        details: { exit_code: 1, command_source: 'validation', command: 'npm test', command_executed: true,
+            preflight_sha256: preflight } }, preflight), false);
+    assert.ok(failedCheckAllowsRepair({ ...failure, details: { ...details, in_scope_failure_detected: true,
+        out_of_scope_failure_detected: true } }, preflight));
+    assert.equal(failedCheckAllowsRepair(failure, 'b'.repeat(64)), false);
+    assert.equal(failedCheckAllowsRepair({ ...failure, actor: 'reviewer' }, preflight), false);
+    for (const condition of [{ exit_code: 0 }, { expected_failure: true }, { timed_out: true }, { cancelled: true },
+        { environment_failure: true }, { authority_refused: true },
+        { command_executed: false }, { out_of_scope_failure_detected: true }]) {
+        assert.equal(failedCheckAllowsRepair({ ...failure, details: { ...details, ...condition } }, preflight), false);
+    }
+});
 
 const tempRoots: string[] = [];
 
@@ -49,6 +100,52 @@ function acceptedDeferredState(action: 'create_follow_up' | 'ignore' = 'create_f
         }
     } as ReviewArtifactState;
 }
+
+test('trial advice uses the full task snapshot and only suggests an open, measurable finding within the lane limit', context => {
+    const state = acceptedDeferredState();
+    state.receiptExists = true;
+    state.reviewType = 'code';
+    const disposition = state.reviewFindingsDisposition!;
+    disposition.base_review_finding_policy = { try_follow_up_delta: true } as NonNullable<typeof disposition.base_review_finding_policy>;
+    disposition.findings = { low: { action: 'create_follow_up', count: 2, ids: ['F-001', 'F-002'] } } as typeof disposition.findings;
+    const policy = buildDefaultReviewRemediationModePolicy();
+    const snapshot = { review_remediation_mode_policy: policy };
+    const file = 'src/app.ts';
+    const preflight = { profile_policy_snapshot: snapshot, changed_files: [file] };
+    const input = { repoRoot: '.', taskId: 'T-example', taskMode: { profile_policy_snapshot: snapshot }, preflight, reviewStates: [state] };
+    const origin = require('../../../../src/gates/review-remediation/review-remediation-origin');
+    const lanes = new Map([['code', { depth: 0 }]]);
+    const entry = { path: file, status: 'text', line_analysis: 'available' };
+    context.mock.method(origin, 'iterateRemediationOriginEvidence', function* () {
+        yield { reviewType: 'code', failed: false, lanes, baseline: {
+            delta_base: { line_evidence_version: 2, entries: [entry] },
+            accepted_findings: ['other.ts', entry.path].map((path, index) => ({
+                id: 'F-00' + (index + 1), severity: 'low', evidence_locations: [path + ':1'], coverage_obligation_ids: []
+            }))
+        } };
+    });
+    assert.match(followUpDeltaAdvice(input), /code F-002.*src\/app\.ts.*try a small fix/u);
+    assert.match(followUpDeltaAdvice({ ...input, taskMode: {} }), /Leave deferred findings/u);
+    assert.match(followUpDeltaAdvice({ ...input, preflight: { ...preflight, changed_files: [] } }), /Leave deferred findings/u);
+    lanes.set('code', { depth: policy.max_consecutive_delta_reviews });
+    assert.match(followUpDeltaAdvice(input), /Leave deferred findings/u);
+    lanes.set('code', { depth: 0 });
+    entry.status = 'unreviewable';
+    assert.match(followUpDeltaAdvice(input), /Leave deferred findings/u);
+    entry.status = 'text';
+    const sibling = { ...state, reviewType: 'test', reviewFindingsFollowUpSatisfied: true };
+    input.reviewStates.push(sibling);
+    lanes.set('test', { depth: policy.max_consecutive_delta_reviews });
+    assert.match(followUpDeltaAdvice(input), /Leave deferred findings/u);
+    lanes.set('test', { depth: 0 });
+    assert.match(followUpDeltaAdvice(input), /try a small fix/u);
+    preflight.changed_files = [entry.path = 'config/settings.json'];
+    assert.match(followUpDeltaAdvice(input), /Leave deferred findings/u);
+    preflight.changed_files = [entry.path = 'src/auth/login.ts'];
+    sibling.reviewType = 'security';
+    lanes.set('security', { depth: 0 });
+    assert.match(followUpDeltaAdvice(input), /Leave deferred findings/u);
+});
 
 function acceptedFixNowState(reviewType = 'test'): ReviewArtifactState {
     return {
@@ -101,6 +198,30 @@ function preflightFor(repoRoot: string, changedFiles = ['src/app.ts']): Record<s
         }
     };
 }
+
+test('only current follow-up findings qualify, regardless of severity, and older obligations stay protected', () => {
+    const repoRoot = makeRepo();
+    const preflight = preflightFor(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, 'src/app.ts'), '// additional edit\n');
+    const state = acceptedDeferredState();
+    state.receiptExists = true;
+    const disposition = state.reviewFindingsDisposition!;
+    disposition.base_review_finding_policy = { try_follow_up_delta: true } as NonNullable<typeof disposition.base_review_finding_policy>;
+    disposition.findings = { high: { action: 'create_follow_up', count: 1, ids: ['F-001'] } } as typeof disposition.findings;
+    assert.equal(canTryFollowUpDelta(state), true);
+    assert.equal(canTryFollowUpDelta({ ...state, previouslyBoundGroupedLane: true }), false);
+    assert.equal(canTryFollowUpDelta({ ...state, reviewFindingsFollowUpSatisfied: true }), false);
+    disposition.findings.high.action = 'ignore';
+    assert.equal(canTryFollowUpDelta(state), false);
+    disposition.findings.high.count = 0;
+    disposition.counts_by_action.create_follow_up = 0;
+    state.retainedPendingFollowUpCount = 1;
+    assert.equal(canTryFollowUpDelta(state), false);
+    assert.equal(evaluatePostReviewSourceMutationGuard({
+        repoRoot, preflight, reviewStates: [state], authorizedImplementationTransition: false,
+        workspaceReadiness: { ready: false, reason: 'older item', currentChangedFiles: ['src/app.ts'] }
+    }).blocked, true);
+});
 
 test('allows docs-only post-review delta while source/test/config remain frozen', () => {
     const repoRoot = makeRepo();
@@ -186,6 +307,24 @@ test('blocks a direct test-domain mutation after an accepted deferred finding', 
     assert.equal(result.blocked, true, result.reason);
     assert.deepEqual(result.mutated_domains, ['test']);
     assert.deepEqual(result.mutated_files, ['tests/app.test.ts']);
+    const planned = {
+        repoRoot, preflight, pendingTestPlan: ['tests/app.test.ts'], authorizedImplementationTransition: false,
+        workspaceReadiness: { ready: false, reason: 'added coverage', currentChangedFiles: ['tests/app.test.ts'] },
+        reviewStates: [acceptedDeferredState()]
+    };
+    assert.equal(evaluatePostReviewSourceMutationGuard(planned).blocked, false);
+    const blocked = (files: string[]) => evaluatePostReviewSourceMutationGuard({
+        ...planned, pendingTestPlan: files, workspaceReadiness: { ...planned.workspaceReadiness, currentChangedFiles: files }
+    }).blocked;
+    assert.equal(evaluatePostReviewSourceMutationGuard({ ...planned, pendingTestPlan: ['tests/other.ts'] }).blocked, true);
+    assert.equal(evaluatePostReviewSourceMutationGuard({ ...planned, reviewStates: [
+        ...planned.reviewStates, rejectedFailedState('test')
+    ] }).blocked, true);
+    fs.writeFileSync(path.join(repoRoot, 'tests/new.test.ts'), 'export const extra = 1;\n');
+    assert.equal(blocked(['tests/app.test.ts', 'tests/new.test.ts']), true);
+    assert.equal(blocked(['tests/app.test.ts', 'src/app.ts']), true);
+    const recorded = { ...acceptedDeferredState(), reviewType: 'test', receiptExists: true };
+    assert.equal(evaluatePostReviewSourceMutationGuard({ ...planned, reviewStates: [recorded] }).blocked, true);
 });
 
 test('blocks a direct config-domain mutation after an accepted deferred finding', () => {

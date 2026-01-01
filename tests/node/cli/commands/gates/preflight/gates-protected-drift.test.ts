@@ -7,6 +7,7 @@ import {
     bindFixtureEffectiveReviewSnapshot,
     writeBudgetOutputFilters
 } from '../../gate-test-helpers';
+import { writeDriftedProtectedManifest } from './protected-manifest-fixture';
 import { createManagedTestTempDirectory } from '../../gate-test-temp-manager';
 import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
 
@@ -19,7 +20,7 @@ import {
     runLoadRulePackCommand,
     runRequiredReviewsCheckCommand
 } from '../../../../../../src/cli/commands/gates';
-import { runCompletionGate } from '../../../../../../src/gates/completion';
+import { formatCompletionGateResult, runCompletionGate } from '../../../../../../src/gates/completion';
 import { buildReviewTreeState } from '../../../../../../src/gates/review/review-tree-state';
 import {
     buildReviewerLaunchBindingSha256
@@ -85,7 +86,7 @@ function resolveReviewerExecutionFixture(
     } as const;
 }
 
-function createTempRepo(): string {
+function createTempRepo(sourceCheckout = false): string {
     const root = createManagedTestTempDirectory('repo-');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
     fs.mkdirSync(path.join(root, 'garda-agent-orchestrator', 'live', 'config'), { recursive: true });
@@ -112,6 +113,11 @@ function createTempRepo(): string {
         JSON.stringify(workflowConfig, null, 2) + '\n',
         'utf8'
     );
+    if (sourceCheckout) {
+        fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+            name: 'garda-agent-orchestrator'
+        }) + '\n', 'utf8');
+    }
     writeProtectedControlPlaneManifest(root);
     return root;
 }
@@ -347,45 +353,6 @@ function getOrchestratorRoot(repoRoot: string): string {
     return path.join(repoRoot, 'garda-agent-orchestrator');
 }
 
-function writeDriftedProtectedManifest(
-    repoRoot: string,
-    changedFiles: string[] = ['garda-agent-orchestrator/live/docs/agent-rules/00-core.md'],
-    options: { isSourceCheckout?: boolean } = {}
-): void {
-    const manifestPath = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'protected-control-plane-manifest.json');
-    const rulesRoot = path.join(getOrchestratorRoot(repoRoot), 'live', 'docs', 'agent-rules');
-    const crypto = require('node:crypto');
-    fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
-    const protectedSnapshot: Record<string, string> = {};
-    for (const ruleFile of fs.readdirSync(rulesRoot).filter((entry) => entry.endsWith('.md')).sort()) {
-        const relativePath = `garda-agent-orchestrator/live/docs/agent-rules/${ruleFile}`;
-        const contents = fs.readFileSync(path.join(rulesRoot, ruleFile), 'utf8');
-        protectedSnapshot[relativePath] = crypto.createHash('sha256').update(contents).digest('hex');
-    }
-    const workflowConfigPath = path.join(getOrchestratorRoot(repoRoot), 'live', 'config', 'workflow-config.json');
-    if (fs.existsSync(workflowConfigPath)) {
-        const contents = fs.readFileSync(workflowConfigPath, 'utf8');
-        protectedSnapshot['garda-agent-orchestrator/live/config/workflow-config.json'] = crypto
-            .createHash('sha256')
-            .update(contents)
-            .digest('hex');
-    }
-    for (const changedFile of changedFiles) {
-        protectedSnapshot[changedFile] = '0'.repeat(64);
-    }
-    fs.writeFileSync(manifestPath, JSON.stringify({
-        schema_version: 1,
-        event_source: 'refresh-protected-control-plane-manifest',
-        timestamp_utc: '2026-04-02T16:59:00.000Z',
-        workspace_root: repoRoot.replace(/\\/g, '/'),
-        orchestrator_root: getOrchestratorRoot(repoRoot).replace(/\\/g, '/'),
-        protected_roots: ['garda-agent-orchestrator/live/docs/agent-rules/'],
-        protected_snapshot: protectedSnapshot,
-        protected_snapshot_sha256: computeProtectedSnapshotDigest(protectedSnapshot),
-        is_source_checkout: options.isSourceCheckout === true
-    }, null, 2), 'utf8');
-}
-
 function writePreflight(
     repoRoot: string,
     taskId: string,
@@ -614,7 +581,6 @@ function writeReceiptBackedReviewArtifact(
     fs.writeFileSync(reviewContextPath, reviewContextText, 'utf8');
     const reviewTreeStateSha256 = resolveReviewTreeStateSha256(reviewContext);
 
-    // Authenticity hardening: write a verifiable receipt.
     const artifactHash = crypto.createHash('sha256').update(content).digest('hex');
     const reviewContextHash = crypto.createHash('sha256').update(reviewContextText).digest('hex');
     const receiptPath = artifactPath.replace(/\.md$/, '-receipt.json');
@@ -647,7 +613,7 @@ function writeReceiptBackedReviewArtifact(
     };
     writeReceipt();
 
-    // Emit mandatory telemetry for authenticity
+    // A receipt counts as authentic only with the matching lifecycle events.
     const orchestratorRoot = path.join(repoRoot, 'garda-agent-orchestrator');
     if (fs.existsSync(path.join(orchestratorRoot, 'runtime', 'task-events', `${taskId}.jsonl`))) {
         const skillId = reviewKey === 'test' ? 'testing-strategy' : 'code-review';
@@ -778,6 +744,8 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
         provider_bridge_exists: providerBridgePath !== null,
         routed_to: routedTo,
         execution_provider_source: 'explicit_provider',
+        reviewer_subagent_launch_status: 'launchable',
+        can_launch_subagents: true,
         runtime_identity_status: 'resolved',
         start_task_router_path: '.agents/workflows/start-task.md',
         start_task_router_exists: true,
@@ -914,14 +882,9 @@ function runShellSmokeForTask(repoRoot: string, taskId: string, provider = 'Code
     );
 }
 
-describe('cli/commands/gates', () => {
+describe('protected file drift', () => {
     it('fails preflight before writing an artifact when protected control-plane scope lacks orchestrator work', () => {
-        const repoRoot = createTempRepo();
-        // This test changes Garda-owned rules: use the source-development contract.
-        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({
-            ...(fs.existsSync(path.join(repoRoot, 'package.json')) ? JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) : {}),
-            name: 'garda-agent-orchestrator'
-        }));
+        const repoRoot = createTempRepo(true);
         const taskId = 'T-901-preflight-protected';
         const protectedFile = 'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md';
         const nonProtectedFile = 'src/app.ts';
@@ -981,12 +944,7 @@ describe('cli/commands/gates', () => {
     });
 
     it('preserves explicit planned scope when protected recovery differs from the dirty workspace', () => {
-        const repoRoot = createTempRepo();
-        // This test changes Garda-owned rules: use the source-development contract.
-        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({
-            ...(fs.existsSync(path.join(repoRoot, 'package.json')) ? JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) : {}),
-            name: 'garda-agent-orchestrator'
-        }));
+        const repoRoot = createTempRepo(true);
         const taskId = 'T-901-explicit-protected-scope';
         const protectedFile = 'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md';
         const nonProtectedFile = 'src/app.ts';
@@ -1194,8 +1152,7 @@ describe('cli/commands/gates', () => {
         seedInitAnswers(repoRoot);
         writeDriftedProtectedManifest(
             repoRoot,
-            ['garda-agent-orchestrator/live/docs/agent-rules/00-core.md'],
-            { isSourceCheckout: true }
+            ['garda-agent-orchestrator/live/docs/agent-rules/00-core.md']
         );
         const manifestPath = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'protected-control-plane-manifest.json');
         const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, any>;
@@ -1264,7 +1221,7 @@ describe('cli/commands/gates', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('fails compile gate when a protected pre-existing dirty file changes outside explicit scope', async () => {
+    it('passes compile gate and names a pre-existing dirty file that changes outside explicit scope', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901dirty-protected';
         const appPath = path.join(repoRoot, 'src', 'app.ts');
@@ -1314,16 +1271,22 @@ describe('cli/commands/gates', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(result.exitCode, EXIT_GATE_FAILURE);
-        assert.equal(result.outputLines[0], 'COMPILE_GATE_FAILED');
-        assert.ok(result.outputLines.some((line) => line.includes('Protected pre-existing workspace edits changed outside task scope')));
-        assert.ok(result.outputLines.some((line) => line.includes('no longer match the task-mode baseline')));
-        assert.ok(result.outputLines.some((line) => line.includes('Clean/stash the local baseline drift or restart task mode')));
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.equal(result.outputLines[0], 'COMPILE_GATE_PASSED');
+        assert.deepEqual(result.outputLines.filter(line => line.startsWith('TellUser: ')),
+            ['TellUser: "src/unrelated.ts" changed again; it does not belong to this task and is left alone.']);
+        assert.ok(result.outputLines.some(line =>
+            /^AgentNote: Only if you changed this file .*--changed-file "src\/app\.ts" --changed-file "src\/unrelated\.ts"/u.test(line)));
+        const repeated = await runCompileGateCommand({
+            repoRoot, taskId, preflightPath, commandsPath, outputFiltersPath, emitMetrics: false
+        });
+        assert.equal(repeated.exitCode, 0, repeated.outputLines.join('\n'));
+        assert.ok(!repeated.outputLines.some(line => line.startsWith('TellUser: ')), 'the same state is named once');
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('fails completion gate when a protected pre-existing dirty file changes after review passed', { concurrency: false }, async () => {
+    it('passes completion gate and names a pre-existing dirty file that changes after review passed', { concurrency: false }, async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903dirty-completion';
         const appPath = path.join(repoRoot, 'src', 'app.ts');
@@ -1402,13 +1365,11 @@ describe('cli/commands/gates', () => {
             preflightPath,
             taskId
         });
-        assert.equal(completionResult.outcome, 'FAIL');
-        assert.ok(completionResult.violations.some((item: string) => item.includes('Protected pre-existing workspace edits changed outside task scope')));
-        assert.equal(completionResult.dirty_workspace_protection_evidence.status, 'DRIFT_DETECTED');
-        assert.equal(
-            completionResult.dirty_workspace_protection_evidence.assessment,
-            'PROTECTED_LOCAL_BASELINE_DRIFT'
-        );
+        assert.equal(completionResult.outcome, 'PASS', completionResult.violations.join('\n'));
+        assert.equal(completionResult.dirty_workspace_protection_evidence.status, 'PASS');
+        assert.deepEqual(Object.keys(completionResult.dirty_workspace_protection_evidence.left_alone_files ?? {}), ['src/unrelated.ts']);
+        assert.match(formatCompletionGateResult(completionResult),
+            /^TellUser: "src\/unrelated\.ts" changed again; it does not belong to this task and is left alone\.$/mu);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1516,8 +1477,7 @@ describe('cli/commands/gates', () => {
         seedInitAnswers(repoRoot);
         writeDriftedProtectedManifest(
             repoRoot,
-            ['garda-agent-orchestrator/live/docs/agent-rules/00-core.md'],
-            { isSourceCheckout: true }
+            ['garda-agent-orchestrator/live/docs/agent-rules/00-core.md']
         );
 
         runEnterTaskMode({
@@ -1655,7 +1615,7 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(loadPostPreflightRulePack(repoRoot, taskId, preflightPath).exitCode, 0);
 
-        writeDriftedProtectedManifest(repoRoot, [generatedFile]);
+        writeDriftedProtectedManifest(repoRoot, [generatedFile], ['dist/']);
 
         const commandsPath = path.join(repoRoot, 'commands-compile-generated-restart.md');
         const outputFiltersPath = writeBudgetOutputFilters(repoRoot);
@@ -1688,12 +1648,7 @@ describe('cli/commands/gates', () => {
     });
 
     it('classify-change restart command keeps explicitly supplied protected files in planned scope', () => {
-        const repoRoot = createTempRepo();
-        // This test changes Garda-owned rules: use the source-development contract.
-        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({
-            ...(fs.existsSync(path.join(repoRoot, 'package.json')) ? JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) : {}),
-            name: 'garda-agent-orchestrator'
-        }));
+        const repoRoot = createTempRepo(true);
         const taskId = 'T-901-merge-planned-scope';
         const protectedFile = 'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md';
         const nonProtectedFile = 'src/app.ts';
@@ -1752,12 +1707,7 @@ describe('cli/commands/gates', () => {
     });
 
     it('classify-change restart command excludes mutable optional task-mode metadata from copy-paste remediation', () => {
-        const repoRoot = createTempRepo();
-        // This test changes Garda-owned rules: use the source-development contract.
-        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({
-            ...(fs.existsSync(path.join(repoRoot, 'package.json')) ? JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) : {}),
-            name: 'garda-agent-orchestrator'
-        }));
+        const repoRoot = createTempRepo(true);
         const taskId = 'T-901-exact-rerun-metadata';
         const protectedFile = 'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md';
         const planPath = path.join(repoRoot, 'runtime-plan.json');
@@ -1770,7 +1720,9 @@ describe('cli/commands/gates', () => {
             task_id: taskId,
             status: 'approved',
             goal: 'Preserve exact rerun metadata',
-            scope_files: [protectedFile],
+            // A plan that names a protected file is refused at entry without orchestrator work, so the plan stays
+            // ordinary and the protected file arrives as unplanned drift that classify-change must refuse.
+            scope_files: ['src/app.ts'],
             risk_level: 'medium',
             steps: [{ id: 'verify', title: 'Verify protected entry remediation' }]
         })), 'utf8');

@@ -2,7 +2,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 
 export interface TaskCommandOptions {
@@ -57,18 +57,124 @@ function observedExecutable(command: string, cwd: string): string | null {
     return null;
 }
 
+function createRunDirectory(requestedRepoRoot: string, outputDir: string): { repoRoot: string; runDir: string } {
+    const repoRoot = fs.realpathSync.native(requestedRepoRoot), output = realProspective(outputDir);
+    if (!fs.statSync(repoRoot).isDirectory() || inside(output, repoRoot)) throw new Error('Output must be outside the measured repository.');
+    fs.mkdirSync(output, { recursive: true });
+    if (inside(fs.realpathSync.native(output), repoRoot)) throw new Error('Output resolves inside repository.');
+    const runDir = fs.mkdtempSync(path.join(output, 'command-' + new Date().toISOString().replace(/[:.]/gu, '-') + '-'));
+    if (inside(fs.realpathSync.native(runDir), repoRoot)) throw new Error('Run directory resolves inside repository.');
+    return { repoRoot, runDir };
+}
+/** Stops the command with its descendants; returns the reason when that did not fully work. */
+function killProcessTree(child: ChildProcess): string | null {
+    let terminationError: string | null = null;
+    try {
+        if (process.platform === 'win32' && child.pid) {
+            const killed = spawnSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/taskkill.exe'),
+                ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000, encoding: 'utf8' });
+            if (killed.error || killed.status !== 0) { terminationError = killed.error?.message ?? String(killed.stderr); child.kill('SIGKILL'); }
+        } else if (child.pid) process.kill(-child.pid, 'SIGKILL');
+    } catch (error) {
+        terminationError = String(error);
+        try { child.kill('SIGKILL'); } catch (fallbackError) { terminationError += '; ' + String(fallbackError); }
+    }
+    return terminationError;
+}
+interface CommandOutcome {
+    code: number | null; signal: NodeJS.Signals | null; spawned: boolean;
+    processError: string | null; spawnErrorCode: string | null; timedOut: boolean; cancelledBySignal: string | null;
+    terminationError: string | null; recordingError: string | null;
+}
+/** Records and echoes the output until the command closes or its termination deadline expires. */
+function superviseCommand(
+    child: ChildProcess, files: { stdout: number; stderr: number }, timeout: number, echo: boolean
+): Promise<CommandOutcome> {
+    return new Promise(resolve => {
+        // Late listeners still update this object after it is resolved and before the caller reads it.
+        const outcome: CommandOutcome = { code: null, signal: null, spawned: false, processError: null, spawnErrorCode: null,
+            timedOut: false, cancelledBySignal: null, terminationError: null, recordingError: null };
+        let settled = false, terminating = false, terminationDeadline: NodeJS.Timeout | undefined;
+        let pendingEcho = 0, closed: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+        const busyOutputs = new Set<Writable>();
+        const finish = (code: number | null, signal: NodeJS.Signals | null, force = false) => {
+            closed = { code, signal };
+            if (pendingEcho && !force) return;
+            if (settled) return;
+            settled = true; clearTimeout(timer); clearTimeout(terminationDeadline);
+            process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', terminate);
+            setImmediate(() => {
+                process.stdout.removeListener('error', recordingFailed); process.stderr.removeListener('error', recordingFailed);
+            });
+            outcome.code = code; outcome.signal = signal;
+            resolve(outcome);
+        };
+        const stop = (signal: 'SIGINT' | 'SIGTERM' | 'timeout' | 'recording-error') => {
+            if (settled || terminating) return;
+            terminating = true;
+            if (signal === 'timeout') outcome.timedOut = true;
+            else if (signal !== 'recording-error') outcome.cancelledBySignal = signal;
+            // Once all child stdio has closed only echo may remain.
+            if (!closed) outcome.terminationError = killProcessTree(child);
+            for (const outputStream of busyOutputs) outputStream.destroy();
+            child.stdout?.resume(); child.stderr?.resume();
+            terminationDeadline = setTimeout(() => {
+                outcome.terminationError = (outcome.terminationError ? outcome.terminationError + '; ' : '') + 'child close not observed after termination';
+                child.stdout?.destroy(); child.stderr?.destroy();
+                finish(child.exitCode, child.signalCode, true);
+            }, 5000);
+        };
+        const interrupt = () => stop('SIGINT'), terminate = () => stop('SIGTERM');
+        process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);
+        const timer = setTimeout(() => stop('timeout'), timeout);
+        const recordingFailed = (error: unknown) => {
+            outcome.recordingError ??= String(error);
+            stop('recording-error');
+        };
+        const recordOutput = (fd: number, inputStream: Readable, outputStream: Writable, bytes: Buffer) => {
+            if (outcome.recordingError) return;
+            try {
+                writeAll(fd, bytes);
+                if (echo && !terminating) {
+                    inputStream.pause(); pendingEcho++; busyOutputs.add(outputStream);
+                    try {
+                        outputStream.write(bytes, error => {
+                            pendingEcho--; busyOutputs.delete(outputStream);
+                            if (error) recordingFailed(error);
+                            if (!terminating) inputStream.resume();
+                            if (closed) finish(closed.code, closed.signal);
+                        });
+                    } catch (error) { pendingEcho--; busyOutputs.delete(outputStream); throw error; }
+                }
+            } catch (error) { recordingFailed(error); }
+        };
+        if (echo) {
+            process.stdout.on('error', recordingFailed); process.stderr.on('error', recordingFailed);
+        }
+        child.on('spawn', () => { outcome.spawned = true; });
+        child.stdout!.on('data', (bytes: Buffer) => recordOutput(files.stdout, child.stdout!, process.stdout, bytes));
+        child.stderr!.on('data', (bytes: Buffer) => recordOutput(files.stderr, child.stderr!, process.stderr, bytes));
+        child.stdout!.on('error', recordingFailed); child.stderr!.on('error', recordingFailed);
+        child.on('error', error => { outcome.processError = error.message; outcome.spawnErrorCode = (error as NodeJS.ErrnoException).code ?? null; });
+        child.on('close', (code, signal) => finish(code, signal));
+    });
+}
+function cpuProfileIssue(profile: string): string | null {
+    try {
+        if (fs.statSync(profile).size > 64 * 1024 * 1024) throw new Error('Profile exceeds parse limit; raw retained');
+        const value = JSON.parse(fs.readFileSync(profile, 'utf8')) as { nodes?: unknown[] };
+        if (!Array.isArray(value.nodes) || !value.nodes.length) throw new Error('Empty CPU profile');
+        return null;
+    } catch (error) { return String(error); }
+}
+
 export async function runTaskCommand(options: TaskCommandOptions) {
     task(options.taskId);
     if (!options.command.length || options.command.some(value => typeof value !== 'string' || value.includes('\0'))
         || !options.command[0]) throw new Error('One executable and literal argv are required.');
     const timeout = options.timeoutMs ?? 3_600_000;
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86_400_000) throw new Error('Invalid timeout.');
-    const repoRoot = fs.realpathSync.native(options.repoRoot), output = realProspective(options.outputDir);
-    if (!fs.statSync(repoRoot).isDirectory() || inside(output, repoRoot)) throw new Error('Output must be outside the measured repository.');
-    fs.mkdirSync(output, { recursive: true });
-    if (inside(fs.realpathSync.native(output), repoRoot)) throw new Error('Output resolves inside repository.');
-    const runDir = fs.mkdtempSync(path.join(output, 'command-' + new Date().toISOString().replace(/[:.]/gu, '-') + '-'));
-    if (inside(fs.realpathSync.native(runDir), repoRoot)) throw new Error('Run directory resolves inside repository.');
+    const { repoRoot, runDir } = createRunDirectory(options.repoRoot, options.outputDir);
     const requested = [...options.command];
     const executable = requested[0], observedPath = observedExecutable(executable, repoRoot);
     const isNode = observedPath === fs.realpathSync.native(process.execPath);
@@ -90,10 +196,7 @@ export async function runTaskCommand(options: TaskCommandOptions) {
         recorder_sha256: sha(fs.readFileSync(__filename)),
         environment_sha256: sha(JSON.stringify(Object.entries(environment).filter(([key]) => /^(NODE_.*|V8_.*|UV_.*|PATH|GARDA_.*)$/iu.test(key)).sort())),
         note: 'Exact command child wall, separate from navigator statistics. CPU profile covers this Node process, not its subprocesses. A started record without result.json is incomplete.' };
-    let child: ReturnType<typeof spawn>;
-    let processError: string | null = null, spawnErrorCode: string | null = null, spawned = false;
-    let timedOut = false, terminationError: string | null = null, cancelledBySignal: string | null = null;
-    let recordingError: string | null = null;
+    let child: ChildProcess;
     let started: number;
     try {
         json(path.join(runDir, 'started.json'), start);
@@ -101,98 +204,19 @@ export async function runTaskCommand(options: TaskCommandOptions) {
         child = spawn(executable, args, { cwd: repoRoot, shell: false, windowsHide: true,
             detached: process.platform !== 'win32', env: environment, stdio: ['inherit', 'pipe', 'pipe'] });
     } catch (error) { fs.closeSync(out); fs.closeSync(err); throw error; }
-    const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
-        let settled = false, terminating = false, terminationDeadline: NodeJS.Timeout | undefined;
-        let pendingEcho = 0, closed: { code: number | null; signal: NodeJS.Signals | null } | null = null;
-        const busyOutputs = new Set<Writable>();
-        const finish = (code: number | null, signal: NodeJS.Signals | null, force = false) => {
-            closed = { code, signal };
-            if (pendingEcho && !force) return;
-            if (settled) return;
-            settled = true; clearTimeout(timer); clearTimeout(terminationDeadline);
-            process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', terminate);
-            setImmediate(() => {
-                process.stdout.removeListener('error', recordingFailed); process.stderr.removeListener('error', recordingFailed);
-            });
-            resolve({ code, signal });
-        };
-        const stop = (signal: 'SIGINT' | 'SIGTERM' | 'timeout' | 'recording-error') => {
-            if (settled || terminating) return;
-            terminating = true;
-            if (signal === 'timeout') timedOut = true;
-            else if (signal !== 'recording-error') cancelledBySignal = signal;
-            try {
-                if (closed) { /* All child stdio has closed; only echo may remain. */ }
-                else if (process.platform === 'win32' && child.pid) {
-                    const killed = spawnSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/taskkill.exe'),
-                        ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000, encoding: 'utf8' });
-                    if (killed.error || killed.status !== 0) { terminationError = killed.error?.message ?? String(killed.stderr); child.kill('SIGKILL'); }
-                } else if (child.pid) process.kill(-child.pid, 'SIGKILL');
-            } catch (error) {
-                terminationError = String(error);
-                try { child.kill('SIGKILL'); } catch (fallbackError) { terminationError += '; ' + String(fallbackError); }
-            }
-            for (const outputStream of busyOutputs) outputStream.destroy();
-            child.stdout?.resume(); child.stderr?.resume();
-            terminationDeadline = setTimeout(() => {
-                terminationError = (terminationError ? terminationError + '; ' : '') + 'child close not observed after termination';
-                child.stdout?.destroy(); child.stderr?.destroy();
-                finish(child.exitCode, child.signalCode, true);
-            }, 5000);
-        };
-        const interrupt = () => stop('SIGINT'), terminate = () => stop('SIGTERM');
-        process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);
-        const timer = setTimeout(() => stop('timeout'), timeout);
-        const recordingFailed = (error: unknown) => {
-            recordingError ??= String(error);
-            stop('recording-error');
-        };
-        const recordOutput = (fd: number, inputStream: Readable, outputStream: Writable, bytes: Buffer) => {
-            if (recordingError) return;
-            try {
-                writeAll(fd, bytes);
-                if (options.echo !== false && !terminating) {
-                    inputStream.pause(); pendingEcho++; busyOutputs.add(outputStream);
-                    try {
-                        outputStream.write(bytes, error => {
-                            pendingEcho--; busyOutputs.delete(outputStream);
-                            if (error) recordingFailed(error);
-                            if (!terminating) inputStream.resume();
-                            if (closed) finish(closed.code, closed.signal);
-                        });
-                    } catch (error) { pendingEcho--; busyOutputs.delete(outputStream); throw error; }
-                }
-            } catch (error) { recordingFailed(error); }
-        };
-        if (options.echo !== false) {
-            process.stdout.on('error', recordingFailed); process.stderr.on('error', recordingFailed);
-        }
-        child.on('spawn', () => { spawned = true; });
-        child.stdout!.on('data', (bytes: Buffer) => recordOutput(out, child.stdout!, process.stdout, bytes));
-        child.stderr!.on('data', (bytes: Buffer) => recordOutput(err, child.stderr!, process.stderr, bytes));
-        child.stdout!.on('error', recordingFailed); child.stderr!.on('error', recordingFailed);
-        child.on('error', error => { processError = error.message; spawnErrorCode = (error as NodeJS.ErrnoException).code ?? null; });
-        child.on('close', (code, signal) => finish(code, signal));
-    });
+    const result = await superviseCommand(child, { stdout: out, stderr: err }, timeout, options.echo !== false);
     const wall = performance.now() - started;
     fs.closeSync(out); fs.closeSync(err);
-    let profileIssue: string | null = null;
-    if (profile) {
-        try {
-            if (fs.statSync(profile).size > 64 * 1024 * 1024) throw new Error('Profile exceeds parse limit; raw retained');
-            const value = JSON.parse(fs.readFileSync(profile, 'utf8')) as { nodes?: unknown[] };
-            if (!Array.isArray(value.nodes) || !value.nodes.length) throw new Error('Empty CPU profile');
-        } catch (error) { profileIssue = String(error); }
-    }
+    const profileIssue = profile ? cpuProfileIssue(profile) : null;
     const record = { ...start, completed_utc: new Date().toISOString(), wall_ms: wall,
-        native_exit_code: spawned ? result.code : null, raw_close_code: result.code, spawn_error_code: spawnErrorCode,
-        signal: result.signal, timed_out: timedOut, cancelled_by_signal: cancelledBySignal, process_error: processError,
-        termination_error: terminationError, recording_error: recordingError, profile_issue: profileIssue,
+        native_exit_code: result.spawned ? result.code : null, raw_close_code: result.code, spawn_error_code: result.spawnErrorCode,
+        signal: result.signal, timed_out: result.timedOut, cancelled_by_signal: result.cancelledBySignal, process_error: result.processError,
+        termination_error: result.terminationError, recording_error: result.recordingError, profile_issue: profileIssue,
         stdout_sha256: fileSha(stdoutFile), stderr_sha256: fileSha(stderrFile) };
     json(path.join(runDir, 'result.json'), record);
-    return { runDir, record, exitCode: cancelledBySignal ? (cancelledBySignal === 'SIGINT' ? 130 : 143)
+    return { runDir, record, exitCode: result.cancelledBySignal ? (result.cancelledBySignal === 'SIGINT' ? 130 : 143)
         : result.code && result.code > 0 ? result.code
-        : timedOut || processError || recordingError || result.signal || profileIssue || result.code === null ? 2 : 0 };
+        : result.timedOut || result.processError || result.recordingError || result.signal || profileIssue || result.code === null ? 2 : 0 };
 }
 
 /** Additive installation: existing next-step recorder and historical logs are never overwritten. */

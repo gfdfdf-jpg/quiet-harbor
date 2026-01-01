@@ -3,91 +3,115 @@ import * as path from 'node:path';
 
 import { getRepoRoot } from '../build';
 import type { ReleaseVersionParityResult } from './types';
-import { getObjectStringValue, readJsonFile, readTextFileTrimmed } from './shared';
+import { getObjectStringValue, readJsonFile, readPackageJsonObject, readTextFileTrimmed } from './shared';
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readVersionFile(versionPath: string, violations: string[]): string | null {
+    if (!fs.existsSync(versionPath)) {
+        violations.push(`Missing VERSION file: ${versionPath}`);
+        return null;
+    }
+    const version = readTextFileTrimmed(versionPath);
+    if (!version) {
+        violations.push(`VERSION file is empty: ${versionPath}`);
+    }
+    return version;
+}
+
+function readPackageJsonVersion(repoRoot: string, violations: string[]): string | null {
+    const pkg = readPackageJsonObject(repoRoot, violations);
+    if (!pkg) {
+        return null;
+    }
+    const version = getObjectStringValue(pkg, 'version');
+    if (!version) {
+        violations.push(`package.json is missing a non-empty version field: ${path.join(repoRoot, 'package.json')}`);
+    }
+    return version;
+}
+
+function readPackageLockRootPackageVersion(
+    lock: Record<string, unknown>,
+    packageLockPath: string,
+    violations: string[]
+): string | null {
+    if (!isJsonObject(lock.packages)) {
+        violations.push(`package-lock.json is missing packages metadata: ${packageLockPath}`);
+        return null;
+    }
+    const rootPackage = lock.packages[''];
+    if (!isJsonObject(rootPackage)) {
+        violations.push(`package-lock.json is missing packages[""] metadata: ${packageLockPath}`);
+        return null;
+    }
+    const version = getObjectStringValue(rootPackage, 'version');
+    if (!version) {
+        violations.push(`package-lock.json packages[""] is missing a non-empty version field: ${packageLockPath}`);
+    }
+    return version;
+}
+
+function readPackageLockVersions(
+    packageLockPath: string,
+    violations: string[]
+): Pick<ReleaseVersionParityResult, 'packageLockVersion' | 'packageLockRootPackageVersion'> {
+    if (!fs.existsSync(packageLockPath)) {
+        violations.push(`Missing package-lock.json: ${packageLockPath}`);
+        return { packageLockVersion: null, packageLockRootPackageVersion: null };
+    }
+    const lock = readJsonFile(packageLockPath);
+    if (!isJsonObject(lock)) {
+        violations.push(`package-lock.json must contain an object: ${packageLockPath}`);
+        return { packageLockVersion: null, packageLockRootPackageVersion: null };
+    }
+    const packageLockVersion = getObjectStringValue(lock, 'version');
+    if (!packageLockVersion) {
+        violations.push(`package-lock.json is missing a non-empty top-level version field: ${packageLockPath}`);
+    }
+    return {
+        packageLockVersion,
+        packageLockRootPackageVersion: readPackageLockRootPackageVersion(lock, packageLockPath, violations)
+    };
+}
+
+function readDeployedLiveVersion(deployedLiveVersionPath: string, violations: string[]): string | null {
+    if (!fs.existsSync(deployedLiveVersionPath)) {
+        return null;
+    }
+    try {
+        const livePayload = readJsonFile(deployedLiveVersionPath);
+        if (!isJsonObject(livePayload)) {
+            violations.push(`garda-agent-orchestrator/live/version.json must contain an object: ${deployedLiveVersionPath}`);
+            return null;
+        }
+        const version = getObjectStringValue(livePayload, 'Version');
+        if (!version) {
+            violations.push(`garda-agent-orchestrator/live/version.json is missing a non-empty Version field: ${deployedLiveVersionPath}`);
+        }
+        return version;
+    } catch (_error) {
+        violations.push(`garda-agent-orchestrator/live/version.json must contain valid JSON: ${deployedLiveVersionPath}`);
+        return null;
+    }
+}
 
 export function validateReleaseVersionParity(repoRoot: string): ReleaseVersionParityResult {
     const normalizedRoot = path.resolve(repoRoot);
     const violations: string[] = [];
 
-    const versionPath = path.join(normalizedRoot, 'VERSION');
-    const packageJsonPath = path.join(normalizedRoot, 'package.json');
-    const packageLockPath = path.join(normalizedRoot, 'package-lock.json');
-    const deployedLiveVersionPath = path.join(normalizedRoot, 'garda-agent-orchestrator', 'live', 'version.json');
-
-    let versionFileValue: string | null = null;
-    let packageJsonVersion: string | null = null;
-    let packageLockVersion: string | null = null;
-    let packageLockRootPackageVersion: string | null = null;
-    let deployedLiveVersion: string | null = null;
-
-    if (!fs.existsSync(versionPath)) {
-        violations.push(`Missing VERSION file: ${versionPath}`);
-    } else {
-        versionFileValue = readTextFileTrimmed(versionPath);
-        if (!versionFileValue) {
-            violations.push(`VERSION file is empty: ${versionPath}`);
-        }
-    }
-
-    if (!fs.existsSync(packageJsonPath)) {
-        violations.push(`Missing package.json: ${packageJsonPath}`);
-    } else {
-        const pkg = readJsonFile(packageJsonPath);
-        if (typeof pkg !== 'object' || pkg === null || Array.isArray(pkg)) {
-            violations.push(`package.json must contain an object: ${packageJsonPath}`);
-        } else {
-            packageJsonVersion = getObjectStringValue(pkg as Record<string, unknown>, 'version');
-            if (!packageJsonVersion) {
-                violations.push(`package.json is missing a non-empty version field: ${packageJsonPath}`);
-            }
-        }
-    }
-
-    if (!fs.existsSync(packageLockPath)) {
-        violations.push(`Missing package-lock.json: ${packageLockPath}`);
-    } else {
-        const lock = readJsonFile(packageLockPath);
-        if (typeof lock !== 'object' || lock === null || Array.isArray(lock)) {
-            violations.push(`package-lock.json must contain an object: ${packageLockPath}`);
-        } else {
-            const lockRecord = lock as Record<string, unknown>;
-            packageLockVersion = getObjectStringValue(lockRecord, 'version');
-            if (!packageLockVersion) {
-                violations.push(`package-lock.json is missing a non-empty top-level version field: ${packageLockPath}`);
-            }
-
-            const packagesValue = lockRecord.packages;
-            if (typeof packagesValue !== 'object' || packagesValue === null || Array.isArray(packagesValue)) {
-                violations.push(`package-lock.json is missing packages metadata: ${packageLockPath}`);
-            } else {
-                const rootPackageValue = (packagesValue as Record<string, unknown>)[''];
-                if (typeof rootPackageValue !== 'object' || rootPackageValue === null || Array.isArray(rootPackageValue)) {
-                    violations.push(`package-lock.json is missing packages[""] metadata: ${packageLockPath}`);
-                } else {
-                    packageLockRootPackageVersion = getObjectStringValue(rootPackageValue as Record<string, unknown>, 'version');
-                    if (!packageLockRootPackageVersion) {
-                        violations.push(`package-lock.json packages[""] is missing a non-empty version field: ${packageLockPath}`);
-                    }
-                }
-            }
-        }
-    }
-
-    if (fs.existsSync(deployedLiveVersionPath)) {
-        try {
-            const livePayload = readJsonFile(deployedLiveVersionPath);
-            if (typeof livePayload !== 'object' || livePayload === null || Array.isArray(livePayload)) {
-                violations.push(`garda-agent-orchestrator/live/version.json must contain an object: ${deployedLiveVersionPath}`);
-            } else {
-                deployedLiveVersion = getObjectStringValue(livePayload as Record<string, unknown>, 'Version');
-                if (!deployedLiveVersion) {
-                    violations.push(`garda-agent-orchestrator/live/version.json is missing a non-empty Version field: ${deployedLiveVersionPath}`);
-                }
-            }
-        } catch (_error) {
-            violations.push(`garda-agent-orchestrator/live/version.json must contain valid JSON: ${deployedLiveVersionPath}`);
-        }
-    }
+    const versionFileValue = readVersionFile(path.join(normalizedRoot, 'VERSION'), violations);
+    const packageJsonVersion = readPackageJsonVersion(normalizedRoot, violations);
+    const { packageLockVersion, packageLockRootPackageVersion } = readPackageLockVersions(
+        path.join(normalizedRoot, 'package-lock.json'),
+        violations
+    );
+    const deployedLiveVersion = readDeployedLiveVersion(
+        path.join(normalizedRoot, 'garda-agent-orchestrator', 'live', 'version.json'),
+        violations
+    );
 
     const comparableVersions = [
         ['VERSION', versionFileValue],

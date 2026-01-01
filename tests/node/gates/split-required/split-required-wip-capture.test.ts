@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { readGitTreeEntriesForPaths } from '../../../../src/core/git-helpers';
+import { buildGitChangeClassificationEvidence, classifyGitChanges } from '../../../../src/core/git-change-classification';
 import { suspendSplitRequiredWipBeforeDecomposition } from '../../../../src/gates/next-step/next-step-split-required-latch';
 import type { SplitRequiredWipManifest } from '../../../../src/gates/split-required/split-required-wip-contracts';
 import {
@@ -291,8 +292,47 @@ function captureDirectories(repoRoot: string): string[] {
 }
 
 describe('split-required WIP capture boundary', () => {
+    for (const target of ['src/new.ts', 'src/App.ts']) {
+        const undone = target === 'src/new.ts';
+        it(`refuses a ${undone ? 'reverted' : 'case-only'} rename for splitting without removing the file`, (context) => {
+            const repoRoot = makeRepo();
+            context.after(() => removeTempRoot(repoRoot));
+            runGit(repoRoot, ['mv', 'src/app.ts', target]);
+            const preflightPath = writePreflight(repoRoot, [target]);
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+            preflight.git_change_classification = buildGitChangeClassificationEvidence(classifyGitChanges(repoRoot));
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight));
+            if (undone) runGit(repoRoot, ['mv', target, 'src/app.ts']);
+            const file = undone ? 'src/app.ts' : target;
+            writeFile(repoRoot, file, 'export const other = true;\n');
+            const result = captureAndSuspendSplitRequiredWip({
+                repoRoot, taskId: TASK_ID, preflightPath, guardKind: 'scope_budget', guardReason: 'capture boundary test'
+            });
+            assert.equal(fs.readFileSync(path.join(repoRoot, file), 'utf8'), 'export const other = true;\n');
+            assert.equal(result.status, 'BLOCKED');
+            assert.match(result.violations.join('\n'), /tracked changes outside current preflight scope: src\/app\.ts/u);
+        });
+    }
+
+    it('captures a classified rename for splitting when only the destination is listed', (context) => {
+        const repoRoot = makeRepo();
+        context.after(() => removeTempRoot(repoRoot));
+        const before = prepareStagedRename(repoRoot, 'true');
+        const preflightPath = writePreflight(repoRoot, [before.destinationPath]);
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+        preflight.git_change_classification = buildGitChangeClassificationEvidence(classifyGitChanges(repoRoot));
+        fs.writeFileSync(preflightPath, JSON.stringify(preflight));
+        const captured = captureAndSuspendSplitRequiredWip({
+            repoRoot, taskId: TASK_ID, preflightPath, guardKind: 'scope_budget', guardReason: 'capture boundary test'
+        });
+        assert.equal(captured.status, 'CAPTURED', captured.violations.join('\n'));
+        assert.deepEqual(captured.tracked_files, before.scope);
+        restoreCapturedWip(repoRoot, captured);
+        assertStagedRenameRestored(repoRoot, before);
+    });
+
     for (const diffRenames of ['true', 'false']) {
-        it(`T-168 captures both staged rename endpoints and restores the exact index with diff.renames=${diffRenames}`, (context) => {
+        it(`captures both staged rename endpoints and restores the exact index with diff.renames=${diffRenames}`, (context) => {
             const repoRoot = makeRepo();
             context.after(() => removeTempRoot(repoRoot));
             const before = prepareStagedRename(repoRoot, diffRenames);
@@ -322,7 +362,7 @@ describe('split-required WIP capture boundary', () => {
             assertStagedRenameRestored(repoRoot, before);
         });
 
-        it(`T-168 rejects a staged rename whose source endpoint is outside scope with diff.renames=${diffRenames}`, (context) => {
+        it(`rejects a staged rename whose source endpoint is outside scope with diff.renames=${diffRenames}`, (context) => {
             const repoRoot = makeRepo();
             context.after(() => removeTempRoot(repoRoot));
             const before = prepareStagedRename(repoRoot, diffRenames);
@@ -337,7 +377,7 @@ describe('split-required WIP capture boundary', () => {
             assert.deepEqual(captureDirectories(repoRoot), []);
         });
 
-        it(`T-168 rolls back a staged rename after a suspension failure with diff.renames=${diffRenames}`, (context) => {
+        it(`rolls back a staged rename after a suspension failure with diff.renames=${diffRenames}`, (context) => {
             const repoRoot = makeRepo();
             context.after(() => removeTempRoot(repoRoot));
             const before = prepareStagedRename(repoRoot, diffRenames);
@@ -369,7 +409,7 @@ describe('split-required WIP capture boundary', () => {
     }
 
     for (const isolatedCommit of [false, true]) {
-        it('preserves partially restored WIP during decomposition' + (isolatedCommit ? ' while rejecting an isolated HEAD advance' : ' at its original HEAD'), (context) => {
+        it('preserves partially restored WIP during decomposition' + (isolatedCommit ? ' while reporting an isolated HEAD advance as stale' : ' at its original HEAD'), (context) => {
             const repoRoot = makeRepo();
             context.after(() => removeTempRoot(repoRoot));
             writeFile(repoRoot, 'src/app.ts', 'export const value = 2;\n');
@@ -400,7 +440,7 @@ describe('split-required WIP capture boundary', () => {
 
             const second = suspendBeforeDecomposition(repoRoot);
 
-            assert.equal(second.status, isolatedCommit ? 'BLOCKED' : 'ALREADY_CAPTURED', second.violations.join('\n'));
+            assert.equal(second.status, isolatedCommit ? 'STALE' : 'ALREADY_CAPTURED', second.violations.join('\n'));
             if (isolatedCommit) {
                 assert.ok(second.violations.some(violation => violation.includes('retained WIP HEAD identity changed')));
             }

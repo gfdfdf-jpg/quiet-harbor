@@ -68,7 +68,7 @@
     "description": "初期化時に workflow 設定へ書き込まれたコンパイル／ビルド／型チェックコマンド。"
   },
   "LastSeededFullSuiteCommand": {
-    "label": "設定済みフルスイートコマンド",
+    "label": "初期設定時に登録したタスクのテストコマンド",
     "description": "初期化時に workflow 設定へ書き込まれたテストコマンド。"
   },
   "reinit": {

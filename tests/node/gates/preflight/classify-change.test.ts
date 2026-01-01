@@ -14,7 +14,13 @@ import {
     matchOrdinaryDocPathPattern,
     normalizeOrdinaryDocPathPatterns
 } from '../../../../src/core/ordinary-doc-paths';
+import { listCodeScopePaths } from '../../../../src/gates/preflight/classify-change-scope-category';
 import { defaultCapabilities, makeConfig } from './classify-change-test-support';
+
+it('names exactly the changed files that need a code review, executable MDX included', () => {
+    assert.deepEqual(listCodeScopePaths(['docs/guide.md', 'docs/page.mdx', 'notes.txt', 'src/app.ts', 'src/page.mdx', 'tests/app.test.ts', 'tools/check.zz'],
+        makeConfig(), ['tools/check.zz']), ['src/app.ts', 'src/page.mdx']);
+});
 
 describe('default feature and test support layouts', () => {
     it('keeps production features and source directories in code review', () => {
@@ -705,23 +711,27 @@ describe('gates/classify-change', () => {
             assert.equal(result.required_reviews.code, false);
         });
 
-        it('keeps security review for sensitive paths under test scope', () => {
-            const result = classifyChange({
-                normalizedFiles: ['tests/security/auth-token.test.ts'],
-                taskIntent: 'Update sensitive auth test coverage',
-                changedLinesTotal: 12,
-                additionsTotal: 8,
-                deletionsTotal: 4,
-                renameCount: 0,
-                detectionSource: 'explicit_changed_files',
-                classificationConfig: makeConfig(),
-                reviewCapabilities: { ...defaultCapabilities, test: true }
-            });
+        it('requires security review for domain-named tests when an explicit security rule matches', () => {
+            for (const projectSecurityRule of [false, true]) {
+                const result = classifyChange({
+                    normalizedFiles: ['tests/security/auth-token.test.ts'],
+                    taskIntent: 'Update sensitive auth test coverage',
+                    changedLinesTotal: 12,
+                    additionsTotal: 8,
+                    deletionsTotal: 4,
+                    renameCount: 0,
+                    detectionSource: 'explicit_changed_files',
+                    classificationConfig: makeConfig(projectSecurityRule
+                        ? { security_trigger_regexes: ['^tests/security/auth-token\\.test\\.ts$'] } : {}),
+                    reviewCapabilities: { ...defaultCapabilities, test: true }
+                });
 
-            assert.equal(result.scope_category, 'test-only');
-            assert.equal(result.triggers.security, true);
-            assert.equal(result.required_reviews.security, true);
-            assert.equal(result.required_reviews.test, true);
+                assert.equal(result.scope_category, 'test-only');
+                assert.equal(result.triggers.security, projectSecurityRule);
+                assert.equal(result.required_reviews.security, projectSecurityRule);
+                assert.equal(result.required_reviews.test, true);
+                assert.equal(result.required_reviews.code, false);
+            }
         });
 
         it('triggers security review from sensitive runtime intent when path names are generic', () => {
@@ -1371,6 +1381,7 @@ describe('gates/classify-change', () => {
                     'tests/node/cli/commands/gates-preflight.test.ts',
                     ...generatedRuntimeFiles
                 ],
+                isSourceCheckout: true,
                 taskIntent: 'Keep generated task events out of review routing',
                 changedLinesTotal: 30,
                 additionsTotal: 25,
@@ -1420,6 +1431,7 @@ describe('gates/classify-change', () => {
                     'tests/node/gates/classify-change.test.ts',
                     'runtime/task-events/T-504-preflight.jsonl'
                 ],
+                isSourceCheckout: true,
                 taskIntent: 'Patch classifier source and tests',
                 changedLinesTotal: 55,
                 additionsTotal: 45,
@@ -1476,7 +1488,7 @@ describe('gates/classify-change', () => {
 
         it('treats root-level agent control-plane files as protected control-plane', () => {
             const result = classifyChange({
-                normalizedFiles: ['AGENTS.md', '.github/agents/orchestrator.md'],
+                normalizedFiles: ['AGENTS.md', '.windsurf/agents/orchestrator.md'],
                 taskIntent: 'Patch agent control plane',
                 changedLinesTotal: 8,
                 additionsTotal: 6,
@@ -1488,7 +1500,7 @@ describe('gates/classify-change', () => {
             });
 
             assert.equal(result.triggers.protected_control_plane_changed, true);
-            assert.deepEqual(result.triggers.changed_protected_files, ['AGENTS.md', '.github/agents/orchestrator.md']);
+            assert.deepEqual(result.triggers.changed_protected_files, ['AGENTS.md', '.windsurf/agents/orchestrator.md']);
         });
 
         it('treats root-level orchestrator source paths as protected only in the self-hosted source checkout', () => {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import * as fs from 'node:fs';
+import fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as net from 'node:net';
@@ -57,6 +57,7 @@ class FakeElement {
     textContent = '';
     value = '';
     hidden = false;
+    disabled = false;
     private readonly buttonCacheBySelector = new Map<string, { html: string; buttons: FakeElement[] }>();
     private html = '';
 
@@ -553,25 +554,43 @@ async function removeBrowserSmokeUserDataDir(userDataDir: string): Promise<void>
         : new Error(`Failed to remove browser smoke user data directory: ${userDataDir}`);
 }
 
-test('local UI server exposes report and lazy task detail endpoints', async () => {
+test('local UI report lists queue rows and loads only the requested task timeline', async t => {
     const repoRoot = makeTempRepo();
     writeRepo(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, 'TASK.md'), '\n| T-101 | TODO | P2 | ui | Another task | agent | 2026-01-01 | balanced | Searchable note |\n');
+    const eventsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events');
+    fs.mkdirSync(eventsRoot, { recursive: true });
+    for (const taskId of ['T-100', 'T-101']) {
+        fs.writeFileSync(path.join(eventsRoot, `${taskId}.jsonl`), JSON.stringify({ task_id: taskId, event_type: 'TASK_CREATED' }) + '\n');
+    }
+    const openedTimelines = new Set<string>();
+    const openSync = fs.openSync;
+    t.mock.method(fs, 'openSync', (filePath: fs.PathLike, ...args: unknown[]) => {
+        if (typeof filePath === 'string' && path.dirname(filePath) === eventsRoot && filePath.endsWith('.jsonl')) {
+            openedTimelines.add(path.basename(filePath));
+        }
+        return Reflect.apply(openSync, fs, [filePath, ...args]);
+    });
     const server = await startLocalUiServer({ repoRoot, port: 0 });
     try {
         assert.match(server.url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
         const reportResponse = await fetch(`${server.url}api/report`);
         assert.equal(reportResponse.status, 200);
         const report = await reportResponse.json() as {
-            tasks_tab: { rows: Array<{ task_id: string; detail: { detail_status: string } }> };
+            tasks_tab: { rows: Array<Record<string, unknown>> };
             workflow_config_tab: { settings: unknown[] };
             instructions_tab: { entries: unknown[] };
             unavailable: unknown[];
         };
-        assert.equal(report.tasks_tab.rows[0].task_id, 'T-100');
-        assert.equal(report.tasks_tab.rows[0].detail.detail_status, 'skipped');
+        assert.deepEqual(report.tasks_tab.rows.map(row => row.task_id), ['T-100', 'T-101']);
+        assert.equal(report.tasks_tab.rows[1].notes, 'Searchable note');
+        assert.deepEqual([...openedTimelines], []);
+        assert.ok(report.tasks_tab.rows.every(row => !('detail' in row) && !('activity_summary' in row)));
         assert.ok(report.workflow_config_tab.settings.length > 0);
         assert.ok(report.instructions_tab.entries.length > 0);
         assert.equal(report.unavailable.length, 0);
+        assert.equal((await fetch(`${server.url}api/settings`)).status, 200);
+        assert.deepEqual([...openedTimelines], []);
 
         const detailResponse = await fetch(`${server.url}api/tasks/T-100/detail`);
         assert.equal(detailResponse.status, 200);
@@ -587,12 +606,19 @@ test('local UI server exposes report and lazy task detail endpoints', async () =
         assert.ok('latest_cycle_events' in detail);
         assert.ok('audit' in detail);
         assert.ok(Array.isArray(detail.artifact_links));
+        assert.deepEqual([...openedTimelines], ['T-100.jsonl']);
+
+        const system = await fetch(`${server.url}api/report/system-state`);
+        assert.equal(system.status, 200);
+        const state = await system.json() as { runtime: { incomplete_timeline: { value: { task_count: number } } } };
+        assert.equal(state.runtime.incomplete_timeline.value.task_count, 2);
+        assert.ok(openedTimelines.has('T-101.jsonl'));
     } finally {
         await cleanupLocalUiTestResources({ repoRoot, server });
     }
 });
 
-test('local UI browser smoke opens checks cycle tab with compact forecast and settings only', async (context) => {
+test('local UI browser smoke opens the checks cycle tab and requests System State on demand', async (context) => {
     const browserPath = findBrowserSmokeExecutable();
     const WebSocketCtor = (globalThis as unknown as { WebSocket?: unknown }).WebSocket;
     if (!browserPath || !WebSocketCtor) {
@@ -603,6 +629,10 @@ test('local UI browser smoke opens checks cycle tab with compact forecast and se
     const repoRoot = makeTempRepo();
     writeRepo(repoRoot);
     const server = await startLocalUiServer({ repoRoot, port: 0, actionsEnabled: true });
+    let systemStateRequests = 0;
+    server.server.on('request', request => {
+        if (request.url === '/api/report/system-state') systemStateRequests += 1;
+    });
     const reservedDebug = await reservePort();
     const debugPort = serverPort(reservedDebug);
     await closeNetServer(reservedDebug);
@@ -658,7 +688,7 @@ test('local UI browser smoke opens checks cycle tab with compact forecast and se
             /Timeout forecast|Прогноз таймаута/u
         );
         assert.match(settingsText, /Compile-gate command|Команда гейта компиляции/u);
-        assert.match(settingsText, /Full-suite command|Команда полной проверки/u);
+        assert.match(settingsText, /Task-test command|Команда тестов задачи/u);
         assert.doesNotMatch(settingsText, /Runtime diagnostics|Диагностика выполнения/u);
         assert.doesNotMatch(settingsText, /No blockers reported|Блокеры не найдены/u);
         assert.doesNotMatch(settingsText, /Timeout attempts|Попытки при таймауте/u);
@@ -668,6 +698,14 @@ test('local UI browser smoke opens checks cycle tab with compact forecast and se
             /data-setting-id="full-suite-command"/u
         );
         assert.doesNotMatch(settingsHtml, /data-validation-action-id=/u);
+        await cdp.send('Runtime.evaluate', {
+            expression: 'document.querySelector(\'nav button[data-tab="actions-tab"]\').click()'
+        });
+        await waitForCdpText(cdp, 'document.getElementById("actions-tab").innerText', /Check system state|Проверить состояние системы/u);
+        assert.equal(systemStateRequests, 0);
+        await cdp.send('Runtime.evaluate', { expression: 'document.getElementById("system-state-check").click()' });
+        await waitForCdpText(cdp, 'document.querySelector(".system-health-summary")?.innerText || ""', /System state|Состояние системы/u);
+        assert.equal(systemStateRequests, 1);
     } finally {
         await closeBrowserSmokeCdp(cdp);
         await terminateBrowserSmokeProcess(browser);
@@ -741,7 +779,7 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
                     compile_command: 'npm run build',
                     full_suite_enabled: true,
                     full_suite_command: 'npm test',
-                    full_suite_timeout_forecast_label: 'Recommended full-suite command timeout: 476s (target sample 5 recent run(s); eligible 5 run(s) avg 343.2s; max 396.3s; safety margin over max +79.7s = 20% but at least 30s).',
+                    full_suite_timeout_forecast_label: 'Recommended task test command timeout: 476s (target sample 5 recent run(s); eligible 5 run(s) avg 343.2s; max 396.3s; safety margin over max +79.7s = 20% but at least 30s).',
                     full_suite_timeout_blocker: true,
                     full_suite_timeout_retry_count: 1,
                     full_suite_timeout_attempts_count: 2,
@@ -959,13 +997,13 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
                     configured_timeout_seconds: 600,
                     warning: null
                 },
-                timeout_forecast_label: 'Recommended full-suite command timeout: 476s (target sample 5 recent run(s); eligible 5 run(s) avg 343.2s; max 396.3s; safety margin over max +79.7s = 20% but at least 30s).'
+                timeout_forecast_label: 'Recommended task test command timeout: 476s (target sample 5 recent run(s); eligible 5 run(s) avg 343.2s; max 396.3s; safety margin over max +79.7s = 20% but at least 30s).'
             },
             audit: {
                 status: 'BLOCKED',
                 blockers: [
                     {
-                        gate: 'post-done-drift',
+                        gate: 'review-coverage',
                         reason: 'blocked item'
                     }
                 ],
@@ -1287,6 +1325,11 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         };
         let delayNextReportFetch = true;
         let reportFetchCount = 0;
+        let systemStateFetchCount = 0;
+        const systemStateTimers = new Map<number, () => void>();
+        let nextTimerId = 0;
+        let finishSystemStateRequest: (ok: boolean) => void = () => assert.fail('No System State request is pending');
+        const detailRequests: string[] = [];
         vm.runInNewContext(extractDashboardScript(html), {
             document: fakeDocument,
             window: {
@@ -1321,7 +1364,18 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
             },
             setInterval: () => 1,
             clearInterval: () => undefined,
+            setTimeout: (callback: () => void) => {
+                systemStateTimers.set(++nextTimerId, callback);
+                return nextTimerId;
+            },
+            clearTimeout: (id: number) => systemStateTimers.delete(id),
             fetch: async (url: string, options?: { method?: string; body?: string }) => {
+                if (url.endsWith('/detail')) detailRequests.push(url);
+                if (url === '/api/report/system-state') {
+                    systemStateFetchCount += 1;
+                    const ok = await new Promise<boolean>(resolve => { finishSystemStateRequest = resolve; });
+                    return { ok, status: ok ? 200 : 503, json: async () => report.system_state };
+                }
                 if (sessionFetchFails && (url === '/api/session' || url === '/api/session/activity' || url === '/api/session/shutdown')) {
                     throw new Error('session unavailable');
                 }
@@ -1568,7 +1622,7 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         assert.match(fakeDocument.elements['settings-editor'].innerHTML, /id="setting-input-workflow-full-suite-timeout-warning-continuation"/u);
         assert.match(fakeDocument.elements['settings-editor'].innerHTML, /full-suite-green-summary-max-lines/u);
         assert.match(fakeDocument.elements['settings-editor'].innerHTML, /full_suite_validation\.green_summary_max_lines/u);
-        assert.match(fakeDocument.elements['settings-editor'].innerHTML, /Recommended full-suite command timeout/u);
+        assert.match(fakeDocument.elements['settings-editor'].innerHTML, /Recommended task test command timeout/u);
         assert.match(fakeDocument.elements['settings-editor'].innerHTML, /Timeout blocks task/u);
         assert.match(fakeDocument.elements['settings-editor'].innerHTML, /Warning-only timeout continuation/u);
         assert.doesNotMatch(fakeDocument.elements['settings-editor'].innerHTML, /Timeout attempts/u);
@@ -1669,6 +1723,63 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         assert.equal(fakeDocument.elements['garda-switch-panel'].innerHTML, '');
         assert.doesNotMatch(fakeDocument.elements['garda-switch-panel'].innerHTML, /data-action-id="garda-on"/u);
         assert.doesNotMatch(fakeDocument.elements['garda-switch-panel'].innerHTML, /data-action-id="garda-off"/u);
+        assert.equal(systemStateFetchCount, 0);
+        const systemStateButton = fakeDocument.querySelectorAll('nav button[data-tab]').find(button => button.dataset.tab === 'actions-tab');
+        assert.ok(systemStateButton);
+        await systemStateButton.dispatch('click');
+        await flushPromises();
+        assert.equal(systemStateFetchCount, 0, 'opening the tab must not request the scan');
+        assert.match(html, /id="system-state-check"[^>]*>Check system state</u);
+        assert.match(html, /This check reads all tasks and can take a while\./u);
+        const assertSwitchAndDiagnosticsWithoutScanResult = (): void => {
+            const panelHtml = fakeDocument.getElementById('system-state-panel').innerHTML;
+            assert.match(panelHtml, /system-garda-switch/u);
+            assert.match(panelHtml, /Garda switch/u);
+            assert.match(panelHtml, /data-action-id="status"/u);
+            assert.match(panelHtml, /data-action-id="doctor"/u);
+            assert.match(panelHtml, /data-action-id="status-why-blocked"/u);
+            assert.doesNotMatch(panelHtml, /system-health-summary/u);
+            assert.doesNotMatch(panelHtml, /system-signal-grid/u);
+            assert.doesNotMatch(panelHtml, /system-config-files/u);
+        };
+        assertSwitchAndDiagnosticsWithoutScanResult();
+
+        const checkButton = fakeDocument.getElementById('system-state-check');
+        const stage = fakeDocument.getElementById('system-state-stage');
+        const error = fakeDocument.getElementById('system-state-error');
+        const failedCheck = checkButton.dispatch('click');
+        assert.equal(systemStateFetchCount, 1);
+        assert.equal(checkButton.disabled, true);
+        assert.equal(stage.hidden, false);
+        assert.equal(stage.textContent, 'Collecting information…');
+        await checkButton.dispatch('click');
+        assert.equal(systemStateFetchCount, 1, 'a pending check must exclude duplicate requests');
+        assert.equal(systemStateTimers.size, 1);
+        for (const advanceStage of systemStateTimers.values()) advanceStage();
+        assert.equal(stage.textContent, 'Checking system integrity…');
+        finishSystemStateRequest(false);
+        await failedCheck;
+        assert.equal(stage.hidden, true);
+        assert.equal(error.hidden, false);
+        assert.equal(checkButton.disabled, false);
+        assert.equal(checkButton.textContent, 'Retry');
+        assert.equal(systemStateTimers.size, 0);
+        assertSwitchAndDiagnosticsWithoutScanResult();
+
+        const retry = checkButton.dispatch('click');
+        assert.equal(systemStateFetchCount, 2);
+        assert.equal(error.hidden, true);
+        assert.equal(stage.textContent, 'Collecting information…');
+        finishSystemStateRequest(true);
+        await retry;
+        assert.equal(stage.hidden, true);
+        assert.equal(checkButton.disabled, false);
+        assert.equal(checkButton.textContent, 'Check system state');
+        assert.equal(systemStateTimers.size, 0);
+        await workflowButton.dispatch('click');
+        await systemStateButton.dispatch('click');
+        await flushPromises();
+        assert.equal(systemStateFetchCount, 2, 'reopening the tab must reuse the completed result');
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /System state/u);
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /Garda switch/u);
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /Switch action is hidden/u);
@@ -1685,7 +1796,7 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /Task queue readiness/u);
         assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /TASK\.md/u);
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /Protected controls/u);
-        assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /Recommended full-suite command timeout/u);
+        assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /Recommended task test command timeout/u);
         assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /Timeout blocks task/u);
         assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /Timeout retry count/u);
         assert.doesNotMatch(fakeDocument.elements['system-state-panel'].innerHTML, /Timeout attempts/u);
@@ -1776,21 +1887,23 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         assert.match(fakeDocument.elements['memory-file-content'].innerHTML, /template\/docs\/prompts\/project-memory-optimization\.md/u);
 
         const taskButton = tasksNode.querySelectorAll('button[data-task-id]')[0];
+        assert.deepEqual(detailRequests, []);
         await taskButton.dispatch('click');
         await flushPromises();
+        assert.deepEqual(detailRequests, ['/api/tasks/T-100/detail']);
         assert.doesNotMatch(fakeDocument.elements['settings-editor'].innerHTML, /Gate Timeline/u);
-        assert.doesNotMatch(fakeDocument.elements['settings-editor'].innerHTML, /Full-suite state/u);
-        assert.doesNotMatch(fakeDocument.elements['settings-editor'].innerHTML, /Full-suite validation/u);
+        assert.doesNotMatch(fakeDocument.elements['settings-editor'].innerHTML, /Task-test state/u);
+        assert.doesNotMatch(fakeDocument.elements['settings-editor'].innerHTML, /Task-test validation/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Gate Timeline/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Runtime diagnostics/u);
-        assert.match(fakeDocument.elements.detail.innerHTML, /Full-suite validation/u);
+        assert.match(fakeDocument.elements.detail.innerHTML, /Task-test validation/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Required rework \(1\)/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Move quality evidence into task detail\./u);
         assert.match(fakeDocument.elements.detail.innerHTML, /artifact_evidence_binding/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /2m 3\.5s/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Average duration/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /5m 43\.2s/u);
-        assert.match(fakeDocument.elements.detail.innerHTML, /Recommended full-suite command timeout/u);
+        assert.match(fakeDocument.elements.detail.innerHTML, /Recommended task test command timeout/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Recommended timeout/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /7m 56s/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Timeout blocks task/u);
@@ -1826,7 +1939,7 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
             configured_timeout_seconds: 600,
             warning: null
         });
-        detail.full_suite_validation.timeout_forecast_label = 'Recommended full-suite command timeout: 600s (no recent matching full-suite duration history; using configured timeout).';
+        detail.full_suite_validation.timeout_forecast_label = 'Recommended task test command timeout: 600s (no recent matching task test duration history; using configured timeout).';
         await taskButton.dispatch('click');
         await flushPromises();
         assert.match(fakeDocument.elements.detail.innerHTML, /Configured timeout<\/th><td>10m<\/td>/u);
@@ -1837,7 +1950,7 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         assert.match(fakeDocument.elements.detail.innerHTML, /Forecast exclusion reasons<\/th><td>timed-out runs=1, retry-contaminated runs=1<\/td>/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /runtime\/reviews\/T-100-full-suite-validation\.json/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /runtime\/reviews\/T-100-quality-checklist\.json/u);
-        assert.match(fakeDocument.elements.detail.innerHTML, /post-done-drift: blocked item/u);
+        assert.match(fakeDocument.elements.detail.innerHTML, /review-coverage: blocked item/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /non-test=2/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /current-scope non-test=1/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /fresh non-test=1/u);
@@ -1887,12 +2000,12 @@ test('local UI dashboard client filters tabs and renders lazy details', async ()
         await fakeDocument.elements['language-select'].dispatch('change');
         assert.deepEqual(storedLanguageCalls.at(-1), ['garda.ui.language', 'ru']);
         assert.match(fakeDocument.elements.detail.innerHTML, /События/u);
-        assert.match(fakeDocument.elements.detail.innerHTML, /Статус полной проверки/u);
+        assert.match(fakeDocument.elements.detail.innerHTML, /Статус тестов задачи/u);
         assert.match(fakeDocument.elements.detail.innerHTML, /Закрыть без выполнения/u);
         assert.doesNotMatch(fakeDocument.elements.detail.innerHTML, /Отбросить|отброш/u);
-        assert.match(fakeDocument.elements.detail.innerHTML, /Рекомендуемый таймаут полной проверки/u);
-        assert.match(fakeDocument.elements.detail.innerHTML, /нет недавней истории длительности полной проверки/u);
-        assert.doesNotMatch(fakeDocument.elements.detail.innerHTML, /Recommended full-suite command timeout/u);
+        assert.match(fakeDocument.elements.detail.innerHTML, /Рекомендуемый таймаут команды тестов задачи/u);
+        assert.match(fakeDocument.elements.detail.innerHTML, /\(нет подходящих недавних данных о длительности тестов задачи/u);
+        assert.doesNotMatch(fakeDocument.elements.detail.innerHTML, /Recommended task test command timeout/u);
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /Защищённые режимы/u);
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /Статус/u);
         assert.match(fakeDocument.elements['system-state-panel'].innerHTML, /Диагностика/u);

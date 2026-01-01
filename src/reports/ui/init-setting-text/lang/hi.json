@@ -68,7 +68,7 @@
     "description": "Initialization के दौरान workflow config में बीजित compile, build या type-check कमांड।"
   },
   "LastSeededFullSuiteCommand": {
-    "label": "बीजित full-suite कमांड",
+    "label": "आरंभ में सेट की गई कार्य के परीक्षण की कमांड",
     "description": "Initialization के दौरान workflow config में बीजित परीक्षण कमांड।"
   },
   "reinit": {

@@ -54,6 +54,8 @@ export interface ReportTaskQueueRow {
     notes: string;
 }
 
+export type ReportTaskListRow = Omit<ReportTaskQueueRow, 'updated' | 'profile'>;
+
 export interface ReportTaskActivitySummary {
     lifecycle_event_count: number;
     first_lifecycle_event_utc: string | null;
@@ -131,7 +133,7 @@ export interface ReportTaskDetail {
     task_id: string;
     detail_status: 'loaded' | 'skipped';
     progress: {
-        state: 'active' | 'blocked' | 'stale' | 'unknown' | 'incomplete' | 'completed' | 'unavailable';
+        state: 'active' | 'waiting' | 'blocked' | 'stale' | 'unknown' | 'incomplete' | 'completed' | 'unavailable';
         navigator_status: NextStepResult['status'] | null;
         completed_stages: Array<{ gate: string; timestamp_utc: string | null }>;
         current_stage: string | null;
@@ -638,7 +640,7 @@ export interface ReportSystemState {
     signals: ReportSystemStateSignal[];
 }
 
-export interface ReportDataContract {
+export interface ReportDataContract<TaskRow extends ReportTaskListRow = ReportTaskRow> {
     schema_version: typeof REPORT_DATA_CONTRACT_SCHEMA_VERSION;
     generated_at_utc: string;
     repo_root: string;
@@ -646,7 +648,7 @@ export interface ReportDataContract {
     tasks_tab: {
         source_path: string;
         parser: 'canonical_active_queue_9_columns';
-        rows: ReportTaskRow[];
+        rows: TaskRow[];
     };
     workflow_config_tab: ReportWorkflowConfigTab;
     quality_gate_tab: ReportQualityGateTab;

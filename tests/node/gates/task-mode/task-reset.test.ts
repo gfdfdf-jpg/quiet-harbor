@@ -3,9 +3,19 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { loadIndex, resolveIndexPath } from '../../../../src/gate-runtime/reviews-index';
 import { createHash } from 'node:crypto';
 
-import { buildDefaultWorkflowConfig } from '../../../../src/core/workflow-config';
+import {
+    buildDefaultWorkflowConfig,
+    getWorkflowConfigPath,
+    mergeWorkflowConfigWithTemplate,
+    type WorkflowConfigData
+} from '../../../../src/core/workflow-config';
+import { captureWorkflowConfigMigration, recordWorkflowConfigMigration } from '../../../../src/core/workflow-config-migration';
+import { authenticateWorkflowMigration } from '../../../../src/core/auth/local-commit-availability';
+import { resolveTaskResetAvailability } from '../../../../src/core/task-reset-availability';
+import { resolveTaskQueueTransactionLockPath } from '../../../../src/core/task-queue/task-queue-repository';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 import { handleTaskReset } from '../../../../src/cli/commands/gate-task-handlers';
 import { EXIT_GENERAL_FAILURE, EXIT_USAGE_ERROR } from '../../../../src/cli/exit-codes';
@@ -15,10 +25,6 @@ import {
     resolveTaskResetScope,
     runTaskResetCommand
 } from '../../../../src/cli/commands/gate-flows/task/task-reset-flow';
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function makeTmpDir(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'garda-task-reset-test-'));
@@ -82,7 +88,6 @@ function buildFakeRepo(options: FakeRepoOptions = {}): {
     ].join('\n') + '\n';
     fs.writeFileSync(path.join(repoRoot, 'TASK.md'), taskMdContent, 'utf8');
 
-    // Orchestrator directory structure
     const bundleDir = path.join(repoRoot, 'garda-agent-orchestrator');
     const eventsRoot = path.join(bundleDir, 'runtime', 'task-events');
     const reviewsRoot = path.join(bundleDir, 'runtime', 'reviews');
@@ -189,10 +194,6 @@ function buildFakeRepo(options: FakeRepoOptions = {}): {
     return { repoRoot, eventsRoot, reviewsRoot, taskId };
 }
 
-// ---------------------------------------------------------------------------
-// resolveTaskResetScope
-// ---------------------------------------------------------------------------
-
 describe('resolveTaskResetScope', () => {
     it('returns empty scope when no artifacts exist', () => {
         const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo();
@@ -282,10 +283,6 @@ describe('resolveTaskResetScope', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — input validation
-// ---------------------------------------------------------------------------
-
 describe('runTaskResetCommand — validation', () => {
     it('throws for empty task ID', () => {
         assert.throws(
@@ -338,9 +335,61 @@ describe('runTaskResetCommand — validation', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — ALREADY_RESET
-// ---------------------------------------------------------------------------
+describe('runTaskResetCommand — TASK.md the status writer cannot update', () => {
+    function assertResetRefused(queueLines: (taskId: string) => string[], reason: RegExp): void {
+        const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({
+            hasEventsFile: true, hasAggregateLines: true, hasReviewArtifact: true, hasReviewTempDir: true
+        });
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const taskMd = queueLines(taskId).join('\n') + '\n';
+        fs.writeFileSync(taskPath, taskMd, 'utf8');
+        const kept = [
+            path.join(eventsRoot, `${taskId}.jsonl`),
+            path.join(eventsRoot, 'all-tasks.jsonl'),
+            path.join(reviewsRoot, `${taskId}-preflight.json`),
+            path.join(repoRoot, '.review-temp', taskId, 'context.md')
+        ];
+        const before = kept.map((filePath) => fs.readFileSync(filePath, 'utf8'));
+        try {
+            for (const mode of [{ reopen: true }, { discard: true }]) {
+                assert.throws(
+                    () => runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, confirm: true, ...mode }),
+                    reason
+                );
+            }
+            assert.deepEqual(kept.map((filePath) => fs.readFileSync(filePath, 'utf8')), before);
+            assert.equal(fs.readFileSync(taskPath, 'utf8'), taskMd);
+            assert.equal(fs.existsSync(path.join(reviewsRoot, `${taskId}-reset-report.json`)), false);
+        } finally {
+            cleanup(repoRoot);
+        }
+    }
+
+    const separator = '| --- | --- | --- | --- | --- | --- | --- | --- | --- |';
+    const header = '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |';
+    const row = (taskId: string): string => `| ${taskId} | IN_PROGRESS | P1 | code | Test task | agent | - | balanced | - |`;
+
+    it('refuses and deletes nothing when the Active Queue header is damaged', () => {
+        assertResetRefused(
+            (taskId) => ['## Active Queue', '', header.replace('| ID |', '| Task |'), separator, row(taskId)],
+            /has a row in TASK\.md, but the Active Queue table cannot be read.*ID and Status/
+        );
+    });
+
+    it('refuses and deletes nothing when the task has duplicate rows', () => {
+        assertResetRefused(
+            (taskId) => ['## Active Queue', '', header, separator, row(taskId), row(taskId)],
+            /TASK\.md has 2 rows for T-001 \(lines 5, 6\).*[Nn]othing was changed/
+        );
+    });
+
+    it('names the malformed row of a readable queue', () => {
+        assertResetRefused(
+            (taskId) => ['## Active Queue', '', header, separator, `| ${taskId} | IN_PROGRESS | P1 |`],
+            /TASK\.md line 5 has 3 cells instead of 9/
+        );
+    });
+});
 
 describe('runTaskResetCommand — ALREADY_RESET', () => {
     it('returns ALREADY_RESET when task is DONE with no artifacts', () => {
@@ -382,10 +431,6 @@ describe('runTaskResetCommand — ALREADY_RESET', () => {
         }
     });
 });
-
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — target status and confirmation guards
-// ---------------------------------------------------------------------------
 
 describe('runTaskResetCommand — CONFIRMATION_REQUIRED', () => {
     it('returns TARGET_STATUS_REQUIRED when --confirm is ambiguous', () => {
@@ -455,10 +500,6 @@ describe('runTaskResetCommand — CONFIRMATION_REQUIRED', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — DRY_RUN
-// ---------------------------------------------------------------------------
-
 describe('runTaskResetCommand — DRY_RUN', () => {
     it('returns DRY_RUN with artifact list and does not delete files', () => {
         const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({
@@ -476,7 +517,6 @@ describe('runTaskResetCommand — DRY_RUN', () => {
             assert.ok(result.outputLines.some((l) => l.includes('TargetStatus: TODO')));
             assert.ok(result.artifacts.length > 0);
             assert.ok(result.aggregateLinesRemoved > 0);
-            // No files deleted
             assert.ok(fs.existsSync(eventsFile), 'events file should NOT be deleted in dry-run mode');
         } finally {
             cleanup(repoRoot);
@@ -494,10 +534,6 @@ describe('runTaskResetCommand — DRY_RUN', () => {
         }
     });
 });
-
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — TASK_RESET_DISABLED
-// ---------------------------------------------------------------------------
 
 describe('runTaskResetCommand — TASK_RESET_DISABLED', () => {
     it('blocks confirmed reset mutations when workflow config disables task reset', () => {
@@ -519,6 +555,7 @@ describe('runTaskResetCommand — TASK_RESET_DISABLED', () => {
             assert.equal(result.artifacts.length, 0);
             assert.equal(result.aggregateLinesRemoved, 0);
             assert.ok(result.outputLines.some((l) => l.includes('TaskResetEnabled: false')));
+            assert.match(result.outputLines.join('\n'), /fresh operator approval.*--one-action/u);
             assert.ok(!result.outputLines.some((l) => l.includes('ArtifactsFound:')));
             assert.ok(result.outputLines.some((l) => l.includes('--task-reset-enabled true')));
             assert.ok(fs.existsSync(eventsFile), 'events file should remain');
@@ -761,11 +798,273 @@ describe('runTaskResetCommand — TASK_RESET_DISABLED', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — RESET_COMPLETE
-// ---------------------------------------------------------------------------
+function sha256(text: string): string {
+    return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function setTaskResetEnabled(bundleRoot: string, enabled: boolean): void {
+    captureConsole(() => handleWorkflow([
+        'set',
+        '--bundle-root', bundleRoot,
+        '--task-reset-enabled', String(enabled),
+        '--operator-confirmed', 'yes',
+        '--operator-confirmed-at-utc', new Date().toISOString()
+    ], { name: 'garda-agent-orchestrator', version: '1.0.0' }));
+}
+
+/** Runs the native migration recorder over a template update that adds one managed rule. */
+function runLifecycleConfigMigration(repoRoot: string, bundleRoot: string, ruleId: string): void {
+    const configPath = getWorkflowConfigPath(bundleRoot);
+    const templatePath = path.join(bundleRoot, 'template', 'config', 'workflow-config.json');
+    const template = fs.existsSync(templatePath)
+        ? JSON.parse(fs.readFileSync(templatePath, 'utf8')) as WorkflowConfigData
+        : buildDefaultWorkflowConfig();
+    const baseline = captureWorkflowConfigMigration(repoRoot);
+    template.optional_quality_checks.rules.push({
+        id: ruleId, title: 'Migration example', prompt: 'Verify migration behavior.', enabled: true, applies_to: ['code']
+    });
+    fs.mkdirSync(path.dirname(templatePath), { recursive: true });
+    fs.writeFileSync(templatePath, JSON.stringify(template, null, 2), 'utf8');
+    const previous = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    fs.writeFileSync(configPath, JSON.stringify(mergeWorkflowConfigWithTemplate(template, previous, {
+        preserveLegacyReviewExecutionPolicyOmission: true
+    }), null, 2), 'utf8');
+    recordWorkflowConfigMigration(repoRoot, baseline);
+}
+
+interface MigratedConfigFixture {
+    repoRoot: string;
+    bundleRoot: string;
+    grantLine: string;
+    grantedSha256: string;
+    migratedSha256: string;
+    signMigration(overrides?: Record<string, unknown>): Record<string, unknown>;
+    isEnabledWithAudit(lines: readonly string[]): boolean;
+}
+
+/** A receipt-bound grant whose live config was rewritten afterwards; each test supplies the audit history. */
+function buildMigratedConfigFixture(): MigratedConfigFixture {
+    const { repoRoot } = buildFakeRepo();
+    fs.mkdirSync(path.join(repoRoot, '.git'));
+    const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+    const configPath = getWorkflowConfigPath(bundleRoot);
+    const auditPath = path.join(bundleRoot, 'runtime', 'workflow-config-audit.jsonl');
+    const grantLine = fs.readFileSync(auditPath, 'utf8').trim();
+    const grantedText = fs.readFileSync(configPath, 'utf8');
+    const migratedConfig = JSON.parse(grantedText) as WorkflowConfigData;
+    migratedConfig.auto_backup.keep_latest = 11;
+    const migratedText = JSON.stringify(migratedConfig, null, 2) + '\n';
+    fs.writeFileSync(configPath, migratedText, 'utf8');
+    const grantedSha256 = sha256(grantedText);
+    const migratedSha256 = sha256(migratedText);
+    return {
+        repoRoot,
+        bundleRoot,
+        grantLine,
+        grantedSha256,
+        migratedSha256,
+        signMigration: (overrides = {}) => authenticateWorkflowMigration(repoRoot, {
+            schema_version: 1,
+            event_source: 'workflow-config-set',
+            command: 'lifecycle configuration migration',
+            mutation_source: 'lifecycle',
+            migration_version: 1,
+            permissions_preserved: true,
+            timestamp_utc: '2026-05-13T00:01:00.000Z',
+            config_path: configPath.replace(/\\/gu, '/'),
+            before_sha256: grantedSha256,
+            after_sha256: migratedSha256,
+            changed_fields: ['lifecycle.managed_defaults'],
+            ...overrides
+        }),
+        isEnabledWithAudit: (lines) => {
+            fs.writeFileSync(auditPath, lines.join('\n') + '\n', 'utf8');
+            return resolveTaskResetAvailability(repoRoot).enabled;
+        }
+    };
+}
+
+const INTERMEDIATE_SHA256 = 'a'.repeat(64);
+
+const REJECTED_MIGRATION_HISTORIES: ReadonlyArray<{
+    name: string;
+    buildAudit(fixture: MigratedConfigFixture): string[];
+}> = [
+    {
+        name: 'an unsigned migration',
+        buildAudit: (fixture) => [
+            fixture.grantLine,
+            JSON.stringify({ ...fixture.signMigration(), workflow_migration_authentication: undefined })
+        ]
+    },
+    {
+        name: 'a migration edited after signing',
+        buildAudit: (fixture) => [
+            fixture.grantLine,
+            JSON.stringify({
+                ...fixture.signMigration({ before_sha256: INTERMEDIATE_SHA256 }),
+                before_sha256: fixture.grantedSha256
+            })
+        ]
+    },
+    {
+        name: 'a signed migration of another config path',
+        buildAudit: (fixture) => [
+            fixture.grantLine,
+            JSON.stringify(fixture.signMigration({
+                config_path: path.join(fixture.bundleRoot, 'template', 'config', 'workflow-config.json')
+            }))
+        ]
+    },
+    {
+        name: 'a signed migration that does not start from the granted config',
+        buildAudit: (fixture) => [
+            fixture.grantLine,
+            JSON.stringify(fixture.signMigration({ before_sha256: INTERMEDIATE_SHA256 }))
+        ]
+    },
+    {
+        name: 'a signed migration recorded before the grant',
+        buildAudit: (fixture) => [JSON.stringify(fixture.signMigration()), fixture.grantLine]
+    },
+    {
+        name: 'signed migrations recorded out of order',
+        buildAudit: (fixture) => [
+            fixture.grantLine,
+            JSON.stringify(fixture.signMigration({ before_sha256: INTERMEDIATE_SHA256 })),
+            JSON.stringify(fixture.signMigration({ after_sha256: INTERMEDIATE_SHA256 }))
+        ]
+    },
+    {
+        name: 'a signed migration that follows a separate settings change',
+        buildAudit: (fixture) => [
+            fixture.grantLine,
+            JSON.stringify({
+                ...JSON.parse(fixture.grantLine),
+                changed_fields: ['auto_backup.keep_latest'],
+                before_sha256: fixture.grantedSha256,
+                after_sha256: INTERMEDIATE_SHA256
+            }),
+            JSON.stringify(fixture.signMigration({ before_sha256: INTERMEDIATE_SHA256 }))
+        ]
+    }
+];
+
+describe('resolveTaskResetAvailability — signed lifecycle migrations', () => {
+    it('keeps the audited grant across consecutive native migrations without renewing its evidence', () => {
+        const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({
+            hasEventsFile: true,
+            taskResetEnabled: false
+        });
+        const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+        const receiptPath = path.join(bundleRoot, 'live', 'config', 'task-reset-enablement-receipt.json');
+        const auditPath = path.join(bundleRoot, 'runtime', 'workflow-config-audit.jsonl');
+        try {
+            fs.mkdirSync(path.join(repoRoot, '.git'));
+            setTaskResetEnabled(bundleRoot, true);
+            const receipt = fs.readFileSync(receiptPath);
+            const grantAudit = fs.readFileSync(auditPath, 'utf8');
+            const configTexts = new Set([fs.readFileSync(getWorkflowConfigPath(bundleRoot), 'utf8')]);
+
+            for (const ruleId of ['first_migration_rule', 'second_migration_rule']) {
+                runLifecycleConfigMigration(repoRoot, bundleRoot, ruleId);
+                configTexts.add(fs.readFileSync(getWorkflowConfigPath(bundleRoot), 'utf8'));
+                const availability = resolveTaskResetAvailability(repoRoot);
+                assert.equal(availability.enabled, true);
+                assert.equal(availability.auditedEnablement, true);
+                assert.equal(availability.disabledReason, null);
+            }
+
+            assert.equal(configTexts.size, 3, 'each migration must rewrite the live config');
+            assert.deepEqual(fs.readFileSync(receiptPath), receipt, 'migration must not issue a new receipt');
+            assert.ok(fs.readFileSync(auditPath, 'utf8').startsWith(grantAudit), 'the grant record must stay unchanged');
+            const result = runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, confirm: true, discard: true });
+            assert.equal(result.outcome, 'RESET_COMPLETE');
+        } finally {
+            cleanup(repoRoot);
+        }
+    });
+
+    it('does not revive a migrated grant after an audited disable', () => {
+        const { repoRoot } = buildFakeRepo({ taskResetEnabled: false });
+        const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+        const configPath = getWorkflowConfigPath(bundleRoot);
+        try {
+            fs.mkdirSync(path.join(repoRoot, '.git'));
+            setTaskResetEnabled(bundleRoot, true);
+            runLifecycleConfigMigration(repoRoot, bundleRoot, 'first_migration_rule');
+            const migratedText = fs.readFileSync(configPath, 'utf8');
+            assert.equal(resolveTaskResetAvailability(repoRoot).enabled, true);
+
+            setTaskResetEnabled(bundleRoot, false);
+            assert.equal(resolveTaskResetAvailability(repoRoot).enabled, false);
+            fs.writeFileSync(configPath, migratedText, 'utf8');
+            const restored = resolveTaskResetAvailability(repoRoot);
+            assert.equal(restored.configuredEnabled, true);
+            assert.equal(restored.enabled, false);
+        } finally {
+            cleanup(repoRoot);
+        }
+    });
+
+    it('requires the protected receipt behind a signed migration', () => {
+        const fixture = buildMigratedConfigFixture();
+        const receiptPath = path.join(fixture.bundleRoot, 'live', 'config', 'task-reset-enablement-receipt.json');
+        const audit = [fixture.grantLine, JSON.stringify(fixture.signMigration())];
+        try {
+            assert.equal(fixture.isEnabledWithAudit(audit), true);
+            fs.appendFileSync(receiptPath, '\n', 'utf8');
+            assert.equal(fixture.isEnabledWithAudit(audit), false);
+            fs.rmSync(receiptPath);
+            assert.equal(fixture.isEnabledWithAudit(audit), false);
+        } finally {
+            cleanup(fixture.repoRoot);
+        }
+    });
+
+    for (const { name, buildAudit } of REJECTED_MIGRATION_HISTORIES) {
+        it(`does not carry the grant through ${name}`, () => {
+            const fixture = buildMigratedConfigFixture();
+            try {
+                const validAudit = [fixture.grantLine, JSON.stringify(fixture.signMigration())];
+                assert.equal(fixture.isEnabledWithAudit(validAudit), true, 'the valid history must be accepted');
+                assert.equal(fixture.isEnabledWithAudit(buildAudit(fixture)), false);
+            } finally {
+                cleanup(fixture.repoRoot);
+            }
+        });
+    }
+});
 
 describe('runTaskResetCommand — RESET_COMPLETE', () => {
+    it('stays incomplete while TASK.md cannot be written, and the same command finishes it', () => {
+        const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ hasEventsFile: true, hasReviewArtifact: true });
+        const queue = path.join(repoRoot, 'TASK.md');
+        const discard = () => runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, confirm: true, discard: true });
+        const readReport = () => JSON.parse(fs.readFileSync(path.join(reviewsRoot, `${taskId}-reset-report.json`), 'utf8'));
+        const before = fs.readFileSync(queue, 'utf8');
+        const lock = resolveTaskQueueTransactionLockPath(queue);
+        try {
+            fs.mkdirSync(path.dirname(lock), { recursive: true });
+            fs.writeFileSync(lock, 'not a lock directory');
+            const failed = discard();
+            assert.equal(failed.outcome, 'RESET_INCOMPLETE');
+            assert.equal(failed.exitCode, 1);
+            assert.match(failed.outputLines.join('\n'), /could not be written to TASK\.md\..*run the same command again/u);
+            assert.equal(readReport().completed_at_utc, undefined);
+            assert.equal(fs.readFileSync(queue, 'utf8'), before);
+
+            fs.rmSync(lock);
+            const finished = discard();
+            assert.equal(finished.outcome, 'RESET_COMPLETE');
+            assert.equal(finished.exitCode, 0);
+            assert.ok(readReport().completed_at_utc);
+            assert.match(fs.readFileSync(queue, 'utf8'), new RegExp(`${taskId} \\| [^|]*DONE`, 'u'));
+        } finally {
+            cleanup(repoRoot);
+        }
+    });
+
     it('deletes per-task events file and returns RESET_COMPLETE', () => {
         const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ hasEventsFile: true });
         const eventsFile = path.join(eventsRoot, `${taskId}.jsonl`);
@@ -1072,10 +1371,6 @@ describe('runTaskResetCommand — RESET_COMPLETE', () => {
         }
     });
 });
-
-// ---------------------------------------------------------------------------
-// runTaskResetCommand — full reset with all artifact types
-// ---------------------------------------------------------------------------
 
 describe('runTaskResetCommand — full artifact cleanup', () => {
     it('cleans all artifact types in one pass', () => {
@@ -1399,4 +1694,65 @@ describe('handleTaskReset --as-json', () => {
         assert.equal(payload.exit_code, 0);
         assert.ok(Array.isArray(payload.outputLines));
     });
+});
+
+it('reports a failed artifact deletion and allows a clean retry', t => {
+    const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ hasEventsFile: true, hasReviewArtifact: true });
+    const second = taskId + '-task-mode.json';
+    fs.writeFileSync(path.join(reviewsRoot, second), JSON.stringify({ task_id: taskId }));
+    const artifacts = loadIndex(reviewsRoot, { forceRebuild: true }).index.entries.map(entry => entry.fileName);
+    assert.deepEqual([...artifacts].sort(), [taskId + '-preflight.json', second]);
+    const blocked = path.join(reviewsRoot, artifacts[1]);
+    const reset = () => runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, reopen: true, confirm: true });
+    const realRemove = fs.rmSync;
+    const mock = t.mock.method(require('node:fs'), 'rmSync', (file: fs.PathLike, options?: fs.RmOptions) => {
+        if (file === blocked) throw new Error('File busy: ' + file);
+        realRemove(file, options);
+    });
+    try {
+        const result = reset();
+        assert.equal(result.outcome, 'RESET_INCOMPLETE');
+        assert.equal(result.exitCode, 1);
+        assert.ok(result.outputLines.join(' ').includes(artifacts[1]));
+        assert.ok(!fs.existsSync(path.join(reviewsRoot, artifacts[0])));
+        const index = JSON.parse(fs.readFileSync(resolveIndexPath(reviewsRoot), 'utf8'));
+        assert.ok(!JSON.stringify(index.entries).includes(artifacts[0]));
+        assert.ok(JSON.stringify(index.entries).includes(artifacts[1]));
+        assert.ok(fs.existsSync(path.join(eventsRoot, taskId + '.jsonl')));
+        mock.mock.restore();
+        assert.equal(reset().outcome, 'RESET_COMPLETE');
+        assert.ok(!fs.existsSync(blocked));
+    } finally { mock.mock.restore(); cleanup(repoRoot); }
+});
+
+it('reopen supersedes an unfinished discard even when the queue is already TODO', () => {
+    const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ taskStatus: 'TODO' });
+    try {
+        const report = path.join(reviewsRoot, taskId + '-reset-report.json');
+        fs.mkdirSync(reviewsRoot, { recursive: true });
+        fs.writeFileSync(report, JSON.stringify({ task_id: taskId, event_source: 'task-reset', previous_status: 'TODO', target_status: 'DONE',
+            removed_pending_follow_up_task_ids: [taskId + '-F1'] }));
+        const reset = () => runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, reopen: true, confirm: true });
+        assert.equal(reset().outcome, 'RESET_COMPLETE');
+        assert.equal(JSON.parse(fs.readFileSync(report, 'utf8')).target_status, 'TODO');
+        assert.deepEqual(JSON.parse(fs.readFileSync(report, 'utf8')).removed_pending_follow_up_task_ids, [taskId + '-F1']);
+        assert.equal(reset().outcome, 'ALREADY_RESET');
+        fs.writeFileSync(report, '{');
+        assert.equal(reset().outcome, 'RESET_COMPLETE');
+        assert.equal(reset().outcome, 'ALREADY_RESET');
+    } finally { cleanup(repoRoot); }
+});
+
+it('resolves custom reset roots from the repository even when the process runs elsewhere', () => {
+    const { repoRoot, taskId } = buildFakeRepo();
+    try {
+        for (const dir of ['custom/events', 'custom/reviews']) fs.mkdirSync(path.join(repoRoot, dir), { recursive: true });
+        const timeline = path.join(repoRoot, 'custom/events', taskId + '.jsonl');
+        fs.writeFileSync(timeline, JSON.stringify({ task_id: taskId }) + '\n');
+        const result = runTaskResetCommand({ taskId, repoRoot, eventsRoot: 'custom/events', reviewsRoot: 'custom/reviews',
+            reopen: true, confirm: true });
+        assert.equal(result.outcome, 'RESET_COMPLETE');
+        assert.ok(!fs.existsSync(timeline));
+        assert.ok(fs.existsSync(path.join(repoRoot, 'custom/reviews', taskId + '-reset-report.json')));
+    } finally { cleanup(repoRoot); }
 });

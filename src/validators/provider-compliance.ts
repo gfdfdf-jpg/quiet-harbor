@@ -7,7 +7,7 @@ import {
     normalizeAgentEntrypointToken,
     SHARED_START_TASK_WORKFLOW_RELATIVE_PATH
 } from '../materialization/common';
-import { MANAGED_START, MANAGED_END } from '../materialization/content-builders';
+import { CLAUDE_AGENTS_IMPORT, MANAGED_START, MANAGED_END } from '../materialization/content-builders';
 import { getBundlePath } from './workspace-layout';
 import {
     loadIndex,
@@ -91,8 +91,11 @@ function checkEntrypoint(
     }
 
     item.exists = true;
-    item.hasManagedBlock = checkManagedBlock(content);
-    item.referencesRouter = checkRouterReference(content);
+    const rules = relativePath === 'CLAUDE.md' && content.split(/\r?\n/u).includes(CLAUDE_AGENTS_IMPORT)
+        ? readFileSafe(path.join(targetRoot, 'AGENTS.md')) ?? ''
+        : content;
+    item.hasManagedBlock = checkManagedBlock(rules);
+    item.referencesRouter = checkRouterReference(rules);
 
     if (!item.hasManagedBlock) {
         item.violations.push(
@@ -108,6 +111,74 @@ function checkEntrypoint(
     }
 
     return item;
+}
+
+function isHandshakeOlderThanTaskMode(
+    reviewsDir: string,
+    handshake: ReviewsIndexEntry,
+    taskMode: ReviewsIndexEntry | undefined
+): boolean {
+    // Detect staleness using index metadata when possible,
+    // falling back to filesystem stat for precision
+    if (taskMode) {
+        return taskMode.mtimeMs > handshake.mtimeMs + 1000;
+    }
+    // Fallback to filesystem for task-mode artifacts not in index
+    const taskModeArtifact = path.join(reviewsDir, `${handshake.taskId}-task-mode.json`);
+    if (!pathExists(taskModeArtifact)) {
+        return false;
+    }
+    try {
+        const handshakeStat = fs.statSync(path.join(reviewsDir, handshake.fileName));
+        const taskModeStat = fs.statSync(taskModeArtifact);
+        return taskModeStat.mtimeMs > handshakeStat.mtimeMs + 1000;
+    } catch {
+        // stat errors are not critical for staleness check
+        return false;
+    }
+}
+
+function summarizeHandshakeArtifact(
+    reviewsDir: string,
+    entry: ReviewsIndexEntry,
+    taskModeEntry: ReviewsIndexEntry | undefined
+): HandshakeArtifactSummary {
+    const taskId = entry.taskId;
+    const artifactPath = path.join(reviewsDir, entry.fileName);
+    const summary: HandshakeArtifactSummary = {
+        taskId,
+        artifactPath: artifactPath.replace(/\\/g, '/'),
+        status: 'UNKNOWN',
+        provider: null,
+        stale: false,
+        violations: []
+    };
+
+    try {
+        const raw = readTextFile(artifactPath);
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+
+        summary.status = String(parsed.status || 'UNKNOWN').toUpperCase();
+        summary.provider = typeof parsed.provider === 'string' ? parsed.provider : null;
+
+        if (summary.status === 'FAILED') {
+            const artifactViolations = Array.isArray(parsed.violations) ? parsed.violations : [];
+            for (const v of artifactViolations) {
+                summary.violations.push(String(v));
+            }
+        }
+
+        if (isHandshakeOlderThanTaskMode(reviewsDir, entry, taskModeEntry)) {
+            summary.stale = true;
+            summary.violations.push(
+                `Handshake artifact for ${taskId} is older than task-mode artifact; may be from a previous run.`
+            );
+        }
+    } catch {
+        summary.status = 'UNREADABLE';
+        summary.violations.push(`Handshake artifact for ${taskId} is unreadable or invalid JSON.`);
+    }
+    return summary;
 }
 
 function scanHandshakeArtifacts(
@@ -135,69 +206,9 @@ function scanHandshakeArtifacts(
         taskModeMap.set(entry.taskId, entry);
     }
 
-    const artifacts: HandshakeArtifactSummary[] = [];
-
-    for (const entry of handshakeEntries) {
-        const taskId = entry.taskId;
-        const artifactPath = path.join(reviewsDir, entry.fileName);
-        const summary: HandshakeArtifactSummary = {
-            taskId,
-            artifactPath: artifactPath.replace(/\\/g, '/'),
-            status: 'UNKNOWN',
-            provider: null,
-            stale: false,
-            violations: []
-        };
-
-        try {
-            const raw = readTextFile(artifactPath);
-            const parsed = JSON.parse(raw) as Record<string, unknown>;
-
-            summary.status = String(parsed.status || 'UNKNOWN').toUpperCase();
-            summary.provider = typeof parsed.provider === 'string' ? parsed.provider : null;
-
-            if (summary.status === 'FAILED') {
-                const artifactViolations = Array.isArray(parsed.violations) ? parsed.violations : [];
-                for (const v of artifactViolations) {
-                    summary.violations.push(String(v));
-                }
-            }
-
-            // Detect staleness using index metadata when possible,
-            // falling back to filesystem stat for precision
-            const taskModeEntry = taskModeMap.get(taskId);
-            if (taskModeEntry) {
-                if (taskModeEntry.mtimeMs > entry.mtimeMs + 1000) {
-                    summary.stale = true;
-                    summary.violations.push(
-                        `Handshake artifact for ${taskId} is older than task-mode artifact; may be from a previous run.`
-                    );
-                }
-            } else {
-                // Fallback to filesystem for task-mode artifacts not in index
-                const taskModeArtifact = path.join(reviewsDir, `${taskId}-task-mode.json`);
-                if (pathExists(taskModeArtifact)) {
-                    try {
-                        const handshakeStat = fs.statSync(artifactPath);
-                        const taskModeStat = fs.statSync(taskModeArtifact);
-                        if (taskModeStat.mtimeMs > handshakeStat.mtimeMs + 1000) {
-                            summary.stale = true;
-                            summary.violations.push(
-                                `Handshake artifact for ${taskId} is older than task-mode artifact; may be from a previous run.`
-                            );
-                        }
-                    } catch {
-                        // stat errors are not critical for staleness check
-                    }
-                }
-            }
-        } catch {
-            summary.status = 'UNREADABLE';
-            summary.violations.push(`Handshake artifact for ${taskId} is unreadable or invalid JSON.`);
-        }
-
-        artifacts.push(summary);
-    }
+    const artifacts = handshakeEntries.map((entry) => (
+        summarizeHandshakeArtifact(reviewsDir, entry, taskModeMap.get(entry.taskId))
+    ));
 
     // Detect tasks with task-mode but no handshake artifact
     const handshakeTaskIds = new Set(handshakeEntries.map((e) => e.taskId));

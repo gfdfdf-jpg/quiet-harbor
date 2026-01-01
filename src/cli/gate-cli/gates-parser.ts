@@ -3,6 +3,8 @@ import * as gateHelpers from '../../gates/shared/helpers';
 
 export interface ExpandValueListOptions {
     splitDelimiters?: boolean;
+    /** Known paths: a value that is one of them stays whole, also when its name contains a delimiter. */
+    wholeValues?: readonly string[];
 }
 
 function getErrorMessage(error: unknown): string {
@@ -47,7 +49,7 @@ export function expandValueList(value: unknown, options: ExpandValueListOptions 
     const splitDelimiters = options.splitDelimiters || false;
     const values: string[] = [];
     for (const item of toStringArray(value)) {
-        if (!splitDelimiters) {
+        if (!splitDelimiters || options.wholeValues?.includes(String(item).trim())) {
             values.push(String(item).trim());
             continue;
         }

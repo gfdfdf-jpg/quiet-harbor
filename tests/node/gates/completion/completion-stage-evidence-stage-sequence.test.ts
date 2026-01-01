@@ -57,6 +57,16 @@ describe('gates/completion — stage and evidence validation', () => {
             assert.ok(result.violations.some((item) => item.includes("Do not backfill 'IMPLEMENTATION_STARTED' from an older execution cycle.")));
         });
 
+        it('prints a missing stage once when the next stage is present', () => {
+            const events = makeTimelineEvents(
+                'TASK_MODE_ENTERED', 'HANDSHAKE_DIAGNOSTICS_RECORDED', 'SHELL_SMOKE_PREFLIGHT_RECORDED', 'PREFLIGHT_CLASSIFIED',
+                'IMPLEMENTATION_STARTED', 'REVIEW_PHASE_STARTED', 'REVIEW_GATE_PASSED'
+            );
+            const { violations } = validateStageSequence(events, false, '/timeline.jsonl');
+            assert.equal(violations.length, 1, violations.join('\n'));
+            assert.match(violations[0], /^Stage sequence violation .*COMPILE_GATE_PASSED/u);
+        });
+
         it('does not require REVIEW_RECORDED when the current code-changing cycle required zero reviews', () => {
             const events = makeTimelineEvents(
                 'TASK_MODE_ENTERED',

@@ -68,7 +68,7 @@
     "description": "Compile-, build- of typecheck-opdracht die tijdens initialisatie in de workflowconfiguratie is geschreven."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Ingestelde volledige-suite-opdracht",
+    "label": "Bij initialisatie ingestelde taaktestopdracht",
     "description": "Testopdracht die tijdens initialisatie in de workflowconfiguratie is geschreven."
   },
   "reinit": {

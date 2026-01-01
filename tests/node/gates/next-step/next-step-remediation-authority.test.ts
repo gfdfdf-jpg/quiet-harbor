@@ -384,7 +384,8 @@ test('reconstructs remediation review execution authority only from an integrity
     }), null);
 });
 
-test('rejects replaced or missing fresh current PASS artifacts before granting downstream replacement authority', () => {
+for (const recordedOnly of [false, true]) test('rejects replaced or missing fresh current PASS artifacts before granting downstream replacement authority'
+    + (recordedOnly ? ' from a FULL receipt before reuse' : ''), () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-next-step-current-pass-authority-'));
     const bundleRoot = path.join(root, 'garda-agent-orchestrator');
     const reviewsRoot = path.join(bundleRoot, 'runtime', 'reviews');
@@ -405,6 +406,17 @@ test('rejects replaced or missing fresh current PASS artifacts before granting d
         [findingsDispositionArtifactPath, '{"blocking":0}\n']
     ]) {
         fs.writeFileSync(filePath, content, 'utf8');
+    }
+    if (recordedOnly) {
+        const binding = (file: string) => ({
+            artifact_path: file,
+            artifact_sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+        });
+        fs.writeFileSync(receiptPath, JSON.stringify({
+            review_output_format: 'findings_json',
+            review_findings_validation: binding(findingsValidationArtifactPath),
+            review_findings_disposition_artifact: binding(findingsDispositionArtifactPath)
+        }));
     }
     const preflightSha256 = createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex');
     const classification = {
@@ -459,7 +471,7 @@ test('rejects replaced or missing fresh current PASS artifacts before granting d
     const recordedEvent = JSON.parse(fs.readFileSync(timelinePath, 'utf8').trim().split('\n').at(-1)!) as {
         integrity: { task_sequence: number; event_sha256: string };
     };
-    appendTaskEvent(bundleRoot, taskId, 'REVIEW_CONTEXT_REUSE_ACCEPTED', 'PASS', 'Current PASS accepted.', {
+    if (!recordedOnly) appendTaskEvent(bundleRoot, taskId, 'REVIEW_CONTEXT_REUSE_ACCEPTED', 'PASS', 'Current PASS accepted.', {
         review_type: 'code',
         current_pass_review_evidence: true,
         review_reuse_evidence: 'FRESH',

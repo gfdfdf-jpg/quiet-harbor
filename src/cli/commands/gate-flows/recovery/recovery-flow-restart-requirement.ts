@@ -1,9 +1,21 @@
 import {
     formatOutOfOrderRefusal,
     INTACT_CYCLE_FORWARD_GATES,
+    POST_COMPILE_GATES,
     readNavigatorRoute,
     routesIntactCycleElsewhere
 } from '../support/out-of-order-gate-guard';
+
+import { getClassificationConfig, isSafeOrdinaryDocumentationPath } from '../../../../gates/preflight/classify-change';
+
+export function unchangedDocumentationRoute(repoRoot: string, taskId: string, added: string[]): string | null {
+    if (!added.length) return null;
+    const config = getClassificationConfig(repoRoot);
+    if (!added.every(file => isSafeOrdinaryDocumentationPath(file, config))) return null;
+    const route = readNavigatorRoute(repoRoot, taskId);
+    return routesIntactCycleElsewhere(route, 'restart-coherent-cycle', POST_COMPILE_GATES)
+        ? route.navigatorCommand : null;
+}
 
 /**
  * A coherent-cycle restart discards current compile and review evidence. When the navigator routes an intact

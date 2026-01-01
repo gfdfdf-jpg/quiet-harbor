@@ -74,16 +74,16 @@ function generatedHandoff(fixture: ReturnType<typeof materializeSkill>, reviewTy
     return { handoff, form };
 }
 
-function assertReportingBoundary(instructions: string, summary: string) {
+function assertReportingBoundary(instructions: string, summary: string, rolePrompt: string) {
     assert.match(summary, /findings-only/u);
     assert.doesNotMatch(summary, /verdict|pass\/fail/iu);
-    assert.match(instructions, /sole instruction and output-format authority/u);
-    assert.match(instructions, /only permitted write is the exact.*ReviewOutputPath/u);
-    assert.match(instructions, /never launch another agent/u);
+    assert.match(rolePrompt, /generated prompt and output-template artifacts are the sole output-format authority/u);
+    assert.match(rolePrompt, /write exactly one review JSON object to ReviewOutputPath when writable/u);
+    assert.match(rolePrompt, /Never launch a reviewer, subagent, or descendant agent/u);
     assert.match(instructions, /Do not independently load task-lifecycle rules, task state, commands or token-economy configuration/u);
-    assert.match(instructions, /every coverage-ledger obligation/u);
-    assert.match(instructions, /re-sweep the complete current assigned scope/u);
-    assert.match(instructions, /Standalone advice is not a mandatory review receipt/u);
+    assert.match(rolePrompt, /Complete every generated coverage ledger obligation/u);
+    assert.match(rolePrompt, /re-sweep the complete current assigned scope/u);
+    assert.match(instructions, /Without a generated handoff, provide scoped advisory findings.*reserve review receipts, generated bindings and lifecycle decisions for Garda/u);
 }
 
 test('security contract rejects legacy output and lifecycle authority recipes after materialization', context => {
@@ -94,12 +94,22 @@ test('security contract rejects legacy output and lifecycle authority recipes af
     assert.equal(Object.hasOwn(form, 'status'), false);
     assert.equal(Object.hasOwn(form, 'disposition'), false);
     assert.equal(Object.hasOwn(form, 'remediation'), false);
-    assertReportingBoundary(fixture.instructions, fixture.manifest.summary);
-    assert.match(fixture.instructions, /exploit paths and abuse scenarios/u);
-    assert.match(fixture.instructions, /negative paths.*cross-owner access.*replay and forged evidence/u);
+    assertReportingBoundary(fixture.instructions, fixture.manifest.summary, handoff.rolePromptArtifactText);
+    assert.match(fixture.instructions, /Does the code check the data it receives, and what does it do when the data is missing, wrong, repeated, outdated or belongs to someone else\?/u);
+    assert.doesNotMatch(fixture.instructions, /exploit/iu);
+    assert.match(fixture.instructions, /denied operations, cross-owner access, malformed input, repeated requests and evidence that does not match its record/u);
     assert.match(fixture.instructions, /authorization.*ownership.*tenant/u);
     assert.match(handoff.rolePromptArtifactText, /sole output-format authority/u);
     assert.equal(fs.readFileSync(fixture.customPath, 'utf8'), '# Project-owned specialist\n');
+});
+
+test('security review covers the missing OWASP 2025 lenses in its bound checklist', context => {
+    const fixture = materializeSkill(context, 'security');
+    const checklist = fs.readFileSync(path.join(fixture.skillRoot, 'references', 'security-review-checklist.md'), 'utf8');
+    assert.match(fixture.instructions, /OWASP Top 10:2025/u);
+    for (const lens of ['injection', 'SSRF', 'deserialization', 'cryptographic', 'misconfiguration', 'exceptional conditions']) {
+        assert.ok(checklist.toLowerCase().includes(lens.toLowerCase()), lens);
+    }
 });
 
 test('refactor contract rejects legacy output and lifecycle authority recipes while preserving behavior lenses', context => {
@@ -110,7 +120,7 @@ test('refactor contract rejects legacy output and lifecycle authority recipes wh
     assert.equal(Object.hasOwn(form, 'status'), false);
     assert.equal(Object.hasOwn(form, 'disposition'), false);
     assert.equal(Object.hasOwn(form, 'remediation'), false);
-    assertReportingBoundary(fixture.instructions, fixture.manifest.summary);
+    assertReportingBoundary(fixture.instructions, fixture.manifest.summary, handoff.rolePromptArtifactText);
     assert.match(fixture.instructions, /public contracts and user-visible flows.*errors and side effects/u);
     assert.match(fixture.instructions, /unused imports and variables, stale helpers, dead code/u);
     assert.match(fixture.instructions, /negative paths.*hidden side effects or behavior drift/u);
@@ -122,10 +132,9 @@ test('security and refactor reviewers preserve the generated narrow F-000 valida
     for (const reviewType of ['security', 'refactor'] as const) {
         const fixture = materializeSkill(context, reviewType);
         const { handoff } = generatedHandoff(fixture, reviewType);
-        assert.match(fixture.instructions, /Missing prior focused execution evidence alone is not a finding or residual risk/u);
-        assert.match(fixture.instructions, /exactly one relevant authenticated repository target/u);
-        assert.match(fixture.instructions, /reserved F-000 only with the exact evidence-only marker and target required by the generated handoff/u);
-        assert.match(handoff.promptTemplateArtifactText, /F-000/u);
+        assert.match(handoff.promptTemplateArtifactText, /Missing prior focused execution evidence is not by itself a finding or residual risk/u);
+        assert.match(handoff.promptTemplateArtifactText, /Do not run tests yourself\. For a relevant focused non-test check.*smallest safe local validation command.*declared repository target files, with no unrelated or directory target/u);
+        assert.match(handoff.promptTemplateArtifactText, /Use reserved id `F-000` only for an unavailable or prohibited focused command/u);
         assert.match(handoff.rolePromptArtifactText, /\[garda:evidence-only:missing-focused-validation\]/u);
     }
 });

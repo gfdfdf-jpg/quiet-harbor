@@ -37,6 +37,7 @@ export interface UpdateLifecycleResult extends Record<string, unknown> {
     updateMessages?: unknown;
     releaseNotes?: unknown;
     updateAnnouncementWarnings?: unknown;
+    retiredSkillCopies?: unknown;
 }
 
 let runtimeRestartRequired = false;
@@ -373,7 +374,8 @@ export function mergeUpdateLifecycleOutput(
         gitCommitSha: lifecycleResult.gitCommitSha ?? baseResult.gitCommitSha,
         updateMessages: lifecycleResult.updateMessages,
         releaseNotes: lifecycleResult.releaseNotes,
-        updateAnnouncementWarnings: lifecycleResult.updateAnnouncementWarnings
+        updateAnnouncementWarnings: lifecycleResult.updateAnnouncementWarnings,
+        retiredSkillCopies: lifecycleResult.retiredSkillCopies ?? baseResult.retiredSkillCopies
     };
 }
 

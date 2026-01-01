@@ -42,7 +42,6 @@ export interface UiActionBuildOptions {
 
 export const UI_ACTION_DEFAULT_TIMEOUT_MS = 60_000;
 export const UI_ACTION_INSPECTION_TIMEOUT_MS = 120_000;
-export const UI_ACTION_HTML_REPORT_TIMEOUT_MS = 180_000;
 export const UI_ACTION_CLEANUP_TIMEOUT_MS = 180_000;
 export const UI_ACTION_ROLLBACK_TIMEOUT_MS = 300_000;
 export const UI_ACTION_HARD_KILL_GRACE_MS = 3_000;

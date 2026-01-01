@@ -5,7 +5,7 @@ export function buildInstructionEntries(): ReportInstructionEntry[] {
         {
             id: 'task-execution',
             title: 'Task execution',
-            body: 'Start and resume task work with `garda next-step "<task-id>" --repo-root "."`. Treat the printed command as the current router result, then return to next-step after each gate.'
+            body: 'Start and resume task work with `garda next-step "<task-id>" --repo-root "."`. Follow a current next action from the navigator, composite, or gate. Return to next-step when the preceding output gives no action.'
         },
         {
             id: 'task-inspection',
@@ -15,7 +15,7 @@ export function buildInstructionEntries(): ReportInstructionEntry[] {
         {
             id: 'review-execution-modes',
             title: 'Review execution modes and limits',
-            body: '`parallel_all` launches lanes independently. `test_after_code` makes test wait for code. `code_first_optional` makes selected specialist reviews wait for code and keeps test downstream. `strict_sequential` runs required review lanes one by one. Scope and review-cycle limits control when oversized or looping work warns, blocks, or offers a split.'
+            body: '`parallel_all` launches lanes independently. `test_after_code` makes test wait for code. `code_first_optional` (the default) runs code review first, then every other required specialist review in parallel, and test last. `strict_sequential` runs required review lanes one by one. Scope and review-cycle limits control when oversized or looping work warns, blocks, or offers a split.'
         },
         {
             id: 'workflow-guards',

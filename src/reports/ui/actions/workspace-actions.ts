@@ -2,11 +2,6 @@ import { UI_ACTION_CLEANUP_TIMEOUT_MS, UI_ACTION_INSPECTION_TIMEOUT_MS, buildUiA
 import type { UiActionDefinition } from './types';
 
 export const SYSTEM_STATE_DIAGNOSTIC_ACTION_IDS = Object.freeze(['status', 'doctor', 'status-why-blocked', 'repair-inspect'] as const);
-export const SYSTEM_STATE_REPAIR_ACTION_IDS = Object.freeze([
-    'repair-rebuild-indexes',
-    'repair-protected-manifest',
-    'repair-locks-cleanup-stale'
-] as const);
 
 export function buildUiWorkspaceActionDefinitions(repoRoot: string): UiActionDefinition[] {
     return [

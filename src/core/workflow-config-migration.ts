@@ -1,9 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { normalizeTaskValidationConfigNames } from './task-validation-names';
 import { resolveBundleNameForTarget, UNCONFIGURED_COMPILE_GATE_COMMAND,
     UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND } from './constants';
 import { bindContainedDestination } from './contained-filesystem';
+import { readWorkflowConfigAudit } from './project-validation-authority';
 import { parseApprovedValidationContract, readValidationFile, validationDigest } from './project-validation-identity';
 import { mergeWorkflowConfigWithTemplate, resolveWorkflowConfigTemplateDefaults, type WorkflowConfigData } from './workflow-config';
 import { authenticateWorkflowMigration } from './auth/local-commit-availability';
@@ -27,8 +29,24 @@ export interface WorkflowConfigMigrationBaseline {
     taskContext: ReturnType<typeof captureWorkflowAuditTaskContext>;
 }
 
-export interface ProjectCommandSetupMigration {
-    initializeUnconfiguredCommands: boolean;
+export interface WorkflowConfigMigrationChanges {
+    /** agent-init fills in project commands that nobody has configured. */
+    initializeUnconfiguredCommands?: boolean;
+    /** Update turned the task tests on, see `isTaskTestSettingUntouched`. */
+    turnTaskTestsOn?: boolean;
+}
+
+/** True when the settings journal holds no change of the task test setting by an operator, an agent or the UI. */
+export function isTaskTestSettingUntouched(repoRoot: string): boolean {
+    const auditPath = path.join(repoRoot, resolveBundleNameForTarget(repoRoot), 'runtime', 'workflow-config-audit.jsonl');
+    try {
+        return !readWorkflowConfigAudit(repoRoot, auditPath, true).records.some(record =>
+            record.mutation_source !== 'lifecycle' && Array.isArray(record.changed_fields)
+            && record.changed_fields.includes('full_suite_validation.enabled'));
+    } catch {
+        // An unreadable journal cannot show that the recorded value is nobody's choice.
+        return false;
+    }
 }
 
 function readConfig(repoRoot: string, relativePath: string): MigrationFile | null {
@@ -56,27 +74,28 @@ export function captureWorkflowConfigMigration(
 }
 
 function assertManagedDefaultsMigration(
-    repoRoot: string, before: MigrationFile, after: MigrationFile, setup?: ProjectCommandSetupMigration
+    repoRoot: string, before: MigrationFile, after: MigrationFile, changes?: WorkflowConfigMigrationChanges
 ): void {
     if (!before.path.includes('/live/')) return;
-    const previous = JSON.parse(before.text) as WorkflowConfigData;
-    const current = JSON.parse(after.text) as WorkflowConfigData;
+    const previous = normalizeTaskValidationConfigNames(JSON.parse(before.text)) as WorkflowConfigData;
+    const current = normalizeTaskValidationConfigNames(JSON.parse(after.text)) as WorkflowConfigData;
     const bundle = resolveBundleNameForTarget(repoRoot);
     const template = readConfig(repoRoot, `${bundle}/template/config/workflow-config.json`);
     if (!template) throw new Error('Workflow migration requires the installed configuration template.');
     const installedTemplate = JSON.parse(template.text) as WorkflowConfigData;
-    const effectiveTemplate = setup?.initializeUnconfiguredCommands
+    const effectiveTemplate = changes?.initializeUnconfiguredCommands
         ? resolveWorkflowConfigTemplateDefaults(installedTemplate) : installedTemplate;
     const expected = mergeWorkflowConfigWithTemplate(effectiveTemplate, previous, {
         preserveLegacyReviewExecutionPolicyOmission: true,
-        preserveMovedProjectQualityRulesAsCustom: isSourceCheckoutRoot(repoRoot)
+        preserveMovedProjectQualityRulesAsCustom: isSourceCheckoutRoot(repoRoot),
+        turnTaskTestsOn: changes?.turnTaskTestsOn
     });
     const previousCommand = previous.compile_gate?.command;
     if (!previousCommand || previousCommand === UNCONFIGURED_COMPILE_GATE_COMMAND) {
         expected.compile_gate = current.compile_gate;
     }
     const previousSuiteCommand = previous.full_suite_validation?.command;
-    if (setup?.initializeUnconfiguredCommands
+    if (changes?.initializeUnconfiguredCommands
         && (!previousSuiteCommand || previousSuiteCommand === UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND)) {
         expected.full_suite_validation = { ...(expected.full_suite_validation as Record<string, unknown>),
             command: current.full_suite_validation.command };
@@ -92,7 +111,7 @@ function assertManagedDefaultsMigration(
 }
 
 export function recordWorkflowConfigMigration(
-    repoRoot: string, baseline: WorkflowConfigMigrationBaseline, setup?: ProjectCommandSetupMigration
+    repoRoot: string, baseline: WorkflowConfigMigrationBaseline, changes?: WorkflowConfigMigrationChanges
 ): void {
     const captured = capturedBaselines.get(baseline);
     if (!captured || captured.root !== path.resolve(repoRoot) || captured.sha256 !== validationDigest(baseline)) {
@@ -105,7 +124,7 @@ export function recordWorkflowConfigMigration(
         const after = readConfig(repoRoot, before.path);
         if (!after) throw new Error('Lifecycle migration removed an existing workflow configuration.');
         if (before.sha256 === after.sha256) return [];
-        assertManagedDefaultsMigration(repoRoot, before, after, setup);
+        assertManagedDefaultsMigration(repoRoot, before, after, changes);
         return [{ before, after }];
     });
     if (changed.length === 0) return;
@@ -120,6 +139,8 @@ export function recordWorkflowConfigMigration(
         ...workflowTransactionPaths(bundleRoot),
         files: { audit: auditPath }
     }, transaction => {
+        const audit = fs.existsSync(auditPath) ? fs.readFileSync(auditPath) : Buffer.alloc(0);
+        let separator = audit.length > 0 && audit.at(-1) !== 0x0a ? '\n' : '';
         for (const { before, after } of changed) {
             if (readConfig(repoRoot, after.path)?.sha256 !== after.sha256) {
                 throw new Error('Workflow configuration changed during lifecycle audit publication.');
@@ -148,7 +169,8 @@ export function recordWorkflowConfigMigration(
             const binding = { auditPath, configPath: path.resolve(repoRoot, after.path),
                 recordSha256: workflowConfigTextDigest(line), taskEntryHashes: currentContext.taskEntryHashes };
             recordWorkflowConfigAuditStage(bundleRoot, binding, false);
-            transaction.append(auditPath, line + '\n');
+            transaction.append(auditPath, separator + line + '\n');
+            separator = '';
             bindings.push(binding);
         }
     });

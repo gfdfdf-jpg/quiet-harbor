@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Compile-gate-kommando",
-    "description": "Kommando som compile-gate kör för validering av kompilering, build och typkontroll. Utan konfiguration misslyckas compile-gate med stängt läge tills ett projektspecifikt kommando konfigureras."
+    "description": "Kommando som compile-gate kör för validering av kompilering, build och typkontroll. Utan konfiguration misslyckas compile-gate med stängt läge tills ett projektspecifikt kommando konfigureras. Ändringar i det lokala gränssnittet använder samma granskade `garda workflow set` som inställningarna för uppgiftstester och kräver uttrycklig bekräftelse."
   },
   "compile-gate-command-fallback": {
     "description": "Inte angivet i workflow-config; compile-gate misslyckas med stängt läge tills ett projektspecifikt kommando konfigureras."
   },
   "full-suite-enabled": {
-    "label": "Obligatorisk full testsvit",
-    "description": "Styr om det konfigurerade kommandot för full testsvit ingår i uppgiftens livscykel.",
+    "label": "Obligatorisk validering av uppgiftstester",
+    "description": "Styr om det konfigurerade kommandot för uppgiftstester ingår i uppgiftens livscykel.",
     "options": {
       "true": {
         "label": "På",
-        "description": "Det konfigurerade kommandot för full testsvit krävs i uppgiftens livscykel."
+        "description": "Det konfigurerade kommandot för uppgiftstester krävs i uppgiftens livscykel."
       },
       "false": {
         "label": "Av",
-        "description": "Full testsvit-gate hoppas över om inte en annan workflow-väg kräver den."
+        "description": "Uppgiftstestgate hoppas över om inte en annan workflow-väg kräver den."
       }
     }
   },
@@ -141,12 +141,12 @@
     }
   },
   "full-suite-command": {
-    "label": "Kommando för full testsvit",
-    "description": "Kommando som full testsvit-gate kör när obligatorisk full validering är aktiverad."
+    "label": "Kommando för uppgiftstester",
+    "description": "Kommando som uppgiftstestgate kör när obligatorisk validering av uppgiftstester är aktiverad."
   },
   "full-suite-timeout-ms": {
-    "label": "Timeout för full testsvit",
-    "description": "Maximal körtid för kommandot för full testsvit, i millisekunder."
+    "label": "Timeout för uppgiftstester",
+    "description": "Maximal körtid för kommandot för uppgiftstester, i millisekunder."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Längd på lyckad testsammanfattning",
@@ -158,7 +158,7 @@
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Hantering av fel utanför scope",
-    "description": "Vad workflow gör när full testsvit visar ett fel utanför den aktuella uppgiftens scope.",
+    "description": "Vad workflow gör när uppgiftstester visar ett fel utanför den aktuella uppgiftens scope.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Logga och blockera",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Placering av full testsvit",
-    "description": "Var den obligatoriska full testsvit-gate körs i uppgiftens livscykel.",
+    "label": "Placering av uppgiftstester",
+    "description": "Var den obligatoriska uppgiftstestgate körs i uppgiftens livscykel.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Efter kompilering, före reviews",
-        "description": "Kör full testsvit efter lyckad kompilering och innan review-arbete startar."
+        "description": "Kör uppgiftstester efter lyckad kompilering och innan review-arbete startar."
       },
       "before_test_review": {
         "label": "Före testreview",
-        "description": "Kör full testsvit direkt innan testreview-lane behöver sitt bevis."
+        "description": "Kör uppgiftstester direkt innan testreview-lane behöver sitt bevis."
       },
       "before_completion": {
         "label": "Före slutförande",
-        "description": "Skjuter upp full testsvit till den slutliga slutförandevägen."
+        "description": "Skjuter upp uppgiftstester till den slutliga slutförandevägen."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code först för valfria",
-        "description": "API, performance, infra och dependency väntar på code PASS; test förblir downstream."
+        "description": "Code-review körs först; efter code PASS körs alla andra obligatoriska specialistreviews parallellt; test förblir downstream."
       },
       "strict_sequential": {
         "label": "Strikt sekventiellt",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Gräns för misslyckade icke-test reviews",
-    "description": "Maximalt antal misslyckade icke-test review-försök innan review-cykelvakten reagerar."
+    "description": "Maximalt antal misslyckade icke-test review-försök innan review-cykelvakten reagerar. I parallella review-lägen (alla utom strict_sequential) är den faktiska gränsen detta värde × 1,5, avrundat uppåt."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Total gräns för icke-test reviews",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Full-suite timeoutblockerare",
-    "description": "Styr om upprepade full-suite-timeouter blockerar uppgiften och föreslår en reparationsuppgift, eller fortsätter som slutlig varning.",
+    "label": "Uppgiftstesttimeoutblockerare",
+    "description": "Styr om upprepade uppgiftstest-timeouter blockerar uppgiften och föreslår en reparationsuppgift, eller fortsätter som slutlig varning.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Upprepade full-suite-timeouter blockerar slutförande och föreslår en reparationsuppgift."
+        "description": "Upprepade uppgiftstest-timeouter blockerar slutförande och föreslår en reparationsuppgift."
       },
       "false": {
         "label": "false",
-        "description": "Upprepade full-suite-timeouter rapporteras som varning och blockerar inte slutförande."
+        "description": "Upprepade uppgiftstest-timeouter rapporteras som varning och blockerar inte slutförande."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Full-suite timeout-omförsök",
-    "description": "Hur många gånger full-suite-kommandot körs om efter timeout innan timeoutpolicyn tillämpas."
+    "label": "Uppgiftstesttimeout-omförsök",
+    "description": "Hur många gånger uppgiftstest-kommandot körs om efter timeout innan timeoutpolicyn tillämpas."
   },
   "optional-checks-enabled": {
     "label": "Valfria kvalitetskontroller",
-    "description": "Styr om rådgivande självkontrollregler körs före kompilering, review och full-suite-validering. Regeländringar nedan använder samma granskade workflow set väg.",
+    "description": "Styr om rådgivande självkontrollregler körs före kompilering, review och uppgiftstest-validering. Regeländringar nedan använder samma granskade workflow set väg.",
     "options": {
       "true": {
         "label": "På",
-        "description": "Agenter kör de konfigurerade rådgivande självkontrollerna före dyra gates."
+        "description": "När checklistbevis behövs kör agenterna de konfigurerade rådgivande självkontrollerna före kompilering, granskning eller uppgiftstester."
       },
       "false": {
         "label": "Av",
-        "description": "Den valfria quality-checklist-gaten hoppas över utan att ersätta obligatoriska compile-, review- eller full-suite-gates."
+        "description": "Den valfria quality-checklist-gaten hoppas över utan att ersätta obligatoriska compile-, review- eller uppgiftstest-gates."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Av",
         "description": "Avsluta automatiskt när alla deluppgifter godkänts."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Stäng av review-delegering",
+    "description": "När på kan obligatoriska reviews inte delegeras till granskningsagenter, och uppgifts- och review-grindar stoppar säkert i stället för att köra reviews.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Review-delegering är av; grindar som kräver en review stoppar."
+      },
+      "false": {
+        "label": "Av",
+        "description": "Obligatoriska reviews delegeras till granskningsagenter."
       }
     }
   }

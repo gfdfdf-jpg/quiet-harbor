@@ -1,0 +1,399 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import {
+    evaluateProtectedControlPlaneManifest,
+    writeProtectedControlPlaneManifest
+} from '../../../gates/shared/helpers';
+import {
+    reconcileTimelineSummaryForTask,
+    readTimelineSummaryIndex
+} from '../../../gate-runtime/timeline-summary';
+import {
+    loadIndex,
+    rebuildAndPersistIndex
+} from '../../../gate-runtime/reviews-index';
+import {
+    cleanupStaleTaskEventLocks
+} from '../../../gate-runtime/task-events';
+import {
+    cleanupStaleReviewArtifactLocks,
+    type ReviewArtifactLockHealth
+} from '../../../gate-runtime/review-artifacts';
+import {
+    collectLockHealth
+} from '../../../validators/doctor-lock-health';
+import { parseTaskIdJsonlFileName, RESERVED_TASK_EVENT_TIMELINE_NAMES } from '../../../core/task-ids';
+import {
+    inspectDerivedCatalogHealth,
+    rebuildDerivedSqliteCatalog,
+    repairDerivedSqliteCatalog
+} from '../../../runtime/sqlite-catalog';
+import { ensureBundleExists } from '../shared-command-utils';
+import {
+    applyTaskEventSuffixMigration,
+    previewTaskEventSuffixMigration,
+    type TaskEventSuffixMigrationResult
+} from './task-event-suffix-migration';
+
+export type CatalogRepairAction = 'health' | 'drift' | 'repair' | 'rebuild';
+
+export interface RepairInspectResult {
+    targetRoot: string;
+    bundleRoot: string;
+    canonical_state: {
+        task_events: string;
+        review_artifacts: string;
+        protected_manifest: string;
+    };
+    derived_state: {
+        timeline_summary_path: string;
+        timeline_summary_present: boolean;
+        timeline_summary_entries: number;
+        reviews_index_path: string;
+        reviews_index_source: string;
+        reviews_index_entries: number;
+    };
+    protected_manifest: {
+        status: string;
+        manifest_path: string;
+        changed_files_count: number;
+    };
+    locks: {
+        task_event_active: number;
+        task_event_stale: number;
+        review_artifact_active: number;
+        review_artifact_stale: number;
+        completion_finalization_active: number;
+        completion_finalization_stale: number;
+    };
+}
+
+export interface RepairRebuildIndexesResult {
+    targetRoot: string;
+    bundleRoot: string;
+    dryRun: boolean;
+    task_event_files: number;
+    invalid_task_event_files: string[];
+    invalid_task_event_file_actions: RepairInvalidTaskEventFileAction[];
+    timeline_summary_path: string;
+    timeline_summary_entries_before: number;
+    timeline_summary_entries_after: number;
+    timeline_summary_rebuilt_tasks: string[];
+    timeline_summary_failed_tasks: string[];
+    reviews_index_path: string;
+    reviews_index_status: string;
+    reviews_index_entries_after: number;
+    warnings: string[];
+}
+
+export interface RepairInvalidTaskEventFileAction {
+    path: string;
+    action: 'ignore_invalid_task_id' | 'quarantine_candidate';
+    reason: string;
+}
+
+export interface RepairProtectedManifestResult {
+    targetRoot: string;
+    bundleRoot: string;
+    dryRun: boolean;
+    status_before: string;
+    manifest_path: string;
+    changed_files_count: number;
+    written: boolean;
+}
+
+export interface RepairLocksResult {
+    targetRoot: string;
+    bundleRoot: string;
+    dryRun: boolean;
+    cleanup_requested: boolean;
+    task_event_active: number;
+    task_event_stale: number;
+    review_artifact_active: number;
+    review_artifact_stale: number;
+    completion_finalization_active: number;
+    completion_finalization_stale: number;
+    removed_task_event_locks: string[];
+    removed_review_artifact_locks: string[];
+    retained_live_locks: string[];
+    warnings: string[];
+}
+
+export interface RepairTaskEventSuffixMigrationOptions {
+    apply: boolean;
+    expectedPlanSha256?: string;
+}
+
+function getReviewsRoot(bundleRoot: string): string {
+    return path.join(bundleRoot, 'runtime', 'reviews');
+}
+
+function getTaskEventsRoot(bundleRoot: string): string {
+    return path.join(bundleRoot, 'runtime', 'task-events');
+}
+
+function getTimelineSummaryPath(eventsRoot: string): string {
+    return path.join(eventsRoot, '.timeline-summary.json');
+}
+
+function listTaskEventTaskIds(eventsRoot: string): string[] {
+    try {
+        if (!fs.existsSync(eventsRoot) || !fs.statSync(eventsRoot).isDirectory()) {
+            return [];
+        }
+        return fs.readdirSync(eventsRoot)
+            .map((entry) => parseTaskIdJsonlFileName(entry))
+            .filter((taskId): taskId is string => taskId !== null)
+            .sort();
+    } catch {
+        return [];
+    }
+}
+
+function isReservedTaskEventJsonlFile(fileName: string): boolean {
+    if (!fileName.endsWith('.jsonl')) {
+        return false;
+    }
+    const stem = fileName.slice(0, -'.jsonl'.length).trim().toLowerCase();
+    return RESERVED_TASK_EVENT_TIMELINE_NAMES.has(stem);
+}
+
+function listInvalidTaskEventJsonlFiles(eventsRoot: string): string[] {
+    try {
+        if (!fs.existsSync(eventsRoot) || !fs.statSync(eventsRoot).isDirectory()) {
+            return [];
+        }
+        return fs.readdirSync(eventsRoot)
+            .filter((entry) =>
+                entry.endsWith('.jsonl')
+                && !isReservedTaskEventJsonlFile(entry)
+                && parseTaskIdJsonlFileName(entry) === null
+            )
+            .sort();
+    } catch {
+        return [];
+    }
+}
+
+function buildInvalidTaskEventFileActions(eventsRoot: string, fileNames: string[]): RepairInvalidTaskEventFileAction[] {
+    return fileNames.map((fileName) => ({
+        path: path.join(eventsRoot, fileName).replace(/\\/g, '/'),
+        action: 'quarantine_candidate',
+        reason: `Invalid task-event timeline filename '${fileName}' does not map to a canonical task id; repair rebuild-indexes ignores it so valid histories remain untouched.`
+    }));
+}
+
+function readTimelineEntryCount(eventsRoot: string): number {
+    return Object.keys(readTimelineSummaryIndex(eventsRoot)?.entries || {}).length;
+}
+
+function readReviewsIndexEntryCount(reviewsRoot: string): number {
+    try {
+        return loadIndex(reviewsRoot, { readOnly: true }).index.entries.length;
+    } catch {
+        return 0;
+    }
+}
+
+function countReviewArtifactLocks(
+    locks: ReviewArtifactLockHealth[],
+    status: 'ACTIVE' | 'STALE'
+): number {
+    return locks.filter((lock) => lock.status === status && lock.artifact_type !== 'completion-gate').length;
+}
+
+export function runRepairInspect(targetRoot: string): RepairInspectResult {
+    const resolvedTargetRoot = path.resolve(targetRoot);
+    const bundleRoot = ensureBundleExists(resolvedTargetRoot, 'repair inspect');
+    const eventsRoot = getTaskEventsRoot(bundleRoot);
+    const reviewsRoot = getReviewsRoot(bundleRoot);
+    const timelineSummary = readTimelineSummaryIndex(eventsRoot);
+    const reviewsIndex = loadIndex(reviewsRoot, { readOnly: true });
+    const protectedManifest = evaluateProtectedControlPlaneManifest(resolvedTargetRoot, null, true);
+    const lockHealth = collectLockHealth({ bundlePath: bundleRoot });
+
+    return {
+        targetRoot: resolvedTargetRoot,
+        bundleRoot,
+        canonical_state: {
+            task_events: path.join(eventsRoot, '<task-id>.jsonl').replace(/\\/g, '/'),
+            review_artifacts: reviewsRoot.replace(/\\/g, '/'),
+            protected_manifest: protectedManifest.manifest_path
+        },
+        derived_state: {
+            timeline_summary_path: getTimelineSummaryPath(eventsRoot).replace(/\\/g, '/'),
+            timeline_summary_present: timelineSummary !== null,
+            timeline_summary_entries: Object.keys(timelineSummary?.entries || {}).length,
+            reviews_index_path: path.join(reviewsRoot, 'reviews-index.json').replace(/\\/g, '/'),
+            reviews_index_source: reviewsIndex.source,
+            reviews_index_entries: reviewsIndex.index.entries.length
+        },
+        protected_manifest: {
+            status: protectedManifest.status,
+            manifest_path: protectedManifest.manifest_path,
+            changed_files_count: protectedManifest.changed_files.length
+        },
+        locks: {
+            task_event_active: lockHealth.lockHealth.active_count,
+            task_event_stale: lockHealth.lockHealth.stale_count,
+            review_artifact_active: countReviewArtifactLocks(lockHealth.reviewLockHealth.locks, 'ACTIVE'),
+            review_artifact_stale: countReviewArtifactLocks(lockHealth.reviewLockHealth.locks, 'STALE'),
+            completion_finalization_active: lockHealth.completionFinalizationLockHealth.active_count,
+            completion_finalization_stale: lockHealth.completionFinalizationLockHealth.stale_count
+        }
+    };
+}
+
+export function runRepairRebuildIndexes(targetRoot: string, confirm: boolean): RepairRebuildIndexesResult {
+    const resolvedTargetRoot = path.resolve(targetRoot);
+    const bundleRoot = ensureBundleExists(resolvedTargetRoot, 'repair rebuild-indexes');
+    const eventsRoot = getTaskEventsRoot(bundleRoot);
+    const reviewsRoot = getReviewsRoot(bundleRoot);
+    const taskIds = listTaskEventTaskIds(eventsRoot);
+    const invalidTaskEventFiles = listInvalidTaskEventJsonlFiles(eventsRoot);
+    const invalidTaskEventFileActions = buildInvalidTaskEventFileActions(eventsRoot, invalidTaskEventFiles);
+    const beforeTimelineEntries = readTimelineEntryCount(eventsRoot);
+    const rebuiltTasks: string[] = [];
+    const failedTasks: string[] = [];
+    const warnings: string[] = [];
+
+    if (confirm) {
+        for (const taskId of taskIds) {
+            try {
+                reconcileTimelineSummaryForTask(eventsRoot, taskId, undefined, { recoverMalformedIndex: true });
+                rebuiltTasks.push(taskId);
+            } catch (error: unknown) {
+                failedTasks.push(taskId);
+                warnings.push(`timeline-summary rebuild failed for ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+    }
+
+    const reviewsIndexResult = confirm
+        ? rebuildAndPersistIndex(reviewsRoot)
+        : {
+            status: 'dry_run',
+            index_path: path.join(reviewsRoot, 'reviews-index.json')
+        };
+
+    return {
+        targetRoot: resolvedTargetRoot,
+        bundleRoot,
+        dryRun: !confirm,
+        task_event_files: taskIds.length,
+        invalid_task_event_files: invalidTaskEventFiles,
+        invalid_task_event_file_actions: invalidTaskEventFileActions,
+        timeline_summary_path: getTimelineSummaryPath(eventsRoot).replace(/\\/g, '/'),
+        timeline_summary_entries_before: beforeTimelineEntries,
+        timeline_summary_entries_after: confirm ? readTimelineEntryCount(eventsRoot) : beforeTimelineEntries,
+        timeline_summary_rebuilt_tasks: rebuiltTasks,
+        timeline_summary_failed_tasks: failedTasks,
+        reviews_index_path: String(reviewsIndexResult.index_path).replace(/\\/g, '/'),
+        reviews_index_status: String(reviewsIndexResult.status),
+        reviews_index_entries_after: confirm ? readReviewsIndexEntryCount(reviewsRoot) : readReviewsIndexEntryCount(reviewsRoot),
+        warnings
+    };
+}
+
+export function runRepairProtectedManifest(targetRoot: string, confirm: boolean, expectedSnapshotSha256?: string): RepairProtectedManifestResult {
+    const resolvedTargetRoot = path.resolve(targetRoot);
+    const bundleRoot = ensureBundleExists(resolvedTargetRoot, 'repair protected-manifest');
+    const before = evaluateProtectedControlPlaneManifest(resolvedTargetRoot, null, { strict: true });
+    const manifestPath = confirm ? writeProtectedControlPlaneManifest(resolvedTargetRoot, { strict: true, expectedSnapshotSha256 }) : before.manifest_path;
+
+    return {
+        targetRoot: resolvedTargetRoot,
+        bundleRoot,
+        dryRun: !confirm,
+        status_before: before.status,
+        manifest_path: manifestPath.replace(/\\/g, '/'),
+        changed_files_count: before.changed_files.length,
+        written: confirm
+    };
+}
+
+export function runRepairLocks(targetRoot: string, options: { cleanupStale: boolean; confirm: boolean }): RepairLocksResult {
+    const resolvedTargetRoot = path.resolve(targetRoot);
+    const bundleRoot = ensureBundleExists(resolvedTargetRoot, 'repair locks');
+    const before = collectLockHealth({ bundlePath: bundleRoot });
+    const dryRun = !options.confirm;
+    const taskCleanup = options.cleanupStale
+        ? cleanupStaleTaskEventLocks(bundleRoot, { dryRun })
+        : null;
+    const reviewCleanup = options.cleanupStale
+        ? cleanupStaleReviewArtifactLocks(bundleRoot, { dryRun, excludeCompletionFinalizationLocks: true })
+        : null;
+    const retainedLiveLocks = [
+        ...(taskCleanup?.retained_live_locks || []),
+        ...(reviewCleanup?.retained_live_locks || [])
+    ];
+
+    return {
+        targetRoot: resolvedTargetRoot,
+        bundleRoot,
+        dryRun,
+        cleanup_requested: options.cleanupStale,
+        task_event_active: before.lockHealth.active_count,
+        task_event_stale: before.lockHealth.stale_count,
+        review_artifact_active: countReviewArtifactLocks(before.reviewLockHealth.locks, 'ACTIVE'),
+        review_artifact_stale: countReviewArtifactLocks(before.reviewLockHealth.locks, 'STALE'),
+        completion_finalization_active: before.completionFinalizationLockHealth.active_count,
+        completion_finalization_stale: before.completionFinalizationLockHealth.stale_count,
+        removed_task_event_locks: taskCleanup?.removed_locks || [],
+        removed_review_artifact_locks: reviewCleanup?.removed_locks || [],
+        retained_live_locks: retainedLiveLocks,
+        warnings: [
+            ...(taskCleanup?.warnings || []),
+            ...(reviewCleanup?.warnings || [])
+        ]
+    };
+}
+
+export function runCatalogRepairAction(
+    targetRoot: string,
+    action: CatalogRepairAction,
+    confirm: boolean
+): unknown {
+    if (action === 'health' || action === 'drift') {
+        return inspectDerivedCatalogHealth(targetRoot);
+    }
+    if (action === 'repair') {
+        return repairDerivedSqliteCatalog(targetRoot, { apply: confirm });
+    }
+    if (!confirm) {
+        const health = inspectDerivedCatalogHealth(targetRoot);
+        return {
+            status: 'dry_run',
+            canonicalReadable: health.canonicalReadable,
+            catalogPath: health.catalogPath,
+            canonicalSnapshotSha256: health.canonicalSnapshotSha256,
+            generation: health.generation,
+            diagnostic: `Rebuild preview: catalog status is ${health.status}; no files were changed.`
+        };
+    }
+    return rebuildDerivedSqliteCatalog(targetRoot, {
+        onProgress: (event) => {
+            if (process.stdout.isTTY) {
+                process.stderr.write(
+                    `Catalog rebuild ${event.phase}: ${event.completedRows}/${event.totalRows}\n`
+                );
+            }
+        }
+    });
+}
+
+export function runRepairTaskEventSuffixMigration(
+    targetRoot: string,
+    taskId: string,
+    options: RepairTaskEventSuffixMigrationOptions
+): TaskEventSuffixMigrationResult {
+    const resolvedTargetRoot = path.resolve(targetRoot);
+    const bundleRoot = ensureBundleExists(resolvedTargetRoot, 'repair task-events migrate-legacy-suffix');
+    if (!options.apply) {
+        return previewTaskEventSuffixMigration(resolvedTargetRoot, bundleRoot, taskId);
+    }
+    return applyTaskEventSuffixMigration(resolvedTargetRoot, bundleRoot, taskId, {
+        expectedPlanSha256: options.expectedPlanSha256 || ''
+    });
+}

@@ -1,60 +1,18 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { readInvocationPathObservation, observedInvocationValue } from '../../core/invocation-file-observation';
 import { bindContainedDestination, assertContainedDestination, writeContainedFile } from '../../core/contained-filesystem';
 import { readTransactionBytes } from '../../core/file-transaction-journal';
 import { countNextStepWork } from '../../core/next-step-measurement';
-import { assertCanonicalTaskId } from '../../core/task-ids';
-import { readClosedReviewBytes, resolveClosedReviewAuthentication, type ClosedReviewAuthentication } from '../review/review-closed-cycle-auth';
-import { advanceCadenceHead, bootstrapCadenceHead, readCoveredReviewCadenceFailure, verifyCadenceHead } from '../review/review-cadence-admission';
-import { ReviewCadenceWindowAccumulator } from '../review/review-cadence-window';
+import { readClosedReviewBytes, type ClosedReviewAuthentication } from '../review/review-closed-cycle-auth';
+import { advanceCadenceHead, bootstrapCadenceHead, verifyCadenceHead } from '../review/review-cadence-admission';
 import { captureTaskTimelineReadSnapshotByteLength, readTaskTimelineFileMetadataSnapshot,
     assertTaskTimelineAppendPrecondition } from './task-timeline-read-snapshot';
+import { enclosingAuthentication, HEAD_LIMIT, taskCadenceHeadPath } from './task-cadence-reader';
+export { beginCadenceVerifiedPass, CADENCE_WINDOW_LIMITS, taskCadenceHeadPath } from './task-cadence-reader';
 
-export const CADENCE_WINDOW_LIMITS = Object.freeze({ maxBytes: 2 * 1024 * 1024, maxLines: 8192, maxEvents: 4096, maxParseAttempts: 8192 });
-const HEAD_LIMIT = 16 * 1024;
 const EMPTY_SHA = createHash('sha256').digest('hex');
 const digest = (bytes: Buffer | null): string | null => bytes === null ? null : createHash('sha256').update(bytes).digest('hex');
-
-export function taskCadenceHeadPath(timelinePath: string, taskId: string): string {
-    return path.join(path.dirname(path.resolve(timelinePath)), assertCanonicalTaskId(taskId) + '.cadence-head.json');
-}
-
-function enclosingAuthentication(timelinePath: string): ClosedReviewAuthentication | null {
-    let current = path.dirname(path.resolve(timelinePath));
-    while (true) {
-        const git = path.join(current, '.git');
-        try {
-            const observed = readInvocationPathObservation(git);
-            if (observed) observedInvocationValue(observed.stat); else fs.lstatSync(git);
-            // An existing invalid closest .git/key must not select another ancestor's authority.
-            try { return resolveClosedReviewAuthentication(current, false); }
-            catch { return null; }
-        } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
-        }
-        const parent = path.dirname(current);
-        if (parent === current) return null;
-        current = parent;
-    }
-}
-
-export function beginCadenceVerifiedPass(timelinePath: string, taskId: string): ReviewCadenceWindowAccumulator | null {
-    try {
-        const headPath = taskCadenceHeadPath(timelinePath, taskId);
-        const bytes = readClosedReviewBytes(path.dirname(headPath), headPath, HEAD_LIMIT);
-        if (!bytes) return null;
-        const auth = enclosingAuthentication(timelinePath);
-        const metadata = readTaskTimelineFileMetadataSnapshot(timelinePath);
-        if (!auth || !metadata.valid || !metadata.exists || !metadata.sha256) return null;
-        const head = verifyCadenceHead(auth, taskId, metadata.sha256,
-            captureTaskTimelineReadSnapshotByteLength(timelinePath), bytes);
-        return new ReviewCadenceWindowAccumulator(CADENCE_WINDOW_LIMITS,
-            event => readCoveredReviewCadenceFailure(head, event));
-    } catch { return null; }
-}
 
 export interface CadenceAppendPublication {
     readonly auth: ClosedReviewAuthentication;

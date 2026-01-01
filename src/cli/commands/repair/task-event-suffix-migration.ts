@@ -1,17 +1,8 @@
-import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import {
-    buildEventIntegrityHash,
-    LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION,
-    MAX_TASK_TIMELINE_JSONL_LINES,
-    parseTaskTimelineJsonlContent,
-    TASK_EVENT_INTEGRITY_SCHEMA_VERSION,
-    toTrimmedLowerCaseString,
-    toTrimmedString
-} from '../../../gate-runtime/timeline/task-events-helpers';
+import { toTrimmedLowerCaseString } from '../../../gate-runtime/timeline/task-events-helpers';
 import { MAX_TASK_TIMELINE_SNAPSHOT_BYTES } from '../../../gate-runtime/timeline/task-timeline-read-snapshot';
 import { inspectTaskEventFile } from '../../../gate-runtime/timeline/task-events-integrity';
 import { withFilesystemLock } from '../../../gate-runtime/timeline/task-events-locking';
@@ -23,9 +14,9 @@ import {
     writeExclusiveRepoFile,
     type AuthenticatedRepoFileSnapshot
 } from '../../../gates/split-required/split-required-wip-restore-plan';
+import { analyzeTimeline, SHA256_PATTERN } from './task-event-suffix-analysis';
 
 const MIGRATION_OPERATION = 'task-event-legacy-suffix-migration';
-const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 
 type MigrationStatus = 'READY' | 'REJECTED' | 'ALREADY_CURRENT' | 'APPLIED';
 
@@ -56,16 +47,6 @@ export interface ApplyTaskEventSuffixMigrationOptions {
     expectedPlanSha256: string;
     beforeReplace?: () => void;
     afterReplace?: () => void;
-}
-
-interface TimelineAnalysis {
-    status: 'READY' | 'REJECTED' | 'ALREADY_CURRENT';
-    reasonCode: string;
-    diagnostic: string;
-    anchorLine: number | null;
-    suffixStartLine: number | null;
-    suffixEventCount: number;
-    migratedContent: Buffer | null;
 }
 
 interface PreparedMigration {
@@ -125,238 +106,6 @@ function buildResult(
     };
 }
 
-function rejectAnalysis(reasonCode: string, diagnostic: string): TimelineAnalysis {
-    return {
-        status: 'REJECTED',
-        reasonCode,
-        diagnostic,
-        anchorLine: null,
-        suffixStartLine: null,
-        suffixEventCount: 0,
-        migratedContent: null
-    };
-}
-
-function normalizePreviousHash(value: unknown): string | null {
-    if (value == null || !String(value).trim()) {
-        return null;
-    }
-    return String(value).trim().toLowerCase();
-}
-
-function cloneEventWithMigratedIntegrity(
-    event: Record<string, unknown>,
-    previousHash: string
-): { event: Record<string, unknown>; eventHash: string } {
-    const sourceIntegrity = event.integrity as Record<string, unknown>;
-    const integrity: Record<string, unknown> = {
-        ...sourceIntegrity,
-        schema_version: TASK_EVENT_INTEGRITY_SCHEMA_VERSION,
-        prev_event_sha256: previousHash
-    };
-    delete integrity.event_sha256;
-    const migratedEvent = { ...event, integrity };
-    const eventHash = buildEventIntegrityHash(migratedEvent);
-    if (!eventHash) {
-        throw new Error('Unable to build migrated task-event integrity hash.');
-    }
-    integrity.event_sha256 = eventHash;
-    return { event: migratedEvent, eventHash };
-}
-
-function analyzeTimeline(taskId: string, sourceContent: Buffer): TimelineAnalysis {
-    if (!isUtf8(sourceContent)) {
-        return rejectAnalysis('invalid_utf8', 'Task timeline is not valid UTF-8.');
-    }
-    const entries = parseTaskTimelineJsonlContent(sourceContent.toString('utf8'));
-    if (entries.length === 0) {
-        return rejectAnalysis('timeline_empty', 'Task timeline contains no event records.');
-    }
-    if (entries.length > MAX_TASK_TIMELINE_JSONL_LINES) {
-        return rejectAnalysis(
-            'timeline_oversized',
-            `Task timeline exceeds the ${MAX_TASK_TIMELINE_JSONL_LINES} event-line limit.`
-        );
-    }
-
-    let legacyPrefixCount = 0;
-    let integrityStarted = false;
-    let expectedSequence: number | null = null;
-    let previousHash: string | null = null;
-    let sawCurrentSchema = false;
-    let suffixStartIndex: number | null = null;
-    const seenHashes = new Set<string>();
-
-    for (let index = 0; index < entries.length; index += 1) {
-        const entry = entries[index];
-        const event = entry.record;
-        if (!event) {
-            return rejectAnalysis(
-                'invalid_json',
-                `Task timeline contains invalid JSON at line ${entry.lineNumber}.`
-            );
-        }
-        if (toTrimmedString(event.task_id) !== taskId) {
-            return rejectAnalysis(
-                'foreign_task',
-                `Task timeline contains a foreign or missing task_id at line ${entry.lineNumber}.`
-            );
-        }
-
-        const integrityValue = event.integrity;
-        if (!integrityValue || typeof integrityValue !== 'object' || Array.isArray(integrityValue)) {
-            if (integrityStarted) {
-                return rejectAnalysis(
-                    'mixed_unverified_suffix',
-                    `Task timeline contains an unverified event after integrity started at line ${entry.lineNumber}.`
-                );
-            }
-            legacyPrefixCount += 1;
-            continue;
-        }
-
-        integrityStarted = true;
-        const integrity = integrityValue as Record<string, unknown>;
-        const schemaVersion = integrity.schema_version;
-        if (
-            schemaVersion !== LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION
-            && schemaVersion !== TASK_EVENT_INTEGRITY_SCHEMA_VERSION
-        ) {
-            return rejectAnalysis(
-                'unknown_integrity_schema',
-                `Task timeline has an unsupported integrity schema at line ${entry.lineNumber}.`
-            );
-        }
-
-        const taskSequence = integrity.task_sequence;
-        if (!Number.isSafeInteger(taskSequence) || Number(taskSequence) <= 0) {
-            return rejectAnalysis(
-                'invalid_sequence',
-                `Task timeline has an invalid task_sequence at line ${entry.lineNumber}.`
-            );
-        }
-        const sequence = Number(taskSequence);
-        const eventHash = toTrimmedLowerCaseString(integrity.event_sha256);
-        if (!SHA256_PATTERN.test(eventHash) || buildEventIntegrityHash(event) !== eventHash) {
-            return rejectAnalysis(
-                'invalid_event_hash',
-                `Task timeline event_sha256 mismatch at line ${entry.lineNumber}.`
-            );
-        }
-        if (seenHashes.has(eventHash)) {
-            return rejectAnalysis(
-                'replayed_event',
-                `Task timeline contains a duplicate or replayed event at line ${entry.lineNumber}.`
-            );
-        }
-        if (expectedSequence == null) {
-            expectedSequence = legacyPrefixCount + 1;
-        }
-        if (sequence !== expectedSequence) {
-            return rejectAnalysis(
-                'invalid_sequence',
-                `Task timeline sequence mismatch at line ${entry.lineNumber}: expected ${expectedSequence}, got ${sequence}.`
-            );
-        }
-
-        const prevEventHash = normalizePreviousHash(integrity.prev_event_sha256);
-        if (prevEventHash !== previousHash) {
-            return rejectAnalysis(
-                'invalid_hash_chain',
-                `Task timeline prev_event_sha256 mismatch at line ${entry.lineNumber}.`
-            );
-        }
-        seenHashes.add(eventHash);
-
-        if (schemaVersion === TASK_EVENT_INTEGRITY_SCHEMA_VERSION) {
-            if (suffixStartIndex !== null) {
-                return rejectAnalysis(
-                    'mixed_legacy_suffix',
-                    `Task timeline legacy suffix is non-terminal at line ${entry.lineNumber}.`
-                );
-            }
-            sawCurrentSchema = true;
-        } else if (sawCurrentSchema && suffixStartIndex === null) {
-            suffixStartIndex = index;
-        }
-
-        previousHash = eventHash;
-        expectedSequence = sequence + 1;
-    }
-
-    if (!sawCurrentSchema) {
-        return rejectAnalysis(
-            'unanchored_legacy_timeline',
-            'Task timeline has no trusted current-schema event before a legacy suffix.'
-        );
-    }
-    if (suffixStartIndex === null) {
-        return {
-            status: 'ALREADY_CURRENT',
-            reasonCode: 'already_current',
-            diagnostic: 'Task timeline has no authenticated legacy suffix to migrate.',
-            anchorLine: null,
-            suffixStartLine: null,
-            suffixEventCount: 0,
-            migratedContent: null
-        };
-    }
-
-    const anchorEntry = entries[suffixStartIndex - 1];
-    const anchorIntegrity = anchorEntry?.record?.integrity as Record<string, unknown> | undefined;
-    if (!anchorEntry || anchorIntegrity?.schema_version !== TASK_EVENT_INTEGRITY_SCHEMA_VERSION) {
-        return rejectAnalysis(
-            'ambiguous_anchor',
-            'Task timeline legacy suffix is not immediately anchored to a current-schema event.'
-        );
-    }
-
-    const replacements = new Map<number, Buffer>();
-    let migratedPreviousHash = toTrimmedLowerCaseString(anchorIntegrity.event_sha256);
-    for (let index = suffixStartIndex; index < entries.length; index += 1) {
-        const entry = entries[index];
-        const event = entry.record as Record<string, unknown>;
-        const migrated = cloneEventWithMigratedIntegrity(event, migratedPreviousHash);
-        replacements.set(entry.lineNumber, Buffer.from(JSON.stringify(migrated.event), 'utf8'));
-        migratedPreviousHash = migrated.eventHash;
-    }
-
-    const migratedChunks: Buffer[] = [];
-    let lineNumber = 1;
-    let lineStart = 0;
-    let unchangedStart = 0;
-    for (let offset = 0; offset <= sourceContent.length; offset += 1) {
-        if (offset < sourceContent.length && sourceContent[offset] !== 0x0A) {
-            continue;
-        }
-        const replacement = replacements.get(lineNumber);
-        if (replacement) {
-            const lineEndingStart = offset > lineStart && sourceContent[offset - 1] === 0x0D
-                ? offset - 1
-                : offset;
-            migratedChunks.push(
-                sourceContent.subarray(unchangedStart, lineStart),
-                replacement,
-                sourceContent.subarray(lineEndingStart, offset)
-            );
-            unchangedStart = offset;
-        }
-        lineStart = offset + 1;
-        lineNumber += 1;
-    }
-    migratedChunks.push(sourceContent.subarray(unchangedStart));
-
-    return {
-        status: 'READY',
-        reasonCode: 'legacy_suffix_ready',
-        diagnostic: 'Authenticated terminal legacy suffix is eligible for migration.',
-        anchorLine: anchorEntry.lineNumber,
-        suffixStartLine: entries[suffixStartIndex].lineNumber,
-        suffixEventCount: entries.length - suffixStartIndex,
-        migratedContent: Buffer.concat(migratedChunks)
-    };
-}
-
 function identitySha256(identity: fs.Stats): string {
     return sha256(JSON.stringify({
         dev: identity.dev,
@@ -399,22 +148,18 @@ function prepareMigration(repoRoot: string, bundleRoot: string, rawTaskId: strin
         const analysis = analyzeTimeline(taskId, sourceSnapshot.content);
         const sourceSha256 = sha256(sourceSnapshot.content);
         const sourceIdentitySha256 = identitySha256(sourceSnapshot.identity);
+        const result = buildResult(taskId, timelinePath, {
+            status: analysis.status,
+            reason_code: analysis.reasonCode,
+            diagnostic: analysis.diagnostic,
+            source_sha256: sourceSha256,
+            source_identity_sha256: sourceIdentitySha256,
+            anchor_line: analysis.anchorLine,
+            suffix_start_line: analysis.suffixStartLine,
+            suffix_event_count: analysis.suffixEventCount
+        });
         if (analysis.status !== 'READY' || !analysis.migratedContent) {
-            return {
-                result: buildResult(taskId, timelinePath, {
-                    status: analysis.status,
-                    reason_code: analysis.reasonCode,
-                    diagnostic: analysis.diagnostic,
-                    source_sha256: sourceSha256,
-                    source_identity_sha256: sourceIdentitySha256,
-                    anchor_line: analysis.anchorLine,
-                    suffix_start_line: analysis.suffixStartLine,
-                    suffix_event_count: analysis.suffixEventCount
-                }),
-                sourceSnapshot,
-                migratedContent: null,
-                repoRelativeTimelinePath
-            };
+            return { result, sourceSnapshot, migratedContent: null, repoRelativeTimelinePath };
         }
 
         const migratedSha256 = sha256(analysis.migratedContent);
@@ -432,19 +177,7 @@ function prepareMigration(repoRoot: string, bundleRoot: string, rawTaskId: strin
         };
         const planSha256 = sha256(JSON.stringify(planBody));
         return {
-            result: buildResult(taskId, timelinePath, {
-                status: 'READY',
-                changed: true,
-                reason_code: analysis.reasonCode,
-                diagnostic: analysis.diagnostic,
-                source_sha256: sourceSha256,
-                source_identity_sha256: sourceIdentitySha256,
-                migrated_sha256: migratedSha256,
-                plan_sha256: planSha256,
-                anchor_line: analysis.anchorLine,
-                suffix_start_line: analysis.suffixStartLine,
-                suffix_event_count: analysis.suffixEventCount
-            }),
+            result: { ...result, changed: true, migrated_sha256: migratedSha256, plan_sha256: planSha256 },
             sourceSnapshot,
             migratedContent: analysis.migratedContent,
             repoRelativeTimelinePath
@@ -631,6 +364,34 @@ function verifyAppliedMigrationReceipt(
     };
 }
 
+function confirmAppliedMigration(
+    repoRoot: string,
+    bundleRoot: string,
+    prepared: PreparedMigration,
+    expectedPlanSha256: string,
+    timelinePath: string
+): TaskEventSuffixMigrationResult {
+    const receipt = verifyAppliedMigrationReceipt(
+        repoRoot,
+        bundleRoot,
+        prepared,
+        expectedPlanSha256
+    );
+    const integrity = inspectTaskEventFile(timelinePath, prepared.result.task_id);
+    if (integrity.status !== 'PASS' && integrity.status !== 'PASS_WITH_LEGACY_PREFIX') {
+        throw new Error('Already-current task timeline failed integrity verification.');
+    }
+    return {
+        ...prepared.result,
+        dry_run: false,
+        plan_sha256: expectedPlanSha256,
+        migrated_sha256: receipt.migratedSha256,
+        backup_path: receipt.backupPath,
+        backup_manifest_path: receipt.manifestPath,
+        integrity_status: integrity.status
+    };
+}
+
 function rollbackMigratedTimeline(
     repoRoot: string,
     prepared: PreparedMigration
@@ -685,25 +446,7 @@ export function applyTaskEventSuffixMigration(
     }, () => {
         const prepared = prepareMigration(repoRoot, bundleRoot, safeTaskId);
         if (prepared.result.status === 'ALREADY_CURRENT') {
-            const receipt = verifyAppliedMigrationReceipt(
-                repoRoot,
-                bundleRoot,
-                prepared,
-                expectedPlanSha256
-            );
-            const integrity = inspectTaskEventFile(timelinePath, safeTaskId);
-            if (integrity.status !== 'PASS' && integrity.status !== 'PASS_WITH_LEGACY_PREFIX') {
-                throw new Error('Already-current task timeline failed integrity verification.');
-            }
-            return {
-                ...prepared.result,
-                dry_run: false,
-                plan_sha256: expectedPlanSha256,
-                migrated_sha256: receipt.migratedSha256,
-                backup_path: receipt.backupPath,
-                backup_manifest_path: receipt.manifestPath,
-                integrity_status: integrity.status
-            };
+            return confirmAppliedMigration(repoRoot, bundleRoot, prepared, expectedPlanSha256, timelinePath);
         }
         if (
             prepared.result.status !== 'READY'

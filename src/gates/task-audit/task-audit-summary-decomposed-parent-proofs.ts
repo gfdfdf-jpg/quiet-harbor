@@ -18,6 +18,7 @@ import {
 import { readNativeAuditedNoOpSourceAcceptance, type NativeChildAuditReader } from './task-audit-summary-no-op-source';
 
 const MAX_PROOF_INPUT_BYTES = 8 * 1024 * 1024;
+export const INHERITED_GIT_PROOF_REFUSAL = 'Git proof rejects inherited repository environment overrides.';
 const GIT_OBJECT_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const SOURCE_GIT_OPTIONS = { maxBuffer: 64 * 1024, timeoutMs: 10000 };
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
@@ -85,7 +86,7 @@ function readCurrentNativeSourceEvent(file: string, taskId: string): Record<stri
         throw new Error(`Native child ${taskId} source acceptance requires an intact task timeline.`);
     }
     if (!selected) {
-        throw new MissingNativeChildSourceAcceptanceError(`Native child ${taskId} is missing TASK_SOURCE_COMMIT_ACCEPTED evidence; an audited no-op alone does not prove source acceptance.`);
+        throw new MissingNativeChildSourceAcceptanceError(`Native child ${taskId} is missing TASK_SOURCE_COMMIT_ACCEPTED evidence; an audited no-op alone does not prove source acceptance. If its commit exists, repeat gate human-commit for ${taskId}.`);
     }
     if (selected.schema_version !== 2 || selected.outcome !== 'PASS'
         || selected.task_id !== taskId || !isPlainRecord(selected.details) || duplicate) {
@@ -257,7 +258,7 @@ function validateExactGitSource(
         .trim().split(/\r?\n/u).concat('GIT_NAMESPACE');
     const inherited = new Set(Object.keys(process.env).map(name => name.toUpperCase()));
     if (localVariables.some(name => inherited.has(name.toUpperCase()))) {
-        throw new Error('Git proof rejects inherited repository environment overrides.');
+        throw new Error(INHERITED_GIT_PROOF_REFUSAL);
     }
     const [gitRoot, grafts, head] = runGit(root, ['--no-replace-objects', 'rev-parse', '--show-toplevel',
         '--git-path', 'info/grafts', 'HEAD'], SOURCE_GIT_OPTIONS).trim().split(/\r?\n/u);
@@ -269,7 +270,8 @@ function validateExactGitSource(
         || [source.commitSha, source.treeSha, ...parentCommitShas].some(sha => sha.length !== head.length)) {
         throw new Error('Git source object identity does not match the repository format.');
     }
-    const ancestry = runGit(root, ['--no-replace-objects', 'rev-list', '--parents', '--ancestry-path', '--full-history',
+    // HEAD..HEAD is empty. The raw HEAD commit, tree and parent headers are still verified below.
+    const ancestry = source.commitSha === head ? '' : runGit(root, ['--no-replace-objects', 'rev-list', '--parents', '--ancestry-path', '--full-history',
         `${source.commitSha}..${head}`], SOURCE_GIT_OPTIONS).trim();
     const rows = [[source.commitSha, ...parentCommitShas],
         ...ancestry.split('\n').filter(Boolean).map(line => line.trim().split(' '))];
@@ -422,6 +424,7 @@ function validateCompositionRecord(record: Record<string, unknown>, native: Retu
         || record.schema_version !== 1 || record.event_source !== 'native-intermediate-command'
         || record.task_id !== request.taskId || record.command !== request.command || record.status !== 'PASSED'
         || record.exit_code !== 0 || record.timed_out !== false || record.cancelled !== false || record.expected_failure === true
+        || record.output_truncated === true
         || !['node-test', 'targeted-test', 'typecheck', 'validation'].includes(String(record.command_source))
         || !Number.isFinite(record.duration_ms) || Number(record.duration_ms) < 0
         || (record.coverage_contract_sha256 ?? null) !== request.coverageContractSha256

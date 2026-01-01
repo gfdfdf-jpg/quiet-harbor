@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import { hasGitWorktreeMetadata } from '../../core/git-helpers';
 
 import {
     getClassificationConfig,
@@ -8,7 +9,8 @@ import {
 } from '../preflight/classify-change';
 import {
     buildDomainScopeFingerprints,
-    normalizeDomainScopeFingerprints
+    normalizeDomainScopeFingerprints,
+    supportingDocuments
 } from './domain-scope-fingerprints';
 import {
     isReviewReuseNeutralCloseoutEvidencePath
@@ -75,7 +77,7 @@ export function buildCompileEvidenceDocsOnlyExtensionReadinessFromEvidence(
     const compileFileSet = new Set(compileChangedFiles);
     const addedFiles = currentChangedFiles.filter((entry) => !compileFileSet.has(entry));
     const removedFiles = compileChangedFiles.filter((entry) => !currentChangedFiles.includes(entry));
-    if (addedFiles.length === 0 || removedFiles.length > 0) {
+    if (removedFiles.length > 0 || (!addedFiles.length && !isPlainRecord(compileEvidence.domain_scope_fingerprints))) {
         return null;
     }
 
@@ -96,13 +98,9 @@ export function buildCompileEvidenceDocsOnlyExtensionReadinessFromEvidence(
         isPlainRecord(compileEvidence.domain_scope_fingerprints)
             ? compileEvidence.domain_scope_fingerprints
             : null
-    ) || buildDomainScopeFingerprints({
-        repoRoot,
-        detectionSource,
-        includeUntracked,
-        changedFiles: compileChangedFiles
-    });
+    );
 
+    if (!compiledDomainScopeFingerprints && !scopeContentSha256) return null;
     return buildDocsOnlyDeltaReadiness(
         repoRoot,
         currentChangedFiles,
@@ -128,6 +126,25 @@ export function getDocImpactDeclaredDocsUpdated(docImpactPath: string | null | u
     return Array.isArray(docImpact.docs_updated)
         ? [...new Set(docImpact.docs_updated.map((entry) => normalizePath(entry)).filter(Boolean))].sort()
         : [];
+}
+
+function editedDocuments(repoRoot: string, expected: ReturnType<typeof normalizeDomainScopeFingerprints>,
+    current: ReturnType<typeof buildDomainScopeFingerprints>): string[] | null {
+    if (!expected?.domains.docs.changed_files.length) return [];
+    const before = expected.domains.docs;
+    const after = current.domains.docs;
+    if (before.scope_sha256 === after.scope_sha256) return [];
+    // When a new file is added, compare the original document set separately.
+    const closeout = expected.domains.closeout;
+    const retained = before.changed_files_sha256 === after.changed_files_sha256
+        && closeout.changed_files_sha256 === current.domains.closeout.changed_files_sha256 ? current.domains
+        : buildDomainScopeFingerprints({ repoRoot, detectionSource: current.detection_source,
+            includeUntracked: current.include_untracked, changedFiles: [...before.changed_files, ...closeout.changed_files] }).domains;
+    if (before.scope_sha256 && before.scope_sha256 === retained.docs.scope_sha256) return [];
+    const docs = supportingDocuments(repoRoot, expected);
+    if (!docs.length || docs.length !== before.changed_files.length || !closeout.scope_sha256
+        || closeout.scope_sha256 !== retained.closeout.scope_sha256) return null;
+    return docs;
 }
 
 export function buildDocsOnlyDeltaReadiness(
@@ -156,9 +173,7 @@ export function buildDocsOnlyDeltaReadiness(
     const currentFiles = [...new Set(currentChangedFiles.map((entry) => normalizePath(entry)).filter(Boolean))].sort();
     const missingPreflightFiles = preflightChangedFiles.filter((entry) => !currentFiles.includes(entry));
     const docsOnlyDeltaFiles = currentFiles.filter((entry) => !preflightSet.has(entry));
-    if (missingPreflightFiles.length > 0 || docsOnlyDeltaFiles.length === 0) {
-        return null;
-    }
+    if (missingPreflightFiles.length || (!docsOnlyDeltaFiles.length && !expectedDomainScopeFingerprints?.domains.docs.changed_files.length)) return null;
 
     const declaredDocsSet = declaredDocsUpdated.length > 0
         ? new Set(declaredDocsUpdated.map((entry) => normalizePath(entry)).filter(Boolean))
@@ -169,10 +184,11 @@ export function buildDocsOnlyDeltaReadiness(
         includeUntracked,
         changedFiles: currentFiles
     });
-    const acceptedDocsDeltaFiles = docsOnlyDeltaFiles.filter((filePath) => {
-        const normalizedPath = normalizePath(filePath);
-        return currentDomainScopeFingerprints.domains.docs.changed_files.includes(normalizedPath);
-    });
+    const domains = currentDomainScopeFingerprints.domains;
+    const edited = editedDocuments(repoRoot, expectedDomainScopeFingerprints, currentDomainScopeFingerprints);
+    if (!edited || (!docsOnlyDeltaFiles.length && !edited.length)) return null;
+    docsOnlyDeltaFiles.push(...edited);
+    const acceptedDocsDeltaFiles = docsOnlyDeltaFiles.filter(file => domains.docs.changed_files.includes(file));
     const acceptedCloseoutDeltaFiles = docsOnlyDeltaFiles.filter((filePath) => {
         const normalizedPath = normalizePath(filePath);
         return currentDomainScopeFingerprints.domains.closeout.changed_files.includes(normalizedPath)
@@ -191,9 +207,9 @@ export function buildDocsOnlyDeltaReadiness(
     if (expectedDomainScopeFingerprints) {
         const protectedDomains = ['implementation', 'test', 'config'] as const;
         const staleDomains = protectedDomains.filter((domain) => (
-            expectedDomainScopeFingerprints.domains[domain].scope_sha256
-            && currentDomainScopeFingerprints.domains[domain].scope_sha256
-            && expectedDomainScopeFingerprints.domains[domain].scope_sha256
+            !expectedDomainScopeFingerprints.domains[domain].scope_sha256
+            || !currentDomainScopeFingerprints.domains[domain].scope_sha256
+            || expectedDomainScopeFingerprints.domains[domain].scope_sha256
                 !== currentDomainScopeFingerprints.domains[domain].scope_sha256
         ));
         if (staleDomains.length > 0) {
@@ -288,7 +304,8 @@ export function readCurrentGitWorkspaceSnapshot(
                 noCache: true,
                 readOnly: true
             });
-    } catch {
+    } catch (error) {
+        if (hasGitWorktreeMetadata(repoRoot)) throw error;
         return null;
     }
 }

@@ -72,7 +72,7 @@ function snapshot(repoRoot: string): Record<string, string> {
 function blockedPlan(repoRoot: string): ReturnType<typeof resolveNextStep> {
     const before = snapshot(repoRoot);
     const result = resolveNextStep({ repoRoot, taskId: TASK_ID });
-    assert.equal(result.status, 'BLOCKED');
+    assert.equal(result.status, 'READY');
     assert.equal(result.next_gate, 'task-plan-integrity', result.reason);
     assert.deepEqual(result.commands, []);
     assert.match(result.reason, /frozen attached JSON task plan/i);

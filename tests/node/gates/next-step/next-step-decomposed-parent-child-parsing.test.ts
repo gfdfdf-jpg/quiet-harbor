@@ -11,6 +11,7 @@ import {
     readDecomposedTaskProvenance
 } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -610,9 +611,10 @@ describe('gates/next-step decomposed parent child parsing', () => {
         const result = resolveNextStep({ taskId: 'T-960', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, null);
-        assert.equal(result.commands.length, 0);
+        // No agent command can progress this parent: only the operator's read-only reopen preview is offered.
+        assert.deepEqual(result.commands.map(entry => entry.label), [SAFE_EXIT_LABEL]);
         assert.equal(result.final_report, null);
         assert.match(result.reason, /Git workspace.*SOURCE/iu);
         assert.ok(taskMd.includes('| T-960 | 🟪 DECOMPOSED |'));
@@ -897,7 +899,7 @@ describe('gates/next-step decomposed parent child parsing', () => {
 
         const result = resolveNextStep({ taskId: 'T-NEXT-1', repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'task-id-casing');
         assert.ok(result.commands[0].command.includes('next-step "T-next-1"'));
     });

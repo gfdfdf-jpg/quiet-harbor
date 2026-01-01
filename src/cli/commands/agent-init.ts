@@ -4,6 +4,7 @@ import { buildFullSuiteDisabledGuidance, RECOMMENDED_UI_ACTIONS_COMMAND } from '
 import { runAgentInit } from '../../lifecycle/agent-init';
 import { getNodeBundleCliCommand } from '../../materialization/command-constants';
 import { getStatusSnapshot } from '../../validators/status';
+import { formatVerifyViolations } from '../../validators/verify';
 import { buildProfileAwareQueueNextLine } from '../../validators/task-command';
 import {
     buildAgentReportBlock,
@@ -50,15 +51,8 @@ export function buildAgentInitOutput(result: ReturnType<typeof runAgentInit>): s
     }));
     lines.push('');
     lines.push(`Verify: ${result.verifyPassed ? 'PASS' : 'FAIL'}`);
+    if (!result.verifyPassed) lines.push(...formatVerifyViolations(result.verifyResult.violations ?? {}));
     lines.push(`ManifestValidation: ${result.manifestPassed ? 'PASS' : 'FAIL'}`);
-    lines.push(`ProjectRulesUpdated: ${result.projectRulesUpdated ? 'True' : 'False'}`);
-    lines.push(`SkillsPromptCompleted: ${result.skillsPromptCompleted ? 'True' : 'False'}`);
-    lines.push(`OrdinaryDocPaths: ${result.ordinaryDocPaths.length > 0 ? result.ordinaryDocPaths.join(', ') : 'none'}`);
-    lines.push(`OrdinaryDocPathsDiscovered: ${result.ordinaryDocPathsDiscovered.length > 0 ? result.ordinaryDocPathsDiscovered.join(', ') : 'none'}`);
-    lines.push(`OrdinaryDocPathsConfirmed: ${result.ordinaryDocPathsConfirmed ? 'True' : 'False'}`);
-    lines.push(`OrdinaryDocPathsNeedsConfirmation: ${result.ordinaryDocPathsNeedsConfirmation ? 'True' : 'False'}`);
-    lines.push(`OrdinaryDocPathsConfig: ${result.ordinaryDocPathsConfigPath}`);
-    lines.push(`OrdinaryDocPathsEdit: ${result.ordinaryDocPathsEditHint}`);
     lines.push(`ProjectMemory: initialized=${result.projectMemoryInitialized}; validated=${result.projectMemoryValidated}; mode=${result.projectMemoryMode}`);
     lines.push(`ProjectMemoryDir: ${result.projectMemoryDir}`);
     lines.push('ProjectMemoryReadFirst:');
@@ -67,6 +61,16 @@ export function buildAgentInitOutput(result: ReturnType<typeof runAgentInit>): s
     lines.push(`ProjectMemoryBootstrapReport: ${result.projectMemoryBootstrapReport}`);
     if (snapshot.mandatoryFullSuiteEnabled === false) {
         lines.push(`FullSuiteValidationNotice: ${buildFullSuiteDisabledGuidance(getNodeBundleCliCommand())}`);
+    }
+    if (result.projectMemoryInitialized && result.projectMemoryValidated) {
+        lines.push(`ProjectRulesUpdated: ${result.projectRulesUpdated ? 'True' : 'False'}`);
+        lines.push(`SkillsPromptCompleted: ${result.skillsPromptCompleted ? 'True' : 'False'}`);
+        lines.push(`OrdinaryDocPaths: ${result.ordinaryDocPaths.length > 0 ? result.ordinaryDocPaths.join(', ') : 'none'}`);
+        lines.push(`OrdinaryDocPathsDiscovered: ${result.ordinaryDocPathsDiscovered.length > 0 ? result.ordinaryDocPathsDiscovered.join(', ') : 'none'}`);
+        lines.push(`OrdinaryDocPathsConfirmed: ${result.ordinaryDocPathsConfirmed ? 'True' : 'False'}`);
+        lines.push(`OrdinaryDocPathsNeedsConfirmation: ${result.ordinaryDocPathsNeedsConfirmation ? 'True' : 'False'}`);
+        lines.push(`OrdinaryDocPathsConfig: ${result.ordinaryDocPathsConfigPath}`);
+        lines.push(`OrdinaryDocPathsEdit: ${result.ordinaryDocPathsEditHint}`);
     }
     if (result.readyForTasks) {
         lines.push(`RecommendedUiCommand: ${RECOMMENDED_UI_ACTIONS_COMMAND}`);
@@ -77,7 +81,7 @@ export function buildAgentInitOutput(result: ReturnType<typeof runAgentInit>): s
     }
     lines.push(`ActiveAgentFiles: ${result.activeAgentFiles.join(', ')}`);
     lines.push(`AgentInitStatePath: ${result.agentInitStatePath}`);
-    lines.push(`AgentInit: ${result.readyForTasks ? 'PASS' : 'FAIL'}`);
+    lines.push(`AgentInit: ${result.readyForTasks ? 'PASS' : result.memoryStepPassed ? 'MEMORY_ACCEPTED' : 'FAIL'}`);
     return lines.join('\n');
 }
 
@@ -86,6 +90,12 @@ export function buildAgentInitNextStep(result: ReturnType<typeof runAgentInit>):
         return buildProfileAwareQueueNextLine(result.targetRoot, result.bundleRoot || '', getNodeBundleCliCommand());
     }
 
+    if (!result.projectMemoryInitialized || !result.projectMemoryValidated) {
+        if (!result.projectMemoryInitialized) {
+            return 'Next: project memory bootstrap is incomplete. Check the missing template warnings and repair the installation before retrying agent-init. New document selections were not saved.';
+        }
+        return 'Next: project memory validation failed. Inspect the repository and enrich project memory from evidence per AGENT_INIT_PROMPT.md. Rerun agent-init to validate memory before proposing settings. New document selections were not saved.';
+    }
     const blockers: string[] = [];
     if (!result.projectRulesUpdated) {
         blockers.push('project rules are not marked as updated');
@@ -94,22 +104,17 @@ export function buildAgentInitNextStep(result: ReturnType<typeof runAgentInit>):
         blockers.push('specialist skills question is not marked as completed; ask it in the user language, allow a no answer, then rerun with --skills-prompted yes');
     }
     if (result.ordinaryDocPathsNeedsConfirmation) {
-        blockers.push('ordinary document paths are not confirmed; rerun agent-init with --ordinary-doc-paths after user confirmation');
+        blockers.push('ordinary document paths are not confirmed. Inspect all project documentation including nested modules, explain proposed exclusions and retained checks, then rerun agent-init with --ordinary-doc-paths after user confirmation');
     }
     if (!result.verifyPassed) {
-        blockers.push('verify failed');
+        blockers.push('verify failed; fix the violations listed under Verify');
     }
     if (!result.manifestPassed) {
         blockers.push('manifest validation failed');
     }
-    if (!result.projectMemoryInitialized) {
-        blockers.push('project memory bootstrap is incomplete');
-    }
-    if (!result.projectMemoryValidated) {
-        blockers.push('project memory validation failed');
-    }
-
-    return `Next: resolve blockers and rerun agent-init (${blockers.join('; ')})`;
+    return result.memoryStepPassed
+        ? `Next: project memory is accepted. Remaining before the final agent-init: ${blockers.join('; ')}.`
+        : `Next: resolve blockers and rerun agent-init (${blockers.join('; ')})`;
 }
 
 export function handleAgentInit(commandArgv: string[], packageJson: PackageJsonLike): ReturnType<typeof runAgentInit> | null {
@@ -118,8 +123,9 @@ export function handleAgentInit(commandArgv: string[], packageJson: PackageJsonL
     if (options.help) { console.log(buildGuardedCommandHelpText('agent-init')); return null; }
     if (options.version) { console.log(packageJson.version); return null; }
 
-    if (typeof options.activeAgentFiles !== 'string' || !options.activeAgentFiles.trim()) {
-        throw new Error('--active-agent-files is required for agent-init.');
+    if (options.activeAgentFiles !== undefined
+        && (typeof options.activeAgentFiles !== 'string' || !options.activeAgentFiles.trim())) {
+        throw new Error('--active-agent-files cannot be empty.');
     }
     if (options.projectRulesUpdated === undefined) {
         throw new Error('--project-rules-updated is required for agent-init.');
@@ -155,6 +161,6 @@ export function handleAgentInit(commandArgv: string[], packageJson: PackageJsonL
     console.log('');
     console.log(bold(buildAgentInitNextStep(result)));
     console.log('');
-    printStatus(getStatusSnapshot(targetRoot, initAnswersPath), { heading: 'GARDA_AGENT_INIT_STATUS' });
+    printStatus(getStatusSnapshot(targetRoot, initAnswersPath), { heading: 'GARDA_AGENT_INIT_STATUS', commandSummary: false });
     return result;
 }

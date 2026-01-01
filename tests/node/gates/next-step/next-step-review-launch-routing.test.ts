@@ -4,18 +4,23 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { parseReviewerProviderModelOptions, REVIEWER_PROVIDER_PLACEHOLDER } from '../../../../src/gate-runtime/review/reviewer-provider-model';
 
+import { getReviewerLaunchLaneReservationPath } from '../../../../src/cli/commands/gate-review-handlers/launch/reviewer-launch-lane-transaction';
 import { normalizeReviewCatalog } from '../../../../src/core/review-catalog';
+import { getSafeWorktreePathState } from '../../../../src/gates/workspace/worktree-path-state';
+import { buildReviewTreeState } from '../../../../src/gates/review/review-tree-state';
 import type { ReviewCapabilitiesConfigMap } from '../../../../src/core/review-capabilities';
-import type { EffectiveReviewExecutionPolicyMode } from '../../../../src/core/review-execution-policy';
+import type { EffectiveReviewExecutionPolicyMode, ReviewLaunchPlan } from '../../../../src/core/review-execution-policy';
+import { selectParallelReviewLane, selectReturnedParallelReviewLane } from '../../../../src/gates/next-step/next-step-review-launch-planner';
 import { buildEffectiveReviewSnapshot } from '../../../../src/policy/effective-review-snapshot';
 import { resolveProfileReviewCatalogPolicy } from '../../../../src/policy/profile-review-catalog-policy';
 import {
     buildTaskProfilePolicySnapshot,
     type TaskProfilePolicySnapshot
 } from '../../../../src/policy/task-profile-policy-snapshot';
+import { formatNextStepCompactText } from '../../../../src/gates/next-step/next-step-command-formatters';
 import { formatNextStepText, resolveNextStep } from './next-step-test-support';
-import { assertGateChainDecision } from '../../cli/commands/gate-test-gatechain';
 import { getWorkspaceSnapshot } from './next-step-test-support';
 import { buildRulePackArtifact } from './next-step-test-support';
 import { buildTaskModeArtifact } from './next-step-test-support';
@@ -23,7 +28,34 @@ import { buildTaskAuditSummary, synchronizeFinalCloseoutArtifacts } from './next
 import { buildEventIntegrityHash } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 const TASK_ID = 'T-NEXT-1';
+
+describe('parallel lane selection', () => {
+    it('prefers an eligible requested parallel lane and prepares work while the first reviewer waits', () => {
+        const plan: ReviewLaunchPlan = {
+            launchable_review_types: ['code', 'security'], failed_review_type: null, next_review_type: 'code',
+            blocked_review_lanes: [{ review_type: 'test', blocked_by: ['code'] }], blocked_review_dependencies: []
+        };
+        assert.equal(selectParallelReviewLane(plan, { reviewType: 'security', phase: 'started' }, () => false), 'security');
+        assert.equal(selectParallelReviewLane(plan, { reviewType: 'test', phase: 'started' }, () => false), 'code');
+        assert.equal(selectParallelReviewLane(plan, undefined, lane => lane === 'code'), 'security');
+        assert.equal(selectParallelReviewLane(plan, undefined, () => true), 'code');
+    });
+
+    it('returns a ready independent parallel lane after failure and rejects dependent or new launches', () => {
+        const plan: ReviewLaunchPlan = {
+            launchable_review_types: [], failed_review_type: 'code', next_review_type: 'code',
+            blocked_review_lanes: [{ review_type: 'test', blocked_by: ['code'] }], blocked_review_dependencies: []
+        };
+        const pick = (request?: Parameters<typeof selectReturnedParallelReviewLane>[3]) =>
+            selectReturnedParallelReviewLane(plan, ['code', 'security', 'test'], 'code', request, () => true);
+        assert.equal(pick(), 'security');
+        assert.equal(pick({ reviewType: 'security', phase: 'returned' }), 'security');
+        assert.equal(pick({ reviewType: 'test', phase: 'returned' }), undefined);
+        assert.equal(pick({ reviewType: 'security', phase: 'started' }), undefined);
+    });
+});
 
 const ALL_REVIEW_FLAGS = Object.freeze({
     code: false,
@@ -70,28 +102,28 @@ function resolveLaunchWithoutUnusedIgnoreReads(repoRoot: string): ReturnType<typ
     const originalSpawnSync = childProcess.spawnSync;
     const originalExecFileSync = childProcess.execFileSync;
     let ignoreCalls = 0;
-    let trackedWorkspaceReadCalls = 0;
-    let untrackedWorkspaceReadCalls = 0;
+    let workspaceStatusCalls = 0;
+    let separateWorkspaceReadCalls = 0;
+    const countWorkspaceRead = (file: string, args: readonly string[]) => {
+        if (file !== 'git') return;
+        // Command scope reads the shared invocation snapshot: one status covers tracked and untracked files.
+        if (args.includes('status') && args.includes('--porcelain=v1')) workspaceStatusCalls++;
+        if (args.includes('--name-only') || args.includes('--others')) separateWorkspaceReadCalls++;
+    };
     childProcess.spawnSync = ((file: string, args: string[], options: unknown) => {
+        countWorkspaceRead(file, args);
         if (file === 'git' && args.includes('check-ignore')) ignoreCalls++;
         return originalSpawnSync(file, args, options as never);
     }) as typeof originalSpawnSync;
     childProcess.execFileSync = ((file: string, args: string[], options: unknown) => {
-        if (file === 'git' && args.includes('--name-only')) {
-            trackedWorkspaceReadCalls++;
-            return `${['src/app.ts', ...LATENCY_PLANNED_FILES].join('\n')}\n`;
-        }
-        if (file === 'git' && args.includes('--others')) {
-            untrackedWorkspaceReadCalls++;
-            return '';
-        }
+        countWorkspaceRead(file, args);
         return originalExecFileSync(file, args, options as never);
     }) as typeof originalExecFileSync;
     try {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(ignoreCalls, 2, 'full route retains only the two required ignored-file queries');
-        assert.equal(trackedWorkspaceReadCalls, 2, 'one shared tracked workspace observation plus the required A1 final freshness read');
-        assert.equal(untrackedWorkspaceReadCalls, 2, 'one shared untracked workspace observation plus the required A1 final freshness read');
+        assert.equal(ignoreCalls, 0, 'unchanged protected bytes and scope already observed by Git require no additional ignore queries');
+        assert.equal(workspaceStatusCalls, 2, 'one shared workspace observation plus the required final freshness read');
+        assert.equal(separateWorkspaceReadCalls, 0, 'command scope must reuse the shared workspace observation');
         return result;
     } finally {
         childProcess.spawnSync = originalSpawnSync;
@@ -381,6 +413,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -410,6 +443,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -932,6 +966,10 @@ function pinPreparedReviewerLaunchInputForTest(options: {
             launchInputEvidence.copy_paste_reviewer_launch_prompt_sha256
     });
     const launchInputArtifactSha256 = fileSha256(fixturePaths.launchInputArtifactPath);
+    // The lane reservation stays beside the default launch artifact, whatever path the attempt uses.
+    writeJson(getReviewerLaunchLaneReservationPath(
+        reviewerLaunchFixturePaths(options.repoRoot, options.taskId, options.reviewType).launchArtifactPath
+    ), { reviewer_launch_attempt_id: reviewerLaunchAttemptId });
     const pinnedIntegrity = appendEvent(
         options.repoRoot,
         options.taskId,
@@ -1021,7 +1059,7 @@ function appendProviderFailureEventForTest(options: {
         reviewer_launch_attempt_id: reviewerLaunchAttemptIdForTest(options.taskId, options.reviewType),
         provider_invocation_id: options.providerInvocationId,
         delegation_started_at_utc: delegationStartedAtUtc,
-        provider_failure_reason: 'provider returned launch failure before review output'
+        provider_failure_reason: 'HTTP 429 provider quota exceeded'
     });
 }
 
@@ -1211,7 +1249,6 @@ function seedReviewGatePass(repoRoot: string, taskId: string, passedReviewTypes:
         requiredReviews[reviewType] = true;
         reviewChecks[reviewType] = {
             required: true,
-            skipped_by_override: false,
             receipt_valid: true,
             reviewer_execution_mode: 'delegated_subagent',
             reviewer_identity: `agent:${reviewType}-reviewer`,
@@ -1323,8 +1360,13 @@ describe('gates/next-step', () => {
         const text = formatNextStepText(result);
 
         assert.equal(result.review.next_review_type, 'code');
-        assert.deepEqual(result.review.launchable_review_types, ['code', 'security']);
+        assert.deepEqual(result.review.launchable_review_types, ['code']);
         assert.deepEqual(result.review.blocked_review_lanes, [
+            {
+                review_type: 'security',
+                blocked_by: ['code'],
+                reason: 'Waiting for current-cycle code review artifacts and receipts to pass.'
+            },
             {
                 review_type: 'api',
                 blocked_by: ['code'],
@@ -1337,8 +1379,8 @@ describe('gates/next-step', () => {
             }
         ]);
         assert.match(text, /NextReview: code/);
-        assert.match(text, /ReviewLaunchableBatch: code, security/);
-        assert.match(text, /BlockedReviewLanes: api blocked by code; test blocked by code, security, api/);
+        assert.match(text, /ReviewLaunchableBatch: code\n/);
+        assert.match(text, /BlockedReviewLanes: security blocked by code; api blocked by code; test blocked by code, security, api/);
     });
 
     it('keeps a single-review launch batch compatible with legacy NextReview consumers', () => {
@@ -1372,7 +1414,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-routing');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Record 'code' delegated reviewer routing/);
@@ -1397,16 +1439,17 @@ describe('gates/next-step', () => {
 
         assert.equal(result.next_gate, 'prepare-reviewer-launch');
         assert.ok(result.reason.includes('task-owned reviewer launch metadata'));
-        assertGateChainDecision(result.reason, {
-            edgeId: 'review-routing-to-launch-prepared',
-            status: 'pass'
-        });
+        assert.ok(result.reason.includes(
+            "GateChain review-routing-to-launch-prepared pass: current 'code' routing telemetry is ready before reviewer launch preparation. " +
+            `Evidence: garda-agent-orchestrator/runtime/task-events/${TASK_ID}.jsonl. ` +
+            'LaneScope=review_type; independent review lanes remain eligible when their own prerequisites are current.'
+        ));
         assert.ok(result.reason.includes('Reviewer readiness chain: preflight scope=current -> review context=current'));
         assert.ok(result.reason.includes('routing=current'));
         assert.ok(result.reason.includes('launch artifact=missing or stale'));
         assert.ok(result.reason.includes('invocation=blocked until launch artifact'));
-        assert.ok(result.reason.includes('ProviderLaunchTarget:'));
-        assert.ok(result.reason.includes('launch a new reviewer with fork_turns="none"'));
+        assert.ok(result.reason.includes('ControllerLaunchTarget: Codex'));
+        assert.ok(result.reason.includes('Launch a fresh reviewer with isolated context using your own subagent tool'));
         assert.ok(result.reason.includes('launch one clean-context delegated reviewer with the exact CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath'));
         assertNoDefaultReviewerReservationGuidance(`${result.reason}\n${result.commands.map((entry) => entry.command).join('\n')}`);
         assert.equal(result.commands[0].label, 'Prepare delegated reviewer launch metadata');
@@ -1501,17 +1544,6 @@ describe('gates/next-step', () => {
             preparedLaunchEventSha256: preparedIntegrity.event_sha256,
             launchArtifactPath: alternateLaunchArtifactPath
         });
-        appendDelegationStartedEventForTest({
-            repoRoot,
-            taskId: TASK_ID,
-            reviewType: 'code',
-            reviewerIdentity,
-            reviewContextPath,
-            routingEventSha256: routeIntegrity.event_sha256,
-            launchBindingSha256,
-            preparedLaunchEventSha256: preparedIntegrity.event_sha256,
-            providerInvocationId: 'test-invocation-123'
-        });
         const launchArtifactPath = inputPin.launchArtifactPath;
         const launchInputArtifactPath = inputPin.launchInputArtifactPath;
         writeJson(launchArtifactPath, {
@@ -1549,11 +1581,24 @@ describe('gates/next-step', () => {
         assert.equal(result.reason.includes('this handshake is not review evidence'), false);
         assert.ok(result.reason.includes('Do not open or summarize'));
         assert.ok(result.reason.includes('Launch a real subagent using built-in tools'));
-        assert.ok(result.reason.includes('if for some reason that is impossible right now, you must stop and report this to the user'));
-        assert.ok(result.reason.includes('this is expected behavior in this repository'));
+        assert.ok(result.reason.includes('Only when this client cannot start any reviewer at all, stop and report this to the user'));
         assert.ok(result.reason.includes('record-reviewer-delegation-started'));
-        assert.ok(result.reason.includes('ProviderLaunchTarget:'));
-        assert.ok(result.reason.includes('launch a new reviewer with fork_turns="none"'));
+        assert.ok(result.reason.includes('ControllerLaunchTarget: Codex'));
+        assert.deepEqual(result.commands[0].reviewer_launch, {
+            review_type: 'code',
+            handoff_line: `Read the UTF-8 file "${launchInputArtifactPath.replace(/\\/g, '/')}" in full `
+                + 'and follow its copy_paste_reviewer_launch_prompt exactly.',
+            launch_file: path.relative(repoRoot, launchArtifactPath).replace(/\\/g, '/')
+        });
+        const compactText = formatNextStepCompactText(result);
+        assert.ok(compactText.split('\n').includes(result.commands[0].reviewer_launch!.handoff_line), compactText);
+        assert.match(compactText, /^Next: Launch a new 'code' reviewer now, no operator decision is needed\./mu);
+        assert.match(compactText, /advance --reviewer-phase started .*--reviewer-provider "<client that runs the reviewer>" /u);
+        for (const choice of result.commands) assert.match(choice.command, /--reviewer-provider "<client that runs the reviewer>"/u);
+        assert.throws(() => parseReviewerProviderModelOptions({ reviewerProvider: REVIEWER_PROVIDER_PLACEHOLDER }), /--reviewer-provider must be/u);
+        assert.doesNotMatch(compactText, /^Reason: |ControllerLaunchTarget|copy_paste_prompt --|"copy_paste_prompt"/mu);
+        assert.doesNotMatch(result.reason, /reviewer_provider=/u);
+        assert.ok(result.reason.includes('Launch a fresh reviewer with isolated context using your own subagent tool'));
         assert.ok(result.reason.includes('launch artifact=prepared'));
         assert.ok(result.reason.includes('invocation=blocked until launch completion'));
         assertNoDefaultReviewerReservationGuidance(`${result.reason}\n${result.commands.map((entry) => entry.command).join('\n')}`);
@@ -1597,6 +1642,22 @@ describe('gates/next-step', () => {
         assert.ok(result.commands[0].command.includes(`--launch-input-sha256 "${inputPin.launchInputArtifactSha256}"`));
         assert.ok(!result.commands[0].command.includes('--launch-input-artifact-sha256'));
         assert.ok(!result.commands[0].command.includes('--launched-at-utc'));
+
+        // Once the history records the start, the same prepared artifact is an earlier copy that no launch gate accepts.
+        appendDelegationStartedEventForTest({
+            repoRoot,
+            taskId: TASK_ID,
+            reviewType: 'code',
+            reviewerIdentity,
+            reviewContextPath,
+            routingEventSha256: routeIntegrity.event_sha256,
+            launchBindingSha256,
+            preparedLaunchEventSha256: preparedIntegrity.event_sha256,
+            providerInvocationId: 'test-invocation-123'
+        });
+        const restored = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(restored.next_gate, 'restart-review-cycle', restored.reason);
+        assert.match(restored.commands[0].command, /--review-type "code".*--review-evidence-only/u);
     });
 
     it('does not treat pre-launch reviewer completion as review progress', () => {
@@ -1687,7 +1748,7 @@ describe('gates/next-step', () => {
 
     it('routes copy-paste delegation start to an exact copy-paste completion command', () => {
         const repoRoot = makeTempRepo();
-        const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-9f44b440328b';
+        const reviewerIdentity = 'agent:antigravity-cli:untrusted-name';
         seedStartedTask(repoRoot, TASK_ID);
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
         seedCompilePass(repoRoot, TASK_ID);
@@ -1772,6 +1833,8 @@ describe('gates/next-step', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'complete-reviewer-launch', result.reason);
+        assert.match(result.reason, /ControllerLaunchTarget: Codex/u);
+        assert.doesNotMatch(result.reason, /reviewer_provider=|attestation_source=/u);
         assert.equal(result.commands[0].label, 'Complete delegated reviewer launch metadata');
         assert.ok(result.reason.includes('Provider-owned placeholders in the command are only --attestation-source'));
         assert.ok(result.reason.includes('Launch-input artifact path, launch-input hash, reviewer identity, review type, and fork-context are already gate-owned command fragments when printed'));
@@ -1874,7 +1937,10 @@ describe('gates/next-step', () => {
         writeJson(launchArtifactPath, {
             ...JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')),
             ...inputPin.controlArtifactFields,
-            attestation_state: 'delegation_started',
+            attestation_state: 'launch_failed',
+            reviewer_provider: 'Antigravity',
+            attestation_source: 'antigravity-cli',
+            launch_failure_reason: 'HTTP 429 provider quota exceeded',
             launch_tool: 'test-subagent-spawn',
             provider_invocation_id: 'test-invocation-123',
             delegation_started_at_utc: '2026-04-28T00:00:00.000Z',
@@ -1891,6 +1957,9 @@ describe('gates/next-step', () => {
         const result = resolveLaunchWithoutUnusedIgnoreReads(repoRoot);
 
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
+        assert.match(formatNextStepCompactText(result), /Previous failed attempt: reviewer_provider=Antigravity, attestation_source="antigravity-cli"/u);
+        assert.match(formatNextStepCompactText(result), /Next attempt — ControllerLaunchTarget: Codex\. .*--reviewer-provider/u);
+        assert.doesNotMatch(result.commands[0].command, /Antigravity|antigravity-cli|--reviewer-provider/u);
         assert.equal(result.commands[0].label, 'Restart/supersede failed delegated reviewer launch');
         assert.ok(result.commands[0].command.includes('gate restart-review-cycle'));
         assert.ok(result.commands[0].command.includes(
@@ -1910,7 +1979,7 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands[0].command.includes('record-review-result'));
     });
 
-    it('routes resumed delegation-started launch with missing review output to orphaned launch recovery', () => {
+    it('routes resumed delegation-started launch with missing review output to the failed-launch record', () => {
         const repoRoot = makeTempRepo();
         const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-9f44b440328b';
         seedStartedTask(repoRoot, TASK_ID, 'code_first_optional', LATENCY_PLANNED_FILES);
@@ -2004,17 +2073,13 @@ describe('gates/next-step', () => {
 
         const result = resolveLaunchWithoutUnusedIgnoreReads(repoRoot);
 
-        assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
-        assert.equal(result.commands[0].label, 'Restart/supersede orphaned delegated reviewer launch');
-        assert.ok(result.commands[0].command.includes('gate restart-review-cycle'));
-        assert.ok(result.commands[0].command.includes(
-            '--task-intent "Exercise next-step reviewer launch routing"'
-        ));
-        assert.ok(!result.commands[0].command.includes('--task-intent "Seeded next-step task"'));
-        assert.ok(result.commands[0].command.includes(`--preflight-path "garda-agent-orchestrator/runtime/reviews/${TASK_ID}-preflight.json"`));
+        // Recording the failure first makes a silent reviewer count towards the limit of failed launches.
+        assert.equal(result.next_gate, 'record-reviewer-launch-failed', result.reason);
+        assert.equal(result.commands.length, 1);
+        assert.ok(result.commands[0].command.includes('gate record-reviewer-launch-failed'));
         assert.ok(result.commands[0].command.includes('--review-type "code"'));
-        assert.ok(result.commands[0].command.includes('--review-evidence-only'));
-        assert.ok(!result.commands[0].command.includes('--changed-file'));
+        assert.match(result.commands[0].command, /--failure-reason "The started reviewer left no report/u);
+        assert.doesNotMatch(result.commands[0].command, /<[^>]+>/u, 'the evidence already states everything the record needs');
         assert.ok(result.reason.includes('abandoned delegated reviewer launch'));
         assert.ok(result.reason.includes('do not complete the old launch'));
         assert.ok(result.reason.includes('launch artifact=orphaned'));
@@ -2022,6 +2087,42 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands[0].command.includes('complete-reviewer-launch'));
         assert.ok(!result.commands[0].command.includes('record-review-result'));
     });
+
+    for (const finished of [false, true]) {
+        it(`after recompile in a closed task entry, ${finished ? 'records a finished review before a change' : 'avoids a refused orphan restart'}`, () => {
+            const repoRoot = makeTempRepo();
+            const queue = path.join(repoRoot, 'TASK.md');
+            fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8')
+                .replace(`| ${TASK_ID} | TODO |`, `| ${TASK_ID} | IN_PROGRESS |`));
+            const reviewer = 'agent:completed-reviewer';
+            seedStartedTask(repoRoot, TASK_ID);
+            writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+            seedCompilePass(repoRoot, TASK_ID);
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_GATE_PASSED', 'PASS');
+            seedCompilePass(repoRoot, TASK_ID);
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'code' });
+            writeReviewContextOnly(repoRoot, TASK_ID, 'code', reviewer);
+            const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-review-context.json`);
+            const context = JSON.parse(fs.readFileSync(contextPath, 'utf8'));
+            context.tree_state.use_staged = false;
+            context.tree_state.entries = [{ path: 'src/app.ts', worktree: getSafeWorktreePathState(repoRoot, 'src/app.ts') }];
+            writeJson(contextPath, context);
+            const { launchArtifactPath } = reviewerLaunchFixturePaths(repoRoot, TASK_ID, 'code');
+            const reviewOutputPath = path.join(path.dirname(launchArtifactPath), 'review-output.md');
+            seedCompletedReviewerLaunchAndInvocation(repoRoot, TASK_ID, 'code', reviewer, { reviewOutputPath });
+            if (finished) {
+                fs.writeFileSync(reviewOutputPath, 'CODE REVIEW PASSED\n');
+                const earlier = new Date(Date.now() - 10_000);
+                fs.utimesSync(reviewOutputPath, earlier, earlier);
+                fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n');
+            }
+
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            const expected = finished ? 'record-review-result' : 'restart-coherent-cycle';
+            assert.equal(result.next_gate, expected, result.reason);
+            assert.ok(result.commands[0].command.includes(`gate ${expected}`), result.commands[0].command);
+        });
+    }
 
     it('routes a completed launch with missing bound review output to orphaned launch recovery', () => {
         const repoRoot = makeTempRepo();
@@ -2053,6 +2154,7 @@ describe('gates/next-step', () => {
 
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.commands[0].label, 'Restart/supersede orphaned delegated reviewer launch');
+        assert.equal(result.title, "Recover the missing report of the 'code' reviewer first: ask that reviewer to save its original JSON again, then rerun next-step.");
         assert.ok(result.reason.includes('completed reviewer launch has no bound review output'));
         assert.ok(result.commands[0].command.includes('gate restart-review-cycle'));
         assert.ok(!result.commands[0].command.includes('record-review-result'));
@@ -2380,6 +2482,35 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands.some((entry) => entry.command.includes('gate restart-review-cycle')));
     });
 
+    it('finishes an unchanged running review before restarting another launch', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID, 'parallel_all');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, { reviewPolicyMode: 'parallel_all' });
+        seedCompilePass(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'code' });
+        for (const lane of ['code', 'security']) {
+            const reviewer = `agent:${lane}-reviewer`;
+            writeReviewContextOnly(repoRoot, TASK_ID, lane, reviewer);
+            const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${lane}-review-context.json`);
+            const context = JSON.parse(fs.readFileSync(contextPath, 'utf8'));
+            context.tree_state = buildReviewTreeState({
+                repoRoot, detectionSource: 'explicit_changed_files', includeUntracked: true, changedFiles: ['src/app.ts']
+            });
+            writeJson(contextPath, context);
+            seedCompletedReviewerLaunchAndInvocation(repoRoot, TASK_ID, lane, reviewer, { attestationState: 'delegation_started' });
+            if (lane === 'code') writeJson(contextPath, { ...context, review_cycle_marker: 'rebuilt' });
+        }
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'complete-reviewer-launch', result.reason);
+        assert.equal(result.review.next_review_type, 'security');
+        assert.match(result.commands[0].command, /--review-type "security"/u);
+        assert.ok(result.commands.some(entry => entry.command.includes('record-reviewer-launch-failed')));
+        fs.appendFileSync(path.join(repoRoot, 'src/app.ts'), 'export const changed = true;\n');
+        const changed = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.match(changed.next_gate || '', /^restart-(?:coherent|review)-cycle$/u, changed.reason);
+    });
+
     it('closes a stale delegation-started attempt through an authenticated evidence-only restart', () => {
         const repoRoot = makeTempRepo();
         const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-stale-in-flight';
@@ -2543,6 +2674,7 @@ describe('gates/next-step', () => {
             attestation_state: 'delegation_started',
             launch_tool: 'test-subagent-spawn',
             provider_invocation_id: 'test-refactor-invocation',
+            reviewer_provider: 'review-client',
             delegation_started_at_utc: '2026-04-28T00:00:00.000Z',
             launched_at_utc: '2026-04-28T00:00:00.000Z',
             launch_input_mode: 'launch_artifact_path',
@@ -2561,6 +2693,8 @@ describe('gates/next-step', () => {
         assert.ok(result.commands[0].command.includes('gate complete-reviewer-launch'));
         assert.ok(!result.commands[0].command.includes('gate record-review-result'));
         assert.ok(result.reason.includes('launch artifact=delegation started'));
+        assert.match(formatNextStepCompactText(result), /Reviewer attempt: reviewer_provider=review-client/u);
+        assert.ok(!result.commands[0].command.includes(REVIEWER_PROVIDER_PLACEHOLDER));
     });
 
     it('routes to record-review-invocation after current completed launch metadata is present', () => {
@@ -2648,10 +2782,7 @@ describe('gates/next-step', () => {
         assert.ok(result.reason.includes('launch metadata'));
         assert.ok(result.reason.includes('already contains completed launch evidence'));
         assert.ok(!result.reason.includes('Launch the delegated reviewer with the prepared prompt'));
-        assertGateChainDecision(result.reason, {
-            edgeId: 'review-launch-completed-to-invocation',
-            status: 'pass'
-        });
+        assert.ok(result.reason.includes('GateChain review-launch-completed-to-invocation pass:'));
         assert.ok(result.reason.includes('launch artifact=launched'));
         assert.ok(result.reason.includes('invocation=missing current-cycle attestation'));
         assert.equal(result.commands[0].label, 'Record delegated reviewer launch attestation');
@@ -2706,7 +2837,7 @@ describe('gates/next-step', () => {
             providerInvocationId: 'test-invocation-123'
         });
         const launchArtifactPath = inputPin.launchArtifactPath;
-        writeJson(launchArtifactPath, {
+        const completedLaunchArtifact = {
             schema_version: 1,
             evidence_type: 'delegated_reviewer_launch',
             attestation_state: 'launched',
@@ -2727,6 +2858,19 @@ describe('gates/next-step', () => {
             review_output_path: path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp', 'reviews', TASK_ID, 'code', 'review-output-from-launch.md').replace(/\\/g, '/'),
             ...launchInputEvidenceFixture(TASK_ID, 'code'),
             fork_context: false
+        };
+        // A completion without a bound report digest cannot be authenticated by the result gate after recovery, so
+        // the navigator routes it to the lane restart (complete-reviewer-launch always records the digest).
+        writeJson(launchArtifactPath, completedLaunchArtifact);
+        const unboundResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(unboundResult.next_gate, 'restart-review-cycle', unboundResult.reason);
+
+        // The current handler shape: the completed launch binds the preserved report digest.
+        writeJson(launchArtifactPath, {
+            ...completedLaunchArtifact,
+            review_output_sha256: 'd'.repeat(64),
+            review_output_source_mtime_utc: '2026-04-28T00:00:10.000Z',
+            review_output_source_mtime_ms: Date.parse('2026-04-28T00:00:10.000Z')
         });
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
@@ -2815,9 +2959,10 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'prepare-reviewer-launch');
-        assert.ok(result.commands[0].command.includes('gate prepare-reviewer-launch'));
-        assert.ok(result.reason.includes('launch artifact=missing or stale'));
+        // prepare-reviewer-launch refuses while this attempt is open, so only its review is repeated.
+        assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
+        assert.match(result.commands[0].command, /gate restart-review-cycle .*--review-type "code".*--review-evidence-only/u);
+        assert.ok(result.reason.includes('launch artifact=orphaned'));
     });
 
     it('does not route stripped completed launch metadata to record-review-invocation', () => {
@@ -2845,9 +2990,10 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'prepare-reviewer-launch');
-        assert.ok(result.commands[0].command.includes('gate prepare-reviewer-launch'));
-        assert.ok(result.reason.includes('launch artifact=missing or stale'));
+        // prepare-reviewer-launch refuses while this attempt is open, so only its review is repeated.
+        assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
+        assert.match(result.commands[0].command, /gate restart-review-cycle .*--review-type "code".*--review-evidence-only/u);
+        assert.ok(result.reason.includes('launch artifact=orphaned'));
     });
 
     it('does not route stale completed launch metadata to record-review-invocation', () => {
@@ -2919,8 +3065,9 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'prepare-reviewer-launch');
-        assert.ok(result.commands[0].command.includes('gate prepare-reviewer-launch'));
+        // prepare-reviewer-launch refuses while this attempt is open, so only its review is repeated.
+        assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
+        assert.match(result.commands[0].command, /gate restart-review-cycle .*--review-type "code".*--review-evidence-only/u);
     });
 
     it('routes to record-review-result with review-output-path after current context invocation is attested and output path is known', () => {
@@ -3034,10 +3181,7 @@ describe('gates/next-step', () => {
         assert.ok(result.commands[0].command.includes(`--reviewer-identity "${reviewerIdentity}"`));
         assert.ok(!result.commands[0].command.includes('--review-output-stdin'));
         assert.ok(result.commands[0].command.includes(`--review-output-path "garda-agent-orchestrator/runtime/tmp/reviews/${TASK_ID}/code/review-output-from-launch.md"`));
-        assertGateChainDecision(result.reason, {
-            edgeId: 'review-invocation-to-result',
-            status: 'pass'
-        });
+        assert.ok(result.reason.includes('GateChain review-invocation-to-result pass:'));
         assert.ok(result.reason.includes('invocation=attested'));
         assert.ok(result.reason.includes('review output/receipt=receipt invalid or stale'));
     });
@@ -3498,7 +3642,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result', result.reason);
         assert.equal(result.review.next_review_type, 'code');
         assert.ok(result.reason.includes('fresh delegated-review launch evidence is missing, stale, or spoof-like'));

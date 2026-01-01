@@ -16,7 +16,8 @@ import {
 import {
     AGENTIGNORE_OFF_MANAGED_COMMENT,
     MANAGED_END,
-    MANAGED_START
+    MANAGED_START,
+    removeClaudeAgentsImportLine
 } from './content-builders';
 
 const SWITCH_AGENTIGNORE_COMMENT = AGENTIGNORE_OFF_MANAGED_COMMENT;
@@ -70,8 +71,10 @@ function normalizeRelativePath(relativePath: string): string {
     return relativePath.replace(/\\/g, '/');
 }
 
-function isManagedContent(content: string): boolean {
-    return content.includes(MANAGED_START) && content.includes(MANAGED_END);
+// A CLAUDE.md that carries the Garda import line switches with AGENTS.md, so it never keeps a dangling import.
+function isManagedContent(content: string, relativePath: string): boolean {
+    return (relativePath === 'CLAUDE.md' && removeClaudeAgentsImportLine(content) !== null)
+        || (content.includes(MANAGED_START) && content.includes(MANAGED_END));
 }
 
 function sha256(content: Buffer | string): string {
@@ -257,7 +260,7 @@ function addManagedRootEntrypointCandidates(candidateSet: Set<string>, targetRoo
         if (!isRegularFile(entrypointPath)) {
             continue;
         }
-        if (isManagedContent(readTextFile(entrypointPath))) {
+        if (isManagedContent(readTextFile(entrypointPath), entrypointFile)) {
             candidateSet.add(entrypointFile);
         }
     }
@@ -267,7 +270,7 @@ function addManagedStoredEntrypointCandidates(candidateSet: Set<string>, storage
     for (const entrypointFile of ALL_AGENT_ENTRYPOINT_FILES) {
         for (const storageName of ['off', 'on']) {
             const storagePath = path.join(storageRoot, storageName, entrypointFile);
-            if (isRegularFile(storagePath) && isManagedContent(readTextFile(storagePath))) {
+            if (isRegularFile(storagePath) && isManagedContent(readTextFile(storagePath), entrypointFile)) {
                 candidateSet.add(entrypointFile);
             }
         }
@@ -446,7 +449,7 @@ function buildSwitchPlan(options: {
         }
         const rootExists = isRegularFile(rootPath);
         const rootContent = rootExists ? readTextFile(rootPath) : null;
-        const rootManaged = rootContent !== null && isManagedContent(rootContent);
+        const rootManaged = rootContent !== null && isManagedContent(rootContent, relativePath);
 
         if (mode === 'off') {
             const rootWillBeMoved = rootExists && rootManaged;

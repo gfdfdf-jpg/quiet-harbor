@@ -1,11 +1,3 @@
-/**
- * T-011: Validate real workflow execution per provider family.
- *
- * Router materialization is already well-tested in cross-provider-router-matrix.
- * This file covers the *execution* side: handshake diagnostics, provider
- * compliance scanning, evidence lifecycle, and gate-sequence correctness
- * for every provider family × execution-context combination.
- */
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -98,7 +90,6 @@ function scaffoldProviderWorkspace(root: string, options: ScaffoldOptions): void
     const { provider, sourceCheckout, writeMaterializedContent, writeBridge, writeStartTaskRouter, writeRedirects } = options;
     const canonicalFile = getCanonicalEntrypointFile(provider);
 
-    // Source-checkout markers
     if (sourceCheckout) {
         fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }), 'utf8');
         fs.writeFileSync(path.join(root, 'MANIFEST.md'), '# Manifest', 'utf8');
@@ -111,11 +102,9 @@ function scaffoldProviderWorkspace(root: string, options: ScaffoldOptions): void
         SourceOfTruth: provider
     }, null, 2), 'utf8');
 
-    // Neutral template content for canonical block builder
     const templatePath = path.join(process.cwd(), 'template', 'entrypoints', 'canonical-rule-index.md');
     const templateContent = fs.readFileSync(templatePath, 'utf-8');
 
-    // Canonical entrypoint
     const entrypointFullPath = path.join(root, canonicalFile);
     fs.mkdirSync(path.dirname(entrypointFullPath), { recursive: true });
     if (writeMaterializedContent) {
@@ -125,7 +114,6 @@ function scaffoldProviderWorkspace(root: string, options: ScaffoldOptions): void
         fs.writeFileSync(entrypointFullPath, '# Entrypoint', 'utf8');
     }
 
-    // Start-task router
     if (writeStartTaskRouter !== false) {
         const routerPath = path.join(root, SHARED_START_TASK_WORKFLOW_RELATIVE_PATH);
         fs.mkdirSync(path.dirname(routerPath), { recursive: true });
@@ -137,7 +125,6 @@ function scaffoldProviderWorkspace(root: string, options: ScaffoldOptions): void
         }
     }
 
-    // Provider bridge
     const bridgeProfile = BRIDGE_PROFILES.find((p) => p.entrypointFile === canonicalFile);
     if (bridgeProfile && writeBridge !== false) {
         const bridgePath = path.join(root, bridgeProfile.orchestratorRelativePath);
@@ -152,7 +139,6 @@ function scaffoldProviderWorkspace(root: string, options: ScaffoldOptions): void
         }
     }
 
-    // Redirects for all other entrypoints
     if (writeRedirects) {
         const bridgePaths = BRIDGE_PROFILES.map((p) => p.orchestratorRelativePath);
         for (const ep of ALL_AGENT_ENTRYPOINT_FILES) {
@@ -182,10 +168,6 @@ function writeTimelineEvent(root: string, taskId: string, events: Record<string,
     return timelinePath;
 }
 
-// ===========================================================================
-// 1. Per-provider handshake diagnostics execution matrix
-// ===========================================================================
-
 describe('provider-workflow-execution: handshake per provider family', () => {
     let tempDir: string;
 
@@ -196,7 +178,9 @@ describe('provider-workflow-execution: handshake per provider family', () => {
         const canonicalFile = getCanonicalEntrypointFile(provider);
         const bridgeProfile = BRIDGE_PROFILES.find((p) => p.entrypointFile === canonicalFile);
         const hasBridge = !!bridgeProfile;
-        const routedTo = bridgeProfile?.orchestratorRelativePath ?? canonicalFile;
+        // Claude routes through its native CLAUDE.md, which imports the canonical AGENTS.md.
+        const routedTo = bridgeProfile?.orchestratorRelativePath
+            ?? getProviderEntries().find((entry) => entry.id === provider)!.entrypointFile;
         const sharedEntrypointProviders = ALL_PROVIDERS.filter((candidate) => (
             getCanonicalEntrypointFile(candidate) === canonicalFile
         ));
@@ -280,8 +264,31 @@ describe('provider-workflow-execution: handshake per provider family', () => {
                     assert.equal(result.status, 'PASSED');
                     assert.equal(result.execution_provider_source, 'explicit_provider');
                     assert.equal(result.reviewer_subagent_launch_status, 'launchable');
-                    assert.equal(result.reviewer_subagent_launch_route, routedTo);
+                    // A provider name selects no bridge: without a route the hint is the workspace entrypoint.
+                    assert.equal(result.reviewer_subagent_launch_route, canonicalFile);
+                    assert.equal(result.provider_bridge, null);
                     assert.equal(result.violations.length, 0);
+                } finally {
+                    removeTempDir(dir);
+                }
+            });
+
+            it('accepts the reported reviewer launch route as --routed-to with the same provider', () => {
+                const dir = createTempDir();
+                try {
+                    scaffoldProviderWorkspace(dir, { provider, sourceCheckout: true });
+                    const direct = buildHandshakeDiagnostics({ taskId: `T-EXEC-${provider}-ROUTE`, repoRoot: dir, provider });
+                    assert.ok(direct.reviewer_subagent_launch_route);
+                    const routed = buildHandshakeDiagnostics({
+                        taskId: `T-EXEC-${provider}-ROUTE`,
+                        repoRoot: dir,
+                        provider,
+                        routedTo: direct.reviewer_subagent_launch_route
+                    });
+                    assert.equal(routed.status, 'PASSED', routed.violations.join('\n'));
+                    assert.equal(routed.runtime_identity_status, 'resolved');
+                    assert.equal(routed.reviewer_subagent_launch_status, 'launchable');
+                    assert.equal(routed.reviewer_subagent_launch_route, direct.reviewer_subagent_launch_route);
                 } finally {
                     removeTempDir(dir);
                 }
@@ -317,7 +324,6 @@ describe('provider-workflow-execution: handshake per provider family', () => {
                     fs.writeFileSync(initAnswersPath, JSON.stringify({
                         SourceOfTruth: provider
                     }, null, 2), 'utf8');
-                    // Only write router, skip entrypoint
                     const routerPath = path.join(dir, SHARED_START_TASK_WORKFLOW_RELATIVE_PATH);
                     fs.mkdirSync(path.dirname(routerPath), { recursive: true });
                     fs.writeFileSync(routerPath, '# Router', 'utf8');
@@ -339,7 +345,6 @@ describe('provider-workflow-execution: handshake per provider family', () => {
                 const dir = createTempDir();
                 try {
                     scaffoldProviderWorkspace(dir, { provider, writeStartTaskRouter: false });
-                    // Remove router manually if scaffolding wrote it
                     const routerPath = path.join(dir, SHARED_START_TASK_WORKFLOW_RELATIVE_PATH);
                     if (fs.existsSync(routerPath)) fs.unlinkSync(routerPath);
 
@@ -389,10 +394,14 @@ describe('provider-workflow-execution: handshake per provider family', () => {
                         });
                         assert.equal(result.status, 'PASSED');
                         assert.equal(result.execution_provider_source, 'explicit_provider');
+                        assert.equal(result.provider_bridge, null);
                         assert.equal(result.provider_bridge_exists, false);
+                        assert.equal(result.reviewer_subagent_launch_status, 'launchable');
+                        assert.equal(result.reviewer_subagent_launch_route, canonicalFile);
+                        assert.deepEqual(result.violations, []);
                         assert.ok(result.diagnostics.some((entry) => (
                             entry.check === 'provider_bridge'
-                            && entry.status === 'warning'
+                            && entry.status === 'ok'
                         )));
                     } finally {
                         removeTempDir(dir);
@@ -403,7 +412,6 @@ describe('provider-workflow-execution: handshake per provider family', () => {
                     const dir = createTempDir();
                     try {
                         scaffoldProviderWorkspace(dir, { provider, writeBridge: false });
-                        // Remove bridge if it still exists
                         const bridgePath = path.join(dir, bridgeProfile!.orchestratorRelativePath);
                         if (fs.existsSync(bridgePath)) fs.unlinkSync(bridgePath);
 
@@ -471,10 +479,6 @@ describe('provider-workflow-execution: split canonical/runtime identity', () => 
     });
 });
 
-// ===========================================================================
-// 2. Handshake evidence lifecycle per provider family
-// ===========================================================================
-
 describe('provider-workflow-execution: evidence lifecycle per provider', () => {
     let tempDir: string;
 
@@ -521,12 +525,10 @@ describe('provider-workflow-execution: evidence lifecycle per provider', () => {
             const artifactPath = writeHandshakeArtifact(tempDir, taskId, artifact);
             const hash = crypto.createHash('sha256').update(fs.readFileSync(artifactPath)).digest('hex');
 
-            // Without timeline: should pass (no timeline path given)
             const evidenceNoTimeline = getHandshakeEvidence(tempDir, taskId);
             assert.equal(evidenceNoTimeline.evidence_status, 'PASS');
             assert.equal(evidenceNoTimeline.provider, provider);
 
-            // With matching timeline event
             const timelinePath = writeTimelineEvent(tempDir, taskId, [
                 { event_type: 'TASK_MODE_ENTERED', timestamp_utc: new Date().toISOString() },
                 { event_type: 'HANDSHAKE_DIAGNOSTICS_RECORDED', timestamp_utc: new Date().toISOString(), details: { artifact_hash: hash } }
@@ -629,10 +631,6 @@ describe('provider-workflow-execution: evidence lifecycle per provider', () => {
     }
 });
 
-// ===========================================================================
-// 3. Provider compliance scanning per provider family
-// ===========================================================================
-
 describe('provider-workflow-execution: provider compliance per family', () => {
     let tempDir: string;
 
@@ -658,7 +656,6 @@ describe('provider-workflow-execution: provider compliance per family', () => {
                     assert.equal(result.routerExists, true);
                     assert.equal(result.passed, true, `${provider} compliance should pass: ${result.violations.join('; ')}`);
 
-                    // Verify entrypoint was checked
                     const epItem = result.entrypoints.find((e) => e.file === canonicalFile);
                     assert.ok(epItem, `Should have checked entrypoint ${canonicalFile}`);
                     assert.equal(epItem!.exists, true);
@@ -685,7 +682,6 @@ describe('provider-workflow-execution: provider compliance per family', () => {
                         writeMaterializedContent: true,
                         writeStartTaskRouter: false
                     });
-                    // Ensure router does not exist
                     const routerPath = path.join(dir, SHARED_START_TASK_WORKFLOW_RELATIVE_PATH);
                     if (fs.existsSync(routerPath)) fs.unlinkSync(routerPath);
 
@@ -701,9 +697,7 @@ describe('provider-workflow-execution: provider compliance per family', () => {
             it('detects missing managed block in entrypoint', () => {
                 const dir = createTempDir();
                 try {
-                    // Write entrypoint without managed block
                     scaffoldProviderWorkspace(dir, { provider, writeMaterializedContent: false });
-                    // Write router with managed reference
                     const routerPath = path.join(dir, SHARED_START_TASK_WORKFLOW_RELATIVE_PATH);
                     fs.writeFileSync(routerPath, `${MANAGED_START}\n# Router\n${MANAGED_END}`, 'utf8');
 
@@ -726,7 +720,6 @@ describe('provider-workflow-execution: provider compliance per family', () => {
                             writeMaterializedContent: true,
                             writeBridge: false
                         });
-                        // Ensure bridge does not exist
                         const bridgePath = path.join(dir, bridgeProfile!.orchestratorRelativePath);
                         if (fs.existsSync(bridgePath)) fs.unlinkSync(bridgePath);
 
@@ -744,10 +737,6 @@ describe('provider-workflow-execution: provider compliance per family', () => {
     }
 });
 
-// ===========================================================================
-// 4. Cross-provider execution context consistency
-// ===========================================================================
-
 describe('provider-workflow-execution: cross-provider execution context', () => {
     let tempDir: string;
 
@@ -764,7 +753,7 @@ describe('provider-workflow-execution: cross-provider execution context', () => 
             providersByEntrypoint.set(file, providers);
         }
         const expectedSharedAgentsProviders = getProviderEntries()
-            .filter((entry) => entry.entrypointFile === 'AGENTS.md')
+            .filter((entry) => (entry.canonicalEntrypointFile ?? entry.entrypointFile) === 'AGENTS.md')
             .map((entry) => entry.id);
         assert.deepEqual(providersByEntrypoint.get('AGENTS.md'), expectedSharedAgentsProviders);
         for (const [entrypoint, providers] of providersByEntrypoint.entries()) {
@@ -847,10 +836,6 @@ describe('provider-workflow-execution: cross-provider execution context', () => 
     });
 });
 
-// ===========================================================================
-// 5. Materialized workflow content execution validation
-// ===========================================================================
-
 describe('provider-workflow-execution: materialized workflow gate sequence', () => {
     const templatePath = path.join(process.cwd(), 'template', 'entrypoints', 'canonical-rule-index.md');
     const templateContent = fs.readFileSync(templatePath, 'utf-8');
@@ -894,10 +879,6 @@ describe('provider-workflow-execution: materialized workflow gate sequence', () 
         });
     }
 });
-
-// ===========================================================================
-// 6. Bridge provider execution contract validation
-// ===========================================================================
 
 describe('provider-workflow-execution: bridge execution contracts', () => {
     for (const [provider, profile] of BRIDGE_PROVIDERS) {
@@ -981,10 +962,6 @@ describe('provider-workflow-execution: bridge execution contracts', () => {
     }
 });
 
-// ===========================================================================
-// 7. Multi-provider active workspace compliance
-// ===========================================================================
-
 describe('provider-workflow-execution: multi-provider active workspace', () => {
     let tempDir: string;
 
@@ -1000,7 +977,6 @@ describe('provider-workflow-execution: multi-provider active workspace', () => {
             writeRedirects: true
         });
 
-        // Write all bridge files for active bridge providers
         for (const profile of BRIDGE_PROFILES) {
             const bridgePath = path.join(tempDir, profile.orchestratorRelativePath);
             if (!fs.existsSync(bridgePath)) {
@@ -1020,16 +996,13 @@ describe('provider-workflow-execution: multi-provider active workspace', () => {
     });
 
     it('compliance detects partial materialization', () => {
-        // Only write Claude, leave others active but missing
         scaffoldProviderWorkspace(tempDir, {
             provider: 'Claude',
             writeMaterializedContent: true
         });
 
-        // Declare GitHubCopilot as active but don't materialize it
         const result = scanProviderCompliance(tempDir, ['CLAUDE.md', '.github/copilot-instructions.md']);
         assert.equal(result.routerExists, true);
-        // GitHubCopilot entrypoint and bridge are missing
         const epItem = result.entrypoints.find((e) => e.file === '.github/copilot-instructions.md');
         assert.ok(epItem);
         assert.equal(epItem!.exists, false);
@@ -1039,7 +1012,6 @@ describe('provider-workflow-execution: multi-provider active workspace', () => {
     it('handshake artifact staleness detected for active task', () => {
         scaffoldProviderWorkspace(tempDir, { provider: 'Codex', writeMaterializedContent: true });
 
-        // Write a handshake artifact
         const reviewsDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
         fs.mkdirSync(reviewsDir, { recursive: true });
         const handshakePath = path.join(reviewsDir, 'T-STALE-01-handshake.json');
@@ -1050,7 +1022,6 @@ describe('provider-workflow-execution: multi-provider active workspace', () => {
 
         // Write a newer task-mode artifact to trigger staleness
         const taskModePath = path.join(reviewsDir, 'T-STALE-01-task-mode.json');
-        // Ensure task-mode mtime is clearly after handshake (2 seconds later)
         const futureTime = new Date(Date.now() + 2000);
         fs.writeFileSync(taskModePath, JSON.stringify({ task_id: 'T-STALE-01' }), 'utf8');
         fs.utimesSync(taskModePath, futureTime, futureTime);
@@ -1063,10 +1034,6 @@ describe('provider-workflow-execution: multi-provider active workspace', () => {
     });
 });
 
-// ===========================================================================
-// 8. Redirect entrypoint execution-readiness per provider
-// ===========================================================================
-
 describe('provider-workflow-execution: redirect entrypoints reference router', () => {
     const bridgePaths = BRIDGE_PROFILES.map((p) => p.orchestratorRelativePath);
 
@@ -1077,6 +1044,11 @@ describe('provider-workflow-execution: redirect entrypoints reference router', (
             for (const ep of ALL_AGENT_ENTRYPOINT_FILES) {
                 if (ep === canonicalFile) continue;
                 const redirect = buildRedirectManagedBlock(ep, canonicalFile, bridgePaths);
+                // CLAUDE.md carries only the AGENTS.md import; AGENTS.md redirects onward.
+                if (ep === 'CLAUDE.md') {
+                    assert.equal(redirect, '@AGENTS.md');
+                    continue;
+                }
                 assert.ok(redirect.includes(SHARED_START_TASK_WORKFLOW_RELATIVE_PATH),
                     `Redirect from ${ep} to ${canonicalFile} must reference start-task router`);
             }
@@ -1086,16 +1058,16 @@ describe('provider-workflow-execution: redirect entrypoints reference router', (
             for (const ep of ALL_AGENT_ENTRYPOINT_FILES) {
                 if (ep === canonicalFile) continue;
                 const redirect = buildRedirectManagedBlock(ep, canonicalFile, bridgePaths);
+                if (ep === 'CLAUDE.md') {
+                    assert.equal(redirect, '@AGENTS.md');
+                    continue;
+                }
                 assert.ok(redirect.includes(canonicalFile),
                     `Redirect from ${ep} must reference canonical ${canonicalFile}`);
             }
         });
     }
 });
-
-// ===========================================================================
-// 9. Compliance format output covers all provider families
-// ===========================================================================
 
 describe('provider-workflow-execution: compliance format output', () => {
     let tempDir: string;
@@ -1130,18 +1102,7 @@ describe('provider-workflow-execution: compliance format output', () => {
     });
 });
 
-// ===========================================================================
-// 10. Structural invariants: drift detection guards
-// ===========================================================================
-
 describe('provider-workflow-execution: structural invariants', () => {
-    it('shared-entrypoint providers keep more providers than unique entrypoint files', () => {
-        assert.ok(
-            ALL_PROVIDERS.length > ALL_AGENT_ENTRYPOINT_FILES.length,
-            'Provider count should exceed unique entrypoint file count once shared entrypoints are supported'
-        );
-    });
-
     it('every provider in SOURCE_OF_TRUTH_VALUES resolves to a valid entrypoint', () => {
         const entrypointFiles = ALL_AGENT_ENTRYPOINT_FILES as readonly string[];
         for (const provider of ALL_PROVIDERS) {

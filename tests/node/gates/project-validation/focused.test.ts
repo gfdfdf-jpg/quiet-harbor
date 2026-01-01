@@ -126,7 +126,7 @@ it('rejects an older recipe PASS while a newer actual execution is unfinished', 
         f.clean();
     }
 });
-it('retains opaque successful recipe process facts without inventing semantic PASS and rejects failed or altered results', async () => {
+it('offers a successful recipe without readable case results as pending review and drops failed or altered results', async () => {
     const failed = await fixture('failed'), opaque = await fixture('opaque'), altered = await fixture();
     try {
         fs.appendFileSync(path.join(altered.root, altered.result.result_path), ' ');
@@ -209,7 +209,12 @@ it('rejects shell variable expansion in an otherwise authenticated executable pa
 it('rejects unquoted shell syntax in authenticated executable directories', async () => {
     const caret = await fixture('passed', 1, { executableDirectory: 'tools^suffix' });
     const bracket = await fixture('passed', 1, { executableDirectory: 'tools[ab]' });
-    const unquoted = (f: typeof caret) => f.command.replace(/^"(?:\\.|[^"])*"/u, f.attempt.snapshot.tool.path);
+    const unquoted = (f: typeof caret) => {
+        const executable = f.attempt.snapshot.tool.path;
+        const quoted = JSON.stringify(executable);
+        assert.ok(f.command.startsWith(quoted));
+        return executable + f.command.slice(quoted.length);
+    };
     try {
         assert.equal(caret.result.status, 'PASSED'); assert.equal(bracket.result.status, 'PASSED');
         assert.equal(caret.inspect().syntax_supported, true); assert.equal(bracket.inspect().syntax_supported, true);
