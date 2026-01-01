@@ -1,0 +1,176 @@
+# Tag-driven npm release workflow for Garda Agent Orchestrator.
+# The publish job uses npm Trusted Publishing/OIDC to stage the package.
+# The public release still requires npm staged approval with maintainer 2FA.
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  validate:
+    name: Validate release package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Validate tag and package version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ github.run_attempt }}" != "1" ]]; then
+            echo "Release workflow reruns are rejected; prepare a new version and tag instead." >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" != "tag" || "${GITHUB_REF_NAME}" != v* ]]; then
+            echo "Publish workflow must run from a v* tag." >&2
+            exit 1
+          fi
+
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          LOCK_VERSION="$(node -p "require('./package-lock.json').version")"
+          LOCK_ROOT_VERSION="$(node -p "require('./package-lock.json').packages[''].version")"
+          VERSION_FILE="$(node -e "process.stdout.write(require('node:fs').readFileSync('VERSION', 'utf8').trim())")"
+
+          if [[ "${TAG_VERSION}" != "${PACKAGE_VERSION}" || "${TAG_VERSION}" != "${LOCK_VERSION}" || "${TAG_VERSION}" != "${LOCK_ROOT_VERSION}" || "${TAG_VERSION}" != "${VERSION_FILE}" ]]; then
+            echo "Release tag v${TAG_VERSION} does not match package/version metadata." >&2
+            echo "package.json=${PACKAGE_VERSION} package-lock=${LOCK_VERSION} package-lock-root=${LOCK_ROOT_VERSION} VERSION=${VERSION_FILE}" >&2
+            exit 1
+          fi
+
+          echo "Release tag v${TAG_VERSION} matches package.json, package-lock.json, package-lock root, and VERSION."
+
+      - name: Reject previously used release tags
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUN_HISTORY_PATH="${RUNNER_TEMP}/publish-workflow-runs.json"
+          GH_TOKEN="${{ github.token }}" gh api --method GET \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/publish.yml/runs" \
+            -f event=push \
+            -f branch="${GITHUB_REF_NAME}" \
+            -f per_page=100 \
+            --paginate \
+            --slurp > "${RUN_HISTORY_PATH}"
+          node -e '
+            const fs = require("node:fs");
+            const pages = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const currentRunId = process.env.GITHUB_RUN_ID;
+            if (!Array.isArray(pages) || !currentRunId) {
+              throw new Error("GitHub workflow-run history is unavailable.");
+            }
+            const priorRuns = pages
+              .flatMap((page) => Array.isArray(page.workflow_runs) ? page.workflow_runs : [])
+              .filter((run) => String(run.id) !== currentRunId);
+            if (priorRuns.length > 0) {
+              console.error(`Release tag ${process.env.GITHUB_REF_NAME} already triggered workflow run(s): ${priorRuns.map((run) => run.id).join(", ")}`);
+              process.exit(1);
+            }
+          ' "${RUN_HISTORY_PATH}"
+          git update-ref -d "refs/tags/${GITHUB_REF_NAME}"
+
+      - name: Install dependencies
+        run: npm ci --no-fund --no-audit
+
+      - name: Run local release proof
+        run: npm run release:preflight
+
+      - name: Record package dry run
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack --dry-run | tee "$RUNNER_TEMP/npm-pack-dry-run.txt"
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: npm-pack-dry-run-${{ github.ref_name }}
+          path: ${{ runner.temp }}/npm-pack-dry-run.txt
+          if-no-files-found: error
+
+  publish:
+    name: Stage package on npm
+    runs-on: ubuntu-latest
+    needs: validate
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --no-fund --no-audit
+
+      - name: Ensure npm supports staged publishing
+        run: npm install -g npm@^11.15.0
+
+      - name: Final publish sanity checks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ github.run_attempt }}" != "1" ]]; then
+            echo "Release workflow reruns are rejected; prepare a new version and tag instead." >&2
+            exit 1
+          fi
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_NAME="$(node -p "require('./package.json').name")"
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          LOCK_VERSION="$(node -p "require('./package-lock.json').version")"
+          LOCK_ROOT_VERSION="$(node -p "require('./package-lock.json').packages[''].version")"
+          VERSION_FILE="$(node -e "process.stdout.write(require('node:fs').readFileSync('VERSION', 'utf8').trim())")"
+
+          if [[ "${GITHUB_REF_TYPE}" != "tag" || "${GITHUB_REF_NAME}" != v* ]]; then
+            echo "Publish job must run from a v* tag." >&2
+            exit 1
+          fi
+          if [[ "${PACKAGE_NAME}" != "garda-agent-orchestrator" ]]; then
+            echo "Unexpected package name: ${PACKAGE_NAME}" >&2
+            exit 1
+          fi
+          if [[ "${TAG_VERSION}" != "${PACKAGE_VERSION}" || "${TAG_VERSION}" != "${LOCK_VERSION}" || "${TAG_VERSION}" != "${LOCK_ROOT_VERSION}" || "${TAG_VERSION}" != "${VERSION_FILE}" ]]; then
+            echo "Release tag v${TAG_VERSION} does not match package/version metadata." >&2
+            exit 1
+          fi
+
+          node --version
+          NPM_VERSION="$(npm --version)"
+          echo "npm ${NPM_VERSION}"
+          node -e "const version = process.argv[1]; const [major, minor] = version.split('.').map(Number); if (!Number.isFinite(major) || !Number.isFinite(minor) || major < 11 || (major === 11 && minor < 15)) { throw new Error('npm CLI 11.15.0+ is required for npm staged publishing.'); }" "${NPM_VERSION}"
+          git update-ref -d "refs/tags/${GITHUB_REF_NAME}"
+
+      - name: Re-run release proof before staging
+        run: npm run release:preflight
+
+      - name: Stage package with npm Trusted Publishing
+        run: npm stage publish

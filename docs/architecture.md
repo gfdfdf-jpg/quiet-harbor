@@ -1,0 +1,217 @@
+# Architecture
+
+## Design Philosophy
+
+- Canonical rules live only in `garda-agent-orchestrator/live/docs/agent-rules/*`.
+- The selected source-of-truth entrypoint contains the full routing index.
+- Additional active agent files can be materialized as redirects or provider bridges, but unused entrypoints are not created by default.
+- Provider-native agent profiles bridge back to the same `live/skills/*` contracts.
+- The public runtime surface is the generated Node CLI launcher: `bin/garda.js`.
+- Existing project docs and legacy agent files are read as input context only.
+
+## Runtime Model
+
+```text
+bin/garda.js
+  -> when launched from node_modules, delegates to the local workspace/source launcher when available
+  -> otherwise loads compiled dist/src/**/*.js (or staged .node-build/src/**/*.js for tests)
+  -> generated from strict TypeScript source in src/bin/garda.ts
+  -> loads runtime compiled from strict TypeScript source in src/**/*.ts
+  -> runs lifecycle commands, validators, and gates
+  -> materializes live/, runtime/, and managed root entrypoints
+```
+
+### Runtime Layers
+
+| Layer | Location | Runtime | Role |
+|---|---|---|---|
+| Public CLI | `bin/garda.js` | Node.js 24 LTS primary; Node.js 22.13+ compatibility | Generated launcher compiled from `src/bin/garda.ts` |
+| TypeScript source of truth | `src/**/*.ts` | compile-time only | Strict compiler-enforced runtime source |
+| Executed runtime | `dist/src/**/*.js` and `.node-build/src/**/*.js` | Node.js 24 LTS primary; Node.js 22.13+ compatibility | Compiled lifecycle, validator, and gate implementation |
+| Live workspace | `live/**` | materialized content | Canonical rules, config, skills, metadata |
+
+## What Is Deployed To Project Root
+
+### Entrypoint Files
+
+| File | Purpose |
+|---|---|
+| `CLAUDE.md` | Claude Code entrypoint |
+| `AGENTS.md` | Shared Codex and Cursor entrypoint |
+| `GEMINI.md` | Gemini entrypoint |
+| `QWEN.md` | Qwen entrypoint |
+| `.github/copilot-instructions.md` | GitHub Copilot entrypoint |
+| `.windsurf/rules/rules.md` | Windsurf entrypoint |
+| `.junie/guidelines.md` | Junie entrypoint |
+| `.antigravity/rules.md` | Antigravity entrypoint |
+| `.agents/workflows/start-task.md` | Shared start-task router opened by root entrypoints and provider bridges |
+| `TASK.md` | Shared task queue |
+
+One entrypoint is canonical. Additional entrypoints are created only when they were explicitly confirmed as active during agent initialization.
+
+### Provider Bridge Profiles
+
+| File | Purpose |
+|---|---|
+| `.github/agents/orchestrator.md` | Copilot orchestrator bridge |
+| `.github/agents/reviewer.md` | Copilot reviewer bridge |
+| `.github/agents/{code,db,security,refactor,...}-review.md` | Copilot specialist review bridges |
+| `.windsurf/agents/orchestrator.md` | Windsurf orchestrator bridge |
+| `.junie/agents/orchestrator.md` | Junie orchestrator bridge |
+| `.antigravity/agents/orchestrator.md` | Antigravity orchestrator bridge |
+
+### Settings Files
+
+| File | Condition |
+|---|---|
+| `.claude/settings.local.json` | `ClaudeOrchestratorFullAccess=true` |
+| `.qwen/settings.json` | Only when the project already contains this file; managed entries mirror `TASK.md` plus the current canonical entrypoint |
+| `.vscode/settings.json` | Always materialized; adds `files.exclude`, `search.exclude`, and `files.watcherExclude` patterns for generated directories |
+| `.git/hooks/pre-commit` | `EnforceNoAutoCommit=true` |
+| `.gitignore` | Managed entries for agent artifacts |
+
+## IDE Responsiveness Hardening
+
+Generated trees (`garda-agent-orchestrator/`, `dist/`, `.node-build/`, `.scripts-build/`, `node_modules/`) can degrade IDE responsiveness when indexed. The installer ships product-level safeguards:
+
+### VS Code Exclude Patterns
+
+Install materializes `.vscode/settings.json` with exclude patterns under `files.exclude`, `search.exclude`, and `files.watcherExclude` for all heavy generated directories. If a project already has a `.vscode/settings.json`, install merges the required patterns without removing existing settings.
+
+### Nested Bundle Duplication Detection
+
+`doctor` detects nested deployed bundles where `garda-agent-orchestrator/garda-agent-orchestrator/` contains another launcher. This condition means one project silently produces two indexed copies of the same codebase. Doctor reports these as `DUPLICATES_FOUND` with remediation guidance.
+
+### Self-Hosted Source Checkout Layout
+
+In a self-hosted checkout the directory structure looks like:
+
+```text
+project-root/
+├── src/                        # TypeScript source (compile-time)
+├── dist/                       # Compiled JS runtime (generated, gitignored)
+├── .node-build/                # Node foundation test build (generated, gitignored)
+├── .scripts-build/             # Script build output (generated, gitignored)
+├── bin/garda.js              # Source CLI launcher (generated, gitignored)
+├── node_modules/               # Dependencies (gitignored)
+├── garda-agent-orchestrator/ # Deployed bundle (gitignored, materialized by install)
+│   ├── live/                   # Canonical rules, config, skills
+│   ├── runtime/                # Task events, reviews, rollbacks
+│   ├── dist/                   # Bundle compiled runtime
+│   └── bin/garda.js          # Bundle CLI launcher
+├── .vscode/settings.json       # IDE exclude patterns (tracked)
+├── .gitignore                  # Managed ignores (tracked)
+└── tests/                      # Test suite
+```
+
+All generated directories are both gitignored and excluded from IDE indexing by the shipped `.vscode/settings.json`.
+
+## What Is Materialized Inside Orchestrator
+
+| Path | Purpose |
+|---|---|
+| `live/docs/agent-rules/00..90` | Canonical rule set |
+| `live/docs/changes/CHANGELOG.md` | Local changelog |
+| `live/docs/reviews/TEMPLATE.md` | Review template |
+| `live/docs/tasks/TASKS.md` | Internal task reference |
+| `live/config/review-capabilities.json` | Enabled review types |
+| `live/config/paths.json` | Preflight roots and trigger regexes |
+| `live/config/token-economy.json` | Token economy settings |
+| `live/config/output-filters.json` | Gate output compaction profiles |
+| `live/config/skill-packs.json` | Installed built-in domain packs |
+| `live/config/skills-index.json` | Compact optional-skill discovery index |
+| `live/skills/**` | Orchestration and review skills |
+| `live/project-discovery.md` | Project context discovered during setup |
+| `live/source-inventory.md` | Source inventory |
+| `live/USAGE.md` | Generated usage guide |
+| `live/version.json` | Deployment metadata |
+| `runtime/agent-init-state.json` | Hard onboarding state written by `garda agent-init` |
+| `runtime/update-rollbacks/**` | Saved pre-update workspace snapshots for rollback |
+| `runtime/bundle-backups/**` | Saved bundle copies created during applied updates |
+| `runtime/update-reports/**` | Update and rollback reports |
+
+## SQLite Persistence Boundary
+
+Garda's staged SQLite catalog is workspace-local at
+`garda-agent-orchestrator/runtime/catalog/orchestration.sqlite3`. It is a
+rebuildable query projection over canonical task, event, review, ledger,
+retention, metric, and approved project-memory files. It is not shared between
+projects and is not an authority for lifecycle, review, security, or completion
+decisions. The driver, source-of-truth matrix, migration, WAL, recovery, backup,
+restore, and benchmark contracts are defined in
+[`docs/database/sqlite-persistence.md`](database/sqlite-persistence.md).
+
+## Git And EOL Change Classification
+
+`src/core/git-change-classification.ts` is the canonical low-level primitive for
+classifying the staged/unstaged bits and untracked entries from one
+`git status --porcelain=v1 -z` snapshot. Its
+`eol_only_is_dirty_v1` policy keeps LF/CRLF-only changes in effective dirty
+scope and records an explicit reason; content, binary, path/metadata, and
+unavailable comparisons remain distinct. If Git attributes or
+`core.autocrlf` normalize a working-tree representation so Git reports it as
+clean, the classifier also reports it as clean. Classification never rewrites
+working-tree files or changes Git configuration.
+
+## Task Lifecycle
+
+```text
+TODO -> IN_PROGRESS -> IN_REVIEW -> DONE
+                     \-> BLOCKED
+```
+
+Gate pipeline:
+
+```text
+0. next-step before the first gate and after every gate
+1. enter-task-mode
+2. load-rule-pack (TASK_ENTRY)
+3. handshake-diagnostics
+4. shell-smoke-preflight
+5. classify-change
+6. load-rule-pack or bind-rule-pack-to-preflight (POST_PREFLIGHT)
+7. implementation
+8. compile-gate
+9. full-suite-validation when the active workflow placement requires it
+10. build-review-context for each required review
+11. fresh delegated reviewer launch and review-result recording
+12. required-reviews-check
+13. doc-impact-gate
+14. project-memory-impact when enabled
+15. completion-gate
+16. task-audit-summary
+17. DONE reported by next-step
+```
+
+Root entrypoints and provider bridges must route task execution through `.agents/workflows/start-task.md`; that file is a thin shared router, not a second workflow source.
+
+Failed reviews re-enter this loop through `next-step`. The agent fixes the
+finding, lets the navigator refresh preflight/compile/review-context evidence
+as needed, launches a new clean-context delegated reviewer for any invalidated
+review lane, records the new verdict, and only then retries
+`required-reviews-check`.
+
+### Authenticated remediation review modes
+
+The remediation review boundary has one gate-owned `REUSE | DELTA | FULL`
+decision. `REUSE` consumes unchanged authenticated evidence, `DELTA` verifies a
+bounded repair against complete prior-scope lineage, and `FULL` re-runs the
+exhaustive lane. The first lane review is always `FULL`. A profile must contain
+an explicit valid `review_remediation_mode_policy` before `DELTA` is available;
+missing legacy policy snapshots remain `FULL`-only. Protected, ambiguous,
+oversized, stale, tampered, dependency-invalidated, or periodic-full cases fail
+closed to `FULL`.
+
+The immutable task-profile snapshot freezes this policy. Review contexts,
+findings validation, receipts, recovery routing, completion, and task audit all
+consume the same authenticated execution contract. CLI status/profile output,
+stats, and reports expose policy readiness and observed modes, but never make an
+independent routing decision.
+
+All gate events are logged to `runtime/task-events/<task-id>.jsonl` with hash-chain integrity.
+
+## Validation Contract
+
+- `tsconfig.build.json` enforces `strict:true` for `src/**/*.ts`.
+- `tsconfig.tests.json` enforces `strict:true` for `src/**/*.ts`, `tests/node/**/*.ts`, and `scripts/node-foundation/**/*.ts`.
+- `npm run validate:release` is the explicit release proof path: `clean worktree -> build -> embedded bundle parity when present -> regular tests/coverage -> explicit package smoke -> pack/install/invoke -> clean worktree`.
