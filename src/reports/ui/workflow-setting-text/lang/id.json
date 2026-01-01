@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Perintah compile-gate",
-    "description": "Perintah yang dijalankan compile-gate untuk validasi kompilasi, build, dan type-check. Jika tidak dikonfigurasi di workflow-config, compile-gate gagal tertutup hingga perintah khusus proyek dikonfigurasi."
+    "description": "Perintah yang dijalankan compile-gate untuk validasi kompilasi, build, dan type-check. Jika tidak dikonfigurasi di workflow-config, compile-gate gagal tertutup hingga perintah khusus proyek dikonfigurasi. Perubahan melalui UI lokal memakai jalur `garda workflow set` yang diaudit seperti pengaturan pengujian tugas dan memerlukan konfirmasi eksplisit."
   },
   "compile-gate-command-fallback": {
     "description": "Tidak diatur di workflow-config; compile-gate gagal tertutup hingga perintah khusus proyek dikonfigurasi."
   },
   "full-suite-enabled": {
-    "label": "Validasi full-suite wajib",
-    "description": "Mengontrol apakah perintah uji full-suite yang dikonfigurasi menjadi bagian wajib dari siklus hidup tugas.",
+    "label": "Validasi pengujian tugas wajib",
+    "description": "Mengontrol apakah perintah pengujian tugas yang dikonfigurasi menjadi bagian wajib dari siklus hidup tugas.",
     "options": {
       "true": {
         "label": "Aktif",
-        "description": "Perintah full-suite yang dikonfigurasi wajib dalam siklus hidup tugas."
+        "description": "Perintah pengujian tugas yang dikonfigurasi wajib dalam siklus hidup tugas."
       },
       "false": {
         "label": "Nonaktif",
-        "description": "Gerbang full-suite dilewati kecuali jalur workflow lain mewajibkannya."
+        "description": "Gerbang pengujian tugas dilewati kecuali jalur workflow lain mewajibkannya."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Perintah full-suite",
-    "description": "Perintah yang dijalankan gerbang full-suite saat validasi full-suite wajib diaktifkan."
+    "label": "Perintah pengujian tugas",
+    "description": "Perintah yang dijalankan gerbang pengujian tugas saat validasi pengujian tugas wajib diaktifkan."
   },
   "full-suite-timeout-ms": {
-    "label": "Batas waktu full-suite",
-    "description": "Waktu eksekusi maksimum perintah full-suite, dalam milidetik."
+    "label": "Batas waktu pengujian tugas",
+    "description": "Waktu eksekusi maksimum perintah pengujian tugas, dalam milidetik."
   },
   "full-suite-green-summary-max-lines": {
-    "label": "Panjang ringkasan sukses full-suite",
-    "description": "Berapa banyak baris output full-suite yang berhasil tetap terlihat dalam bukti tugas ringkas."
+    "label": "Panjang ringkasan sukses pengujian tugas",
+    "description": "Berapa banyak baris output pengujian tugas yang berhasil tetap terlihat dalam bukti tugas ringkas."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Panjang potongan output kegagalan",
-    "description": "Berapa banyak baris full-suite yang gagal disimpan per potongan kegagalan ringkas."
+    "description": "Berapa banyak baris pengujian tugas yang gagal disimpan per potongan kegagalan ringkas."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Penanganan kegagalan di luar cakupan",
-    "description": "Apa yang dilakukan workflow ketika output full-suite menunjukkan kegagalan di luar cakupan tugas saat ini.",
+    "description": "Apa yang dilakukan workflow ketika output pengujian tugas menunjukkan kegagalan di luar cakupan tugas saat ini.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Audit dan blokir",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Penempatan full-suite",
-    "description": "Di mana gerbang full-suite wajib dijalankan dalam siklus hidup tugas.",
+    "label": "Penempatan pengujian tugas",
+    "description": "Di mana gerbang pengujian tugas wajib dijalankan dalam siklus hidup tugas.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Setelah kompilasi, sebelum review",
-        "description": "Menjalankan full-suite setelah kompilasi lulus dan sebelum pekerjaan reviewer dimulai."
+        "description": "Menjalankan pengujian tugas setelah kompilasi lulus dan sebelum pekerjaan reviewer dimulai."
       },
       "before_test_review": {
         "label": "Sebelum review pengujian",
-        "description": "Menjalankan full-suite tepat sebelum jalur review pengujian membutuhkan buktinya."
+        "description": "Menjalankan pengujian tugas tepat sebelum jalur review pengujian membutuhkan buktinya."
       },
       "before_completion": {
         "label": "Sebelum penyelesaian",
-        "description": "Menunda full-suite hingga jalur penyelesaian akhir."
+        "description": "Menunda pengujian tugas hingga jalur penyelesaian akhir."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code dulu untuk opsional",
-        "description": "API, performance, infra, dan dependency menunggu code PASS; test tetap downstream dari semua review upstream wajib."
+        "description": "Review code berjalan lebih dulu; setelah code PASS, semua review spesialis wajib lainnya berjalan paralel; test tetap downstream dari semua review upstream wajib."
       },
       "strict_sequential": {
         "label": "Berurutan ketat",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Batas review non-test gagal",
-    "description": "Upaya review non-test gagal maksimum sebelum penjaga siklus review bereaksi."
+    "description": "Upaya review non-test gagal maksimum sebelum penjaga siklus review bereaksi. Pada mode review paralel (semua kecuali strict_sequential), batas efektifnya adalah nilai ini × 1,5, dibulatkan ke atas."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Batas total review non-test",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Pemblokir timeout full-suite",
-    "description": "Mengatur apakah timeout full-suite berulang memblokir tugas dan mengusulkan tugas perbaikan, atau lanjut sebagai peringatan akhir.",
+    "label": "Pemblokir timeout pengujian tugas",
+    "description": "Mengatur apakah timeout pengujian tugas berulang memblokir tugas dan mengusulkan tugas perbaikan, atau lanjut sebagai peringatan akhir.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Timeout full-suite berulang memblokir penyelesaian tugas dan mengusulkan tugas perbaikan."
+        "description": "Timeout pengujian tugas berulang memblokir penyelesaian tugas dan mengusulkan tugas perbaikan."
       },
       "false": {
         "label": "false",
-        "description": "Timeout full-suite berulang dilaporkan sebagai peringatan dan tidak memblokir penyelesaian."
+        "description": "Timeout pengujian tugas berulang dilaporkan sebagai peringatan dan tidak memblokir penyelesaian."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Percobaan ulang timeout full-suite",
-    "description": "Berapa kali perintah full-suite dicoba ulang setelah timeout sebelum kebijakan timeout diterapkan."
+    "label": "Percobaan ulang timeout pengujian tugas",
+    "description": "Berapa kali perintah pengujian tugas dicoba ulang setelah timeout sebelum kebijakan timeout diterapkan."
   },
   "optional-checks-enabled": {
     "label": "Pemeriksaan kualitas opsional",
-    "description": "Mengatur apakah aturan self-check advisori berjalan sebelum compile, review, dan validasi full-suite. Edit aturan di bawah memakai jalur workflow set yang diaudit sama.",
+    "description": "Mengatur apakah aturan self-check advisori berjalan sebelum compile, review, dan validasi pengujian tugas. Edit aturan di bawah memakai jalur workflow set yang diaudit sama.",
     "options": {
       "true": {
         "label": "Aktif",
-        "description": "Agen menjalankan aturan self-check advisori yang dikonfigurasi sebelum gate mahal."
+        "description": "Saat bukti daftar periksa diperlukan, agen menjalankan aturan pemeriksaan mandiri yang telah dikonfigurasi sebelum kompilasi, peninjauan, atau pengujian tugas."
       },
       "false": {
         "label": "Nonaktif",
-        "description": "Gate quality-checklist opsional dilewati tanpa mengganti gate compile, review, atau full-suite wajib."
+        "description": "Gate quality-checklist opsional dilewati tanpa mengganti gate compile, review, atau pengujian tugas wajib."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Nonaktif",
         "description": "Selesaikan otomatis setelah semua anak diterima."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Nonaktifkan delegasi review",
+    "description": "Jika aktif, review wajib tidak dapat didelegasikan ke agen peninjau, dan gerbang tugas serta review berhenti dengan aman alih-alih menjalankan review.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Delegasi review nonaktif; gerbang yang memerlukan review akan berhenti."
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Review wajib didelegasikan ke agen peninjau."
       }
     }
   }

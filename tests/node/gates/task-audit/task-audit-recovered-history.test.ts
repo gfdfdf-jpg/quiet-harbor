@@ -9,7 +9,7 @@ import { readTaskTimelineEvents } from '../../cli/commands/gates/review-cycle/ga
 import { removeWalkDirectory } from '../../synthetic/engine/walk-checkpoint';
 import { WALK_SCENARIOS } from '../../synthetic/engine/walk-scenarios';
 
-test('recorded lost receipt and findings-validation snapshots recover, but later unrecorded damage blocks audit',
+test('recorded lost receipt and findings-validation snapshots recover, but damage to the current result blocks audit',
     { timeout: 1_800_000, concurrency: false }, async () => {
         const clean = WALK_SCENARIOS.find(scenario => scenario.id === 'clean-pass');
         assert.ok(clean);
@@ -36,8 +36,8 @@ test('recorded lost receipt and findings-validation snapshots recover, but later
             const recovered = await audit();
             assert.equal(recovered.exit, 0, JSON.stringify(recovered.summary.blockers));
             assert.equal(recovered.summary.status, 'PASS');
-            const recorded = events.find(event => event.event_type === 'REVIEW_RECORDED'
-                && (event.details as Record<string, unknown>)?.review_type === 'test');
+            const recorded = events.filter(event => event.event_type === 'REVIEW_RECORDED'
+                && (event.details as Record<string, unknown>)?.review_type === 'test').at(-1);
             const report = String((recorded?.details as Record<string, unknown>)?.review_artifact_snapshot_path || '');
             assert.ok(report && fs.existsSync(report));
             fs.appendFileSync(report, 'unrecorded change');
@@ -51,17 +51,23 @@ test('recorded lost receipt and findings-validation snapshots recover, but later
             injection: { seed: 1785881697, baseline: clean.id, step: 27, gate: 'required-reviews-check',
                 disturbances: [{ kind: 'delete-artifact', artifact: { kind: 'receipt',
                     path: `garda-agent-orchestrator/runtime/reviews/T-WALK-test-receipt-${'0'.repeat(64)}.json` } }] } };
+        // A code edit takes the ordinary restart; the replaced result's lost file must not stop the audit there either.
+        const editVariant: WalkScenario = { ...variant, id: 'lost-test-history-receipt-with-edit', injection: { ...variant.injection!,
+            disturbances: [...variant.injection!.disturbances, { kind: 'edit-test' }] } };
         const validationVariant: WalkScenario = { ...scenario, id: 'lost-test-history-findings-validation', expectedReviews: {}, expectedModes: [],
             injection: { seed: 1785881697, baseline: clean.id, step: 27, gate: 'required-reviews-check',
                 disturbances: [{ kind: 'delete-artifact', artifact: { kind: 'report',
                     path: `garda-agent-orchestrator/runtime/reviews/T-WALK-test-findings-validation-${'0'.repeat(64)}.json` } }] } };
         const template = await createWalkTemplate(path.resolve('.'));
         try {
-            const [control, recovered, validationRecovered] = await walkTaskFamily(template, scenario, [variant, validationVariant]);
+            const [control, recovered, editRecovered, validationRecovered] = await walkTaskFamily(template, scenario,
+                [variant, editVariant, validationVariant]);
             assert.equal(control.outcome, 'done', control.detail);
             assert.equal(recovered.outcome, 'done', recovered.detail);
             assert.equal(recovered.reviewsByLane.code, 1);
             assert.equal(recovered.reviewsByLane.test, 2);
+            assert.equal(editRecovered.outcome, 'done', editRecovered.detail);
+            assert.deepEqual(editRecovered.reviewsByLane, { code: 1, test: 2 });
             assert.equal(validationRecovered.outcome, 'done', validationRecovered.detail);
             assert.equal(validationRecovered.reviewsByLane.code, 1);
             assert.equal(validationRecovered.reviewsByLane.test, 2);

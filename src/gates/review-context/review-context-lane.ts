@@ -7,6 +7,7 @@ import {
     type NormalizedReviewerRole,
     type ReviewVerdictTokens
 } from '../../core/review-catalog';
+import { isLaneRequiredByTask } from '../../policy/effective-review-lane-selection';
 import {
     getEffectiveReviewSnapshotViolations,
     type EffectiveReviewSelection,
@@ -184,8 +185,8 @@ function deriveReviewContextLaneBinding(
         }
         const taskRequired = lane.selection === 'required'
             && isPlainRecord(lane.profile) && lane.profile.capability_enabled === true
-            && Array.isArray(snapshot?.inputs?.task_required_review_ids)
-            && snapshot.inputs.task_required_review_ids.includes(lane.id);
+            && isPlainRecord(snapshot?.inputs)
+            && isLaneRequiredByTask(lane.id, snapshot.inputs);
         if (!isPlainRecord(lane.profile) || (lane.profile.active !== true && !taskRequired)) {
             violations.push(`Review lane '${lane.id}' profile is not active in the immutable snapshot.`);
         }

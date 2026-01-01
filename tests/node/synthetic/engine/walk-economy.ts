@@ -1,4 +1,5 @@
 import { CONTRACT } from '../../../../scripts/node-foundation/synthetic/oracle';
+import { observeStandOracle } from './stand-check-observation';
 import type { WalkResult, WalkReview, WalkScenario, WalkStep } from './navigator-walk';
 
 /**
@@ -16,7 +17,8 @@ export const SWEEP_EDITS = Object.freeze({
     'edit-production-large': { path: 'src/app.ts', append: '\n' + '// synthetic production change\n'.repeat(241), role: 'production' },
     'edit-test': { path: 'tests/app.test.ts', append: '\n// synthetic disturbance\n', role: 'test' },
     'edit-document': { path: 'docs/guide.md', append: '\n// synthetic disturbance\n', role: 'document' },
-    'edit-test-large': { path: 'tests/app.test.ts', append: '\n' + '// synthetic test change\n'.repeat(51), role: 'test' },
+    // Real test cases: a proven comment-only or assertion-only edit keeps the refactor review whatever its length.
+    'edit-test-large': { path: 'tests/app.test.ts', append: '\n' + Array.from({ length: 51 }, (_, index) => `test("synthetic case ${index}", () => undefined);\n`).join(''), role: 'test' },
     'add-test-file': { path: 'tests/added.test.ts', append: 'import test from "node:test";\ntest("added coverage", () => undefined);\n', role: 'new-test' },
     'edit-shared-test-helper': { path: 'tests/helpers/render.ts', append: '\n// synthetic helper change\n', role: 'test-helper' },
     'add-production-file': { path: 'src/added.ts', append: 'export const added = true;\n', role: 'new-production' },
@@ -26,7 +28,8 @@ type SweepEditKind = keyof typeof SWEEP_EDITS;
 
 export const ECONOMY_RULES = Object.freeze({
     'not-run': 'Review has not run yet: FULL, as planned.',
-    'in-flight': 'The edit reached an unfinished review: its reviewed tree cannot yet be authenticated, so a fresh review is FULL.',
+    'in-flight': 'A file under review changed while its reviewer was still working: which version it read cannot be authenticated, so a '
+        + 'fresh review is FULL. It is required when the edit reaches the scope of the review.',
     'first-review': 'A review first required after a criteria change, a change of the task\'s files, or an edit that reaches its scope '
         + 'has not run yet: one FULL.',
     untouched: 'Nothing reached the review (no code, criteria or evidence of it changed): kept, not repeated.',
@@ -45,7 +48,8 @@ export const ECONOMY_RULES = Object.freeze({
     'lost-evidence-with-fix': 'A code or test edit together with lost evidence of a review: that review repeats once in FULL; the edit follows '
         + 'the rules for the other reviews.',
     'task-evidence': 'Task evidence that belongs to no review was lost: no review repeats, only that evidence is rebuilt.',
-    reset: 'The task was reset: passed reviews are not kept, every review that ran repeats once in FULL.'
+    reset: 'The task was reset: passed reviews are not kept, every review that ran repeats once in FULL. A corrupted receipt '
+        + 'of the new review repeats that review once more.'
 } as const);
 export type EconomyRule = keyof typeof ECONOMY_RULES;
 
@@ -240,6 +244,8 @@ export function reviewEconomyBound(step: number, disturbances: readonly string[]
     const parsed = parseDisturbances(disturbances);
     const fixKinds = parsed.flatMap(entry => entry.kind in SWEEP_EDITS && SWEEP_EDITS[entry.kind as SweepEditKind].role !== 'document'
         ? [entry.kind as SweepEditKind] : []);
+    // At step zero the edit precedes task entry. Other files already changed then are left alone.
+    const taskEdits = step === 0 ? fixKinds.filter(kind => facts.scope.includes(SWEEP_EDITS[kind].path)) : fixKinds;
     const reached = new Set(reachedLanes(fixKinds));
     const scopeChanged = fixKinds.some(kind => {
         const edit = SWEEP_EDITS[kind];
@@ -249,7 +255,7 @@ export function reviewEconomyBound(step: number, disturbances: readonly string[]
     const policy = parsed.some(entry => entry.kind === 'change-policy');
     const onlyDocuments = parsed.some(entry => entry.kind === 'edit-document') && !fixKinds.length;
     const baselineLanes = [...new Set(facts.reviews.map(review => review.lane))];
-    const lost = new Set<string>(), broken = new Set<string>(), lostRecorded = new Set<string>();
+    const lost = new Set<string>(), broken = new Set<string>(), lostRecorded = new Set<string>(), corruptedReceipts = new Set<string>();
     let reset = false, taskEvidence = false;
     for (const { kind, target } of parsed) {
         if (kind === 'reset-task') reset = true;
@@ -259,6 +265,7 @@ export function reviewEconomyBound(step: number, disturbances: readonly string[]
         else if (kind !== 'delete-artifact' && isOpenReviewerReport(target) && laneState(lane, step, facts) === 'unrecorded') broken.add(lane);
         else {
             lost.add(lane);
+            if (kind === 'corrupt-artifact' && [lane + '-receipt.json', lane + '-receipt-#.json'].includes(artifactRole(target))) corruptedReceipts.add(lane);
             // Deleted or corrupted recorded evidence of a recorded review is lost for certain; a stale timestamp is not.
             if (kind !== 'stale-artifact' && isRecordedReviewEvidence(target, lane) && laneState(lane, step, facts) === 'passed') lostRecorded.add(lane);
         }
@@ -275,11 +282,11 @@ export function reviewEconomyBound(step: number, disturbances: readonly string[]
             // Which lanes a changed file set, changed criteria or an adopted policy require is review policy, not a repeat
             // rule: such a first review runs once in FULL. Within the reviewed files only an edit that reaches the lane can require it.
             return criteria || policy || scopeChanged || reached.has(lane) ? { ...keep('first-review'), planned: [{ mode: 'FULL' }],
-                required: Number((firstRequired?.includes(lane) ?? false) || lane === 'code' && fixKinds.some(kind => {
+                required: Number((firstRequired?.includes(lane) ?? false) || lane === 'code' && taskEdits.some(kind => {
                     const role = SWEEP_EDITS[kind].role;
                     return role === 'production' || role === 'new-production' || role === 'protected';
-                }) || lane === 'test' && fixKinds.some(kind => ['add-test-file', 'edit-test-large', 'edit-shared-test-helper'].includes(kind))
-                    || lane === 'security' && fixKinds.includes('edit-protected')),
+                }) || lane === 'test' && taskEdits.some(kind => ['add-test-file', 'edit-test-large', 'edit-shared-test-helper'].includes(kind))
+                    || lane === 'security' && taskEdits.includes('edit-protected')),
                 requiredMode: 'FULL' }
                 : keep(fixKinds.length ? 'outside-scope' : 'untouched');
         }
@@ -294,7 +301,8 @@ export function reviewEconomyBound(step: number, disturbances: readonly string[]
         const strict = ((): LaneBound => {
             if (criteria) return { ...keep('criteria'), repeats: 1, required: Number(stillRequired), requiredMode: 'FULL', modes: ['FULL'] };
             if (policy && !reset && !scopeChanged && !fixKinds.length && !lost.has(lane) && !reopened.has(lane)) return keep('policy');
-            if (reset) return { ...keep('reset'), repeats: 1, required: Number(stillRequired), modes: ['FULL'] };
+            // The stand corrupts a receipt only after the reset recreated it, so that repeats the new review once more.
+            if (reset) return { ...keep('reset'), repeats: 1 + Number(corruptedReceipts.has(lane)), required: Number(stillRequired), modes: ['FULL'] };
             if (scopeChanged) return { ...keep('scope-expansion'), repeats: 1, required: 1, modes: ['FULL'] };
             const lostRequired = lostRecorded.has(lane) ? 1 : 0;
             if (lost.has(lane) && fixKinds.length) return { ...keep('lost-evidence-with-fix'), repeats: 1,
@@ -304,15 +312,24 @@ export function reviewEconomyBound(step: number, disturbances: readonly string[]
                 return { ...keep('lost-evidence'), repeats: 1, required: lostRequired, modes: ['FULL', 'DELTA'] };
             }
             if (reached.has(lane)) {
-                if (state === 'in-flight') return { ...keep('in-flight'), repeats: 1, required: 1, modes: ['FULL'] };
+                // A new test outside the delegated file set leaves the original review inputs intact.
+                const before = facts.reviews.filter(review => review.lane === lane && review.launched < step).reverse();
+                const onlyNewTests = before[0]?.completed != null && before[0].recorded != null
+                    && fixKinds.every(kind => SWEEP_EDITS[kind].role === 'new-test'
+                    && !facts.scope.includes(SWEEP_EDITS[kind].path));
+                if (state === 'in-flight' && !onlyNewTests) return { ...keep('in-flight'), repeats: 1, required: 1, modes: ['FULL'] };
                 if (lane === 'security' && fixKinds.includes('edit-protected')) {
                     return { ...keep('protected-owner'), repeats: 1, required: 1, modes: ['FULL'] };
                 }
-                const before = facts.reviews.filter(review => review.lane === lane && review.launched < step).reverse();
                 const deltas = before.findIndex(review => review.mode !== 'DELTA');
                 return isSmallFix(fixKinds, facts.scope, deltas < 0 ? before.length : deltas)
                     ? { ...keep('small-fix'), repeats: 1, required: 1, modes: ['DELTA'] }
                     : { ...keep('large-fix'), repeats: 1, required: 1, modes: ['FULL'] };
+            }
+            // Without a report there is no proof that the reviewer finished on the old files. A review of one lane may read
+            // every file under review, so Garda may repeat it even if the edit is outside the lane's own scope.
+            if (state === 'in-flight' && fixKinds.some(kind => facts.scope.includes(SWEEP_EDITS[kind].path))) {
+                return { ...keep('in-flight'), repeats: 1, modes: ['FULL'] };
             }
             if (broken.has(lane)) return keep('broken-report');
             return keep(fixKinds.length ? 'outside-scope' : onlyDocuments ? 'documents' : taskEvidence ? 'task-evidence' : 'untouched');
@@ -335,6 +352,7 @@ function describeAllowed(bound: LaneBound): string {
  * Judges launches in every terminal variant. Only a DONE walk can be missing a future required launch.
  */
 export function judgeReviewEconomy(result: Pick<WalkResult, 'outcome' | 'reviews' | 'sweep'> & Partial<Pick<WalkResult, 'events'>>): EconomyVerdict | null {
+    observeStandOracle('review-economy');
     const sweep = result.sweep;
     if (!sweep?.economy) return null;
     const observed = result.reviews.filter(review => (review.step ?? -1) >= sweep.step);

@@ -68,7 +68,7 @@
     "description": "Commande de compilation, build ou vérification de types enregistrée dans la configuration du workflow lors de l'initialisation."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Commande suite complète enregistrée",
+    "label": "Commande de tests de la tâche définie à l’initialisation",
     "description": "Commande de test enregistrée dans la configuration du workflow lors de l'initialisation."
   },
   "reinit": {

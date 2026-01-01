@@ -25,6 +25,8 @@ export interface ProfileFindingPolicyMutationRequest {
     medium?: string;
     low?: string;
     residualRisk?: string;
+    fixAllOnBlocking?: boolean;
+    tryFollowUpDelta?: boolean;
 }
 
 export interface ProfileFindingPolicyMigration {
@@ -49,6 +51,7 @@ export interface ProfileFindingPolicyPlan extends ProfileFindingPolicyProjection
     before_config_sha256: string;
     after_config_sha256: string;
     changed: boolean;
+    applied_diagnostics: string[];
     proposed_data: ProfilesData;
 }
 
@@ -66,6 +69,8 @@ function clonePolicy(policy: ReviewFindingPolicy): ReviewFindingPolicy {
             medium: policy.findings.medium,
             low: policy.findings.low
         },
+        ...(policy.fix_all_on_blocking === undefined ? {} : { fix_all_on_blocking: policy.fix_all_on_blocking }),
+        ...(policy.try_follow_up_delta === undefined ? {} : { try_follow_up_delta: policy.try_follow_up_delta }),
         residual_risk: policy.residual_risk
     };
 }
@@ -185,7 +190,7 @@ function selectCandidatePolicy(
     const mutationSelectors = [
         request.reset === true,
         Boolean(String(request.copyFrom || '').trim()),
-        Boolean(String(request.preset || '').trim()) || hasActionFlags
+        Boolean(String(request.preset || '').trim()) || hasActionFlags || request.fixAllOnBlocking !== undefined || request.tryFollowUpDelta !== undefined
     ].filter(Boolean).length;
     if (mutationSelectors > 1) {
         throw new Error('Use exactly one policy source: --preset, --copy-from, or --reset.');
@@ -214,8 +219,13 @@ function selectCandidatePolicy(
             sourceDiagnostics: sourceProjection.diagnostics
         };
     }
-    if (request.preset || hasActionFlags) {
-        return { operation: 'set', sourceProfile: null, policy: buildPresetPolicy(request), sourceDiagnostics: [] };
+    if (request.preset || hasActionFlags || request.fixAllOnBlocking !== undefined || request.tryFollowUpDelta !== undefined) {
+        const policy = request.preset || hasActionFlags ? buildPresetPolicy(request) : clonePolicy(current.policy);
+        const fixTogether = request.fixAllOnBlocking ?? current.policy.fix_all_on_blocking;
+        if (fixTogether !== undefined) policy.fix_all_on_blocking = fixTogether;
+        const tryDelta = request.tryFollowUpDelta ?? current.policy.try_follow_up_delta;
+        if (tryDelta !== undefined) policy.try_follow_up_delta = tryDelta;
+        return { operation: 'set', sourceProfile: null, policy, sourceDiagnostics: [] };
     }
     return {
         operation: current.migration.required ? 'migrate' : 'inspect',
@@ -240,11 +250,10 @@ export function buildProfileFindingPolicyPlan(
     const current = buildProfileFindingPolicyProjection(targetProfile, target);
     const selection = selectCandidatePolicy(data, shippedData, { ...request, targetProfile }, current);
     const proposed = cloneProfilesData(data);
-    const profileCollection = isBuiltInProfile(data, targetProfile)
-        ? proposed.built_in_profiles
-        : proposed.user_profiles;
-    profileCollection[targetProfile].review_finding_policy = clonePolicy(selection.policy);
+    const collection = isBuiltInProfile(data, targetProfile) ? 'built_in_profiles' : 'user_profiles';
+    proposed[collection][targetProfile].review_finding_policy = clonePolicy(selection.policy);
     const normalizedProposed = normalizeProfilesData(proposed);
+    const applied = buildProfileFindingPolicyProjection(targetProfile, normalizedProposed[collection][targetProfile]);
     const policy = clonePolicy(selection.policy);
     const beforeConfigSha256 = hashProfilesData(data);
     const afterConfigSha256 = hashProfilesData(normalizedProposed);
@@ -269,6 +278,7 @@ export function buildProfileFindingPolicyPlan(
         changed: beforeConfigSha256 !== afterConfigSha256,
         migration: current.migration,
         diagnostics: [...new Set([...current.diagnostics, ...selection.sourceDiagnostics])],
+        applied_diagnostics: applied.diagnostics,
         proposed_data: normalizedProposed
     };
 }

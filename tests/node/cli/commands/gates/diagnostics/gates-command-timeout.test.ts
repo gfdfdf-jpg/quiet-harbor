@@ -8,13 +8,14 @@ import {
     EXIT_GENERAL_FAILURE
 } from '../../../../../../src/cli/exit-codes';
 import {
-    executeCommand,
-    executeCommandAsync
+    executeCommandAsync,
+    runShellSmokePreflightCommand
 } from '../../../../../../src/cli/commands/gates';
 import {
     runCliMainWithHandling
 } from '../../../../../../src/cli/main';
 import { formatCompileOutputEntry } from '../../../../../../src/cli/gate-cli/gates-formatter';
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 
 import {
     createTempRepo,
@@ -50,22 +51,13 @@ import {
 
 
 describe('gates command timeout and execution wrappers', () => {
-    it('runs a simple command successfully with default timeout', () => {
-        const result = executeCommand(`node -e "console.log('hello')"`, {
+    it('runs a simple command successfully with default timeout', async () => {
+        const result = await executeCommandAsync(`node -e "console.log('hello')"`, {
             cwd: process.cwd()
         });
         assert.equal(result.exitCode, 0);
         assert.ok(result.outputLines.some(line => line.includes('hello')));
         assert.equal(result.timedOut, false);
-    });
-
-    it('redacts secrets from synchronous command output', () => {
-        const result = executeCommand(`node -e "console.log('Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz123456')"`, {
-            cwd: process.cwd()
-        });
-        assert.equal(result.exitCode, 0);
-        assert.ok(result.outputLines.some(line => line.includes('Authorization: Bearer <redacted>')));
-        assert.ok(result.outputLines.every(line => !line.includes('abcdefghijklmnopqrstuvwxyz123456')));
     });
 
     it('redacts secrets from asynchronous command output', async () => {
@@ -90,8 +82,8 @@ describe('gates command timeout and execution wrappers', () => {
         assert.ok(text.includes('COMMAND: npm test -- TOKEN=<redacted>'));
     });
 
-    it('reports timedOut when command exceeds specified timeout', () => {
-        const result = executeCommand(
+    it('reports timedOut when command exceeds specified timeout', async () => {
+        const result = await executeCommandAsync(
             `node -e "const s=Date.now();while(Date.now()-s<10000){}"`,
             { cwd: process.cwd(), timeoutMs: 500 }
         );
@@ -100,22 +92,22 @@ describe('gates command timeout and execution wrappers', () => {
         assert.ok(result.outputLines.some(line => /timed out/i.test(line)));
     });
 
-    it('throws ENOENT for missing executable', () => {
-        assert.throws(
-            () => executeCommand('__nonexistent_executable_12345__', { cwd: process.cwd() }),
+    it('throws ENOENT for missing executable', async () => {
+        await assert.rejects(
+            () => executeCommandAsync('__nonexistent_executable_12345__', { cwd: process.cwd() }),
             /not found in PATH/
         );
     });
 
-    it('blocks direct .node-build sync consumers when the node-foundation producer output is stale', () => {
+    it('blocks direct .node-build consumers when the node-foundation producer output is stale', async () => {
         const fixture = createDependentValidationFixture();
         try {
             writeNodeFoundationManifest(fixture.manifestPath);
             ageFixturePath(fixture.manifestPath, 10_000);
             fs.writeFileSync(fixture.sourcePath, 'export const feature = false;\n', 'utf8');
 
-            assert.throws(
-                () => executeCommand(`node --test "${fixture.consumerPath}"`, { cwd: fixture.repoRoot }),
+            await assert.rejects(
+                () => executeCommandAsync(`node --test "${fixture.consumerPath}"`, { cwd: fixture.repoRoot }),
                 /Dependent validation chain 'node_foundation_build_to_compiled_tests'.*npm run build:node-foundation.*Do not run the producer and consumer in parallel/i
             );
         } finally {
@@ -148,30 +140,16 @@ describe('gates command timeout and execution wrappers', () => {
         }
     });
 
-    it('blocks direct .node-build consumers from nested cwd values that point back to the repo artifact root', () => {
+    it('blocks direct .node-build consumers from nested cwd values that point back to the repo artifact root', async () => {
         const fixture = createDependentValidationFixture();
         try {
             const nestedConsumerPath = path.relative(fixture.nestedCwd, fixture.consumerPath);
-            assert.throws(
-                () => executeCommand(`node --test "${nestedConsumerPath}"`, { cwd: fixture.nestedCwd }),
+            await assert.rejects(
+                () => executeCommandAsync(`node --test "${nestedConsumerPath}"`, { cwd: fixture.nestedCwd }),
                 /Dependent validation chain 'node_foundation_build_to_compiled_tests'/i
             );
         } finally {
             fixture.cleanup();
-        }
-    });
-
-    it('prefers the resolved PATH batch executable over a cwd shadow for sync execution on Windows', () => {
-        if (process.platform !== 'win32') return;
-        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-batch-shadow-'));
-        try {
-            fs.writeFileSync(path.join(repoRoot, 'npm.cmd'), '@echo off\r\necho HIJACKED_SYNC\r\n', 'utf8');
-            const result = executeCommand('npm --version', { cwd: repoRoot });
-            assert.equal(result.exitCode, 0);
-            assert.ok(result.outputLines.some((line) => /^\d+\.\d+\.\d+/.test(line)), 'expected real npm version output');
-            assert.ok(!result.outputLines.some((line) => line.includes('HIJACKED_SYNC')));
-        } finally {
-            fs.rmSync(repoRoot, { recursive: true, force: true });
         }
     });
 
@@ -186,18 +164,6 @@ describe('gates command timeout and execution wrappers', () => {
             assert.ok(!result.outputLines.some((line) => line.includes('HIJACKED_ASYNC')));
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
-        }
-    });
-
-    it('forwards quoted batch arguments through executeCommand on Windows', () => {
-        if (process.platform !== 'win32') return;
-        const fixture = createWindowsBatchNodeFixture('process.stdout.write(process.argv[2] || "")', { forwardArgs: true });
-        try {
-            const result = executeCommand(`"${fixture.batchPath}" "safe literal"`, { cwd: process.cwd() });
-            assert.equal(result.exitCode, 0);
-            assert.ok(result.outputLines.some((line) => line.includes('safe literal')));
-        } finally {
-            fixture.cleanup();
         }
     });
 
@@ -232,44 +198,30 @@ describe('gates command timeout and execution wrappers', () => {
         }
     });
 
-    it('reports timedOut for batch execution through executeCommand on Windows', () => {
-        if (process.platform !== 'win32') return;
-        const fixture = createWindowsBatchNodeFixture('setTimeout(() => {}, 60000)');
-        try {
-            const result = executeCommand(`"${fixture.batchPath}"`, {
-                cwd: process.cwd(),
-                timeoutMs: 500
-            });
-            assert.equal(result.timedOut, true);
-            assert.equal(result.exitCode, EXIT_GENERAL_FAILURE);
-            assert.ok(result.outputLines.some((line) => /timed out/i.test(line)));
-        } finally {
-            fixture.cleanup();
-        }
-    });
-
-    it('CLI dependent-preflight handlers accept --task-mode-path and honor a custom task-mode artifact location', async () => {
+    it('CLI dependent-preflight handlers accept --task-mode-path and honor a custom task-mode artifact location', async (t) => {
         const repoRoot = createTempRepo();
         const taskId = 'T-904b-cli-dependent-preflight-custom-task-mode';
         const customTaskModePath = path.join(repoRoot, 'custom-artifacts', `${taskId}-task-mode.json`);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot, 'Codex');
+        seedCompletedAgentInitialization(repoRoot);
         fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/runtime/\n', 'utf8');
         fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# AGENTS\n', 'utf8');
         fs.writeFileSync(path.join(repoRoot, 'VERSION'), '0.0.0-test\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         initializeGitRepo(repoRoot);
 
-        runEnterTaskMode({
+        const entry = runEnterTaskMode({
             repoRoot,
             taskId,
             artifactPath: customTaskModePath,
             taskSummary: 'Honor custom task-mode path through CLI dependent-preflight handlers',
             provider: 'Codex'
         });
+        assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
         assert.equal(loadTaskEntryRulePack(repoRoot, taskId, customTaskModePath).exitCode, 0);
 
         const previousExitCode = process.exitCode;
@@ -283,6 +235,7 @@ describe('gates command timeout and execution wrappers', () => {
             await runCliMainWithHandling([
                 'gate',
                 'handshake-diagnostics',
+                '--can-launch-subagents', 'yes',
                 '--repo-root', repoRoot,
                 '--task-id', taskId,
                 '--task-mode-path', customTaskModePath
@@ -317,16 +270,26 @@ describe('gates command timeout and execution wrappers', () => {
         assert.equal(shellSmokeExitCode, 0);
         assert.equal(commandTimeoutExitCode, 0);
 
-        fs.rmSync(repoRoot, { recursive: true, force: true });
-    });
-
-    it('redacts multiline quoted secrets from synchronous command output', () => {
-        const result = executeCommand(`node -e "process.stdout.write(Buffer.from('QVBJX1RPS0VOPSJsaW5lIG9uZQpsaW5lIHR3byIK', 'base64').toString())"`, {
-            cwd: process.cwd()
+        const native: typeof import('node:child_process') = require('node:child_process');
+        const spawn = native.spawnSync;
+        let launches = 0;
+        const injected = t.mock.method(native, 'spawnSync', (...args: Parameters<typeof spawn>) => {
+            if (args[0] === process.execPath && Array.isArray(args[1]) && args[1][1] === '--version') {
+                launches += 1;
+                return { pid: 0, status: null, signal: 'SIGTERM', stdout: '', stderr: '', output: [null, '', ''],
+                    error: Object.assign(new Error('injected CLI timeout'), { code: 'ETIMEDOUT' }) };
+            }
+            return spawn(...args);
         });
-        assert.equal(result.exitCode, 0);
-        assert.deepEqual(result.outputLines, ['API_TOKEN="<redacted>"']);
-        assert.ok(result.outputLines.every(line => !line.includes('line one') && !line.includes('line two')));
+        const failed = runShellSmokePreflightCommand({ repoRoot, taskId, taskModePath: customTaskModePath });
+        assert.notEqual(failed.exitCode, 0);
+        assert.equal(launches, 3);
+        assert.ok(failed.outputLines.some(line => line.includes(`--task-mode-path '${customTaskModePath}'`)));
+        injected.mock.restore();
+        const recovered = runShellSmokePreflightCommand({ repoRoot, taskId, taskModePath: customTaskModePath });
+        assert.equal(recovered.exitCode, 0, recovered.outputLines.join('\n'));
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
     it('redacts multiline quoted secrets from asynchronous command output', async () => {
@@ -335,7 +298,8 @@ describe('gates command timeout and execution wrappers', () => {
             timeoutMs: 10_000
         });
         assert.equal(result.exitCode, 0);
-        assert.deepEqual(result.outputLines, ['API_TOKEN="<redacted>"']);
+        // Each line of an unterminated quoted secret is hidden as one [REDACTED LINE].
+        assert.deepEqual(result.outputLines, ['[REDACTED LINE]', '[REDACTED LINE]']);
         assert.ok(result.outputLines.every(line => !line.includes('line one') && !line.includes('line two')));
     });
 });

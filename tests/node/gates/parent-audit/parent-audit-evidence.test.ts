@@ -44,26 +44,46 @@ test('parent registration rejects an existing legacy task-plan lock without remo
     assert.equal(readParentRecord(fixture.root, PARENT_ID, 'contract'), null);
 });
 
-test('aggregate coverage preserves unexecuted verification requirements from the approved parent plan', async () => {
+test('aggregate coverage keeps operator, card and mandatory plan requirements separate from agent proposals', async () => {
     const verification = 'Verify both child changes together on the final source.';
     const approach = 'Inspect integration evidence and record any missing check as a finding.';
     const command = 'node parent-check.cjs';
+    const required = 'node required-check.cjs';
+    const criterion = 'Report the actual configured address.';
+    const limit = 'Leave existing storage intact.';
+    const restriction = 'Do not change the service configuration.';
+    const proposal = 'Only edit the existing display file.';
+    const exclusion = 'No helper files.';
     const fixture = await parentFixture({ enabled: true, plan: {
-        acceptance_criteria: ['Both original child requirements are satisfied.'],
+        acceptance_criteria: [proposal],
         verification_expectations: [verification], validation_strategy: { approach, commands: [command] },
-        out_of_scope: ['Do not add a new runtime.']
+        required_validation_commands: [required],
+        required_reviews: ['security'],
+        out_of_scope: [exclusion]
     } });
+    fs.appendFileSync(path.join(fixture.root, 'TASK.md'), [
+        '', `[${PARENT_ID}](#${PARENT_ID.toLowerCase()})`, `### ${PARENT_ID}`, '#### Acceptance criteria', `1. ${criterion}`,
+        '#### Exclusions', limit, '', '## Operator Decisions',
+        `- ${PARENT_ID} operator decision (2026-01-01): Earlier instruction.`,
+        `- ${PARENT_ID} operator decision (2026-01-02): ${restriction}`, ''
+    ].join('\n'));
     const contract = registerParentCompletionContract(fixture.root, PARENT_ID);
     assert.deepEqual(contract.original_commands, [], 'no command ran before the split');
     const input = prepareParentAuditReview(fixture.root, PARENT_ID);
     const descriptions = input.obligations.map(row => row.description);
-    for (const requirement of [verification, approach, command]) {
+    for (const suggestion of [proposal, exclusion, verification, approach, command, 'Earlier instruction.']) {
+        assert.ok(!contract.requirements.some(value => value.includes(suggestion)), suggestion);
+        assert.ok(!descriptions.some(value => value.includes(suggestion)), suggestion);
+    }
+    assert.ok(descriptions.some(value => value.includes(limit)));
+    const mandatory = [criterion, restriction, required, 'Required review: security'];
+    for (const requirement of mandatory) {
         assert.ok(contract.requirements.some(value => value.includes(requirement)), `frozen requirement: ${requirement}`);
         assert.ok(descriptions.some(value => value.includes(requirement)), `aggregate coverage: ${requirement}`);
     }
     assert.ok(descriptions.every(value => !value.includes('node unrelated-previous-task.js')));
     recordParentReviewerStarted(fixture.root, PARENT_ID, 'agent:explicit-plan-reviewer', parentRecordDigest(input), 'collaboration.spawn_agent');
-    for (const requirement of [verification, approach, command]) {
+    for (const requirement of mandatory) {
         const omitted = input.obligations.find(row => row.description.includes(requirement))!;
         const output = outputFor(input);
         output.requirements = output.requirements.filter(row => row.id !== omitted.id);
@@ -71,6 +91,15 @@ test('aggregate coverage preserves unexecuted verification requirements from the
         assert.throws(() => completeParentAuditReview(fixture.root, PARENT_ID, 'agent:explicit-plan-reviewer'), /complete obligations/iu);
         assert.equal(inspectParentCompletion(fixture.root, PARENT_ID)!.ready, false);
     }
+});
+
+test('invalid operator decisions cannot silently disappear from the parent plan', async () => {
+    const fixture = await parentFixture({ enabled: true, children: false });
+    fs.appendFileSync(path.join(fixture.root, 'TASK.md'), [
+        '', '## Operator Decisions', `- ${PARENT_ID} operator decision (2026-01-01): Keep the API.`,
+        `- ${PARENT_ID} operator decision (2026-01-01): Remove the API.`, ''
+    ].join('\n'));
+    assert.throws(() => registerParentCompletionContract(fixture.root, PARENT_ID), /conflicting records/u);
 });
 
 test('generic events cannot replay native parent publication authority', () => {

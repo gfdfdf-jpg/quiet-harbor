@@ -1,0 +1,14 @@
+{
+  "id": "java-maven-modules",
+  "title": "Java Maven reactor",
+  "tools": [["java", "-version"], ["mvn", "-v"]],
+  "compile": "mvn -B -ntp compile",
+  "task": "mvn -B -ntp -pl orders test -Dtest=OrdersTest#doubleTask -Dsurefire.failIfNoSpecifiedTests=false",
+  "full": "mvn -B -ntp test",
+  "source": "orders/src/main/java/example/orders/Orders.java",
+  "test": "orders/src/test/java/example/orders/OrdersTest.java",
+  "case": "doubleTask",
+  "selector": "OrdersTest#doubleTask",
+  "passed": "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0",
+  "failed": "OrdersTest.doubleTask"
+}

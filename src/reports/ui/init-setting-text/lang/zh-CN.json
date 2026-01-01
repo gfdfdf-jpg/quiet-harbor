@@ -68,7 +68,7 @@
     "description": "初始化期间写入工作流配置的编译/构建/类型检查命令。"
   },
   "LastSeededFullSuiteCommand": {
-    "label": "已写入的完整套件命令",
+    "label": "初始化时写入的任务测试命令",
     "description": "初始化期间写入工作流配置的测试命令。"
   },
   "reinit": {

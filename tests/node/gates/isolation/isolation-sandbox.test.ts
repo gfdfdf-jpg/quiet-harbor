@@ -64,7 +64,6 @@ function setupMinimalWorkspace(root: string): void {
     fs.writeFileSync(path.join(bundleRoot, 'VERSION'), '2.4.2\n');
     fs.writeFileSync(path.join(bundleRoot, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator', version: '2.4.2' }));
     fs.writeFileSync(path.join(bundleRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("ok");\n');
-    fs.writeFileSync(path.join(bundleRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("ok");\n');
     fs.writeFileSync(path.join(bundleRoot, 'dist', 'index.js'), 'module.exports = {};\n');
     fs.writeFileSync(path.join(bundleRoot, 'live', 'docs', 'agent-rules', '00-core.md'), '# Core Rules\n');
     fs.writeFileSync(path.join(bundleRoot, 'template', 'config', 'paths.json'), '{}');
@@ -153,7 +152,6 @@ describe('gates/isolation-sandbox', () => {
         });
 
         it('does not copy node_modules or runtime into sandbox', () => {
-            // Create a node_modules dir in the bundle
             const nmPath = path.join(tempDir, 'garda-agent-orchestrator', 'node_modules');
             fs.mkdirSync(nmPath, { recursive: true });
             fs.writeFileSync(path.join(nmPath, 'dummy.js'), 'x');
@@ -170,9 +168,7 @@ describe('gates/isolation-sandbox', () => {
             const first = prepareSandbox(tempDir);
             const firstCount = first.file_count;
 
-            // Add a new file to the bundle
             const newFile = path.join(tempDir, 'garda-agent-orchestrator', 'bin', 'extra.js');
-            // Must clear read-only on the sandbox first to allow cleanup
             fs.writeFileSync(newFile, 'new file');
 
             const second = prepareSandbox(tempDir);
@@ -268,9 +264,8 @@ describe('gates/isolation-sandbox', () => {
             writeIsolationConfig(tempDir, { enabled: true });
             const prepResult = prepareSandbox(tempDir);
 
-            // Tamper with a sandbox file
             const targetFile = path.join(prepResult.sandbox_root, 'MANIFEST.md');
-            fs.chmodSync(targetFile, 0o666); // remove read-only
+            fs.chmodSync(targetFile, 0o666);
             fs.writeFileSync(targetFile, '# Tampered\n');
 
             const result = validateSandbox(tempDir);
@@ -326,7 +321,6 @@ describe('gates/isolation-sandbox', () => {
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'STRICT' });
             const prepResult = prepareSandbox(tempDir);
 
-            // Tamper with sandbox
             const targetFile = path.join(prepResult.sandbox_root, 'MANIFEST.md');
             fs.chmodSync(targetFile, 0o666);
             fs.writeFileSync(targetFile, '# Tampered\n');
@@ -340,7 +334,6 @@ describe('gates/isolation-sandbox', () => {
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'LOG_ONLY' });
             const prepResult = prepareSandbox(tempDir);
 
-            // Tamper with sandbox
             const targetFile = path.join(prepResult.sandbox_root, 'MANIFEST.md');
             fs.chmodSync(targetFile, 0o666);
             fs.writeFileSync(targetFile, '# Tampered\n');
@@ -365,7 +358,6 @@ describe('gates/isolation-sandbox', () => {
             writeIsolationConfig(tempDir, { enabled: true });
             prepareSandbox(tempDir);
 
-            // Modify a live file after sandbox was created
             const liveFile = path.join(tempDir, 'garda-agent-orchestrator', 'bin', 'garda.js');
             fs.writeFileSync(liveFile, '#!/usr/bin/env node\nconsole.log("modified");\n');
 
@@ -388,28 +380,23 @@ describe('gates/isolation-sandbox', () => {
             const expectedReadOnly = !canWriteReadonlyFixture(tempDir);
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'STRICT' });
 
-            // 1. Prepare sandbox
             const prepResult = prepareSandbox(tempDir);
             assert.ok(prepResult.file_count > 0, 'Sandbox should have files');
             assert.ok(prepResult.read_only_applied, 'Read-only should be applied');
 
-            // 2. Resolve should use sandbox
             const resolution = resolveIsolatedOrchestratorRoot(tempDir);
             assert.equal(resolution.using_sandbox, true);
             assert.ok(resolution.resolved_root.includes(ISOLATION_SANDBOX_DIR));
 
-            // 3. Validate should show clean state
             const validation = validateSandbox(tempDir);
             assert.equal(validation.exists, true);
             assert.equal(validation.manifest_valid, true);
             assert.equal(validation.drift_files.length, 0);
             assert.equal(validation.read_only_intact, expectedReadOnly);
 
-            // 4. Compare should match
             const comparison = compareSandboxToLive(tempDir);
             assert.equal(comparison.match, true);
 
-            // 5. Verify the sandbox contains real content from the bundle
             const sandboxRuleFile = path.join(prepResult.sandbox_root, 'live', 'docs', 'agent-rules', '00-core.md');
             assert.ok(fs.existsSync(sandboxRuleFile), 'Sandbox should contain rule files');
             const content = fs.readFileSync(sandboxRuleFile, 'utf8');
@@ -420,7 +407,6 @@ describe('gates/isolation-sandbox', () => {
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'STRICT' });
             const prepResult = prepareSandbox(tempDir);
 
-            // Verify task work directory (tempDir) is separate from sandbox
             const sandboxRoot = prepResult.sandbox_root;
             const bundleRoot = path.join(tempDir, 'garda-agent-orchestrator');
 
@@ -430,13 +416,11 @@ describe('gates/isolation-sandbox', () => {
                 'Sandbox root must be distinct from live bundle root'
             );
 
-            // Verify the sandbox is nested under runtime (not alongside it)
             assert.ok(
                 sandboxRoot.includes('runtime'),
                 'Sandbox should be under runtime directory'
             );
 
-            // Resolve paths using sandbox
             const resolution = resolveIsolatedOrchestratorRoot(tempDir);
             assert.notEqual(
                 resolution.resolved_root,
@@ -461,7 +445,6 @@ describe('gates/isolation-sandbox', () => {
 
         it('resolves config paths to sandbox when isolation is enabled', () => {
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'STRICT' });
-            // Add a config file to the bundle for testing
             const pathsConfigPath = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config', 'paths.json');
             fs.writeFileSync(pathsConfigPath, JSON.stringify({ metrics_path: 'runtime/metrics.jsonl' }));
             prepareSandbox(tempDir);
@@ -600,7 +583,6 @@ describe('gates/isolation-sandbox', () => {
     describe('sandbox-backed gate execution flow', () => {
         it('classify-change reads config from sandbox when isolation is enabled', () => {
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'STRICT' });
-            // Write a real paths.json with custom config
             const pathsConfig = {
                 runtime_roots: ['src/', 'app/'],
                 fast_path_roots: ['frontend/']
@@ -609,21 +591,19 @@ describe('gates/isolation-sandbox', () => {
                 path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config', 'paths.json'),
                 JSON.stringify(pathsConfig)
             );
-            // Write review-capabilities
             fs.writeFileSync(
                 path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config', 'review-capabilities.json'),
                 JSON.stringify({ code: true, db: true, security: true, refactor: true })
             );
             prepareSandbox(tempDir);
 
-            // Now tamper with the LIVE config to prove the gate reads from sandbox
+            // A changed live config proves that the gate reads the sandbox copy.
             fs.writeFileSync(
                 path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config', 'paths.json'),
                 JSON.stringify({ runtime_roots: ['tampered/'] })
             );
 
             const config = getClassificationConfig(tempDir);
-            // The sandbox config should have the original value, not 'tampered/'
             const runtimeRootsJoined = config.runtime_roots.join(',');
             assert.ok(
                 runtimeRootsJoined.includes('src/') || runtimeRootsJoined.includes('app/'),
@@ -643,7 +623,6 @@ describe('gates/isolation-sandbox', () => {
             );
             prepareSandbox(tempDir);
 
-            // Tamper live
             fs.writeFileSync(
                 path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config', 'review-capabilities.json'),
                 JSON.stringify({ code: false, db: false, security: false, refactor: false, api: false })
@@ -655,17 +634,14 @@ describe('gates/isolation-sandbox', () => {
 
         it('rule file resolution routes through sandbox when isolation is enabled', () => {
             writeIsolationConfig(tempDir, { enabled: true, enforcement: 'STRICT' });
-            // Add required rule files
             const rulesDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'docs', 'agent-rules');
             fs.writeFileSync(path.join(rulesDir, '40-commands.md'), '# Commands\n### Compile Gate (Mandatory)\n```\nnpm run build\n```\n');
             fs.writeFileSync(path.join(rulesDir, '80-task-workflow.md'), '# Task Workflow\n');
             fs.writeFileSync(path.join(rulesDir, '90-skill-catalog.md'), '# Skill Catalog\n');
             prepareSandbox(tempDir);
 
-            // Tamper live rule file
             fs.writeFileSync(path.join(rulesDir, '00-core.md'), '# TAMPERED Core Rules\n');
 
-            // resolveGateExecutionPath should point to sandbox
             const sandboxedPath = resolveGateExecutionPath(tempDir, 'live/docs/agent-rules/00-core.md');
             assert.ok(sandboxedPath.includes(ISOLATION_SANDBOX_DIR));
             const sandboxContent = fs.readFileSync(sandboxedPath, 'utf8');
@@ -683,7 +659,6 @@ describe('gates/isolation-sandbox', () => {
             assert.ok(resolved.includes(ISOLATION_SANDBOX_DIR), 'Compile commands should resolve from sandbox');
             assert.ok(fs.existsSync(resolved), 'Commands file should exist in sandbox');
 
-            // Read and verify content is from sandbox
             const content = fs.readFileSync(resolved, 'utf8');
             assert.ok(content.includes('npm run build'), 'Sandbox commands file should have original compile commands');
         });
@@ -696,7 +671,6 @@ describe('gates/isolation-sandbox', () => {
             );
             prepareSandbox(tempDir);
 
-            // Tamper live
             fs.writeFileSync(
                 path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config', 'output-filters.json'),
                 JSON.stringify({ profiles: { test_success: { max_matches: 999 } } })

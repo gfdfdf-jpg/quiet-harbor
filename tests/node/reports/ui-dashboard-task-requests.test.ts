@@ -4,6 +4,7 @@ import * as vm from 'node:vm';
 import { UI_DASHBOARD_CLIENT_CORE } from '../../../src/reports/ui/dashboard/dashboard-client-core';
 import { UI_DASHBOARD_CLIENT_SESSION_ACTIONS } from '../../../src/reports/ui/dashboard/dashboard-client-session-actions';
 import { UI_DASHBOARD_CLIENT_TASK_DETAIL } from '../../../src/reports/ui/dashboard/dashboard-client-task-detail';
+import { UI_DASHBOARD_CLIENT_TASKS } from '../../../src/reports/ui/dashboard/dashboard-client-tasks';
 import { LOCAL_UI_LANGUAGES, LOCAL_UI_TASK_CLOSURE_POLICY_TEXT, LOCAL_UI_TEXT } from '../../../src/reports/ui/ui-i18n';
 
 function deferred<T>() {
@@ -99,14 +100,40 @@ test('selection can change while an older detail JSON body is loading', async ()
 test('current detail network, JSON and HTTP errors replace loading and allow a retry', async () => {
     for (const outcome of ['network', 'json', 'http']) {
         const client = createClient(), pending = client.load('T-A');
+        assert.deepEqual(client.requests.map(request => request.url), ['/api/tasks/T-A/detail']);
+        assert.match(client.detailNode.innerHTML, /Loading.*T-A/);
         if (outcome === 'network') client.requests[0].reject(new Error('network failure <unsafe>'));
         else if (outcome === 'json') client.requests[0].resolve({ ok: true, status: 200, json: async () => { throw new Error('invalid JSON'); } });
         else client.respond(0, {}, 503);
         await pending;
         assert.match(client.detailNode.innerHTML, /class="error"/);
+        assert.match(client.detailNode.innerHTML, /Could not load task details/);
+        assert.match(client.detailNode.innerHTML, { network: /\(network failure &lt;unsafe&gt;\)/, json: /\(invalid JSON\)/, http: /\(HTTP 503\)/ }[outcome]!);
         assert.doesNotMatch(client.detailNode.innerHTML, /Loading|<unsafe>/);
         assert.equal(client.context.currentTaskDetail, null);
         await client.select('T-A'); assert.match(client.detailNode.innerHTML, /<h2>T-A/);
+    }
+});
+
+test('detail HTTP errors show the server JSON error message, escaped, or fall back to the status', async () => {
+    const cases: Array<{ status: number; body?: unknown; expected: RegExp }> = [
+        { status: 500, body: { error: 'Local UI could not read workspace state. Run garda status or garda repair inspect.' }, expected: /\(Local UI could not read workspace state\. Run garda status or garda repair inspect\.\)/ },
+        { status: 404, body: { error: 'Task not found' }, expected: /\(Task not found\)/ },
+        { status: 502, expected: /\(HTTP 502\)/ },
+        { status: 500, body: { error: 'server failure <unsafe>' }, expected: /\(server failure &lt;unsafe&gt;\)/ }
+    ];
+    for (const { status, body, expected } of cases) {
+        const client = createClient(), pending = client.load('T-A');
+        client.requests[0].resolve({ ok: false, status, json: async () => {
+            if (body === undefined) throw new SyntaxError('Unexpected token < in JSON');
+            return body;
+        } });
+        await pending;
+        assert.match(client.detailNode.innerHTML, /class="error"/);
+        assert.match(client.detailNode.innerHTML, /Could not load task details/);
+        assert.match(client.detailNode.innerHTML, expected);
+        assert.doesNotMatch(client.detailNode.innerHTML, /<unsafe>|Loading/);
+        assert.equal(client.context.currentTaskDetail, null);
     }
 });
 
@@ -283,4 +310,24 @@ test('current report refresh failures retain the command result, restore control
         const retry = client.action('T-A'); client.respond(3, { task_id: 'T-A', status: 'executed', exit_code: 0 }); await retry;
         assert.equal(client.requests.length, 4);
     }
+});
+
+test('task overview warning count is a lower bound until task timelines are read', () => {
+    const overviewNode = { innerHTML: '' };
+    const context = vm.createContext({
+        Error, window: { localStorage: null }, document: { getElementById: () => null },
+        languageMetadata: LOCAL_UI_LANGUAGES, languagePacks: LOCAL_UI_TEXT,
+        taskClosurePolicyTextPacks: LOCAL_UI_TASK_CLOSURE_POLICY_TEXT,
+        fallbackLanguage: 'en', initialLanguage: 'en', overviewNode, loadedTaskDetails: {}
+    });
+    vm.runInContext(UI_DASHBOARD_CLIENT_CORE + '\n' + UI_DASHBOARD_CLIENT_TASKS, context);
+    const warnings = (rows: unknown[], unavailable: unknown[]) => {
+        (context.renderOverview as Function)({ tasks_tab: { rows }, unavailable });
+        return /Warnings<\/span><strong>([^<]*)</u.exec(overviewNode.innerHTML)?.[1];
+    };
+    // The local UI never reads timelines for the task list, so it never claims they will load.
+    assert.equal(warnings([{ task_id: 'T-1', status_token: 'TODO' }], []), '0+');
+    assert.equal(warnings([{ task_id: 'T-1', status_token: 'TODO' }], [{ scope: 'queue' }]), '1+');
+    assert.equal(warnings([{ task_id: 'T-1', status_token: 'TODO', detail: {} }], []), '0');
+    assert.equal(warnings([], []), '0');
 });

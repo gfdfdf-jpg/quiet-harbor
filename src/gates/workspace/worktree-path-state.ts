@@ -7,6 +7,7 @@ import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { readHeadSha } from './workspace-git-head';
 import { fileSha256, isPathInsideRoot, normalizePath, stringSha256 } from '../shared/helpers';
 
 export type SafeWorktreePathStatus =
@@ -22,6 +23,7 @@ export type SafeWorktreePathStatus =
 export interface SafeWorktreePathState {
     status: SafeWorktreePathStatus;
     mode?: number;
+    nested_head?: string;
     size?: number;
     sha256?: string | null;
     link_sha256?: string | null;
@@ -154,6 +156,72 @@ export function getSafeWorktreePathState(
     return { ...state };
 }
 
+/** The state of a link and its target. A target that cannot be inspected leaves the link itself reviewable. */
+function captureSymbolicLinkState(
+    linkPath: string, stat: fs.Stats, repoRealPath: string, containmentRoot: string, options: SafeWorktreePathStateOptions
+): SafeWorktreePathState {
+    const linkTarget = scopeLinkTarget(linkPath);
+    const linkBase = {
+        mode: stat.mode,
+        size: stat.size,
+        link_sha256: stringSha256(linkTarget) || null,
+        link_target: linkTarget
+    };
+    try {
+        const worktreeRealPath = scopeRealPath(linkPath);
+        const containmentPath = process.platform === 'win32' ? readNativeRealpath(linkPath) : worktreeRealPath;
+        // Persisted target_path keeps legacy spelling and must remain repository-relative.
+        if (!isPathInsideRoot(containmentPath, containmentRoot)
+            || !isPathInsideRoot(worktreeRealPath, repoRealPath)) {
+            return { status: 'outside_repo' };
+        }
+        const targetStat = scopeTargetStat(linkPath);
+        const targetPath = normalizePath(path.relative(repoRealPath, worktreeRealPath)) || null;
+        const targetBase = {
+            ...linkBase,
+            target_path: targetPath,
+            target_mode: targetStat.mode,
+            target_size: targetStat.size
+        };
+        const hashesTarget = targetStat.isFile() && options.includeContentHashes !== false;
+        const targetSha256 = hashesTarget ? fileSha256(worktreeRealPath, targetStat) : null;
+        if (
+            (hashesTarget && !targetSha256)
+            || !observedSymlinkStillMatches(linkPath, stat, linkTarget, worktreeRealPath)
+        ) {
+            return {
+                ...targetBase,
+                status: 'unreviewable_symlink',
+                target_status: 'unreviewable'
+            };
+        }
+        if (targetStat.isFile()) {
+            return {
+                ...targetBase,
+                status: 'symbolic_link',
+                target_status: 'file',
+                target_sha256: targetSha256
+            };
+        }
+        retainDirectoryProjection(linkPath, targetStat, true);
+        return {
+            ...targetBase,
+            status: 'unreviewable_symlink',
+            target_status: targetStat.isDirectory() ? 'directory' : 'special'
+        };
+    } catch (error: unknown) {
+        // Keep the link text reviewable while distinguishing absent targets from
+        // targets whose state could not be inspected by fail-closed callers.
+        return {
+            ...linkBase,
+            status: 'symbolic_link',
+            target_status: isMissingPathError(error) || !options.distinguishAccessErrors
+                ? 'missing'
+                : 'unreviewable'
+        };
+    }
+}
+
 function captureSafeWorktreePathState(
     repoRoot: string, relativeFile: string, options: SafeWorktreePathStateOptions
 ): SafeWorktreePathState {
@@ -169,74 +237,7 @@ function captureSafeWorktreePathState(
         const containmentRoot = process.platform === 'win32' ? readNativeRealpath(repoRealPath) : repoRealPath;
         const includeContentHashes = options.includeContentHashes !== false;
         if (stat.isSymbolicLink()) {
-            const linkTarget = scopeLinkTarget(resolvedPath);
-            const linkBase = {
-                mode: stat.mode,
-                size: stat.size,
-                link_sha256: stringSha256(linkTarget) || null,
-                link_target: linkTarget
-            };
-            try {
-                const worktreeRealPath = scopeRealPath(resolvedPath);
-                const containmentPath = process.platform === 'win32' ? readNativeRealpath(resolvedPath) : worktreeRealPath;
-                // Persisted target_path keeps legacy spelling and must remain repository-relative.
-                if (!isPathInsideRoot(containmentPath, containmentRoot)
-                    || !isPathInsideRoot(worktreeRealPath, repoRealPath)) {
-                    return { status: 'outside_repo' };
-                }
-                const targetStat = scopeTargetStat(resolvedPath);
-                const targetPath = normalizePath(path.relative(repoRealPath, worktreeRealPath)) || null;
-                const targetBase = {
-                    ...linkBase,
-                    target_path: targetPath,
-                    target_mode: targetStat.mode,
-                    target_size: targetStat.size
-                };
-                if (targetStat.isFile()) {
-                    const targetSha256 = includeContentHashes
-                        ? fileSha256(worktreeRealPath, targetStat)
-                        : null;
-                    if (
-                        (includeContentHashes && !targetSha256)
-                        || !observedSymlinkStillMatches(resolvedPath, stat, linkTarget, worktreeRealPath)
-                    ) {
-                        return {
-                            ...targetBase,
-                            status: 'unreviewable_symlink',
-                            target_status: 'unreviewable'
-                        };
-                    }
-                    return {
-                        ...targetBase,
-                        status: 'symbolic_link',
-                        target_status: 'file',
-                        target_sha256: targetSha256
-                    };
-                }
-                if (!observedSymlinkStillMatches(resolvedPath, stat, linkTarget, worktreeRealPath)) {
-                    return {
-                        ...targetBase,
-                        status: 'unreviewable_symlink',
-                        target_status: 'unreviewable'
-                    };
-                }
-                retainDirectoryProjection(resolvedPath, targetStat, true);
-                return {
-                    ...targetBase,
-                    status: 'unreviewable_symlink',
-                    target_status: targetStat.isDirectory() ? 'directory' : 'special'
-                };
-            } catch (error: unknown) {
-                // Keep the link text reviewable while distinguishing absent targets from
-                // targets whose state could not be inspected by fail-closed callers.
-                return {
-                    ...linkBase,
-                    status: 'symbolic_link',
-                    target_status: isMissingPathError(error) || !options.distinguishAccessErrors
-                        ? 'missing'
-                        : 'unreviewable'
-                };
-            }
+            return captureSymbolicLinkState(resolvedPath, stat, repoRealPath, containmentRoot, options);
         }
         const worktreeRealPath = scopeRealPath(resolvedPath, stat.isFile());
         const containmentPath = process.platform === 'win32' && !stat.isFile()
@@ -263,6 +264,10 @@ function captureSafeWorktreePathState(
         }
         if (stat.isDirectory()) {
             retainDirectoryProjection(resolvedPath, stat);
+            if (includeContentHashes && fs.existsSync(path.join(resolvedPath, '.git'))) {
+                const head = readHeadSha(resolvedPath);
+                if (head) return { ...base, status: 'directory', nested_head: head };
+            }
             return { ...base, status: 'directory' };
         }
         return { ...base, status: 'special' };
@@ -274,4 +279,9 @@ function captureSafeWorktreePathState(
             ? { status: 'unreviewable' }
             : { status: 'missing' };
     }
+}
+
+// Git records the owner execute bit. Keep existing frames for ordinary files and Windows.
+export function worktreeFileFrame(mode: number | undefined): string {
+    return process.platform !== 'win32' && ((mode ?? 0) & 0o100) !== 0 ? 'worktree:file:100755' : 'worktree:file';
 }

@@ -16,8 +16,12 @@ import { publishClosedReviewHistory } from '../../../../src/gates/review-attempt
 import { readReviewCycleGuardEvaluation } from '../../../../src/gates/next-step/next-step-review-cycle-guard-evaluation';
 
 const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
-const scenarios: { name: string; refreshPreflight?: boolean; restart?: string; field?: string; replacement?: string; closed?: boolean }[] = [
-    { name: 'same preflight' }, { name: 'refreshed preflight', refreshPreflight: true }
+const scenarios: { name: string; refreshPreflight?: boolean; restart?: string; field?: string; replacement?: string;
+    closed?: boolean; missingVerdict?: boolean; firstFailed?: boolean; removeReceipt?: boolean }[] = [
+    { name: 'same preflight' }, { name: 'refreshed preflight', refreshPreflight: true },
+    { name: 'damaged receipt of an earlier failure', firstFailed: true },
+    { name: 'deleted receipt of an earlier failure', firstFailed: true, removeReceipt: true },
+    { name: 'same preflight without a signed verdict', missingVerdict: true }
 ];
 for (const restart of ['REVIEW_CYCLE_RESTARTED', 'COHERENT_CYCLE_RESTARTED']) {
     for (const field of ['task_id', 'event_type', 'status']) {
@@ -25,6 +29,7 @@ for (const restart of ['REVIEW_CYCLE_RESTARTED', 'COHERENT_CYCLE_RESTARTED']) {
         scenarios.push({ name: restart + ' wrong ' + field, restart, field, replacement: 'wrong' });
     }
     scenarios.push({ name: restart + ' authenticated boundary', restart, closed: true });
+    scenarios.push({ name: restart + ' missing status and earlier verdict', restart, field: 'status', missingVerdict: true });
 }
 for (const scenario of scenarios) test('earlier review receipt authentication: ' + scenario.name, () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-open-cycle-'));
@@ -57,16 +62,20 @@ for (const scenario of scenarios) test('earlier review receipt authentication: '
                 appendMandatoryTaskEvent(bundle, taskId, scenario.restart, 'PASS', 'Restart between native records', details,
                     { actor: 'orchestrator' });
             }
-            const body = '## Verdict\nREVIEW PASSED\n\nEvidence ' + attempt + '\n', digest = sha(body);
+            const failed = attempt === 0 && scenario.firstFailed;
+            const verdict = failed ? 'REVIEW FAILED' : 'REVIEW PASSED';
+            const body = '## Verdict\n' + verdict + '\n\nEvidence ' + attempt + '\n', digest = sha(body);
             const artifact = path.join(reviews, taskId + '-code-artifact-' + digest + '.md');
             fs.writeFileSync(artifact, body);
             const receipt = JSON.stringify({ task_id: taskId, review_type: 'code', review_artifact_sha256: digest });
             const receiptSha = sha(receipt), receiptPath = path.join(reviews, taskId + '-code-receipt-' + receiptSha + '.json');
             fs.writeFileSync(receiptPath, receipt); receipts.push(receiptPath);
             invalidateIndex(reviews);
+            // PASS records successful admission of the report, including a REVIEW FAILED verdict.
             const admitted = appendMandatoryTaskEvent(bundle, taskId, 'REVIEW_RECORDED', 'PASS', 'Review ' + attempt, {
                 review_type: 'code', reviewer_identity: 'reviewer-' + attempt, review_context_sha256: sha('context-' + attempt),
-                preflight_sha256: sha(fs.readFileSync(preflight)), verdict_token: 'REVIEW PASSED',
+                preflight_sha256: sha(fs.readFileSync(preflight)),
+                ...(attempt === 0 && scenario.missingVerdict ? {} : { verdict_token: verdict }),
                 review_artifact_path: artifact, review_artifact_snapshot_path: artifact,
                 review_artifact_sha256: digest, review_artifact_snapshot_sha256: digest,
                 receipt_snapshot_path: receiptPath, receipt_snapshot_sha256: receiptSha
@@ -87,17 +96,24 @@ for (const scenario of scenarios) test('earlier review receipt authentication: '
         assert.equal(initial.accepted, 1, 'real native producer must create an eligible acceleration record');
         assert.deepEqual(initial.result, sample(false).result);
         const original = fs.readFileSync(receipts[0]);
-        fs.appendFileSync(receipts[0], ' ');
+        if (scenario.firstFailed) assert.equal(initial.result.evaluation.failed_non_test_review_count, 1);
+        if (scenario.removeReceipt) fs.rmSync(receipts[0]);
+        else fs.appendFileSync(receipts[0], ' ');
         const changed = sample(true), native = sample(false);
         if (scenario.closed) {
-            assert.equal(changed.accepted, 1, 'A8 permits unused archives only after an authenticated native boundary');
+            assert.equal(changed.accepted, 1, 'unused archives are permitted only after an authenticated native boundary');
             assert.equal(changed.result.evaluation.should_block, false);
             assert.deepEqual(native.result, changed.result, 'the native guard also leaves closed archives to the full audit');
         } else {
-            assert.equal(native.result.evaluation.should_block, true);
-            assert.ok(native.result.evaluation.violations.some(violation => violation.metric === 'timeline_integrity'));
             assert.deepEqual(changed.result, native.result, 'no authenticated restart closed the first attempt');
             assert.equal(changed.accepted, 0, 'a compact result cannot skip another attempt in the same cycle');
+            if (scenario.missingVerdict) {
+                assert.equal(native.result.evaluation.should_block, true);
+                assert.ok(native.result.evaluation.violations.some(violation => violation.metric === 'timeline_integrity'));
+            } else {
+                assert.equal(native.result.evaluation.should_block, false);
+                assert.deepEqual(native.result, initial.result, 'the gate-signed earlier verdict still counts toward the guard');
+            }
         }
         fs.writeFileSync(receipts[0], original);
         assert.equal(sample(true).accepted, 1);

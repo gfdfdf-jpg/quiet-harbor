@@ -10,6 +10,7 @@ import {
     buildProviderOrchestratorAgentContent,
     buildSharedStartTaskWorkflowContent
 } from '../../../src/materialization/content-builders';
+import { FOREIGN_CHANGES_RULE } from '../../../src/core/onboarding-contract';
 import { runInit } from '../../../src/materialization/init';
 import { runInstall } from '../../../src/materialization/install';
 
@@ -42,9 +43,11 @@ test('reviewer skills keep generated handoffs reviewer-only', () => {
         'template/skills/dependency-review/SKILL.md',
         'template/skills/refactor-review/SKILL.md',
         'template/skills/security-review/SKILL.md',
+        'template/skills/test-review/SKILL.md',
         'template/skill-packs/devops-k8s/skills/devops-k8s/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/api-contract-review/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/performance-review/SKILL.md',
+        'template/skills/api-contract-review/SKILL.md',
+        'template/skills/infra-review/SKILL.md',
+        'template/skills/performance-review/SKILL.md',
         'template/skill-packs/quality-architecture/skills/testing-strategy/SKILL.md'
     ];
     for (const relativePath of reviewerSkillFiles) {
@@ -272,14 +275,24 @@ test('template TASK scaffold is tracked and not ignored by root gitignore', () =
     assertRepoFileTrackedAndNotIgnored('template/TASK.md');
 });
 
+test('task entry delegates file selection while keeping explicit limits and leaving other changed files alone', () => {
+    for (const text of [
+        readRepoFile('template/entrypoints/canonical-rule-index.md'),
+        readRepoFile('template/docs/agent-rules/80-task-workflow.md'),
+        buildSharedStartTaskWorkflowContent('AGENTS.md')
+    ]) {
+        assert.match(text, /executor chooses the files.*unless explicitly restricted.*related tests.*without asking for each file/u);
+        assert.ok(text.includes(FOREIGN_CHANGES_RULE));
+        assert.doesNotMatch(text, /ask the operator once whether to include them/u);
+    }
+});
+
 test('source-checkout generated router files stay synced with builder output when materialized locally', () => {
     const repoRoot = getRepoRoot();
     const normalize = (content: string) => content.replace(/\r\n/g, '\n').trim();
     const generatedFiles = [
         ['.agents/workflows/start-task.md', buildSharedStartTaskWorkflowContent('AGENTS.md', 'source')],
-        ['.github/agents/orchestrator.md', buildProviderOrchestratorAgentContent('GitHub Copilot', 'AGENTS.md', '.github/agents/orchestrator.md', 'source')],
         ['.windsurf/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Windsurf', 'AGENTS.md', '.windsurf/agents/orchestrator.md', 'source')],
-        ['.junie/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Junie', 'AGENTS.md', '.junie/agents/orchestrator.md', 'source')],
         ['.antigravity/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md', 'source')]
     ] as const;
     for (const [relativePath, expectedContent] of generatedFiles) {
@@ -305,20 +318,17 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     const expectedMaterializedSharedRouterContent = normalize(buildSharedStartTaskWorkflowContent('.github/copilot-instructions.md'));
 
     const trackedCanonicalFiles = [
-        'template/skills/orchestration/SKILL.md',
         'template/docs/agent-rules/40-commands.md',
+        'template/docs/agent-rules/80-task-workflow.md',
         'template/docs/agent-rules/90-skill-catalog.md'
     ] as const;
 
     const materializedGeneratedFiles = [
         '.agents/workflows/start-task.md',
-        'garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
         'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md',
+        'garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md',
         'garda-agent-orchestrator/live/docs/agent-rules/90-skill-catalog.md',
-        'garda-agent-orchestrator/live/skills/orchestration-depth1/SKILL.md',
         'garda-agent-orchestrator/template/.agents/workflows/start-task.md',
-        'garda-agent-orchestrator/template/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration-depth1/SKILL.md',
         'garda-agent-orchestrator/template/docs/agent-rules/40-commands.md',
         'garda-agent-orchestrator/template/docs/agent-rules/90-skill-catalog.md',
         'garda-agent-orchestrator/template/docs/agent-rules/80-task-workflow.md',
@@ -331,8 +341,7 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     }
 
     for (const relativePath of [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md',
+        'template/docs/agent-rules/80-task-workflow.md',
         'template/.agents/workflows/start-task.md'
     ]) {
         const content = readRepoFile(relativePath);
@@ -341,12 +350,21 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     }
 
     for (const relativePath of [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md',
+        'template/docs/agent-rules/80-task-workflow.md',
         'template/.agents/workflows/start-task.md'
     ]) {
         const content = readRepoFile(relativePath);
         assert.ok(!content.includes(legacyStartMarker), `${relativePath} must not keep the legacy start marker`);
+    }
+
+    assert.ok(materializedWorkspace !== null, 'materialized workspace must be initialized');
+    for (const retiredSkill of ['orchestration', 'orchestration-depth1']) {
+        for (const root of ['live', 'template']) {
+            assert.ok(
+                !fs.existsSync(path.join(materializedWorkspace.projectRoot, 'garda-agent-orchestrator', root, 'skills', retiredSkill)),
+                `retired ${retiredSkill} skill must not be materialized under ${root}/skills`
+            );
+        }
     }
 
     assert.equal(
@@ -358,15 +376,14 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     for (const relativePath of materializedGeneratedFiles) {
         const content = readGeneratedRepoFile(relativePath);
         if (
-            relativePath.endsWith('/skills/orchestration/SKILL.md')
-            || relativePath.endsWith('/docs/agent-rules/40-commands.md')
+            relativePath.endsWith('/docs/agent-rules/40-commands.md')
+            || relativePath.endsWith('/docs/agent-rules/80-task-workflow.md')
             || relativePath.endsWith('/docs/agent-rules/90-skill-catalog.md')
         ) {
             assert.equal(content.includes('--start-banner "<repo-owned-banner>"'), false, `${relativePath} must not require the repo-owned start banner flag`);
         }
         if (
-            relativePath.endsWith('/skills/orchestration/SKILL.md')
-            || relativePath.endsWith('/skills/orchestration-depth1/SKILL.md')
+            relativePath.endsWith('/docs/agent-rules/80-task-workflow.md')
             || relativePath === '.agents/workflows/start-task.md'
             || relativePath.endsWith('/.agents/workflows/start-task.md')
         ) {
@@ -388,8 +405,6 @@ test('start-banner contract stays synced across canonical guidance files', () =>
         if (
             relativePath.endsWith('/template/entrypoints/canonical-rule-index.md')
             || relativePath.endsWith('/docs/agent-rules/80-task-workflow.md')
-            || relativePath.endsWith('/skills/orchestration/SKILL.md')
-            || relativePath.endsWith('/skills/orchestration-depth1/SKILL.md')
             || relativePath === '.agents/workflows/start-task.md'
             || relativePath.endsWith('/.agents/workflows/start-task.md')
         ) {
@@ -402,7 +417,7 @@ test('integrity-priority wording stays synced across tracked and materialized ru
     const workflowSection = [
         '## Integrity Priority Rules',
         '- Honest execution and strict workflow compliance outrank speed, autonomy, context preservation, and token economy.',
-        '- Mandatory gate failure means stop or `BLOCKED`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
+        '- Mandatory gate failure means fix its stated cause and rerun `next-step`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
         '- Agent-authored scripts may automate ordinary repository work, but they must not batch, loop over, or green-light orchestrator gates or write review, receipt, routing, telemetry, status, or commit-readiness evidence unless the task itself is to change orchestrator code.',
         '- Fabricated review artifacts, receipts, routing metadata, telemetry, task statuses, or commit-readiness claims are critical workflow violations.',
         '- If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.'
@@ -440,19 +455,10 @@ test('integrity-priority wording stays synced across tracked and materialized ru
 
 test('task-status ownership wording stays synced across orchestration guidance files', () => {
     const trackedFiles = [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md',
-        'template/skills/orchestration/references/stage-gates.md',
         'template/docs/agent-rules/80-task-workflow.md'
     ] as const;
 
     const materializedFiles = [
-        'garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/live/skills/orchestration-depth1/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration-depth1/SKILL.md',
-        'garda-agent-orchestrator/live/skills/orchestration/references/stage-gates.md',
-        'garda-agent-orchestrator/template/skills/orchestration/references/stage-gates.md',
         'garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md',
         'garda-agent-orchestrator/template/docs/agent-rules/80-task-workflow.md'
     ] as const;
@@ -474,9 +480,6 @@ test('task-status ownership wording stays synced across orchestration guidance f
     }
 
     const trackedExpectedSnippets = new Map<string, string>([
-        ['template/skills/orchestration/SKILL.md', 'reconciles it to `IN_PROGRESS`'],
-        ['template/skills/orchestration-depth1/SKILL.md', 'gate flow owns `IN_PROGRESS`, `IN_REVIEW`, `SPLIT_REQUIRED`, and `DONE`'],
-        ['template/skills/orchestration/references/stage-gates.md', 'Completion finalization reconciles the task to `DONE`.'],
         ['template/docs/agent-rules/80-task-workflow.md', 'Gate flow owns forward `TASK.md` status transitions to `IN_PROGRESS`, `IN_REVIEW`, `SPLIT_REQUIRED`, and `DONE`']
     ]);
 
@@ -502,21 +505,6 @@ test('reviewer session contract stays synced across rule-pack guidance files', (
         'garda-agent-orchestrator/template/docs/agent-rules/80-task-workflow.md',
         'garda-agent-orchestrator/template/docs/agent-rules/90-skill-catalog.md'
     ] as const;
-    const skillSnippets = [
-        'do not reuse an existing reviewer session',
-        'close or release the reviewer',
-        'receipt persistence'
-    ] as const;
-    const trackedSkillFiles = [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md'
-    ] as const;
-    const materializedSkillFiles = [
-        'garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/live/skills/orchestration-depth1/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration-depth1/SKILL.md'
-    ] as const;
 
     for (const relativePath of trackedFiles) {
         const content = readRepoFile(relativePath);
@@ -531,24 +519,9 @@ test('reviewer session contract stays synced across rule-pack guidance files', (
             assert.ok(content.includes(snippet), `${relativePath} must include reviewer session contract snippet: ${snippet}`);
         }
     }
-
-    for (const relativePath of trackedSkillFiles) {
-        const content = readRepoFile(relativePath);
-        for (const snippet of skillSnippets) {
-            assert.ok(content.includes(snippet), `${relativePath} must include reviewer session skill snippet: ${snippet}`);
-        }
-    }
-
-    for (const relativePath of materializedSkillFiles) {
-        const content = readGeneratedRepoFile(relativePath);
-        for (const snippet of skillSnippets) {
-            assert.ok(content.includes(snippet), `${relativePath} must include reviewer session skill snippet: ${snippet}`);
-        }
-    }
 });
 
 const GENERATED_HANDOFF_AUTHORITY_SNIPPETS = [
-    '## Generated Findings-Only Handoff',
     'sole instruction and output-format authority',
     'Never modify source files, control artifacts, or task state',
     'never launch another agent',
@@ -559,6 +532,8 @@ const GENERATED_HANDOFF_AUTHORITY_SNIPPETS = [
 ] as const;
 
 function assertGeneratedHandoffAuthority(content: string, label: string): void {
+    const handoff = /^(?:## Generated Findings-Only Handoff$|For mandatory reviews, follow the generated reviewer handoff\b)/mu.exec(content);
+    assert.ok(handoff, `${label} must introduce the generated findings-only handoff`);
     for (const snippet of GENERATED_HANDOFF_AUTHORITY_SNIPPETS) {
         const sentenceCaseSnippet = snippet.replace(/^do\b/u, 'Do');
         assert.ok(content.includes(snippet) || content.includes(sentenceCaseSnippet),
@@ -571,7 +546,7 @@ function assertGeneratedHandoffAuthority(content: string, label: string): void {
         );
     }
     assert.ok(
-        content.indexOf('## Generated Findings-Only Handoff') < content.indexOf('## Core Workflow')
+        handoff.index < content.indexOf('## Core Workflow')
             || !content.includes('## Core Workflow'),
         `${label} must establish the generated contract before workflow guidance`
     );
@@ -584,9 +559,11 @@ test('reviewer skill templates make generated findings-only handoff authoritativ
         'template/skills/security-review/SKILL.md',
         'template/skills/refactor-review/SKILL.md',
         'template/skills/dependency-review/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/api-contract-review/SKILL.md',
+        'template/skills/test-review/SKILL.md',
+        'template/skills/api-contract-review/SKILL.md',
         'template/skill-packs/quality-architecture/skills/testing-strategy/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/performance-review/SKILL.md',
+        'template/skills/infra-review/SKILL.md',
+        'template/skills/performance-review/SKILL.md',
         'template/skill-packs/quality-architecture/skills/architecture-review/SKILL.md',
         'template/skill-packs/devops-k8s/skills/devops-k8s/SKILL.md',
         'template/skill-packs/ai-agentic/skills/multi-agent-review/SKILL.md',
@@ -606,6 +583,9 @@ test('generated handoff governance accepts sentence case without obsolete recipe
     const content = readRepoFile('template/skills/code-review/SKILL.md');
     assert.doesNotMatch(content, /historical audit-only guidance and never applies to generated or other new review cycles/iu);
     assertGeneratedHandoffAuthority(content, 'current code-review');
+    assert.throws(() => assertGeneratedHandoffAuthority(
+        content.replace('For mandatory reviews, follow the generated reviewer handoff', ''), 'missing handoff pointer'
+    ), /must introduce the generated findings-only handoff/u);
     const lowerCaseDirective = content.replace('Do not add verdict,', 'do not add verdict,');
     assert.notEqual(lowerCaseDirective, content);
     assertGeneratedHandoffAuthority(lowerCaseDirective, 'lower-case directive');

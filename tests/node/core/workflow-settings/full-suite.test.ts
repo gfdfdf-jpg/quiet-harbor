@@ -9,7 +9,7 @@ const registry = FULL_SUITE_SETTING_REGISTRY;
 
 test('full-suite family keeps the existing stable settings and canonical defaults', () => {
     const defaults = {
-        enabled: false,
+        enabled: true,
         command: UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND,
         timeout_ms: 900_000,
         timeout_blocker: true,

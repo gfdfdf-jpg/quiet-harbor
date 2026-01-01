@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import test from 'node:test';
+
+import { readTaskQueueEntries } from '../../../../src/core/task-queue-read';
+import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import type { NextStepResolutionContext } from '../../../../src/gates/next-step/next-step-resolution-context';
+import { resolveUnfinishedTasksRoute } from '../../../../src/gates/next-step/next-step-unfinished-tasks';
+import { getTaskModeEvidence } from '../../../../src/gates/task-mode/task-mode';
+import { findRequestedFileConflicts, findTaskToContinueFirst } from '../../../../src/gates/workspace/active-implementation-ownership';
+import { orderFileWaits, readFileWait } from '../../../../src/gates/workspace/task-file-wait';
+import { runEnterTaskMode } from '../../cli/commands/gate-test-seed-helpers';
+import { completeStartup, createRepo, edit, enter, navigate, runPrinted, writeQueue } from './unfinished-tasks-fixtures';
+
+const a = 'T-101', b = 'T-103';
+const own = 'src/owner.ts', other = 'src/second.ts', extra = 'src/extra.ts';
+const edge = (taskId: string) => ({ taskId, files: [own] });
+
+function request(root: string, taskId: string, plannedChangedFiles: string[]) {
+    return () => runEnterTaskMode({ repoRoot: root, taskId, taskSummary: 'Coordinate the file change',
+        plannedChangedFiles, upgradeExistingTaskMode: true });
+}
+
+test('dependency, priority, progress and entry time break cycles consistently even from a third task', async t => {
+    const root = createRepo(t, [own]);
+    enter(root, b, [other]);
+    const entries = readTaskQueueEntries(root);
+    const order = (start: string) => orderFileWaits(root, start, [edge(start === a ? b : a)], entries,
+        id => [edge(id === a ? b : a)]);
+    assert.equal(order(b).first, a);
+    completeStartup(root, b);
+    edit(root, other, 'own');
+    const next = await navigate(root, b);
+    assert.equal(next.next_gate, 'classify-change');
+    assert.equal((await runPrinted(root, next.commands[0].command)).exitCode, 0);
+    assert.equal(order(a).first, b);
+    entries.get(a)!.priority = 'P1';
+    assert.equal(order(b).first, a);
+    entries.get(a)!.notes = 'Depends on: T-103;';
+    for (const id of [a, b, 'T-104']) assert.equal(order(id).first, b);
+    assert.deepEqual(order('T-104').cycle, [a, b]);
+    const branch = orderFileWaits(root, a, [edge(b), edge('T-104')], entries, id => id === b ? [edge(a)] : []);
+    assert.equal(branch.first, 'T-104');
+    assert.deepEqual(branch.cycle, []);
+    const ready = orderFileWaits(root, 'T-104', [edge(a), edge(b)], entries, () => []);
+    assert.equal(ready.first, b);
+});
+
+test('a third owner able to finish prevents either side of a partial cycle from releasing a file', async t => {
+    const root = createRepo(t, [own, extra]);
+    enter(root, b, [other]);
+    writeQueue(root, { [a]: 'IN_PROGRESS', [b]: 'IN_PROGRESS', 'T-104': 'TODO' });
+    const third = 'src/deleted.ts';
+    enter(root, 'T-104', [third]);
+    assert.throws(request(root, b, [other, extra]), /Continue with T-101 first/u);
+    assert.throws(request(root, a, [own, extra, other, third]), /Continue with T-104 first/u);
+    for (const id of [a, b]) {
+        const notice = (await navigate(root, id)).warnings?.join(' ') ?? '';
+        assert.match(notice, /Continue with T-104 first/u);
+        assert.doesNotMatch(notice, /--upgrade-existing-task-mode|Priority:/u);
+    }
+});
+
+test('independent holders continue in parallel and a successful build retires the unanswered request', async t => {
+    const root = createRepo(t, [own]);
+    enter(root, b, [other]);
+    writeQueue(root, { [a]: 'IN_PROGRESS', [b]: 'IN_PROGRESS', 'T-104': 'TODO' });
+    enter(root, 'T-104', [extra]);
+    assert.throws(request(root, a, [own, extra, other]), /Continue with T-103 first/u);
+    for (const id of [b, 'T-104']) {
+        const notice = (await navigate(root, id)).warnings?.join(' ') ?? '';
+        assert.ok(notice.includes(`Continue with ${id} first`), notice);
+    }
+    const bundle = path.join(root, 'garda-agent-orchestrator');
+    appendTaskEvent(bundle, a, 'COMPILE_GATE_FAILED', 'FAIL', 'Build failed.', {});
+    assert.equal(readFileWait(root, a, readTaskQueueEntries(root)).length, 2);
+    appendTaskEvent(bundle, a, 'COMPILE_GATE_PASSED', 'PASS', 'Built without the requested files.', {});
+    assert.deepEqual(readFileWait(root, a, readTaskQueueEntries(root)), []);
+    assert.throws(request(root, b, [other, own]), /Continue with T-101 first/u);
+});
+
+test('a waiting owner follows its own chain even if a different owner can finish first', async t => {
+    const root = createRepo(t, [own]);
+    enter(root, b, [other]);
+    writeQueue(root, { [a]: 'IN_PROGRESS', [b]: 'IN_PROGRESS', 'T-104': 'TODO', 'T-105': 'TODO' });
+    enter(root, 'T-104', [extra]);
+    enter(root, 'T-105', ['src/deleted.ts']);
+    assert.throws(request(root, b, [other, 'src/deleted.ts']), /Continue with T-105 first/u);
+    assert.throws(request(root, a, [own, other, extra]), /Continue with T-104 first/u);
+    const notice = (await navigate(root, b)).warnings?.join(' ') ?? '';
+    assert.match(notice, /Continue with T-105 first/u);
+    assert.doesNotMatch(notice, /T-104|release the unchanged/u);
+});
+
+test('a cycle keeps the explicit shared-work route for unplanned files without a self-referencing next-step', t => {
+    const root = createRepo(t, undefined);
+    enter(root, b, [other]);
+    edit(root, extra, 'new shared file');
+    assert.throws(request(root, a, [own, other]), /Continue with T-103 first/u);
+    const context = { repoRoot: root, taskId: b, taskMode: {}, cliPrefix: 'garda' } as NextStepResolutionContext;
+    const route = resolveUnfinishedTasksRoute(context, {
+        owners: [a], entry: { files: [other], completeScope: false }, conflicts: [{ taskId: a, files: [extra] }],
+        sharedEntryFiles: [other, extra], canKeepPlannedFiles: false, protectedWork: false
+    }, readTaskQueueEntries(root), () => 'explicit shared work')!;
+    assert.match(route.reason, /wait for each other/u);
+    assert.deepEqual(route.commands.map(c => c.command), ['explicit shared work']);
+});
+
+test('refused reciprocal requests show one priority, owner releases a clean path and the waiting agent retries', async t => {
+    const root = createRepo(t, [own]);
+    enter(root, b, [other, extra]);
+    edit(root, own, 'requester work');
+    edit(root, other, 'holder work');
+    assert.throws(request(root, a, [own, extra]), /Continue with T-103 first/u);
+    completeStartup(root, a);
+    assert.deepEqual(readFileWait(root, a, readTaskQueueEntries(root)), [{ taskId: b, files: [extra] }]);
+    const oneWay = await navigate(root, b);
+    assert.match(oneWay.warnings?.join(' ') ?? '', /Continue with T-103 first/u);
+    assert.doesNotMatch(oneWay.warnings?.join(' ') ?? '', /--upgrade-existing-task-mode/u);
+    assert.throws(request(root, b, [other, extra, own]), /wait for each other.*Priority: T-101.*pause T-103/iu);
+    assert.equal(findTaskToContinueFirst(root, b, [{ taskId: a, files: [own] }]), null);
+    assert.deepEqual(getTaskModeEvidence(root, b).planned_changed_files, [extra, other]);
+    const holder = await navigate(root, b);
+    const notice = holder.warnings?.find(s => s.includes('release the unchanged'));
+    assert.ok(notice, JSON.stringify(holder.warnings));
+    assert.match(notice, /Priority: T-101/u);
+    const command = notice.split('\n').at(-1)!;
+    assert.doesNotMatch(command, /--operator-confirmed|extra\.ts|allow-active-task/u);
+    assert.match(command, /--upgrade-existing-task-mode/u);
+    const result = await runPrinted(root, command);
+    assert.equal(result.exitCode, 0, result.errors.join('\n'));
+    assert.deepEqual(getTaskModeEvidence(root, b).planned_changed_files, [other]);
+    assert.deepEqual(readFileWait(root, a, readTaskQueueEntries(root)), [], 'old request expires on owner re-entry');
+    assert.deepEqual(findRequestedFileConflicts(root, a, [extra]), []);
+    request(root, a, [own, extra])();
+    assert.deepEqual(getTaskModeEvidence(root, a).planned_changed_files, [extra, own]);
+    assert.deepEqual(findRequestedFileConflicts(root, b, [extra]), [{ taskId: a, files: [extra] }]);
+    assert.match(fs.readFileSync(path.join(root, own), 'utf8'), /requester work/u);
+    assert.match(fs.readFileSync(path.join(root, other), 'utf8'), /holder work/u);
+});
+
+test('a late staged edit prevents the printed transfer and never changes the file, the index or the holder', async t => {
+    const root = createRepo(t, [own, extra]);
+    enter(root, b, [other]);
+    const queue = path.join(root, 'TASK.md');
+    fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').replace(/(T-103 \| [^|]+\| )P2/u, '$1P1'));
+    assert.throws(request(root, b, [other, extra]), /Continue with T-101 first/u);
+    assert.throws(request(root, a, [own, extra, other]), /Priority: T-103/u);
+    const answer = await navigate(root, a);
+    const command = answer.warnings?.find(w => w.includes('release the unchanged'))?.split('\n').at(-1);
+    assert.ok(command, JSON.stringify(answer.warnings));
+    edit(root, extra, 'new work');
+    const git = (...args: string[]) => execFileSync('git', ['-C',root,...args], {encoding:'utf8'});
+    git('add','--',extra);
+    const index = git('ls-files','--stage');
+    const file = fs.readFileSync(path.join(root, extra));
+    const denied = await runPrinted(root, command);
+    assert.notEqual(denied.exitCode, 0);
+    assert.match(denied.errors.join('\n'), /src\/extra.ts/u);
+    assert.deepEqual(getTaskModeEvidence(root, a).planned_changed_files, [extra, own]);
+    assert.equal(git('ls-files','--stage'), index);
+    assert.deepEqual(fs.readFileSync(path.join(root, extra)), file);
+    const next = await navigate(root, a);
+    assert.match(next.warnings?.join(' ') ?? '', /No automatic release/u);
+    assert.doesNotMatch(next.warnings?.join(' ') ?? '', /--upgrade-existing-task-mode/u);
+    writeQueue(root, { [a]: 'IN_PROGRESS', [b]: 'TODO' });
+    assert.deepEqual(readFileWait(root, b, readTaskQueueEntries(root)), []);
+});
+
+test('an expansion after classification gives the owner a notice without claiming its changed path', async t => {
+    const root = createRepo(t, [own,extra]);
+    edit(root, extra, 'uncommitted owner');
+    enter(root, b, [other]);
+    completeStartup(root,b);
+    edit(root, other, 'own edit');
+    const classify = await navigate(root,b);
+    assert.equal(classify.next_gate, 'classify-change');
+    assert.equal((await runPrinted(root, classify.commands[0].command)).exitCode, 0);
+    const response = await runPrinted(root, 'node bin/garda.js gate restart-coherent-cycle --task-id T-103 --planned-changed-file "src/extra.ts" --repo-root "."');
+    assert.notEqual(response.exitCode, 0);
+    assert.match([...response.errors,...response.logs].join(' '), /overlaps unfinished task T-101/u);
+    const holder = await navigate(root,a);
+    assert.match(holder.warnings?.join(' ') ?? '', /T-103 needs src\/extra.ts.*No automatic release/u);
+    assert.deepEqual(getTaskModeEvidence(root,b).planned_changed_files,[other]);
+});

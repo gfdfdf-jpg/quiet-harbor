@@ -17,7 +17,7 @@ npm run build
 node bin/garda.js --version
 ```
 
-Replace `YOUR_GITHUB_USER` and `fix/short-description`. These commands use Git, npm, and forward-slash paths supported by Windows PowerShell and Linux shells. Use Node 24, or the supported Node 22.13+ compatibility line, and follow the [runtime contract](node-runtime-contract.md). Work from the repository root. Do not edit generated `bin/garda.js`, `dist`, or staged test output; runtime changes belong in `src/**/*.ts`.
+Replace `YOUR_GITHUB_USER` and `fix/short-description`. These commands use Git, npm, and forward-slash paths supported by Windows PowerShell and Linux shells. Use Node 24 or Node 26 for Garda 2.0 (Node 22 users should stay on Garda 1.4.x), and follow the [runtime contract](node-runtime-contract.md). Work from the repository root. Do not edit generated `bin/garda.js`, `dist`, or staged test output; runtime changes belong in `src/**/*.ts`.
 
 ## Initialize the Local Workflow
 
@@ -29,7 +29,7 @@ node bin/garda.js setup --target-root .
 
 Complete the interactive setup answers for your language, provider entrypoint, and workspace policy. Setup creates the ignored local task queue, agent entrypoints, shared start-task router, and `garda-agent-orchestrator/live` configuration. These files are expected to be absent before setup; do not download another contributor's queue or copy their runtime receipts.
 
-Give the coding agent [AGENT_INIT_PROMPT.md](../AGENT_INIT_PROMPT.md) from the checkout. It must reuse existing answers, confirm active agent files, establish project context/memory, show the specialist-skills choice, and finish the real `agent-init` gate. Do not pass completion flags before those steps actually happened. See [agent onboarding](../HOW_TO.md#3-finish-setup-through-agent) and the [CLI reference](cli-reference.md).
+Give the coding agent [AGENT_INIT_PROMPT.md](../AGENT_INIT_PROMPT.md) from the checkout. It must reuse existing answers, use the configured rules automatically, establish project context/memory, show the specialist-skills choice, and finish the real `agent-init` gate. Do not pass completion flags before those steps actually happened. See [agent onboarding](../HOW_TO.md#3-finish-setup-through-agent) and the [CLI reference](cli-reference.md).
 
 Confirm readiness with the source CLI:
 
@@ -51,7 +51,7 @@ Resolve initialization failures before task execution. Do not replace a failed r
    node bin/garda.js next-step T-001 --repo-root .
    ```
 
-5. Execute the single next command it prints. Run the navigator again after each command and failure. Implement only after task entry and preflight accept the scope; complete compile/validation, fresh independent reviews, docs/memory/completion, and any other required gates. Do not guess gate order or fabricate approval timestamps. Only the human operator can authorize protected changes.
+5. Run its recommended composite command when offered, otherwise its single-step command. Run the navigator again after each command and failure. Implement only after task entry and preflight accept the scope; complete compile/validation, fresh independent reviews, docs/memory/completion, and any other required gates. Do not guess gate order or fabricate approval timestamps. Only the human operator can authorize protected changes.
 6. Reach native completion and a current task-audit `PASS`; run the navigator again and require `DONE`. A blocked or incomplete audit is unfinished work, even when a row says DONE or the source has been committed.
 
 Suggested agent instruction:

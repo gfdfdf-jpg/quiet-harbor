@@ -8,7 +8,6 @@ import {
     createRollbackSnapshot,
     restoreRollbackSnapshot,
     restoreSyncedItemsFromBackup,
-    syncWorkingTreeBundleItems,
     removePathRecursive,
     ensureWithinRoot,
     ensureRelativeSafe,
@@ -73,20 +72,6 @@ describe('boundary validation', () => {
             removePathRecursive(dir);
         }
     });
-
-    it('syncWorkingTreeBundleItems rejects bad item names', () => {
-        const dir = mkTmpDir();
-        try {
-            const src = path.join(dir, 'src');
-            fs.mkdirSync(src, { recursive: true });
-            const dst = path.join(dir, 'dst');
-            fs.mkdirSync(dst, { recursive: true });
-            assert.throws(() => syncWorkingTreeBundleItems(src, dst, ['../bad']), /parent path traversal/);
-        } finally {
-            removePathRecursive(dir);
-        }
-    });
-
 
     it('ensureWithinRoot rejects paths outside root', () => {
         const dir = mkTmpDir();
@@ -154,7 +139,6 @@ describe('boundary validation', () => {
         }
     });
 
-
     it('resolveRollbackSnapshotPath rejects absolute path outside target', () => {
         const dir = mkTmpDir();
         try {
@@ -196,7 +180,6 @@ describe('boundary validation', () => {
     });
 });
 
-
 describe('resolveRealPath', () => {
     it('returns realpath for an existing path', () => {
         const dir = mkTmpDir();
@@ -221,7 +204,6 @@ describe('resolveRealPath', () => {
     });
 });
 
-
 function canCreateSymlinks(): boolean {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-symtest-'));
     try {
@@ -236,7 +218,7 @@ function canCreateSymlinks(): boolean {
             // On Windows, EPERM usually means "Developer Mode" is off or not running as Admin.
             // This is a legitimate environment constraint, not a code failure.
             if (process.platform === 'win32' && e.code === 'EPERM') {
-                // Policy: T-494 decides to keep explicit skip with a clear diagnostic.
+                // Policy: keep an explicit skip with a clear diagnostic.
                 // Coverage fallback: resolveRealPath and isSubpath are still tested via 
                 // non-escaping paths and deep ancestor resolution (see above).
                 return false;
@@ -262,7 +244,6 @@ describe('symlink/junction escape detection', { skip: !symlinkSupported && 'Syml
             fs.mkdirSync(outside, { recursive: true });
             fs.writeFileSync(path.join(outside, 'secret.txt'), 'sensitive');
 
-            // Create junction inside root that points outside root
             const junction = path.join(root, 'escape');
             fs.symlinkSync(outside, junction, 'junction');
 
@@ -396,33 +377,6 @@ describe('symlink/junction escape detection', { skip: !symlinkSupported && 'Syml
         }
     });
 
-    it('syncWorkingTreeBundleItems rejects junction escape in destination', () => {
-        const dir = mkTmpDir();
-        try {
-            const src = path.join(dir, 'src');
-            const escapeDir = path.join(src, 'escape');
-            fs.mkdirSync(escapeDir, { recursive: true });
-            fs.writeFileSync(path.join(escapeDir, 'payload.txt'), 'payload');
-
-            const dst = path.join(dir, 'dst');
-            const outside = path.join(dir, 'outside');
-            fs.mkdirSync(dst, { recursive: true });
-            fs.mkdirSync(outside, { recursive: true });
-
-            // Create junction inside dst pointing outside
-            const junction = path.join(dst, 'escape');
-            fs.symlinkSync(outside, junction, 'junction');
-
-            // Syncing 'escape/payload.txt' should be caught since junction escapes dst
-            assert.throws(
-                () => syncWorkingTreeBundleItems(src, dst, ['escape/payload.txt']),
-                /symlink or junction/
-            );
-        } finally {
-            removePathRecursive(dir);
-        }
-    });
-
     it('restoreSyncedItemsFromBackup rejects junction escape in target', () => {
         const dir = mkTmpDir();
         try {
@@ -477,8 +431,8 @@ describe('symlink/junction escape detection', { skip: !symlinkSupported && 'Syml
             }
 
             // The candidate path lexically starts with aliasDir, not root, yet
-            // realpath resolves inside root. The fix must reject both existing
-            // and missing tails when the case-variant prefix is a symlink alias.
+            // realpath resolves inside root. Existing and missing tails must both
+            // be rejected when the case-variant prefix is a symlink alias.
             const candidate = path.join(aliasDir, 'ok.txt');
             const missingCandidate = path.join(aliasDir, 'missing', 'ok.txt');
             assert.throws(

@@ -46,6 +46,56 @@ Use `doctor` for workspace-wide health, `status why-blocked` for task-facing blo
 
 ## Recovery Playbooks
 
+### Why did a green build run again?
+
+Read the task's `next-step` recommendation **before** running recovery. A recorded `COHERENT_CYCLE_RESTARTED` means the recovery gate finished, not that navigation ordered it. Compare the last task entry, classification, compile result and restart-completed event. A healthy build alone does not call for re-entry. If a restart was already interrupted, even a later green build may still lack its completion record. A failed review has a separate recovery route; follow the gate named by the navigator.
+
+For an interrupted ordinary compile, the gate can finish without rerunning the build or focused tests when it verifies the current evidence and inputs. This shortcut does not apply to a protected orchestrator or workflow-config compile. Do not copy a PASS across entries because the changed-file hashes match: keep the required checks for the current code, commands, rules and evidence.
+
+### Keep pending task commits separate
+
+Tasks with explicit file lists can remain uncommitted while work continues on other paths. Stage the reviewed changes for the task you want to commit. The task commit uses a private index and leaves unrelated staged and unstaged changes in place. Keep both sides of a rename together. Changes to reviewed bytes or protected baseline files still require reconciliation.
+
+### Expand a project task or follow-up
+
+Choose all related project paths before editing them. The file type and the presence of a plan do not require approval.
+
+```bash
+garda gate restart-coherent-cycle --task-id T-xxx \
+  --planned-changed-file src/cart.ts \
+  --planned-changed-file tests/cart.test.ts \
+  --repo-root .
+```
+
+Garda binds the added paths to the current preflight. If you also supply a test diagnosis in
+`--allow-plan-drift-reason`, its test and observed failure must match the recorded run.
+Rerun failed checks before review. Work on the orchestrator itself keeps its separate rules.
+
+An approved plan keeps its original scope, criteria and required commands. A coherent expansion records the exact additional paths separately. Compile reports the difference as `PLAN_DRIFT` for those paths. Unapproved additions still require justification.
+
+Before editing additional files, determine all required paths from the current task,
+review or failing checks. During implementation, including after a failed review,
+group only additional unchanged tracked files and new
+paths that do not exist yet. Use one
+`gate restart-coherent-cycle --task-id <id>` with one `--planned-changed-file` per added
+project file. The same procedure covers ordinary tasks and follow-ups, including existing tests,
+documentation, fixtures and dependency files across modules. If Git ignores a required
+file, check the exact rule with `git check-ignore -v`. Include the controlling project
+`.gitignore` in the same request if it is outside the current scope. Garda defers
+paths hidden by project rules while admitting eligible files. Narrow just the relevant
+rule, preserve existing local edits, check the newly visible files and rerun `next-step`.
+Leave global and local Git exclusions intact. Never force-add ignored files.
+Verify that all required paths are included before closing.
+Keep the original intent and checks. Do not claim operator consent. Exclude unrelated files,
+other owners' edits, installed bundles and settings. Resume an admitted restart through next-step.
+
+If coherent restart is interrupted after admission, run `garda next-step T-xxx` and use the exact `--resume-pending-scope` receipt it prints. Do not request admission again for the same pending transition. Required validation and independent reviews still apply.
+
+On repeat review the reviewer can confirm individual fixes from reused reviews.
+Use the exact source key from the review context and a location from the current
+file coverage evidence in `resolved_related_findings`. Leave uncertain cases open.
+Original reports remain unchanged. Only verified fixes are excluded from follow-ups.
+
 ### Task queue and workflow-setting transactions
 
 All runtime TASK.md mutations use the task-queue repository, including status

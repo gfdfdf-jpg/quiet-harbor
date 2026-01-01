@@ -6,7 +6,8 @@ import {
     hasSubstantiveProjectMemoryContent,
     normalizeProjectMemoryMarkdown
 } from '../core/project-memory';
-import { pathExists, readTextFile } from '../core/filesystem';
+import { invocationPathExists } from '../core/invocation-file-observation';
+import { readTextFile } from '../core/filesystem';
 
 export type ProjectMemoryValidationMode = 'check' | 'strict';
 export type ProjectMemoryValidationSeverity = 'warning' | 'error';
@@ -47,7 +48,7 @@ function readTemplateSeed(templateProjectMemoryDir: string | null | undefined, f
         return null;
     }
     const templatePath = path.join(templateProjectMemoryDir, fileName);
-    if (!pathExists(templatePath)) {
+    if (!invocationPathExists(templatePath)) {
         return null;
     }
     return readTextFile(templatePath);
@@ -89,7 +90,7 @@ export function validateProjectMemoryBootstrap(
     const contentFiles: string[] = [];
     let compactCharCount: number | null = null;
 
-    if (!pathExists(projectMemoryDir)) {
+    if (!invocationPathExists(projectMemoryDir)) {
         issues.push(makeIssue(
             'project_memory_directory_missing',
             issueSeverityForMode(mode),
@@ -113,7 +114,7 @@ export function validateProjectMemoryBootstrap(
     for (const fileName of PROJECT_MEMORY_REQUIRED_FILE_NAMES) {
         const filePath = path.join(projectMemoryDir, fileName);
         const sourceRelativePath = buildProjectMemorySourceRelativePath(fileName);
-        if (!pathExists(filePath)) {
+        if (!invocationPathExists(filePath)) {
             missingFiles.push(fileName);
             issues.push(makeIssue(
                 'required_file_missing',
@@ -196,27 +197,4 @@ export function validateProjectMemoryBootstrap(
         maxCompactSummaryChars,
         issues
     };
-}
-
-export function formatProjectMemoryValidationSummary(result: ProjectMemoryValidationResult): string {
-    const status = result.passed ? 'PROJECT_MEMORY_VALIDATION_PASSED' : 'PROJECT_MEMORY_VALIDATION_FAILED';
-    const lines = [
-        status,
-        `Mode: ${result.mode}`,
-        `ProjectMemoryDir: ${result.projectMemoryDir}`,
-        `RequiredFiles: ${result.requiredFiles.length}`,
-        `MissingFiles: ${result.missingFiles.length}`,
-        `TemplateSeedFiles: ${result.templateSeedFiles.length}`,
-        `PlaceholderFiles: ${result.placeholderFiles.length}`,
-        `ContentFiles: ${result.contentFiles.length}`,
-        `CompactChars: ${result.compactCharCount === null ? 'n/a' : result.compactCharCount}`,
-        `CompactLimit: ${result.maxCompactSummaryChars}`
-    ];
-
-    for (const issue of result.issues) {
-        const fileSuffix = issue.file ? ` ${issue.file}` : '';
-        lines.push(`- ${issue.severity.toUpperCase()} ${issue.code}${fileSuffix}: ${issue.message}`);
-    }
-
-    return lines.join('\n');
 }

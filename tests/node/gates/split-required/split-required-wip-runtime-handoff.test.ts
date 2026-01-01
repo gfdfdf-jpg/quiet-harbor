@@ -206,7 +206,7 @@ function makeRealRuntimeSourceRepo(): string {
         path.join(projectRoot, 'package.json'),
         'utf8'
     )) as { version?: unknown }).version || '').trim();
-    assert.match(projectVersion, /^\d+\.\d+\.\d+$/u);
+    assert.match(projectVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u);
     const repoRoot = makeRepo();
     writeFile(repoRoot, 'src/index.ts', 'export {};\n');
     writeFile(repoRoot, 'package.json', JSON.stringify({
@@ -485,6 +485,56 @@ describe('split-required WIP restored-runtime handoff', () => {
             assert.equal(restoredEvents(repoRoot).length, 1);
             assert.equal(inspectTaskEventFile(eventFile, TASK_ID).status, 'PASS');
         } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('reads restored-file status without a path list and ignores unrelated workspace changes', () => {
+        const { repoRoot, identity } = preparePendingHandoff();
+        const childProcessModule = require('node:child_process') as typeof import('node:child_process');
+        const originalExecFileSync = childProcessModule.execFileSync;
+        try {
+            const statusCalls: string[][] = [];
+            childProcessModule.execFileSync = ((...args: unknown[]) => {
+                const gitArgs = Array.isArray(args[1]) ? args[1] as string[] : [];
+                if (args[0] === 'git' && gitArgs.includes('status')) statusCalls.push([...gitArgs]);
+                return Reflect.apply(originalExecFileSync, childProcessModule, args);
+            }) as typeof childProcessModule.execFileSync;
+            writeFile(repoRoot, 'unrelated/new-file.ts', 'export const unrelated = true;\n');
+            const result = finalizeSplitRequiredWipRestoreHandoff(identity, fakeRuntimeGeneration);
+            childProcessModule.execFileSync = originalExecFileSync;
+            assert.equal(result.status, 'RESTORED', result.violations.join('\n'));
+            assert.ok(statusCalls.length > 0, 'the restored workspace state is read from git status');
+            for (const call of statusCalls) {
+                assert.equal(call.includes('--'), false, `git status must not receive a path list: ${call.join(' ')}`);
+                assert.equal(call.includes('src/a.ts'), false, call.join(' '));
+            }
+        } finally {
+            childProcessModule.execFileSync = originalExecFileSync;
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('skips porcelain v2 header records such as the status.showStash line', () => {
+        const { repoRoot, identity } = preparePendingHandoff();
+        const childProcessModule = require('node:child_process') as typeof import('node:child_process');
+        const originalExecFileSync = childProcessModule.execFileSync;
+        try {
+            let headerInjected = false;
+            childProcessModule.execFileSync = ((...args: unknown[]) => {
+                const result = Reflect.apply(originalExecFileSync, childProcessModule, args);
+                const gitArgs = Array.isArray(args[1]) ? args[1] as string[] : [];
+                if (args[0] !== 'git' || !gitArgs.includes('status') || !gitArgs.includes('--porcelain=v2')) return result;
+                headerInjected = true;
+                const header = Buffer.from('# stash 1\0', 'utf8');
+                return Buffer.isBuffer(result) ? Buffer.concat([header, result]) : `${header.toString('utf8')}${String(result)}`;
+            }) as typeof childProcessModule.execFileSync;
+            const result = finalizeSplitRequiredWipRestoreHandoff(identity, fakeRuntimeGeneration);
+            childProcessModule.execFileSync = originalExecFileSync;
+            assert.ok(headerInjected, 'the porcelain v2 status was read');
+            assert.equal(result.status, 'RESTORED', result.violations.join('\n'));
+        } finally {
+            childProcessModule.execFileSync = originalExecFileSync;
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
     });
@@ -1316,7 +1366,7 @@ describe('split-required WIP restored-runtime handoff', () => {
     });
 
     for (const diffRenames of ['true', 'false']) {
-        it(`T-168 restores a staged rename through the real rebuilt CLI with diff.renames=${diffRenames}`, {
+        it(`restores a staged rename through the real rebuilt CLI with diff.renames=${diffRenames}`, {
             timeout: 120_000
         }, async (context) => {
             const repoRoot = makeRealRuntimeSourceRepo();
@@ -2183,6 +2233,8 @@ describe('split-required WIP restored-runtime handoff', () => {
                 } else {
                     assert.match(publicText, /redacted/u);
                     assert.match(publicText, /E_DEMO/u);
+                    // The hidden private key block is one entry in the bounded diagnostic tail.
+                    assert.doesNotMatch(publicText, /\[REDACTED LINE\] \| \[REDACTED LINE\]/u);
                 }
                 assert.equal(result.status, scenario === 'success' ? 'RESTORED' : 'BLOCKED');
                 assert.equal(restoredEvents(repoRoot).length, scenario === 'success' ? 1 : 0);

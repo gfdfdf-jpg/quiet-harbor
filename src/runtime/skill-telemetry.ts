@@ -200,30 +200,6 @@ export function emitSkillSuggestedEvent(
     );
 }
 
-export function emitSkillSelectedEvent(
-    bundleRoot: string | null | undefined,
-    taskId: string | null | undefined,
-    skillId: string,
-    packId?: string | null,
-    triggerReason?: string | null,
-    appendOptions?: SkillTelemetryAppendOptions,
-    detailsOptions?: Pick<SkillTelemetryDetailOptions, 'optionalSkillSelectionFingerprintSha256'>
-): SkillTelemetryResult {
-    return emitSkillTelemetryEvent(
-        bundleRoot,
-        taskId,
-        SKILL_TELEMETRY_EVENT_TYPES.SKILL_SELECTED,
-        `Skill selected: ${skillId}`,
-        {
-            skillId: skillId,
-            packId: packId || null,
-            triggerReason: triggerReason || 'user_selected',
-            optionalSkillSelectionFingerprintSha256: detailsOptions?.optionalSkillSelectionFingerprintSha256 || null
-        },
-        appendOptions
-    );
-}
-
 export async function emitSkillSelectedEventAsync(
     bundleRoot: string | null | undefined,
     taskId: string | null | undefined,
@@ -243,28 +219,6 @@ export async function emitSkillSelectedEventAsync(
             packId: packId || null,
             triggerReason: triggerReason || 'user_selected',
             optionalSkillSelectionFingerprintSha256: detailsOptions?.optionalSkillSelectionFingerprintSha256 || null
-        },
-        appendOptions
-    );
-}
-
-export function emitSkillReferenceLoadedEvent(
-    bundleRoot: string | null | undefined,
-    taskId: string | null | undefined,
-    referencePath: string,
-    skillId?: string | null,
-    triggerReason?: string | null,
-    appendOptions?: SkillTelemetryAppendOptions
-): SkillTelemetryResult {
-    return emitSkillTelemetryEvent(
-        bundleRoot,
-        taskId,
-        SKILL_TELEMETRY_EVENT_TYPES.SKILL_REFERENCE_LOADED,
-        `Reference loaded: ${referencePath}`,
-        {
-            skillId: skillId || null,
-            referencePath: referencePath,
-            triggerReason: triggerReason || 'bridge_route'
         },
         appendOptions
     );

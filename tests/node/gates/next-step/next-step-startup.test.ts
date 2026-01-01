@@ -1,6 +1,9 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
+import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
+import { selectTaskCompositeAction } from '../../../../src/gates/next-step/next-step-composite-action';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -24,9 +27,11 @@ import { buildDomainScopeFingerprints } from './next-step-test-support';
 import { createNextStepResolutionContext } from '../../../../src/gates/next-step/next-step-resolution-context';
 import { resolveNextStepFromCliOptions } from '../../../../src/gates/next-step/next-step';
 import { readFailedTaskModePublicationRecoveryRoute } from '../../../../src/gates/next-step/next-step-startup-routing';
+import { readStrictDecompositionTaskPlan } from '../../../../src/gates/task-mode/strict-decomposition-plan';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
-const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.';
+const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first and whenever the preceding output gives no current next action. Follow a stated next action directly. Choose exactly one when the output offers alternatives.';
 
 const ALL_REVIEW_FLAGS = Object.freeze({
     code: false,
@@ -280,6 +285,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -298,12 +304,13 @@ function seedShellSmoke(repoRoot: string, taskId: string): void {
     appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
 }
 
-function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
+function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = '',
+    rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`)): void {
     const artifact = buildRulePackArtifact({
         repoRoot,
         taskId,
         stage: 'POST_PREFLIGHT',
+        artifactPath: rulePackPath,
         preflightPath,
         taskModePath,
         loadedRuleFiles: [
@@ -321,6 +328,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -504,6 +512,27 @@ describe('gates/next-step startup routing', () => {
         assert.equal(fs.readFileSync(path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`), 'utf8').includes('TASK_MODE_ENTRY_FAILED'), true);
     });
 
+    it('offers the operator reset at once when an earlier version entered the task without a pinned profile policy', () => {
+        const repoRoot = makeTempRepo();
+        const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        seedTaskModeOnly(repoRoot, TASK_ID);
+        const { profile_policy_snapshot_required: _required, profile_policy_snapshot: _snapshot, ...earlierEntry } =
+            JSON.parse(fs.readFileSync(taskModePath, 'utf8')) as Record<string, unknown>;
+        writeJson(taskModePath, earlierEntry);
+
+        // The first missing step would be the rule pack; classify-change after it refuses this entry.
+        const blocked = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(blocked.status, 'WAITING_FOR_OPERATOR');
+        assert.equal(blocked.next_gate, 'task-reset', blocked.reason);
+        assert.match(blocked.reason, /without the task's profile policy, and classify-change refuses such an entry/u);
+        assert.deepEqual(blocked.commands.map((item) => readNextStepCommandExecution(item)?.boundary), ['operator']);
+        assert.match(blocked.commands[0].command, /gate task-reset --task-id "T-NEXT-1" --reopen --dry-run --repo-root "\."$/u);
+
+        // Without a profile configuration classify-change accepts the entry, so the task continues.
+        fs.rmSync(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'profiles.json'));
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'load-rule-pack');
+    });
+
     it('does not reset a missing task-mode artifact without a current publication failure', () => {
         const repoRoot = makeTempRepo();
         seedStartedTask(repoRoot, TASK_ID);
@@ -601,7 +630,7 @@ describe('gates/next-step startup routing', () => {
         assert.equal(context.taskMode, null);
         assert.equal(context.preflightSha256, null);
 
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+        const result = withProviderEnv({}, () => (
             resolveNextStepDecisionRoute(context)
         ));
 
@@ -650,21 +679,59 @@ describe('gates/next-step startup routing', () => {
 
     it('points a fresh task at enter-task-mode', () => {
         const repoRoot = makeTempRepo();
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+        const result = withProviderEnv({}, () => (
             resolveNextStep({ taskId: TASK_ID, repoRoot })
         ));
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.ok(result.commands[0].command.includes('gate enter-task-mode'));
-        assert.ok(!result.commands[0].command.includes('<'));
+        assert.ok(!result.commands[0].command.replace('<provider>', '').includes('<'));
         assert.ok(result.commands[0].command.includes('--requested-depth "2"'));
         assert.ok(result.commands[0].command.includes('--task-summary "Make next-step output executable in tests"'));
         assert.equal(result.commands[0].command.includes('--start-banner'), false);
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'));
         const text = formatNextStepText(result);
         assert.ok(text.includes(EXPECTED_LOOP_LINE));
-        assert.ok(text.includes('AfterCommand: rerun'));
+        assert.ok(text.includes('AfterCommand: follow a current next action, or rerun the Navigator.'));
+    });
+
+    it('prints the provider hint once when no execution provider is detected', () => {
+        const repoRoot = makeTempRepo();
+        // A task-mode artifact without TASK_MODE_ENTERED re-enters with the `<provider>` placeholder.
+        writeJson(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), buildTaskModeArtifact({
+            taskId: TASK_ID,
+            entryMode: 'EXPLICIT_TASK_EXECUTION',
+            requestedDepth: 2,
+            effectiveDepth: 2,
+            taskSummary: 'Entry without a recorded event',
+            startBanner: 'Garda captures my mind',
+            provider: 'Codex',
+            canonicalSourceOfTruth: 'Codex',
+            executionProviderSource: 'explicit_provider',
+            runtimeIdentityStatus: 'resolved'
+        }));
+        const result = withProviderEnv({}, () => resolveNextStep({ taskId: TASK_ID, repoRoot }));
+
+        assert.equal(result.next_gate, 'enter-task-mode', result.reason);
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'), result.commands[0].command);
+        assert.equal(result.reason.split('replace the --provider placeholder').length - 1, 1, result.reason);
+    });
+
+    it('blocks a draft task without offering a start command', () => {
+        const repoRoot = makeTempRepo();
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(queuePath, 'utf8');
+        for (const status of ['DRAFT', '⬜ DRAFT', '⬜️ DRAFT']) {
+            fs.writeFileSync(queuePath, queue.replace('| TODO |', `| ${status} |`));
+            const result = withProviderEnv({}, () => (
+                resolveNextStep({ taskId: TASK_ID, repoRoot })
+            ));
+            assert.equal(result.status, 'WAITING_FOR_OPERATOR');
+            assert.ok(result.reason.startsWith(`Task ${TASK_ID} is a draft; the operator must change its status to TODO before it can start.`), result.reason);
+            assert.equal(result.route_decision, 'operator');
+            assert.deepEqual(result.commands.map(command => command.label), [SAFE_EXIT_LABEL]);
+        }
     });
 
     it('blocks malformed task required-review metadata before printing classify-change', () => {
@@ -683,7 +750,7 @@ describe('gates/next-step startup routing', () => {
         assert.equal(result.next_gate, 'task-metadata-validation');
         assert.match(result.reason, /invalid TASK\.md required-review declaration/);
         assert.match(result.reason, /Required reviews: lane, lane\./);
-        assert.equal(result.commands.length, 0);
+        assert.deepEqual(result.commands.filter(entry => entry.label !== SAFE_EXIT_LABEL), [], 'only the read-only reopen preview may accompany the operator decision');
     });
 
     it('does not suggest rewriting declarations to bypass an unavailable legacy review lane', () => {
@@ -700,20 +767,34 @@ describe('gates/next-step startup routing', () => {
         assert.match(result.title, /unavailable required review capability/u);
         assert.match(result.reason, /Do not remove or narrow/u);
         assert.doesNotMatch(result.reason, /Correct the task notes/u);
-        assert.deepEqual(result.commands, []);
+        assert.deepEqual(result.commands.filter(entry => entry.label !== SAFE_EXIT_LABEL), [], 'only the read-only reopen preview may accompany the operator decision');
     });
 
-    it('blocks a retained preflight which omitted legacy task requirements', () => {
+    it('recovers a retained preflight which omitted legacy task requirements after task entry', () => {
         const repoRoot = makeTempRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.',
             'Reviews: api; Required reviews: code.'));
         writePreflight(repoRoot, TASK_ID, { code: true, api: false }, { seedPostPreflight: false });
+        // Native startup must happen before refreshing an incomplete retained classification.
+        const startup = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(startup.status, 'READY');
+        assert.equal(startup.next_gate, 'enter-task-mode');
+        assert.equal(startup.commands.length, 1);
+        assert.match(startup.commands[0].command, /gate enter-task-mode/u);
+        seedStartedTask(repoRoot, TASK_ID);
+
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(result.next_gate, 'task-metadata-validation');
+        assert.equal(result.status, 'READY');
+        assert.equal(result.next_gate, 'classify-change');
         assert.match(result.reason, /preflight omits currently declared required reviews: api/u);
         assert.match(result.reason, /native recovery/u);
         assert.doesNotMatch(result.reason, /Correct the task notes/u);
+        assert.equal(result.commands.length, 1);
+        assert.match(result.commands[0].command, /gate classify-change/u);
+        // The native refresh/progress assertion lives in gates-task-required-reviews.test.ts;
+        // this minimal routing fixture has no compiled dependency graph or frozen profile policy.
+        assert.match(fs.readFileSync(taskPath, 'utf8'), /Reviews: api; Required reviews: code\./u);
     });
 
     it('uses task profile depth for fresh task-mode command defaults', () => {
@@ -762,16 +843,16 @@ describe('gates/next-step startup routing', () => {
             user_profiles: {}
         });
 
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+        const result = withProviderEnv({}, () => (
             resolveNextStep({ taskId: TASK_ID, repoRoot })
         ));
 
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.ok(result.commands[0].command.includes('--requested-depth "3"'));
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'));
     });
 
-    it('prefers GitHub Copilot runtime markers over a Claude source-of-truth default', () => {
+    it('requires self-identification despite environment markers and saved setup preferences', () => {
         const repoRoot = makeTempRepo();
         writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
             SourceOfTruth: 'Claude'
@@ -781,9 +862,9 @@ describe('gates/next-step startup routing', () => {
             resolveNextStep({ taskId: TASK_ID, repoRoot })
         ));
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "GitHubCopilot"'));
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'));
         assert.equal(result.commands[0].command.includes('--provider "Claude"'), false);
     });
 
@@ -793,7 +874,7 @@ describe('gates/next-step startup routing', () => {
         fs.mkdirSync(path.dirname(workingPlanPath), { recursive: true });
         fs.writeFileSync(workingPlanPath, '# Executor working plan\n\n- Optional guidance only.\n', 'utf8');
 
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+        const result = withProviderEnv({}, () => (
             resolveNextStep({ taskId: TASK_ID, repoRoot })
         ));
 
@@ -826,11 +907,11 @@ describe('gates/next-step startup routing', () => {
             ''
         ].join('\n'), 'utf8');
 
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+        const result = withProviderEnv({}, () => (
             resolveNextStep({ taskId, repoRoot })
         ));
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.ok(result.commands[0].command.includes('--task-summary "Implement AI ambiguity handling and manual fallback"'));
         assert.ok(!result.commands[0].command.includes('--task-summary "T-036"'));
@@ -844,6 +925,21 @@ describe('gates/next-step startup routing', () => {
 
         assert.equal(result.next_gate, 'load-rule-pack');
         assert.ok(result.commands[0].command.includes('--stage "TASK_ENTRY"'));
+    });
+
+    it('refuses a task-mode entry without runtime identity and names the operator reset', () => {
+        const repoRoot = makeTempRepo();
+        seedTaskModeOnly(repoRoot, TASK_ID);
+        const artifactPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+        delete artifact.canonical_source_of_truth;
+        writeJson(artifactPath, artifact);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'startup-evidence-recovery');
+        assert.match(result.reason, /older Garda version.*garda gate task-reset/u);
+        assert.match(result.commands[0].command, /gate task-reset .*--dry-run/u);
     });
 
     it('uses compact TASK_ENTRY rules for depth 1 task-mode cycles', () => {
@@ -1222,12 +1318,32 @@ describe('gates/next-step startup routing', () => {
             const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
             assert.equal(result.next_gate, 'classify-change', result.reason);
-            assert.equal(gitCommands.filter((args) => args.includes('status')).length, 2, 'one shared observation plus the required A1 final freshness read');
-            assert.equal(gitCommands.filter((args) => args.includes('config')).length, 2, 'one shared observation plus the required A1 final freshness read');
-            assert.equal(gitCommands.filter((args) => args.includes('--numstat')).length, 2, 'one shared observation plus the required A1 final freshness read');
+            assert.equal(gitCommands.filter((args) => args.includes('status')).length, 2, 'one shared observation plus the required final freshness read');
+            assert.equal(gitCommands.filter((args) => args.includes('config')).length, 2, 'one shared observation plus the required final freshness read');
+            assert.equal(gitCommands.filter((args) => args.includes('--numstat')).length, 2, 'one shared observation plus the required final freshness read');
         } finally {
             childProcessModule.spawnSync = originalSpawnSync;
             childProcessModule.execFileSync = originalExecFileSync;
+        }
+    });
+
+    it('lets advance run early startup diagnostics with an old preflight on an active task', () => {
+        const repoRoot = makeTempRepo();
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(queuePath, fs.readFileSync(queuePath, 'utf8')
+            .replace(`| ${TASK_ID} | TODO |`, `| ${TASK_ID} | IN_PROGRESS |`));
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', { restarted: true });
+        seedRulePack(repoRoot, TASK_ID, 'TASK_ENTRY');
+
+        for (const gate of ['handshake-diagnostics', 'shell-smoke-preflight']) {
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(result.next_gate, gate, result.reason);
+            assert.deepEqual(readNextStepCommandExecution(result.commands[0])?.operation,
+                { operation_id: gate, arguments: { task_id: TASK_ID } });
+            assert.equal(selectTaskCompositeAction(result, 'advance', null).kind, 'execute');
+            if (gate === 'handshake-diagnostics') seedHandshake(repoRoot, TASK_ID);
         }
     });
 
@@ -1258,6 +1374,40 @@ describe('gates/next-step startup routing', () => {
         assert.equal(stalePreflight.next_gate, 'classify-change', stalePreflight.reason);
         assert.match(stalePreflight.reason, /Preflight evidence is older than the latest TASK_MODE_ENTERED/);
         assert.ok(stalePreflight.commands[0].command.includes('--changed-file "src/app.ts"'));
+    });
+
+    it('drops an over-limit strict preflight superseded by PREFLIGHT_FAILED while the card cap still asks for the decision', () => {
+        const repoRoot = makeTempRepo();
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${TASK_ID} | IN_PROGRESS | P1 | shop | Show the order total | gpt-5.4 | 2026-06-17 | strict | Card: docs/order-total.md. |`,
+            ''
+        ].join('\n'), 'utf8');
+        fs.mkdirSync(path.join(repoRoot, 'docs'));
+        fs.writeFileSync(path.join(repoRoot, 'docs/order-total.md'), 'Scope: maximum two files (hard cap).\n', 'utf8');
+        assert.equal(readStrictDecompositionTaskPlan(repoRoot, TASK_ID).hard_file_cap, 2);
+        seedStartedTask(repoRoot, TASK_ID);
+        fs.writeFileSync(path.join(repoRoot, 'src/order.ts'), 'export const order = 1;\n', 'utf8');
+        const extraFile = 'src/extra.ts';
+        fs.writeFileSync(path.join(repoRoot, extraFile), 'export const extra = 1;\n', 'utf8');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, {
+            changedFiles: ['src/app.ts', 'src/order.ts', extraFile]
+        });
+        const overLimit = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(overLimit.next_gate, 'record-strict-decomposition-decision', overLimit.reason);
+        assert.match(overLimit.reason, /changed_files_count=3/u);
+
+        appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL');
+        fs.unlinkSync(path.join(repoRoot, extraFile));
+
+        // The superseded preflight no longer counts; the linked card's file cap alone asks for the decision.
+        const retry = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(retry.next_gate, 'record-strict-decomposition-decision', retry.reason);
+        assert.doesNotMatch(retry.reason, /changed_files_count=3/u);
+        assert.match(retry.reason, /Risk signals: "task_plan:file-cap=2"/u);
     });
 
     it('keeps stale preflight refresh scoped to planned files when dirty baseline contains older task files', () => {
@@ -1336,11 +1486,25 @@ describe('gates/next-step startup routing', () => {
         assert.match(missingShellSmoke.reason, /latest HANDSHAKE_DIAGNOSTICS_RECORDED event/);
     });
 
-    it('ignores late TASK_ENTRY after review phase when the pre-review startup cycle is coherent', () => {
+    it('keeps startup current when a second review starts after a rule reload during the first', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflight = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true });
+        seedCompilePass(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'code' });
+        seedRulePack(repoRoot, TASK_ID, 'TASK_ENTRY');
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflight);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'security' });
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'build-review-context', result.reason);
+    });
+
+    it('resumes a coherent review after loading POST_PREFLIGHT into the late TASK_ENTRY artifact', () => {
         const repoRoot = makeTempRepo();
         const reviewerIdentity = 'agent:code-reviewer';
         seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, { seedPostPreflight: true });
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, { seedPostPreflight: true });
         seedCompilePass(repoRoot, TASK_ID);
         writeReviewContextOnly(repoRoot, TASK_ID, 'code', reviewerIdentity);
         appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', {
@@ -1351,6 +1515,7 @@ describe('gates/next-step startup routing', () => {
             repoRoot,
             taskId: TASK_ID,
             stage: 'TASK_ENTRY',
+            artifactPath: lateRulePackPath,
             taskModePath: path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`),
             loadedRuleFiles: [
                 '00-core.md',
@@ -1362,11 +1527,18 @@ describe('gates/next-step startup routing', () => {
         }));
         appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
             stage: 'TASK_ENTRY',
+            stage_sha256: readRulePackStageSha256(lateRulePackPath, 'TASK_ENTRY'),
             artifact_path: normalizeForTimeline(lateRulePackPath)
         });
 
-        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        // The earlier diagnostics still count. Both rule stages must now be recorded in the late TASK_ENTRY artifact.
+        const reload = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(reload.next_gate, 'load-rule-pack');
+        assert.match(reload.commands[0].command, /gate load-rule-pack .*--stage "POST_PREFLIGHT"/u);
+        assert.ok(reload.commands[0].command.includes(`--artifact-path "${normalizeForTimeline(path.relative(repoRoot, lateRulePackPath))}"`));
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath, '', lateRulePackPath);
 
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.equal(result.next_gate, 'record-review-routing');
         assert.ok(result.commands[0].command.includes('gate record-review-routing'));
         assert.ok(!result.commands[0].command.includes('handshake-diagnostics'));
@@ -1402,6 +1574,7 @@ describe('gates/next-step startup routing', () => {
         }));
         appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
             stage: 'TASK_ENTRY',
+            stage_sha256: readRulePackStageSha256(lateRulePackPath, 'TASK_ENTRY'),
             artifact_path: normalizeForTimeline(lateRulePackPath)
         });
 
@@ -1439,6 +1612,7 @@ describe('gates/next-step startup routing', () => {
         }));
         appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
             stage: 'TASK_ENTRY',
+            stage_sha256: readRulePackStageSha256(lateRulePackPath, 'TASK_ENTRY'),
             artifact_path: normalizeForTimeline(lateRulePackPath)
         });
 

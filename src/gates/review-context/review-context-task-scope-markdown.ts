@@ -1,4 +1,5 @@
-import { buildReviewerOutputContractMarkdown } from './review-context-artifacts';
+import { buildReviewerOutputContractMarkdown, type ReviewerInstructionArtifacts } from './review-context-artifacts';
+import { formatTaskStubSignal, type TaskStubSignal } from '../../core/task-stub-signals';
 import {
     REVIEW_CONTEXT_DIFF_MAX_CHARS,
     REVIEW_CONTEXT_NON_CODE_PROMPT_DIFF_MAX_CHARS,
@@ -15,7 +16,6 @@ import {
 } from './review-context-manual-validation-evidence';
 import { prioritizePromptDiffForReview } from './review-context-prompt-diff';
 import { type ReviewTreeState } from '../review/review-tree-state';
-import { type ReviewCoverageContract } from '../review/review-coverage-ledger';
 import { normalizePath } from '../shared/helpers';
 import {
     buildFocusedIntermediateValidationEvidenceMarkdown,
@@ -25,9 +25,70 @@ import {
     buildTrustBoundaryAnalysisMarkdown,
     type ReviewContextTrustBoundaryAnalysis
 } from './review-context-trust-boundary-analysis';
-import type { ReviewRemediationReviewContract } from '../review-remediation/review-remediation-review-contract';
 
-export function buildTaskScopeMarkdown(options: {
+export function buildBuildOutputExclusionMarkdown(preflight: Record<string, unknown>): string[] {
+    const count = preflight.build_output_excluded_untracked_count;
+    const files = preflight.build_output_excluded_untracked_files;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 || !Array.isArray(files)) return [];
+    const sample = files.slice(0, 20).filter((file): file is string => typeof file === 'string')
+        .map(file => JSON.stringify(file).replace(/[\\`*_{}[\]()<>!|]/gu, '\\$&'));
+    return [`Excluded as build output: ${count} untracked files (first ${sample.length}: ${sample.join(', ')}).`, ''];
+}
+
+function buildTreeStateMarkdown(treeState: ReviewTreeState | null): string[] {
+    if (!treeState) {
+        return ['- unavailable'];
+    }
+    return [
+        `- Detection source: ${treeState.detection_source}`,
+        `- Use staged snapshot: ${treeState.use_staged}`,
+        `- Include untracked files: ${treeState.include_untracked}`,
+        `- Tree state sha256: ${treeState.tree_state_sha256 || 'unknown'}`,
+        `- Scope sha256: ${treeState.scope_sha256 || 'unknown'}`,
+        `- Stale staged snapshot files: ${treeState.stale_staged_snapshot_files.length > 0 ? treeState.stale_staged_snapshot_files.join(', ') : 'none'}`
+    ];
+}
+
+function buildDiffStatMarkdown(gitDiff: GitDiffSummary): string[] {
+    if (!gitDiff.stat) {
+        return [gitDiff.error ? `Unavailable: ${gitDiff.error}` : 'none'];
+    }
+    const statFence = buildMarkdownFence(gitDiff.stat, 'text');
+    return [statFence.open, gitDiff.stat, statFence.close];
+}
+
+/** The part of the scoped diff that fits this review type's prompt, with a note when anything was left out. */
+function buildScopedDiffMarkdown(gitDiff: GitDiffSummary, reviewType: string): string[] {
+    const promptDiffSourceText = prioritizePromptDiffForReview(reviewType, gitDiff.diff || '');
+    const promptDiffMaxChars = reviewType === 'code' || reviewType === 'api'
+        ? REVIEW_CONTEXT_DIFF_MAX_CHARS
+        : REVIEW_CONTEXT_NON_CODE_PROMPT_DIFF_MAX_CHARS;
+    const promptDiffText = promptDiffSourceText.slice(0, promptDiffMaxChars);
+    if (!promptDiffText) {
+        return [gitDiff.error ? `Unavailable: ${gitDiff.error}` : 'none'];
+    }
+    const promptDiffExcerptTruncated = promptDiffSourceText.length > promptDiffMaxChars;
+    const diffFence = buildMarkdownFence(promptDiffText, 'diff');
+    const lines = [diffFence.open, promptDiffText];
+    if (gitDiff.diff_truncated || promptDiffExcerptTruncated) {
+        lines.push('');
+        if (reviewType === 'code' && !promptDiffExcerptTruncated) {
+            lines.push(`[diff truncated at ${REVIEW_CONTEXT_DIFF_MAX_CHARS} chars from ${gitDiff.diff_char_count} chars]`);
+        } else {
+            const fullBoundedNote = gitDiff.diff_truncated
+                ? ` from ${gitDiff.diff_char_count} chars`
+                : '';
+            const cacheNote = gitDiff.cache_path
+                ? `; full bounded scoped diff cache: ${gitDiff.cache_path}`
+                : '';
+            lines.push(`[diff excerpt truncated at ${promptDiffMaxChars} chars${fullBoundedNote}${cacheNote}]`);
+        }
+    }
+    lines.push(diffFence.close);
+    return lines;
+}
+
+interface TaskScopeMarkdownOptions {
     taskId: string | null;
     reviewType: string;
     depth: number;
@@ -39,6 +100,7 @@ export function buildTaskScopeMarkdown(options: {
     activeTriggers: string[];
     gitDiff: GitDiffSummary;
     treeState: ReviewTreeState | null;
+    stubSignals?: readonly TaskStubSignal[];
     fullSuiteValidation: ReviewContextFullSuiteValidationEvidence | null;
     manualValidation: ReviewContextManualValidationEvidence | null;
     focusedIntermediateValidation: ReviewContextFocusedIntermediateEvidence;
@@ -48,19 +110,12 @@ export function buildTaskScopeMarkdown(options: {
     promptTemplateArtifactPath: string;
     outputTemplateArtifactPath: string;
     evidenceManifestArtifactPath: string;
-    coverageContract: ReviewCoverageContract;
-    reviewExecutionContract: ReviewRemediationReviewContract;
-}): string {
+    instructionArtifacts: Pick<ReviewerInstructionArtifacts,
+        'rolePromptArtifactSha256' | 'promptTemplateArtifactSha256' | 'outputTemplateArtifactSha256'>;
+}
+
+export function buildTaskScopeMarkdown(options: TaskScopeMarkdownOptions): string {
     const lines: string[] = [];
-    const fullDiffText = options.gitDiff.diff || '';
-    const promptDiffSourceText = prioritizePromptDiffForReview(options.reviewType, fullDiffText);
-    const promptDiffMaxChars = options.reviewType === 'code' || options.reviewType === 'api'
-        ? REVIEW_CONTEXT_DIFF_MAX_CHARS
-        : REVIEW_CONTEXT_NON_CODE_PROMPT_DIFF_MAX_CHARS;
-    const promptDiffText = promptDiffSourceText.slice(0, promptDiffMaxChars);
-    const promptDiffExcerptTruncated = promptDiffSourceText.length > promptDiffMaxChars;
-    const diffFence = buildMarkdownFence(promptDiffText, 'diff');
-    const statFence = buildMarkdownFence(options.gitDiff.stat || '', 'text');
     lines.push(`# Review Context: ${options.taskId || '<unknown>'} ${options.reviewType}`);
     lines.push('');
     lines.push('## Task Scope');
@@ -83,50 +138,21 @@ export function buildTaskScopeMarkdown(options: {
         }
     }
     lines.push('');
+    lines.push(...buildBuildOutputExclusionMarkdown(options.preflight));
     lines.push('## Review Tree State');
-    if (options.treeState) {
-        lines.push(`- Detection source: ${options.treeState.detection_source}`);
-        lines.push(`- Use staged snapshot: ${options.treeState.use_staged}`);
-        lines.push(`- Include untracked files: ${options.treeState.include_untracked}`);
-        lines.push(`- Tree state sha256: ${options.treeState.tree_state_sha256 || 'unknown'}`);
-        lines.push(`- Scope sha256: ${options.treeState.scope_sha256 || 'unknown'}`);
-        lines.push(`- Stale staged snapshot files: ${options.treeState.stale_staged_snapshot_files.length > 0 ? options.treeState.stale_staged_snapshot_files.join(', ') : 'none'}`);
-    } else {
-        lines.push('- unavailable');
-    }
+    lines.push(...buildTreeStateMarkdown(options.treeState));
     lines.push('');
     lines.push('## Current Diff Stat');
-    if (options.gitDiff.stat) {
-        lines.push(statFence.open);
-        lines.push(options.gitDiff.stat);
-        lines.push(statFence.close);
-    } else {
-        lines.push(options.gitDiff.error ? `Unavailable: ${options.gitDiff.error}` : 'none');
-    }
+    lines.push(...buildDiffStatMarkdown(options.gitDiff));
     lines.push('');
     lines.push('## Current Scoped Diff');
-    if (promptDiffText) {
-        lines.push(diffFence.open);
-        lines.push(promptDiffText);
-        if (options.gitDiff.diff_truncated || promptDiffExcerptTruncated) {
-            lines.push('');
-            if (options.reviewType === 'code' && !promptDiffExcerptTruncated) {
-                lines.push(`[diff truncated at ${REVIEW_CONTEXT_DIFF_MAX_CHARS} chars from ${options.gitDiff.diff_char_count} chars]`);
-            } else {
-                const fullBoundedNote = options.gitDiff.diff_truncated
-                    ? ` from ${options.gitDiff.diff_char_count} chars`
-                    : '';
-                const cacheNote = options.gitDiff.cache_path
-                    ? `; full bounded scoped diff cache: ${options.gitDiff.cache_path}`
-                    : '';
-                lines.push(`[diff excerpt truncated at ${promptDiffMaxChars} chars${fullBoundedNote}${cacheNote}]`);
-            }
-        }
-        lines.push(diffFence.close);
-    } else {
-        lines.push(options.gitDiff.error ? `Unavailable: ${options.gitDiff.error}` : 'none');
-    }
+    lines.push(...buildScopedDiffMarkdown(options.gitDiff, options.reviewType));
     lines.push('');
+    if (options.stubSignals?.length) {
+        lines.push('## Compile Stub Signals', '',
+            ...options.stubSignals.map(signal => '- ' + formatTaskStubSignal(signal)
+                .replace(/[\\`*_{}[\]()<>!|]/gu, '\\$&')), '');
+    }
     if (options.fullSuiteValidation) {
         lines.push(...buildFullSuiteValidationEvidenceMarkdown(options.fullSuiteValidation));
         lines.push('');
@@ -143,13 +169,13 @@ export function buildTaskScopeMarkdown(options: {
         lines.push('');
     }
     lines.push(...buildReviewerOutputContractMarkdown({
-        reviewType: options.reviewType,
         rolePromptArtifactPath: options.rolePromptArtifactPath,
+        rolePromptArtifactSha256: options.instructionArtifacts.rolePromptArtifactSha256,
         promptTemplateArtifactPath: options.promptTemplateArtifactPath,
+        promptTemplateArtifactSha256: options.instructionArtifacts.promptTemplateArtifactSha256,
         outputTemplateArtifactPath: options.outputTemplateArtifactPath,
-        evidenceManifestArtifactPath: options.evidenceManifestArtifactPath,
-        coverageContract: options.coverageContract,
-        reviewExecutionContract: options.reviewExecutionContract
+        outputTemplateArtifactSha256: options.instructionArtifacts.outputTemplateArtifactSha256,
+        evidenceManifestArtifactPath: options.evidenceManifestArtifactPath
     }));
     lines.push('## Rule Context');
     return lines.join('\n');

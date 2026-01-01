@@ -13,7 +13,10 @@ import {
 } from '../../../../src/gates/next-step/next-step-startup-routing';
 
 test('timeline integrity routing reuses the inspected snapshot without file probes or subprocesses', t => {
-    const eventsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-integrity-route-'));
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-integrity-route-'));
+    const eventsRoot = path.join(repoRoot, 'custom', 'task events');
+    const reviewsRoot = path.join(repoRoot, 'custom', 'reviews');
+    fs.mkdirSync(eventsRoot, { recursive: true });
     const timeline = path.join(eventsRoot, 'T-SNAPSHOT.jsonl');
     fs.writeFileSync(timeline, '{broken\n');
     try {
@@ -28,14 +31,18 @@ test('timeline integrity routing reuses the inspected snapshot without file prob
                     .map(method => t.mock.method(childProcess, method, () => { throw new Error('Unexpected subprocess: ' + method); }))
             ];
             try {
-                const route = readTaskTimelineIntegrityRoute(timeline, 'T-SNAPSHOT', 'garda');
+                const route = readTaskTimelineIntegrityRoute({
+                    repoRoot, eventsRoot, reviewsRoot, taskEventsPath: timeline, taskId: 'T-SNAPSHOT', cliPrefix: 'garda'
+                });
                 assert.ok(route);
                 assert.equal(route.nextGate, 'task-reset');
-                assert.match(route.commands[0].command, /--reopen --dry-run/u);
+                assert.match(route.reason, /repair rebuild-indexes --confirm --target-root "\."/u);
+                assert.equal(route.commands[0].command, 'garda gate task-reset --task-id "T-SNAPSHOT" --reopen --dry-run '
+                    + '--events-root "custom/task events" --reviews-root "custom/reviews" --repo-root "."');
                 for (const mock of mocks) assert.equal(mock.mock.callCount(), 0);
             } finally { for (const mock of mocks) mock.mock.restore(); }
         }));
-    } finally { fs.rmSync(eventsRoot, { recursive: true, force: true }); }
+    } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
 });
 
 function baseOptions(overrides?: Partial<NextStepStartupRouteOptions>): NextStepStartupRouteOptions {
@@ -118,28 +125,28 @@ test('resolveNextStepStartupRoute asks the operator about a changed review polic
         + '--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --repo-root "."';
     const route = resolveNextStepStartupRoute(baseOptions({
         ...refused,
-        profilePolicyAdoption: { reason: refusal, laneChanges: ['code: true -> "auto"'], unadoptableChanges: [], command }
+        profilePolicyAdoption: { reason: refusal, changes: ['code: true -> "auto"'], unadoptableChanges: [], command }
     }));
 
     assert.ok(route);
     assert.equal(route.nextGate, 'enter-task-mode');
     assert.ok(route.reason.startsWith(refusal));
-    assert.match(route.reason, /Review lanes would change: code: true -> "auto"\. [\s\S]*Revert the change[\s\S]*digest/u);
+    assert.match(route.reason, /Proposed review policy changes include code: true -> "auto"\. [\s\S]*Revert the change[\s\S]*digest/u);
     assert.equal(route.commands[0].command, command);
 
-    // A change beyond review lanes offers no adoption command: revert it or reset the task.
+    // Workflow-config changes still offer the reset preview instead of adoption.
     const unadoptable = resolveNextStepStartupRoute(baseOptions({
         ...refused,
-        profilePolicyAdoption: { reason: refusal, laneChanges: [], unadoptableChanges: ['finding_policy', 'review_finding_policy'], command }
+        profilePolicyAdoption: { reason: refusal, changes: [], unadoptableChanges: ['config_hashes.workflow_config'], command }
     }));
     assert.equal(unadoptable?.nextGate, 'enter-task-mode');
-    assert.match(unadoptable?.reason ?? '', /also alters finding_policy, review_finding_policy[\s\S]*reset the task/u);
+    assert.match(unadoptable?.reason ?? '', /also alters config_hashes\.workflow_config[\s\S]*reset the task/u);
     assert.deepEqual(unadoptable?.commands, []);
     // With the reset preview available, the operator handoff names it as its executable command.
     const reset = 'garda gate task-reset --task-id "T-1" --reopen --dry-run --repo-root "."';
     const unadoptableWithReset = resolveNextStepStartupRoute(baseOptions({
         ...refused, taskResetPreviewCommand: reset,
-        profilePolicyAdoption: { reason: refusal, laneChanges: [], unadoptableChanges: ['review_finding_policy'], command }
+        profilePolicyAdoption: { reason: refusal, changes: [], unadoptableChanges: ['config_hashes.workflow_config'], command }
     }));
     assert.equal(unadoptableWithReset?.nextGate, 'enter-task-mode');
     assert.deepEqual(unadoptableWithReset?.commands.map(entry => entry.command), [reset]);
@@ -148,20 +155,63 @@ test('resolveNextStepStartupRoute asks the operator about a changed review polic
     assert.equal(resolveNextStepStartupRoute(baseOptions({ ...refused, profilePolicyAdoption: null }))?.nextGate, 'load-rule-pack');
 });
 
+const UNFINISHED_OVERLAP = { note: () => 'Unfinished tasks in this worktree: T-2.', conflict: true, route: () => ({
+    status: 'BLOCKED' as const, nextGate: 'enter-task-mode', title: 'Continue with T-2 first: both tasks need the same files.',
+    reason: 'T-2 holds src/a.ts', commands: [{ label: 'Continue with T-2', command: 'node bin/garda.js next-step "T-2" --repo-root "."' }]
+}) };
+
 test('startup finishes an authenticated pending review before policy adoption, but never before task-mode recovery', () => {
     const pending = { status: 'BLOCKED' as const, nextGate: 'complete-reviewer-launch', title: 'Finish review',
         reason: 'Frozen context is current', commands: [{ label: 'Finish review', command: 'complete' }] };
-    const adoption = { reason: 'policy changed', laneChanges: ['code: true -> auto'], unadoptableChanges: [], command: 'adopt' };
+    const adoption = { reason: 'policy changed', changes: ['code: true -> auto'], unadoptableChanges: [], command: 'adopt' };
     assert.deepEqual(resolveNextStepStartupRoute(baseOptions({ profilePolicyAdoption: adoption,
         pendingPolicyReview: () => pending })), pending);
     assert.equal(resolveNextStepStartupRoute(baseOptions({ profilePolicyAdoption: adoption,
         pendingPolicyReview: () => null }))?.nextGate, 'enter-task-mode');
     assert.equal(resolveNextStepStartupRoute(baseOptions({ enterTaskModePassed: false,
         profilePolicyAdoption: adoption, pendingPolicyReview: () => pending }))?.nextGate, 'enter-task-mode');
-    assert.equal(resolveNextStepStartupRoute(baseOptions({ unapprovedActiveTaskOwners: ['T-2'],
+    assert.equal(resolveNextStepStartupRoute(baseOptions({ unfinishedTasks: UNFINISHED_OVERLAP,
         profilePolicyAdoption: adoption, pendingPolicyReview: () => pending }))?.nextGate, 'enter-task-mode');
 });
 
 test('resolveNextStepStartupRoute returns null after startup gates are satisfied', () => {
     assert.equal(resolveNextStepStartupRoute(baseOptions()), null);
+});
+
+test('the protected plan is read once and is the one the unfinished-task route builds its commands from', () => {
+    let reads = 0;
+    const plan = { protectedFiles: ['AGENTS.md'], workflowConfigFiles: [], command: 'enter', scopeSource: 'task_plan',
+        buildEntryCommand: () => 'share' };
+    const route = resolveNextStepStartupRoute(baseOptions({
+        enterTaskModePassed: false,
+        freshEntryProtectedPlan: () => { reads += 1; return plan as never; },
+        unfinishedTasks: { ...UNFINISHED_OVERLAP, route: given => ({ ...UNFINISHED_OVERLAP.route(),
+            commands: [{ label: 'Share', command: given!.buildEntryCommand!(['T-2']) }] }) }
+    }));
+    assert.equal(route?.commands[0].command, 'share');
+    assert.equal(reads, 1);
+});
+
+test('beside an unfinished task with separate files only the protected scope still asks the operator', () => {
+    const protectedCommand = 'node bin/garda.js gate enter-task-mode --task-id "T-1"'
+        + ' --planned-changed-file "src/gates/review/example.ts" --orchestrator-work --operator-confirmed "<operator-answer>"';
+    let reads = 0;
+    const plan = { protectedFiles: ['src/gates/review/example.ts'], workflowConfigFiles: [], command: protectedCommand,
+        scopeSource: 'the authenticated review follow-up scope' };
+    const separate = resolveNextStepStartupRoute(baseOptions({ enterTaskModePassed: false,
+        unfinishedTasks: { note: () => 'Unfinished tasks in this worktree: T-2.', conflict: false, route: () => null },
+        freshEntryProtectedPlan: () => { reads += 1; return plan; } }));
+    assert.equal(separate?.nextGate, 'enter-task-mode');
+    assert.equal(separate?.title, 'Enter task mode for protected orchestrator work after operator confirmation.');
+    assert.equal(separate?.commands[0].command, protectedCommand, 'The first entry already declares --orchestrator-work.');
+    assert.match(separate?.reason ?? '', /Unfinished tasks in this worktree: T-2\. The authenticated review follow-up scope includes protected orchestrator files: src\/gates\/review\/example\.ts\./u);
+    assert.equal(reads, 1, 'The protected scope is read once.');
+    assert.equal(resolveNextStepStartupRoute(baseOptions({ enterTaskModePassed: false, unfinishedTasks: UNFINISHED_OVERLAP,
+        freshEntryProtectedPlan: () => plan }))?.title, 'Continue with T-2 first: both tasks need the same files.');
+
+    const guarded = resolveNextStepStartupRoute(baseOptions({ enterTaskModePassed: false, unfinishedTasks: UNFINISHED_OVERLAP,
+        freshEntryProtectedPlan: () => ({ ...plan, command: 'node bin/garda.js doctor --target-root "."',
+            selfGuardGuidance: 'Ask the operator to run Garda maintenance.' }) }));
+    assert.equal(guarded?.nextGate, 'operator-maintenance', 'An installed project reaches operator maintenance before the overlap prompt.');
+    assert.doesNotMatch(guarded?.commands[0].command ?? '', /enter-task-mode/u);
 });

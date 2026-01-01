@@ -416,6 +416,25 @@ describe('buildTaskContentWithExistingQueue', () => {
         assert.ok(!result!.includes('Old generated header.'));
     });
 
+    it('keeps an existing canonical task queue when only table layout would change', () => {
+        const header = [MANAGED_START, '# TASK.md', '', '## Active Queue'];
+        const template = [
+            ...header,
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            MANAGED_END, ''
+        ].join('\n');
+        const existing = [
+            ...header,
+            '| ID    | Status  | Priority | Area | Title   | Owner | Updated    | Profile | Notes   |',
+            '|-------|---------|----------|------|---------|-------|------------|---------|---------|',
+            '| T-014 | 🟩 DONE | P1       | test | Example | me    | 2026-11-26 | default | Keep me |',
+            MANAGED_END, '', '## Operator Notes', 'Keep these too.', ''
+        ].join('\n');
+
+        assert.equal(buildTaskContentWithExistingQueue(template, existing), existing);
+    });
+
     it('reflows preserved Active Queue rows into one IDEA-compatible table', () => {
         const template = [
             MANAGED_START,
@@ -505,6 +524,20 @@ describe('buildCanonicalManagedBlock', () => {
         assert.equal(/\{\{GARDA_CLI\}\}|garda-agent-orchestrator\/bin\/garda\.js/u.test(source), false);
     });
 
+    it('names the bundle CLI, not a global garda, for the task row lookup', () => {
+        const lookup = '`node garda-agent-orchestrator/bin/garda.js task "<task-id>" show`';
+        for (const content of [
+            buildRedirectManagedBlock('GEMINI.md', 'AGENTS.md', []),
+            buildProviderOrchestratorAgentContent('Windsurf', 'AGENTS.md', '.windsurf/agents/orchestrator.md'),
+            buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md'),
+            buildSharedStartTaskWorkflowContent('AGENTS.md')
+        ]) {
+            assert.ok(content.includes(lookup), content.slice(0, 120));
+            assert.equal(content.includes('`garda task '), false);
+        }
+        assert.ok(buildSharedStartTaskWorkflowContent('AGENTS.md', 'source').includes('`node bin/garda.js task "<task-id>" show`'));
+    });
+
     it('replaces neutral template title with canonical file', () => {
         const neutralTemplateContent = `${MANAGED_START}\n# canonical-rule-index.md\nSome content\n${MANAGED_END}`;
         const result = buildCanonicalManagedBlock('AGENTS.md', neutralTemplateContent);
@@ -574,11 +607,11 @@ ${MANAGED_END}`;
 
 describe('buildRedirectManagedBlock', () => {
     it('names exactly one CLI per install mode', () => {
-        const deployed = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', ['.github/agents/orchestrator.md']);
+        const deployed = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', ['.windsurf/agents/orchestrator.md']);
         assert.ok(deployed.includes('`node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...`'));
         assert.ok(deployed.includes('`node garda-agent-orchestrator/bin/garda.js gate build-review-context ...`'));
         assert.equal(/node bin\/garda\.js|self-hosted|source checkout|materialized\/deployed/iu.test(deployed), false);
-        const source = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', ['.github/agents/orchestrator.md'], 'source');
+        const source = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', ['.windsurf/agents/orchestrator.md'], 'source');
         assert.ok(source.includes('`node bin/garda.js gate load-rule-pack ...`'));
         assert.equal(source.includes('node garda-agent-orchestrator/bin/garda.js gate load-rule-pack'), false);
     });
@@ -586,14 +619,14 @@ describe('buildRedirectManagedBlock', () => {
     it('generates redirect with provider bridge lines', () => {
         const result = buildRedirectManagedBlock(
             'AGENTS.md', 'CLAUDE.md',
-            ['.github/agents/orchestrator.md']
+            ['.windsurf/agents/orchestrator.md']
         );
         assert.ok(result!.includes(MANAGED_START));
         assert.ok(result!.includes(MANAGED_END));
         assert.ok(result!.includes('# AGENTS.md'));
         assert.ok(result!.includes('redirect'));
         assert.ok(result!.includes('CLAUDE.md'));
-        assert.ok(result!.includes('GitHub Copilot Agents'));
+        assert.ok(result!.includes('Windsurf Agents'));
         assert.ok(result!.includes('.agents/workflows/start-task.md'));
     });
 
@@ -602,10 +635,10 @@ describe('buildRedirectManagedBlock', () => {
         assert.ok(result!.includes('No provider-specific bridge files'));
     });
 
-    it('includes compact-command protocol reference', () => {
+    it('redirect block refers to the compact command protocol', () => {
         const result = buildRedirectManagedBlock(
             'AGENTS.md', 'CLAUDE.md',
-            ['.github/agents/orchestrator.md']
+            ['.windsurf/agents/orchestrator.md']
         );
         assert.ok(result!.includes('compact command protocol'));
         assert.ok(result!.includes('scan'));
@@ -669,7 +702,7 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result!.includes('ReviewLaunchableBatch'));
         assert.ok(result!.includes('BlockedReviewLanes'));
         assert.ok(result!.includes('`NextReview` remains legacy single-lane compatibility'));
-        assert.ok(result!.includes('full-suite validation blocks `test` review'));
+        assert.ok(result!.includes('task test validation blocks `test` review'));
         assert.ok(result!.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
         assert.ok(result!.includes('a generator, build or compile step followed by a command that consumes its output'));
     });
@@ -688,7 +721,7 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result.includes(REVIEWER_FRESH_CONTEXT_LAUNCH_INSTRUCTION));
         assert.ok(result.includes(REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION));
         assert.ok(result.includes(REVIEWER_CLEANUP_AFTER_RECEIPT_INSTRUCTION));
-        assert.ok(result.includes('Codex (delegation-capable): use the current Codex client\'s declared subagent tool and schema'));
+        assert.ok(result.includes('Use your own subagent tool to launch a fresh reviewer with isolated context'));
         assert.ok(result.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
         assert.ok(result.includes('not ReviewerLaunchArtifactPath control metadata'));
     });
@@ -820,7 +853,7 @@ describe('buildSharedStartTaskWorkflowContent', () => {
         assert.ok(result.includes('this UX marker is not gate evidence'));
     });
 
-    it('includes compact-command protocol reference', () => {
+    it('start-task workflow refers to the compact command protocol', () => {
         const result = buildSharedStartTaskWorkflowContent('AGENTS.md');
         assert.ok(result.includes('compact command protocol'));
         assert.ok(result.includes('40-commands.md'));
@@ -833,7 +866,7 @@ describe('buildSharedStartTaskWorkflowContent', () => {
         assert.ok(result.includes('ReviewLaunchableBatch'));
         assert.ok(result.includes('BlockedReviewLanes'));
         assert.ok(result.includes('failed current reviews take remediation priority'));
-        assert.ok(result.includes('full-suite validation blocks `test` review'));
+        assert.ok(result.includes('task test validation blocks `test` review'));
         assert.ok(result.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
         assert.ok(result.includes('a generator, build or compile step followed by a command that consumes its output'));
     });
@@ -870,8 +903,8 @@ describe('client-declared reviewer launch guidance', () => {
             buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md')
         ];
         assert.ok(surfaces.every(content => content.includes('current client\'s declared tool schema')));
-        assert.ok(surfaces.every(content => content.includes('when collaboration.spawn_agent is exposed, use fork_turns="none"')));
-        assert.ok(surfaces.every(content => content.includes('another isolation parameter only when that tool declares it')));
+        assert.ok(surfaces.every(content => content.includes('without inherited conversation history')));
+        assert.ok(surfaces.every(content => !content.includes('fork_turns=')));
         assert.ok(surfaces.every(content => !content.includes('multi_agent_v1.spawn_agent')));
         assert.ok(surfaces.every(content => !/Codex should use[^.]*fork_context=false/.test(content)));
         assert.ok(surfaces.every(content => content.includes('exact generated CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath')));
@@ -906,7 +939,7 @@ describe('buildGitHubSkillBridgeAgentContent', () => {
         assert.ok(result.includes(REVIEWER_CLEANUP_AFTER_RECEIPT_INSTRUCTION));
     });
 
-    it('includes compact-command protocol reference', () => {
+    it('GitHub skill bridge refers to the compact command protocol', () => {
         const result = buildGitHubSkillBridgeAgentContent(
             'Code Review Bridge', 'CLAUDE.md',
             'garda-agent-orchestrator/live/skills/code-review/SKILL.md',
@@ -942,7 +975,7 @@ describe('buildQwenSettingsContent', () => {
         assert.equal(result!.needsUpdate, false);
     });
 
-    it('handles invalid JSON gracefully', () => {
+    it('replaces invalid JSON in Qwen settings', () => {
         const result = buildQwenSettingsContent('not json', ['TASK.md']);
         assert.equal(result!.parseMode, 'invalid-json');
         assert.equal(result!.needsUpdate, true);
@@ -951,11 +984,18 @@ describe('buildQwenSettingsContent', () => {
 
 describe('buildClaudeLocalSettingsContent', () => {
     it('adds orchestrator allow entries when enabled', () => {
-        const result = buildClaudeLocalSettingsContent(null, true);
+        const existing = JSON.stringify({ permissions: { allow: ['Bash(git status:*)'] } });
+        const result = buildClaudeLocalSettingsContent(existing, true);
         assert.equal(result!.needsUpdate, true);
         const parsed = JSON.parse(result.content);
-        assert.ok(parsed.permissions.allow.length > 0);
-        assert.ok(parsed.permissions.allow.some((e: string) => e.includes('bin/garda.js')));
+        assert.deepEqual(parsed.permissions.allow, [
+            'Bash(git status:*)',
+            'Bash(node garda-agent-orchestrator/bin/garda.js *)',
+            'Bash(npx garda-agent-orchestrator *)',
+            'Bash(git diff *)',
+            'Bash(git log *)',
+            'Bash(grep -n *)'
+        ]);
     });
 
     it('does not add entries when disabled', () => {
@@ -1007,9 +1047,11 @@ describe('buildGitignoreEntries', () => {
         assert.ok(!entries.includes('.antigravity/rules.md'));
     });
 
-    it('adds .claude/ when claude access enabled', () => {
+    it('ignores only the local Claude settings when Claude access is enabled', () => {
         const entries = buildGitignoreEntries(['CLAUDE.md'], [], true);
-        assert.ok(entries.includes('.claude/'));
+        assert.ok(entries.includes('.claude/settings.local.json'));
+        assert.ok(!entries.includes('.claude/'));
+        assert.ok(!entries.includes('.claude/settings.json'));
     });
 
     it('includes provider gitignore entries', () => {
@@ -1064,6 +1106,24 @@ describe('managed gitignore block sync', () => {
         assert.ok(result.changed);
         assert.equal((result.content.match(/# garda-agent-orchestrator managed ignores/g) || []).length, 1);
         assert.ok(result.content.includes('node_modules/'));
+    });
+
+    it('replaces the legacy managed Claude directory ignore with the local settings ignore', () => {
+        const content = '# garda-agent-orchestrator managed ignores\n.claude/\nAGENTS.md\n\ncoverage/\n';
+        const result = syncManagedGitignoreBlockInContent(content, ['.claude/settings.local.json', 'AGENTS.md'], true);
+        assert.equal(result.content, content.replace('.claude/', '.claude/settings.local.json'));
+    });
+
+    it('keeps out-of-order Claude ignores after the block as user lines and drops sorted ones when access is off', () => {
+        for (const userLine of ['.claude/settings.local.json', '.claude/']) {
+            const content = ['# garda-agent-orchestrator managed ignores', '.claude/settings.local.json',
+                'TASK.md', 'garda-agent-orchestrator/', userLine, ''].join('\n');
+            const result = syncManagedGitignoreBlockInContent(content, ['TASK.md', 'garda-agent-orchestrator/'], false);
+            assert.equal(result.content, ['# garda-agent-orchestrator managed ignores', 'TASK.md',
+                'garda-agent-orchestrator/', userLine, ''].join('\n'), userLine);
+            assert.deepEqual(syncManagedGitignoreBlockInContent(result.content,
+                ['TASK.md', 'garda-agent-orchestrator/'], false).changed, false, userLine);
+        }
     });
 
     it('preserves a root-anchored control path without adding its bare variant', () => {
@@ -1219,7 +1279,7 @@ describe('buildVscodeSettingsContent', () => {
         assert.equal(result.parseMode, 'merge-existing');
     });
 
-    it('handles invalid JSON gracefully', () => {
+    it('replaces invalid JSON in VS Code settings', () => {
         const result = buildVscodeSettingsContent('not valid json');
         assert.equal(result.needsUpdate, true);
         assert.equal(result.parseMode, 'invalid-json');
@@ -1309,7 +1369,7 @@ describe('stripJsoncComments', () => {
     });
 });
 
-describe('G1 provider bridge staging guidance', () => {
+describe('provider bridge staging guidance', () => {
     it('never grants a bundle staging exception in installed provider bridges', () => {
         const bridges = ['.github/agents/orchestrator.md', '.windsurf/agents/orchestrator.md', '.junie/agents/orchestrator.md',
             '.antigravity/agents/orchestrator.md'].map(bridgePath => buildProviderOrchestratorAgentContent('Provider', 'CLAUDE.md', bridgePath));

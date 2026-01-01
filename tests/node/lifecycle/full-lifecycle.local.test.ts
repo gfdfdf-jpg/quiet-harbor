@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -9,6 +10,7 @@ import {
     MANAGED_START,
     MANAGED_END
 } from '../../../src/materialization/content-builders';
+import { readInitAnswersArtifact } from '../../../src/cli/commands/cli-parsing';
 import { runAgentInit } from '../../../src/lifecycle/agent-init';
 import { runReinit } from '../../../src/materialization/reinit';
 import { runUpdate } from '../../../src/lifecycle/update';
@@ -108,6 +110,8 @@ function listChildDirectories(parentDir: string) {
 }
 
 function seedLegacyWorkspace(workspaceRoot: string) {
+    // A real repository: the installed-bundle guard queries Git and refuses a fake .git directory.
+    execFileSync('git', ['init', '-q', workspaceRoot]);
     const legacyFiles = new Map([
         ['AGENTS.md', '# User AGENTS\n\nLegacy user instructions.\n'],
         ['TASK.md', '# User Tasks\n\n- Keep this original task list.\n'],
@@ -142,10 +146,7 @@ async function runInteractiveSetup(repoRoot: string, workspaceRoot: string, answ
     const output: string[] = [];
     const selectValues = [
         answers.assistantBrevity,
-        answers.sourceOfTruth,
-        answers.enforceNoAutoCommit ? 'true' : 'false',
-        answers.claudeOrchestratorFullAccess ? 'true' : 'false',
-        answers.tokenEconomyEnabled ? 'true' : 'false'
+        answers.enforceNoAutoCommit ? 'true' : 'false'
     ];
     let selectIndex = 0;
     const packageJson = readJson(path.join(repoRoot, 'package.json'));
@@ -171,7 +172,11 @@ async function runInteractiveSetup(repoRoot: string, workspaceRoot: string, answ
     try {
         const { handleSetup } = require(setupPath);
         await handleSetup(
-            ['--target-root', workspaceRoot, '--skip-verify', '--skip-manifest-validation'],
+            [
+                '--target-root', workspaceRoot, '--skip-verify', '--skip-manifest-validation',
+                '--claude-full-access', String(answers.claudeOrchestratorFullAccess),
+                '--token-economy-enabled', String(answers.tokenEconomyEnabled)
+            ],
             packageJson,
             repoRoot
         );
@@ -223,21 +228,18 @@ describe('full local lifecycle', () => {
             assert.deepEqual(promptTrace, [
                 'Set communication language',
                 'Set default response brevity',
-                'Set primary source-of-truth entrypoint',
-                'Set no-auto-commit guard mode',
-                'Allow Claude Code to run Garda, git diff/log and grep without asking each time (skip if you do not use Claude Code)',
-                'Set default token economy mode'
+                'Set no-auto-commit guard mode'
             ]);
 
             const persistedAnswers = readJson(initAnswersPath);
             assert.equal(persistedAnswers.AssistantLanguage, 'Russian');
             assert.equal(persistedAnswers.AssistantBrevity, 'detailed');
-            assert.equal(persistedAnswers.SourceOfTruth, 'Codex');
+            assert.equal(persistedAnswers.SourceOfTruth, undefined);
             assert.equal(persistedAnswers.EnforceNoAutoCommit, 'true');
             assert.equal(persistedAnswers.ClaudeOrchestratorFullAccess, 'true');
             assert.equal(persistedAnswers.TokenEconomyEnabled, 'false');
             assert.equal(persistedAnswers.CollectedVia, 'CLI_INTERACTIVE');
-            assert.equal(persistedAnswers.ActiveAgentFiles, 'AGENTS.md');
+            assert.equal(persistedAnswers.ActiveAgentFiles, undefined);
 
             assert.ok(fs.existsSync(bundleRoot));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live', 'version.json')));
@@ -363,6 +365,17 @@ describe('full local lifecycle', () => {
             const updateMarker = 'UPDATED_FROM_LOCAL_LIFECYCLE_TEST';
             injectBundleUpdate(bundleRoot, updateMarker, '1.0.9');
 
+            const oldEntry = path.join(workspaceRoot, 'CLAUDE.md');
+            fs.appendFileSync(oldEntry, '\nKeep this project note.\n');
+            const savedBytes = [oldEntry, initAnswersPath, path.join(workspaceRoot, 'AGENTS.md')].map(file => ({
+                file, content: fs.readFileSync(file)
+            }));
+            assert.throws(() => runUpdate({
+                targetRoot: workspaceRoot, bundleRoot,
+                initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
+                verifyRunner: () => { throw new Error('forced migration rollback'); }
+            }), /forced migration rollback/);
+            for (const { file, content } of savedBytes) assert.deepEqual(fs.readFileSync(file), content);
             const updateResult = runUpdate({
                 targetRoot: workspaceRoot,
                 bundleRoot,
@@ -370,6 +383,7 @@ describe('full local lifecycle', () => {
                 skipVerify: false,
                 skipManifestValidation: false,
                 verifyRunner: function (opts) {
+                    fs.writeFileSync(initAnswersPath, JSON.stringify({ ...readJson(initAnswersPath), extraSetting: 'retained' }));
                     const vr = runVerify(opts);
                     if (!vr.passed) {
                         throw new Error('Verify failed during update: ' + vr.totalViolationCount + ' violation(s)');
@@ -384,6 +398,16 @@ describe('full local lifecycle', () => {
             });
 
             assert.equal(updateResult.installStatus, 'PASS');
+            const migrated = readJson(initAnswersPath);
+            for (const key of ['ActiveAgentFiles', 'SourceOfTruth', 'ProviderMinimalism']) {
+                assert.equal(key in migrated, false);
+            }
+            assert.equal(migrated.extraSetting, 'retained');
+            const cliAnswers = readInitAnswersArtifact(workspaceRoot, initAnswersPath, bundleRoot, 'verify');
+            assert.equal(cliAnswers.sourceOfTruth, 'Codex');
+            assert.equal(migrated.ClaudeOrchestratorFullAccess, reinitAnswers.ClaudeOrchestratorFullAccess);
+            assert.equal(fs.readFileSync(oldEntry, 'utf8').trim(), 'Keep this project note.');
+            assert.equal(getStatusSnapshot(workspaceRoot, 'garda-agent-orchestrator/runtime/init-answers.json').canonicalEntrypoint, 'AGENTS.md');
             assert.equal(updateResult.rollbackStatus, 'NOT_TRIGGERED');
             assert.ok(fs.existsSync(path.join(workspaceRoot, updateResult.updateReportPath)));
             assert.ok(fs.readFileSync(path.join(workspaceRoot, 'AGENTS.md'), 'utf8').includes(updateMarker));

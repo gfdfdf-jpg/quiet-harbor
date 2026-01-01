@@ -23,7 +23,7 @@ const EXECUTION_CONTRACT = buildReviewRemediationReviewContract({
 
 function createMavenFixture(context: TestContext, project = PROJECT, native = false): { repoRoot: string; target: string; pom: string } {
     const temporaryParent = fs.realpathSync(os.tmpdir());
-    const repoRoot = native ? createTempRepo(context) : fs.mkdtempSync(path.join(temporaryParent, 'garda-t177-'));
+    const repoRoot = native ? createTempRepo(context) : fs.mkdtempSync(path.join(temporaryParent, 'garda-focused-maven-'));
     if (!native) context.after(() => {
         assert.equal(path.dirname(repoRoot), temporaryParent);
         fs.rmSync(repoRoot, { recursive: true, force: true });

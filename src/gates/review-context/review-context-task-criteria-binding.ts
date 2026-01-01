@@ -10,45 +10,39 @@ import { readReviewTaskCard } from './review-context-task-card';
 import { listTaskOperatorDecisionLines } from './review-context-task-decisions';
 import { taskCriteriaNotes } from './review-context-workflow-notes';
 import { readReviewValidationBytes } from './review-validation-invocation';
+import { getTaskModeEvidence } from '../task-mode/task-mode';
+import { isPathRealpathInsideRoot, normalizePath } from '../shared/helpers';
+import { normalizeTaskCriteriaText, taskIntentSha256, readOperatorTaskIntent } from './review-context-task-intent';
+export { normalizeTaskCriteriaText, taskIntentSha256 } from './review-context-task-intent';
+import { assessTrustBoundaryAnalysisApplicability } from '../../core/trust-boundary-analysis';
+import {
+    digestTaskCriteria, isRecord, readTaskCriteriaBinding, TASK_CRITERIA_BINDING_SCHEMA, type TaskCriteriaBinding
+} from './review-context-task-criteria-reader';
+export { readTaskCriteriaBinding, TASK_CRITERIA_BINDING_SCHEMA, type TaskCriteriaBinding } from './review-context-task-criteria-reader';
 
-/**
- * The task criteria a review was judged against: the task's own TASK.md row text (title and notes, every
- * row with the task id), the task intent the preflight was classified with, the whole task-card section the
- * row links (the reviewer is given that section, whatever form its criteria take) and this task's own
- * operator-decision entries in TASK.md. Status, owner, dates, other tasks' rows and decisions are workflow
- * bookkeeping, not criteria. Authenticated follow-up and repair-handoff notes written by Garda are also
- * bookkeeping. Text keeps its case, indentation, line structure and internal whitespace; only line endings
- * and trailing horizontal whitespace are normalized.
+/** Lane policy and explanatory intent cannot invalidate another lane's accepted review.
+ * Operator intent is bound separately; its classification obligations must not enter this scope-only projection.
  */
-export interface TaskCriteriaBinding {
-    schema: typeof TASK_CRITERIA_BINDING_SCHEMA;
-    task_id: string;
-    task_rows: Array<{ title: string; notes: string }>;
-    task_intent: string;
-    /** The linked task-card section: its path and the sha256 of its whitespace-normalized text. */
-    task_card: { path: string; section_sha256: string } | null;
-    /** This task's operator-decision lines, whitespace-normalized, in TASK.md order. */
-    task_operator_decisions: Array<{ text: string; in_section: boolean }>;
-    sha256: string;
+function scopeReviewRequirements(preflight?: Record<string, unknown> | null): TaskCriteriaBinding['scope_review_requirements'] {
+    const triggers = isRecord(preflight?.triggers) ? preflight.triggers : {};
+    const scope = isRecord(preflight?.scope_review_requirements) ? preflight.scope_review_requirements : triggers;
+    const security = scope.security === true || triggers.protected_control_plane_changed === true;
+    return {
+        security,
+        trust_boundary_analysis: assessTrustBoundaryAnalysisApplicability({ ...preflight,
+            triggers: { ...triggers, security, security_intent: false } }).required
+    };
 }
 
-// v2 collapsed meaningful whitespace, so it cannot establish equivalence with a v3 binding.
-export const TASK_CRITERIA_BINDING_SCHEMA = 'garda.task-criteria-binding.v3';
-
-export function normalizeTaskCriteriaText(value: unknown): string {
-    return String(value ?? '').replace(/\r\n?/gu, '\n').replace(/[\t ]+$/gmu, '');
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function digestTaskCriteria(binding: Omit<TaskCriteriaBinding, 'sha256'>): string {
-    return stringSha256(JSON.stringify([
-        binding.schema, binding.task_id, binding.task_rows.map((row) => [row.title, row.notes]), binding.task_intent,
-        binding.task_card ? [binding.task_card.path, binding.task_card.section_sha256] : null,
-        binding.task_operator_decisions.map((entry) => [entry.text, entry.in_section])
-    ]))!;
+function readTaskPlanBinding(repoRoot: string, taskId: string): TaskCriteriaBinding['task_plan'] {
+    const plan = taskId ? getTaskModeEvidence(repoRoot, taskId).plan : null;
+    if (!plan) return null;
+    const planPath = path.resolve(repoRoot, plan.plan_path);
+    if (!isPathRealpathInsideRoot(planPath, repoRoot, { allowMissing: true })) throw new Error('Task plan escapes the repository root.');
+    let contentSha256: string | null = null;
+    try { contentSha256 = stringSha256(normalizeTaskCriteriaText(readReviewValidationBytes(planPath).toString('utf8'))); }
+    catch (error) { if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error; }
+    return { path: normalizePath(path.relative(repoRoot, planPath)), declared_sha256: plan.plan_sha256, content_sha256: contentSha256 };
 }
 
 /** The original classified text is needed when classifying the restart again. */
@@ -58,7 +52,7 @@ function readPreflightTaskIntent(preflight: Record<string, unknown> | null | und
     return String(inputs?.task_intent ?? preflight?.task_intent ?? preflight?.taskIntent ?? '');
 }
 
-/** The normalized classified intent used by the criteria fingerprint. */
+/** The latest classified wording, also used by restart commands and reviewer handoffs. */
 export function resolvePreflightTaskIntent(preflight: Record<string, unknown> | null | undefined): string {
     return normalizeTaskCriteriaText(readPreflightTaskIntent(preflight));
 }
@@ -126,7 +120,7 @@ function readTaskCriteriaSources(repoRoot: string, taskId: string): TaskCriteria
         return cloneFrozenJson({
             task_rows: queueText === null ? [] : readTaskCriteriaRows(repoRoot, queueText, taskId),
             task_card: card ? { path: card.path, section_sha256: stringSha256(normalizeTaskCriteriaText(card.section))! } : null,
-            task_operator_decisions: queueText === null ? [] : listTaskOperatorDecisionLines(queueText.replace(/\r\n?/gu, '\n'), taskId)
+            task_operator_decisions: queueText === null ? [] : listTaskOperatorDecisionLines(repoRoot, queueText.replace(/\r\n?/gu, '\n'), taskId)
                 .map((entry) => ({ text: normalizeTaskCriteriaText(entry.line), in_section: entry.in_section }))
         });
     }).value;
@@ -145,36 +139,21 @@ export function computeTaskCriteriaBinding(options: {
 }): TaskCriteriaBinding {
     const taskId = String(options.taskId || '').trim();
     const sources = readTaskCriteriaSources(options.repoRoot, taskId);
+    const taskIntent = resolvePreflightTaskIntent(options.preflight);
+    const taskPlan = readTaskPlanBinding(options.repoRoot, taskId);
     const unsigned: Omit<TaskCriteriaBinding, 'sha256'> = {
         schema: TASK_CRITERIA_BINDING_SCHEMA,
         task_id: taskId,
         task_rows: sources.task_rows,
-        task_intent: resolvePreflightTaskIntent(options.preflight),
+        task_intent: taskIntent,
+        task_intent_sha256: taskIntentSha256(taskId, taskIntent),
+        operator_task_intent: readOperatorTaskIntent(options.repoRoot, taskId),
+        scope_review_requirements: scopeReviewRequirements(options.preflight),
+        task_plan: taskPlan,
         task_card: sources.task_card,
         task_operator_decisions: sources.task_operator_decisions
     };
     return { ...unsigned, sha256: digestTaskCriteria(unsigned) };
-}
-
-/** A recorded binding whose digest matches its own fields, or null for a missing, older-schema or altered one. */
-export function readTaskCriteriaBinding(value: unknown): TaskCriteriaBinding | null {
-    if (!isRecord(value) || value.schema !== TASK_CRITERIA_BINDING_SCHEMA || typeof value.task_id !== 'string'
-        || typeof value.task_intent !== 'string' || !Array.isArray(value.task_rows)
-        || !Array.isArray(value.task_operator_decisions) || typeof value.sha256 !== 'string') return null;
-    const rows = value.task_rows.map((row) => isRecord(row) && typeof row.title === 'string' && typeof row.notes === 'string'
-        ? { title: row.title, notes: row.notes } : null);
-    const decisions = value.task_operator_decisions.map((entry) => isRecord(entry) && typeof entry.text === 'string'
-        && typeof entry.in_section === 'boolean' ? { text: entry.text, in_section: entry.in_section } : null);
-    const card = value.task_card === null ? null
-        : isRecord(value.task_card) && typeof value.task_card.path === 'string' && typeof value.task_card.section_sha256 === 'string'
-            ? { path: value.task_card.path, section_sha256: value.task_card.section_sha256 } : undefined;
-    if (rows.some((row) => !row) || decisions.some((entry) => !entry) || card === undefined) return null;
-    const unsigned: Omit<TaskCriteriaBinding, 'sha256'> = {
-        schema: TASK_CRITERIA_BINDING_SCHEMA, task_id: value.task_id, task_intent: value.task_intent,
-        task_rows: rows as TaskCriteriaBinding['task_rows'], task_card: card,
-        task_operator_decisions: decisions as TaskCriteriaBinding['task_operator_decisions']
-    };
-    return digestTaskCriteria(unsigned) === value.sha256.toLowerCase() ? { ...unsigned, sha256: value.sha256.toLowerCase() } : null;
 }
 
 /**
@@ -207,8 +186,8 @@ export function getReviewContextTaskCriteriaViolation(options: {
         return `Task criteria for '${options.taskId}' cannot be read: ${error instanceof Error ? error.message : String(error)}`;
     }
     if (!hasTaskCriteriaChanged(options.reviewContext.task_criteria_binding, current)) return null;
-    return `Task criteria changed since this review context was built (the task's TASK.md row, task intent, ` +
-        `linked task-card section or operator decisions): recorded task_criteria_binding.sha256=` +
+    return `Task criteria changed since this review context was built (the task's TASK.md row, attached plan, ` +
+        `linked task-card section, operator decisions, operator-confirmed intent or scope-derived requirements): recorded task_criteria_binding.sha256=` +
         `${readTaskCriteriaBinding(options.reviewContext.task_criteria_binding)?.sha256 || 'missing or invalid'}; ` +
         `current=${current.sha256}. Every review repeats in FULL against the current criteria.`;
 }

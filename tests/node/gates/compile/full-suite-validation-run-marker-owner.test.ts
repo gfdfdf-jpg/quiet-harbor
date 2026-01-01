@@ -187,7 +187,7 @@ test('marker publication and parent replacement never retain marker descriptors 
     const closeMock = mock.method(nativeFs, 'closeSync', (fd: number) => {
         originalClose(fd); held.delete(fd);
     });
-    // A descriptor-lifetime fault injection, not a Windows acceptance claim.
+    // Injects a rename failure while a marker descriptor is open, on every platform. It does not prove Windows behavior.
     const renameMock = mock.method(nativeFs, 'renameSync', (...args: unknown[]) => {
         if ((String(args[1]) === value.file || String(args[0]) === path.dirname(value.file)) && held.size) {
             throw Object.assign(new Error('EPERM: marker descriptor remains open during rename'), { code: 'EPERM' });

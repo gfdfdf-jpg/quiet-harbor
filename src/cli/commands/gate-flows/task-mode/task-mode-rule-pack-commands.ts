@@ -1,0 +1,350 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { EXIT_GATE_FAILURE } from '../../../exit-codes';
+import {
+    appendMandatoryTaskEvent,
+    assertValidTaskId
+} from '../../../../gate-runtime/task-events';
+import {
+    buildRulePackArtifact,
+    getPostPreflightRulePackRebindDecision,
+    resolveRulePackArtifactPath,
+    type RulePackArtifact
+} from '../../../../gates/rule-pack/rule-pack';
+import { getRulePackStageKey } from '../../../../gates/rule-pack/rule-pack-selection';
+import type { RulePackStageArtifact } from '../../../../gates/rule-pack/rule-pack-types';
+import * as gateHelpers from '../../../../gates/shared/helpers';
+import { serializeRedactedJson } from '../../../../core/redaction';
+import { withReviewArtifactJsonWriter } from '../../../../gate-runtime/review-artifacts';
+import {
+    normalizeOptionalPath,
+    resolveDefaultMetricsPath,
+    resolvePathForWrite
+} from '../../../gate-cli/gates-artifacts';
+import {
+    expandValueList,
+    normalizeRulePackStage,
+    parseBooleanOption
+} from '../../../gate-cli/gates-parser';
+import { requireResolvedPath } from '../../shared-command-utils';
+import {
+    appendMetricsIfEnabled,
+    getErrorMessage,
+    resolveOrchestratorRoot
+} from '../compile/gate-flow-helpers';
+import {
+    buildGateCommandPrefix,
+    quotePowerShellCliValue
+} from './task-mode-command-format';
+
+export interface LoadRulePackCommandOptions {
+    repoRoot?: string;
+    taskId?: unknown;
+    stage?: unknown;
+    preflightPath?: string;
+    taskModePath?: string;
+    loadedRuleFiles?: unknown;
+    actor?: unknown;
+    artifactPath?: string;
+    metricsPath?: string;
+    emitMetrics?: unknown;
+    /** Rebinding only: the content hashes the rebind decision checked; any other loaded bytes are never stamped. */
+    expectedLoadedRuleHashes?: Readonly<Record<string, string | null>>;
+}
+
+export interface BindRulePackToPreflightCommandOptions {
+    repoRoot?: string;
+    taskId?: unknown;
+    preflightPath?: string;
+    taskModePath?: string;
+    actor?: unknown;
+    artifactPath?: string;
+    metricsPath?: string;
+    emitMetrics?: unknown;
+}
+
+function buildLoadRulePackPostPreflightRemediationCommand(
+    repoRoot: string,
+    taskId: string,
+    preflightPath: string | null,
+    requiredRuleFiles: string[],
+    taskModePath = '',
+    artifactPath = ''
+): string {
+    const absoluteRepoRoot = path.resolve(repoRoot);
+    const parts: string[] = [
+        `${buildGateCommandPrefix(repoRoot)} gate load-rule-pack`,
+        `--repo-root ${quotePowerShellCliValue(absoluteRepoRoot)}`,
+        `--task-id ${quotePowerShellCliValue(taskId)}`,
+        `--stage ${quotePowerShellCliValue('POST_PREFLIGHT')}`
+    ];
+    if (preflightPath) {
+        const relativePreflightPath = gateHelpers.normalizePath(
+            path.relative(absoluteRepoRoot, path.resolve(absoluteRepoRoot, preflightPath))
+        );
+        parts.push(`--preflight-path ${quotePowerShellCliValue(relativePreflightPath)}`);
+    }
+    const trimmedTaskModePath = String(taskModePath || '').trim();
+    if (trimmedTaskModePath) {
+        parts.push(`--task-mode-path ${quotePowerShellCliValue(trimmedTaskModePath)}`);
+    }
+    const trimmedArtifactPath = String(artifactPath || '').trim();
+    if (trimmedArtifactPath) {
+        parts.push(`--artifact-path ${quotePowerShellCliValue(gateHelpers.normalizePath(path.relative(absoluteRepoRoot, path.resolve(trimmedArtifactPath))))}`);
+    }
+    for (const ruleFile of requiredRuleFiles) {
+        const relativeRuleFile = gateHelpers.normalizePath(
+            path.relative(absoluteRepoRoot, path.resolve(ruleFile))
+        );
+        parts.push(`--loaded-rule-file ${quotePowerShellCliValue(relativeRuleFile)}`);
+    }
+    return parts.join(' ');
+}
+
+function findChangedExpectedRuleFile(loadedRuleFiles: readonly string[], loadedRuleHashes: Readonly<Record<string, string | null>>,
+    expected: Readonly<Record<string, string | null>> | undefined): string | null {
+    if (!expected) return null;
+    const expectedByFile = new Map(Object.entries(expected).map(([file, hash]) => [file.toLowerCase(), hash]));
+    return loadedRuleFiles.find(file => {
+        const hash = loadedRuleHashes[file] ?? null;
+        return !hash || expectedByFile.get(file.toLowerCase()) !== hash;
+    }) ?? null;
+}
+
+function readOptionalArtifactText(artifactPath: string): string | null {
+    try {
+        return fs.readFileSync(artifactPath, 'utf8');
+    } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+        throw error;
+    }
+}
+
+/** Records the mandatory event of the stage, then publishes the artifact, under one artifact-directory lock. */
+function publishRulePackStage(
+    orchestratorRoot: string,
+    artifactPath: string,
+    baseArtifactText: string | null,
+    artifact: RulePackArtifact,
+    stageArtifact: RulePackStageArtifact
+): void {
+    const stage = stageArtifact.stage;
+    const eventType = stageArtifact.status === 'PASSED' ? 'RULE_PACK_LOADED' : 'RULE_PACK_LOAD_FAILED';
+    // The event records the digest of the stage exactly as it is published: the serialized, redacted artifact.
+    const publishedText = serializeRedactedJson(artifact);
+    const publishedArtifact = JSON.parse(publishedText) as typeof artifact;
+    if (serializeRedactedJson(publishedArtifact) !== publishedText) {
+        throw new Error(`load-rule-pack cannot publish '${gateHelpers.normalizePath(artifactPath)}': its redacted form is not stable. Nothing was recorded.`);
+    }
+    const publishedStage = publishedArtifact.stages[getRulePackStageKey(stage)];
+    // One artifact-directory lock covers the append and the publication (the artifact lock before the task-event lock,
+    // as review history publication takes them), so no concurrent load can pair its event with this stage.
+    withReviewArtifactJsonWriter(artifactPath, write => {
+        if (readOptionalArtifactText(artifactPath) !== baseArtifactText) {
+            // Another load published this artifact after it was read here: publishing would drop that load's stage.
+            throw new Error(`load-rule-pack did not record ${stage}: '${gateHelpers.normalizePath(artifactPath)}' changed while it was being built; `
+                + `rerun load-rule-pack --stage ${stage}.`);
+        }
+        try {
+            appendMandatoryTaskEvent(
+                orchestratorRoot,
+                artifact.task_id,
+                eventType,
+                stageArtifact.outcome,
+                stageArtifact.status === 'PASSED'
+                    ? `Rule pack loaded for ${stage}.`
+                    : `Rule pack load failed for ${stage}.`,
+                {
+                    stage,
+                    stage_sha256: gateHelpers.stringSha256(JSON.stringify(publishedStage)),
+                    artifact_path: normalizeOptionalPath(artifactPath),
+                    preflight_path: stageArtifact.preflight_path,
+                    required_rule_files: stageArtifact.required_rule_files,
+                    loaded_rule_files: stageArtifact.loaded_rule_files,
+                    missing_rule_files: stageArtifact.missing_rule_files,
+                    effective_depth: stageArtifact.effective_depth,
+                    required_reviews: stageArtifact.required_reviews,
+                    actor: stageArtifact.actor
+                }
+            );
+        } catch (error: unknown) {
+            // The event comes first: when it cannot be appended nothing was published and the previous artifact stays.
+            throw new Error(
+                `load-rule-pack failed because mandatory lifecycle event '${eventType}' could not be appended. ${getErrorMessage(error)}`
+            );
+        }
+        try {
+            // The artifact is published only after its event: an artifact that fails to publish leaves a recorded stage
+            // digest that no stored stage matches, so every reader of this binding fails closed until rules are loaded again.
+            write(publishedArtifact);
+        } catch (error: unknown) {
+            throw new Error(
+                `load-rule-pack recorded ${eventType} but could not publish '${gateHelpers.normalizePath(artifactPath)}'; `
+                + `rerun load-rule-pack --stage ${stage}. ${getErrorMessage(error)}`
+            );
+        }
+    });
+}
+
+function describeRulePackLoad(
+    artifactPath: string,
+    stageArtifact: RulePackStageArtifact,
+    buildRemediationCommand: () => string
+): { outputLines: string[]; exitCode: number } {
+    const stage = stageArtifact.stage;
+    if (stageArtifact.status !== 'PASSED') {
+        const failureLines: string[] = [
+            'RULE_PACK_LOAD_FAILED',
+            `Stage: ${stage}`,
+            `RulePackArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
+            'Violations:',
+            ...stageArtifact.violations.map(function (item) { return `- ${item}`; })
+        ];
+        if (stage === 'POST_PREFLIGHT' && stageArtifact.missing_rule_files.length > 0) {
+            failureLines.push(
+                'Remediation:',
+                `  ${buildRemediationCommand()}`
+            );
+        }
+        return { outputLines: failureLines, exitCode: EXIT_GATE_FAILURE };
+    }
+
+    return {
+        outputLines: [
+            'RULE_PACK_LOADED',
+            `Stage: ${stage}`,
+            `RulePackArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
+            `RequiredRuleCount: ${stageArtifact.required_rule_count}`,
+            `LoadedRuleCount: ${stageArtifact.loaded_rule_count}`
+        ],
+        exitCode: 0
+    };
+}
+
+export function runLoadRulePackCommand(options: LoadRulePackCommandOptions): { outputLines: string[]; exitCode: number } {
+    const repoRoot = path.resolve(String(options.repoRoot || '.'));
+    const orchestratorRoot = resolveOrchestratorRoot(repoRoot);
+    const taskId = assertValidTaskId(String(options.taskId || '').trim());
+    const stage = normalizeRulePackStage(options.stage);
+    const artifactPath = resolveRulePackArtifactPath(repoRoot, taskId, String(options.artifactPath || ''));
+    const baseArtifactText = readOptionalArtifactText(artifactPath);
+    const artifact = buildRulePackArtifact({
+        repoRoot,
+        taskId,
+        stage,
+        loadedRuleFiles: expandValueList(options.loadedRuleFiles || [], { splitDelimiters: true }),
+        preflightPath: String(options.preflightPath || ''),
+        taskModePath: String(options.taskModePath || ''),
+        actor: String(options.actor || 'orchestrator'),
+        artifactPath
+    });
+    const stageArtifact = artifact.stages[getRulePackStageKey(stage)];
+    if (!stageArtifact) {
+        throw new Error(`Rule-pack artifact did not produce stage '${stage}'.`);
+    }
+    const buildRemediationCommand = (): string => buildLoadRulePackPostPreflightRemediationCommand(
+        repoRoot, taskId, stageArtifact.preflight_path, stageArtifact.required_rule_files, String(options.taskModePath || '')
+    );
+    const changedRuleFile = findChangedExpectedRuleFile(stageArtifact.loaded_rule_files, stageArtifact.loaded_rule_hashes,
+        options.expectedLoadedRuleHashes);
+    if (changedRuleFile) {
+        // A loaded rule file changed after the rebind decision read it: nothing is written, the agent reads it again.
+        return {
+            outputLines: [
+                'RULE_PACK_BIND_FAILED',
+                `Stage: ${stage}`,
+                `RulePackArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
+                `Reason: Loaded rule file '${gateHelpers.normalizePath(changedRuleFile)}' changed during rebinding; read the rule files again.`,
+                'Remediation:',
+                `  ${buildRemediationCommand()}`
+            ],
+            exitCode: EXIT_GATE_FAILURE
+        };
+    }
+
+    const metricsPath = options.metricsPath
+        ? requireResolvedPath(resolvePathForWrite(options.metricsPath, repoRoot), 'MetricsPath')
+        : resolveDefaultMetricsPath(repoRoot);
+    appendMetricsIfEnabled(repoRoot, metricsPath, {
+        timestamp_utc: stageArtifact.timestamp_utc,
+        event_type: 'rule_pack_loaded',
+        status: stageArtifact.status,
+        task_id: taskId,
+        stage,
+        artifact_path: normalizeOptionalPath(artifactPath),
+        preflight_path: stageArtifact.preflight_path,
+        required_rule_count: stageArtifact.required_rule_count,
+        loaded_rule_count: stageArtifact.loaded_rule_count,
+        missing_rule_files: stageArtifact.missing_rule_files,
+        actor: stageArtifact.actor
+    }, parseBooleanOption(options.emitMetrics, true));
+
+    publishRulePackStage(orchestratorRoot, artifactPath, baseArtifactText, artifact, stageArtifact);
+    return describeRulePackLoad(artifactPath, stageArtifact, buildRemediationCommand);
+}
+
+export function runBindRulePackToPreflightCommand(options: BindRulePackToPreflightCommandOptions): { outputLines: string[]; exitCode: number } {
+    const repoRoot = path.resolve(String(options.repoRoot || '.'));
+    const taskId = assertValidTaskId(String(options.taskId || '').trim());
+    const artifactPath = resolveRulePackArtifactPath(repoRoot, taskId, String(options.artifactPath || ''));
+    const preflightPath = String(options.preflightPath || '').trim();
+    if (!preflightPath) {
+        return {
+            outputLines: [
+                'RULE_PACK_BIND_FAILED',
+                'Stage: POST_PREFLIGHT',
+                `RulePackArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
+                'Reason: PreflightPath is required for POST_PREFLIGHT rule-pack rebinding.'
+            ],
+            exitCode: EXIT_GATE_FAILURE
+        };
+    }
+    const decision = getPostPreflightRulePackRebindDecision(repoRoot, taskId, path.resolve(repoRoot, preflightPath), {
+        artifactPath,
+        taskModePath: String(options.taskModePath || '')
+    });
+
+    if (!decision.can_bind) {
+        // A refusal that names the current preflight's rule files carries the reload on the same preflight and rule pack.
+        const customArtifactPath = String(options.artifactPath || '').trim() ? artifactPath : '';
+        return {
+            outputLines: [
+                'RULE_PACK_BIND_FAILED',
+                'Stage: POST_PREFLIGHT',
+                `RulePackArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
+                `Reason: ${decision.reason}`,
+                ...(decision.required_rule_files.length > 0 ? ['Remediation:', `  ${buildLoadRulePackPostPreflightRemediationCommand(
+                    repoRoot, taskId, preflightPath, decision.required_rule_files, String(options.taskModePath || ''), customArtifactPath
+                )}`] : [])
+            ],
+            exitCode: EXIT_GATE_FAILURE
+        };
+    }
+
+    const result = runLoadRulePackCommand({
+        ...options,
+        taskId,
+        stage: 'POST_PREFLIGHT',
+        preflightPath,
+        loadedRuleFiles: decision.loaded_rule_files,
+        actor: String(options.actor || 'orchestrator:rule-pack-rebind'),
+        artifactPath,
+        expectedLoadedRuleHashes: decision.checked_loaded_rule_hashes ?? {}
+    });
+    if (result.exitCode !== 0) {
+        return result;
+    }
+
+    return {
+        outputLines: [
+            'RULE_PACK_BOUND',
+            'Stage: POST_PREFLIGHT',
+            `RulePackArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
+            `RequiredRuleCount: ${decision.required_rule_files.length}`,
+            `ReusedLoadedRuleCount: ${decision.loaded_rule_files.length}`,
+            `PreviousPreflightPath: ${decision.previous_preflight_path || '<none>'}`,
+            `PreviousRulePackSequence: ${decision.previous_rule_pack_sequence ?? '<none>'}`
+        ],
+        exitCode: 0
+    };
+}

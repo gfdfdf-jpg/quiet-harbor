@@ -15,13 +15,18 @@ import {
     normalizeMaxDetailedTasks,
     selectDetailedTaskIds
 } from './task-detail';
-import type { BuildReportDataContractOptions, ReportDataContract } from './types';
+import type { BuildReportDataContractOptions, ReportDataContract, ReportTaskListRow } from './types';
 import { REPORT_DATA_CONTRACT_SCHEMA_VERSION } from './types';
 import { buildWorkflowConfigTab } from './workflow-config-tab';
 import { resolveWorkspaceSnapshotRequest } from '../../gates/workspace/workspace-snapshot-cache';
 import { queryPerformanceQualifiedTaskActivitySummaries } from '../../runtime/sqlite-catalog';
 
-export function buildReportDataContract(options: BuildReportDataContractOptions): ReportDataContract {
+export function buildReportDataContract(options: BuildReportDataContractOptions & { taskListOnly: true }): ReportDataContract<ReportTaskListRow>;
+export function buildReportDataContract(options: BuildReportDataContractOptions): ReportDataContract;
+export function buildReportDataContract(
+    options: BuildReportDataContractOptions & { taskListOnly?: true }
+): ReportDataContract<ReportTaskListRow> {
+    const { taskListOnly } = options;
     const repoRoot = path.resolve(options.repoRoot);
     const eventsRoot = options.eventsRoot
         ? path.resolve(options.eventsRoot)
@@ -35,15 +40,15 @@ export function buildReportDataContract(options: BuildReportDataContractOptions)
         options.workspaceSnapshotRequest
     );
     const queue = readCanonicalActiveQueueRows(repoRoot);
-    const activityQuery = queryPerformanceQualifiedTaskActivitySummaries(repoRoot);
+    const activityQuery = taskListOnly ? null : queryPerformanceQualifiedTaskActivitySummaries(repoRoot);
     const activityByTaskId = new Map(
-        activityQuery.source === 'sqlite'
+        activityQuery?.source === 'sqlite'
             ? activityQuery.value.map((summary) => [summary.taskId, summary] as const)
             : []
     );
     const maxDetailedTasks = normalizeMaxDetailedTasks(options.maxDetailedTasks);
-    const detailedTaskIds = selectDetailedTaskIds(queue.rows, maxDetailedTasks);
-    const tasks = queue.rows.map((row) => ({
+    const detailedTaskIds = taskListOnly ? new Set<string>() : selectDetailedTaskIds(queue.rows, maxDetailedTasks);
+    const tasks = taskListOnly ? [] : queue.rows.map((row) => ({
         ...row,
         activity_summary: (() => {
             const summary = activityByTaskId.get(row.task_id);
@@ -75,7 +80,7 @@ export function buildReportDataContract(options: BuildReportDataContractOptions)
     const qualityGateTab = buildQualityGateTab({
         repoRoot,
         reviewsRoot,
-        eventsRoot,
+        eventsRoot: taskListOnly ? null : eventsRoot,
         workflowConfigTab,
         workspaceSnapshotRequest
     });
@@ -100,7 +105,8 @@ export function buildReportDataContract(options: BuildReportDataContractOptions)
         system_state: buildSystemStateReport({
             repoRoot,
             generatedAtUtc,
-            tasks,
+            tasks: queue.rows,
+            scanTimelines: !taskListOnly,
             workflowTab: workflowConfigTab,
             initTab: initSettingsTab,
             projectMemoryTab
@@ -108,7 +114,11 @@ export function buildReportDataContract(options: BuildReportDataContractOptions)
         tasks_tab: {
             source_path: queue.source_path,
             parser: 'canonical_active_queue_9_columns',
-            rows: tasks
+            rows: taskListOnly
+                ? queue.rows.map(({ task_id, status, status_token, priority, area, title, owner, notes }) => ({
+                    task_id, status, status_token, priority, area, title, owner, notes
+                }))
+                : tasks
         },
         workflow_config_tab: workflowConfigTab,
         quality_gate_tab: qualityGateTab,

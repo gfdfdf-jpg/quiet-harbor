@@ -18,10 +18,11 @@ import {
 import { isTaskTimelineReadSnapshotActive } from '../../../src/gate-runtime/timeline/task-timeline-read-snapshot';
 
 const MULTI_MEGABYTE_FIXTURE_BYTES = 2 * 1024 * 1024;
-const LATENCY_SAMPLE_COUNT = 20;
+// At 40 samples, two isolated scheduler stalls cannot determine the p95.
+const LATENCY_SAMPLE_COUNT = 40;
 const MAX_ACCEPTANCE_SCENARIO_P95_LATENCY_MS = 5_000;
 const MAX_ACCEPTANCE_SCENARIO_P95_MEDIAN_SPREAD_MS = 1_000;
-const SCENARIO_HEAP_GROWTH_SAMPLE_BUDGET_BYTES = 2 * 1024 * 1024;
+const SCENARIO_HEAP_GROWTH_MINIMUM_BUDGET_BYTES = 40 * 1024 * 1024;
 const SCENARIO_HEAP_GROWTH_PAYLOAD_MULTIPLIER = 32;
 const OVERLAPPING_INVOCATION_COUNT = 2;
 // Direct seeding leaves the append index cold; its first reconstruction adds paired path checks.
@@ -514,7 +515,7 @@ function createHeapUsageProbe(): HeapUsageProbe {
 
 function scenarioHeapBudgetBytes(payloadBytes: number, concurrentInvocations: number): number {
     return Math.max(
-        LATENCY_SAMPLE_COUNT * SCENARIO_HEAP_GROWTH_SAMPLE_BUDGET_BYTES,
+        SCENARIO_HEAP_GROWTH_MINIMUM_BUDGET_BYTES,
         payloadBytes * SCENARIO_HEAP_GROWTH_PAYLOAD_MULTIPLIER * concurrentInvocations
     );
 }
@@ -561,6 +562,14 @@ function assertStableScenarioLatency(samplesMs: number[]): { medianMs: number; p
     );
     return { medianMs, p95Ms };
 }
+
+test('latency p95 tolerates isolated stalls and rejects a recurring spread over budget', () => {
+    const samples = Array<number>(LATENCY_SAMPLE_COUNT).fill(100);
+    samples.splice(-2, 2, 2_000, 2_000);
+    assert.deepEqual(assertStableScenarioLatency(samples), { medianMs: 100, p95Ms: 100 });
+    samples[samples.length - 3] = 2_000;
+    assert.throws(() => assertStableScenarioLatency(samples), /p95-to-median spread exceeded/u);
+});
 
 function assertAppendAuthoritySamples(
     samples: Array<{ lstat: number; realpath: number }>,
@@ -833,12 +842,15 @@ function verifyCanonicalSelfWrite(context: TestContext, fixtureSize: 'small' | '
         assert.deepEqual(allocationProbe.fullPayloadAllocationSizes(), generationByteLengths);
         assert.equal(allocationProbe.fullPayloadConcatCount(), 0);
         assert.equal(allocationProbe.fullPayloadStringConversionCount(), generationByteLengths.length);
-        assertAppendAuthoritySamples(appendAuthoritySamples, { lstat: 31, realpath: 30 }, coldIndexChecks);
+        const appendChecks = { lstat: 31, realpath: 30 };
+        assertAppendAuthoritySamples(appendAuthoritySamples, appendChecks, coldIndexChecks);
+        // Snapshot setup and final inspection contribute fixed checks outside the append loop.
+        const snapshotChecks = 24;
         assert.deepEqual(authorityCallMetrics(ioProbe.metrics), {
-            pathLstatCount: (32 * LATENCY_SAMPLE_COUNT) + 4 + INTEGRITY_QUERY_AUTHORITY_CHECKS.lstat + coldIndexChecks.lstat,
+            pathLstatCount: (appendChecks.lstat * LATENCY_SAMPLE_COUNT) + snapshotChecks + INTEGRITY_QUERY_AUTHORITY_CHECKS.lstat + coldIndexChecks.lstat,
             pathStatCount: 2 * LATENCY_SAMPLE_COUNT,
             descriptorStatCount: (5 * LATENCY_SAMPLE_COUNT) + 2,
-            pathRealpathCount: (31 * LATENCY_SAMPLE_COUNT) + 4 + INTEGRITY_QUERY_AUTHORITY_CHECKS.realpath + coldIndexChecks.realpath,
+            pathRealpathCount: (appendChecks.realpath * LATENCY_SAMPLE_COUNT) + snapshotChecks + INTEGRITY_QUERY_AUTHORITY_CHECKS.realpath + coldIndexChecks.realpath,
             pathExistsCount: 0,
             pathAccessCount: 0,
             pathReadlinkCount: 0,

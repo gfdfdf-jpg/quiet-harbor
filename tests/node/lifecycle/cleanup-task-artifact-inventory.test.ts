@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 
-import { runGc, runTaskRuntimePurge } from '../../../src/lifecycle/cleanup';
+import { runGc, runTaskRuntimePurge, runTaskRuntimePurgeWithLock } from '../../../src/lifecycle/cleanup';
 import { processCleanupCandidates } from '../../../src/lifecycle/cleanup/cleanup-removal';
 import { applyStoragePolicy } from '../../../src/lifecycle/cleanup/cleanup-storage-policy';
 import {
@@ -90,6 +90,58 @@ describe('task-owned artifact inventory and purge', () => {
             suffix.endsWith('.json') ? JSON.stringify({ task_id: taskId }) : `# ${taskId} ${suffix}\n`));
     }
 
+    it('erases a closed task through the single-task purge used by the web UI', () => {
+        writeQueue();
+        const rowFile = path.join(root, 'TASK.md');
+        const queueBefore = fs.readFileSync(rowFile, 'utf8');
+        const taskId = SELECTED_TASK;
+        const owned = [
+            `reviews/${taskId}-code-review-context.json`,
+            `reviews/${taskId}-code.md`,
+            `reviews/${taskId}-code-receipt.json`,
+            `reviews/${taskId}-compile-gate.json`,
+            `reviews/${taskId}-completion-gate.json`,
+            `reviews/${taskId}-final-closeout.json`,
+            `reviews/${taskId}-final-user-report.md`,
+            `reviews/${taskId}-full-suite-output.log`,
+            `reviews/${taskId}-full-suite-output-92b80d2b-9211-477f-b364-e9df088bf4a1.log`,
+            `reviews/${taskId}-full-suite-validation.json.snapshots/${'a'.repeat(64)}.json`,
+            `reviews/${taskId}-full-suite-reports/attempt/report.json`,
+            `reviews/project-validation/${taskId}/attempt/output.log`,
+            `task-ledger/${taskId}.json`,
+            `tmp/reviews/${taskId}/code/output.log`,
+            `manual-validation/${taskId}/evidence.log`,
+            `plans/${taskId}.md`
+        ];
+        for (const file of owned) {
+            writeFile(runtime, file, JSON.stringify({ task_id: taskId }));
+        }
+        writeFile(runtime, 'metrics/full-suite-validation-latest.json', JSON.stringify({ task_id: taskId }));
+        const survivorMetric = JSON.stringify({ task_id: CHILD_TASK, event_type: 'COMPILE_GATE_PASSED' }) + '\n';
+        const metrics = writeFile(runtime, 'metrics.jsonl',
+            JSON.stringify({ task_id: taskId, event_type: 'COMPILE_GATE_PASSED' }) + '\n' + survivorMetric);
+        appendTaskEvent(bundle, taskId, 'COMPLETION_GATE_PASSED', 'PASS', 'Task completed.', {}, { actor: 'gate' });
+        appendTaskEvent(bundle, CHILD_TASK, 'COMPLETION_GATE_PASSED', 'PASS', 'Other task completed.', {}, { actor: 'gate' });
+        writeFile(runtime, `task-events/${taskId}.cadence-head.json`, JSON.stringify({ task_id: taskId }));
+        const survivor = writeFile(runtime, `reviews/${CHILD_TASK}-final-user-report.md`, CHILD_TASK);
+        for (const id of [taskId, CHILD_TASK]) {
+            writeTimelineSummary(path.join(runtime, 'task-events'), id, { completenessStatus: 'PASS' });
+        }
+
+        const result = runTaskRuntimePurgeWithLock({ targetRoot: root, bundleRoot: bundle, taskId, confirm: true });
+
+        assert.equal(result.result, 'SUCCESS', JSON.stringify(result.errors));
+        assert.equal(fs.readFileSync(rowFile, 'utf8'), queueBefore);
+        assert.equal(fs.readFileSync(survivor, 'utf8'), CHILD_TASK);
+        assert.equal(fs.readFileSync(metrics, 'utf8'), survivorMetric);
+        const referencesTask = (value: string): boolean => value.replaceAll(CHILD_TASK, '').includes(taskId);
+        const remaining = fs.readdirSync(runtime, { recursive: true, withFileTypes: true })
+            .map(entry => path.join(entry.parentPath, entry.name))
+            .filter(file => referencesTask(path.relative(runtime, file))
+                || fs.statSync(file).isFile() && referencesTask(fs.readFileSync(file, 'utf8')));
+        assert.deepEqual(remaining, []);
+    });
+
     it('indexes historical artifacts under the exact nested task rather than its parent', () => {
         seedReviewArtifacts(SELECTED_TASK);
         seedReviewArtifacts(CHILD_TASK);
@@ -110,7 +162,7 @@ describe('task-owned artifact inventory and purge', () => {
                 '| T-GC-ART | DONE | P1 | test | Healthy filename owner | test | 2026-10-02 | strict | |',
                 ''
             ].join('\n'));
-            seedHealthyDoneTaskArtifacts({ bundleRoot: bundle, taskId: 'T-GC-ART', ageDays: 45 });
+            const { reviewPaths } = seedHealthyDoneTaskArtifacts({ bundleRoot: bundle, taskId: 'T-GC-ART', ageDays: 45 });
             const ambiguous = [
                 writeFile(runtime, 'reviews/T-GC-ART-task-plan.json', JSON.stringify({ task_id: 'T-OTHER' })),
                 writeFile(runtime, 'reviews/T-GC-ART-quality-checklist.json', '{invalid-json'),
@@ -146,7 +198,8 @@ describe('task-owned artifact inventory and purge', () => {
             assert.equal(fs.statSync(shared).nlink, 3);
             assert.deepEqual(gc.storagePolicyResult?.removed, []);
             assert.deepEqual(gc.storagePolicyResult?.compressed, []);
-            assert.deepEqual(gc.storagePolicyResult?.preserved.sort(), ambiguous.map((file) => path.basename(file)).sort());
+            const preserved = [...ambiguous, ...reviewPaths].map(file => path.basename(file)).sort();
+            assert.deepEqual(gc.storagePolicyResult?.preserved.sort(), preserved);
 
             const matching = writeFile(runtime, 'reviews/T-GC-VALID-task-plan.json', JSON.stringify({ task_id: 'T-GC-VALID' }));
             const legacy = writeFile(runtime, 'reviews/T-GC-VALID-quality-checklist.json', '{}');
@@ -155,7 +208,7 @@ describe('task-owned artifact inventory and purge', () => {
             const valid = [matching, legacy, matchingMarkdown, legacyMarkdown];
             for (const file of valid) fs.utimesSync(file, aged, aged);
             const stored = applyStoragePolicy(path.join(runtime, 'reviews'), policy, new Set(), runtime);
-            assert.deepEqual(stored.preserved.sort(), ambiguous.map((file) => path.basename(file)).sort());
+            assert.deepEqual(stored.preserved.sort(), preserved);
             assert.deepEqual([...stored.removed, ...stored.compressed].sort(), valid.map((file) => path.basename(file)).sort());
             assert.deepEqual(valid.map((file) => fs.existsSync(file)), Array(4).fill(false));
             assert.deepEqual(valid.map((file) => fs.existsSync(`${file}.gz`)), Array(4).fill(retentionMode === 'full'));
@@ -337,12 +390,13 @@ describe('task-owned artifact inventory and purge', () => {
         assert.equal(fs.statSync(shared).nlink, 2);
     });
 
-    it('inventories compressed historical files, canonical JSON plans and immutable review copies', () => {
+    it('inventories review history including compressed final reports for single-task purge', () => {
         const selected = seedReviewArtifacts(SELECTED_TASK);
         const compressed = writeFile(runtime, `reviews/${SELECTED_TASK}-final-user-report.md.gz`, zlib.gzipSync('report\n'));
         const immutable = writeFile(runtime, `reviews/${SELECTED_TASK}-code-artifact-${'a'.repeat(64)}.md`, '# Immutable review\n');
         const inventory = collectTaskRuntimePurgeCandidates(runtime, SELECTED_TASK);
         assert.deepEqual(inventory.map((item) => item.path).sort(), [...selected, compressed, immutable].sort());
+        assert.ok(fs.existsSync(compressed));
         assert.ok(inventory.every((item) => item.taskId === SELECTED_TASK));
         assert.ok(inventory.every((item) => item.sizeBytes === fs.statSync(item.path).size));
     });
@@ -355,6 +409,20 @@ describe('task-owned artifact inventory and purge', () => {
         assert.equal(inventory.some((item) => item.path === conflicting), false);
         assert.equal(inventory.some((item) => item.path === shared), false);
         assert.equal(inventory.some((item) => item.path === survivor), false);
+    });
+
+    it('keeps a purged task validation tree that holds another task record', () => {
+        const trees = [
+            `reviews/${SELECTED_TASK}-full-suite-validation.json.snapshots`,
+            `reviews/${SELECTED_TASK}-full-suite-reports`,
+            `reviews/project-validation/${SELECTED_TASK}`
+        ];
+        const foreign = trees.map((tree) => writeFile(runtime, `${tree}/attempt/record.json`, JSON.stringify({ task_id: 'T-OTHER' })));
+        const inventory = collectTaskRuntimePurgeCandidates(runtime, SELECTED_TASK).map((item) => item.path);
+        for (const tree of trees) {
+            assert.equal(inventory.includes(path.join(runtime, tree)), false, tree);
+        }
+        assert.ok(foreign.every((file) => fs.existsSync(file)));
     });
 
     it('preserves malformed, invalid and compressed conflicting identities while accepting legacy JSON', () => {
@@ -469,7 +537,7 @@ describe('task-owned artifact inventory and purge', () => {
         const parent = writeFile(runtime, 'reviews/T-991-1-quality-checklist.json', JSON.stringify({ task_id: 'T-991-1' }));
         const childInventory = collectTaskRuntimePurgeInventory(runtime, new Set(['T-991-1']));
         assert.equal(childInventory.some((item) => item.path === parent), false);
-        assert.equal(childInventory.filter((item) => item.taskId === SELECTED_TASK).length, HISTORICAL_ARTIFACTS.length);
+        assert.equal(childInventory.filter((item) => item.taskId === SELECTED_TASK).length, HISTORICAL_ARTIFACTS.length - 1);
         assert.equal(collectTaskRuntimePurgeInventory(runtime, new Set([SELECTED_TASK])).some((item) => item.taskId === SELECTED_TASK), false);
     });
 

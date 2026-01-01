@@ -14,6 +14,7 @@ import {
 export interface TaskQueueEntry {
     taskId: string;
     status: string | null;
+    priority?: string | null;
     area: string | null;
     title: string | null;
     profile: string | null;
@@ -64,6 +65,7 @@ export function parseTaskQueueEntriesFromContent(content: string): Map<string, T
         entries.set(taskId, {
             taskId,
             status: row.status || null,
+            priority: row.priority || null,
             area: row.area || null,
             title: row.title || null,
             profile: row.profile || null,

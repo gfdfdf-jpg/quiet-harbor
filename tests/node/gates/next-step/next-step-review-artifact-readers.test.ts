@@ -5,6 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { withNextStepMeasurement } from '../../../../src/core/next-step-measurement';
 import {
     buildTaskQueueFollowUpFingerprintIndex,
     getScopedDiffMetadataReadiness,
@@ -30,7 +31,7 @@ import { resolveReviewContextExecutionEvidenceBindings } from '../../../../src/g
 import { REVIEW_FINDINGS_SCHEMA_VERSION } from '../../../../src/gates/review/review-findings-schema';
 import { buildReviewRemediationReviewContract } from '../../../../src/gates/review-remediation/review-remediation-review-contract';
 import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
-import { buildReviewOutputCorrectionArtifact, getReviewOutputCorrectionArtifactPath,
+import { buildReviewOutputCorrectionArtifact, buildReviewOutputCorrectionHandoff, getReviewOutputCorrectionArtifactPath,
     readReviewOutputCorrectionArtifact } from '../../../../src/gates/review/review-output-correction';
 
 const TREE_STATE_SHA256 = 'b'.repeat(64);
@@ -1054,6 +1055,21 @@ test('readReviewArtifactState rejects malformed findings JSON instead of derivin
     assert.deepEqual(readReviewOutputCorrectionArtifact(correctionPath).violations, []);
     assert.equal(readReviewArtifactState(reviewsRoot, 'T-100', 'code', preflightPath, null,
         findingsPreflightPayload()).failureKind, 'review-correction-full-review-required');
+    for (const [transport, reason] of [
+        ['wait_for_original_reviewer', /continuation cannot be bound; repeat this review in FULL/u],
+        ['correction_only_invocation', /continuation cannot be bound; repeat this review in FULL/u],
+        ['api_conversation_continuation', /provider conversation of this correction was never confirmed/u]
+    ] as const) {
+        const retained = { ...pending, recovery: { ...pending.recovery, selected_transport: transport,
+            handoff: buildReviewOutputCorrectionHandoff({ transport, reviewerIdentity: 'agent:original-reviewer' }) } };
+        delete retained.artifact_sha256;
+        retained.artifact_sha256 = sha256RedactedJsonPayload(retained);
+        writeJson(correctionPath, retained);
+        assert.deepEqual(readReviewOutputCorrectionArtifact(correctionPath).violations, []);
+        const refused = readReviewArtifactState(reviewsRoot, 'T-100', 'code', preflightPath, null, findingsPreflightPayload());
+        assert.equal(refused.failureKind, 'review-correction-full-review-required');
+        assert.match(refused.failureReason || '', reason);
+    }
     writeJson(correctionPath, { state: 'FULL_REVIEW_REQUIRED' });
     const readState = () => readReviewArtifactState(
         reviewsRoot, 'T-100', 'code', preflightPath, null, findingsPreflightPayload()
@@ -1145,6 +1161,21 @@ test('getScopedDiffMetadataReadiness rejects missing and empty scoped diff metad
     });
     assert.equal(empty.ready, false);
     assert.match(empty.reason, /has no output diff lines/);
+});
+
+test('getScopedDiffMetadataReadiness checks bare metadata without a full context contract derivation', () => {
+    const reviewsRoot = tempRoot('garda-next-step-scoped-derivation-');
+    const metadataPath = path.join(reviewsRoot, 'T-100-security-scoped.json');
+    const preflightPath = path.join(reviewsRoot, 'T-100-preflight.json');
+    fs.writeFileSync(metadataPath, JSON.stringify({ output_diff_line_count: 3, review_type: 'code' }));
+    let work: Record<string, number> = {};
+    const stale = withNextStepMeasurement(() => getScopedDiffMetadataReadiness({
+        metadataPath, preflight: null, preflightPath, preflightSha256: null, reviewType: 'security'
+    }), measurement => { work = measurement.work; });
+    // The scoped-diff contract still rejects stale metadata, but the whole context contract is not derived again.
+    assert.equal(stale.ready, false);
+    assert.match(stale.reason, /stale or mismatched: .*stale review_type\. Expected 'security'\. Actual: 'code'/u);
+    assert.equal(work['derive:getReviewContextContractViolations'], undefined);
 });
 
 test('review receipt domain matching fails closed for mismatched review type or missing scope', () => {

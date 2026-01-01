@@ -3,13 +3,30 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
 import { splitNulRecords } from '../../core/git-path-output';
+import {
+    batchGitPathspecs, createGitPathSelector, GIT_PATH_LISTING_MAX_BUFFER_BYTES, hasUnbornGitHead, readEmptyGitTreeId,
+    readGitRenamePairs, type GitRenamePair
+} from '../../core/git-helpers';
 import { stringSha256 } from '../../gate-runtime/hash';
-import { writeArtifactFileAtomically } from '../../gate-runtime/review-artifacts';
 import { fileSha256, normalizePath } from '../shared/helpers';
 import {
     parseSplitCheckpointDetectionSource,
-    resolveAuthenticatedSplitCheckpointPreflightScope
+    resolveAuthenticatedSplitCheckpointPreflightScope,
+    type SplitCheckpointRange
 } from '../split-required/split-checkpoint-scope';
+import {
+    buildPreflightStagedBaselineTrustFingerprint,
+    readCachedGitDiffSummary,
+    resolveSharedScopedDiffSummaryPath,
+    writeCachedGitDiffSummary
+} from './review-context-diff-cache';
+import {
+    isReviewableExplicitWorktreeFile,
+    readWorktreeFileFingerprintEntry,
+    renderUntrackedFileDiff
+} from './review-context-worktree-files';
+
+export { readReviewContextChangedFiles } from './review-context-changed-files';
 
 export const REVIEW_CONTEXT_DIFF_MAX_CHARS = 60000;
 export const REVIEW_CONTEXT_NON_CODE_PROMPT_DIFF_MAX_CHARS = 20000;
@@ -31,129 +48,23 @@ export interface GitDiffSummary {
     cached: boolean;
 }
 
-export function readReviewContextChangedFiles(value: unknown): string[] {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    return value.map((entry) => {
-        const normalized = normalizeReviewContextChangedFilePath(entry);
-        if (!normalized) {
-            throw new Error(`Preflight changed_files contains an unsafe path for reviewer diff collection: ${String(entry || '')}`);
-        }
-        return normalized;
-    });
-}
-
-function normalizeReviewContextChangedFilePath(value: unknown): string | null {
-    const raw = String(value || '').trim();
-    if (!raw) {
-        return null;
-    }
-    if (/[\u0000-\u001f\u007f]/.test(raw)) {
-        return null;
-    }
-    const slashPath = raw.replace(/\\/g, '/');
-    if (
-        slashPath.startsWith('/')
-        || /^[A-Za-z]:\//.test(slashPath)
-        || slashPath === '.'
-        || slashPath === '..'
-        || slashPath.startsWith('../')
-        || slashPath.endsWith('/..')
-        || slashPath.includes('/../')
-        || slashPath.startsWith(':')
-    ) {
-        return null;
-    }
-    const normalized = normalizePath(slashPath);
-    if (
-        !normalized
-        || normalized === '.'
-        || normalized === '..'
-        || normalized.startsWith('../')
-        || normalized.endsWith('/..')
-        || normalized.includes('/../')
-        || normalized.startsWith(':')
-        || path.isAbsolute(normalized)
-    ) {
-        return null;
-    }
-    return normalized;
-}
-
 function toLiteralGitPathspecs(changedFiles: string[]): string[] {
     return changedFiles.map((filePath) => `:(literal)${filePath}`);
-}
-
-function readTextFileBounded(filePath: string, maxChars: number): {
-    text: string | null;
-    charCount: number;
-    truncated: boolean;
-    skippedReason?: string | null;
-} {
-    try {
-        const stat = fs.lstatSync(filePath);
-        if (stat.isSymbolicLink()) {
-            return { text: null, charCount: 0, truncated: false, skippedReason: 'symbolic_link' };
-        }
-        if (!stat.isFile() || stat.size === 0) {
-            return { text: null, charCount: 0, truncated: false };
-        }
-        const file = fs.openSync(filePath, 'r');
-        try {
-            const buffer = Buffer.alloc(Math.min(stat.size, maxChars + 4096));
-            const bytesRead = fs.readSync(file, buffer, 0, buffer.length, 0);
-            const text = buffer.subarray(0, bytesRead).toString('utf8');
-            const truncated = text.length > maxChars || stat.size > bytesRead;
-            const boundedText = text.slice(0, maxChars);
-            return {
-                text: boundedText.length > 0 ? boundedText : null,
-                charCount: Math.max(stat.size, text.length),
-                truncated
-            };
-        } finally {
-            fs.closeSync(file);
-        }
-    } catch {
-        return { text: null, charCount: 0, truncated: false };
-    }
-}
-
-function resolveRepoRelativePath(repoRoot: string, relativeFile: string): string | null {
-    const resolvedRoot = path.resolve(repoRoot);
-    const resolvedPath = path.resolve(resolvedRoot, relativeFile);
-    const relativeFromRoot = path.relative(resolvedRoot, resolvedPath);
-    if (!relativeFromRoot || relativeFromRoot.startsWith('..') || path.isAbsolute(relativeFromRoot)) {
-        return null;
-    }
-    try {
-        const stat = fs.lstatSync(resolvedPath);
-        if (stat.isSymbolicLink()) {
-            return resolvedPath;
-        }
-        const realRoot = fs.realpathSync.native(resolvedRoot);
-        const realPath = fs.realpathSync.native(resolvedPath);
-        const realRelativeFromRoot = path.relative(realRoot, realPath);
-        if (!realRelativeFromRoot || realRelativeFromRoot.startsWith('..') || path.isAbsolute(realRelativeFromRoot)) {
-            return null;
-        }
-        return resolvedPath;
-    } catch {
-        return null;
-    }
 }
 
 function runGitTextCommand(
     repoRoot: string,
     args: string[],
-    maxChars: number
+    maxChars: number,
+    allowTruncatedOutput = false,
+    maxBufferBytes = Math.max(8192, (Math.max(maxChars, 0) * 4) + 4096)
 ): { text: string | null; status: number | null; error: string | null; charCount: number; truncated: boolean } {
     try {
         const result = spawnSyncWithTimeout('git', [...GIT_NO_COLOR_GLOBAL_ARGS, ...args], {
             cwd: repoRoot,
             stdio: ['ignore', 'pipe', 'pipe'],
             encoding: 'utf8',
-            maxBuffer: Math.max(8192, (Math.max(maxChars, 0) * 4) + 4096),
+            maxBuffer: maxBufferBytes,
             timeoutMs: DEFAULT_GIT_TIMEOUT_MS
         });
         const status = typeof result.status === 'number' ? result.status : null;
@@ -164,11 +75,12 @@ function runGitTextCommand(
         if (result.timedOut) {
             return { ...output, status, error: `git timed out after ${DEFAULT_GIT_TIMEOUT_MS} ms.` };
         }
-        if (result.error && !maxBufferHit) {
-            return { ...output, status, error: result.error.message };
-        }
-        if (maxBufferHit) {
+        // boundText marks a buffer overflow as truncated, so callers never read it as "no changes".
+        if (maxBufferHit && allowTruncatedOutput) {
             return { ...output, status, error: null };
+        }
+        if (result.error) {
+            return { ...output, status, error: result.error.message };
         }
         if (status !== 0) {
             return { ...output, status, error: stderr || `git exited with status ${status}` };
@@ -177,6 +89,41 @@ function runGitTextCommand(
     } catch (error) {
         return { text: null, status: null, error: error instanceof Error ? error.message : String(error), charCount: 0, truncated: false };
     }
+}
+
+/**
+ * Runs a read-only per-path diff query once per pathspec batch, within one shared character budget. `diffArgs` are the
+ * query's diff arguments without its output format; they pair renames so both sides share a batch.
+ */
+function runGitPathspecTextCommand(
+    repoRoot: string,
+    args: string[],
+    pathspecs: string[],
+    maxChars: number,
+    allowTruncatedOutput: boolean,
+    diffArgs: string[]
+): ReturnType<typeof runGitTextCommand> {
+    const readRenamePairs = (): GitRenamePair[] =>
+        readGitRenamePairs(repoRoot, [...GIT_NO_COLOR_GLOBAL_ARGS, ...diffArgs], { timeoutMs: DEFAULT_GIT_TIMEOUT_MS });
+    const [first, ...rest] = batchGitPathspecs(pathspecs, readRenamePairs);
+    let combined = runGitTextCommand(repoRoot, [...args, '--', ...first], maxChars, allowTruncatedOutput);
+    for (const batch of rest) {
+        if (combined.error || combined.truncated) break;
+        const usedChars = combined.text?.length ?? 0;
+        if (allowTruncatedOutput && usedChars >= maxChars) {
+            combined = { ...combined, truncated: true };
+            break;
+        }
+        const result = runGitTextCommand(repoRoot, [...args, '--', ...batch], maxChars - usedChars, allowTruncatedOutput);
+        combined = {
+            text: `${combined.text ?? ''}${result.text ?? ''}` || null,
+            status: result.status,
+            error: result.error,
+            charCount: combined.charCount + result.charCount,
+            truncated: result.truncated
+        };
+    }
+    return combined;
 }
 
 function normalizeSpawnText(value: unknown): string {
@@ -223,26 +170,28 @@ function readTrackedGitFileSet(repoRoot: string, changedFiles: string[]): Set<st
     if (changedFiles.length === 0) {
         return new Set();
     }
-    const result = runGitTextCommand(repoRoot, ['ls-files', '-z', '--', ...toLiteralGitPathspecs(changedFiles)], 120000);
-    if (result.error || !result.text) {
-        return new Set();
-    }
-    return new Set(splitNulRecords(result.text)
+    const output = readGitPathRecords(repoRoot, ['ls-files', '-z'], toLiteralGitPathspecs(changedFiles), 120000);
+    return new Set(splitNulRecords(output)
         .map((entry) => normalizePath(entry))
         .filter(Boolean));
 }
 
-function isReviewableExplicitWorktreeFile(repoRoot: string, relativeFile: string, trackedFiles: Set<string>): boolean {
-    const absolutePath = resolveRepoRelativePath(repoRoot, relativeFile);
-    if (!absolutePath || trackedFiles.has(normalizePath(relativeFile))) {
-        return false;
+function readGitPathRecords(repoRoot: string, args: string[], pathspecs: string[], maxChars: number): string {
+    // The whole listing is filtered here, so a long list never reaches the command line. Each queried file returns
+    // about one record (path plus index metadata), so the limit on the selected records grows with the list.
+    const limit = maxChars + pathspecs.reduce((total, pathspec) => total + pathspec.length + 64, 0);
+    const result = runGitTextCommand(repoRoot, args, GIT_PATH_LISTING_MAX_BUFFER_BYTES, false,
+        GIT_PATH_LISTING_MAX_BUFFER_BYTES);
+    const inScope = pathspecs.length > 0
+        ? createGitPathSelector(pathspecs.map((pathspec) => pathspec.replace(/^:\(literal\)/u, '')))
+        : () => true;
+    const text = splitNulRecords(result.text || '')
+        .filter((record) => inScope(args.includes('-s') ? record.slice(record.indexOf('\t') + 1) : record))
+        .map((record) => `${record}\0`).join('');
+    if (result.error || result.truncated || text.length > limit) {
+        throw new Error(`git ${args[0]} path query failed: ${result.error || 'output exceeded the path query limit'}`);
     }
-    try {
-        const stat = fs.lstatSync(absolutePath);
-        return stat.isFile() || stat.isSymbolicLink();
-    } catch {
-        return false;
-    }
+    return text;
 }
 
 function buildUntrackedFileDiff(
@@ -252,8 +201,9 @@ function buildUntrackedFileDiff(
     options: { includeExplicitIgnored?: boolean } = {}
 ): { text: string | null; charCount: number; truncated: boolean } {
     const literalPathspecs = toLiteralGitPathspecs(changedFiles);
-    const untrackedResult = runGitTextCommand(repoRoot, ['ls-files', '-z', '--others', '--exclude-standard', '--', ...literalPathspecs], maxChars);
-    const visibleUntrackedFiles = splitNulRecords(untrackedResult.text || '')
+    const untrackedOutput = readGitPathRecords(repoRoot,
+        ['ls-files', '-z', '--others', '--exclude-standard'], literalPathspecs, maxChars);
+    const visibleUntrackedFiles = splitNulRecords(untrackedOutput)
         .map((entry) => normalizePath(entry))
         .filter((entry) => entry.length > 0);
     const visibleUntrackedFileSet = new Set(visibleUntrackedFiles);
@@ -269,43 +219,7 @@ function buildUntrackedFileDiff(
         : [];
     const untrackedFiles = filterUntrackedBuildOutputPaths(repoRoot,
         [...new Set([...visibleUntrackedFiles, ...explicitIgnoredFiles])]).sort();
-    if (untrackedFiles.length === 0) {
-        return { text: null, charCount: 0, truncated: false };
-    }
-    const chunks: string[] = [];
-    let charCount = 0;
-    let truncated = false;
-    for (const relativeFile of untrackedFiles) {
-        const absolutePath = resolveRepoRelativePath(repoRoot, relativeFile);
-        const content = absolutePath
-            ? readTextFileBounded(absolutePath, Math.max(0, maxChars - charCount))
-            : { text: null, charCount: 0, truncated: false, skippedReason: 'outside_repo' };
-        const fileMode = content.skippedReason === 'symbolic_link' ? '120000' : '100644';
-        const header = `diff --git a/${relativeFile} b/${relativeFile}\nnew file mode ${fileMode}\n--- /dev/null\n+++ b/${relativeFile}\n`;
-        const body = content.text
-            ? content.text.split('\n').map((line) => `+${line}`).join('\n')
-            : content.skippedReason
-                ? `+[untracked file content omitted: ${content.skippedReason}]`
-            : '';
-        const chunk = `${header}${body}`;
-        chunks.push(chunk);
-        charCount += chunk.length;
-        truncated = truncated || content.truncated || charCount >= maxChars;
-        if (charCount >= maxChars) {
-            break;
-        }
-    }
-    const text = chunks.join('\n').slice(0, maxChars);
-    return { text: text || null, charCount, truncated };
-}
-
-function resolveSharedScopedDiffSummaryPath(preflightPath: string): string {
-    const directory = path.dirname(preflightPath);
-    const fileName = path.basename(preflightPath);
-    const baseName = fileName.endsWith('-preflight.json')
-        ? fileName.slice(0, -'-preflight.json'.length)
-        : fileName.replace(/\.json$/i, '');
-    return path.join(directory, `${baseName}-scoped-diff-summary.json`);
+    return renderUntrackedFileDiff(repoRoot, untrackedFiles, maxChars);
 }
 
 function buildGitDiffSummaryCacheKey(options: {
@@ -336,39 +250,13 @@ function buildGitDiffSummaryCacheKey(options: {
     })) || '';
 }
 
-function buildPreflightStagedBaselineTrustFingerprint(preflight: Record<string, unknown>): string | null {
-    const triggers = preflight.triggers && typeof preflight.triggers === 'object' && !Array.isArray(preflight.triggers)
-        ? preflight.triggers as Record<string, unknown>
-        : null;
-    if (!triggers) {
-        return null;
-    }
-    const status = String(triggers.dirty_workspace_staged_baseline_trust_status || '').trim().toUpperCase();
-    const inputSha256 = String(triggers.dirty_workspace_staged_baseline_trust_input_sha256 || '').trim().toLowerCase();
-    const violations = Array.isArray(triggers.dirty_workspace_staged_baseline_trust_violations)
-        ? triggers.dirty_workspace_staged_baseline_trust_violations.map((entry) => String(entry || '')).filter(Boolean)
-        : [];
-    if (!status && !inputSha256 && violations.length === 0) {
-        return null;
-    }
-    return stringSha256(JSON.stringify({
-        schema_version: 1,
-        status,
-        input_sha256: /^[0-9a-f]{64}$/u.test(inputSha256) ? inputSha256 : null,
-        violations
-    })) || null;
-}
-
 function getStagedChangedFileFingerprintEntries(repoRoot: string, changedFiles: string[]): Map<string, Record<string, unknown>> {
     const stagedEntries = new Map<string, Record<string, unknown>>();
     if (changedFiles.length === 0) {
         return stagedEntries;
     }
-    const result = runGitTextCommand(repoRoot, ['ls-files', '-s', '-z', '--', ...toLiteralGitPathspecs(changedFiles)], 120000);
-    if (result.error || !result.text) {
-        return stagedEntries;
-    }
-    for (const line of splitNulRecords(result.text)) {
+    const output = readGitPathRecords(repoRoot, ['ls-files', '-s', '-z'], toLiteralGitPathspecs(changedFiles), 120000);
+    for (const line of splitNulRecords(output)) {
         const match = /^(\d+)\s+([0-9a-f]{40,64})\s+\d+\t([\s\S]+)$/.exec(line);
         if (!match) {
             continue;
@@ -402,55 +290,8 @@ export function buildChangedFileFingerprintEntries(
     } catch {
         realRoot = null;
     }
-    return changedFiles.map((relativeFile) => {
-        const normalizedRelativeFile = normalizePath(relativeFile);
-        const stagedEntry = stagedEntries.get(normalizedRelativeFile);
-        if (stagedEntry) {
-            return stagedEntry;
-        }
-        const absolutePath = path.resolve(resolvedRoot, relativeFile);
-        const relativeFromRoot = path.relative(resolvedRoot, absolutePath);
-        if (!relativeFromRoot || relativeFromRoot.startsWith('..') || path.isAbsolute(relativeFromRoot)) {
-            return { path: relativeFile, status: 'outside_repo' };
-        }
-        try {
-            const stat = fs.lstatSync(absolutePath);
-            const base = {
-                path: relativeFile,
-                mode: stat.mode,
-                size: stat.size,
-                mtime_ms: stat.mtimeMs,
-                ctime_ms: stat.ctimeMs
-            };
-            if (stat.isSymbolicLink()) {
-                return {
-                    ...base,
-                    status: 'symbolic_link',
-                    link_sha256: stringSha256(fs.readlinkSync(absolutePath)) || null
-                };
-            }
-            if (realRoot) {
-                const realPath = fs.realpathSync.native(absolutePath);
-                const realRelativeFromRoot = path.relative(realRoot, realPath);
-                if (!realRelativeFromRoot || realRelativeFromRoot.startsWith('..') || path.isAbsolute(realRelativeFromRoot)) {
-                    return { ...base, status: 'outside_repo' };
-                }
-            }
-            if (stat.isFile()) {
-                return {
-                    ...base,
-                    status: 'file',
-                    sha256: fileSha256(absolutePath) || null
-                };
-            }
-            if (stat.isDirectory()) {
-                return { ...base, status: 'directory' };
-            }
-            return { ...base, status: 'special' };
-        } catch {
-            return { path: relativeFile, status: 'missing' };
-        }
-    });
+    return changedFiles.map((relativeFile) => stagedEntries.get(normalizePath(relativeFile))
+        ?? readWorktreeFileFingerprintEntry(resolvedRoot, realRoot, relativeFile));
 }
 
 function buildDiffCacheContentFingerprint(
@@ -460,11 +301,10 @@ function buildDiffCacheContentFingerprint(
     literalPathspecs: string[],
     options: { stagedScope?: boolean } = {}
 ): string {
-    const rawResult = runGitTextCommand(
-        repoRoot,
-        [...diffBaseArgs, '--full-index', '--raw', '--', ...literalPathspecs],
-        20000
-    );
+    // A truncated fingerprint still lists changes and every file digest below; it cannot read as no change.
+    const rawResult = runGitPathspecTextCommand(repoRoot, [...diffBaseArgs, '--full-index', '--raw'], literalPathspecs, 20000, true,
+        diffBaseArgs);
+    if (rawResult.error) throw new Error(`git diff --raw failed: ${rawResult.error}`);
     return stringSha256(JSON.stringify({
         schema_version: 1,
         git_raw: rawResult.text,
@@ -476,58 +316,50 @@ function buildDiffCacheContentFingerprint(
     })) || '';
 }
 
-function normalizeCachedGitDiffSummary(value: unknown, cachePath: string): GitDiffSummary | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        return null;
+/** Maps the detection source to the compared trees and to whether untracked files join the diff. */
+function resolveGitDiffTarget(detectionSource: string, splitCheckpointRange: SplitCheckpointRange | null): {
+    targetArgs: string[];
+    usesStagedScope: boolean;
+    includeUntracked: boolean;
+    source: string;
+} {
+    if (splitCheckpointRange) {
+        return {
+            targetArgs: [splitCheckpointRange.base_commit, splitCheckpointRange.checkpoint_commit],
+            usesStagedScope: false,
+            includeUntracked: false,
+            source: 'git_diff_split_checkpoint'
+        };
     }
-    const record = value as Record<string, unknown>;
+    const usesStagedScope = detectionSource === 'git_staged_only' || detectionSource === 'git_staged_plus_untracked';
+    const includeUntracked = detectionSource === 'git_staged_plus_untracked'
+        || detectionSource === 'git_auto'
+        || detectionSource === 'explicit_changed_files';
     return {
-        stat: typeof record.stat === 'string' ? record.stat : null,
-        diff: typeof record.diff === 'string' ? record.diff : null,
-        diff_truncated: record.diff_truncated === true,
-        diff_char_count: typeof record.diff_char_count === 'number' ? record.diff_char_count : 0,
-        command_status: typeof record.command_status === 'number' ? record.command_status : null,
-        source: typeof record.source === 'string' ? record.source : 'cache',
-        error: typeof record.error === 'string' ? record.error : null,
-        cache_path: normalizePath(cachePath),
-        cached: true
+        targetArgs: usesStagedScope ? ['--cached'] : ['HEAD'],
+        usesStagedScope,
+        includeUntracked,
+        source: usesStagedScope
+            ? (includeUntracked ? 'git_diff_cached_plus_untracked' : 'git_diff_cached')
+            : (includeUntracked ? 'git_diff_head_plus_untracked' : 'git_diff_head')
     };
 }
 
-function readCachedGitDiffSummary(cachePath: string, cacheKey: string): GitDiffSummary | null {
-    try {
-        if (!fs.existsSync(cachePath) || !fs.statSync(cachePath).isFile()) {
-            return null;
-        }
-        const document = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as Record<string, unknown>;
-        if (document.schema_version !== 2 || document.cache_key !== cacheKey) {
-            return null;
-        }
-        return normalizeCachedGitDiffSummary(document.summary, cachePath);
-    } catch {
-        return null;
+/** Returns the diff arguments that worked: without any commit, the empty tree stands in for HEAD. */
+function readGitDiffStat(repoRoot: string, targetArgs: string[], literalPathspecs: string[]): {
+    diffBaseArgs: string[];
+    statResult: ReturnType<typeof runGitTextCommand>;
+} {
+    let diffBaseArgs = ['diff', ...GIT_DIFF_HARDENING_ARGS, ...targetArgs];
+    let statResult = runGitPathspecTextCommand(repoRoot, [...diffBaseArgs, '--stat'], literalPathspecs, 20000, true, diffBaseArgs);
+    const gitOptions = { timeoutMs: DEFAULT_GIT_TIMEOUT_MS };
+    if (statResult.status === 128 && targetArgs[0] === 'HEAD'
+        && hasUnbornGitHead(repoRoot, gitOptions)) {
+        diffBaseArgs = ['diff', ...GIT_DIFF_HARDENING_ARGS, readEmptyGitTreeId(repoRoot, gitOptions)];
+        statResult = runGitPathspecTextCommand(repoRoot, [...diffBaseArgs, '--stat'], literalPathspecs, 20000, true, diffBaseArgs);
     }
-}
-
-function writeCachedGitDiffSummary(cachePath: string, cacheKey: string, preflightSha256: string | null, summary: GitDiffSummary): void {
-    try {
-        writeArtifactFileAtomically(cachePath, JSON.stringify({
-            schema_version: 2,
-            cache_key: cacheKey,
-            preflight_sha256: preflightSha256,
-            summary: {
-                stat: summary.stat,
-                diff: summary.diff,
-                diff_truncated: summary.diff_truncated,
-                diff_char_count: summary.diff_char_count,
-                command_status: summary.command_status,
-                source: summary.source,
-                error: summary.error
-            }
-        }, null, 2) + '\n');
-    } catch {
-        // Cache writes are opportunistic; review context generation still returns the freshly computed diff.
-    }
+    if (statResult.error) throw new Error(`git diff --stat failed: ${statResult.error}`);
+    return { diffBaseArgs, statResult };
 }
 
 export function buildGitDiffSummary(
@@ -537,14 +369,8 @@ export function buildGitDiffSummary(
     preflightPath: string
 ): GitDiffSummary {
     const detectionSource = String(preflight.detection_source || '').trim().toLowerCase();
-    const requestedSplitCheckpointRange = parseSplitCheckpointDetectionSource(detectionSource);
-    const splitCheckpointScope = requestedSplitCheckpointRange
-        ? resolveAuthenticatedSplitCheckpointPreflightScope(
-            repoRoot,
-            preflight.task_id,
-            detectionSource,
-            changedFiles
-        )
+    const splitCheckpointScope = parseSplitCheckpointDetectionSource(detectionSource)
+        ? resolveAuthenticatedSplitCheckpointPreflightScope(repoRoot, preflight.task_id, detectionSource, changedFiles)
         : null;
     changedFiles = splitCheckpointScope
         ? splitCheckpointScope.changed_files
@@ -564,29 +390,9 @@ export function buildGitDiffSummary(
         };
     }
 
-    const splitCheckpointRange = splitCheckpointScope
-        ? {
-            base_commit: splitCheckpointScope.base_commit,
-            checkpoint_commit: splitCheckpointScope.checkpoint_commit
-        }
-        : null;
-    const usesStagedScope = detectionSource === 'git_staged_only' || detectionSource === 'git_staged_plus_untracked';
-    const includeUntracked = !splitCheckpointRange && (
-        detectionSource === 'git_staged_plus_untracked'
-        || detectionSource === 'git_auto'
-        || detectionSource === 'explicit_changed_files'
-    );
-    const diffTargetArgs = splitCheckpointRange
-        ? [splitCheckpointRange.base_commit, splitCheckpointRange.checkpoint_commit]
-        : usesStagedScope ? ['--cached'] : ['HEAD'];
-    const diffBaseArgs = ['diff', ...GIT_DIFF_HARDENING_ARGS, ...diffTargetArgs];
+    const { targetArgs, usesStagedScope, includeUntracked, source } = resolveGitDiffTarget(detectionSource, splitCheckpointScope);
     const literalPathspecs = toLiteralGitPathspecs(changedFiles);
-    const statResult = runGitTextCommand(repoRoot, [...diffBaseArgs, '--stat', '--', ...literalPathspecs], 20000);
-    const source = splitCheckpointRange
-        ? 'git_diff_split_checkpoint'
-        : usesStagedScope
-        ? (includeUntracked ? 'git_diff_cached_plus_untracked' : 'git_diff_cached')
-        : (includeUntracked ? 'git_diff_head_plus_untracked' : 'git_diff_head');
+    const { diffBaseArgs, statResult } = readGitDiffStat(repoRoot, targetArgs, literalPathspecs);
     const preflightSha256 = fileSha256(preflightPath);
     const contentFingerprint = buildDiffCacheContentFingerprint(repoRoot, changedFiles, diffBaseArgs, literalPathspecs, {
         stagedScope: usesStagedScope
@@ -612,7 +418,9 @@ export function buildGitDiffSummary(
         })
         : { text: null, charCount: 0, truncated: false };
     const remainingTrackedDiffChars = Math.max(0, REVIEW_CONTEXT_DIFF_COLLECTION_MAX_CHARS - (untrackedDiff.text || '').length);
-    const diffResult = runGitTextCommand(repoRoot, [...diffBaseArgs, '--', ...literalPathspecs], remainingTrackedDiffChars);
+    const diffResult = runGitPathspecTextCommand(repoRoot, diffBaseArgs, literalPathspecs, remainingTrackedDiffChars, true,
+        diffBaseArgs);
+    if (diffResult.error) throw new Error(`git diff failed: ${diffResult.error}`);
     const fullDiff = [untrackedDiff.text, diffResult.text].filter(Boolean).join('\n');
     const diffTruncated = diffResult.truncated || untrackedDiff.truncated || fullDiff.length > REVIEW_CONTEXT_DIFF_MAX_CHARS;
     const summary = {

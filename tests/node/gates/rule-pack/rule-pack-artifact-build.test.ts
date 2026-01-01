@@ -6,6 +6,8 @@ import { test } from 'node:test';
 
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { buildRulePackArtifact } from '../../../../src/gates/rule-pack/rule-pack-artifact-build';
+import { buildCompatibleRulePackBindings, buildRulePackBindingSha256 } from '../../../../src/gates/rule-pack/rule-pack-binding';
+import { getLegacyPostPreflightRulePackFiles, getRulePackRequiredFilesFromPreflight } from '../../../../src/gates/rule-pack/rule-pack-selection';
 import { buildTaskModeArtifact } from '../../../../src/gates/task-mode';
 import { createTempRepo, getReviewsRoot } from '../../cli/commands/gate-test-repo-bootstrap';
 import { bindFixtureEffectiveReviewSnapshot } from '../../cli/commands/gate-test-seed-helpers';
@@ -80,6 +82,97 @@ test('rule-pack builder records a valid task-entry stage and hashes the selected
         return entry.required_rule_hashes[file] === expectedHash
             && entry.loaded_rule_hashes[file] === expectedHash;
     }));
+});
+
+test('one binding decision hashes each changed file once for current and legacy rule lists', t => {
+    const repoRoot = createTempRepo(t);
+    const changed = 'binding-sample.ts';
+    fs.writeFileSync(path.join(repoRoot, changed), 'export const value = 1;');
+    const hashing = require('../../../../src/core/file-hashing') as typeof import('../../../../src/core/file-hashing');
+    const hash = t.mock.method(hashing, 'fileSha256');
+    const digest = t.mock.method(hashing, 'stringSha256');
+    const requiredReviews = { code: true };
+    for (const effectiveDepth of [1, 2, 3]) {
+        const options = { repoRoot, preflightPath: path.join(getReviewsRoot(repoRoot), 'binding.json'),
+            preflightPayload: { changed_files: [changed, changed] }, requiredReviews, effectiveDepth,
+            requiredRuleFiles: getRulePackRequiredFilesFromPreflight(repoRoot, requiredReviews, effectiveDepth) };
+        const current = buildRulePackBindingSha256(options);
+        const legacy = buildRulePackBindingSha256({ ...options,
+            requiredRuleFiles: getLegacyPostPreflightRulePackFiles(repoRoot, requiredReviews, effectiveDepth) });
+        hash.mock.resetCalls();
+        digest.mock.resetCalls();
+        const result = buildCompatibleRulePackBindings(options);
+        assert.equal(hash.mock.callCount(), 1);
+        assert.equal(digest.mock.calls.filter(call => String(call.arguments[0]).startsWith('{"preflight_path":')).length,
+            effectiveDepth === 1 ? 2 : 1);
+        assert.equal(result.bindingSha256, current);
+        assert.deepEqual(result.compatibleBindingSha256s, [...new Set([current, legacy])]);
+    }
+});
+
+test('memory aliases keep the same timestamp policy at load and revalidation', t => {
+    const repoRoot = createTempRepo(t);
+    const selection = require('../../../../src/gates/rule-pack/rule-pack-selection') as typeof import('../../../../src/gates/rule-pack/rule-pack-selection');
+    const root = selection.getRulePackRulesRoot(repoRoot);
+    const memory = path.join(root, '15-project-memory.md');
+    const alias = path.join(root, '15-PROJECT-MEMORY.md');
+    const summary = (day: string) => `# 15 · Project Memory Summary\n\nGenerated at: 2026-10-${day}T10:00:00.000Z\n\nBody\n`;
+    fs.writeFileSync(memory, summary('24'));
+    // On case-sensitive systems a hard link exercises the same device/inode path as a case alias.
+    if (!fs.existsSync(alias)) fs.linkSync(memory, alias);
+    for (const files of [[memory, alias], [alias, memory]]) {
+        const hashes = selection.buildRuleFileHashes(repoRoot, files, root);
+        assert.ok(hashes[memory]);
+        assert.equal(hashes[alias], hashes[memory]);
+        assert.equal(selection.findStaleLoadedRuleFile(repoRoot, hashes, [alias]), null);
+        fs.writeFileSync(memory, summary('25'));
+        assert.equal(selection.findStaleLoadedRuleFile(repoRoot, hashes, [alias]), null);
+        fs.appendFileSync(memory, 'New content\n');
+        assert.equal(selection.findStaleLoadedRuleFile(repoRoot, hashes, [alias]), alias);
+        fs.writeFileSync(memory, summary('24'));
+    }
+});
+
+test('hashes case aliases once without conflating distinct files on case-sensitive directories', t => {
+    const repoRoot = createTempRepo(t);
+    seedTaskEntry(repoRoot);
+    const selection = require('../../../../src/gates/rule-pack/rule-pack-selection') as typeof import('../../../../src/gates/rule-pack/rule-pack-selection');
+    const root = selection.getRulePackRulesRoot(repoRoot);
+    const canonical = path.join(root, '00-core.md');
+    const alternate = path.join(root, '00-CORE.md');
+    const alias = fs.existsSync(alternate);
+    if (!alias) fs.writeFileSync(alternate, '# Different content');
+    const hashing = require('../../../../src/core/file-hashing') as typeof import('../../../../src/core/file-hashing');
+    const hash = t.mock.method(hashing, 'fileSha256');
+    // On a case-sensitive filesystem a distinct spelling can intervene before another alias.
+    const last = path.join(root, '00-Core.md');
+    if (!alias) fs.linkSync(canonical, last);
+    const hashes = selection.buildRuleFileHashes(repoRoot, [canonical, alternate, last], root);
+    assert.equal(hashes[last], hashes[canonical]);
+    assert.ok(hashes[canonical] && hashes[alternate]);
+    assert.equal(hashes[canonical] === hashes[alternate], alias);
+    assert.equal(hash.mock.callCount(), alias ? 1 : 2);
+});
+
+test('one build hashes the union of required and opened files once and keeps the two maps distinct', t => {
+    const repoRoot = createTempRepo(t);
+    seedTaskEntry(repoRoot);
+    const selection = require('../../../../src/gates/rule-pack/rule-pack-selection') as typeof import('../../../../src/gates/rule-pack/rule-pack-selection');
+    const isolation = require('../../../../src/gates/isolation/isolation-sandbox') as typeof import('../../../../src/gates/isolation/isolation-sandbox');
+    const resolveRoot = t.mock.method(isolation, 'resolveGateExecutionPath');
+    const hash = t.mock.method(selection, 'buildRuleFileHashes');
+    const artifact = buildRulePackArtifact({
+        repoRoot, taskId: TASK_ID, stage: 'TASK_ENTRY',
+        loadedRuleFiles: ['00-core.md', '00-core.md', '30-code-style.md']
+    });
+    const entry = artifact.stages.task_entry;
+    assert.ok(entry);
+    assert.equal(resolveRoot.mock.calls.filter(call => call.arguments[1] === path.join('live', 'docs', 'agent-rules')).length, 1);
+    assert.equal(hash.mock.callCount(), 1);
+    assert.deepEqual(hash.mock.calls[0].arguments[1], [...new Set([...entry.required_rule_files, ...entry.loaded_rule_files])]);
+    assert.deepEqual(Object.keys(entry.required_rule_hashes), entry.required_rule_files);
+    assert.deepEqual(Object.keys(entry.loaded_rule_hashes), entry.loaded_rule_files);
+    assert.equal(entry.status, 'FAILED');
 });
 
 test('rule-pack builder reports missing and extra rules while deduplicating loaded paths', (t) => {

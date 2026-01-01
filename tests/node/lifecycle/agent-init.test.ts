@@ -110,7 +110,7 @@ test('runAgentInit writes finalized init answers and agent-init state', () => {
             ClaudeOrchestratorFullAccess: 'false',
             TokenEconomyEnabled: 'true',
             CollectedVia: 'CLI_INTERACTIVE',
-            ActiveAgentFiles: 'AGENTS.md'
+            ActiveAgentFiles: 'AGENTS.md, CLAUDE.md'
         });
         fs.writeFileSync(path.join(bundleRoot, 'VERSION'), '9.9.9-test\n', 'utf8');
         fs.writeFileSync(path.join(bundleRoot, 'MANIFEST.md'), '# Manifest\n', 'utf8');
@@ -138,7 +138,7 @@ test('runAgentInit writes finalized init answers and agent-init state', () => {
 
         const result = runAgentInit({
             targetRoot: workspaceRoot,
-            activeAgentFiles: 'AGENTS.md, CLAUDE.md',
+            activeAgentFiles: undefined,
             projectRulesUpdated: 'yes',
             skillsPrompted: 'yes',
             ordinaryDocPaths: 'CHANGELOG.md',
@@ -155,7 +155,7 @@ test('runAgentInit writes finalized init answers and agent-init state', () => {
         assert.deepEqual(result.activeAgentFiles, ['CLAUDE.md', 'AGENTS.md']);
 
         const persistedAnswers = JSON.parse(fs.readFileSync(initAnswersPath, 'utf8'));
-        assert.equal(persistedAnswers.CollectedVia, 'AGENT_INIT_PROMPT.md');
+        assert.equal(persistedAnswers.CollectedVia, 'CLI_INTERACTIVE');
         assert.equal(persistedAnswers.ActiveAgentFiles, 'CLAUDE.md, AGENTS.md');
 
         const persistedState = JSON.parse(fs.readFileSync(result.agentInitStatePath, 'utf8'));
@@ -270,6 +270,11 @@ test('runAgentInit bootstraps project memory and records validation status', () 
 
         assert.equal(result.projectMemoryInitialized, true);
         assert.equal(result.projectMemoryValidated, false);
+        assert.equal(result.ordinaryDocPathsConfirmed, false);
+        assert.equal(result.ordinaryDocPathsPersisted, false);
+        assert.equal(result.ordinaryDocPathsNeedsConfirmation, false);
+        assert.deepEqual(result.ordinaryDocPathsDiscovered, []);
+        assert.doesNotMatch(buildAgentInitOutput(result), /OrdinaryDocPathsDiscovered|--ordinary-doc-paths/);
         assert.equal(result.readyForTasks, false);
         assert.equal(result.projectMemoryMode, 'strict');
         assert.deepEqual(result.projectMemoryReadFirst, [
@@ -337,7 +342,7 @@ test('runAgentInit does not declare ready when project memory bootstrap is incom
         assert.equal(result.readyForTasks, false);
         const output = buildAgentInitOutput(result);
         assert.match(output, /ProjectMemoryWarning: Project memory template files are missing/);
-        assert.match(output, /project memory bootstrap is incomplete/);
+        assert.match(output, /bootstrap is incomplete.*repair the installation/);
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -462,6 +467,12 @@ test('runAgentInit persists confirmed ordinary doc paths and reports edit guidan
         writeText(path.join(bundleRoot, 'VERSION'), '9.9.9-test\n');
         writeText(path.join(bundleRoot, 'MANIFEST.md'), '# Manifest\n');
         seedReadyProjectMemory(bundleRoot);
+        writeText(path.join(workspaceRoot, 'CHANGELOG.md'), '# Releases');
+        writeText(path.join(workspaceRoot, 'web', 'docs', 'product-roadmap.ru.md'), '# Roadmap');
+        writeText(path.join(workspaceRoot, 'docs', 'security', 'plan.md'), '# Security');
+        writeText(path.join(workspaceRoot, '.claude', 'commands', 'plan.md'), '# Agent commands');
+        writeText(path.join(workspaceRoot, 'docs', 'incident-response-plan.md'), '# Recovery');
+        writeText(path.join(workspaceRoot, 'node_modules', 'lib', 'TODO.md'), '# External');
         writeText(path.join(workspaceRoot, 'docs', 'plan.md'), '# Plan\n');
 
         const result = runAgentInit({
@@ -481,7 +492,7 @@ test('runAgentInit persists confirmed ordinary doc paths and reports edit guidan
 
         assert.equal(result.ordinaryDocPathsConfirmed, true);
         assert.deepEqual(result.ordinaryDocPaths, ['CHANGELOG.md', 'docs/plan.md']);
-        assert.deepEqual(result.ordinaryDocPathsDiscovered, ['CHANGELOG.md', 'docs/plan.md']);
+        assert.deepEqual(result.ordinaryDocPathsDiscovered, ['CHANGELOG.md', 'docs/plan.md', 'web/docs/product-roadmap.ru.md']);
         assert.ok(result.ordinaryDocPathsEditHint.includes('ordinary_doc_paths'));
         const pathsConfig = JSON.parse(
             fs.readFileSync(path.join(bundleRoot, 'live', 'config', 'paths.json'), 'utf8')
@@ -490,6 +501,19 @@ test('runAgentInit persists confirmed ordinary doc paths and reports edit guidan
         const persistedState = JSON.parse(fs.readFileSync(result.agentInitStatePath, 'utf8'));
         assert.equal(persistedState.OrdinaryDocPathsConfirmed, true);
         assert.deepEqual(persistedState.OrdinaryDocPaths, ['CHANGELOG.md', 'docs/plan.md']);
+        const refresh = runAgentInit({
+            targetRoot: workspaceRoot,
+            activeAgentFiles: 'AGENTS.md',
+            projectRulesUpdated: 'no',
+            skillsPrompted: 'no',
+            installRunner: () => {},
+            verifyRunner: () => ({ passed: true }),
+            manifestRunner: () => ({ passed: true })
+        });
+        assert.equal(refresh.projectRulesUpdated, true);
+        assert.equal(refresh.skillsPromptCompleted, true);
+        assert.equal(refresh.ordinaryDocPathsConfirmed, true);
+        assert.deepEqual(refresh.ordinaryDocPaths, persistedState.OrdinaryDocPaths);
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -724,7 +748,7 @@ test('runAgentInit rejects invalid confirmed ordinary doc paths before persisten
     }
 });
 
-test('setup/status/agent-init handoff keeps ActiveAgentFiles as a single pending checkpoint until one explicit confirmation clears it', () => {
+test('setup/status/agent-init handoff prioritizes memory before confirming project settings', () => {
     const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-agent-init-handoff-'));
     const bundleRoot = path.join(workspaceRoot, 'garda-agent-orchestrator');
     const runtimeRoot = path.join(bundleRoot, 'runtime');
@@ -773,7 +797,7 @@ test('setup/status/agent-init handoff keeps ActiveAgentFiles as a single pending
         writeText(path.join(workspaceRoot, 'CLAUDE.md'), makeCompliantEntrypoint('CLAUDE.md'));
 
         const pendingSnapshot = getStatusSnapshot(workspaceRoot);
-        assert.equal(pendingSnapshot.agentInitializationPendingReason, 'ACTIVE_AGENT_FILES_PENDING');
+        assert.equal(pendingSnapshot.agentInitializationPendingReason, 'PROJECT_MEMORY_PENDING');
         assert.equal(pendingSnapshot.activeAgentFiles, 'AGENTS.md');
 
         const result = runAgentInit({
@@ -838,6 +862,50 @@ test('runAgentInit keeps workspace not-ready when required checkpoints are marke
 
         assert.equal(result.readyForTasks, false);
         assert.equal(result.projectRulesUpdated, false);
+    } finally {
+        fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+});
+
+test('the memory step of agent-init passes on its own and the final run stays strict', () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-agent-init-memory-step-'));
+    const bundleRoot = path.join(workspaceRoot, 'garda-agent-orchestrator');
+    const run = (options: { approved?: boolean; verifyPassed?: boolean } = {}) => runAgentInit({
+        targetRoot: workspaceRoot,
+        activeAgentFiles: 'AGENTS.md',
+        projectRulesUpdated: options.approved ? 'yes' : 'no',
+        skillsPrompted: 'no',
+        installRunner: function () {},
+        verifyRunner: () => ({ passed: options.verifyPassed !== false }),
+        manifestRunner: () => ({ passed: true })
+    });
+    try {
+        writeJson(path.join(bundleRoot, 'runtime', 'init-answers.json'), {
+            AssistantLanguage: 'English',
+            AssistantBrevity: 'concise',
+            SourceOfTruth: 'Codex',
+            EnforceNoAutoCommit: 'false',
+            ClaudeOrchestratorFullAccess: 'false',
+            TokenEconomyEnabled: 'true',
+            CollectedVia: 'CLI_NONINTERACTIVE',
+            ActiveAgentFiles: 'AGENTS.md'
+        });
+        writeText(path.join(bundleRoot, 'MANIFEST.md'), '# Manifest\n');
+        seedProjectMemoryTemplates(bundleRoot);
+        assert.equal(run().memoryStepPassed, false, 'template memory is not accepted');
+
+        seedReadyProjectMemory(bundleRoot);
+        const accepted = run();
+        assert.equal(accepted.memoryStepPassed, true);
+        assert.equal(accepted.readyForTasks, false);
+        assert.match(buildAgentInitOutput(accepted), /^AgentInit: MEMORY_ACCEPTED$/m);
+        assert.match(buildAgentInitNextStep(accepted), /^Next: project memory is accepted\. Remaining before the final agent-init: /);
+
+        for (const refused of [run({ verifyPassed: false }), run({ approved: true })]) {
+            assert.equal(refused.memoryStepPassed, false);
+            assert.equal(refused.readyForTasks, false);
+            assert.match(buildAgentInitOutput(refused), /^AgentInit: FAIL$/m);
+        }
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -1161,7 +1229,7 @@ test('runAgentInit preserves legacy-compatible workflow-config omission when the
 
         const workflowConfig = readWorkflowConfig(bundleRoot);
         const fullSuiteValidation = workflowConfig.full_suite_validation as Record<string, unknown>;
-        assert.equal(fullSuiteValidation.enabled, false);
+        assert.equal(fullSuiteValidation.enabled, true);
         assert.equal(fullSuiteValidation.command, 'pytest');
         assert.equal(Object.prototype.hasOwnProperty.call(workflowConfig, 'review_execution_policy'), false);
     } finally {

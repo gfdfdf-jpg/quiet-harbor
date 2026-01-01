@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Commande compile-gate",
-    "description": "Commande exécutée par compile-gate pour la validation compile, build et type-check. Si elle n'est pas définie dans workflow-config, compile-gate échoue en mode fail-closed jusqu'à la configuration d'une commande spécifique au projet."
+    "description": "Commande exécutée par compile-gate pour la validation compile, build et type-check. Si elle n'est pas définie dans workflow-config, compile-gate échoue en mode fail-closed jusqu'à la configuration d'une commande spécifique au projet. Les modifications dans l’interface locale passent par la même commande auditée `garda workflow set` que les paramètres des tests de la tâche et exigent une confirmation explicite."
   },
   "compile-gate-command-fallback": {
     "description": "Non défini dans workflow-config ; compile-gate échoue en mode fail-closed jusqu'à la configuration d'une commande spécifique au projet."
   },
   "full-suite-enabled": {
-    "label": "Validation complète obligatoire",
-    "description": "Détermine si la commande de test complète configurée fait partie du cycle de vie de la tâche.",
+    "label": "Validation obligatoire des tests de la tâche",
+    "description": "Détermine si la commande des tests de la tâche configurée fait partie du cycle de vie de la tâche.",
     "options": {
       "true": {
         "label": "Activé",
-        "description": "La commande de suite complète configurée est requise dans le cycle de vie de la tâche."
+        "description": "La commande des tests de la tâche configurée est requise dans le cycle de vie de la tâche."
       },
       "false": {
         "label": "Désactivé",
-        "description": "Le gate de suite complète est ignoré sauf si un autre chemin du workflow l'exige."
+        "description": "Le gate des tests de la tâche est ignoré sauf si un autre chemin du workflow l'exige."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Commande de suite complète",
-    "description": "Commande exécutée par le gate de suite complète lorsque la validation complète obligatoire est activée."
+    "label": "Commande des tests de la tâche",
+    "description": "Commande exécutée par le gate des tests de la tâche lorsque la validation obligatoire des tests de la tâche est activée."
   },
   "full-suite-timeout-ms": {
-    "label": "Délai d'expiration de la suite complète",
-    "description": "Durée maximale d'exécution de la commande de suite complète, en millisecondes."
+    "label": "Délai d'expiration des tests de la tâche",
+    "description": "Durée maximale d'exécution de la commande des tests de la tâche, en millisecondes."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Taille du résumé réussi",
-    "description": "Nombre de lignes de sortie réussies de la suite complète conservées dans les preuves compactes de la tâche."
+    "description": "Nombre de lignes de sortie réussies des tests de la tâche conservées dans les preuves compactes de la tâche."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Taille du bloc d'échec",
-    "description": "Nombre de lignes d'échec de la suite complète conservées par bloc d'erreur compact."
+    "description": "Nombre de lignes d'échec des tests de la tâche conservées par bloc d'erreur compact."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Échecs hors périmètre de la tâche",
-    "description": "Comportement du workflow lorsque la suite complète détecte un échec en dehors du périmètre de la tâche en cours.",
+    "description": "Comportement du workflow lorsque les tests de la tâche détectent un échec en dehors du périmètre de la tâche en cours.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Auditer et bloquer",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Emplacement de la suite complète",
-    "description": "Étape du cycle de vie de la tâche à laquelle le gate de suite complète obligatoire s'exécute.",
+    "label": "Emplacement des tests de la tâche",
+    "description": "Étape du cycle de vie de la tâche à laquelle le gate des tests de la tâche obligatoire s'exécute.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Après la compilation, avant les reviews",
-        "description": "Exécute la suite complète après une compilation réussie et avant le début des reviews."
+        "description": "Exécute les tests de la tâche après une compilation réussie et avant le début des reviews."
       },
       "before_test_review": {
         "label": "Avant le review test",
-        "description": "Exécute la suite complète juste avant que la review lane test ait besoin de ses preuves."
+        "description": "Exécute les tests de la tâche juste avant que la review lane test ait besoin de ses preuves."
       },
       "before_completion": {
         "label": "Avant la finalisation",
-        "description": "Reporte la suite complète jusqu'au chemin de finalisation."
+        "description": "Reporte les tests de la tâche jusqu'au chemin de finalisation."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code d'abord pour les optionnels",
-        "description": "API, performance, infra et dependency attendent un PASS code ; test reste en aval de tous les reviews upstream requis."
+        "description": "Le review code s'exécute d'abord ; après le PASS code, tous les autres reviews spécialisés requis s'exécutent en parallèle ; test reste en aval de tous les reviews upstream requis."
       },
       "strict_sequential": {
         "label": "Strictement séquentiel",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Limite de reviews non-test échoués",
-    "description": "Nombre maximal de tentatives de review non-test échouées avant réaction du garde-fou."
+    "description": "Nombre maximal de tentatives de review non-test échouées avant réaction du garde-fou. Dans les modes de review parallèles (tous sauf strict_sequential), la limite effective vaut cette valeur × 1,5, arrondie au supérieur."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Limite totale de reviews non-test",
@@ -474,22 +474,22 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Blocage sur délai full-suite",
-    "description": "Contrôle si des délais full-suite répétés bloquent la tâche et proposent une tâche de correction, ou continuent comme avertissement final.",
+    "label": "Blocage sur délai des tests de la tâche",
+    "description": "Contrôle si des délais des tests de la tâche répétés bloquent la tâche et proposent une tâche de correction, ou continuent comme avertissement final.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Les délais full-suite répétés bloquent la fin de tâche et proposent une tâche de correction."
+        "description": "Les délais des tests de la tâche répétés bloquent la fin de tâche et proposent une tâche de correction."
       },
       "false": {
         "label": "false",
-        "description": "Les délais full-suite répétés sont signalés comme avertissement et ne bloquent pas la fin."
+        "description": "Les délais des tests de la tâche répétés sont signalés comme avertissement et ne bloquent pas la fin."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Relances après délai full-suite",
-    "description": "Nombre de relances de la commande full-suite après un délai avant application de la politique de délai."
+    "label": "Relances après délai des tests de la tâche",
+    "description": "Nombre de relances de la commande des tests de la tâche après un délai avant application de la politique de délai."
   },
   "optional-checks-enabled": {
     "label": "Contrôles qualité optionnels",
@@ -497,11 +497,11 @@
     "options": {
       "true": {
         "label": "Activé",
-        "description": "Les agents exécutent les règles d’auto-vérification configurées avant les gates coûteux."
+        "description": "Lorsque des preuves de la liste de contrôle sont nécessaires, les agents exécutent les règles consultatives d’auto-vérification avant la compilation, la revue ou les tests de la tâche."
       },
       "false": {
         "label": "Désactivé",
-        "description": "Le gate optionnel quality-checklist est ignoré sans remplacer les gates obligatoires de compilation, revue ou suite complète."
+        "description": "Le gate optionnel quality-checklist est ignoré sans remplacer les gates obligatoires de compilation, revue ou validation des tests de la tâche."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Désactivé",
         "description": "Clôturer automatiquement après acceptation des sous-tâches."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Désactiver la délégation des reviews",
+    "description": "Si activé, les reviews obligatoires ne peuvent pas être déléguées à des agents relecteurs ; les contrôles de tâche et de review s'arrêtent de façon sûre au lieu de lancer des reviews.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "La délégation des reviews est coupée ; les contrôles qui exigent une review s'arrêtent."
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Les reviews obligatoires sont déléguées à des agents relecteurs."
       }
     }
   }

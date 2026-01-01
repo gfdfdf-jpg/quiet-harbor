@@ -1,9 +1,10 @@
+import { invocationPathExists } from '../../core/invocation-file-observation';
 import { navigationQueryForEvents, navigationLatestEvent, navigationLatestReview } from '../../gate-runtime/timeline/task-navigation-query';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withReviewArtifactReadBarrier } from '../../gate-runtime/review-artifacts';
-import { resolveTaskHistoryLedgerPath } from '../../gate-runtime/task-history-ledger';
+import { resolveTaskHistoryLedgerPath } from '../../gate-runtime/timeline/task-history-ledger-reader';
 import { readTaskTimelineFileMetadataSnapshot } from '../../gate-runtime/task-events';
 import { fileSha256, toPosix } from '../shared/helpers';
 import { parseTimestamp, type TaskCycleBindingSnapshot } from '../task-events-summary/task-events-summary';
@@ -193,13 +194,14 @@ export function collectEvidenceArtifacts(
     reviewsRoot: string,
     taskId: string,
     taskEventFile: string,
-    projectMemoryImpact: ProjectMemoryImpactLifecycleEvidence,
+    projectMemoryImpact: Pick<ProjectMemoryImpactLifecycleEvidence, 'required' | 'artifact_path' | 'update_artifact_path'>
+        & Partial<Pick<ProjectMemoryImpactLifecycleEvidence, 'evidence_status'>>,
     currentPreflight?: Record<string, unknown> | null
 ): EvidenceArtifact[] {
     const evidence = withReviewArtifactReadBarrier(reviewsRoot, () => (
         buildArtifactPatterns(currentPreflight).map(({ kind, suffix }) => {
             const artifactPath = path.join(reviewsRoot, `${taskId}${suffix}`);
-            const exists = fs.existsSync(artifactPath);
+            const exists = invocationPathExists(artifactPath);
             return {
                 kind,
                 path: toPosix(artifactPath),
@@ -209,13 +211,13 @@ export function collectEvidenceArtifacts(
         })
     ));
 
-    if (projectMemoryImpact.required || projectMemoryImpact.evidence_status !== 'NOT_REQUIRED') {
+    if (projectMemoryImpact.required || (projectMemoryImpact.evidence_status !== undefined && projectMemoryImpact.evidence_status !== 'NOT_REQUIRED')) {
         for (const [kind, artifactPath] of [
             ['project-memory-impact', projectMemoryImpact.artifact_path],
             ['project-memory-update', projectMemoryImpact.update_artifact_path]
         ] as const) {
             const resolvedPath = path.resolve(repoRoot, artifactPath);
-            const exists = fs.existsSync(resolvedPath);
+            const exists = invocationPathExists(resolvedPath);
             evidence.push({
                 kind,
                 path: toPosix(resolvedPath),

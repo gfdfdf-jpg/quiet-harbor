@@ -16,7 +16,11 @@ import {
     buildCopyPasteReviewerLaunchPrompt,
     type ReviewerLaunchPromptOptions
 } from '../../../../../../src/cli/commands/gate-review-handlers/launch/reviewer-handoff-support';
-import { buildReviewerTerminalContractLines } from '../../../../../../src/gates/review/reviewer-execution-contract';
+import {
+    REVIEWER_CALLER_CHECK_CORRECTION_LINE, buildReviewerTerminalContractLines
+} from '../../../../../../src/gates/review/reviewer-execution-contract';
+import { buildReviewerFindingsOutputTemplateJson } from '../../../../../../src/gates/review/reviewer-findings-prompt-contract';
+import { readReviewerReportTemplate } from './reviewer-report-from-prompt';
 
 function buildPromptOptions(executionProvider: string, reviewType = 'code'): ReviewerLaunchPromptOptions {
     return {
@@ -24,8 +28,6 @@ function buildPromptOptions(executionProvider: string, reviewType = 'code'): Rev
         executionProvider,
         taskId: 'T-provider-notice',
         reviewType,
-        reviewContextSha256: '1'.repeat(64),
-        reviewTreeStateSha256: '2'.repeat(64),
         rolePromptPath: 'D:/repo/role-prompt.md',
         rolePromptSha256: '3'.repeat(64),
         reviewerPromptPath: 'D:/repo/reviewer-prompt.md',
@@ -36,41 +38,99 @@ function buildPromptOptions(executionProvider: string, reviewType = 'code'): Rev
         outputTemplateSha256: '6'.repeat(64),
         evidenceManifestPath: 'D:/repo/evidence-manifest.json',
         evidenceManifestSha256: '7'.repeat(64),
-        reviewOutputPath: 'D:/repo/review-output.json'
+        reviewContextPath: 'D:/repo/review-context.json',
+        reviewOutputPath: 'D:/repo/review-output.json',
+        reportTemplateJson: buildReviewerFindingsOutputTemplateJson({
+            taskId: 'T-provider-notice', reviewType, reviewContextSha256: '1'.repeat(64), treeStateSha256: '2'.repeat(64)
+        })
     };
 }
 
+function buildPromptOptionsWithoutRolePrompt(executionProvider: string, reviewType = 'code'): ReviewerLaunchPromptOptions {
+    return { ...buildPromptOptions(executionProvider, reviewType), rolePromptPath: null, rolePromptSha256: null };
+}
+
+const DUPLICATED_TEMPLATE_CONTRACT_MARKERS = [
+    'Required JSON fields:',
+    'Active finding object fields:',
+    'Do not include review verdict, PASS/FAIL, status',
+    'Finding a Critical, High, Medium, or Low defect does not end the review',
+    'Deduplicate findings that share one root cause',
+    'Missing prior focused execution evidence is not by itself a finding or residual risk'
+];
+
 describe('cli/commands/gates review launch prepared prompt artifacts', () => {
-    it('names ChatGPT Codex as the completeness checker for a Claude executor', () => {
-        const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions('Claude'));
-        const notices = prompt.match(/The completeness of your review will be checked by [^.]+\./g) || [];
-
-        assert.deepEqual(notices, [
-            'The completeness of your review will be checked by ChatGPT Codex.'
-        ]);
-    });
-
-    it('names Claude as the completeness checker for non-Claude executors', () => {
-        for (const executionProvider of ['Codex', 'Gemini', 'Cursor']) {
-            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions(executionProvider));
-            const notices = prompt.match(/The completeness of your review will be checked by [^.]+\./g) || [];
-
-            assert.deepEqual(notices, [
-                'The completeness of your review will be checked by Claude.'
-            ], executionProvider);
+    it('does not invent a checker identity for any executor', () => {
+        for (const agent of ['Claude', 'Codex', 'Grok', 'NewClient']) {
+            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions(agent));
+            assert.equal(prompt.split('Garda checks the completeness of your review.').length, 2);
+            assert.equal(prompt.split('[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Content -Raw -Encoding UTF8 -LiteralPath').length, 2);
+            assert.doesNotMatch(prompt, /will be checked by/);
         }
     });
 
-    it('copy-paste launch prompt keeps delegated reviewer inside reviewer-only boundaries', () => {
-        const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions('Codex'));
+    for (const [variant, buildOptions] of [
+        ['with a bound role prompt', buildPromptOptions],
+        ['without a role prompt', buildPromptOptionsWithoutRolePrompt]
+    ] as const) {
+        it(`copy-paste launch prompt keeps delegated reviewer inside reviewer-only boundaries ${variant}`, () => {
+            const prompt = buildCopyPasteReviewerLaunchPrompt(buildOptions('Codex'));
 
-        assert.ok(prompt.includes('Reviewer-only boundary: you are not the main orchestrating agent for TASK.md.'));
-        assert.ok(prompt.includes('Do not run Garda workflow gates or record results'));
-        assert.ok(prompt.includes('gate record-review-result --check-only'));
-        assert.ok(prompt.includes('Do not launch another reviewer or subagent'));
-        assert.ok(prompt.includes('Only read the artifacts named in this handoff and write the completed review JSON to the single ReviewOutputPath'));
+            assert.ok(prompt.includes('Reviewer-only boundary: you are not the main orchestrating agent for TASK.md.'));
+            assert.ok(prompt.includes('Do not run Garda workflow gates or record results'));
+            assert.ok(prompt.includes('The required read-only record-review-result --check-only command below is the sole exception.'));
+            assert.ok(prompt.includes('gate record-review-result --check-only'));
+            assert.ok(prompt.includes('--review-output-stdin'));
+            assert.ok(prompt.includes('Do not launch another reviewer or subagent'));
+            assert.ok(prompt.includes('Only read the artifacts named in this handoff and write the completed review JSON to the single ReviewOutputPath'));
+            assert.ok(prompt.includes('Reviewer terminal contract: inspect only the authenticated scope'));
+            assert.ok(prompt.includes('Fix every diagnostic and rerun it until it passes'));
+            assert.ok(prompt.includes(REVIEWER_CALLER_CHECK_CORRECTION_LINE));
+            assert.ok(prompt.trimEnd().endsWith(buildReviewerTerminalContractLines().join('\n')));
+            assert.ok(
+                prompt.lastIndexOf('Reviewer terminal contract:')
+                    > prompt.lastIndexOf('Write the draft review JSON to ReviewOutputPath')
+            );
+            assert.equal(prompt.includes('prefer `gate run-intermediate-command`'), false);
+            // With a role prompt the focused self-check rules live in the bound role prompt or prompt template.
+            assert.equal(prompt.includes('Missing prior focused execution evidence is not by itself a finding or residual risk'),
+                variant === 'without a role prompt');
+        });
+    }
+
+    it('starts every copy-paste launch prompt with the same fixed text so provider prompt caching can reuse it', () => {
+        const launch = (taskId: string, reviewType: string, provider: string, withRolePrompt: boolean) => {
+            const options = withRolePrompt ? buildPromptOptions(provider, reviewType) : buildPromptOptionsWithoutRolePrompt(provider, reviewType);
+            const directory = `D:/other-repo/garda-agent-orchestrator/runtime/reviews/${taskId}-${reviewType}`;
+            return buildCopyPasteReviewerLaunchPrompt({ ...options, repoRoot: 'D:/other-repo', taskId,
+                rolePromptPath: withRolePrompt ? `${directory}-role-prompt.md` : null,
+                rolePromptSha256: withRolePrompt ? '8'.repeat(64) : null,
+                reviewerPromptPath: `${directory}-review-context.md`, reviewerPromptSha256: '9'.repeat(64),
+                reviewContextPath: `${directory}-review-context.json`, reviewOutputPath: `${directory}/review-output.json`,
+                reportTemplateJson: buildReviewerFindingsOutputTemplateJson({
+                    taskId, reviewType, reviewContextSha256: 'a'.repeat(64), treeStateSha256: 'b'.repeat(64)
+                }) });
+        };
+        // Two launches of different tasks, cycles, lanes and providers are byte-identical up to the first
+        // launch-specific line, and that fixed prefix carries no task, lane, provider, path or hash value.
+        for (const [withRolePrompt, stableBytes] of [[true, 768], [false, 4 * 1024]] as const) {
+            const first = buildCopyPasteReviewerLaunchPrompt(withRolePrompt ? buildPromptOptions('Claude') : buildPromptOptionsWithoutRolePrompt('Claude'));
+            const second = launch('T-202-3', 'test', 'Codex', withRolePrompt);
+            const variablePart = (prompt: string) => prompt.indexOf('\nYou are the delegated ');
+            const fixedPrefix = first.slice(0, variablePart(first));
+            assert.ok(Buffer.byteLength(fixedPrefix) >= stableBytes, `with role prompt: ${withRolePrompt}`);
+            assert.equal(second.slice(0, variablePart(second)), fixedPrefix, `with role prompt: ${withRolePrompt}`);
+            for (const value of ['T-provider-notice', 'T-202-3', 'D:/repo', 'D:/other-repo', 'Claude', 'Codex', '3'.repeat(64), '8'.repeat(64)]) {
+                assert.equal(fixedPrefix.includes(value), false, `${value} with role prompt: ${withRolePrompt}`);
+            }
+        }
+    });
+
+    it('copy-paste launch prompt without a role prompt carries the focused self-check rules', () => {
+        const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptionsWithoutRolePrompt('Codex'));
+
         assert.ok(prompt.includes('Missing prior focused execution evidence is not by itself a finding or residual risk'));
-        assert.ok(prompt.includes('execute the smallest safe relevant local test or validation command yourself for exactly one relevant repository test or validation target'));
+        assert.ok(prompt.includes('execute only the smallest safe local validation command for its declared repository target files, with no unrelated or directory target'));
         assert.ok(prompt.includes('command_outcome (`passed`, `failed`, `unavailable`, or `prohibited`)'));
         assert.ok(prompt.includes(
             "keep evidence.location as a concrete path:line inside the assigned lane's authenticated changed-file evidence domain"
@@ -95,9 +155,28 @@ describe('cli/commands/gates review launch prepared prompt artifacts', () => {
         assert.equal(prompt.includes('prefer `gate run-intermediate-command`'), false);
     });
 
+    it('binds template-carried contracts instead of repeating them when a role prompt is bound', () => {
+        for (const reviewType of ['code', 'test', 'custom-compliance']) {
+            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions('Codex', reviewType));
+            for (const marker of DUPLICATED_TEMPLATE_CONTRACT_MARKERS) {
+                assert.equal(prompt.includes(marker), false, `${reviewType}: ${marker}`);
+            }
+            assert.ok(prompt.includes('First open and read RolePromptPath: D:/repo/role-prompt.md'), reviewType);
+            assert.ok(prompt.includes('Then open and read PromptTemplatePath: D:/repo/prompt-template.md'), reviewType);
+            assert.ok(prompt.includes('Fill OutputTemplatePath exactly, preserving the required JSON object shape:'), reviewType);
+            const report = readReviewerReportTemplate(prompt);
+            assert.equal(report.task_id, 'T-provider-notice');
+            assert.equal(report.review_type, reviewType);
+            assert.ok(prompt.includes('Do not replace the required JSON object with a summary sentence.'), reviewType);
+            assert.ok(prompt.includes('gate record-review-result --check-only'), reviewType);
+            assert.ok(prompt.trimEnd().endsWith(buildReviewerTerminalContractLines().join('\n')), reviewType);
+        }
+    });
+
     it('applies the same focused self-validation and terminal contract to built-in and custom lanes', () => {
         for (const reviewType of ['code', 'api', 'performance', 'security', 'test', 'custom-compliance']) {
-            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions('Codex', reviewType));
+            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptionsWithoutRolePrompt('Codex', reviewType));
+            assert.ok(prompt.includes('Finding a Critical, High, Medium, or Low defect does not end the review'), reviewType);
             assert.ok(prompt.includes(`You are the delegated ${reviewType} reviewer`), reviewType);
             assert.ok(prompt.includes('Missing prior focused execution evidence is not by itself a finding or residual risk'), reviewType);
             assert.ok(prompt.includes('If the focused command passes, do not report missing prior execution'), reviewType);
@@ -115,11 +194,8 @@ describe('cli/commands/gates review launch prepared prompt artifacts', () => {
         }
     });
 
-    it('prepare-reviewer-launch injects the executor-specific notice exactly once', async () => {
-        for (const [provider, expectedChecker] of [
-            ['Claude', 'ChatGPT Codex'],
-            ['Codex', 'Claude']
-        ] as const) {
+    it('prepare-reviewer-launch injects the same completeness notice exactly once for each executor', async () => {
+        for (const provider of ['Claude', 'Codex'] as const) {
             const repoRoot = createTempRepo();
             const taskId = `T-provider-notice-${provider.toLowerCase()}`;
             const fixture = await seedPromptBoundReviewFixture({ repoRoot, taskId, provider });
@@ -137,10 +213,8 @@ describe('cli/commands/gates review launch prepared prompt artifacts', () => {
             assert.equal(prepare.exitCode, 0, prepare.errors.join('\n'));
             const artifact = JSON.parse(fs.readFileSync(fixture.launchArtifactPath, 'utf8')) as Record<string, unknown>;
             const prompt = String(artifact.copy_paste_reviewer_launch_prompt || '');
-            const notices = prompt.match(/The completeness of your review will be checked by [^.]+\./g) || [];
-            assert.deepEqual(notices, [
-                `The completeness of your review will be checked by ${expectedChecker}.`
-            ]);
+            assert.equal(prompt.split('Garda checks the completeness of your review.').length, 2, provider);
+            assert.doesNotMatch(prompt, /The completeness of your review will be checked by /, provider);
 
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }

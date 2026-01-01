@@ -6,6 +6,30 @@ import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { withRecoverableFileTransaction, type FileTransactionOptions } from '../../../src/core/recoverable-file-transaction';
 
+import { assertWorkflowTransactionReadable, workflowTransactionPaths } from '../../../src/core/workflow-transaction-state';
+
+test('workflow reads tolerate a dead local writer only if there is no recovery journal', t => {
+    const { root } = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { lockPath, journalPath } = workflowTransactionPaths(root);
+    fs.mkdirSync(lockPath, { recursive: true });
+    const check = () => assertWorkflowTransactionReadable(root);
+    const owner = (pid: number, hostname = os.hostname()) => fs.writeFileSync(path.join(lockPath, 'owner.json'),
+        JSON.stringify({ lock_id: 'workflow-test', pid, hostname, created_at_utc: new Date().toISOString() }));
+    assert.throws(check, /transaction is in progress/);
+    owner(process.pid);
+    assert.throws(check, /transaction is in progress/);
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+    assert.equal(child.status, 0);
+    owner(child.pid, 'another-host');
+    assert.throws(check, /transaction is in progress/);
+    owner(child.pid);
+    assert.doesNotThrow(check);
+    assert.ok(fs.existsSync(lockPath), 'reads do not remove locks');
+    fs.writeFileSync(journalPath, '{}');
+    assert.throws(check, /recovery is pending/);
+});
+
 const modulePath = require.resolve('../../../src/core/recoverable-file-transaction');
 const participants = ['config', 'policy', 'audit', 'receipt', 'manifest'];
 

@@ -91,7 +91,7 @@ export function measureBackupStorage(mode: string): void {
         if (opened === descriptor) result.spoolClosed = true;
     });
     if (mode === 'retained-baseline') {
-        // Model former capture retention only, not the full historical restore implementation.
+        // The comparison baseline keeps every preimage in memory.
         const snapshots = input.files.map(file => readAuthenticatedRepoFileSnapshot(
             input.repoRoot, file.path, 64 * 1024 * 1024
         ));

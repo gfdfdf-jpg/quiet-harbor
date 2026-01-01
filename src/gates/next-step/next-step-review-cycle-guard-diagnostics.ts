@@ -7,7 +7,8 @@ import {
     type ReviewCycleAttemptDiagnostics,
     type ReviewCycleFreshReuseSummary,
     type ReviewCycleGuardEvaluation,
-    type ReviewCycleGuardReadAttempt
+    type ReviewCycleGuardReadAttempt,
+    type ReviewCycleScopeHashSummary
 } from './next-step-review-cycle-guard-types';
 
 function createReviewCycleAttemptCountSummary(): ReviewCycleAttemptCountSummary {
@@ -49,28 +50,40 @@ function sortReviewCycleCountRecord<T>(record: Record<string, T>): Record<string
     );
 }
 
-export function buildReviewCycleAttemptDiagnostics(
+type ReviewCycleScopeHashCounts = ReviewCycleAttemptCountSummary & ReviewCycleFreshReuseSummary;
+
+interface ReviewCycleAttemptTally {
+    /** Attempts of the lanes that count toward the guard. A reused review is no attempt of its own. */
+    guard: { attempts: ReviewCycleAttemptCountSummary; freshReused: ReviewCycleFreshReuseSummary };
+    freshReusedByType: Map<string, ReviewCycleFreshReuseSummary>;
+    scopeHashCountsByType: Map<string, Map<string, ReviewCycleScopeHashCounts>>;
+    currentScope: {
+        totalAttemptCount: number;
+        guardAttempts: ReviewCycleAttemptCountSummary;
+        guardAttemptsByType: Map<string, ReviewCycleAttemptCountSummary>;
+    };
+}
+
+function getOrCreateCounts<T>(countsByKey: Map<string, T>, key: string, create: () => T): T {
+    let counts = countsByKey.get(key);
+    if (!counts) {
+        counts = create();
+        countsByKey.set(key, counts);
+    }
+    return counts;
+}
+
+function tallyReviewCycleAttempts(
     attempts: ReviewCycleGuardReadAttempt[],
     excludedReviewTypes: string[]
-): ReviewCycleAttemptDiagnostics {
+): ReviewCycleAttemptTally {
     const excluded = new Set(excludedReviewTypes.map((entry) => entry.trim().toLowerCase()).filter(Boolean));
-    const currentScopeCountsByType = new Map<string, ReviewCycleAttemptCountSummary>();
-    const freshReusedByType = new Map<string, ReviewCycleFreshReuseSummary>();
-    const scopeHashCountsByType = new Map<string, Map<string, {
-        total: number;
-        failed: number;
-        passed: number;
-        pending: number;
-        fresh: number;
-        reused: number;
-    }>>();
-    let freshNonTestReviewCount = 0;
-    let reusedNonTestReviewCount = 0;
-    let cumulativeTotalNonTestReviewCount = 0;
-    let cumulativeFailedNonTestReviewCount = 0;
-    let currentScopeTotalAttemptCount = 0;
-    let currentScopeTotalNonTestReviewCount = 0;
-    let currentScopeFailedNonTestReviewCount = 0;
+    const guard = { attempts: createReviewCycleAttemptCountSummary(), freshReused: createReviewCycleFreshReuseSummary() };
+    const freshReusedByType: ReviewCycleAttemptTally['freshReusedByType'] = new Map();
+    const scopeHashCountsByType: ReviewCycleAttemptTally['scopeHashCountsByType'] = new Map();
+    const currentScope: ReviewCycleAttemptTally['currentScope'] = {
+        totalAttemptCount: 0, guardAttempts: createReviewCycleAttemptCountSummary(), guardAttemptsByType: new Map()
+    };
 
     for (const attempt of attempts) {
         countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:74');
@@ -79,119 +92,90 @@ export function buildReviewCycleAttemptDiagnostics(
             continue;
         }
         const countsTowardGuard = !excluded.has(reviewType);
-        const freshReused = freshReusedByType.get(reviewType) || createReviewCycleFreshReuseSummary();
-        recordReviewCycleFreshReuse(freshReused, attempt);
-        freshReusedByType.set(reviewType, freshReused);
+        const isGuardAttempt = countsTowardGuard && !attempt.reused;
+        recordReviewCycleFreshReuse(getOrCreateCounts(freshReusedByType, reviewType, createReviewCycleFreshReuseSummary), attempt);
         if (countsTowardGuard) {
-            if (attempt.reused) {
-                reusedNonTestReviewCount += 1;
-            } else {
-                cumulativeTotalNonTestReviewCount += 1;
-                freshNonTestReviewCount += 1;
-                if (attempt.failed) {
-                    cumulativeFailedNonTestReviewCount += 1;
-                }
-            }
+            recordReviewCycleFreshReuse(guard.freshReused, attempt);
         }
-
-        if (!attempt.scopeHash) {
-            if (attempt.currentScope) {
-                currentScopeTotalAttemptCount += 1;
-                if (countsTowardGuard && !attempt.reused) {
-                    const currentScopeCounts = currentScopeCountsByType.get(reviewType) || createReviewCycleAttemptCountSummary();
-                    recordReviewCycleAttemptCount(currentScopeCounts, attempt);
-                    currentScopeCountsByType.set(reviewType, currentScopeCounts);
-                    currentScopeTotalNonTestReviewCount += 1;
-                    if (attempt.failed) {
-                        currentScopeFailedNonTestReviewCount += 1;
-                    }
-                }
-            }
+        if (isGuardAttempt) {
+            recordReviewCycleAttemptCount(guard.attempts, attempt);
+        }
+        if (attempt.scopeHash) {
+            const scopeCounts = getOrCreateCounts(
+                getOrCreateCounts(scopeHashCountsByType, reviewType, () => new Map<string, ReviewCycleScopeHashCounts>()),
+                attempt.scopeHash,
+                () => ({ ...createReviewCycleAttemptCountSummary(), ...createReviewCycleFreshReuseSummary() })
+            );
+            recordReviewCycleAttemptCount(scopeCounts, attempt);
+            recordReviewCycleFreshReuse(scopeCounts, attempt);
+        }
+        if (!attempt.currentScope) {
             continue;
         }
-        let scopeHashCounts = scopeHashCountsByType.get(reviewType);
-        if (!scopeHashCounts) {
-            scopeHashCounts = new Map();
-            scopeHashCountsByType.set(reviewType, scopeHashCounts);
-        }
-        const scopeCounts = scopeHashCounts.get(attempt.scopeHash) || {
-            total: 0,
-            failed: 0,
-            passed: 0,
-            pending: 0,
-            fresh: 0,
-            reused: 0
-        };
-        scopeCounts.total += 1;
-        if (attempt.failed) {
-            scopeCounts.failed += 1;
-        } else if (attempt.passed) {
-            scopeCounts.passed += 1;
-        } else {
-            scopeCounts.pending += 1;
-        }
-        if (attempt.reused) {
-            scopeCounts.reused += 1;
-        } else {
-            scopeCounts.fresh += 1;
-        }
-        scopeHashCounts.set(attempt.scopeHash, scopeCounts);
-
-        if (attempt.currentScope) {
-            currentScopeTotalAttemptCount += 1;
-            if (countsTowardGuard && !attempt.reused) {
-                const currentScopeCounts = currentScopeCountsByType.get(reviewType) || createReviewCycleAttemptCountSummary();
-                recordReviewCycleAttemptCount(currentScopeCounts, attempt);
-                currentScopeCountsByType.set(reviewType, currentScopeCounts);
-                currentScopeTotalNonTestReviewCount += 1;
-                if (attempt.failed) {
-                    currentScopeFailedNonTestReviewCount += 1;
-                }
-            }
+        currentScope.totalAttemptCount += 1;
+        if (isGuardAttempt) {
+            recordReviewCycleAttemptCount(currentScope.guardAttempts, attempt);
+            recordReviewCycleAttemptCount(
+                getOrCreateCounts(currentScope.guardAttemptsByType, reviewType, createReviewCycleAttemptCountSummary), attempt
+            );
         }
     }
+    return { guard, freshReusedByType, scopeHashCountsByType, currentScope };
+}
 
+/** The five scopes this lane was reviewed on most often. */
+function summarizeTopScopeHashes(
+    attempts: ReviewCycleGuardReadAttempt[],
+    reviewType: string,
+    scopeHashCounts: Map<string, ReviewCycleScopeHashCounts>
+): ReviewCycleScopeHashSummary[] {
+    return countNextStepArrayCopy('visit:next-step-review-cycle-guard-diagnostics:copy:161', countNextStepArrayCopy('visit:next-step-review-cycle-guard-diagnostics:copy:161', [...scopeHashCounts.entries()])
+        .sort(([leftHash, leftCounts], [rightHash, rightCounts]) =>
+            (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:161'), rightCounts.total - leftCounts.total || leftHash.localeCompare(rightHash))
+        )
+        .slice(0, 5))
+        .map(([scopeHash, counts]) => (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:161'), ({
+            scope_hash: scopeHash,
+            total: counts.total,
+            failed: counts.failed,
+            passed: counts.passed,
+            pending: counts.pending,
+            fresh: counts.fresh,
+            reused: counts.reused,
+            current_scope: attempts.some((attempt) =>
+                (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:174'), attempt.reviewType.trim().toLowerCase() === reviewType
+                && attempt.scopeHash === scopeHash
+                && attempt.currentScope)
+            )
+        })));
+}
+
+export function buildReviewCycleAttemptDiagnostics(
+    attempts: ReviewCycleGuardReadAttempt[],
+    excludedReviewTypes: string[]
+): ReviewCycleAttemptDiagnostics {
+    const { guard, freshReusedByType, scopeHashCountsByType, currentScope } = tallyReviewCycleAttempts(attempts, excludedReviewTypes);
     const sortedScopeHashCountEntries = countNextStepArrayCopy('visit:next-step-review-cycle-guard-diagnostics:copy:152', [...scopeHashCountsByType.entries()])
         .sort(([left], [right]) => (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:152'), left.localeCompare(right)));
     const scopeHashCountByReviewType = Object.fromEntries(
         sortedScopeHashCountEntries.map(([reviewType, scopeHashCounts]) => (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:155'), [reviewType, scopeHashCounts.size]))
     );
     const topScopeHashesByReviewType = Object.fromEntries(
-        sortedScopeHashCountEntries
-            .map(([reviewType, scopeHashCounts]) => (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:158'), [
-                reviewType,
-                countNextStepArrayCopy('visit:next-step-review-cycle-guard-diagnostics:copy:161', countNextStepArrayCopy('visit:next-step-review-cycle-guard-diagnostics:copy:161', [...scopeHashCounts.entries()])
-                    .sort(([leftHash, leftCounts], [rightHash, rightCounts]) =>
-                        (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:161'), rightCounts.total - leftCounts.total || leftHash.localeCompare(rightHash))
-                    )
-                    .slice(0, 5))
-                    .map(([scopeHash, counts]) => (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:161'), ({
-                        scope_hash: scopeHash,
-                        total: counts.total,
-                        failed: counts.failed,
-                        passed: counts.passed,
-                        pending: counts.pending,
-                        fresh: counts.fresh,
-                        reused: counts.reused,
-                        current_scope: attempts.some((attempt) =>
-                            (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:174'), attempt.reviewType.trim().toLowerCase() === reviewType
-                            && attempt.scopeHash === scopeHash
-                            && attempt.currentScope)
-                        )
-                    })))
-            ]))
+        sortedScopeHashCountEntries.map(([reviewType, scopeHashCounts]) => (countNextStepWork('visit:next-step-review-cycle-guard-diagnostics:event:158'), [
+            reviewType, summarizeTopScopeHashes(attempts, reviewType, scopeHashCounts)
+        ]))
     );
 
     return {
         cumulative_total_attempt_count: attempts.length,
-        cumulative_total_non_test_review_count: cumulativeTotalNonTestReviewCount,
-        cumulative_failed_non_test_review_count: cumulativeFailedNonTestReviewCount,
-        current_scope_total_attempt_count: currentScopeTotalAttemptCount,
-        current_scope_total_non_test_review_count: currentScopeTotalNonTestReviewCount,
-        current_scope_failed_non_test_review_count: currentScopeFailedNonTestReviewCount,
-        fresh_non_test_review_count: freshNonTestReviewCount,
-        reused_non_test_review_count: reusedNonTestReviewCount,
-        current_scope_counts_by_review_type: sortReviewCycleCountRecord(Object.fromEntries(currentScopeCountsByType.entries())),
+        cumulative_total_non_test_review_count: guard.attempts.total,
+        cumulative_failed_non_test_review_count: guard.attempts.failed,
+        current_scope_total_attempt_count: currentScope.totalAttemptCount,
+        current_scope_total_non_test_review_count: currentScope.guardAttempts.total,
+        current_scope_failed_non_test_review_count: currentScope.guardAttempts.failed,
+        fresh_non_test_review_count: guard.freshReused.fresh,
+        reused_non_test_review_count: guard.freshReused.reused,
+        current_scope_counts_by_review_type: sortReviewCycleCountRecord(Object.fromEntries(currentScope.guardAttemptsByType.entries())),
         fresh_reused_by_review_type: sortReviewCycleCountRecord(Object.fromEntries(freshReusedByType.entries())),
         scope_hash_count_by_review_type: scopeHashCountByReviewType,
         top_scope_hashes_by_review_type: topScopeHashesByReviewType

@@ -214,8 +214,8 @@ export async function handleUiReviewCatalogRequest(
     let normalized: UiReviewCatalogRequest;
     try {
         normalized = normalizeRequest(await readJsonBody(request, 32 * 1024));
-    } catch (error: unknown) {
-        sendApiError(response, 400, error instanceof Error ? error.message : String(error), 'invalid_review_catalog_request');
+    } catch {
+        sendApiError(response, 400, 'Invalid review catalog request.', 'invalid_review_catalog_request');
         return;
     }
 
@@ -263,11 +263,11 @@ export async function handleUiReviewCatalogRequest(
         sendJson(response, 200, responsePayload(normalized, appliedResult, 'executed', {
             transaction_status: transaction.status
         }));
-    } catch (error: unknown) {
+    } catch {
         sendApiError(
             response,
             409,
-            error instanceof Error ? error.message : String(error),
+            'Review catalog change rejected. Refresh the preview and check the request.',
             'review_catalog_guard_rejected'
         );
     }

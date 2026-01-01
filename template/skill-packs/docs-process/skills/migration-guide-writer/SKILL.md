@@ -21,7 +21,7 @@ metadata:
   role: specialist
   scope: authoring
   output-format: documentation
-  related-skills: code-review, api-contract-review, changelog
+  related-skills: code-review, api-contract-review, changelog-writer
 ---
 
 # Migration Guide Writer

@@ -100,6 +100,7 @@ describe('runCleanup', () => {
         const artifact = path.join(runtimeDir, 'compact', taskId);
         fs.mkdirSync(artifact, { recursive: true });
         fs.writeFileSync(path.join(artifact, 'stdout.log'), 'fresh disposable output');
+        fs.utimesSync(path.join(artifact, 'stdout.log'), mtimeMs / 1000, mtimeMs / 1000);
         fs.utimesSync(artifact, mtimeMs / 1000, mtimeMs / 1000);
         return artifact;
     }
@@ -159,7 +160,10 @@ describe('runCleanup', () => {
             ageDays: 45
         });
         const lowercaseActiveReviewPath = path.join(reviewsDir, 't-001-preflight.json');
+        const activeContext = path.join(reviewsDir, 'T-001-code-review-context.json');
+        const inactiveContext = path.join(reviewsDir, 'T-002-code-review-context.json');
         fs.writeFileSync(lowercaseActiveReviewPath, JSON.stringify({ task_id: 't-001' }), 'utf8');
+        for (const context of [activeContext, inactiveContext]) fs.writeFileSync(context, '{}');
         const activeEventPath = createTaskEventFile(eventsDir, 'T-001');
         const activeCachePath = path.join(eventsDir, 'T-001.completeness.json');
         fs.writeFileSync(activeCachePath, '{}', 'utf8');
@@ -168,6 +172,8 @@ describe('runCleanup', () => {
         for (const entryPath of [
             ...activeReviewPaths,
             lowercaseActiveReviewPath,
+            activeContext,
+            inactiveContext,
             activeEventPath,
             activeCachePath,
         ]) {
@@ -182,14 +188,14 @@ describe('runCleanup', () => {
         });
 
         assert.ok(result.removed.some((item) => item.path.endsWith('T-002.jsonl')));
-        assert.ok(result.removed.some((item) => item.path.endsWith('T-002-task-mode.json')));
-        assert.ok(result.removed.some((item) => item.path.endsWith('T-002-final-closeout.json')));
+        assert.ok(result.removed.some((item) => item.path === inactiveContext));
+        assert.ok(compactableDone.reviewPaths.every(file => fs.existsSync(file)));
         assert.equal(fs.existsSync(activeEventPath), true, 'active task timeline should be preserved');
         assert.equal(fs.existsSync(activeCachePath), true, 'active task completeness cache should be preserved');
         assert.equal(fs.existsSync(path.join(reviewsDir, 'T-001-task-mode.json')), true, 'active task review artifacts should be preserved');
         assert.equal(fs.existsSync(lowercaseActiveReviewPath), true, 'active task lowercase review artifacts should be preserved');
+        assert.ok(fs.existsSync(activeContext));
         assert.equal(fs.existsSync(compactableDone.timelinePath), false, 'eligible DONE task timeline should be compacted');
-        assert.equal(fs.existsSync(path.join(reviewsDir, 'T-002-task-mode.json')), false, 'inactive task review artifacts should be removed');
     });
 
     it('keeps latest runtime-retention tasks by artifact mtime instead of lexical task id order', () => {
@@ -423,17 +429,17 @@ describe('runCleanup', () => {
             fs.utimesSync(entryPath, past, past);
         }
 
-        const result = runCleanup({
+        // An unreadable queue may hide queue-only active tasks, so confirmed cleanup is refused before any deletion.
+        assert.throws(() => runCleanup({
             targetRoot: tmpDir,
             bundleRoot,
             dryRun: false,
             retentionPolicy: { maxAgeDays: 30, maxBackups: 0, maxReviews: 0, maxTaskEvents: 0 }
-        });
+        }), /Active task discovery is unknown, so runtime cleanup is refused[\s\S]*task queue TASK\.md/u);
 
         assert.equal(fs.existsSync(path.join(reviewsDir, 'T-001-task-mode.json')), true, 'review artifacts should be preserved when TASK.md is unreadable');
         assert.equal(fs.existsSync(eventPath), true, 'task-event artifacts should be preserved when TASK.md is unreadable');
-        assert.equal(fs.existsSync(backupPath), false, 'non-task artifacts may still be cleaned');
-        assert.ok(result.removed.some((item) => item.path === backupPath), 'cleanup should still remove ordinary retention candidates');
+        assert.equal(fs.existsSync(backupPath), true, 'nothing is removed while discovery is unknown');
     });
 
     it('fails closed for task artifacts when TASK.md is missing', () => {
@@ -507,9 +513,9 @@ describe('runCleanup', () => {
 
         assert.equal(fs.existsSync(path.join(reviewsDir, 'T-001-task-mode.json')), true, 'runtime-active task review artifacts should survive stale TASK.md state');
         assert.equal(fs.existsSync(activeEventPath), true, 'runtime-active task timeline should survive stale TASK.md state');
-        assert.equal(fs.existsSync(path.join(reviewsDir, 'T-002-task-mode.json')), false, 'terminal runtime task review artifacts should still be eligible for cleanup');
+        assert.ok(compactableDone.reviewPaths.every(file => fs.existsSync(file)));
         assert.equal(fs.existsSync(compactableDone.timelinePath), false, 'terminal runtime task timeline should still be eligible for cleanup');
-        assert.ok(result.removed.some((item) => item.path.endsWith('T-002-task-mode.json')));
+        assert.ok(result.removed.some((item) => item.path === compactableDone.timelinePath));
     });
 
     it('builds a runtime retention preview for eligible cleanup candidates', () => {
@@ -667,9 +673,9 @@ describe('runCleanup', () => {
 
         assert.equal(fs.existsSync(path.join(reviewsDir, 'T-001-task-mode.json')), true, 'fresh lifecycle restart should preserve recovered task artifacts');
         assert.equal(fs.existsSync(restartedEventPath), true, 'fresh lifecycle restart should preserve recovered task timeline');
-        assert.equal(fs.existsSync(path.join(reviewsDir, 'T-002-task-mode.json')), false, 'older terminal task should still be eligible for cleanup');
+        assert.ok(compactableDone.reviewPaths.every(file => fs.existsSync(file)));
         assert.equal(fs.existsSync(compactableDone.timelinePath), false, 'older terminal task timeline should still be eligible for cleanup');
-        assert.ok(result.removed.some((item) => item.path.endsWith('T-002-task-mode.json')));
+        assert.ok(result.removed.some((item) => item.path === compactableDone.timelinePath));
     });
 
     it('does not let stale active TASK.md rows block compaction for verified healthy DONE tasks', () => {
@@ -695,9 +701,38 @@ describe('runCleanup', () => {
             retentionPolicy: { maxAgeDays: 30, maxReviews: 0, maxTaskEvents: 0 }
         });
 
-        assert.equal(fs.existsSync(path.join(reviewsDir, 'T-001-task-mode.json')), false, 'verified healthy DONE evidence should override stale active TASK.md rows');
+        assert.ok(compactableDone.reviewPaths.every(file => fs.existsSync(file)));
         assert.equal(fs.existsSync(compactableDone.timelinePath), false, 'verified healthy DONE timeline should still compact');
-        assert.ok(result.removed.some((item) => item.path.endsWith('T-001-task-mode.json')));
+        assert.ok(result.removed.some((item) => item.path === compactableDone.timelinePath));
+    });
+
+    it('previews a DONE task compacted into a verified ledger as healthy with nothing left to delete', () => {
+        writeTaskQueue(tmpDir, [{ id: 'T-002', status: '🟩 DONE', title: 'Completed task' }]);
+        const compacted = seedHealthyDoneTaskArtifacts({ bundleRoot, taskId: 'T-002', ageDays: 45 });
+        const retentionPolicy = { maxAgeDays: 30, maxReviews: 0, maxTaskEvents: 0 };
+        runCleanup({ targetRoot: tmpDir, bundleRoot, dryRun: false, retentionPolicy });
+        assert.equal(fs.existsSync(compacted.timelinePath), false, 'first cleanup compacts the timeline');
+        assert.equal(fs.existsSync(compacted.ledgerPath), true, 'first cleanup keeps the verified ledger');
+
+        const rerun = runCleanup({ targetRoot: tmpDir, bundleRoot, dryRun: true, retentionPolicy });
+        const task = rerun.runtimeRetentionPreview!.tasks.find((entry) => entry.task_id === 'T-002');
+        assert.ok(task);
+        assert.equal(task!.health_state, 'healthy_done');
+        assert.equal(task!.retention_tier, 'compact_ledger_candidate');
+        assert.equal(task!.ledger_status, 'VERIFIED');
+        assert.ok(task!.reasons.includes('Timeline compacted into verified ledger.'));
+        assert.equal(rerun.runtimeRetentionPreview!.health_states.tampered, 0);
+        assert.deepEqual(rerun.skipped, [], 'a re-selection finds nothing deletable');
+
+        const ledger = JSON.parse(fs.readFileSync(compacted.ledgerPath, 'utf8')) as Record<string, unknown>;
+        fs.writeFileSync(compacted.ledgerPath, JSON.stringify({ ...ledger, audit_status: 'BLOCKED' }), 'utf8');
+        const blockedAudit = runCleanup({ targetRoot: tmpDir, bundleRoot, dryRun: true, retentionPolicy })
+            .runtimeRetentionPreview!.tasks.find((entry) => entry.task_id === 'T-002');
+        assert.equal(blockedAudit?.health_state, 'tampered', 'a verified ledger of a blocked audit is not a healthy compaction');
+        fs.writeFileSync(compacted.ledgerPath, JSON.stringify({ ...ledger, verification: { status: 'INCOMPLETE', issues: [] } }), 'utf8');
+        const unverified = runCleanup({ targetRoot: tmpDir, bundleRoot, dryRun: true, retentionPolicy })
+            .runtimeRetentionPreview!.tasks.find((entry) => entry.task_id === 'T-002');
+        assert.equal(unverified?.health_state, 'tampered', 'a missing timeline without a verified ledger stays tampered');
     });
 
     it('prunes aggregate log when over maxAggregateLines', () => {

@@ -449,7 +449,7 @@ test('orchestration happy path reaches DONE from setup through task audit', { co
         }), 'load-rule-pack TASK_ENTRY');
 
         assertNextGate(workspaceRoot, 'handshake-diagnostics');
-        assertGatePassed(runHandshakeDiagnosticsCommand({
+        assertGatePassed(runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot: workspaceRoot,
             taskId: TASK_ID,
             provider: 'Codex',
