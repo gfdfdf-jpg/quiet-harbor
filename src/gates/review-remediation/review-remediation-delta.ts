@@ -2,8 +2,11 @@ import { countNextStepWork } from '../../core/next-step-measurement';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { declaredFileRole, type FileRoleBindings } from '../../core/file-role-bindings';
+import { isPlainRecord } from '../../core/records';
 
-import { sha256RedactedJsonPayload } from '../../core/redaction';
+import { redactSecretText, sha256RedactedJsonPayload } from '../../core/redaction';
+import type { ResolvedClassificationConfig } from '../preflight/classify-change';
+import { resolveReviewReuseClassificationConfig } from '../review-reuse/review-reuse';
 import {
     CODE_EXTENSION_GROUP,
     DEFAULT_INFRA_TRIGGER_REGEXES,
@@ -26,11 +29,13 @@ import {
     type ReviewRemediationProtectedBoundarySignal
 } from '../../policy/review-remediation-mode-policy';
 import { normalizePath } from '../shared/helpers';
-import { isReviewRemediationDependencyManifestPath, isReviewRemediationFixtureDataPath, isTestLikeRemediationPath } from './review-remediation-scope-boundary';
+import { CONFIGURATION_FILE_NAME_PATTERN, hasScriptShebang, isReviewRemediationDependencyManifestPath,
+    isReviewRemediationFixtureDataPath, isTestDataPath, isTestLikeRemediationPath, JEST_SNAPSHOT_PATTERN } from './review-remediation-scope-boundary';
 import { buildReviewRemediationFindingScope } from './review-remediation-finding-scope';
 import {
     buildReviewRemediationDeltaBase,
     getReviewRemediationDeltaBaseViolations,
+    hasAlignedLineEvidence,
     REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_FILES,
     type ReviewRemediationDeltaBaseEntry
 } from './review-remediation-delta-contract';
@@ -119,6 +124,8 @@ export interface ReviewRemediationDeltaClassification {
     deletions_total: number | null;
     changed_lines_total: number | null;
     readable_diff: ReviewRemediationReadableDiffEvidence;
+    /** Exact preflight bytes let the independent verifier authenticate task-local roles. */
+    task_role_preflight_text?: string;
     mode_policy_assessment?: ReviewRemediationModeAssessment;
     /** Carried passed lanes may need their own earlier reviewed tree as the DELTA base. */
     lane_deltas?: Record<string, ReviewRemediationDeltaClassification>;
@@ -164,7 +171,7 @@ export interface ClassifyReviewRemediationDeltaOptions {
     uncertainCrossFileImpact?: boolean;
 }
 
-const GENERATED_PATH_PATTERN = /(?:^|\/)(?:\.node-build|\.scripts-build|generated|__generated__|snapshots?)(?:\/|$)|\.snap$|[._]generated\.[^/]+$|\.(?:pb|pb\.gw|g|designer|freezed|min)\.[^/]+$|_pb2(?:_grpc)?\.pyi?$|_pb\.(?:js|d\.ts)$|(?:^|\/)zz_generated[^/]*$|\.gen\.[^/]+$|_gen\.go$/iu;
+const GENERATED_PATH_PATTERN = /(?:^|\/)(?:\.node-build|\.scripts-build|generated|__generated__|snapshots?)(?:\/|$)|[._]generated\.[^/]+$|\.(?:pb|pb\.gw|g|designer|freezed|min)\.[^/]+$|_pb2(?:_grpc)?\.pyi?$|_pb\.(?:js|d\.ts)$|(?:^|\/)zz_generated[^/]*$|\.gen\.[^/]+$|_gen\.go$/iu;
 // Third-party code, at any depth outside test folders: a test file inside it is not a test of this project.
 const VENDORED_PATH_PATTERN = /(?:^|\/)(?:vendor|third[-_]?party|node_modules|Pods|DerivedData|__pycache__|\.gradle|\.next|\.nuxt)\//iu;
 const BUILD_OUTPUT_PATH_PATTERN = /(?:^|\/)(?:gen|obj|target|build|_build|out|coverage|dist)\//iu;
@@ -194,18 +201,9 @@ const DEFAULT_STRUCTURAL_PATTERN_SOURCES = new Set(
 // Runtime and tool configuration, including configuration files kept under source roots; source code in
 // a `config` package below a source root is not configuration (see `isSourceCodeInConfigPackage`).
 const CONFIGURATION_FOLDER_PATTERN = /(?:^|\/)configs?\//iu;
-const CONFIGURATION_FILE_PATTERN = new RegExp([
-    '\\.(?:ya?ml|toml|ini|cfg|conf|properties|config|plist)$',
-    '(?:^|/)\\.env(?:\\.[^/]+)?$',
-    '(?:^|/)\\.[^/]+rc(?:\\.[^/]+)?$',
-    '(?:^|/)[^/]+\\.config\\.[^/]+$',
-    '(?:^|/)[^/]+\\.conf\\.[^/]+$',
-    '(?:^|/)[^/]*(?:config|settings)[^/]*\\.(?:jsonc?|xml)$',
-    '(?:^|/)(?:(?:local|base|dev|prod|production|staging)_)?settings(?:_[^/]+)?\\.py$',
-    '(?:^|/)settings/(?:[^/]+/)*[^/]+\\.py$',
-    '\\.gradle(?:\\.kts)?$',
-    '(?:^|/)buildSrc/'
-].join('|'), 'iu');
+const CONFIGURATION_FILE_PATTERN = new RegExp(
+    `\\.(?:ya?ml|toml|ini|cfg|conf|properties|config|plist)$|${CONFIGURATION_FILE_NAME_PATTERN.source}`, 'iu'
+);
 const DOCUMENTATION_FOLDER_PATTERN = /(?:^|\/)docs?\//iu;
 // Data for tests: manifests and documents here are inputs of a test, not project files.
 
@@ -308,6 +306,7 @@ function categorizeFile(options: {
     lineDeltaUnavailableReason: string | null;
     baselineStatus: ReviewRemediationDeltaBaseEntry['status'];
     currentStatus: ReviewRemediationDeltaBaseEntry['status'];
+    modes?: readonly [number | null, number | null];
     testPathRegexes: readonly string[];
     structuralPatterns: readonly RegExp[];
     structuralThreshold: number;
@@ -329,7 +328,8 @@ function categorizeFile(options: {
     if (role === 'source') return { category: 'production', reason: 'path has an explicit source role' };
     const testLike = isTestLikeRemediationPath(options.filePath, options.testPathRegexes, options.fileRoles);
     const testCode = testLike && CODE_FILE_PATTERN.test(options.filePath);
-    if (role !== 'test' && GENERATED_PATH_PATTERN.test(options.filePath)) {
+    const testSnapshot = testLike && JEST_SNAPSHOT_PATTERN.test(options.filePath);
+    if (role !== 'test' && (GENERATED_PATH_PATTERN.test(options.filePath) || !testSnapshot && /\.snap$/iu.test(options.filePath))) {
         return { category: 'generated_churn', reason: 'path is a generated or snapshot artifact' };
     }
     // What a folder means depends on what contains it: a test folder owns everything below it.
@@ -356,7 +356,8 @@ function categorizeFile(options: {
             .some((signal) => signal in PROTECTED_BOUNDARY_SIGNAL_OWNERS)) {
         return { category: 'production', reason: 'path is owned configuration' };
     }
-    const testDocument = documentationFolder ? insideTests(options.filePath.slice(0, documentationFolder.index + 1)) : testLike;
+    const testDocument = role === 'test'
+        || (documentationFolder ? insideTests(options.filePath.slice(0, documentationFolder.index + 1)) : testLike);
     if (!testCode && !testDocument && !fixtureData && isDocumentation(options.filePath, documentationFolder)) {
         return { category: 'global', reason: 'path is documentation' };
     }
@@ -371,7 +372,14 @@ function categorizeFile(options: {
     if (configuration && !testLike && !namesStructuralTestCode(folder)) {
         return { category: 'global', reason: 'path is runtime or tool configuration' };
     }
-    if (testLike && options.operation === 'added') {
+    // A project's own structural pattern still marks its data files as shared test support.
+    if (options.modes?.every(mode => ((mode ?? 0) & 0o111) === 0)
+        && isTestDataPath(options.filePath, options.testPathRegexes, options.fileRoles)
+        && !options.structuralPatterns.some((pattern) => !DEFAULT_STRUCTURAL_PATTERN_SOURCES.has(pattern.source)
+            && pattern.test(options.filePath))) {
+        return { category: 'leaf_test', reason: 'path is non-executable test data' };
+    }
+    if (testLike && !testSnapshot && options.operation === 'added') {
         return { category: 'leaf_test', reason: 'new test files reach only the test review' };
     }
     // A feature named support or steps remains production even when it contains
@@ -379,13 +387,13 @@ function categorizeFile(options: {
     const feature = FEATURE_CONTENT_PATTERN.exec(options.filePath);
     const unconfirmedFeatureHelper = feature !== null && (/(?:^|\/)features\/(?:support|steps)\//iu.test(options.filePath)
         || !FEATURE_TEST_CONTEXT_PATTERN.test(feature[1]));
-    if (isSharedTestHelper(options.filePath, options.structuralPatterns,
+    if (testSnapshot || isSharedTestHelper(options.filePath, options.structuralPatterns,
         testLike || namesStructuralTestCode(options.filePath),
         !testLike && (unconfirmedFeatureHelper || FEATURE_TEST_NAME_COLLISION_PATTERN.test(options.filePath)
             || AMBIGUOUS_TEST_LAYOUT_PATTERN.test(options.filePath)))) {
         return {
             category: 'shared_test_helper_or_harness',
-            reason: 'path matches the frozen shared test helper or harness policy'
+            reason: testSnapshot ? 'path is a Jest snapshot in test scope' : 'path matches the frozen shared test helper or harness policy'
         };
     }
     // A test file in a `config` package (`tests/config/test_parser.py`) is an ordinary test.
@@ -417,7 +425,39 @@ function categorizeFile(options: {
     if (SOURCE_FILE_PATTERN.test(options.filePath) || PRODUCTION_PATH_PATTERN.test(options.filePath)) {
         return { category: 'production', reason: 'path is production runtime source' };
     }
-    return { category: 'ambiguous', reason: 'path does not match a frozen remediation delta class' };
+    // Match preflight's generic code fallback: an unfamiliar extension alone cannot force every lane FULL.
+    return { category: 'production', reason: 'reviewable task source uses the generic production fallback' };
+}
+
+/** Authenticate the preflight and preserve existing protected source and artifact categories. */
+export function resolveRemediationTaskRoleConfig(options: {
+    repoRoot: string;
+    taskId: string;
+    preflightText: string;
+    authenticatedPreflightHashes: readonly string[];
+    config: ResolvedClassificationConfig;
+}): ResolvedClassificationConfig {
+    const text = options.preflightText;
+    if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > 1024 * 1024
+        || redactSecretText(text) !== text) throw new Error('remediation task-role preflight is invalid or cannot be safely retained.');
+    const hash = createHash('sha256').update(text, 'utf8').digest('hex');
+    if (!options.authenticatedPreflightHashes.includes(hash)) throw new Error('remediation task-role preflight is not authenticated.');
+    const preflight: unknown = JSON.parse(text);
+    if (!isPlainRecord(preflight) || preflight.task_id !== options.taskId
+        || !Array.isArray(preflight.declared_test_paths)
+        || preflight.declared_test_paths.some((file) => typeof file !== 'string')) {
+        throw new Error('remediation task-role preflight does not contain this task’s declared test paths.');
+    }
+    const declaredTestPaths = (preflight.declared_test_paths as string[]).filter((filePath) => {
+        const prior = categorizeFile({ filePath, operation: 'modified', changedLines: 1,
+            lineDeltaUnavailableReason: null, baselineStatus: 'text', currentStatus: 'text',
+            testPathRegexes: options.config.test_trigger_regexes, fileRoles: options.config.file_roles,
+            structuralPatterns: [], structuralThreshold: options.config.test_refactor_changed_lines_threshold });
+        return prior.category !== 'generated_churn'
+            && (prior.category !== 'production' || prior.reason === 'reviewable task source uses the generic production fallback')
+            && !(prior.category === 'global' && prior.reason === 'path is runtime or tool configuration');
+    });
+    return resolveReviewReuseClassificationConfig({ ...preflight, declared_test_paths: declaredTestPaths }, options.repoRoot, options.config);
 }
 
 function namesTestCode(filePath: string): boolean {
@@ -490,6 +530,43 @@ function isSharedTestHelper(
         || matched.some((pattern) => !DEFAULT_STRUCTURAL_PATTERN_SOURCES.has(pattern.source));
 }
 
+function aggregateFileCategories(fileDeltas: readonly Pick<ReviewRemediationFileDelta, 'category'>[]): ReviewRemediationDeltaCategory {
+    const categories = [...new Set(fileDeltas.map((entry) => entry.category))].sort();
+    const compatibleTestCategories = categories.length > 0 && categories.every(category =>
+        category === 'leaf_test' || category === 'structural_test' || category === 'shared_test_helper_or_harness');
+    return compatibleTestCategories
+        ? categories.includes('shared_test_helper_or_harness')
+            ? 'shared_test_helper_or_harness'
+            : categories.includes('structural_test') ? 'structural_test' : 'leaf_test'
+        : categories.includes('production') && categories.every((entry) => entry === 'production'
+            || entry === 'leaf_test' || entry === 'structural_test' || entry === 'shared_test_helper_or_harness')
+            ? 'production' : categories.length === 1 ? categories[0] : 'ambiguous';
+}
+
+/**
+ * Size and budget limits on a document are expected and stay exempt. A redaction misalignment is not, and a recorded
+ * line limit counts only when the current file, measured now, also exceeds it; otherwise the document fails closed.
+ */
+function documentLineEvidenceExempt(
+    baselineEntry: ReviewRemediationDeltaBaseEntry,
+    currentEntry: ReviewRemediationDeltaBaseEntry
+): boolean {
+    if (baselineEntry.line_analysis === 'redaction_line_mismatch' || currentEntry.line_analysis === 'redaction_line_mismatch') {
+        return false;
+    }
+    return baselineEntry.line_analysis !== 'line_count_limit_exceeded'
+        || currentEntry.line_analysis === 'line_count_limit_exceeded';
+}
+
+function isOrdinaryTextRevision(entry: ReviewRemediationDeltaBaseEntry): boolean {
+    if (entry.status === 'missing') return true;
+    if (entry.status !== 'text' || ((entry.mode ?? 0) & 0o111) !== 0 || entry.redaction_applied
+        || hasScriptShebang(entry.redacted_lines?.[0] ?? '')) return false;
+    // MDX can execute ESM, JSX and expressions in otherwise ordinary documentation directories.
+    return !/\.mdx$/iu.test(entry.path) || entry.redacted_lines !== null && entry.redacted_lines.every(line =>
+        !/[{}]|<[A-Za-z/>]|^\s*(?:import|export)\b/u.test(line.replace(/^\uFEFF/u, '')));
+}
+
 function classifyFromBaseline(options: {
     fileRoles?: FileRoleBindings;
     repoRoot: string;
@@ -517,6 +594,12 @@ function classifyFromBaseline(options: {
     });
     if (baseViolations.length > 0) {
         throw new Error(`Review remediation delta baseline is incomplete: ${baseViolations.join(' ')}`);
+    }
+    if (!hasAlignedLineEvidence(deltaBase)) {
+        throw new Error(
+            'Review remediation delta baseline predates aligned line evidence (no line_evidence_version), '
+            + 'so its redacted lines cannot be trusted beside its line hashes.'
+        );
     }
     if (options.currentChangedFiles.length > REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_FILES) {
         throw new Error(
@@ -550,6 +633,12 @@ function classifyFromBaseline(options: {
     });
     const baselineEntries = new Map(deltaBase.entries.map((entry) => (countNextStepWork('visit:review-remediation-delta:event:312'), [entry.path, entry])));
     const currentEntries = new Map(currentSnapshot.entries.map((entry) => (countNextStepWork('visit:review-remediation-delta:event:313'), [entry.path, entry])));
+    const testDataOnly = allFiles.every(file => {
+        const baseline = baselineEntries.get(file) ?? missingEntry(file);
+        const current = currentEntries.get(file) ?? missingEntry(file);
+        return sameEntry(baseline, current) || isTestDataPath(file, options.testPathRegexes, options.fileRoles)
+            && isOrdinaryTextRevision(baseline) && isOrdinaryTextRevision(current);
+    });
     const structuralPatterns = compilePatterns(
         options.structuralTestPathRegexes,
         'structural test path policy'
@@ -562,6 +651,15 @@ function classifyFromBaseline(options: {
     const fullReviewReasons: string[] = [];
     if (!membershipUnchanged) {
         fullReviewReasons.push('full review scope membership changed after the authenticated baseline');
+    }
+    // A file reverted to HEAD (often a test or document) leaves the current scope but stays in the union, so a DELTA
+    // contract could never match the current preflight scope. Name it and review the current scope in FULL instead.
+    const currentScopeSet = new Set(currentReviewScope);
+    const leftScopeFiles = baselineReviewScope.filter((file) => !currentScopeSet.has(file));
+    if (leftScopeFiles.length > 0) {
+        fullReviewReasons.push(
+            `left the task scope after the authenticated baseline (reverted to HEAD): ${leftScopeFiles.join(', ')}`
+        );
     }
     const lineComparisonBudget: ReviewRemediationLineComparisonBudget = {
         remainingWorkUnits: REVIEW_REMEDIATION_DELTA_MAX_DIFF_WORK_UNITS
@@ -580,8 +678,8 @@ function classifyFromBaseline(options: {
         }
         const operation = currentOnlyMissing ? 'deleted' : getOperation(baselineEntry, currentEntry);
         const document = isDocument(filePath)
-            && ['text', 'missing'].includes(baselineEntry.status)
-            && ['text', 'missing'].includes(currentEntry.status)
+            && isOrdinaryTextRevision(baselineEntry) && isOrdinaryTextRevision(currentEntry)
+            && documentLineEvidenceExempt(baselineEntry, currentEntry)
             && !(operation === 'modified' && baselineEntry.mode !== currentEntry.mode);
         const lineDelta = currentOnlyMissing
             ? {
@@ -594,13 +692,18 @@ function classifyFromBaseline(options: {
             : buildReviewRemediationLineDelta(baselineEntry, currentEntry, document ? documentComparisonBudget : lineComparisonBudget);
         const classification = currentOnlyMissing
             ? { category: 'ambiguous' as const, reason: lineDelta.unavailableReason as string }
-            : document ? { category: 'production' as const, reason: 'path is a document' } : categorizeFile({
+            : document ? { category: 'production' as const, reason: 'path is a document' }
+            : isDocument(filePath) ? {
+                category: 'global' as const,
+                reason: lineDelta.unavailableReason ?? 'document revision requires review'
+            } : categorizeFile({
             filePath,
             operation,
             changedLines: lineDelta.changedLines,
             lineDeltaUnavailableReason: lineDelta.unavailableReason,
             baselineStatus: baselineEntry.status,
             currentStatus: currentEntry.status,
+            modes: testDataOnly ? [baselineEntry.mode, currentEntry.mode] : undefined,
             testPathRegexes: options.testPathRegexes,
             fileRoles: options.fileRoles,
             structuralPatterns,
@@ -632,7 +735,9 @@ function classifyFromBaseline(options: {
         if (lineDelta.readableLines) {
             readableDiffFiles.push({ path: filePath, lines: lineDelta.readableLines });
         }
-        const addedTest = operation === 'added' && classification.category === 'leaf_test' && currentEntry.status === 'text'
+        const addedTest = operation === 'added' && currentEntry.status === 'text'
+            && (classification.category === 'leaf_test'
+                || classification.category === 'shared_test_helper_or_harness' && JEST_SNAPSHOT_PATTERN.test(filePath))
             && isTestLikeRemediationPath(filePath, options.testPathRegexes, options.fileRoles);
         if (operation !== 'modified' && !addedTest) {
             fullReviewReasons.push(`${filePath}: ${operation} paths require FULL review`);
@@ -663,13 +768,7 @@ function classifyFromBaseline(options: {
     const categories = [...new Set(fileDeltas.map((entry) => entry.category))].sort();
     const compatibleTestCategories = categories.length > 0 && categories.every(category =>
         category === 'leaf_test' || category === 'structural_test' || category === 'shared_test_helper_or_harness');
-    const category: ReviewRemediationDeltaCategory = compatibleTestCategories
-        ? categories.includes('shared_test_helper_or_harness')
-            ? 'shared_test_helper_or_harness'
-            : categories.includes('structural_test') ? 'structural_test' : 'leaf_test'
-        : categories.includes('production') && categories.every((entry) => entry === 'production'
-            || entry === 'leaf_test' || entry === 'structural_test' || entry === 'shared_test_helper_or_harness')
-            ? 'production' : categories.length === 1 ? categories[0] : 'ambiguous';
+    const category = aggregateFileCategories(fileDeltas);
     const baseReason = fileDeltas.length === 0
         ? 'no post-baseline file content changes were detected'
         : category === 'ambiguous' && categories.length === 1
@@ -793,8 +892,7 @@ export function classifyReviewRemediationDelta(
         baselineValidation.artifact, options.currentChangedFiles);
     const changedLineEvidence = delta.documents_only ? { lines: [], redactedChangedLine: false }
         : collectReviewRemediationChangedLineEvidence(delta.readable_diff);
-    const secretChanged = changedLineEvidence.redactedChangedLine && !delta.file_deltas.every((entry) =>
-        entry.operation === 'added' && entry.category === 'leaf_test');
+    const secretChanged = changedLineEvidence.redactedChangedLine;
     const modeGuards = options.resolveModeGuards
         ? options.resolveModeGuards(
             delta.documents_only ? [] : delta.changed_files,
@@ -845,6 +943,7 @@ export function classifyReviewRemediationDelta(
 }
 
 export const reviewRemediationDeltaInternals = {
+    aggregateFileCategories,
     categorizeFile,
     compilePatterns,
     getLcsLength,

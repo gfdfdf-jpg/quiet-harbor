@@ -10,6 +10,7 @@ import {
 } from '../../../src/materialization/init';
 import { getProjectDiscovery } from '../../../src/materialization/project-discovery';
 import {
+    hasAnyActiveTask,
     MANAGED_CONFIG_NAMES,
     mergeProfilesConfigWithTemplate,
     runInitConfigStage
@@ -104,7 +105,8 @@ describe('init destination containment', () => {
 });
 
 describe('profile config materialization migration', () => {
-    it('preserves legacy remediation policy omission while applying explicit policy to fresh profiles', () => {
+    it('backfills legacy built-in profiles and preserves omission for user profiles', () => {
+        const currentPolicy = buildDefaultReviewRemediationModePolicy();
         const template = {
             version: 1,
             active_profile: 'balanced',
@@ -112,7 +114,7 @@ describe('profile config materialization migration', () => {
                 balanced: {
                     description: 'Balanced',
                     depth: 2,
-                    review_remediation_mode_policy: { policy_id: 'conservative_review_remediation_mode_v1' }
+                    review_remediation_mode_policy: currentPolicy
                 }
             },
             user_profiles: {}
@@ -122,17 +124,16 @@ describe('profile config materialization migration', () => {
         legacyBuiltIns.BALANCED = legacyBuiltIns.balanced;
         delete legacyBuiltIns.balanced;
         delete legacyBuiltIns.BALANCED.review_remediation_mode_policy;
+        legacy.user_profiles = { custom: { description: 'Custom', depth: 2 } };
 
         const migrated = mergeProfilesConfigWithTemplate(template, legacy, {
             allowedReviewTypeIds: ['architecture-boundary']
         });
-        assert.equal(
-            Object.hasOwn(
-                (migrated.built_in_profiles as Record<string, Record<string, unknown>>).balanced,
-                'review_remediation_mode_policy'
-            ),
-            false
-        );
+        assert.deepEqual((migrated.built_in_profiles as Record<string, Record<string, unknown>>)
+            .balanced.review_remediation_mode_policy, {
+            ...currentPolicy, delta_eligible_review_types: ['architecture-boundary', ...currentPolicy.delta_eligible_review_types].sort()
+        });
+        assert.equal(Object.hasOwn((migrated.user_profiles as Record<string, object>).custom, 'review_remediation_mode_policy'), false);
         const fresh = mergeProfilesConfigWithTemplate(template, null);
         assert.equal(
             ((fresh.built_in_profiles as Record<string, Record<string, unknown>>)
@@ -699,6 +700,50 @@ describe('init materialization stages', () => {
         } finally {
             fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
         }
+    });
+
+    it('migrates paths and review capabilities after a terminal queue row closes a readable active timeline', (t) => {
+        const { projectRoot, bundleRoot, liveRoot, templateRoot } = createStageWorkspace(repoRoot);
+        t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }));
+        const init = () => runInit({ targetRoot: projectRoot, bundleRoot, sourceOfTruth: 'Codex' });
+        init();
+        const paths = path.join(liveRoot, 'config', 'paths.json');
+        const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'));
+        const legacyRuntimeRoots = ['src/', 'app/', 'apps/', 'backend/', 'frontend/', 'web/', 'api/', 'services/', 'packages/'];
+        fs.writeFileSync(paths, JSON.stringify({ ...readJson(paths), runtime_roots: legacyRuntimeRoots }));
+        const apiSkill = path.join(liveRoot, 'skills', 'api-contract-review');
+        fs.mkdirSync(apiSkill, { recursive: true });
+        fs.writeFileSync(path.join(apiSkill, 'SKILL.md'), '# API contract review\n');
+        const capabilities = path.join(liveRoot, 'config', 'review-capabilities.json');
+        assert.equal(readJson(capabilities).api, false);
+
+        const queue = path.join(projectRoot, 'TASK.md');
+        const writeQueue = (status: string) => fs.writeFileSync(queue, [
+            '## Active Queue', '',
+            '| ID | Status | Priority | Area | Title | Assignee | Updated | Profile | Notes |',
+            '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+            `| T-014 | ${status} | P1 | test | Example | operator | 2026-11-26 | balanced | |\n`
+        ].join('\n'));
+        writeQueue('🟨 IN_PROGRESS');
+        const events = path.join(bundleRoot, 'runtime', 'task-events');
+        fs.mkdirSync(events, { recursive: true });
+        const timeline = path.join(events, 'T-014.jsonl');
+        fs.writeFileSync(timeline, '{"event_type":"STATUS_CHANGED","details":{"new_status":"IN_PROGRESS"}}\n');
+        assert.equal(hasAnyActiveTask(projectRoot, bundleRoot), true);
+
+        writeQueue('🟩 DONE');
+        init();
+        assert.deepEqual(readJson(paths).runtime_roots, readJson(path.join(templateRoot, 'config', 'paths.json')).runtime_roots);
+        assert.equal(readJson(capabilities).api, true);
+
+        fs.appendFileSync(queue, '| T-014 | DONE | P1 | test | Duplicate | operator | 2026-11-26 | balanced | |\n');
+        assert.equal(hasAnyActiveTask(projectRoot, bundleRoot), true);
+
+        writeQueue('🟩 DONE');
+        fs.unlinkSync(timeline);
+        fs.rmdirSync(events);
+        fs.writeFileSync(events, 'Runtime task events cannot be discovered here.\n');
+        assert.equal(hasAnyActiveTask(projectRoot, bundleRoot), true);
     });
 
     it('preserves the workspace through the runInit dry-run contract', () => {

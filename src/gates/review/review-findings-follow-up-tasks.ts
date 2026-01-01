@@ -1,3 +1,14 @@
+import { withRecoverableFileTransaction, type RecoverableFileTransaction } from '../../core/recoverable-file-transaction';
+import { GROUPED_COMPLETION_QUEUE_STATUS, readFreshGroupedCompletion } from '../completion/grouped-completion-evidence';
+import { readTaskQueueStatusToken } from '../../core/active-task-state';
+import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { getCompletionGateFinalizationLockPath } from '../locks/finalization-lock';
+import {
+    checkGroupedPublicationRegistry, groupedPublicationMatchesQueue, groupedQueueHasUnambiguousRows,
+    isGroupedChildIdCandidate, isParentFollowUpTaskId, readGroupedCompletionForCloseout,
+    GROUPED_PUBLICATION_EVENT,
+    REVIEW_FOLLOW_UP_LANES_RECOVERED_EVENT_TYPE, type GroupedPublication
+} from './review-follow-up-lineage';
 import { hasAuthenticatedIntermediateGroupedReceiptSource } from './review-grouped-receipt-source';
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import { writeTaskQueueFile } from '../../core/task-queue/task-queue-repository';
@@ -43,8 +54,11 @@ import {
 import {
     discoverGroupedFollowUpArtifactPaths,
     extractParentFollowUpArtifactPaths,
-    followUpArtifactMatchesCurrentTaskQueue,
+    publishedFollowUpArtifactMatchesCurrentTaskQueue,
     readReviewArtifactState,
+    resolveRetainedGroupedObligations,
+    type PriorGroupedPublication,
+    type RetainedReviewReference,
     resolveAuthenticatedReviewFollowUpSources,
     resolveAuthenticatedReviewReceiptSnapshot,
     resolveFollowUpArtifactPath as resolveReviewFollowUpEvidencePath,
@@ -67,6 +81,14 @@ import {
     type ReviewFindingsValidationArtifact
 } from './review-findings-validation-artifact';
 import type { ReviewFollowUpMaterializationMode } from '../../policy/profile-resolver';
+import { parseOperatorConfirmationYes, validateFreshOperatorConfirmation } from '../../core/operator-confirmation';
+import { appendMandatoryTaskEvent } from '../../gate-runtime/task-events';
+import {
+    buildReviewFollowUpAttemptInputSha256,
+    buildReviewFollowUpBlockedAttemptRecord,
+    getReviewFollowUpBlockedAttemptPath,
+    type ReviewFollowUpAttemptBindingInput
+} from './review-follow-up-attempt-binding';
 export const REVIEW_FINDINGS_FOLLOW_UP_TASKS_ARTIFACT_TYPE = 'review_findings_follow_up_tasks';
 export const REVIEW_FINDINGS_FOLLOW_UP_TASKS_ARTIFACT_SCHEMA_VERSION = 1;
 
@@ -106,6 +128,8 @@ interface SourceInventoryIndex {
 }
 
 type ReviewFindingSeverity = typeof REVIEW_FINDING_SEVERITIES[number];
+
+export type GroupedAdmissionRefusalCode = 'current_registry' | 'reuse_ambiguous' | 'reuse_bindings' | 'confirmed_lane';
 
 interface FollowUpObligation {
     disposition_item: ReviewFindingsDispositionArtifactItem;
@@ -151,6 +175,11 @@ interface TaskQueueMaterializationResult {
     blocked_fingerprints: string[];
     error_message: string | null;
     rollback_content: string | null;
+    previous_publication?: GroupedPublication;
+    prerequisite_failed?: boolean;
+    // Set only for grouped-row registry and reuse admission refusals, which repeat
+    // on unchanged inputs. Every other refusal and every failure leaves it unset.
+    admission_refusal_code?: GroupedAdmissionRefusalCode;
 }
 
 export interface ReviewFindingsFollowUpTaskMaterializationItem {
@@ -194,6 +223,7 @@ export interface ReviewFindingsFollowUpTasksArtifact {
         receipt_path: string | null;
         receipt_sha256: string | null;
     };
+    retained_reviews?: RetainedReviewReference[];
     items: ReviewFindingsFollowUpTaskMaterializationItem[];
     summary: {
         item_count: number;
@@ -207,6 +237,7 @@ export interface ReviewFindingsFollowUpTasksArtifact {
 }
 
 export interface ReviewFindingsFollowUpTaskMaterializationResult {
+    prerequisite_failed?: boolean;
     status: ReviewFollowUpMaterializationStatus;
     task_id: string;
     review_type: string;
@@ -215,6 +246,8 @@ export interface ReviewFindingsFollowUpTaskMaterializationResult {
     reused_task_ids: string[];
     violations: string[];
     output_lines: string[];
+    // Set on BLOCKED results refused by grouped-row registry or reuse admission.
+    admission_refusal_code?: GroupedAdmissionRefusalCode;
 }
 
 export interface MaterializeReviewFindingsFollowUpTasksOptions {
@@ -1129,7 +1162,7 @@ function buildFingerprint(params: {
     });
 }
 
-function buildObligations(params: {
+export function buildObligations(params: {
     taskId: string;
     reviewType: string;
     disposition: ReviewFindingsDispositionArtifact;
@@ -1342,6 +1375,7 @@ function buildGroupedSourceBindingSha256(params: {
     dispositionArtifactSha256: string;
     dispositionResultSha256: string;
     receiptSha256: string;
+    retainedReviews?: RetainedReviewReference[];
 }): string {
     return sha256JsonPayload({
         schema_version: 1,
@@ -1350,7 +1384,8 @@ function buildGroupedSourceBindingSha256(params: {
         validation_result_sha256: params.validationResultSha256,
         receipt_sha256: params.receiptSha256,
         disposition_artifact_sha256: params.dispositionArtifactSha256,
-        disposition_result_sha256: params.dispositionResultSha256
+        disposition_result_sha256: params.dispositionResultSha256,
+        ...(params.retainedReviews?.length ? { retained_reviews: params.retainedReviews } : {})
     });
 }
 
@@ -1390,6 +1425,7 @@ function buildGroupedTaskNotes(params: {
     dispositionResultSha256: string;
     receiptSha256: string;
     artifactPath: string;
+    retainedReviews?: RetainedReviewReference[];
     existingNotes?: string;
 }): string {
     const bindings = extractGroupedLaneBindings(normalizeText(params.existingNotes));
@@ -1494,8 +1530,10 @@ function groupedRowHasCompleteRegistry(params: {
     parentTaskId: string;
     parentNotes: string;
     row: CanonicalActiveTaskQueueRow;
+    priorPublication?: PriorGroupedPublication;
     allowUnmaterializedReviewType?: string;
     allowUnmaterializedFreshLanes?: boolean;
+    confirmedUnmaterializedReviewTypes?: readonly string[];
 }): boolean {
     const bindings = extractGroupedLaneBindings(params.row.notes);
     const lanePaths = [...bindings.values()].map((binding) => resolveReviewFollowUpEvidencePath(params.repoRoot, binding.artifactPath));
@@ -1507,8 +1545,10 @@ function groupedRowHasCompleteRegistry(params: {
         repoRoot: params.repoRoot, reviewsRoot: path.dirname(lanePaths[0] as string),
         parentTaskId: params.parentTaskId, childTaskId: params.row.taskId,
         snapshotHash: normalizeHash(params.row.notes.match(/review_follow_up_snapshot_sha256=([0-9a-f]{64})/iu)?.[1]) || '',
+        priorPublication: params.priorPublication,
         allowUnmaterializedReviewType: params.allowUnmaterializedReviewType,
-        allowUnmaterializedFreshLanes: params.allowUnmaterializedFreshLanes
+        allowUnmaterializedFreshLanes: params.allowUnmaterializedFreshLanes,
+        allowConfirmedUnmaterializedReviewTypes: params.confirmedUnmaterializedReviewTypes
     });
     return discovered.diagnostics.length === 0
         && JSON.stringify([...new Set([...parentPaths, ...discovered.paths])].sort()) === JSON.stringify(lanePaths.sort());
@@ -1520,6 +1560,8 @@ function groupedRowMatchesAuthenticatedReuse(params: {
     context: FollowUpMaterializationContext;
     row: CanonicalActiveTaskQueueRow;
     parentNotes: string;
+    priorPublication?: PriorGroupedPublication;
+    confirmedUnmaterializedReviewTypes?: readonly string[];
 }): boolean {
     const snapshotHash = normalizeHash(params.row.notes.match(/review_follow_up_snapshot_sha256=([0-9a-f]{64})/iu)?.[1]);
     if (snapshotHash !== params.context.snapshot_hash) return false;
@@ -1539,12 +1581,54 @@ function groupedRowMatchesAuthenticatedReuse(params: {
         try {
             receiptPath = resolveInputPathInsideRepo(params.repoRoot, receiptPathText, 'ReceiptPath');
         } catch { return false; }
+        const sourceReceiptSha256 = normalizeHash(sourceReceipt?.receipt_sha256);
+        const currentReceipt = resolveAuthenticatedReviewReceiptSnapshot({
+            repoRoot: params.repoRoot, taskId: params.parentTaskId, reviewType: binding.reviewType,
+            followUpArtifact: { source_receipt: { receipt_path: receiptPath, receipt_sha256: fileSha256(receiptPath) } },
+            currentMaterializationBinding: currentGroupedBinding({
+                reviewsRoot: path.dirname(artifactPath), taskId: params.parentTaskId, context: params.context
+            })
+        });
+        if (!currentReceipt.evidence) return false;
+        if (!normalizeReviewReceiptEvidenceFields(currentReceipt.evidence.receipt).reusedExistingReview) {
+            // A lane reviewed freshly in this cycle carries no reuse evidence. Its
+            // binding must belong to the current group and to the exact current
+            // authenticated receipt, then pass the same source and queue checks.
+            const canonicalReceiptPath = path.join(
+                path.dirname(artifactPath), `${params.parentTaskId}-${binding.reviewType}-receipt.json`
+            );
+            if (params.priorPublication) {
+                // Discovery authenticated the historical publication and the current review, including strict reuse.
+                return params.priorPublication.historicalLanes.has(binding.reviewType)
+                    && path.resolve(receiptPath) === path.resolve(canonicalReceiptPath)
+                    && path.basename(artifactPath) === params.parentTaskId + '-' + binding.reviewType + '-findings-follow-ups.json';
+            }
+            if (extractGroupedFingerprint(params.row.notes) !== params.context.group_fingerprint
+                || path.resolve(receiptPath) !== path.resolve(canonicalReceiptPath)
+                || sourceReceiptSha256 !== currentReceipt.evidence.receiptSha256) return false;
+            const freshSources = resolveAuthenticatedReviewFollowUpSources({
+                repoRoot: params.repoRoot, parentTaskId: params.parentTaskId, reviewType: binding.reviewType,
+                followUpArtifact: artifact, followUpArtifactPath: artifactPath, receiptEvidence: currentReceipt.evidence,
+                currentMaterializationBinding: currentGroupedBinding({
+                    reviewsRoot: path.dirname(artifactPath), taskId: params.parentTaskId, context: params.context
+                })
+            });
+            if (!freshSources.dispositionArtifact || !freshSources.dispositionArtifactSha256) return false;
+            return publishedFollowUpArtifactMatchesCurrentTaskQueue({
+                artifact, dispositionArtifact: freshSources.dispositionArtifact as unknown as Record<string, unknown>,
+                dispositionArtifactSha256: freshSources.dispositionArtifactSha256,
+                repoRoot: params.repoRoot, taskId: params.parentTaskId, reviewType: binding.reviewType,
+                expectedFollowUpCount: binding.itemCount, materializationMode: 'grouped_by_parent',
+                followUpArtifactPath: artifactPath,
+                expectedGroupedChildTaskId: params.row.taskId,
+                queueGroupFingerprint: params.context.group_fingerprint || undefined
+            });
+        }
         const reused = authenticatedGroupedReuse({
             repoRoot: params.repoRoot, reviewsRoot: path.dirname(artifactPath), taskId: params.parentTaskId,
             reviewType: binding.reviewType, context: params.context, receiptPath
         });
         if (!reused.evidence) return false;
-        const sourceReceiptSha256 = normalizeHash(sourceReceipt?.receipt_sha256);
         if (sourceReceiptSha256 !== reused.evidence.receiptSha256
             && sourceReceiptSha256 !== normalizeReviewReceiptEvidenceFields(reused.evidence.receipt).reusedFromReceiptSha256
             && !hasAuthenticatedIntermediateGroupedReceiptSource({
@@ -1560,7 +1644,7 @@ function groupedRowMatchesAuthenticatedReuse(params: {
             })
         });
         if (!sources.dispositionArtifact || !sources.dispositionArtifactSha256) return false;
-        return followUpArtifactMatchesCurrentTaskQueue({
+        return publishedFollowUpArtifactMatchesCurrentTaskQueue({
                 artifact, dispositionArtifact: sources.dispositionArtifact as unknown as Record<string, unknown>,
                 dispositionArtifactSha256: sources.dispositionArtifactSha256,
                 repoRoot: params.repoRoot, taskId: params.parentTaskId, reviewType: binding.reviewType,
@@ -1573,14 +1657,6 @@ function groupedRowMatchesAuthenticatedReuse(params: {
                     ? params.context.group_fingerprint || undefined : undefined
             });
     });
-}
-
-function isParentFollowUpTaskId(parentTaskId: string, taskId: string): boolean {
-    const prefix = `${parentTaskId}-F`;
-    if (!taskId.startsWith(prefix)) {
-        return false;
-    }
-    return /^[1-9][0-9]*$/u.test(taskId.slice(prefix.length));
 }
 
 function appendParentFollowUpNote(existingNotes: string, childTaskIds: readonly string[], artifactPath: string): string {
@@ -1611,9 +1687,8 @@ function findInsertionLineIndex(parentRow: CanonicalActiveTaskQueueRow, rows: re
     }, parentRow.lineIndex);
 }
 
-function materializeTaskQueueRows(params: {
-    repoRoot: string;
-    parentTaskId: string;
+interface FollowUpQueueLane {
+    reviewsRoot: string;
     reviewType: string;
     artifactPath: string;
     obligations: readonly FollowUpObligation[];
@@ -1622,11 +1697,103 @@ function materializeTaskQueueRows(params: {
     dispositionArtifactSha256: string;
     dispositionResultSha256: string;
     receiptSha256: string;
-    materializationContext: FollowUpMaterializationContext;
     reusedReview: boolean;
+    retainedReviews?: RetainedReviewReference[];
+}
+
+function groupedRowAdmitsLane(params: {
+    repoRoot: string;
+    parentTaskId: string;
+    parentNotes: string;
+    row: CanonicalActiveTaskQueueRow;
+    context: FollowUpMaterializationContext;
+    lane: FollowUpQueueLane;
+    confirmedUnmaterializedReviewTypes?: readonly string[];
+}): boolean {
+    // Each incoming lane is checked against the unchanged current child exactly
+    // as a single-lane run would check it: a reused lane keeps the strict
+    // registry and authenticated-reuse checks, a fresh lane keeps only its own
+    // fresh-lane allowance. Operator-confirmed never-materialized lanes are the
+    // only extra allowance, and every lane already bound is still checked.
+    return groupedRowHasCompleteRegistry({
+        repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
+        parentNotes: params.parentNotes, row: params.row,
+        allowUnmaterializedReviewType: params.lane.reusedReview ? undefined : params.lane.reviewType,
+        allowUnmaterializedFreshLanes: !params.lane.reusedReview,
+        confirmedUnmaterializedReviewTypes: params.confirmedUnmaterializedReviewTypes
+    }) && (!params.lane.reusedReview || groupedRowMatchesAuthenticatedReuse({
+        repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
+        parentNotes: params.parentNotes, row: params.row, context: params.context,
+        confirmedUnmaterializedReviewTypes: params.confirmedUnmaterializedReviewTypes
+    }));
+}
+
+function confirmedUnmaterializedLaneViolation(params: {
+    repoRoot: string;
+    parentTaskId: string;
+    parentNotes: string;
+    row: CanonicalActiveTaskQueueRow | undefined;
+    activeLanes: readonly FollowUpQueueLane[];
+    confirmedReviewTypes: readonly string[];
+    rows: readonly CanonicalActiveTaskQueueRow[];
+}): string | null {
+    if (!params.row) {
+        return 'Operator-confirmed lane recovery requires an existing current-group grouped child.';
+    }
+    if (!/TODO/iu.test(params.row.status)) {
+        return `Grouped follow-up task '${params.row.taskId}' is no longer pending and must not be mutated.`;
+    }
+    const childRows = params.rows.filter((row) => isParentFollowUpTaskId(params.parentTaskId, row.taskId));
+    // A parent artifact link to any child, current or not, means the lane was
+    // published at some point, so it cannot be confirmed as never materialized.
+    const parentLinkedPaths = new Map<string, string>();
+    for (const match of String(params.parentNotes || '').matchAll(
+        /Review follow-up tasks materialized:\s*([^;\r\n]+);\s*artifact\s+`([^`\r\n]+)`\./giu
+    )) {
+        const resolved = resolveReviewFollowUpEvidencePath(params.repoRoot, normalizePath(match[2]));
+        parentLinkedPaths.set(path.resolve(resolved || path.resolve(params.repoRoot, match[2])), match[1].trim());
+    }
+    for (const reviewType of params.confirmedReviewTypes) {
+        const lane = params.activeLanes.find((candidate) => candidate.reviewType === reviewType);
+        if (!lane) {
+            return `Operator-confirmed lane '${reviewType}' has no authenticated pending obligations in this batch.`;
+        }
+        const bindingRow = childRows.find((row) => extractGroupedLaneBindings(row.notes).has(reviewType));
+        if (bindingRow) {
+            return `Operator-confirmed lane '${reviewType}' is already bound to '${bindingRow.taskId}'.`;
+        }
+        const linkedChildren = parentLinkedPaths.get(path.resolve(lane.artifactPath));
+        if (linkedChildren) {
+            return `Operator-confirmed lane '${reviewType}' artifact is already linked from the parent to ${linkedChildren}.`;
+        }
+        let artifactEntryExists = true;
+        try {
+            fs.lstatSync(lane.artifactPath);
+        } catch (error) {
+            artifactEntryExists = !(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT');
+        }
+        if (artifactEntryExists) {
+            return `Operator-confirmed lane '${reviewType}' has a follow-up artifact entry; confirmation covers only ` +
+                'lanes whose follow-up artifact was never published.';
+        }
+    }
+    return null;
+}
+
+function materializeTaskQueueRows(params: {
+    repoRoot: string;
+    parentTaskId: string;
+    lanes: readonly PreparedFollowUpLane[];
+    materializationContext: FollowUpMaterializationContext;
+    confirmedUnmaterializedReviewTypes?: readonly string[];
+    stageFirstQueueWrite?: (content: string) => void;
 }): TaskQueueMaterializationResult {
     const taskPath = path.join(params.repoRoot, TASK_QUEUE_FILENAME);
-    if (params.obligations.length === 0) {
+    const activeLanes = params.lanes.filter((lane) => lane.obligations.length > 0);
+    const allObligations = activeLanes.flatMap((lane) => [...lane.obligations]);
+    const allFingerprints = allObligations.map((obligation) => obligation.fingerprint);
+    // An empty fresh review can still own earlier obligations in a grouped child.
+    if (allObligations.length === 0 && (params.materializationContext.mode !== 'grouped_by_parent' || !fs.existsSync(taskPath))) {
         return {
             outcome: 'not_required',
             task_path: normalizePath(taskPath),
@@ -1643,7 +1810,7 @@ function materializeTaskQueueRows(params: {
             task_path: normalizePath(taskPath),
             created: [],
             reused: [],
-            blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+            blocked_fingerprints: allFingerprints,
             error_message: null,
             rollback_content: null
         };
@@ -1656,7 +1823,7 @@ function materializeTaskQueueRows(params: {
             task_path: normalizePath(taskPath),
             created: [],
             reused: [],
-            blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+            blocked_fingerprints: allFingerprints,
             error_message: message,
             rollback_content: null
         }),
@@ -1671,7 +1838,7 @@ function materializeTaskQueueRows(params: {
                     task_path: normalizePath(taskPath),
                     created: [],
                     reused: [],
-                    blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                    blocked_fingerprints: allFingerprints,
                     error_message: parsed.unavailableReason || 'Canonical Active Queue table not found.',
                     rollback_content: null
                 };
@@ -1683,7 +1850,7 @@ function materializeTaskQueueRows(params: {
                     task_path: normalizePath(taskPath),
                     created: [],
                     reused: [],
-                    blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                    blocked_fingerprints: allFingerprints,
                     error_message: null,
                     rollback_content: null
                 };
@@ -1704,7 +1871,7 @@ function materializeTaskQueueRows(params: {
                         task_path: normalizePath(taskPath),
                         created: [],
                         reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                        blocked_fingerprints: allFingerprints,
                         error_message:
                             `Current TASK.md parent notes for '${params.parentTaskId}' do not match the frozen ` +
                             'review follow-up closure-policy source_notes_sha256; descendant materialization is blocked.',
@@ -1722,7 +1889,7 @@ function materializeTaskQueueRows(params: {
                         task_path: normalizePath(taskPath),
                         created: [],
                         reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                        blocked_fingerprints: allFingerprints,
                         error_message: 'Grouped materialization context is missing its deterministic group fingerprint.',
                         rollback_content: null
                     };
@@ -1734,81 +1901,153 @@ function materializeTaskQueueRows(params: {
                 if (currentGroupedRows.length > 1) {
                     return {
                         outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                        blocked_fingerprints: allFingerprints,
                         error_message: 'Multiple children claim the current grouped materialization; recovery is ambiguous.',
                         rollback_content: null
                     };
                 }
                 const currentGroupedRow = currentGroupedRows[0];
-                if (currentGroupedRow && (!groupedRowHasCompleteRegistry({
-                    repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
-                    parentNotes: parentRow.notes, row: currentGroupedRow,
-                    allowUnmaterializedReviewType: params.reusedReview ? undefined : params.reviewType,
-                    allowUnmaterializedFreshLanes: !params.reusedReview
-                }) || (params.reusedReview && !groupedRowMatchesAuthenticatedReuse({
-                    repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
-                    parentNotes: parentRow.notes, row: currentGroupedRow, context: params.materializationContext
-                })))) {
+                const confirmedReviewTypes = params.confirmedUnmaterializedReviewTypes || [];
+                const confirmationViolation = confirmedReviewTypes.length > 0
+                    ? confirmedUnmaterializedLaneViolation({
+                        repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
+                        parentNotes: parentRow.notes, row: currentGroupedRow, activeLanes, confirmedReviewTypes,
+                        rows: parsed.rows
+                    })
+                    : null;
+                if (confirmationViolation) {
                     return {
                         outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
-                        error_message: 'Current grouped child has incomplete or inconsistent authenticated lane registry.', rollback_content: null
+                        blocked_fingerprints: allFingerprints,
+                        error_message: confirmationViolation,
+                        rollback_content: null,
+                        admission_refusal_code: 'confirmed_lane'
                     };
                 }
-                const reusableRows = currentGroupedRow ? [] : parsed.rows.filter((row) => (
-                    isParentFollowUpTaskId(params.parentTaskId, row.taskId)
-                    && groupedRowMatchesAuthenticatedReuse({
-                        repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
-                        context: params.materializationContext, row, parentNotes: parentRow.notes
-                    })
-                ));
-                if (reusableRows.length > 1) {
+                const publications = checkGroupedPublicationRegistry(params.repoRoot, params.parentTaskId, parsed.rows);
+                if (!publications) {
                     return {
                         outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                        blocked_fingerprints: allFingerprints, rollback_content: null,
+                        error_message: 'Existing grouped child has incomplete or inconsistent authenticated lane registry (publication lineage).',
+                        admission_refusal_code: currentGroupedRow ? 'current_registry' : 'reuse_bindings'
+                    };
+                }
+                const registered = extractGroupedLaneBindings(currentGroupedRow?.notes || '');
+                const incoming = params.lanes.filter(lane => lane.obligations.length || registered.has(lane.reviewType));
+                if (currentGroupedRow && incoming.some((lane) => !groupedRowAdmitsLane({
+                    repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
+                    parentNotes: parentRow.notes, row: currentGroupedRow,
+                    context: params.materializationContext, lane,
+                    confirmedUnmaterializedReviewTypes: confirmedReviewTypes
+                }))) {
+                    return {
+                        outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
+                        blocked_fingerprints: allFingerprints,
+                        error_message: 'Current grouped child has incomplete or inconsistent authenticated lane registry.', rollback_content: null,
+                        admission_refusal_code: 'current_registry'
+                    };
+                }
+                const children = parsed.rows.filter(row => isParentFollowUpTaskId(params.parentTaskId, row.taskId));
+                const priorRows = currentGroupedRow ? [] : children.filter(row => extractGroupedFingerprint(row.notes));
+                const reusableRows = currentGroupedRow ? [] : priorRows.filter(row => groupedRowMatchesAuthenticatedReuse({
+                    repoRoot: params.repoRoot, parentTaskId: params.parentTaskId,
+                    context: params.materializationContext, row, parentNotes: parentRow.notes
+                }));
+                if (children.length > 1 || reusableRows.length > 1) {
+                    return {
+                        outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
+                        blocked_fingerprints: allFingerprints,
                         error_message: 'Authenticated grouped reuse matches multiple child tasks; recovery is ambiguous.',
-                        rollback_content: null
+                        rollback_content: null,
+                        admission_refusal_code: 'reuse_ambiguous'
                     };
                 }
                 const groupedRow = currentGroupedRow || reusableRows[0];
-                if (!groupedRow && params.reusedReview && parsed.rows.some((row) => (
-                    isParentFollowUpTaskId(params.parentTaskId, row.taskId)
-                ))) {
+                if (!groupedRow && children.length > 0) {
                     return {
                         outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                        blocked_fingerprints: allFingerprints,
                         error_message: 'Existing grouped child has incomplete or inconsistent authenticated reuse bindings.',
-                        rollback_content: null
+                        rollback_content: null,
+                        admission_refusal_code: 'reuse_bindings'
                     };
                 }
+                // A bound lane with an empty new disposition still publishes its retained obligations.
+                const bound = extractGroupedLaneBindings(groupedRow?.notes || '');
+                const finalLanes = params.lanes.filter(lane => lane.obligations.length || bound.has(lane.reviewType));
+                if (finalLanes.length) {
+                    const violations = validateGroupedRequiredReviewCompletion({
+                        repoRoot: params.repoRoot, reviewsRoot: finalLanes[0].reviewsRoot,
+                        taskId: params.parentTaskId, reviewTypes: finalLanes.map(lane => lane.reviewType),
+                        materializationContext: params.materializationContext, lanes: params.lanes,
+                        requireWholeGroup: !currentGroupedRow || Boolean(params.stageFirstQueueWrite)
+                    });
+                    if (violations.length) return {
+                        outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
+                        blocked_fingerprints: allFingerprints, rollback_content: null, prerequisite_failed: true,
+                        error_message: violations.join(' ')
+                    };
+                }
+                const groupedNotesFor = (existingNotes: string | undefined): string => activeLanes.reduce<string | undefined>(
+                    (notes, lane) => buildGroupedTaskNotes({
+                        parentTaskId: params.parentTaskId,
+                        context: params.materializationContext,
+                        reviewType: lane.reviewType,
+                        obligations: lane.obligations,
+                        validationArtifactSha256: lane.validationArtifactSha256,
+                        validationResultSha256: lane.validationResultSha256,
+                        dispositionArtifactSha256: lane.dispositionArtifactSha256,
+                        dispositionResultSha256: lane.dispositionResultSha256,
+                        receiptSha256: lane.receiptSha256,
+                        retainedReviews: lane.retainedReviews,
+                        artifactPath: normalizePath(path.relative(params.repoRoot, lane.artifactPath)),
+                        existingNotes: notes
+                    }),
+                    existingNotes
+                ) as string;
+                const parentNotesFor = (childTaskId: string): string => activeLanes.reduce(
+                    (notes, lane) => appendParentFollowUpNote(notes, [childTaskId], lane.artifactPath),
+                    parentRow.notes
+                );
                 if (groupedRow) {
-                    if (!/TODO/iu.test(groupedRow.status)) {
+                    if (!/^(?:🟦\s*)?TODO$/iu.test(groupedRow.status)) {
                         return {
                             outcome: 'write_failed',
                             task_path: normalizePath(taskPath),
                             created: [],
                             reused: [],
-                            blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                            blocked_fingerprints: allFingerprints,
                             error_message: `Grouped follow-up task '${groupedRow.taskId}' is no longer pending and must not be mutated.`,
                             rollback_content: null
                         };
                     }
-                    const nextNotes = buildGroupedTaskNotes({
-                        parentTaskId: params.parentTaskId,
-                        context: params.materializationContext,
-                        reviewType: params.reviewType,
-                        obligations: params.obligations,
-                        validationArtifactSha256: params.validationArtifactSha256,
-                        validationResultSha256: params.validationResultSha256,
-                        dispositionArtifactSha256: params.dispositionArtifactSha256,
-                        dispositionResultSha256: params.dispositionResultSha256,
-                        receiptSha256: params.receiptSha256,
-                        artifactPath: normalizePath(path.relative(params.repoRoot, params.artifactPath)),
-                        existingNotes: groupedRow.notes
-                    });
+                    for (const lane of params.lanes.filter(candidate => bound.has(candidate.reviewType))) {
+                        const artifact = readJsonFile(lane.artifactPath, 'Bound grouped lane').value;
+                        const retained = artifact && resolveRetainedGroupedObligations({
+                            repoRoot: params.repoRoot, taskId: params.parentTaskId, reviewType: lane.reviewType,
+                            followUpArtifactPath: lane.artifactPath, artifact
+                        });
+                        if (!retained || path.resolve(params.repoRoot, bound.get(lane.reviewType)?.artifactPath || '')
+                            !== path.resolve(lane.artifactPath)) {
+                            return {
+                                outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
+                                blocked_fingerprints: allFingerprints, rollback_content: null,
+                                error_message: 'Bound grouped lane obligations cannot be authenticated at their registered path.'
+                            };
+                        }
+                        if (retained.references.length) {
+                            lane.retainedReviews = retained.references;
+                            for (const item of lane.obligations) retained.obligations.delete(item.fingerprint);
+                            lane.obligations = [...lane.obligations, ...retained.obligations.values()];
+                            if (!activeLanes.includes(lane)) activeLanes.push(lane);
+                            allObligations.push(...retained.obligations.values());
+                        }
+                    }
+                    const nextNotes = groupedNotesFor(groupedRow.notes);
                     const highestPriority = [
                         groupedRow.priority,
-                        ...params.obligations.map((obligation) => (
+                        ...allObligations.map((obligation) => (
                             priorityForSeverity(obligation.disposition_item.severity, parentRow.priority)
                         ))
                     ].sort()[0] || parentRow.priority;
@@ -1826,17 +2065,13 @@ function materializeTaskQueueRows(params: {
                             task_path: normalizePath(taskPath),
                             created: [],
                             reused: [],
-                            blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                            blocked_fingerprints: allFingerprints,
                             error_message: 'Failed to update grouped TASK.md follow-up priority and notes.',
                             rollback_content: null
                         };
                     }
                     lines[groupedRow.lineIndex] = updatedLine;
-                    const nextParentNotes = appendParentFollowUpNote(
-                        parentRow.notes,
-                        [groupedRow.taskId],
-                        params.artifactPath
-                    );
+                    const nextParentNotes = parentNotesFor(groupedRow.taskId);
                     const updatedParentLine = replaceTaskMdTableCell(
                         parentRow.rawLine,
                         8,
@@ -1848,21 +2083,27 @@ function materializeTaskQueueRows(params: {
                             task_path: normalizePath(taskPath),
                             created: [],
                             reused: [],
-                            blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                            blocked_fingerprints: allFingerprints,
                             error_message: 'Failed to update grouped TASK.md parent artifact registry.',
                             rollback_content: null
                         };
                     }
                     lines[parentRow.lineIndex] = updatedParentLine;
                     const nextContent = formatActiveTaskQueueTable(lines.join(newline));
+                    if (nextContent !== original && publications.has(groupedRow.taskId)) {
+                        return { outcome: 'write_failed', task_path: normalizePath(taskPath), created: [], reused: [],
+                            blocked_fingerprints: allFingerprints, rollback_content: null,
+                            error_message: 'Published rebind evidence does not authorize changing the grouped child.' };
+                    }
                     if (nextContent !== original) {
                         writeTaskQueueFile(taskPath, nextContent);
                     }
                     return {
+                        previous_publication: publications.get(groupedRow.taskId),
                         outcome: nextContent === original ? 'already_materialized' : 'updated',
                         task_path: normalizePath(taskPath),
                         created: [],
-                        reused: params.obligations.map((obligation) => ({
+                        reused: allObligations.map((obligation) => ({
                             task_id: groupedRow.taskId,
                             fingerprint: obligation.fingerprint
                         })),
@@ -1872,27 +2113,22 @@ function materializeTaskQueueRows(params: {
                     };
                 }
 
+                if (!allObligations.length) {
+                    return { outcome: 'not_required', task_path: normalizePath(taskPath), created: [], reused: [],
+                        blocked_fingerprints: [], error_message: null, rollback_content: null };
+                }
+                // No child exists for the current group yet, so every incoming lane
+                // is bound to one new child in this single TASK.md write.
                 const [groupedTaskId] = allocateParentDerivedTaskIds({
                     parentTaskId: params.parentTaskId,
                     existingTaskIds: parsed.rows.map((row) => row.taskId),
                     kind: 'followup',
                     count: 1
                 });
-                const highestPriority = params.obligations
+                const highestPriority = allObligations
                     .map((obligation) => priorityForSeverity(obligation.disposition_item.severity, parentRow.priority))
                     .sort()[0] || parentRow.priority;
-                const groupedNotes = buildGroupedTaskNotes({
-                    parentTaskId: params.parentTaskId,
-                    context: params.materializationContext,
-                    reviewType: params.reviewType,
-                    obligations: params.obligations,
-                    validationArtifactSha256: params.validationArtifactSha256,
-                    validationResultSha256: params.validationResultSha256,
-                    dispositionArtifactSha256: params.dispositionArtifactSha256,
-                    dispositionResultSha256: params.dispositionResultSha256,
-                    receiptSha256: params.receiptSha256,
-                    artifactPath: normalizePath(path.relative(params.repoRoot, params.artifactPath))
-                });
+                const groupedNotes = groupedNotesFor(undefined);
                 const groupedTaskLine = `| ${[
                     groupedTaskId,
                     'TODO',
@@ -1904,7 +2140,7 @@ function materializeTaskQueueRows(params: {
                     sanitizeTaskCell(childTaskProfile, parentRow.profile || 'balanced', 40),
                     groupedNotes
                 ].join(' | ')} |`;
-                const nextParentNotes = appendParentFollowUpNote(parentRow.notes, [groupedTaskId], params.artifactPath);
+                const nextParentNotes = parentNotesFor(groupedTaskId);
                 const updatedParentLine = replaceTaskMdTableCell(parentRow.rawLine, 8, ` ${nextParentNotes} `);
                 if (!updatedParentLine) {
                     return {
@@ -1912,7 +2148,7 @@ function materializeTaskQueueRows(params: {
                         task_path: normalizePath(taskPath),
                         created: [],
                         reused: [],
-                        blocked_fingerprints: params.obligations.map((obligation) => obligation.fingerprint),
+                        blocked_fingerprints: allFingerprints,
                         error_message: 'Failed to replace TASK.md parent notes cell.',
                         rollback_content: null
                     };
@@ -1920,11 +2156,12 @@ function materializeTaskQueueRows(params: {
                 lines[parentRow.lineIndex] = updatedParentLine;
                 lines.splice(findInsertionLineIndex(parentRow, parsed.rows) + 1, 0, groupedTaskLine);
                 const nextContent = formatActiveTaskQueueTable(lines.join(newline));
-                writeTaskQueueFile(taskPath, nextContent);
+                if (params.stageFirstQueueWrite) params.stageFirstQueueWrite(nextContent);
+                else writeTaskQueueFile(taskPath, nextContent);
                 return {
                     outcome: 'updated',
                     task_path: normalizePath(taskPath),
-                    created: params.obligations.map((obligation) => ({
+                    created: allObligations.map((obligation) => ({
                         task_id: groupedTaskId,
                         fingerprint: obligation.fingerprint
                     })),
@@ -1935,6 +2172,18 @@ function materializeTaskQueueRows(params: {
                 };
             }
 
+            if (activeLanes.length !== 1) {
+                return {
+                    outcome: 'write_failed',
+                    task_path: normalizePath(taskPath),
+                    created: [],
+                    reused: [],
+                    blocked_fingerprints: allFingerprints,
+                    error_message: 'Several review lanes can be materialized together only in grouped_by_parent mode.',
+                    rollback_content: null
+                };
+            }
+            const [lane] = activeLanes;
             const existingByFingerprint = new Map<string, string>();
             for (const row of parsed.rows) {
                 if (!isParentFollowUpTaskId(params.parentTaskId, row.taskId)) {
@@ -1948,7 +2197,7 @@ function materializeTaskQueueRows(params: {
 
             const reused: MaterializedTaskReference[] = [];
             const toCreate: FollowUpObligation[] = [];
-            for (const obligation of params.obligations) {
+            for (const obligation of lane.obligations) {
                 const existingTaskId = existingByFingerprint.get(obligation.fingerprint);
                 if (existingTaskId) {
                     reused.push({
@@ -1979,19 +2228,19 @@ function materializeTaskQueueRows(params: {
                     'TODO',
                     priorityForSeverity(obligation.disposition_item.severity, parentRow.priority),
                     sanitizeTaskCell(parentRow.area, 'workflow/review-follow-up-tasks', 80),
-                    buildTaskTitle(params.reviewType, obligation),
+                    buildTaskTitle(lane.reviewType, obligation),
                     sanitizeTaskCell(parentRow.owner, 'gpt-5.5', 80),
                     today,
                     sanitizeTaskCell(childTaskProfile, parentRow.profile || 'balanced', 40),
                     buildTaskNotes({
                         parentTaskId: params.parentTaskId,
-                        reviewType: params.reviewType,
+                        reviewType: lane.reviewType,
                         obligation,
-                        validationArtifactSha256: params.validationArtifactSha256,
-                        validationResultSha256: params.validationResultSha256,
-                        dispositionArtifactSha256: params.dispositionArtifactSha256,
-                        dispositionResultSha256: params.dispositionResultSha256,
-                        receiptSha256: params.receiptSha256,
+                        validationArtifactSha256: lane.validationArtifactSha256,
+                        validationResultSha256: lane.validationResultSha256,
+                        dispositionArtifactSha256: lane.dispositionArtifactSha256,
+                        dispositionResultSha256: lane.dispositionResultSha256,
+                        receiptSha256: lane.receiptSha256,
                         taskProfile: childTaskProfile,
                         taskProfileSource: params.materializationContext.task_profile_source
                     })
@@ -2003,7 +2252,7 @@ function materializeTaskQueueRows(params: {
                 const nextParentNotes = appendParentFollowUpNote(
                     parentRow.notes,
                     created.map((item) => item.task_id),
-                    params.artifactPath
+                    lane.artifactPath
                 );
                 const updatedParentLine = replaceTaskMdTableCell(parentRow.rawLine, 8, ` ${nextParentNotes} `);
                 if (!updatedParentLine) {
@@ -2044,14 +2293,12 @@ function rollbackTaskQueueRows(taskPath: string, rollbackContent: string | null)
     if (rollbackContent === null) {
         return null;
     }
-    return withTaskQueueStatusSyncLock<string | null>(
-        taskPath,
-        (message) => `TASK.md rollback failed after follow-up artifact write failure: ${message}.`,
-        () => {
-            writeTaskQueueFile(taskPath, rollbackContent);
-            return null;
-        }
-    );
+    try {
+        writeTaskQueueFile(taskPath, rollbackContent);
+        return null;
+    } catch (error) {
+        return `TASK.md rollback failed after follow-up artifact write failure: ${errorMessage(error)}.`;
+    }
 }
 
 function buildMaterializationItems(params: {
@@ -2469,22 +2716,38 @@ function validateGroupedSourceCycleEvidence(params: {
     return violations;
 }
 
+function needsCompleteGroup(
+    supplied: readonly string[], expected: ReadonlySet<string>, requireExactSet: boolean
+): boolean {
+    return [...expected].some(type => !supplied.includes(type))
+        || (requireExactSet && supplied.some(type => !expected.has(type)));
+}
+
 function validateGroupedRequiredReviewCompletion(params: {
     repoRoot: string;
     reviewsRoot: string;
     taskId: string;
-    reviewType: string;
+    reviewTypes: readonly string[];
     materializationContext: FollowUpMaterializationContext;
+    lanes?: readonly PreparedFollowUpLane[];
+    requireWholeGroup?: boolean;
 }): string[] {
     if (params.materializationContext.mode !== 'grouped_by_parent') {
         return [];
     }
-    const preflightPath = path.join(params.reviewsRoot, `${params.taskId}-preflight.json`);
+    const canonicalReviewsRoot = joinOrchestratorPath(params.repoRoot, path.join('runtime', 'reviews'));
+    if (path.resolve(params.reviewsRoot) !== path.resolve(canonicalReviewsRoot)) {
+        return ['Grouped follow-up publication requires the canonical reviews root.'];
+    }
+    const preflightPath = path.join(canonicalReviewsRoot, `${params.taskId}-preflight.json`);
     const preflightRead = readJsonFile(preflightPath, 'Preflight artifact');
     if (!preflightRead.value) {
         return [...preflightRead.violations, 'Grouped follow-up materialization requires the current preflight artifact.'];
     }
     const preflightSha256 = fileSha256(preflightPath);
+    if (!preflightSha256 || preflightSha256 !== params.materializationContext.preflight_sha256) {
+        return ['Grouped follow-up preflight changed before required review completion could be verified.'];
+    }
     const eventsRoot = joinOrchestratorPath(params.repoRoot, path.join('runtime', 'task-events'));
     const requiredReviews = isPlainRecord(preflightRead.value.required_reviews)
         ? preflightRead.value.required_reviews
@@ -2493,11 +2756,52 @@ function validateGroupedRequiredReviewCompletion(params: {
     const configuredRequiredReviewTypes = Object.keys(requiredReviews)
         .filter((key) => requiredReviews[key] === true)
         .sort();
-    if (configuredRequiredReviewTypes.length > 0 && requiredReviews[params.reviewType] !== true) {
-        reviewReadinessViolations.push(
-            `Grouped follow-up review lane '${params.reviewType}' is not configured in current required_reviews.`
-        );
+    const timelinePath = path.join(eventsRoot, params.taskId + '.jsonl');
+    let completionPassed = false;
+    let groupedCloseout = false;
+    const recordedReceipts = new Map<string, string>();
+    const inspection = inspectTaskEventFile(timelinePath, params.taskId, { onIntegrityEvent(event) {
+        switch (event.event_type) {
+        case 'COMPLETION_GATE_PASSED':
+            completionPassed = event.outcome === 'PASS' && event.actor === 'gate';
+            groupedCloseout = isPlainRecord(event.details) && event.details.grouped_follow_up_closeout === true;
+            break;
+        case 'COMPLETION_GATE_FAILED':
+        case 'TASK_MODE_ENTERED':
+        case 'PREFLIGHT_CLASSIFIED':
+        case 'COMPILE_GATE_PASSED':
+        case 'COMPILE_GATE_FAILED':
+            recordedReceipts.clear();
+            completionPassed = false;
+            break;
+        case 'REVIEW_RECORDED': {
+            const details = isPlainRecord(event.details) ? event.details : {};
+            const lane = normalizeText(details.review_type ?? details.reviewType).toLowerCase();
+            const receiptHash = normalizeHash(details.receipt_sha256 ?? details.receiptSha256);
+            if (event.actor === 'gate' && event.outcome === 'PASS' && lane && receiptHash) {
+                recordedReceipts.set(lane, receiptHash);
+            } else if (lane) recordedReceipts.delete(lane);
+            completionPassed = false;
+            break;
+        }
+        case 'REVIEW_GATE_FAILED':
+        case 'REVIEW_GATE_PASSED':
+        case 'REVIEW_GATE_PASSED_WITH_OVERRIDE':
+            completionPassed = false;
+        }
+    } });
+    const requiresBoundCompletion = groupedCloseout || configuredRequiredReviewTypes.length > 0;
+    if (!completionPassed || inspection.violations.length
+        || (requiresBoundCompletion && !readFreshGroupedCompletion(params.repoRoot, params.taskId))
+        || fs.existsSync(getCompletionGateFinalizationLockPath(params.reviewsRoot, params.taskId))) {
+        reviewReadinessViolations.push('Grouped follow-up publication requires a current passing completion gate with finalization finished.');
     }
+    for (const reviewType of params.reviewTypes) {
+        if (configuredRequiredReviewTypes.length && requiredReviews[reviewType] !== true) {
+            reviewReadinessViolations.push(`Grouped follow-up review lane '${reviewType}' is not configured in current required_reviews.`);
+        }
+    }
+    const expectedLaneTypes = new Set<string>();
     for (const reviewType of configuredRequiredReviewTypes) {
         const state = readReviewArtifactState(
             params.reviewsRoot,
@@ -2520,11 +2824,44 @@ function validateGroupedRequiredReviewCompletion(params: {
                 `${state.violations.join(' ') || state.failureReason || 'review evidence is not ready'}.`
             );
         }
+        if ((state.reviewFindingsDisposition?.counts_by_action.create_follow_up ?? 0) > 0) {
+            expectedLaneTypes.add(reviewType);
+        }
+    }
+    if (params.requireWholeGroup && needsCompleteGroup(params.reviewTypes, expectedLaneTypes, requiresBoundCompletion)) {
+        reviewReadinessViolations.push('Grouped follow-up publication requires every deferred review lane: ' +
+            [...expectedLaneTypes].sort().join(', ') + '.');
+    }
+    for (const lane of params.lanes || []) {
+        const receiptPath = path.join(canonicalReviewsRoot, `${params.taskId}-${lane.reviewType}-receipt.json`);
+        const dispositionPath = path.join(canonicalReviewsRoot, `${params.taskId}-${lane.reviewType}-findings-disposition.json`);
+        const artifactPath = getReviewFindingsFollowUpTasksArtifactPath(dispositionPath);
+        const canonical = prepareFollowUpLane({
+            repoRoot: params.repoRoot, taskId: params.taskId, reviewType: lane.reviewType, receiptPath
+        }, true).lane;
+        if (!canonical || lane.receiptPath !== receiptPath || lane.dispositionArtifactPath !== dispositionPath
+            || lane.artifactPath !== artifactPath
+            || (groupedCloseout && lane.receiptSha256 !== recordedReceipts.get(lane.reviewType))
+            || buildGroupedSourceBindingSha256(lane) !== buildGroupedSourceBindingSha256(canonical)
+            || lane.materializationContext.group_fingerprint !== canonical.materializationContext.group_fingerprint
+            || sha256JsonPayload(lane.obligations.map(item => item.fingerprint).sort())
+                !== sha256JsonPayload(canonical.obligations.map(item => item.fingerprint).sort())) {
+            reviewReadinessViolations.push(`Grouped follow-up lane '${lane.reviewType}' does not match its canonical recorded receipt, disposition and obligations.`);
+        }
     }
     return reviewReadinessViolations;
 }
 
 function tryWriteFollowUpArtifact(filePath: string, artifact: unknown, repoRoot: string, label: string): string | null {
+    return tryWriteFollowUpArtifactContent(filePath, `${JSON.stringify(artifact, null, 2)}\n`, repoRoot, label);
+}
+
+function tryWriteFollowUpArtifactContent(
+    filePath: string,
+    content: string | Buffer,
+    repoRoot: string,
+    label: string
+): string | null {
     let temporaryPath: string | null = null;
     try {
         const parentPath = fs.realpathSync(path.dirname(filePath));
@@ -2534,7 +2871,7 @@ function tryWriteFollowUpArtifact(filePath: string, artifact: unknown, repoRoot:
             if (stat.isSymbolicLink() || stat.nlink > 1) throw new Error('Follow-up artifact path is an unsafe file link.');
         }
         temporaryPath = path.join(parentPath, `.garda-follow-up-${randomUUID()}.tmp`);
-        fs.writeFileSync(temporaryPath, `${JSON.stringify(artifact, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+        fs.writeFileSync(temporaryPath, content, typeof content === 'string' ? { encoding: 'utf8', flag: 'wx' } : { flag: 'wx' });
         // Rename replaces the directory entry rather than following a substituted
         // destination link between the ownership check and the final write.
         fs.renameSync(temporaryPath, path.join(parentPath, path.basename(filePath)));
@@ -2547,6 +2884,7 @@ function tryWriteFollowUpArtifact(filePath: string, artifact: unknown, repoRoot:
 }
 
 function buildBlockedResult(params: {
+    suppressDiagnostic?: boolean;
     repoRoot: string;
     taskId: string;
     reviewType: string;
@@ -2584,7 +2922,7 @@ function buildBlockedResult(params: {
     // Rejected mutable evidence cannot decide whether prior provenance survives.
     // Diagnostics always use a separate path and never authorize recovery.
     const diagnosticPath = params.artifactPath.replace(/\.json$/iu, '') + '-blocked.json';
-    const writeViolation = tryWriteFollowUpArtifact(
+    const writeViolation = params.suppressDiagnostic ? null : tryWriteFollowUpArtifact(
         diagnosticPath, artifact, params.repoRoot, 'Review findings follow-up blocked diagnostic'
     );
     if (writeViolation) {
@@ -2611,15 +2949,60 @@ function buildBlockedResult(params: {
     };
 }
 
-export function materializeReviewFindingsFollowUpTasks(
-    options: MaterializeReviewFindingsFollowUpTasksOptions
+interface PreparedFollowUpLane extends FollowUpQueueLane {
+    suppressDiagnostic: boolean;
+    taskId: string;
+    dispositionArtifactPath: string;
+    disposition: ReviewFindingsDispositionArtifact;
+    validationArtifactPath: string;
+    validationArtifact: ReviewFindingsValidationArtifact;
+    receiptPath: string | null;
+    materializationContext: FollowUpMaterializationContext;
+    baseItems: ReviewFindingsFollowUpTaskMaterializationItem[];
+}
+
+type FollowUpLanePreparation =
+    | { blocked: ReviewFindingsFollowUpTaskMaterializationResult; lane: null }
+    | { blocked: null; lane: PreparedFollowUpLane };
+
+function buildPreparedLaneBlockedResult(
+    repoRoot: string,
+    lane: PreparedFollowUpLane,
+    items: readonly ReviewFindingsFollowUpTaskMaterializationItem[],
+    violations: readonly string[]
 ): ReviewFindingsFollowUpTaskMaterializationResult {
+    return buildBlockedResult({
+        suppressDiagnostic: lane.suppressDiagnostic,
+        repoRoot,
+        taskId: lane.taskId,
+        reviewType: lane.reviewType,
+        artifactPath: lane.artifactPath,
+        dispositionArtifactPath: lane.dispositionArtifactPath,
+        dispositionArtifactSha256: lane.dispositionArtifactSha256,
+        dispositionResultSha256: lane.dispositionResultSha256,
+        validationArtifactPath: lane.validationArtifactPath,
+        validationArtifactSha256: lane.validationArtifactSha256,
+        validationResultSha256: lane.validationResultSha256,
+        validationArtifact: lane.validationArtifact,
+        receiptPath: lane.receiptPath,
+        receiptSha256: lane.receiptSha256,
+        items,
+        violations
+    });
+}
+
+function prepareFollowUpLane(
+    options: MaterializeReviewFindingsFollowUpTasksOptions, suppressDiagnostic = false
+): FollowUpLanePreparation {
     const repoRoot = path.resolve(options.repoRoot || '.');
     let taskId = normalizeText(options.taskId);
     let reviewType = normalizeText(options.reviewType).toLowerCase();
     let reviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
     let dispositionArtifactPath = '';
     let artifactPath = getFallbackArtifactPath(repoRoot, taskId, reviewType);
+    const blocked = (result: ReviewFindingsFollowUpTaskMaterializationResult): FollowUpLanePreparation => (
+        { blocked: result, lane: null }
+    );
 
     try {
         taskId = assertCanonicalTaskId(taskId);
@@ -2642,7 +3025,8 @@ export function materializeReviewFindingsFollowUpTasks(
         const message = error instanceof Error ? error.message : String(error);
         const blockedTaskId = isCanonicalTaskId(taskId) ? taskId : 'UNKNOWN-TASK';
         const blockedReviewType = isReviewTypeToken(reviewType) ? assertReviewTypeToken(reviewType) : 'unknown-review';
-        return buildBlockedResult({
+        return blocked(buildBlockedResult({
+            suppressDiagnostic,
             repoRoot,
             taskId: blockedTaskId,
             reviewType: blockedReviewType,
@@ -2658,7 +3042,7 @@ export function materializeReviewFindingsFollowUpTasks(
             receiptSha256: null,
             items: [],
             violations: [message]
-        });
+        }));
     }
 
     const dispositionRead = readJsonFile(dispositionArtifactPath, 'Review findings disposition artifact');
@@ -2673,7 +3057,8 @@ export function materializeReviewFindingsFollowUpTasks(
     ];
 
     if (!disposition || initialViolations.length > 0 || !dispositionArtifactSha256) {
-        return buildBlockedResult({
+        return blocked(buildBlockedResult({
+            suppressDiagnostic,
             repoRoot,
             taskId,
             reviewType,
@@ -2689,7 +3074,7 @@ export function materializeReviewFindingsFollowUpTasks(
             receiptSha256: null,
             items: [],
             violations: initialViolations
-        });
+        }));
     }
 
     let validationArtifactPath = '';
@@ -2701,7 +3086,8 @@ export function materializeReviewFindingsFollowUpTasks(
         );
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        return buildBlockedResult({
+        return blocked(buildBlockedResult({
+            suppressDiagnostic,
             repoRoot,
             taskId,
             reviewType,
@@ -2717,7 +3103,7 @@ export function materializeReviewFindingsFollowUpTasks(
             receiptSha256: null,
             items: [],
             violations: [message]
-        });
+        }));
     }
     const validationResult = validateReviewFindingsValidationArtifact({
         artifactPath: validationArtifactPath,
@@ -2738,7 +3124,8 @@ export function materializeReviewFindingsFollowUpTasks(
         });
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        return buildBlockedResult({
+        return blocked(buildBlockedResult({
+            suppressDiagnostic,
             repoRoot,
             taskId,
             reviewType,
@@ -2754,7 +3141,7 @@ export function materializeReviewFindingsFollowUpTasks(
             receiptSha256: null,
             items: [],
             violations: [message]
-        });
+        }));
     }
     const receiptRead = receiptPath
         ? readJsonFile(receiptPath, 'Review receipt')
@@ -2772,6 +3159,9 @@ export function materializeReviewFindingsFollowUpTasks(
         dispositionResultSha256: disposition.disposition_result_sha256
     });
     const materializationContext = resolveFollowUpMaterializationContext(repoRoot, reviewsRoot, taskId);
+    const canonicalReviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+    const canonicalGrouped = path.resolve(reviewsRoot) !== path.resolve(canonicalReviewsRoot)
+        && resolveFollowUpMaterializationContext(repoRoot, canonicalReviewsRoot, taskId).mode === 'grouped_by_parent';
     const dispositionClosurePolicyViolations = validateDispositionClosurePolicyBinding({
         disposition,
         materializationContext
@@ -2788,15 +3178,6 @@ export function materializeReviewFindingsFollowUpTasks(
             receiptPath
         })
         : [];
-    const groupedRequiredReviewViolations = disposition.items.some((item) => item.action === 'create_follow_up')
-        ? validateGroupedRequiredReviewCompletion({
-            repoRoot,
-            reviewsRoot,
-            taskId,
-            reviewType,
-            materializationContext
-        })
-        : [];
     const validationInventoryViolations = validationArtifact
         ? validateValidationInventoryShape(validationArtifact)
         : [];
@@ -2811,7 +3192,7 @@ export function materializeReviewFindingsFollowUpTasks(
         ...receiptValidation.violations,
         ...dispositionClosurePolicyViolations,
         ...groupedSourceCycleViolations,
-        ...groupedRequiredReviewViolations
+        ...(canonicalGrouped ? ['Grouped follow-up publication requires the canonical reviews root.'] : [])
     ];
     if (validationArtifact && validationArtifact.validation_result.status !== 'accepted') {
         sourceViolations.push(
@@ -2822,8 +3203,16 @@ export function materializeReviewFindingsFollowUpTasks(
     if (validationArtifact && validationArtifact.validation_result.accepted !== true) {
         sourceViolations.push('Review findings validation artifact accepted flag must be true before follow-up materialization.');
     }
+    // Lanes rejected before queue admission still report their review-readiness blockers.
+    if ((sourceViolations.length > 0 || disposition.summary.fix_now_count > 0)
+        && disposition.items.some(item => item.action === 'create_follow_up')) {
+        sourceViolations.push(...validateGroupedRequiredReviewCompletion({
+            repoRoot, reviewsRoot, taskId, reviewTypes: [reviewType], materializationContext
+        }));
+    }
     if (!validationArtifact || sourceViolations.length > 0 || !validationResult.artifact_sha256 || !receiptValidation.receiptSha256) {
-        return buildBlockedResult({
+        return blocked(buildBlockedResult({
+            suppressDiagnostic,
             repoRoot,
             taskId,
             reviewType,
@@ -2839,7 +3228,7 @@ export function materializeReviewFindingsFollowUpTasks(
             receiptSha256: receiptValidation.receiptSha256,
             items: [],
             violations: sourceViolations
-        });
+        }));
     }
 
     const built = buildObligations({
@@ -2849,24 +3238,29 @@ export function materializeReviewFindingsFollowUpTasks(
         validation: validationArtifact,
         dispositionArtifactSha256
     });
+    const lane: PreparedFollowUpLane = {
+        suppressDiagnostic,
+        reviewsRoot,
+        taskId,
+        reviewType,
+        artifactPath,
+        obligations: built.obligations,
+        validationArtifactSha256: validationResult.artifact_sha256,
+        validationResultSha256: validationArtifact.validation_result_sha256,
+        dispositionArtifactSha256,
+        dispositionResultSha256: disposition.disposition_result_sha256,
+        receiptSha256: receiptValidation.receiptSha256,
+        reusedReview: receiptRead.value?.reused_existing_review === true,
+        dispositionArtifactPath,
+        disposition,
+        validationArtifactPath,
+        validationArtifact,
+        receiptPath,
+        materializationContext,
+        baseItems: built.items
+    };
     if (built.violations.length > 0) {
-        return buildBlockedResult({
-            repoRoot,
-            taskId,
-            reviewType,
-            artifactPath,
-            dispositionArtifactPath,
-            dispositionArtifactSha256,
-            dispositionResultSha256: disposition.disposition_result_sha256,
-            validationArtifactPath,
-            validationArtifactSha256: validationResult.artifact_sha256,
-            validationResultSha256: validationArtifact.validation_result_sha256,
-            validationArtifact,
-            receiptPath,
-            receiptSha256: receiptValidation.receiptSha256,
-            items: built.items,
-            violations: built.violations
-        });
+        return blocked(buildPreparedLaneBlockedResult(repoRoot, lane, built.items, built.violations));
     }
 
     const closurePolicy = materializationContext.review_follow_up_task_closure_policy;
@@ -2876,123 +3270,352 @@ export function materializeReviewFindingsFollowUpTasks(
     const descendantMaterializationForbidden = isFollowUpTask
         && (closurePolicy.forbid_child_tasks || legacyNestedFollowUpBlocked);
     if (descendantMaterializationForbidden && built.obligations.length > 0) {
-        const blockedQueueResult: TaskQueueMaterializationResult = {
-            outcome: 'not_required',
-            task_path: normalizePath(path.join(repoRoot, TASK_QUEUE_FILENAME)),
-            created: [],
-            reused: [],
-            blocked_fingerprints: built.obligations.map((obligation) => obligation.fingerprint),
-            error_message: null,
-            rollback_content: null
-        };
         const items = buildMaterializationItems({
             baseItems: built.items,
             obligations: built.obligations,
-            queueResult: blockedQueueResult
+            queueResult: blockedQueueResultFor(repoRoot, built.obligations)
         });
-        return buildBlockedResult({
-            repoRoot,
-            taskId,
-            reviewType,
-            artifactPath,
-            dispositionArtifactPath,
-            dispositionArtifactSha256,
-            dispositionResultSha256: disposition.disposition_result_sha256,
-            validationArtifactPath,
-            validationArtifactSha256: validationResult.artifact_sha256,
-            validationResultSha256: validationArtifact.validation_result_sha256,
-            validationArtifact,
-            receiptPath,
-            receiptSha256: receiptValidation.receiptSha256,
-            items,
-            violations: [legacyNestedFollowUpBlocked
-                ? `Legacy review follow-up task '${taskId}' has no valid explicit closure-policy provenance; ` +
-                    'nested follow-up materialization remains fail-closed after receipt, context, and tree evidence validation.'
-                : `Frozen review follow-up task closure policy forbids child tasks for '${taskId}'; ` +
-                    'every would-be descendant remains an explicit current-task remediation blocker.']
-        });
+        return blocked(buildPreparedLaneBlockedResult(repoRoot, lane, items, [legacyNestedFollowUpBlocked
+            ? `Legacy review follow-up task '${taskId}' has no valid explicit closure-policy provenance; ` +
+                'nested follow-up materialization remains fail-closed after receipt, context, and tree evidence validation.'
+            : `Frozen review follow-up task closure policy forbids child tasks for '${taskId}'; ` +
+                'every would-be descendant remains an explicit current-task remediation blocker.']));
     }
 
-    const hasFixNowItems = hasFixNowMaterializationItems(built.items);
-    const queueResult: TaskQueueMaterializationResult = hasFixNowItems
-        ? {
-            outcome: 'not_required',
-            task_path: normalizePath(path.join(repoRoot, TASK_QUEUE_FILENAME)),
-            created: [],
-            reused: [],
-            blocked_fingerprints: built.obligations.map((obligation) => obligation.fingerprint),
-            error_message: null,
-            rollback_content: null
-        }
-        : materializeTaskQueueRows({
-            repoRoot,
-            parentTaskId: taskId,
-            reviewType,
-            artifactPath,
+    if (hasFixNowMaterializationItems(built.items)) {
+        const items = buildMaterializationItems({
+            baseItems: built.items,
             obligations: built.obligations,
-            validationArtifactSha256: validationResult.artifact_sha256,
-            validationResultSha256: validationArtifact.validation_result_sha256,
-            dispositionArtifactSha256,
-            dispositionResultSha256: disposition.disposition_result_sha256,
-            receiptSha256: receiptValidation.receiptSha256,
-            materializationContext,
-            reusedReview: receiptRead.value?.reused_existing_review === true
+            queueResult: blockedQueueResultFor(repoRoot, built.obligations)
         });
+        return blocked(buildPreparedLaneBlockedResult(repoRoot, lane, items, []));
+    }
+    return { blocked: null, lane };
+}
+
+function blockedQueueResultFor(
+    repoRoot: string,
+    obligations: readonly FollowUpObligation[]
+): TaskQueueMaterializationResult {
+    return {
+        outcome: 'not_required',
+        task_path: normalizePath(path.join(repoRoot, TASK_QUEUE_FILENAME)),
+        created: [],
+        reused: [],
+        blocked_fingerprints: obligations.map((obligation) => obligation.fingerprint),
+        error_message: null,
+        rollback_content: null
+    };
+}
+
+function readPublishedFollowUpArtifactBytes(filePath: string): Buffer | null {
+    try {
+        const stat = fs.lstatSync(filePath);
+        return stat.isFile() && !stat.isSymbolicLink() ? fs.readFileSync(filePath) : null;
+    } catch {
+        return null;
+    }
+}
+
+function restorePublishedFollowUpArtifact(
+    filePath: string,
+    previousBytes: Buffer | null,
+    repoRoot: string
+): string | null {
+    if (previousBytes) {
+        return tryWriteFollowUpArtifactContent(
+            filePath, previousBytes, repoRoot, 'Review findings follow-up artifact restore'
+        );
+    }
+    try {
+        // Unlinking removes only the directory entry this run published.
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        return null;
+    } catch (error) {
+        return `Review findings follow-up artifact restore failed: ${errorMessage(error)}`;
+    }
+}
+
+interface CommitFollowUpLaneOptions {
+    confirmedUnmaterializedReviewTypes?: readonly string[];
+    // Runs after every lane artifact is published; a returned violation rolls the
+    // whole commit back like a publication failure.
+    afterPublish?: (queueResult: TaskQueueMaterializationResult) => string | null;
+}
+
+function commitPreparedFollowUpLanes(
+    repoRoot: string,
+    lanes: readonly PreparedFollowUpLane[],
+    commitOptions: CommitFollowUpLaneOptions = {}
+): ReviewFindingsFollowUpTaskMaterializationResult[] {
+    const first = lanes[0];
+    let publication: GroupedPublication | undefined;
+    const eventsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events'));
+    try {
+        const results = withTaskQueueStatusSyncLock(path.join(repoRoot, TASK_QUEUE_FILENAME),
+            message => lanes.map(lane => buildPreparedLaneBlockedResult(repoRoot, lane, lane.baseItems, [message])),
+            () => {
+                if (!readGroupedCompletionForCloseout(eventsRoot, first.taskId)) {
+                    return publishPreparedFollowUpLanes(repoRoot, lanes, commitOptions);
+                }
+                if (lanes.some(lane => lane.materializationContext.mode !== 'grouped_by_parent')) {
+                    throw new Error('Current follow-up mode differs from the authenticated grouped completion.');
+                }
+                const prepared = publishCurrentGroupedFollowUp(repoRoot, lanes, commitOptions);
+                publication = prepared.committed;
+                return prepared.results;
+            });
+        if (publication) recordCurrentGroupedPublication(repoRoot, lanes, publication);
+        return results;
+    } catch (error) {
+        return lanes.map(lane => buildPreparedLaneBlockedResult(repoRoot, { ...lane, suppressDiagnostic: true },
+            lane.baseItems, [errorMessage(error)]));
+    }
+}
+
+function taskQueueContainsCommittedGroupedRows(
+    taskId: string, before: Buffer | null, current: Buffer | null, expectedSha256: string
+): boolean {
+    if (!before || !current) return false;
+    const original = before.toString('utf8');
+    const originalQueue = parseCanonicalActiveTaskQueue(original);
+    const currentQueue = parseCanonicalActiveTaskQueue(current.toString('utf8'));
+    if (!groupedQueueHasUnambiguousRows(taskId, originalQueue) || !groupedQueueHasUnambiguousRows(taskId, currentQueue)) return false;
+    const { rows: originalRows } = originalQueue;
+    const { rows: currentRows } = currentQueue;
+    const parents = originalRows.filter(row => row.taskId === taskId);
+    const currentParents = currentRows.filter(row => row.taskId === taskId);
+    const currentChildren = currentRows.filter(row => isGroupedChildIdCandidate(taskId, row.taskId));
+    if (parents.length !== 1 || currentParents.length !== 1 || currentChildren.length !== 1
+        || currentChildren[0].taskId !== taskId + '-F1'
+        || originalRows.some(row => isGroupedChildIdCandidate(taskId, row.taskId))) return false;
+    const parent = parents[0];
+    const newline = original.includes('\r\n') ? '\r\n' : '\n';
+    const lines = original.split(/\r?\n/u);
+    lines[parent.lineIndex] = currentParents[0].rawLine;
+    lines.splice(findInsertionLineIndex(parent, originalRows) + 1, 0, currentChildren[0].rawLine);
+    return sha256TextPayload(formatActiveTaskQueueTable(lines.join(newline))) === expectedSha256;
+}
+
+function assertGroupedParentInReview(taskId: string, rows: readonly CanonicalActiveTaskQueueRow[]): void {
+    const parents = rows.filter(row => row.taskId.toLowerCase() === taskId.toLowerCase());
+    if (parents.length !== 1 || parents[0].taskId !== taskId
+        || readTaskQueueStatusToken(parents[0].status) !== GROUPED_COMPLETION_QUEUE_STATUS) {
+        throw new Error('Grouped follow-up publication requires a unique canonical parent in IN_REVIEW.');
+    }
+}
+
+function assertGroupedLaneInputsUnchanged(lanes: readonly PreparedFollowUpLane[]): void {
+    for (const lane of lanes) {
+        const inputs = [
+            ['receipt', lane.receiptPath, lane.receiptSha256],
+            ['disposition', lane.dispositionArtifactPath, lane.dispositionArtifactSha256],
+            ['validation', lane.validationArtifactPath, lane.validationArtifactSha256]
+        ] as const;
+        for (const [kind, filePath, expected] of inputs) {
+            const bytes = filePath ? readPublishedFollowUpArtifactBytes(filePath) : null;
+            if (!bytes || createHash('sha256').update(bytes).digest('hex') !== expected) {
+                throw new Error(`Grouped follow-up lane '${lane.reviewType}' ${kind} changed before publication.`);
+            }
+        }
+    }
+}
+
+interface JournaledGroupedPublication {
+    transaction: RecoverableFileTransaction;
+    stageQueue: (content: string) => void;
+    recovering: boolean;
+    createdAtUtc: string;
+    artifactHashes: Map<string, string>;
+}
+
+function publishCurrentGroupedFollowUp(
+    repoRoot: string, lanes: readonly PreparedFollowUpLane[], options: CommitFollowUpLaneOptions
+): { results: ReviewFindingsFollowUpTaskMaterializationResult[]; committed: GroupedPublication | undefined } {
+    const first = lanes[0];
+    const { taskId } = first;
+    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
+    const reviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+    const journalBase = path.join(reviewsRoot, taskId + '-grouped-publication');
+    const preflight = readJsonFile(path.join(reviewsRoot, taskId + '-preflight.json'), 'Preflight artifact').value;
+    const reviewTypes = preflight && isPlainRecord(preflight.required_reviews) ? Object.keys(preflight.required_reviews) : [];
+    const files: Record<string, string> = { queue: taskPath };
+    for (const type of new Set([...reviewTypes, ...lanes.map(lane => lane.reviewType)])) {
+        if (isReviewTypeToken(type)) files['lane-' + type] = path.join(reviewsRoot, taskId + '-' + type + '-findings-follow-ups.json');
+    }
+
+    let committed: GroupedPublication | undefined;
+    const results = withRecoverableFileTransaction({
+        root: repoRoot, lockPath: journalBase + '.lock', journalPath: journalBase + '-journal.json', files,
+        recoverCommitPoint: {
+            id: 'queue',
+            matchesPublishedBytes: (before, current, expectedSha256) =>
+                taskQueueContainsCommittedGroupedRows(taskId, before, current, expectedSha256)
+        }
+    }, transaction => {
+        const completion = readFreshGroupedCompletion(repoRoot, taskId);
+        if (!completion?.authorizedAtUtc) throw new Error('Grouped follow-up publication requires unchanged canonical completion evidence.');
+        const registry = checkGroupedPublicationRegistry(repoRoot, taskId);
+        if (!registry) throw new Error('Grouped follow-up publication conflicts with its authenticated registry.');
+        const [existing] = registry.values();
+        if (existing?.completion_event_sha256 === completion.eventSha256) {
+            if (!lanes.every(lane => existing.lanes.some(recorded =>
+                recorded.review_type === lane.reviewType && recorded.receipt_sha256 === lane.receiptSha256
+                && recorded.source_binding_sha256 === buildGroupedSourceBindingSha256(lane)
+                && recorded.artifact_path === normalizePath(path.relative(repoRoot, lane.artifactPath))
+                && lane.receiptPath === path.join(reviewsRoot, taskId + '-' + lane.reviewType + '-receipt.json')
+                && recorded.item_fingerprints_sha256 === sha256JsonPayload(lane.obligations.map(item => item.fingerprint).sort())))) {
+                throw new Error('Grouped follow-up retry differs from authenticated publication.');
+            }
+            return lanes.map<ReviewFindingsFollowUpTaskMaterializationResult>(lane => ({ status: 'ALREADY_MATERIALIZED', task_id: taskId, review_type: lane.reviewType,
+                artifact_path: normalizePath(lane.artifactPath), created_task_ids: [], reused_task_ids: [existing.child_task_id],
+                violations: [], output_lines: ['REVIEW_FINDINGS_FOLLOW_UP_TASKS_ALREADY_MATERIALIZED'] }));
+        }
+        const currentQueue = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8'));
+        const group = first.materializationContext.group_fingerprint;
+        const children = currentQueue.rows.filter(row => isGroupedChildIdCandidate(taskId, row.taskId));
+        const child = children.find(row => row.taskId === taskId + '-F1'
+            && extractGroupedFingerprint(row.notes) === group);
+        if (child && options.confirmedUnmaterializedReviewTypes?.length) {
+            return publishPreparedFollowUpLanes(repoRoot, lanes, options);
+        }
+        assertGroupedParentInReview(taskId, currentQueue.rows);
+        if (!groupedQueueHasUnambiguousRows(taskId, currentQueue) || children.length > 1 || (!child && children.length)) {
+            throw new Error('Existing follow-up child does not match the current grouped publication cycle.');
+        }
+        let stagedQueue: string | undefined;
+        const artifactHashes = new Map<string, string>();
+        const results = publishPreparedFollowUpLanes(repoRoot, lanes, options, {
+            transaction, stageQueue: content => { stagedQueue = content; }, recovering: Boolean(child),
+            createdAtUtc: completion.authorizedAtUtc, artifactHashes
+        });
+        if (results.some(result => result.status === 'BLOCKED')) return results;
+
+        const childId = results.flatMap(result => [...result.created_task_ids, ...result.reused_task_ids])[0];
+        if (!childId) return results;
+        const publishedLanes = lanes.filter(lane => lane.obligations.length).map(lane => ({
+            review_type: lane.reviewType, receipt_sha256: lane.receiptSha256, retained_reviews: [],
+            item_count: lane.obligations.length,
+            item_fingerprints_sha256: sha256JsonPayload(lane.obligations.map(item => item.fingerprint).sort()),
+            source_binding_sha256: buildGroupedSourceBindingSha256(lane),
+            artifact_path: normalizePath(path.relative(repoRoot, lane.artifactPath)),
+            artifact_sha256: artifactHashes.get(lane.reviewType) || ''
+        }));
+        const publication: GroupedPublication = { child_task_id: childId, group_fingerprint: group!,
+            snapshot_hash: first.materializationContext.snapshot_hash!, cycle_id: first.materializationContext.cycle_id!,
+            lanes: publishedLanes };
+        const liveQueue = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8'));
+        assertGroupedParentInReview(taskId, liveQueue.rows);
+        const publishedQueue = stagedQueue === undefined ? liveQueue : parseCanonicalActiveTaskQueue(stagedQueue);
+        if (!groupedQueueHasUnambiguousRows(taskId, liveQueue)
+            || !groupedPublicationMatchesQueue(repoRoot, taskId, publication, publishedQueue)
+            || readFreshGroupedCompletion(repoRoot, taskId)?.eventSha256 !== completion.eventSha256) {
+            throw new Error('Grouped child publication or its completion evidence changed before commit.');
+        }
+        assertGroupedLaneInputsUnchanged(lanes);
+        if (stagedQueue !== undefined) transaction.write(taskPath, stagedQueue);
+        committed = { ...publication, completion_event_sha256: completion.eventSha256 };
+        return results;
+    });
+    return { results, committed };
+}
+
+function recordCurrentGroupedPublication(
+    repoRoot: string, lanes: readonly PreparedFollowUpLane[], committed: GroupedPublication
+): void {
+    const { taskId } = lanes[0];
+    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
+    const { completion_event_sha256, ...publication } = committed;
+    const publicationSha256 = sha256JsonPayload(publication);
+    appendMandatoryTaskEvent(joinOrchestratorPath(repoRoot, ''), taskId, GROUPED_PUBLICATION_EVENT, 'PASS',
+        'Published the grouped review follow-up after validated completion.', {
+            task_id: taskId, child_task_id: publication.child_task_id, completion_event_sha256,
+            publication, publication_sha256: publicationSha256
+        }, {
+            actor: 'orchestrator',
+            emitOnce: true,
+            withCanonicalAppend: append => withTaskQueueStatusSyncLock(taskPath, message => { throw new Error(message); }, () => {
+                if (readFreshGroupedCompletion(repoRoot, taskId)?.eventSha256 !== completion_event_sha256) {
+                    throw new Error('Grouped completion evidence changed before recording publication.');
+                }
+                const queue = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8'));
+                assertGroupedParentInReview(taskId, queue.rows);
+                if (!groupedPublicationMatchesQueue(repoRoot, taskId, publication, queue)) {
+                    throw new Error('Grouped follow-up bytes or queue bindings changed before recording publication.');
+                }
+                const registry = checkGroupedPublicationRegistry(repoRoot, taskId, queue.rows);
+                const existing = registry?.get(publication.child_task_id);
+                if (!registry || (existing && (existing.completion_event_sha256 !== completion_event_sha256
+                    || sha256JsonPayload({
+                        child_task_id: existing.child_task_id, group_fingerprint: existing.group_fingerprint,
+                        snapshot_hash: existing.snapshot_hash, cycle_id: existing.cycle_id, lanes: existing.lanes
+                    }) !== publicationSha256))) {
+                    throw new Error('Concurrent grouped publication differs from the authenticated publication.');
+                }
+                assertGroupedLaneInputsUnchanged(lanes);
+                append();
+            })
+        });
+}
+
+function publishPreparedFollowUpLanes(
+    repoRoot: string,
+    lanes: readonly PreparedFollowUpLane[],
+    commitOptions: CommitFollowUpLaneOptions,
+    journal?: JournaledGroupedPublication
+): ReviewFindingsFollowUpTaskMaterializationResult[] {
+    const [firstLane] = lanes;
+    const materializationContext = firstLane.materializationContext;
+    const queueResult = materializeTaskQueueRows({
+        repoRoot,
+        parentTaskId: firstLane.taskId,
+        lanes,
+        materializationContext,
+        confirmedUnmaterializedReviewTypes: commitOptions.confirmedUnmaterializedReviewTypes,
+        stageFirstQueueWrite: journal?.stageQueue
+    });
+    if (queueResult.previous_publication && queueResult.outcome === 'already_materialized') {
+        return lanes.map(lane => ({
+            status: 'ALREADY_MATERIALIZED', task_id: lane.taskId, review_type: lane.reviewType,
+            artifact_path: normalizePath(lane.artifactPath), created_task_ids: [],
+            reused_task_ids: [queueResult.previous_publication!.child_task_id], violations: [],
+            output_lines: ['REVIEW_FINDINGS_FOLLOW_UP_TASKS_ALREADY_MATERIALIZED']
+        }));
+    }
+    if (queueResult.prerequisite_failed) {
+        return lanes.map(lane => ({
+            status: 'BLOCKED', task_id: lane.taskId, review_type: lane.reviewType, artifact_path: normalizePath(lane.artifactPath),
+            created_task_ids: [], reused_task_ids: [], violations: [queueResult.error_message!],
+            prerequisite_failed: true, output_lines: [queueResult.error_message!]
+        }));
+    }
     const queueViolations = ['task_file_missing', 'task_not_found', 'write_failed'].includes(queueResult.outcome)
         ? [`TASK.md follow-up task materialization failed: ${queueResult.outcome}${queueResult.error_message ? ` (${queueResult.error_message})` : ''}.`]
         : [];
-    const items = buildMaterializationItems({
-        baseItems: built.items,
-        obligations: built.obligations,
-        queueResult
-    });
-    if (queueViolations.length > 0 || hasFixNowItems) {
-        return buildBlockedResult({
-            repoRoot,
-            taskId,
-            reviewType,
-            artifactPath,
-            dispositionArtifactPath,
-            dispositionArtifactSha256,
-            dispositionResultSha256: disposition.disposition_result_sha256,
-            validationArtifactPath,
-            validationArtifactSha256: validationResult.artifact_sha256,
-            validationResultSha256: validationArtifact.validation_result_sha256,
-            validationArtifact,
-            receiptPath,
-            receiptSha256: receiptValidation.receiptSha256,
-            items,
-            violations: queueViolations
-        });
+    if (queueViolations.length > 0) {
+        return lanes.map((lane) => ({
+            ...buildPreparedLaneBlockedResult(repoRoot, lane, buildMaterializationItems({
+                baseItems: lane.baseItems,
+                obligations: lane.obligations,
+                queueResult
+            }), queueViolations),
+            ...(queueResult.admission_refusal_code ? { admission_refusal_code: queueResult.admission_refusal_code } : {})
+        }));
     }
 
-    const status: ReviewFollowUpMaterializationStatus = queueResult.outcome === 'not_required'
-        ? 'NOT_REQUIRED'
-        : (queueResult.created.length > 0 ? 'MATERIALIZED' : 'ALREADY_MATERIALIZED');
-    const artifact = buildArtifact({
-        repoRoot,
-        taskId,
-        reviewType,
-        status,
-        dispositionArtifactPath,
-        dispositionArtifactSha256,
-        dispositionResultSha256: disposition.disposition_result_sha256,
-        validationArtifactPath,
-        validationArtifactSha256: validationResult.artifact_sha256,
-        validationResultSha256: validationArtifact.validation_result_sha256,
-        validationArtifact,
-        receiptPath,
-        receiptSha256: receiptValidation.receiptSha256,
-        items,
-        violations: []
-    });
-    const artifactWriteViolation = tryWriteFollowUpArtifact(
-        artifactPath,
-        artifact,
-        repoRoot,
-        'Review findings follow-up materialization artifact'
-    );
-    if (artifactWriteViolation) {
+    const published: Array<{ artifactPath: string; previousBytes: Buffer | null }> = [];
+    const laneOutcomes: Array<{
+        lane: PreparedFollowUpLane;
+        status: ReviewFollowUpMaterializationStatus;
+        created: MaterializedTaskReference[];
+        reused: MaterializedTaskReference[];
+    }> = [];
+    const rollBackPublication = (failureViolation: string): ReviewFindingsFollowUpTaskMaterializationResult[] => {
+        // Restore lanes already published by this run so no lane artifact keeps
+        // claiming a TASK.md binding that the rollback below removes.
+        const restoreViolations = published.reverse()
+            .map((entry) => restorePublishedFollowUpArtifact(entry.artifactPath, entry.previousBytes, repoRoot))
+            .filter((violation): violation is string => Boolean(violation));
         const rollbackViolation = rollbackTaskQueueRows(queueResult.task_path, queueResult.rollback_content);
         const rollbackNote = rollbackViolation
             || (queueResult.rollback_content === null
@@ -3005,69 +3628,531 @@ export function materializeReviewFindingsFollowUpTasks(
                 outcome: 'write_failed',
                 created: [],
                 blocked_fingerprints: queueResult.created.map((item) => item.fingerprint),
-                error_message: artifactWriteViolation,
+                error_message: failureViolation,
                 rollback_content: null
             };
-        return buildBlockedResult({
+        const restoreNotes = published.length > 0 && restoreViolations.length === 0
+            ? [`${published.length} lane follow-up artifact(s) published by this run were restored.`]
+            : [];
+        return lanes.map((failedLane) => buildPreparedLaneBlockedResult(repoRoot, failedLane, buildMaterializationItems({
+            baseItems: failedLane.baseItems,
+            obligations: failedLane.obligations,
+            queueResult: failureQueueResult
+        }), [
+            failureViolation,
+            rollbackNote,
+            ...restoreViolations,
+            ...restoreNotes
+        ]));
+    };
+    for (const lane of lanes) {
+        const laneFingerprints = new Set(lane.obligations.map((obligation) => obligation.fingerprint));
+        const created = queueResult.created.filter((item) => laneFingerprints.has(item.fingerprint));
+        const reused = queueResult.reused.filter((item) => laneFingerprints.has(item.fingerprint));
+        const status: ReviewFollowUpMaterializationStatus = lane.obligations.length === 0
+            ? 'NOT_REQUIRED'
+            : (created.length > 0 ? 'MATERIALIZED' : 'ALREADY_MATERIALIZED');
+        const recoveringCreatedLane = journal?.recovering && lane.obligations.length > 0;
+        const artifact = buildArtifact({
             repoRoot,
-            taskId,
-            reviewType,
-            artifactPath,
-            dispositionArtifactPath,
-            dispositionArtifactSha256,
-            dispositionResultSha256: disposition.disposition_result_sha256,
-            validationArtifactPath,
-            validationArtifactSha256: validationResult.artifact_sha256,
-            validationResultSha256: validationArtifact.validation_result_sha256,
-            validationArtifact,
-            receiptPath,
-            receiptSha256: receiptValidation.receiptSha256,
+            taskId: lane.taskId,
+            reviewType: lane.reviewType,
+            status: recoveringCreatedLane ? 'MATERIALIZED' : status,
+            dispositionArtifactPath: lane.dispositionArtifactPath,
+            dispositionArtifactSha256: lane.dispositionArtifactSha256,
+            dispositionResultSha256: lane.dispositionResultSha256,
+            validationArtifactPath: lane.validationArtifactPath,
+            validationArtifactSha256: lane.validationArtifactSha256,
+            validationResultSha256: lane.validationResultSha256,
+            validationArtifact: lane.validationArtifact,
+            receiptPath: lane.receiptPath,
+            receiptSha256: lane.receiptSha256,
             items: buildMaterializationItems({
-                baseItems: built.items,
-                obligations: built.obligations,
-                queueResult: failureQueueResult
+                baseItems: lane.baseItems,
+                obligations: lane.obligations,
+                queueResult: recoveringCreatedLane ? { ...queueResult, created: queueResult.reused, reused: [] } : queueResult
             }),
-            violations: [
-                artifactWriteViolation,
-                rollbackNote
-            ]
+            violations: []
         });
+        if (lane.retainedReviews?.length) artifact.retained_reviews = lane.retainedReviews;
+        if (journal) {
+            const bytes = JSON.stringify({ ...artifact, created_at_utc: journal.createdAtUtc }, null, 2) + '\n';
+            if (journal.recovering) {
+                if (!readPublishedFollowUpArtifactBytes(lane.artifactPath)?.equals(Buffer.from(bytes, 'utf8'))) {
+                    throw new Error('Existing grouped artifact differs from the canonical first publication: ' + normalizePath(lane.artifactPath));
+                }
+            } else {
+                journal.transaction.write(lane.artifactPath, bytes);
+            }
+            journal.artifactHashes.set(lane.reviewType, sha256TextPayload(bytes));
+            laneOutcomes.push({ lane, status, created, reused });
+            continue;
+        }
+        const previousBytes = readPublishedFollowUpArtifactBytes(lane.artifactPath);
+        const artifactWriteViolation = tryWriteFollowUpArtifact(
+            lane.artifactPath,
+            artifact,
+            repoRoot,
+            'Review findings follow-up materialization artifact'
+        );
+        if (artifactWriteViolation) {
+            return rollBackPublication(artifactWriteViolation);
+        }
+        published.push({ artifactPath: lane.artifactPath, previousBytes });
+        laneOutcomes.push({ lane, status, created, reused });
     }
+    const afterPublishViolation = commitOptions.afterPublish?.(queueResult);
+    if (afterPublishViolation) return rollBackPublication(afterPublishViolation);
 
-    const marker = status === 'MATERIALIZED'
-        ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_MATERIALIZED'
-        : (status === 'ALREADY_MATERIALIZED'
-            ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_ALREADY_MATERIALIZED'
-            : 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_NOT_REQUIRED');
+    return laneOutcomes.map(({ lane, status, created, reused }) => {
+        const marker = status === 'MATERIALIZED'
+            ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_MATERIALIZED'
+            : (status === 'ALREADY_MATERIALIZED'
+                ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_ALREADY_MATERIALIZED'
+                : 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_NOT_REQUIRED');
+        return {
+            status,
+            task_id: lane.taskId,
+            review_type: lane.reviewType,
+            artifact_path: normalizePath(lane.artifactPath),
+            created_task_ids: [...new Set(created.map((item) => item.task_id))],
+            reused_task_ids: [...new Set(reused.map((item) => item.task_id))],
+            violations: [],
+            output_lines: [
+                ...formatOutput({
+                    repoRoot,
+                    taskId: lane.taskId,
+                    status,
+                    marker,
+                    action: status === 'NOT_REQUIRED'
+                        ? 'Continue through the navigator; no deferred review findings required follow-up tasks.'
+                        : 'Continue through the navigator with review follow-up tasks linked in TASK.md.',
+                    reason: status === 'MATERIALIZED'
+                        ? `${created.length} follow-up task(s) created.`
+                        : (status === 'ALREADY_MATERIALIZED'
+                            ? `${reused.length} follow-up task(s) already linked.`
+                            : 'Disposition artifact contained no create_follow_up obligations.'),
+                    artifactPath: lane.artifactPath,
+                    violations: []
+                }),
+                `FollowUpTaskProfile: ${materializationContext.task_profile || '<unavailable>'} ` +
+                `(source=${materializationContext.task_profile_source}, ` +
+                `parent=${materializationContext.parent_profile || '<unavailable>'})`,
+                ...materializationContext.diagnostics.map((diagnostic) => `FollowUpTaskProfileDiagnostic: ${diagnostic}`)
+            ]
+        };
+    });
+}
+
+function resolveFollowUpAttemptBindingInput(params: {
+    repoRoot: string;
+    taskId: string;
+    reviewTypes: readonly string[];
+    reviewsRoot?: string | null;
+}): ReviewFollowUpAttemptBindingInput | null {
+    try {
+        return {
+            repoRoot: params.repoRoot,
+            reviewsRoot: params.reviewsRoot
+                ? resolveInputPathInsideRepo(params.repoRoot, params.reviewsRoot, 'ReviewsRoot')
+                : joinOrchestratorPath(params.repoRoot, path.join('runtime', 'reviews')),
+            taskId: assertCanonicalTaskId(normalizeText(params.taskId)),
+            reviewTypes: params.reviewTypes.map((reviewType) => assertReviewTypeToken(normalizeText(reviewType).toLowerCase()))
+        };
+    } catch {
+        return null;
+    }
+}
+
+function recordFollowUpAttemptOutcome(params: {
+    input: ReviewFollowUpAttemptBindingInput | null;
+    inputSha256: string | null;
+    result: ReviewFindingsFollowUpTaskBatchMaterializationResult;
+    confirmedReviewTypes: readonly string[];
+}): void {
+    // Only the exact standard batch command that the navigator prescribes is ever
+    // recorded, so explicit paths, another reviews root or the single-lane form can
+    // never change what the navigator prescribes.
+    if (!params.input || params.result.lane_results.some(lane => lane.prerequisite_failed)) return;
+    const standardReviewsRoot = joinOrchestratorPath(params.input.repoRoot, path.join('runtime', 'reviews'));
+    if (path.resolve(params.input.reviewsRoot) !== path.resolve(standardReviewsRoot)) return;
+    const recordPath = getReviewFollowUpBlockedAttemptPath(params.input.reviewsRoot, params.input.taskId);
+    const refusalCode = params.result.status === 'BLOCKED' ? params.result.admission_refusal_code : undefined;
+    if (refusalCode && params.inputSha256) {
+        // The record only lets the navigator stop repeating a command that grouped
+        // registry or reuse admission already refused against the same inputs; it
+        // never authorizes materialization.
+        tryWriteFollowUpArtifact(recordPath, buildReviewFollowUpBlockedAttemptRecord({
+            taskId: params.input.taskId,
+            reviewTypes: params.input.reviewTypes,
+            reviewsRoot: normalizePath(path.relative(params.input.repoRoot, params.input.reviewsRoot)),
+            confirmedReviewTypes: params.confirmedReviewTypes,
+            refusalCode,
+            inputSha256: params.inputSha256,
+            violations: params.result.violations
+        }), params.input.repoRoot, 'Review follow-up blocked attempt record');
+        return;
+    }
+    try {
+        // Any other outcome clears an earlier record so the navigator keeps
+        // prescribing the command, as it did before records existed.
+        if (fs.existsSync(recordPath)) fs.unlinkSync(recordPath);
+    } catch {
+        // A stale record cannot match changed inputs, so a failed cleanup is harmless.
+    }
+}
+
+export function materializeReviewFindingsFollowUpTasks(
+    options: MaterializeReviewFindingsFollowUpTasksOptions
+): ReviewFindingsFollowUpTaskMaterializationResult {
+    const prepared = prepareFollowUpLane(options);
+    return prepared.blocked || commitPreparedFollowUpLanes(path.resolve(options.repoRoot || '.'), [prepared.lane])[0];
+}
+
+export interface MaterializeReviewFindingsFollowUpTaskBatchOptions {
+    repoRoot: string;
+    taskId: string;
+    reviewTypes: readonly string[];
+    reviewsRoot?: string | null;
+    // Operator-confirmed recovery for lanes that were never materialized into the
+    // existing current-group child. Requires genuine, fresh operator confirmation.
+    operatorConfirmedUnmaterializedLanes?: readonly string[];
+    operatorConfirmed?: unknown;
+    operatorConfirmedAtUtc?: unknown;
+}
+
+export { REVIEW_FOLLOW_UP_LANES_RECOVERED_EVENT_TYPE };
+export const OPERATOR_CONFIRMED_UNMATERIALIZED_LANES_OPTION = '--operator-confirmed-unmaterialized-lanes';
+const UNMATERIALIZED_LANE_RECOVERY_CONFIRMATION_MAX_AGE_MS = 10 * 60 * 1000;
+const UNMATERIALIZED_LANE_RECOVERY_INSTRUCTION =
+    'Ask the operator to confirm that the listed lanes never had a follow-up artifact in this review cycle ' +
+    '(it was never published, not deleted). Only after that approval rerun with --operator-confirmed yes and ' +
+    '--operator-confirmed-at-utc "<ISO-8601 timestamp of the approval>". Do not edit evidence or TASK.md registries.';
+
+interface UnmaterializedLaneRecovery {
+    reviewTypes: string[];
+    confirmedAtUtc: string | null;
+    violations: string[];
+}
+
+function resolveUnmaterializedLaneRecovery(
+    options: MaterializeReviewFindingsFollowUpTaskBatchOptions,
+    batchReviewTypes: readonly string[]
+): UnmaterializedLaneRecovery {
+    const reviewTypes = [...new Set((options.operatorConfirmedUnmaterializedLanes || [])
+        .map((reviewType) => normalizeText(reviewType).toLowerCase())
+        .filter(Boolean))].sort();
+    const instruction = UNMATERIALIZED_LANE_RECOVERY_INSTRUCTION;
+    const confirmationSupplied = options.operatorConfirmed !== undefined || options.operatorConfirmedAtUtc !== undefined;
+    if (reviewTypes.length === 0) {
+        return {
+            reviewTypes,
+            confirmedAtUtc: null,
+            violations: confirmationSupplied
+                ? [`--operator-confirmed applies to follow-up materialization only with ${OPERATOR_CONFIRMED_UNMATERIALIZED_LANES_OPTION}.`]
+                : []
+        };
+    }
+    const violations = reviewTypes.flatMap((reviewType) => (
+        !isReviewTypeToken(reviewType)
+            ? [`Operator-confirmed lane '${reviewType}' is not a valid review type.`]
+            : (batchReviewTypes.includes(reviewType)
+                ? []
+                : [`Operator-confirmed lane '${reviewType}' is not part of this --review-types batch.`])
+    ));
+    const actionLabel = 'Grouped review follow-up lane recovery';
+    try {
+        const rawConfirmed = String(options.operatorConfirmed ?? '').trim();
+        const confirmed = rawConfirmed ? parseOperatorConfirmationYes(rawConfirmed) : false;
+        const confirmedAtUtc = String(options.operatorConfirmedAtUtc ?? '').trim();
+        if (confirmed && confirmedAtUtc && Number.isFinite(Date.parse(confirmedAtUtc))
+            && Date.now() - Date.parse(confirmedAtUtc) > UNMATERIALIZED_LANE_RECOVERY_CONFIRMATION_MAX_AGE_MS) {
+            throw new Error(
+                `${actionLabel} operator confirmation is stale (older than ten minutes); ask the user for fresh approval. ` +
+                instruction
+            );
+        }
+        validateFreshOperatorConfirmation({
+            actionLabel,
+            confirmed,
+            confirmedAtUtc,
+            requireConfirmedAtUtc: true,
+            instruction
+        });
+        return { reviewTypes, confirmedAtUtc, violations };
+    } catch (error) {
+        return { reviewTypes, confirmedAtUtc: null, violations: [...violations, errorMessage(error)] };
+    }
+}
+
+export interface ReviewFindingsFollowUpTaskBatchMaterializationResult {
+    status: ReviewFollowUpMaterializationStatus;
+    task_id: string;
+    review_types: string[];
+    artifact_paths: string[];
+    created_task_ids: string[];
+    reused_task_ids: string[];
+    violations: string[];
+    output_lines: string[];
+    lane_results: ReviewFindingsFollowUpTaskMaterializationResult[];
+    admission_refusal_code?: GroupedAdmissionRefusalCode;
+}
+
+export const REVIEW_FOLLOW_UP_BATCH_MAX_LANES = 64;
+
+export function parseReviewFollowUpBatchReviewTypes(value: unknown): string[] {
+    return [...new Set(String(value ?? '').split(',')
+        .map((reviewType) => reviewType.trim().toLowerCase())
+        .filter(Boolean))];
+}
+
+function combineBatchLaneResults(params: {
+    repoRoot: string;
+    taskId: string;
+    reviewTypes: readonly string[];
+    laneResults: readonly ReviewFindingsFollowUpTaskMaterializationResult[];
+    extraViolations?: readonly string[];
+}): ReviewFindingsFollowUpTaskBatchMaterializationResult {
+    const blockedLanes = params.laneResults.filter((result) => result.status === 'BLOCKED');
+    const violations = [
+        ...(params.extraViolations || []),
+        ...blockedLanes.flatMap((result) => result.violations.map((violation) => `[${result.review_type}] ${violation}`))
+    ];
+    const status: ReviewFollowUpMaterializationStatus = violations.length > 0 || blockedLanes.length > 0
+        ? 'BLOCKED'
+        : (params.laneResults.some((result) => result.status === 'MATERIALIZED')
+            ? 'MATERIALIZED'
+            : (params.laneResults.some((result) => result.status === 'ALREADY_MATERIALIZED')
+                ? 'ALREADY_MATERIALIZED'
+                : 'NOT_REQUIRED'));
+    const createdTaskIds = [...new Set(params.laneResults.flatMap((result) => result.created_task_ids))];
+    const reusedTaskIds = [...new Set(params.laneResults.flatMap((result) => result.reused_task_ids))];
+    const detailsResult = blockedLanes[0] || params.laneResults[0];
+    const detailsPath = detailsResult?.artifact_path
+        || getFallbackArtifactPath(params.repoRoot, params.taskId, params.reviewTypes[0] || 'unknown-review');
+    const marker = status === 'BLOCKED'
+        ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_BLOCKED'
+        : (status === 'MATERIALIZED'
+            ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_MATERIALIZED'
+            : (status === 'ALREADY_MATERIALIZED'
+                ? 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_ALREADY_MATERIALIZED'
+                : 'REVIEW_FINDINGS_FOLLOW_UP_TASKS_NOT_REQUIRED'));
+    const profileLines = status === 'BLOCKED'
+        ? []
+        : (params.laneResults[0]?.output_lines || []).filter((line) => (
+            line.startsWith('FollowUpTaskProfile: ') || line.startsWith('FollowUpTaskProfileDiagnostic: ')
+        ));
     return {
         status,
-        task_id: taskId,
-        review_type: reviewType,
-        artifact_path: normalizePath(artifactPath),
-        created_task_ids: [...new Set(queueResult.created.map((item) => item.task_id))],
-        reused_task_ids: [...new Set(queueResult.reused.map((item) => item.task_id))],
-        violations: [],
+        task_id: params.taskId,
+        review_types: [...params.reviewTypes],
+        artifact_paths: params.laneResults.map((result) => result.artifact_path),
+        created_task_ids: createdTaskIds,
+        reused_task_ids: reusedTaskIds,
+        violations,
+        ...(status === 'BLOCKED' && blockedLanes.length > 0 && blockedLanes[0].admission_refusal_code
+            && blockedLanes.every((result) => result.admission_refusal_code === blockedLanes[0].admission_refusal_code)
+            ? { admission_refusal_code: blockedLanes[0].admission_refusal_code }
+            : {}),
         output_lines: [
             ...formatOutput({
+                repoRoot: params.repoRoot,
+                taskId: params.taskId,
+                status,
+                marker,
+                action: status === 'BLOCKED'
+                    ? 'Resolve review findings follow-up materialization blockers, then rerun this gate for the same review lanes.'
+                    : 'Continue through the navigator with review follow-up tasks linked in TASK.md.',
+                reason: status === 'BLOCKED'
+                    ? violations.join(' ')
+                    : `${params.laneResults.length} review lane(s) bound to grouped follow-up task(s) ` +
+                        `${[...createdTaskIds, ...reusedTaskIds.filter((taskId) => !createdTaskIds.includes(taskId))]
+                            .join(', ') || '<none>'}.`,
+                artifactPath: detailsPath,
+                violations
+            }),
+            `ReviewTypes: ${params.reviewTypes.join(', ')}`,
+            ...params.laneResults.map((result) => (
+                `LaneResult: ${result.review_type} ${result.status} ${normalizePath(result.artifact_path)}`
+            )),
+            ...profileLines
+        ],
+        lane_results: [...params.laneResults]
+    };
+}
+
+function buildRejectedBatchInputResult(params: {
+    taskId: string;
+    reviewTypes: readonly string[];
+    violations: readonly string[];
+}): ReviewFindingsFollowUpTaskBatchMaterializationResult {
+    return {
+        status: 'BLOCKED',
+        task_id: params.taskId,
+        review_types: [...params.reviewTypes],
+        artifact_paths: [],
+        created_task_ids: [],
+        reused_task_ids: [],
+        violations: [...params.violations],
+        output_lines: [
+            ...buildOperatorNextActionBlock({
+                status: 'BLOCKED',
+                gate: 'review-findings-follow-up-tasks',
+                action: 'Correct the --review-types lane list, then rerun this gate.',
+                reason: params.violations.join(' '),
+                command: null,
+                commandReference: 'fix the lane list before retrying materialization'
+            }),
+            '',
+            'REVIEW_FINDINGS_FOLLOW_UP_TASKS_BLOCKED',
+            'Violations:',
+            ...params.violations.map((violation) => `- ${violation}`)
+        ],
+        lane_results: []
+    };
+}
+
+/**
+ * Materializes the deferred items of several review lanes into one grouped child
+ * in one TASK.md transaction. Each lane passes the same source, receipt, cycle and
+ * required-review checks as a single-lane run before anything is written. An
+ * existing current child keeps the strict per-lane registry and reuse checks.
+ */
+export function materializeReviewFindingsFollowUpTaskBatch(
+    options: MaterializeReviewFindingsFollowUpTaskBatchOptions
+): ReviewFindingsFollowUpTaskBatchMaterializationResult {
+    const repoRoot = path.resolve(options.repoRoot || '.');
+    const taskId = normalizeText(options.taskId);
+    const reviewTypes = [...new Set(options.reviewTypes.map((reviewType) => normalizeText(reviewType).toLowerCase()))]
+        .filter(Boolean)
+        .sort();
+    const inputViolations = [
+        ...(reviewTypes.length === 0 ? ['At least one review type is required for follow-up materialization.'] : []),
+        ...(reviewTypes.length > REVIEW_FOLLOW_UP_BATCH_MAX_LANES
+            ? [`At most ${REVIEW_FOLLOW_UP_BATCH_MAX_LANES} review lanes can be materialized together.`]
+            : []),
+        ...(reviewTypes.includes('recorded-out-of-scope')
+            ? ['recorded-out-of-scope follow-ups are materialized separately with --review-type recorded-out-of-scope.']
+            : [])
+    ];
+    if (inputViolations.length > 0) {
+        return buildRejectedBatchInputResult({ taskId, reviewTypes, violations: inputViolations });
+    }
+    const recovery = resolveUnmaterializedLaneRecovery(options, reviewTypes);
+    if (recovery.violations.length > 0) {
+        // A missing, stale or invalid confirmation writes nothing and records no attempt.
+        return buildRejectedBatchInputResult({ taskId, reviewTypes, violations: recovery.violations });
+    }
+    const attemptInput = resolveFollowUpAttemptBindingInput({
+        repoRoot, taskId, reviewTypes, reviewsRoot: options.reviewsRoot
+    });
+    const attemptInputSha256 = attemptInput ? buildReviewFollowUpAttemptInputSha256(attemptInput) : null;
+    const result = materializePreparedFollowUpTaskBatch({
+        repoRoot, taskId, reviewTypes, options, attemptInput, recovery
+    });
+    recordFollowUpAttemptOutcome({
+        input: attemptInput, inputSha256: attemptInputSha256, result, confirmedReviewTypes: recovery.reviewTypes
+    });
+    return result;
+}
+
+function materializePreparedFollowUpTaskBatch(params: {
+    repoRoot: string;
+    taskId: string;
+    reviewTypes: readonly string[];
+    options: MaterializeReviewFindingsFollowUpTaskBatchOptions;
+    attemptInput: ReviewFollowUpAttemptBindingInput | null;
+    recovery: UnmaterializedLaneRecovery;
+}): ReviewFindingsFollowUpTaskBatchMaterializationResult {
+    const { repoRoot, taskId, reviewTypes } = params;
+    // Each lane uses its standard receipt path, exactly as the navigator checks
+    // before it prescribes the batch.
+    const preparations = reviewTypes.map((reviewType) => prepareFollowUpLane({
+        repoRoot, taskId, reviewType, reviewsRoot: params.options.reviewsRoot,
+        receiptPath: params.attemptInput
+            ? path.join(params.attemptInput.reviewsRoot, `${params.attemptInput.taskId}-${reviewType}-receipt.json`)
+            : null
+    }));
+    const blockedResults = preparations
+        .map((preparation) => preparation.blocked)
+        .filter((result): result is ReviewFindingsFollowUpTaskMaterializationResult => Boolean(result));
+    if (blockedResults.length > 0) {
+        return combineBatchLaneResults({ repoRoot, taskId, reviewTypes, laneResults: blockedResults });
+    }
+    const lanes = preparations
+        .map((preparation) => preparation.lane)
+        .filter((lane): lane is PreparedFollowUpLane => Boolean(lane));
+    const [firstLane] = lanes;
+    const contextViolations = (lanes.length > 1 || params.recovery.reviewTypes.length > 0) && (
+        firstLane.materializationContext.mode !== 'grouped_by_parent'
+        || lanes.some((lane) => (
+            lane.materializationContext.mode !== firstLane.materializationContext.mode
+            || lane.materializationContext.group_fingerprint !== firstLane.materializationContext.group_fingerprint
+            || lane.materializationContext.snapshot_hash !== firstLane.materializationContext.snapshot_hash
+        ))
+    )
+        ? ['Several review lanes can be materialized together only in grouped_by_parent mode with one current group binding.']
+        : [];
+    if (contextViolations.length > 0) {
+        return combineBatchLaneResults({
             repoRoot,
             taskId,
-            status,
-            marker,
-            action: status === 'NOT_REQUIRED'
-                    ? 'Continue through the navigator; no deferred review findings required follow-up tasks.'
-                    : 'Continue through the navigator with review follow-up tasks linked in TASK.md.',
-            reason: status === 'MATERIALIZED'
-                ? `${queueResult.created.length} follow-up task(s) created.`
-                : (status === 'ALREADY_MATERIALIZED'
-                    ? `${queueResult.reused.length} follow-up task(s) already linked.`
-                    : 'Disposition artifact contained no create_follow_up obligations.'),
-            artifactPath,
-            violations: []
-            }),
-            `FollowUpTaskProfile: ${materializationContext.task_profile || '<unavailable>'} ` +
-            `(source=${materializationContext.task_profile_source}, ` +
-            `parent=${materializationContext.parent_profile || '<unavailable>'})`,
-            ...materializationContext.diagnostics.map((diagnostic) => `FollowUpTaskProfileDiagnostic: ${diagnostic}`)
+            reviewTypes,
+            laneResults: lanes.map((lane) => buildPreparedLaneBlockedResult(repoRoot, lane, lane.baseItems, contextViolations))
+        });
+    }
+    const recoveredLanes = params.recovery.reviewTypes;
+    let recoveredChildTaskId: string | null = null;
+    const combined = combineBatchLaneResults({
+        repoRoot,
+        taskId: firstLane.taskId,
+        reviewTypes,
+        laneResults: commitPreparedFollowUpLanes(repoRoot, lanes, recoveredLanes.length ? {
+            confirmedUnmaterializedReviewTypes: recoveredLanes,
+            afterPublish: (queueResult) => {
+                const context = firstLane.materializationContext;
+                recoveredChildTaskId = queueResult.reused[0]?.task_id || null;
+                try {
+                    appendMandatoryTaskEvent(
+                        joinOrchestratorPath(repoRoot, ''),
+                        firstLane.taskId,
+                        REVIEW_FOLLOW_UP_LANES_RECOVERED_EVENT_TYPE,
+                        'PASS',
+                        'Operator-confirmed never-materialized review lanes were bound to the current grouped follow-up task.',
+                        {
+                            task_id: firstLane.taskId,
+                            child_task_id: recoveredChildTaskId,
+                            recovered_review_types: recoveredLanes,
+                            batch_review_types: [...reviewTypes],
+                            recovered_artifact_paths: lanes
+                                .filter((lane) => recoveredLanes.includes(lane.reviewType))
+                                .map((lane) => normalizePath(path.relative(repoRoot, lane.artifactPath))),
+                            materialization_mode: context.mode,
+                            snapshot_hash: context.snapshot_hash,
+                            cycle_id: context.cycle_id,
+                            group_fingerprint: context.group_fingerprint,
+                            preflight_sha256: context.preflight_sha256,
+                            compile_gate_timestamp: context.compile_gate_timestamp,
+                            operator_confirmed_at_utc: params.recovery.confirmedAtUtc
+                        },
+                        { actor: 'orchestrator' }
+                    );
+                    return null;
+                } catch (error) {
+                    return `Operator-confirmed lane recovery event could not be recorded: ${errorMessage(error)}`;
+                }
+            }
+        } : {})
+    });
+    if (recoveredLanes.length === 0 || combined.status === 'BLOCKED') {
+        return combined;
+    }
+    return {
+        ...combined,
+        output_lines: [
+            ...combined.output_lines,
+            `OperatorConfirmedLaneRecovery: lanes=${recoveredLanes.join(',')} child=${recoveredChildTaskId || '<unknown>'} ` +
+            `confirmed_at_utc=${params.recovery.confirmedAtUtc} event=${REVIEW_FOLLOW_UP_LANES_RECOVERED_EVENT_TYPE}`
         ]
     };
 }

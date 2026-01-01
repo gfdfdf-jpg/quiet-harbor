@@ -37,8 +37,10 @@ import { collectUpdateAnnouncements } from './update-announcements';
 import { writeUpdateReport, buildUpdateResult } from './update-reporting';
 import { assertNoRuntimeLocksBeforeUpdateApply } from '../lock/runtime-lock-preflight';
 import { assertUpdateApplyAllowedInSwitchMode } from './update-off-mode';
+import { assertNoActiveTasksBeforeUpdateApply } from './active-task-preflight';
 import { assertLifecycleLockHandoff } from '../lock/lifecycle-lock-handoff';
 import { traceUpdateProgress } from './update-progress';
+import { assertManualSelectorMigrationReady } from './manual-selector-preflight';
 
 interface RollbackRecord {
     relativePath: string;
@@ -197,7 +199,18 @@ interface RunUpdateOptions {
     lifecycleLockHandoff?: unknown;
 }
 
+function isGitPointerFile(rootPath: string): boolean {
+    try {
+        return !fs.lstatSync(path.join(rootPath, '.git')).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
 export function getUpdateRollbackItems(rootPath: string, initAnswersResolvedPath: string): string[] {
+    // A linked worktree's .git is a gitdir file: its hooks live in the shared Git directory,
+    // outside this root, so a root-relative snapshot cannot contain them.
+    const hookItems = isGitPointerFile(rootPath) ? [] : ['.git/hooks/pre-commit'];
     const items = [
         ...ALL_AGENT_ENTRYPOINT_FILES,
         TASK_QUEUE_FILENAME,
@@ -205,7 +218,7 @@ export function getUpdateRollbackItems(rootPath: string, initAnswersResolvedPath
         '.qwen/settings.json',
         ...getProviderBridgeDirectoryPaths(),
         '.gitignore',
-        '.git/hooks/pre-commit',
+        ...hookItems,
         resolveBundleName() + '/live',
         resolveBundleName() + '/live/docs/project-memory',
         ...BUNDLE_SYNC_ITEMS.map((item) => `${resolveBundleName()}/${item}`),
@@ -282,6 +295,15 @@ function runValidatedUpdate(
         contractMigrationRunner = null,
         trustContext = null
     } = options;
+    assertUpdateApplyAllowedInSwitchMode({
+        targetRoot: normalizedTarget,
+        bundleRoot,
+        applyRequested: true,
+        dryRun,
+        commandName: 'update apply'
+    });
+    if (!dryRun) assertNoActiveTasksBeforeUpdateApply(normalizedTarget);
+
     traceUpdateProgress('lifecycle:resolve-sources');
     const sources = resolveUpdateSources(normalizedTarget, initAnswersPath, bundleRoot);
     const timestamp = getTimestamp();
@@ -311,17 +333,10 @@ function runValidatedUpdate(
         releaseProvenanceRecommendation: null
     };
 
-    assertUpdateApplyAllowedInSwitchMode({
-        targetRoot: normalizedTarget,
-        bundleRoot,
-        applyRequested: true,
-        dryRun,
-        commandName: 'update apply'
-    });
-
     if (!dryRun) {
         assertNoRuntimeLocksBeforeUpdateApply(bundleRoot);
         bindContainedDestination(normalizedTarget, updateReportPath);
+        assertManualSelectorMigrationReady(normalizedTarget, bundleRoot, bundleRoot);
     }
 
     if (!dryRun) {
@@ -419,6 +434,7 @@ export function runUpdate(options: RunUpdateOptions) {
         return runValidatedUpdate(normalizedTarget, validatedOptions, true);
     }
 
+    if (!validatedOptions.dryRun) assertNoActiveTasksBeforeUpdateApply(normalizedTarget);
     return withLifecycleOperationLock(normalizedTarget, 'update', () => (
         runValidatedUpdate(normalizedTarget, validatedOptions, false)
     ));

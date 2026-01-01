@@ -15,6 +15,9 @@ import {
 } from '../../../../src/validators/workspace-layout';
 import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../../../../src/gates/task-mode/no-op';
 import { getReviewLifecycleGuard } from '../../../../src/gates/review/review-lifecycle-guard';
+import { runCleanup } from '../../../../src/lifecycle/cleanup';
+import { agePath, writeTimelineSummary } from '../../lifecycle/cleanup-fixtures';
+import { readTaskHistoryLedgerScanStatus } from '../../../../src/gate-runtime/task-history-ledger';
 import {
     TASK_ID,
     ALL_REVIEW_FLAGS,
@@ -118,6 +121,14 @@ function seedCompletedTaskWithProtectedDirtyBaseline(
     seedCompletionPass(repoRoot, TASK_ID);
     materializeFinalCloseout(repoRoot, TASK_ID);
     return { baselinePath, preflightPath };
+}
+
+function markQueueRowDone(repoRoot: string): void {
+    const taskQueuePath = path.join(repoRoot, 'TASK.md');
+    const before = fs.readFileSync(taskQueuePath, 'utf8');
+    const after = before.replace(`| ${TASK_ID} | TODO |`, `| ${TASK_ID} | DONE |`);
+    assert.notEqual(after, before, 'the seeded queue row turns DONE');
+    fs.writeFileSync(taskQueuePath, after, 'utf8');
 }
 
 describe('gates/next-step', () => {
@@ -301,7 +312,8 @@ describe('gates/next-step', () => {
 
         assert.equal(result.task_queue_status_contract.agent_may_edit_non_status_task_content, true);
 
-        assert.equal(result.final_report?.required_order.length, 4);
+        assert.equal(result.final_report?.required_order.length, 5);
+        assert.match(result.final_report?.required_order[2] || '', /^git add -- "/u);
 
         assert.ok(result.final_report?.final_user_report_path.endsWith(`${TASK_ID}-final-user-report.md`));
 
@@ -326,7 +338,7 @@ describe('gates/next-step', () => {
 
         assert.equal(text.includes('```'), false);
 
-        assert.ok(text.includes('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the commit command and commit permission question listed in FinalReportOrder.'));
+        assert.ok(text.includes('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the staging step, commit command and commit permission question listed in FinalReportOrder.'));
 
         assert.ok(text.includes('FinalReportOrder:'));
 
@@ -334,9 +346,11 @@ describe('gates/next-step', () => {
 
         assert.ok(text.includes('2. verbatim Garda final user report'));
 
-        assert.ok(text.includes(`3. ${result.final_report?.commit_command_suggestion}`));
+        assert.ok(text.includes(`3. ${result.final_report?.required_order[2]}`));
+        assert.match(result.final_report?.required_order[2] || '', /^git add -- "/u);
+        assert.ok(text.includes(`4. ${result.final_report?.commit_command_suggestion}`));
 
-        assert.ok(text.includes(`4. ${protectedLocalCommitQuestion}`));
+        assert.ok(text.includes(`5. ${protectedLocalCommitQuestion}`));
 
         assert.ok(text.includes('Commands:'));
 
@@ -574,6 +588,95 @@ describe('gates/next-step', () => {
             TASK_ID,
             missingNoOpSummary
         ), null);
+    });
+
+    it('does not ask an audited no-op closeout to select task tests when task test validation is enabled', () => {
+        const repoRoot = makeTempRepo();
+        const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+        const workflowConfig = JSON.parse(fs.readFileSync(workflowPath, 'utf8')) as Record<string, Record<string, unknown>>;
+        workflowConfig.full_suite_validation.enabled = true;
+        workflowConfig.full_suite_validation.placement = 'after_compile_before_reviews';
+        writeJson(workflowPath, workflowConfig);
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.scope_category = 'empty';
+        preflight.zero_diff_guard = {
+            zero_diff_detected: true,
+            status: 'BASELINE_ONLY',
+            completion_requires_audited_no_op: true
+        };
+        preflight.profile_guardrails = { zero_diff_no_reviewable_scope: true };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        seedNoOpRecordedEvent(repoRoot, TASK_ID, preflightPath);
+        seedReviewGatePass(repoRoot, TASK_ID);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'doc-impact-gate', result.reason);
+    });
+
+    it('reports DONE without commands for a DONE task whose timeline cleanup compacted into the verified ledger', () => {
+        const repoRoot = makeTempRepo();
+        const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+        const timelinePath = path.join(bundleRoot, 'runtime', 'task-events', `${TASK_ID}.jsonl`);
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        seedCompilePass(repoRoot, TASK_ID);
+        seedReviewGatePass(repoRoot, TASK_ID);
+        seedDocImpactPass(repoRoot, TASK_ID);
+        seedCompletionPass(repoRoot, TASK_ID);
+        materializeFinalCloseout(repoRoot, TASK_ID);
+        markQueueRowDone(repoRoot);
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).status, 'DONE');
+        assert.equal(readTaskHistoryLedgerScanStatus(bundleRoot, TASK_ID), 'VERIFIED');
+
+        // The cleanup fixtures mark the timeline COMPLETE and age the task evidence past the retention threshold.
+        writeTimelineSummary(path.dirname(timelinePath), TASK_ID, { completenessStatus: 'COMPLETE' });
+        for (const dir of ['reviews', 'task-events', 'task-ledger']) {
+            const dirPath = path.join(bundleRoot, 'runtime', dir);
+            for (const entry of fs.readdirSync(dirPath)) agePath(path.join(dirPath, entry), 45);
+        }
+        fs.writeFileSync(path.join(bundleRoot, 'VERSION'), '1.0.0\n');
+        const cleanup = runCleanup({ targetRoot: repoRoot, bundleRoot });
+        assert.deepEqual(cleanup.errors, []);
+        assert.ok(cleanup.removed.some((item) => path.basename(item.path) === `${TASK_ID}.jsonl`));
+        assert.equal(fs.existsSync(timelinePath), false);
+        assert.ok(fs.existsSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`)));
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
+        assert.deepEqual(result.commands, []);
+        assert.match(result.reason, /compacted into the verified task ledger/u);
+    });
+
+    it('does not treat a DONE task with a missing timeline and an unverified ledger as compacted', () => {
+        const repoRoot = makeTempRepo();
+        const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        seedCompilePass(repoRoot, TASK_ID);
+        seedReviewGatePass(repoRoot, TASK_ID);
+        seedDocImpactPass(repoRoot, TASK_ID);
+        seedCompletionPass(repoRoot, TASK_ID);
+        materializeFinalCloseout(repoRoot, TASK_ID);
+        markQueueRowDone(repoRoot);
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).status, 'DONE');
+        const ledgerPath = path.join(bundleRoot, 'runtime', 'task-ledger', `${TASK_ID}.json`);
+        const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as Record<string, unknown>;
+        writeJson(ledgerPath, { ...ledger, verification: { status: 'INCOMPLETE', issues: ['test'] } });
+        fs.rmSync(path.join(bundleRoot, 'runtime', 'task-events', `${TASK_ID}.jsonl`));
+
+        let reason = '';
+        try {
+            reason = resolveNextStep({ taskId: TASK_ID, repoRoot }).reason;
+        } catch (error) {
+            reason = error instanceof Error ? error.message : String(error);
+        }
+        assert.doesNotMatch(reason, /compacted into the verified task ledger/u);
     });
 
     it('rejects a prior no-op closeout and ledger after a later no-op cycle', () => {
@@ -1069,9 +1172,11 @@ describe('gates/next-step', () => {
 
         assert.equal(result.final_report?.required_order[1], 'verbatim Garda final user report');
 
-        assert.equal(result.final_report?.required_order[2], result.final_report?.commit_command_suggestion);
+        assert.equal(result.final_report?.required_order[2], 'git add -- "src/app.ts"');
 
-        assert.equal(result.final_report?.required_order[3], protectedLocalCommitQuestion);
+        assert.equal(result.final_report?.required_order[3], result.final_report?.commit_command_suggestion);
+
+        assert.equal(result.final_report?.required_order[4], protectedLocalCommitQuestion);
 
         assert.match(result.final_report?.commit_command_suggestion || '', /^node .+ gate human-commit /u);
 
@@ -1091,9 +1196,11 @@ describe('gates/next-step', () => {
 
         assert.ok(text.includes('2. verbatim Garda final user report'));
 
-        assert.ok(text.includes(`3. ${result.final_report?.commit_command_suggestion}`));
+        assert.ok(text.includes(`3. ${result.final_report?.required_order[2]}`));
+        assert.match(result.final_report?.required_order[2] || '', /^git add -- "/u);
+        assert.ok(text.includes(`4. ${result.final_report?.commit_command_suggestion}`));
 
-        assert.ok(text.includes(`4. ${protectedLocalCommitQuestion}`));
+        assert.ok(text.includes(`5. ${protectedLocalCommitQuestion}`));
 
         assert.ok(text.includes('Commands:'));
 

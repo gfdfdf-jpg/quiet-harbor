@@ -1,4 +1,5 @@
 import { findLostReviewGateEvidence, reviewerPromptRecovery } from '../../../../gates/review/review-artifact-recovery';
+import { baselineCheckReviewAdmissionViolations } from '../../../../gates/full-suite/baseline-checks';
 import { TASK_QUEUE_FILENAME } from '../../../../core/orchestration-constants';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -317,7 +318,7 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
     const resolvedTaskId = validatedPreflight.resolved_task_id;
     if (resolvedTaskId) {
         assertTaskRequiredReviewSelection(resolvedTaskId, readTaskQueueEntries(repoRoot).get(resolvedTaskId)?.notes,
-            preflight.required_reviews || {});
+            preflight.required_reviews || {}, preflight);
     }
     const metricsPath = options.metricsPath
         ? requireResolvedPath(resolvePathForWrite(options.metricsPath, repoRoot), 'MetricsPath')
@@ -486,6 +487,7 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
     }
 
     errors.push(...zeroDiffGuard.violations);
+    if (compileGateRequired) errors.push(...baselineCheckReviewAdmissionViolations(repoRoot, resolvedTaskId || ''));
 
     const required = validatedPreflight.required_reviews;
     const skipCode = skipReviewsList.includes('code');

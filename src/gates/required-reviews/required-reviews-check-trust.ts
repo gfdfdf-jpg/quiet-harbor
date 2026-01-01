@@ -13,7 +13,7 @@ import {
     getReviewArtifactFindingsEvidence,
     getReviewFindingsEvidenceFromValidationArtifact,
     isTrivialReview
-} from '../completion';
+} from '../completion/completion-verdict-findings';
 import { joinOrchestratorPath, normalizePath, toPlainRecord } from '../shared/helpers';
 import { rememberReviewTimelineSource } from '../review/review-artifact-recovery';
 import {
@@ -527,6 +527,7 @@ export function validateReviewArtifactGateEligibility(options: {
                                     validationArtifactPath: validationArtifact.reference.artifact_path,
                                     validationArtifactSha256: validationArtifact.artifact_sha256,
                                     policyResolution,
+                                    deferGroupedPublication: true,
                                     authenticatedPreflight: preflightPayload || undefined,
                                     expectedReceiptPath: reusedExistingReview
                                         ? typeof receipt.reused_from_receipt_path === 'string' ? receipt.reused_from_receipt_path : null

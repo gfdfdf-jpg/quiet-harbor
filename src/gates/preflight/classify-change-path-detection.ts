@@ -1,4 +1,5 @@
 import type { OrdinaryDocPathMatch } from '../../core/ordinary-doc-paths';
+import { DEFAULT_SECURITY_TRIGGER_REGEX } from '../../policy/default-path-regexes';
 import type { ResolvedClassificationConfig } from './classify-change-config';
 import { hasPerformanceSensitiveCacheIntent } from './classify-change-intent';
 import { matchesTriggerNameTokens } from './trigger-name-tokens';
@@ -10,6 +11,8 @@ interface MatchConfiguredRootOptions {
 
 export interface PathDetectionCallbacks {
     testMatch(pathValue: string, regexes: string[]): boolean;
+    isTestFile(pathValue: string): boolean;
+    hasIndependentTestEvidence(pathValue: string): boolean;
     testPathPrefix(pathValue: string, prefixes: string[]): boolean;
     matchesConfiguredRoot(pathValue: string, roots: string[], options?: MatchConfiguredRootOptions): boolean;
     isProtectedControlPlaneDocumentationSurfacePath(pathValue: string, config: ResolvedClassificationConfig): boolean;
@@ -25,6 +28,7 @@ export interface PathDetectionInput {
     normalizedFiles: string[];
     repoRoot?: string;
     taskIntent: string;
+    taskIntents?: readonly string[];
     classificationConfig: ResolvedClassificationConfig;
     callbacks: PathDetectionCallbacks;
 }
@@ -80,7 +84,7 @@ export function detectPathTriggers(input: PathDetectionInput): PathDetectionResu
     }));
     const runtimeCodeChanged = normalizedFiles.some((p: string) => callbacks.matchesConfiguredRoot(p, runtimeRoots, {
         allowNestedRoot: true
-    }) && callbacks.testMatch(p, codeLike) && !callbacks.testMatch(p, classificationConfig.test_trigger_regexes));
+    }) && callbacks.testMatch(p, codeLike) && !callbacks.isTestFile(p));
 
     const protectedControlPlaneFiles = normalizedFiles.filter((p: string) => callbacks.testPathPrefix(p, classificationConfig.protected_control_plane_roots));
     const protectedControlPlaneChanged = protectedControlPlaneFiles.length > 0;
@@ -113,8 +117,11 @@ export function detectPathTriggers(input: PathDetectionInput): PathDetectionResu
                 : 'project_db_evidence_without_db_changed_scope'
         )
         : null;
-    const securityTriggered = normalizedFiles.some((p: string) => callbacks.testMatch(p, classificationConfig.security_trigger_regexes)
-        || (nameTokenCodeFile(p) && matchesTriggerNameTokens(p, classificationConfig.security_trigger_name_tokens)));
+    const projectSecurityPatterns = classificationConfig.security_trigger_regexes.filter(pattern => pattern !== DEFAULT_SECURITY_TRIGGER_REGEX);
+    const securityTriggered = normalizedFiles.some((p: string) => callbacks.hasIndependentTestEvidence(p)
+        ? callbacks.testMatch(p, projectSecurityPatterns)
+        : callbacks.testMatch(p, classificationConfig.security_trigger_regexes)
+            || (callbacks.testMatch(p, codeLike) && matchesTriggerNameTokens(p, classificationConfig.security_trigger_name_tokens)));
     const apiTriggeredFiles = normalizedFiles.filter((p: string) => callbacks.testMatch(p, classificationConfig.api_trigger_regexes));
     const apiTriggered = apiTriggeredFiles.length > 0;
     const dependencyTriggered = normalizedFiles.some((p: string) => callbacks.testMatch(p, classificationConfig.dependency_trigger_regexes));
@@ -135,7 +142,8 @@ export function detectPathTriggers(input: PathDetectionInput): PathDetectionResu
 
     const performancePathMatchedFiles = normalizedFiles.filter((p: string) => callbacks.testMatch(p, classificationConfig.performance_trigger_regexes));
     const ordinaryCacheMaintenanceFiles = performancePathMatchedFiles.filter(callbacks.isOrdinaryOrchestratorCacheMaintenancePath);
-    const performanceCacheIntent = ordinaryCacheMaintenanceFiles.length > 0 && hasPerformanceSensitiveCacheIntent(input.taskIntent);
+    const performanceCacheIntent = ordinaryCacheMaintenanceFiles.length > 0
+        && (input.taskIntents ?? [input.taskIntent]).some(hasPerformanceSensitiveCacheIntent);
     const performancePathTriggeredFiles = performancePathMatchedFiles.filter((p: string) => (
         !callbacks.isOrdinaryOrchestratorCacheMaintenancePath(p) || performanceCacheIntent
     ));

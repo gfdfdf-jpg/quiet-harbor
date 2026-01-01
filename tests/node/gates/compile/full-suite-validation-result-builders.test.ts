@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
     buildDocsOnlyNotRequiredResult,
@@ -23,6 +24,88 @@ import { countTextChars } from '../../../../src/gate-runtime/text-utils';
 
 describe('gates/full-suite-validation', () => {
     describe('detectOutOfScopeFailures', () => {
+        it('blocks mixed TAP failures when the in-scope test has no hyphenated name', () => {
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const result = buildValidationResult(config, 1, false, [
+                'not ok 1 Some current regression', '  ---', "  location: 'tests/current.test.js:1:1'", '  ...',
+                'not ok 2 - unrelated module', '  ---', "  location: 'tests/module-debt.test.js:4:9'", '  ...'
+            ], null, ['tests/current.test.js']);
+            assert.equal(result.out_of_scope_failure_detected, true);
+            assert.equal(result.status, 'FAILED');
+            const ambiguous = buildValidationResult(config, 1, false, [
+                'TAP version 13', 'not ok 1 Unknown failure', '  ---', '  ...',
+                'not ok 2 - unrelated module', '  ---', "  location: 'tests/module-debt.test.js:4:9'", '  ...'
+            ], null, ['tests/current.test.js']);
+            assert.equal(ambiguous.out_of_scope_failure_detected, true);
+            assert.equal(ambiguous.status, 'FAILED');
+        });
+
+        it('requires attribution of every TAP leaf before warning about outside failures', () => {
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const outside = ['    not ok 1 - outside', '      ---', "      location: 'tests/module-debt.test.js:4:9'", '      ...'];
+            const aggregate = ['not ok 2 - suite', '  ---', "  failureType: 'subtestsFailed'", "  location: 'tests/current.test.js:1:1'", '  ...'];
+            const build = (lines: string[]) => buildValidationResult(config, 1, false, ['TAP version 13', ...lines],
+                null, ['tests/current.test.js']);
+            assert.equal(build(['not ok 1 bare failure', ...outside, ...aggregate]).status, 'FAILED');
+            assert.equal(build([...outside, ...aggregate]).status, 'WARNED');
+            assert.equal(build([...outside, ...aggregate, 'not ok 3 bare failure']).status, 'FAILED');
+            assert.equal(build([...outside, ...aggregate, 'not ok - unnumbered failure']).status, 'FAILED');
+            assert.equal(build(['not ok 1 - test in tests/module-debt.test.js', ...outside]).status, 'FAILED');
+            assert.equal(build([outside[0] + ' in tests/current.test.js:1', ...outside.slice(1)]).status, 'FAILED');
+            assert.equal(build(['not ok 1 bare failure', 'An unrelated error at tests/module-debt.test.js:5']).status, 'FAILED');
+        });
+
+        it('attributes inline TAP failure locations to the failed leaf', () => {
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const build = (...lines: string[]) => buildValidationResult(config, 1, false,
+                ['TAP version 13', ...lines], null, ['src/app.ts']);
+            const outside = 'not ok 1 - unrelated at tests/unrelated.test.js:4';
+            const warned = build(outside);
+            assert.equal(warned.status, 'WARNED');
+            assert.deepEqual(warned.out_of_scope_failure_refs, ['tests/unrelated.test.js']);
+            assert.equal(build(outside, '  ---', "  error: 'boom'", '  ...').status, 'WARNED');
+            assert.equal(build('not ok 1 - regression at src/app.ts:4', 'not ok 2 - unrelated at tests/unrelated.test.js:4').status,
+                'FAILED');
+        });
+
+        it('blocks outside TAP tests whose diagnostics reference changed source', () => {
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const build = (diagnostics: string[], location = true) => buildValidationResult(config, 1, false, [
+                'TAP version 13', 'not ok 1 - unrelated module', '  ---',
+                ...(location ? ["  location: 'tests/unrelated.test.js:1:1'"] : []), ...diagnostics, '  ...'
+            ], null, ['src/app.ts']);
+            assert.equal(build(["  error: 'Unrelated assertion'"]).status, 'WARNED');
+            for (const diagnostic of [
+                "  error: 'TSError: Unable to compile TypeScript: src/app.ts(3,5): error TS2322'",
+                "  error: 'Error in src/app.ts:3'"
+            ]) assert.equal(build([diagnostic]).status, 'FAILED', diagnostic);
+            assert.equal(build(['  stack: |-', '    at Object.run (src/app.ts:3:5)']).status, 'FAILED');
+            assert.equal(build(["  error: 'Error in tests/unrelated.test.js:3'"], false).status, 'FAILED');
+        });
+
+        it('recognizes ESM file URLs in TAP stack frames as diagnostic paths', context => {
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const repoRoot = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'esm diagnostic fixture-'));
+            context.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+            fs.mkdirSync(path.join(repoRoot, 'tests'));
+            fs.writeFileSync(path.join(repoRoot, 'tests/unrelated.test.js'), '// outside test\n');
+            const changed = 'src/app file.ts';
+            const build = (file: string) => buildValidationResult(config, 1, false, [
+                'TAP version 13', 'not ok 1 - unrelated module', '  ---',
+                "  location: 'tests/unrelated.test.js:1:1'", '  stack: |-',
+                `    at ${pathToFileURL(path.join(repoRoot, file)).href}:3:5`, '  ...'
+            ], null, [changed], undefined, repoRoot);
+            assert.equal(build(changed).status, 'FAILED');
+            const outside = build('src/other.ts');
+            assert.equal(outside.status, 'WARNED');
+            assert.deepEqual(outside.out_of_scope_failure_refs, ['tests/unrelated.test.js']);
+        });
+
         it('attributes a real native TAP failure to its owning test file', context => {
             const scratchRoot = fs.realpathSync.native(os.tmpdir());
             const repoRoot = fs.mkdtempSync(path.join(scratchRoot, 'garda-tap-scope-'));
@@ -92,6 +175,97 @@ describe('gates/full-suite-validation', () => {
             const unresolved = buildValidationResult(config, 1, false, unknown, null, [taskTest], undefined, repoRoot);
             assert.equal(unresolved.out_of_scope_failure_detected, false);
             assert.deepEqual(unresolved.out_of_scope_failure_refs, []);
+        });
+
+        it('keeps a failing Go task test in scope when its package line names a module path, not a file', context => {
+            const repoRoot = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'garda-go-scope-'));
+            context.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+            const taskTest = 'orders/total_test.go';
+            fs.mkdirSync(path.join(repoRoot, 'orders'));
+            fs.writeFileSync(path.join(repoRoot, taskTest), 'package orders\n');
+            const output = ['--- FAIL: TestDoubleTask (0.00s)', 'FAIL', 'FAIL\texample.org/orders/orders\t0.460s'];
+            assert.equal(detectOutOfScopeFailures(output, [taskTest], repoRoot), false);
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_BLOCK' as const };
+            const result = buildValidationResult(config, 1, false, output, null, [taskTest], undefined, repoRoot);
+            assert.equal(result.status, 'FAILED');
+            assert.equal(result.out_of_scope_audit_verdict, 'NOT_APPLICABLE');
+            assert.deepEqual(result.out_of_scope_failure_refs, []);
+            // The same reference to an existing, unchanged repository file stays an outside failure.
+            fs.mkdirSync(path.join(repoRoot, 'example.org/orders'), { recursive: true });
+            fs.writeFileSync(path.join(repoRoot, 'example.org/orders/orders'), 'outside\n');
+            assert.equal(detectOutOfScopeFailures(output, [taskTest], repoRoot), true);
+            assert.equal(detectOutOfScopeFailures(['FAIL at billing/invoice_test.go:12'], [taskTest], repoRoot), false);
+            fs.mkdirSync(path.join(repoRoot, 'billing'));
+            fs.writeFileSync(path.join(repoRoot, 'billing/invoice_test.go'), 'package billing\n');
+            assert.equal(detectOutOfScopeFailures(['FAIL at billing/invoice_test.go:12'], [taskTest], repoRoot), true);
+            assert.equal(detectOutOfScopeFailures(['FAIL at ../outside/invoice_test.go:12'], [taskTest], repoRoot), false);
+        });
+
+        it('never warns past a task failure named only by a module path beside an outside failure', context => {
+            const repoRoot = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'garda-go-mixed-'));
+            context.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+            const taskTest = 'orders/total_test.go';
+            fs.mkdirSync(path.join(repoRoot, 'orders'));
+            fs.writeFileSync(path.join(repoRoot, taskTest), 'package orders\n');
+            fs.mkdirSync(path.join(repoRoot, 'billing'));
+            fs.writeFileSync(path.join(repoRoot, 'billing/invoice_test.go'), 'package billing\n');
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const outside = 'FAIL at billing/invoice_test.go:12';
+            const mixed = buildValidationResult(config, 1, false,
+                ['--- FAIL: TestDoubleTask (0.00s)', 'FAIL', 'FAIL\texample.com/mod/pkg\t0.01s', outside],
+                null, [taskTest], undefined, repoRoot);
+            assert.equal(mixed.out_of_scope_failure_detected, true);
+            assert.deepEqual(mixed.out_of_scope_failure_refs, ['billing/invoice_test.go']);
+            assert.equal(mixed.status, 'FAILED');
+            // Paths outside the repository (absolute or `../`, e.g. toolchain stdlib frames) do not hide the outside failure.
+            const stdlib = path.join(path.dirname(repoRoot), 'go', 'src', 'testing', 'testing.go');
+            const warned = buildValidationResult(config, 1, false,
+                [outside, `FAIL at ${stdlib}:1595`, 'FAIL at ../go/src/testing/testing.go:1595'],
+                null, [taskTest], undefined, repoRoot);
+            assert.equal(warned.status, 'WARNED');
+            assert.deepEqual(warned.out_of_scope_failure_refs, ['billing/invoice_test.go']);
+        });
+
+        it('attributes a failed Go package of the root module to its package directory', context => {
+            const repoRoot = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'garda-go-packages-'));
+            context.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+            const taskTest = 'orders/total_test.go';
+            fs.writeFileSync(path.join(repoRoot, 'go.mod'), 'module example.org/orders\n\ngo 1.22\n');
+            for (const file of [taskTest, 'billing/invoice_test.go']) {
+                fs.mkdirSync(path.join(repoRoot, path.dirname(file)), { recursive: true });
+                fs.writeFileSync(path.join(repoRoot, file), 'package x\n');
+            }
+            const config = { ...loadFullSuiteValidationConfig('/nonexistent'), enabled: true,
+                out_of_scope_failure_policy: 'AUDIT_AND_WARN' as const };
+            const billing = ['--- FAIL: TestInvoice (0.00s)', '    invoice_test.go:10: Total() = 1, want 2',
+                'FAIL', 'FAIL\texample.org/orders/billing\t0.355s'];
+            const orders = ['--- FAIL: TestDoubleTask (0.00s)', '    total_test.go:13: Double(2) = 2, want 4', 'FAIL',
+                'FAIL\texample.org/orders/orders\t0.340s', 'FAIL'];
+            const run = (output: string[], changed = [taskTest]) =>
+                buildValidationResult(config, 1, false, output, null, changed, undefined, repoRoot);
+            // Only another package failed: an outside failure with its package directory as evidence.
+            const outside = run(billing);
+            assert.equal(outside.status, 'WARNED');
+            assert.deepEqual(outside.out_of_scope_failure_refs, ['billing']);
+            // The task package failed too: never warned past.
+            const mixed = run([...billing, ...orders]);
+            assert.equal(mixed.status, 'FAILED');
+            assert.equal(mixed.out_of_scope_failure_detected, true);
+            assert.deepEqual(mixed.out_of_scope_failure_refs, ['billing']);
+            // A changed file below the package directory (test data too) keeps the package failure the task's own.
+            assert.equal(run(billing, ['billing/testdata/invoice.json']).status, 'FAILED');
+            assert.equal(run(billing, ['billing/testdata/invoice.json']).out_of_scope_failure_detected, false);
+            // Build failures and packages of another module stay unresolved, never outside.
+            for (const line of ['FAIL\texample.org/orders/billing [build failed]', 'FAIL\texample.org/other/billing\t0.1s']) {
+                const unresolved = run(['--- FAIL: TestInvoice (0.00s)', line]);
+                assert.equal(unresolved.status, 'FAILED', line);
+                assert.equal(unresolved.out_of_scope_failure_detected, false, line);
+            }
+            fs.rmSync(path.join(repoRoot, 'go.mod'));
+            assert.equal(run(billing).status, 'FAILED');
+            assert.equal(run(billing).out_of_scope_failure_detected, false);
         });
 
         it('does not treat log timestamps or dotted identifiers as failure files', () => {
@@ -221,7 +395,8 @@ describe('gates/full-suite-validation', () => {
                 1,
                 true,
                 [
-                    'not ok 1 - failed at tests/node/cli/commands/gates.test.ts:10',
+                    'not ok 1 - failed harness test', '  ---',
+                    "  location: 'tests/node/cli/commands/gates.test.ts:10:1'", '  ...',
                     'WARNING: task-event append failed: Timed out acquiring file lock: runtime/task-events/.T-001.lock;',
                     'Process timed out after 600000 ms.'
                 ],
@@ -250,7 +425,8 @@ describe('gates/full-suite-validation', () => {
                 1,
                 true,
                 [
-                    'not ok 1 - failed at tests/node/cli/commands/gates.test.ts:10',
+                    'not ok 1 - failed harness test', '  ---',
+                    "  location: 'tests/node/cli/commands/gates.test.ts:10:1'", '  ...',
                     'WARNING: task-event append failed: Timed out acquiring file lock: runtime/task-events/.T-001.lock;',
                     'Process timed out after 600000 ms.'
                 ],
@@ -276,7 +452,8 @@ describe('gates/full-suite-validation', () => {
                 1,
                 true,
                 [
-                    'not ok 1 - failed at tests/node/cli/commands/gates.test.ts:10',
+                    'not ok 1 - failed harness test', '  ---',
+                    "  location: 'tests/node/cli/commands/gates.test.ts:10:1'", '  ...',
                     'Process timed out after 600000 ms.'
                 ],
                 null,
@@ -346,15 +523,15 @@ describe('gates/full-suite-validation', () => {
                 previous_best_duration_ms: 80_000,
                 previous_latest_duration_ms: 95_000,
                 current_duration_ms: 90_000,
-                delta_vs_previous_average_ms: 10_000,
-                delta_vs_previous_best_ms: -10_000,
-                delta_vs_previous_latest_ms: 5_000
+                delta_vs_previous_average_ms: -10_000,
+                delta_vs_previous_best_ms: 10_000,
+                delta_vs_previous_latest_ms: -5_000
             };
 
             const text = formatFullSuiteValidationResult(result);
 
-            assert.ok(text.includes('DurationHistoryComparison: current_duration_ms=90000; previous_sample_count=3; previous_average_duration_ms=100000; delta_vs_previous_average_ms=10000;'));
-            assert.ok(text.includes('delta_vs_previous_best_ms=-10000; previous_latest_duration_ms=95000; delta_vs_previous_latest_ms=5000;'));
+            assert.ok(text.includes('DurationHistoryComparison: current_duration_ms=90000; previous_sample_count=3; previous_average_duration_ms=100000; delta_vs_previous_average_ms=-10000;'));
+            assert.ok(text.includes('delta_vs_previous_best_ms=10000; previous_latest_duration_ms=95000; delta_vs_previous_latest_ms=-5000;'));
         });
 
         it('formatFullSuiteValidationResult surfaces top failure diagnostics', () => {

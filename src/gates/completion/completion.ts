@@ -1,7 +1,10 @@
 import { recordedOutOfScopeNotice } from '../full-suite/recorded-out-of-scope-failures';
 import { recordedOutOfScopeFollowUpViolations } from '../full-suite/recorded-out-of-scope-follow-ups';
+import { baselineCheckCompletionViolations } from '../full-suite/baseline-checks';
 import { resolveRestartTaskIntentFromPreflightPath } from '../review-context/review-context-task-criteria-binding';
 import * as path from 'node:path';
+import { taskValidationSemanticReviewViolations } from '../../core/task-validation-plan';
+import { resolveReviewReuseClassificationConfig } from '../review-reuse/review-reuse';
 import {
     computeProtectedSnapshotDigest,
     normalizePath,
@@ -85,6 +88,7 @@ import {
     type FrozenReviewExecutionPolicyBinding
 } from '../../policy/effective-review-snapshot';
 import { validateProjectMemoryImpactForCompletion } from './completion-project-memory';
+import { withoutUnchangedReclassifications } from '../scope/unchanged-reclassification';
 import {
     collectRequiredReviewEvidence,
     resolveCompletionReviewTrustSummary
@@ -207,6 +211,11 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         frozenGraphContractRequired
     );
     const taskFullSuite = loadTaskFullSuiteConfig(repoRoot, resolvedTaskId);
+    const validationPlan = taskFullSuite.selection.plan ?? taskFullSuite.selection.reviewedPreflight?.plan;
+    if (validationPlan) errors.push(...taskValidationSemanticReviewViolations(validationPlan,
+        Array.isArray(preflight.changed_files) ? preflight.changed_files.map(String) : [],
+        resolveReviewReuseClassificationConfig(preflight, repoRoot).test_trigger_regexes,
+        toPlainRecord(preflight.required_reviews) || {}));
     const fullSuiteValidationConfig = bindFullSuiteValidationBarrier(
         taskFullSuite.config,
         reviewDependencyGraph
@@ -477,8 +486,10 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     );
     errors.push(...zeroDiffEvidence.violations);
 
+    // A reclassification that only re-records the reviewed classification opens no execution cycle; the reviewed
+    // classification stays the cycle's PREFLIGHT_CLASSIFIED stage. Any real change keeps the strict sequence.
     const stageSequence = validateStageSequence(
-        orderedEvents,
+        withoutUnchangedReclassifications(orderedEvents, resolvedTaskId || ''),
         codeChanged,
         timelinePath,
         reviewRecordedRequired,
@@ -533,7 +544,7 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     const scopeCategory = typeof preflight.scope_category === 'string' ? preflight.scope_category : null;
 
     const {
-        reviewArtifacts,
+        reviewArtifacts, groupedFollowUpRequired,
         receiptReviewTrustSummary,
         reviewGateTrustSummary
     } = collectRequiredReviewEvidence({
@@ -614,6 +625,8 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     });
     errors.push(...deferredFollowupEvidence.violations);
     errors.push(...recordedOutOfScopeFollowUpViolations(repoRoot, resolvedTaskId || ''));
+    // An audited zero-diff no-op task has no compile pass, so its declared checks are never evaluated.
+    if (compileGateRequired) errors.push(...baselineCheckCompletionViolations(repoRoot, resolvedTaskId || ''));
 
     // Plan metadata from task-mode evidence (informational, never blocks)
     const planEvidence = {
@@ -639,7 +652,7 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         errors
     });
     if (fullSuiteValidationRequired && taskFullSuite.selection.status !== 'current') {
-        const violation = taskFullSuite.selection.status === 'stale' ? STALE_TASK_TEST_SELECTION : MISSING_TASK_TEST_SELECTION;
+        const violation = taskFullSuite.selection.status === 'stale' ? taskFullSuite.selection.reason || STALE_TASK_TEST_SELECTION : MISSING_TASK_TEST_SELECTION;
         errors.push(violation);
         fullSuiteValidationEvidence.violations.push(violation);
     }
@@ -729,6 +742,7 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         doc_impact_path: normalizePath(docImpactPath),
         timeline_path: normalizePath(timelinePath),
         review_artifacts: reviewArtifacts,
+        grouped_follow_up_required: groupedFollowUpRequired,
         scope_category: scopeCategory,
         stage_sequence_evidence: stageSequence,
         reviewer_routing_enforcement: reviewerRoutingEnforcement,

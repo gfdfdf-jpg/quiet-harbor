@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { redactSecretText, sha256RedactedJsonPayload } from '../../../src/core/redaction';
+import { withInvocationReadObservation } from '../../../src/core/invocation-read-observation';
 import { fileSha256 } from '../../../src/gate-runtime/hash';
 
 import {
@@ -1996,6 +1997,13 @@ test('retargeted lexical snapshot route stays invalid after the alias is restore
             assert.equal(restored.active, true);
             assert.equal(restored.valid, false);
         });
+        assert.throws(() => withInvocationReadObservation(() =>
+            withReviewArtifactReadSnapshot(aliasRoot, () => {
+                assert.equal(readReviewArtifactTextFile(path.join(aliasRoot, artifactName)), 'A\n');
+                fs.unlinkSync(aliasRoot);
+                fs.symlinkSync(physicalB, aliasRoot, process.platform === 'win32' ? 'junction' : 'dir');
+            })
+        ), /Invocation native realpath changed/u);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -2105,7 +2113,8 @@ for (const completion of ['sync', 'async'] as const) {
                 const retainedPath = `${receiptPath}.retained`;
                 fs.renameSync(receiptPath, retainedPath);
                 fs.writeFileSync(receiptPath, '{"version":2}\n', 'utf8');
-                assert.notEqual(fs.lstatSync(receiptPath).ino, fs.lstatSync(retainedPath).ino);
+                // Windows file IDs exceed 2^53; a Number ino can round two distinct files to one value.
+                assert.notEqual(fs.lstatSync(receiptPath, { bigint: true }).ino, fs.lstatSync(retainedPath, { bigint: true }).ino);
                 assert.equal(artifactIndex.readJsonSnapshot(receiptPath, receiptFileName, expectedSha256).valid, false);
                 return completion === 'async' ? Promise.resolve('divergent') : 'divergent';
             });
