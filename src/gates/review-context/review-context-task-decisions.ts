@@ -1,4 +1,9 @@
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { joinOrchestratorPath } from '../../core/orchestrator-paths';
+import { isReviewFindingsFollowUpTaskId } from '../../core/task-ids';
+import { parseCanonicalActiveTaskQueue } from '../../core/task-md-table';
+import { isConfirmedReviewFollowUpTask, resolveReviewFollowUpTaskClosurePolicy } from '../../core/review-follow-up-task-closure-policy';
+import { confirmReviewFollowUpTaskClosurePolicy } from '../review/review-findings-disposition-evidence';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { stringSha256 } from '../../gate-runtime/hash';
@@ -60,18 +65,30 @@ function findOperatorDecisionsSection(sourceLines: readonly string[]): { heading
     return { headingIndex, endIndex: nextSectionOffset < 0 ? sourceLines.length : headingIndex + 1 + nextSectionOffset };
 }
 
-/**
- * Every operator-decision line of this task in TASK.md, in source order, with whether it lies in the one
- * `## Operator Decisions` section. These are the entries `readTaskOperatorDecisions` turns into the decisions
- * (or violations) the reviewer is shown for this task; other tasks' entries are not included.
- */
-export function listTaskOperatorDecisionLines(sourceText: string, taskId: string): Array<{ line: string; in_section: boolean }> {
+/** Use the same queue and artifact checks as task entry. Only the direct materializing parent contributes. */
+function decisionSources(repoRoot: string, sourceText: string, taskId: string): Set<string> {
+    const sources = new Set([taskId]);
+    if (!isReviewFindingsFollowUpTaskId(taskId)) return sources;
+    const queue = parseCanonicalActiveTaskQueue(sourceText);
+    if (queue.unavailableReason || queue.diagnostics?.length) return sources;
+    const readTaskNotes = (id: string) => queue.rows.find(row => row.taskId === id)?.notes ?? null;
+    const policy = resolveReviewFollowUpTaskClosurePolicy(readTaskNotes(taskId), { taskId, taskRows: queue.rows });
+    const confirmed = confirmReviewFollowUpTaskClosurePolicy(policy, {
+        repoRoot, orchestratorRoot: joinOrchestratorPath(repoRoot, ''), taskId, readTaskNotes
+    });
+    if (isConfirmedReviewFollowUpTask(confirmed)) sources.add(taskId.slice(0, taskId.lastIndexOf('-F')));
+    return sources;
+}
+
+/** Bind every visible decision candidate, including malformed entries and their section membership. */
+export function listTaskOperatorDecisionLines(repoRoot: string, sourceText: string, taskId: string): Array<{ line: string; in_section: boolean }> {
     if (!taskId) return [];
+    const sources = decisionSources(repoRoot, sourceText, taskId);
     const sourceLines = sourceText.split(/\r?\n/u);
     const section = findOperatorDecisionsSection(sourceLines);
     return sourceLines.flatMap((line, index) => {
         const candidate = line.match(DECISION_CANDIDATE_PATTERN);
-        if (!candidate || candidate[1] !== taskId) return [];
+        if (!candidate || !sources.has(candidate[1])) return [];
         return [{ line, in_section: !!section && index > section.headingIndex && index < section.endIndex }];
     });
 }
@@ -96,6 +113,10 @@ export function readTaskOperatorDecisions(repoRoot: string, taskId: string | nul
     const sourceSha256 = stringSha256(sourceText) || null;
     const sourceLines = sourceText.split(/\r?\n/u);
     const section = findOperatorDecisionsSection(sourceLines);
+    // Without a record for this task the shape of the section does not matter.
+    if (!section && listTaskOperatorDecisionLines(repoRoot, sourceText, taskId).length === 0) {
+        return buildUnavailableDecisions(taskPath, 'none', sourceSha256);
+    }
     if (!section) {
         const headingCount = sourceLines.filter((line) => line.trim() === OPERATOR_DECISIONS_SECTION_HEADING).length;
         return {
@@ -110,35 +131,36 @@ export function readTaskOperatorDecisions(repoRoot: string, taskId: string | nul
         sourceLines.slice(sectionHeadingIndex + 1, sectionEndIndex).join('\n')
     ) || null;
     const records: ReviewContextOperatorDecisionRecord[] = [];
+    const sources = decisionSources(repoRoot, sourceText, taskId);
     const violations: string[] = [];
     const recordIdentities = new Set<string>();
     for (const [index, rawLine] of sourceLines.entries()) {
-        const candidate = rawLine.match(DECISION_CANDIDATE_PATTERN);
-        if (!candidate || candidate[1] !== taskId) {
+        const sourceId = rawLine.match(DECISION_CANDIDATE_PATTERN)?.[1];
+        if (!sourceId || !sources.has(sourceId)) {
             continue;
         }
         if (index <= sectionHeadingIndex || index >= sectionEndIndex) {
-            violations.push(`Operator decision candidate for ${taskId} at TASK.md line ${index + 1} is outside the '${OPERATOR_DECISIONS_SECTION_HEADING}' section.`);
+            violations.push(`Operator decision candidate for ${sourceId} at TASK.md line ${index + 1} is outside the '${OPERATOR_DECISIONS_SECTION_HEADING}' section.`);
             continue;
         }
         const match = rawLine.match(DECISION_LINE_PATTERN);
-        if (!match || match[1] !== taskId) {
-            violations.push(`Malformed operator decision for ${taskId} at TASK.md line ${index + 1}; expected '- ${taskId} operator decision (YYYY-MM-DD): <text>'.`);
+        if (!match || match[1] !== sourceId) {
+            violations.push(`Malformed operator decision for ${sourceId} at TASK.md line ${index + 1}; expected '- ${sourceId} operator decision (YYYY-MM-DD): <text>'.`);
             continue;
         }
         const [, recordTaskId, date, text] = match;
         if (!isValidIsoDate(date)) {
-            violations.push(`Malformed operator decision date '${date}' for ${taskId} at TASK.md line ${index + 1}.`);
+            violations.push(`Malformed operator decision date '${date}' for ${sourceId} at TASK.md line ${index + 1}.`);
             continue;
         }
         if (text.length > MAX_TASK_DECISION_TEXT_CHARS) {
-            violations.push(`Operator decision for ${taskId} at TASK.md line ${index + 1} exceeds ${MAX_TASK_DECISION_TEXT_CHARS} characters.`);
+            violations.push(`Operator decision for ${sourceId} at TASK.md line ${index + 1} exceeds ${MAX_TASK_DECISION_TEXT_CHARS} characters.`);
             continue;
         }
         const recordSha256 = stringSha256(rawLine) || '';
         const recordIdentity = JSON.stringify([recordTaskId, date, text]);
         if (recordIdentities.has(recordIdentity)) {
-            violations.push(`Duplicate operator decision for ${taskId} at TASK.md line ${index + 1}; record sha256=${recordSha256}.`);
+            violations.push(`Duplicate operator decision for ${sourceId} at TASK.md line ${index + 1}; record sha256=${recordSha256}.`);
             continue;
         }
         recordIdentities.add(recordIdentity);
@@ -151,26 +173,30 @@ export function readTaskOperatorDecisions(repoRoot: string, taskId: string | nul
         });
     }
 
-    if (records.length > MAX_TASK_DECISION_RECORDS) {
-        violations.push(`TASK.md contains ${records.length} operator decisions for ${taskId}; maximum is ${MAX_TASK_DECISION_RECORDS}.`);
-    }
-    for (let index = 1; index < records.length; index += 1) {
-        if (records[index].date < records[index - 1].date) {
-            violations.push(`Operator decisions for ${taskId} are ambiguously ordered: ${records[index].date} follows ${records[index - 1].date} in source order.`);
+    const counts = new Map<string, number>();
+    const validRecords: ReviewContextOperatorDecisionRecord[] = [];
+    const latest = new Map<string, ReviewContextOperatorDecisionRecord>();
+    for (const record of records) {
+        const count = (counts.get(record.task_id) ?? 0) + 1;
+        counts.set(record.task_id, count);
+        if (count <= MAX_TASK_DECISION_RECORDS) validRecords.push(record);
+        const previous = latest.get(record.task_id);
+        if (previous && record.date < previous.date) {
+            violations.push(`Operator decisions for ${record.task_id} are ambiguously ordered: ${record.date} follows ${previous.date} in source order.`);
         }
-        if (records[index].date === records[index - 1].date && records[index].text !== records[index - 1].text) {
-            violations.push(`Operator decisions for ${taskId} have conflicting records dated ${records[index].date}; use distinct dates to establish precedence.`);
+        if (previous && record.date === previous.date && record.text !== previous.text) {
+            violations.push(`Operator decisions for ${record.task_id} have conflicting records dated ${record.date}; use distinct dates to establish precedence.`);
         }
+        latest.set(record.task_id, record);
     }
 
-    const validRecords = records.slice(0, MAX_TASK_DECISION_RECORDS);
+    for (const [sourceId, count] of counts) {
+        if (count > MAX_TASK_DECISION_RECORDS) {
+            violations.push(`TASK.md contains ${count} operator decisions for ${sourceId}; maximum is ${MAX_TASK_DECISION_RECORDS}.`);
+        }
+    }
     if (validRecords.length === 0 && violations.length === 0) {
-        return buildUnavailableDecisions(
-            taskPath,
-            'missing',
-            sourceSha256,
-            `TASK.md has no task-scoped operator decision for ${taskId}; add '- ${taskId} operator decision (YYYY-MM-DD): <text>' before relying on row criteria.`
-        );
+        return buildUnavailableDecisions(taskPath, 'none', sourceSha256);
     }
     return {
         status: violations.length > 0 ? 'invalid' : 'available',
@@ -178,7 +204,7 @@ export function readTaskOperatorDecisions(repoRoot: string, taskId: string | nul
         source_sha256: sourceSha256,
         source_section_sha256: sourceSectionSha256,
         ordering: 'source_line_ascending',
-        current: violations.length === 0 ? validRecords.at(-1) || null : null,
+        current: violations.length === 0 ? latest.get(taskId) ?? validRecords.at(-1) ?? null : null,
         records: validRecords,
         warnings: [],
         violations

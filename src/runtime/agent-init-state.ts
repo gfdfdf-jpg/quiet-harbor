@@ -292,6 +292,14 @@ export function writeAgentInitState(
     return statePath;
 }
 
+// Claude reads CLAUDE.md, which imports AGENTS.md, so a CLAUDE.md selection always carries AGENTS.md.
+// State written before that import (1.4.x: ['CLAUDE.md']) names the same installed files.
+function withClaudeAgentsImport(files: string[]): string[] {
+    return files.includes('CLAUDE.md') && !files.includes('AGENTS.md')
+        ? files.flatMap((file) => (file === 'CLAUDE.md' ? [file, 'AGENTS.md'] : [file]))
+        : files;
+}
+
 export function doesAgentInitStateMatchAnswers(
     state: AgentInitState | null | undefined,
     answers: Record<string, unknown> | null | undefined,
@@ -315,6 +323,9 @@ export function doesAgentInitStateMatchAnswers(
         versionMatches
         && normalizeOptionalString(state.AssistantLanguage) === normalizeOptionalString(answers && answers.AssistantLanguage)
         && normalizeOptionalString(state.SourceOfTruth) === expectedSourceOfTruth
-        && areStringArraysEqual(state.ActiveAgentFiles, expectedActiveAgentFiles)
+        && areStringArraysEqual(
+            withClaudeAgentsImport(normalizeOptionalStringArray(state.ActiveAgentFiles, 'ActiveAgentFiles')),
+            withClaudeAgentsImport(expectedActiveAgentFiles)
+        )
     );
 }

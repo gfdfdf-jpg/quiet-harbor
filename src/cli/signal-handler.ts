@@ -18,8 +18,6 @@ type CleanupCallback = () => void | Promise<void>;
 
 const cleanupCallbacks: Set<CleanupCallback> = new Set();
 
-let controller: AbortController | null = null;
-
 let shuttingDown = false;
 
 let installed = false;
@@ -32,19 +30,9 @@ export function registerCleanup(fn: CleanupCallback): () => void {
     };
 }
 
-export function unregisterCleanup(fn: CleanupCallback): void {
-    cleanupCallbacks.delete(fn);
-}
-
-export function getShutdownSignal(): AbortSignal | null {
-    return controller ? controller.signal : null;
-}
-
 export function installSignalHandlers(): void {
     if (installed) return;
     installed = true;
-
-    controller = new AbortController();
 
     disposeSubprocessSignalHandler = registerSubprocessSignalHandler(onSignal);
 }
@@ -57,7 +45,6 @@ export function uninstallSignalHandlers(): void {
     disposeSubprocessSignalHandler = null;
 
     cleanupCallbacks.clear();
-    controller = null;
     shuttingDown = false;
 }
 
@@ -91,11 +78,6 @@ function waitForCleanup(
 function onSignal(sig: NodeJS.Signals, subprocessCleanup: Promise<void>): void {
     if (shuttingDown) return;
     shuttingDown = true;
-
-    // Fire AbortController so in-flight async work can cancel early.
-    if (controller && !controller.signal.aborted) {
-        try { controller.abort(); } catch (_e) { /* ignore */ }
-    }
 
     const callbacks = [...cleanupCallbacks];
     cleanupCallbacks.clear();

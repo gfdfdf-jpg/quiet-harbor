@@ -246,9 +246,9 @@ function assertSupportedSmokeMatrix(raw: string, workflowProfile: string, label:
     assert.deepEqual(
         full.jobs.smoke.matrix.include,
         [
-            { os: 'ubuntu-latest', 'node-version': '22.13.0' }, { os: 'ubuntu-latest', 'node-version': '24' },
-            { os: 'windows-latest', 'node-version': '22.13.0' }, { os: 'windows-latest', 'node-version': '24' },
-            { os: 'macos-latest', 'node-version': '22.13.0' }, { os: 'macos-latest', 'node-version': '24' }
+            { os: 'ubuntu-latest', 'node-version': '24' }, { os: 'ubuntu-latest', 'node-version': '26' },
+            { os: 'windows-latest', 'node-version': '24' }, { os: 'windows-latest', 'node-version': '26' },
+            { os: 'macos-latest', 'node-version': '24' }, { os: 'macos-latest', 'node-version': '26' }
         ],
         `${label} must preserve all six supported OS/Node combinations`
     );

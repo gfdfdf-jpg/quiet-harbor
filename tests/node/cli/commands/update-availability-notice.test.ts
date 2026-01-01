@@ -71,7 +71,7 @@ test('public confirmed task entry schedules a cold check and preserves the unfin
     const ownerBefore = fs.readFileSync(ownerMode);
     const baseArgs = ['gate', 'enter-task-mode', '--task-id', 'T-146', '--entry-mode', 'EXPLICIT_TASK_EXECUTION', '--requested-depth', '2',
         '--task-summary', 'Advisory update fixture', '--provider', 'Codex', '--planned-changed-file', 'src/second.ts', '--repo-root', root];
-    const denied = await runCliWithCapturedOutput(baseArgs);
+    const denied = await runCliWithCapturedOutput(baseArgs.map(value => value === 'src/second.ts' ? 'src/owner.ts' : value));
     assert.notEqual(denied.exitCode, 0);
     assert.equal(fs.existsSync(calls), false, 'failed entry must not schedule metadata work');
     const accepted = await runCliWithCapturedOutput([...baseArgs, '--allow-active-task', 'T-060', '--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString()]);

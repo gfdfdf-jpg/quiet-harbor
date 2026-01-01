@@ -95,6 +95,8 @@ function clonePolicy(policy: ReviewFindingPolicy): ReviewFindingPolicy {
         schema_version: policy.schema_version,
         policy_id: policy.policy_id,
         findings: { ...policy.findings },
+        ...(policy.fix_all_on_blocking === undefined ? {} : { fix_all_on_blocking: policy.fix_all_on_blocking }),
+        ...(policy.try_follow_up_delta === undefined ? {} : { try_follow_up_delta: policy.try_follow_up_delta }),
         residual_risk: policy.residual_risk
     };
 }

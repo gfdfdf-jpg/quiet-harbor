@@ -7,7 +7,7 @@ import { assertContainedDestination, bindContainedDestination, ensureContainedDi
 import { withFilesystemLock } from '../../gate-runtime/task-events-locking';
 import { checkClaimedUpdateAvailability, runUpdateAvailabilityCheck, prepareBackgroundUpdateAvailability, readCachedUpdateAvailabilityView, readCachedUpdateAvailabilityLocally } from './update-availability-service';
 import { formatUpdateAvailabilityNotice } from './update-availability-notice';
-import { readUpdateAvailabilityInProcess } from './update-availability-client';
+import { leaveStartDirectory, readUpdateAvailabilityInProcess, updateProcessDirectory } from './update-availability-client';
 import { UPDATE_CHECK_OPT_OUT_ENV, UPDATE_CHECK_TIMEOUT_MS, type UpdateAvailabilityServiceOptions, type UpdateAvailabilityView } from './update-availability-types';
 
 export const UPDATE_SCHEDULER_INTERVAL_MS = 60_000;
@@ -44,11 +44,13 @@ function renewSchedulerLease(repoRoot: string, attemptId: string): boolean {
     const directory = path.join(bundleRoot, 'runtime', 'update-availability');
     const ticket = path.join(directory, 'scheduler.json');
     const binding = bindContainedDestination(bundleRoot, directory);
+    // The launcher created this directory; without it the ticket and usually the project are gone.
+    if (binding.missingAt) return false;
     const lock = path.join(directory, 'scheduler.lock');
     bindContainedDestination(bundleRoot, lock);
     return withFilesystemLock(lock, {
         // Only the detached scheduler waits here; foreground task boundaries never do.
-        timeoutMs: UPDATE_CHECK_TIMEOUT_MS, requireKnownDeadOwner: true, ownerLabel: 'update-scheduler'
+        timeoutMs: UPDATE_CHECK_TIMEOUT_MS, requireKnownDeadOwner: true, createParent: false, ownerLabel: 'update-scheduler'
     }, () => {
         assertContainedDestination(binding);
         const now = Date.now();
@@ -68,7 +70,7 @@ function launchScheduler(repoRoot: string): void {
     const lock = path.join(directory, 'scheduler.lock');
     bindContainedDestination(bundleRoot, lock);
     // The scheduler renews its own bounded lease; an unrelated recycled PID has no authority.
-    const attemptId = withFilesystemLock(lock, { timeoutMs: 1, requireKnownDeadOwner: true, ownerLabel: 'update-scheduler' }, () => {
+    const attemptId = withFilesystemLock(lock, { timeoutMs: 1, requireKnownDeadOwner: true, createParent: false, ownerLabel: 'update-scheduler' }, () => {
         assertContainedDestination(binding);
         const attemptedAt = Date.now();
         const current = readSchedulerTicket(bundleRoot, ticket, attemptedAt);
@@ -80,7 +82,7 @@ function launchScheduler(repoRoot: string): void {
     }).result;
     if (!attemptId) return;
     const child = spawn(process.execPath, [__filename, '--schedule', path.resolve(repoRoot), attemptId], {
-        detached: true, stdio: 'ignore', windowsHide: true
+        cwd: updateProcessDirectory(process.env), detached: true, stdio: 'ignore', windowsHide: true
     });
     child.on('error', () => undefined);
     child.unref();
@@ -116,7 +118,7 @@ async function probeAndSchedule(repoRoot: string): Promise<string> {
     if (prepared.claim) {
         try {
             const child = spawn(process.execPath, [__filename, path.resolve(repoRoot), prepared.claim.sourceFingerprint, prepared.claim.attemptId], {
-                detached: true, stdio: 'ignore', windowsHide: true
+                cwd: updateProcessDirectory(process.env), detached: true, stdio: 'ignore', windowsHide: true
             });
             child.on('error', () => undefined);
             child.unref();
@@ -137,6 +139,7 @@ async function runScheduler(repoRoot: string, attemptId: string): Promise<void> 
     try { await probeAndSchedule(repoRoot); } finally { clearInterval(heartbeat); }
 }
 
+if (require.main === module) leaveStartDirectory();
 if (require.main === module && ['--check', '--snapshot'].includes(process.argv[2]) && process.argv[3] && process.argv[4] && process.send) {
     const input = JSON.parse(process.argv[4]) as { request: { manual?: boolean }; options: UpdateAvailabilityServiceOptions; checkedAt?: number };
     const respond = (view: UpdateAvailabilityView | null): void => { process.send?.(view, () => { if (process.connected) process.disconnect(); }); };

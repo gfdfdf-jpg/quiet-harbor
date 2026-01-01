@@ -59,7 +59,7 @@ function fixture(mode = 'ok', capability = false, alternateTool = false, reports
     classify();
     return { root, bundle, preflight, classify, clean: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
-it('retains actual declared file output bound to its recipe start with independent semantics pending', async () => {
+it('keeps the recorded copy of a declared report when the file changes later and leaves the result unresolved', async () => {
     const f = fixture('report', false, false, true);
     try {
         const attempt = await execute(f.root);
@@ -75,7 +75,7 @@ it('retains actual declared file output bound to its recipe start with independe
     } finally { f.clean(); }
 });
 
-it('records missing and stale declared reports as actual failed attempts even when the child exits zero', async () => {
+it('fails a recipe run with a missing or stale declared report even when the process exits zero', async () => {
     for (const stale of [false, true]) {
         const f = fixture('ok', false, false, true);
         try {
@@ -94,7 +94,7 @@ function retained(root: string, attempt: ValidationAttempt) {
     assert.equal(validationDigest(output), attempt.output_sha256); assert.equal(validationDigest(sources), attempt.source_archive_sha256);
     return { output: JSON.parse(output.toString()) as { stdout_base64: string; stderr_base64: string }, sources: JSON.parse(sources.toString()) as Array<{ path: string; content_base64: string }> };
 }
-it('retains actual admitted argv execution and immutable source output facts without semantic acceptance', async () => {
+it('records the exact arguments, output and sources of a recipe run without claiming any test case', async () => {
     const f = fixture();
     try {
         const attempt = await execute(f.root), data = retained(f.root, attempt);

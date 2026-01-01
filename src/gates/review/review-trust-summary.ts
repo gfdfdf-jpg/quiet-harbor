@@ -163,6 +163,72 @@ export function buildReviewTrustSummaryFromCompatibilityArtifacts(
     return buildReviewTrustSummary(entries, scopeCategory, discoveredArtifacts);
 }
 
+interface UsableReviewTrustEvidence {
+    trust_level: NormalizedReviewTrustLevel;
+    execution_mode: ReviewerExecutionMode;
+    reused: boolean;
+}
+
+function readUsableReviewTrustEvidence(entry: ReviewTrustEvidenceEntry): UsableReviewTrustEvidence | null {
+    const trustLevel = normalizeReviewTrustLevel(entry.trust_level);
+    const executionMode = normalizeReviewerExecutionMode(entry.reviewer_execution_mode);
+    const reviewerIdentity = String(entry.reviewer_identity || '').trim();
+    const fallbackReason = String(entry.reviewer_fallback_reason || '').trim();
+    // The only accepted execution mode is delegated, so provenance and an agent identity are always required.
+    const provenance = entry.reviewer_provenance != null
+        ? normalizeReviewReceiptReviewerProvenance(entry.reviewer_provenance)
+        : null;
+    if (
+        trustLevel == null
+        || executionMode == null
+        || !reviewerIdentity.startsWith(REVIEW_EVIDENCE_AGENT_IDENTITY_PREFIX)
+        || fallbackReason
+        || entry.reviewer_fallback_reason_required === true
+        || provenance == null
+    ) {
+        return null;
+    }
+    if (
+        trustLevel === 'INDEPENDENT_AUDITED'
+        && provenance.attestation_type !== REVIEW_EVIDENCE_REQUIRED_PROVENANCE_ATTESTATION_TYPE
+    ) {
+        return null;
+    }
+    return { trust_level: trustLevel, execution_mode: executionMode, reused: entry.reused_existing_review === true };
+}
+
+function describeReviewTrustLevels(
+    trustLevels: NormalizedReviewTrustLevel[],
+    evidenceSource: string
+): Pick<ReviewTrustSummary, 'status' | 'visible_summary_line'> {
+    if (trustLevels.length === 1 && trustLevels[0] === REVIEW_EVIDENCE_REQUIRED_TRUST_LEVEL) {
+        return {
+            status: 'INDEPENDENT_AUDITED',
+            visible_summary_line: `Review trust: INDEPENDENT_AUDITED${evidenceSource}; independent reviewer launch attested.`
+        };
+    }
+    if (trustLevels.length === 1 && trustLevels[0] === 'LOCAL_ASSERTED') {
+        return {
+            status: 'ASSERTED_LOCAL_ONLY',
+            visible_summary_line: `Review trust: LOCAL_ASSERTED${evidenceSource}; not independent audited review.`
+        };
+    }
+    if (trustLevels.length === 1 && trustLevels[0] === 'LOCAL_AUDITED') {
+        return {
+            status: 'LEGACY_LOCAL_AUDITED_CLAIM',
+            visible_summary_line:
+                `Review trust: legacy LOCAL_AUDITED claim${evidenceSource}; ` +
+                'treat as local historical evidence, not independent audited review.'
+        };
+    }
+    return {
+        status: 'MIXED_LOCAL_TRUST',
+        visible_summary_line:
+            `Review trust: mixed local trust receipts (${trustLevels.join(', ')})${evidenceSource}; ` +
+            'not independent audited review.'
+    };
+}
+
 export function buildReviewTrustSummary(
     entries: ReviewTrustEvidenceEntry[],
     scopeCategory: string | null | undefined,
@@ -172,130 +238,34 @@ export function buildReviewTrustSummary(
         return null;
     }
 
-    const normalizedEntries = entries.map((entry) => {
-        const normalizedTrustLevel = normalizeReviewTrustLevel(entry.trust_level);
-        const normalizedExecutionMode = normalizeReviewerExecutionMode(entry.reviewer_execution_mode);
-        const normalizedReviewerIdentity = String(entry.reviewer_identity || '').trim();
-        const normalizedFallbackReason = String(entry.reviewer_fallback_reason || '').trim();
-        const fallbackReasonRequired = typeof entry.reviewer_fallback_reason_required === 'boolean'
-            ? entry.reviewer_fallback_reason_required
-            : null;
-        const provenanceProvided = entry.reviewer_provenance != null;
-        const normalizedProvenance = provenanceProvided
-            ? normalizeReviewReceiptReviewerProvenance(entry.reviewer_provenance)
-            : null;
-        const missingDelegatedProvenance =
-            normalizedExecutionMode === 'DELEGATED_SUBAGENT'
-            && normalizedProvenance == null;
-        const invalidIndependentProvenance =
-            normalizedTrustLevel === 'INDEPENDENT_AUDITED'
-            && normalizedProvenance?.attestation_type !== REVIEW_EVIDENCE_REQUIRED_PROVENANCE_ATTESTATION_TYPE;
-        const invalidDelegatedIdentity =
-            normalizedExecutionMode === 'DELEGATED_SUBAGENT'
-            && (!normalizedReviewerIdentity || !normalizedReviewerIdentity.startsWith(REVIEW_EVIDENCE_AGENT_IDENTITY_PREFIX));
-        return {
-            trust_level: normalizedTrustLevel,
-            execution_mode: normalizedExecutionMode,
-            invalid_identity: !normalizedReviewerIdentity || invalidDelegatedIdentity,
-            invalid_fallback_reason:
-                !!normalizedFallbackReason
-                || fallbackReasonRequired === true,
-            invalid_provenance:
-                (provenanceProvided && normalizedProvenance == null)
-                || missingDelegatedProvenance
-                || invalidIndependentProvenance,
-            reused: entry.reused_existing_review === true
-        };
-    });
-    const usableEntries = normalizedEntries.filter(
-        (entry) => entry.trust_level != null
-            && entry.execution_mode != null
-            && !entry.invalid_identity
-            && !entry.invalid_fallback_reason
-            && !entry.invalid_provenance
-    );
-    const trustLevels = [...new Set(
-        usableEntries
-            .map((entry) => entry.trust_level)
-            .filter((entry): entry is NormalizedReviewTrustLevel => entry != null)
-    )].sort();
-    const executionModes = [...new Set(
-        usableEntries
-            .map((entry) => entry.execution_mode)
-            .filter((entry): entry is ReviewerExecutionMode => entry != null)
-    )].sort();
+    const usableEntries = entries
+        .map(readUsableReviewTrustEvidence)
+        .filter((entry): entry is UsableReviewTrustEvidence => entry != null);
+    const trustLevels = [...new Set(usableEntries.map((entry) => entry.trust_level))].sort();
+    const executionModes = [...new Set(usableEntries.map((entry) => entry.execution_mode))].sort();
     const reusedCount = usableEntries.filter((entry) => entry.reused).length;
     const freshCount = usableEntries.length - reusedCount;
+    const unavailable = usableEntries.length === 0 || usableEntries.length < requiredReviewCount;
+    const trust = unavailable
+        ? {
+            status: 'UNAVAILABLE' as const,
+            visible_summary_line: 'Review trust: unavailable (required review trust evidence incomplete or invalid).'
+        }
+        : describeReviewTrustLevels(trustLevels, `${formatReuse(reusedCount, freshCount)} via ${formatModes(executionModes)}`);
+    const independentlyAttested = trust.status === 'INDEPENDENT_AUDITED';
     const scopeLabel = formatScopeLabel(scopeCategory);
-
-    if (
-        entries.length === 0
-        || trustLevels.length === 0
-        || entries.length < requiredReviewCount
-        || usableEntries.length < requiredReviewCount
-    ) {
-        return {
-            status: 'UNAVAILABLE',
-            trust_levels: [],
-            execution_modes: executionModes,
-            independent_review_attested: false,
-            reused_count: reusedCount,
-            fresh_count: freshCount,
-            completion_policy: 'ASSERTED_LOCAL_BLOCKED',
-            visible_summary_line: 'Review trust: unavailable (required review trust evidence incomplete or invalid).',
-            policy_summary_line:
-                `Review policy: asserted local review cannot satisfy mandatory independent review for this ${scopeLabel}; ` +
-                'use independent reviewer launch attestation or human sign-off.'
-        };
-    }
-
-    let status: ReviewTrustSummary['status'];
-    let visibleSummaryLine: string;
-    if (trustLevels.length === 1 && trustLevels[0] === REVIEW_EVIDENCE_REQUIRED_TRUST_LEVEL) {
-        return {
-            status: 'INDEPENDENT_AUDITED',
-            trust_levels: trustLevels,
-            execution_modes: executionModes,
-            independent_review_attested: true,
-            reused_count: reusedCount,
-            fresh_count: freshCount,
-            completion_policy: 'INDEPENDENT_REVIEW_ATTESTED',
-            visible_summary_line:
-                `Review trust: INDEPENDENT_AUDITED${formatReuse(reusedCount, freshCount)} via ${formatModes(executionModes)}; ` +
-                'independent reviewer launch attested.',
-            policy_summary_line:
-                `Review policy: independent reviewer launch attestation satisfies mandatory review for this ${scopeLabel}.`
-        };
-    }
-
-    if (trustLevels.length === 1 && trustLevels[0] === 'LOCAL_ASSERTED') {
-        status = 'ASSERTED_LOCAL_ONLY';
-        visibleSummaryLine =
-            `Review trust: LOCAL_ASSERTED${formatReuse(reusedCount, freshCount)} via ${formatModes(executionModes)}; ` +
-            'not independent audited review.';
-    } else if (trustLevels.length === 1 && trustLevels[0] === 'LOCAL_AUDITED') {
-        status = 'LEGACY_LOCAL_AUDITED_CLAIM';
-        visibleSummaryLine =
-            `Review trust: legacy LOCAL_AUDITED claim${formatReuse(reusedCount, freshCount)} via ${formatModes(executionModes)}; ` +
-            'treat as local historical evidence, not independent audited review.';
-    } else {
-        status = 'MIXED_LOCAL_TRUST';
-        visibleSummaryLine =
-            `Review trust: mixed local trust receipts (${trustLevels.join(', ')})${formatReuse(reusedCount, freshCount)} via ${formatModes(executionModes)}; ` +
-            'not independent audited review.';
-    }
-
     return {
-        status,
-        trust_levels: trustLevels,
+        status: trust.status,
+        trust_levels: unavailable ? [] : trustLevels,
         execution_modes: executionModes,
-        independent_review_attested: false,
+        independent_review_attested: independentlyAttested,
         reused_count: reusedCount,
         fresh_count: freshCount,
-        completion_policy: 'ASSERTED_LOCAL_BLOCKED',
-        visible_summary_line: visibleSummaryLine,
-        policy_summary_line:
-            `Review policy: asserted local review cannot satisfy mandatory independent review for this ${scopeLabel}; ` +
-            'use independent reviewer launch attestation or human sign-off.'
+        completion_policy: independentlyAttested ? 'INDEPENDENT_REVIEW_ATTESTED' : 'ASSERTED_LOCAL_BLOCKED',
+        visible_summary_line: trust.visible_summary_line,
+        policy_summary_line: independentlyAttested
+            ? `Review policy: independent reviewer launch attestation satisfies mandatory review for this ${scopeLabel}.`
+            : `Review policy: asserted local review cannot satisfy mandatory independent review for this ${scopeLabel}; ` +
+                'use independent reviewer launch attestation or human sign-off.'
     };
 }

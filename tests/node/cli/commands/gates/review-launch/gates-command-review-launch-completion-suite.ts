@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { splitCommandLine } from '../../../../../../src/core/command-line';
+import type { projectNextStepJson } from '../../../../../../src/gates/next-step/next-step-recommended-action';
 
 import {
     assert,
@@ -872,6 +874,22 @@ describe('cli/commands/gates review launch completion', () => {
             ...launchArtifactInputArgsForTest(fixture.launchArtifactPath),
             '--fork-context', 'false'
         ];
+        const preparedText = fs.readFileSync(fixture.launchArtifactPath, 'utf8');
+        const malformedRecovery = await runCliWithCapturedOutput([
+            ...delegationStartArgs, '--recover-publication-sha256', 'A'.repeat(64)
+        ], { cwd: repoRoot });
+        assert.notEqual(malformedRecovery.exitCode, 0);
+        assert.match(malformedRecovery.errors.join('\n'), /requires 64 lowercase hexadecimal characters\. Run next-step again/u);
+
+        const prematureRecovery = await runCliWithCapturedOutput([
+            ...delegationStartArgs, '--recover-publication-sha256', fileSha256ForTest(fixture.launchArtifactPath)
+        ], { cwd: repoRoot });
+        assert.notEqual(prematureRecovery.exitCode, 0);
+        assert.match(prematureRecovery.errors.join('\n'), /requires a persisted 'delegation_started' transition\. Run next-step again/u);
+        assert.equal(fs.readFileSync(fixture.launchArtifactPath, 'utf8'), preparedText);
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId)
+            .filter((event) => event.event_type === 'REVIEWER_DELEGATION_STARTED').length, 0);
+
         const taskEventLockPath = path.join(
             repoRoot,
             'garda-agent-orchestrator',
@@ -921,20 +939,50 @@ describe('cli/commands/gates review launch completion', () => {
         const navigation = await runCliWithCapturedOutput([
             'next-step',
             taskId,
-            '--repo-root', repoRoot
+            '--repo-root', repoRoot, '--as-json'
         ], { cwd: repoRoot });
         assert.equal(navigation.exitCode, 0, navigation.errors.join('\n'));
-        const navigationOutput = navigation.logs.join('\n');
-        assert.match(navigationOutput, /record-reviewer-delegation-started/);
+        const route = JSON.parse(navigation.logs.join('\n')) as ReturnType<typeof projectNextStepJson>;
+        assert.equal(route.next_gate, 'record-reviewer-delegation-started');
+        assert.equal(route.recommended_action?.kind, 'mechanical');
+        const command = route.commands[0].command;
         assert.match(
-            navigationOutput,
+            command,
             /--provider-invocation-id "delegation-start-crash-recovery-invocation"/
         );
-        assert.match(navigationOutput, /--attestation-source "test_provider_controller"/);
-        assert.doesNotMatch(navigationOutput, /<provider-owned invocation id>/i);
+        assert.match(command, /--attestation-source "test_provider_controller"/);
+        const argv = splitCommandLine(command);
+        const recoveryArgs = argv.slice(argv.indexOf('gate'));
+        const digestIndex = recoveryArgs.indexOf('--recover-publication-sha256') + 1;
+        assert.ok(digestIndex > 0, command);
+        assert.equal(recoveryArgs[digestIndex], fileSha256ForTest(fixture.launchArtifactPath));
 
-        const recovered = await runCliWithCapturedOutput(delegationStartArgs, { cwd: repoRoot });
+        const parkedArtifactPath = fixture.launchArtifactPath + '.parked-test';
+        fs.renameSync(fixture.launchArtifactPath, parkedArtifactPath);
+        try {
+            const missingRecovery = await runCliWithCapturedOutput(recoveryArgs, { cwd: repoRoot });
+            assert.notEqual(missingRecovery.exitCode, 0);
+            assert.match(missingRecovery.errors.join('\n'), /cannot read and hash the launch artifact\. Run next-step again/u);
+            assert.equal(fs.existsSync(fixture.launchArtifactPath), false);
+        } finally {
+            fs.renameSync(parkedArtifactPath, fixture.launchArtifactPath);
+        }
+
+        // Even a semantically identical replacement is not the persisted publication the navigator observed.
+        fs.writeFileSync(fixture.launchArtifactPath, persistedStartedArtifactText + '\n', 'utf8');
+        const staleRecovery = await runCliWithCapturedOutput(recoveryArgs, { cwd: repoRoot });
+        assert.notEqual(staleRecovery.exitCode, 0);
+        assert.match(staleRecovery.errors.join('\n'), /refused changed artifact bytes\. Run next-step again/u);
+        assert.equal(fs.readFileSync(fixture.launchArtifactPath, 'utf8'), persistedStartedArtifactText + '\n');
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId)
+            .filter((event) => event.event_type === 'REVIEWER_DELEGATION_STARTED').length, 0);
+        fs.writeFileSync(fixture.launchArtifactPath, persistedStartedArtifactText, 'utf8');
+
+        const recovered = await runCliWithCapturedOutput([
+            'task', taskId, 'advance', '--repo-root', repoRoot, '--as-json'
+        ], { cwd: repoRoot });
         assert.equal(recovered.exitCode, 0, recovered.errors.join('\n'));
+        assert.match(recovered.logs.join('\n'), /"gate": "record-reviewer-delegation-started"/u);
         assert.equal(
             fs.readFileSync(fixture.launchArtifactPath, 'utf8'),
             persistedStartedArtifactText,
@@ -1062,6 +1110,19 @@ describe('cli/commands/gates review launch completion', () => {
             ...launchArtifactInputArgsForTest(fixture.launchArtifactPath),
             '--fork-context', 'false'
         ];
+        const startedText = fs.readFileSync(fixture.launchArtifactPath, 'utf8');
+        const prematureRecovery = await runCliWithCapturedOutput([
+            ...completionArgs, '--recover-publication-sha256', fileSha256ForTest(fixture.launchArtifactPath)
+        ], { cwd: repoRoot });
+        assert.notEqual(prematureRecovery.exitCode, 0);
+        assert.match(prematureRecovery.errors.join('\n'), /requires a persisted 'launched' transition\. Run next-step again/u);
+        assert.equal(fs.readFileSync(fixture.launchArtifactPath, 'utf8'), startedText);
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId)
+            .filter((event) => event.event_type === 'REVIEWER_LAUNCH_COMPLETED').length, 0);
+
+        const outputPath = String((JSON.parse(startedText) as Record<string, unknown>).review_output_path);
+        assert.ok(path.isAbsolute(outputPath));
+        fs.writeFileSync(outputPath, '# Returned reviewer report\n', 'utf8');
         const taskEventLockPath = path.join(
             repoRoot,
             'garda-agent-orchestrator',
@@ -1115,20 +1176,58 @@ describe('cli/commands/gates review launch completion', () => {
         const navigation = await runCliWithCapturedOutput([
             'next-step',
             taskId,
-            '--repo-root', repoRoot
+            '--repo-root', repoRoot, '--as-json'
         ], { cwd: repoRoot });
         assert.equal(navigation.exitCode, 0, navigation.errors.join('\n'));
-        const navigationOutput = navigation.logs.join('\n');
-        assert.match(navigationOutput, /complete-reviewer-launch/);
+        const route = JSON.parse(navigation.logs.join('\n')) as ReturnType<typeof projectNextStepJson>;
+        assert.equal(route.next_gate, 'complete-reviewer-launch');
+        assert.equal(route.recommended_action?.kind, 'mechanical');
+        const command = route.commands[0].command;
         assert.match(
-            navigationOutput,
+            command,
             /--provider-invocation-id "completion-crash-recovery-invocation"/
         );
-        assert.match(navigationOutput, /--attestation-source "test_provider_controller"/);
-        assert.doesNotMatch(navigationOutput, /prepare-reviewer-launch/);
+        assert.match(command, /--attestation-source "test_provider_controller"/);
+        const argv = splitCommandLine(command);
+        const recoveryArgs = argv.slice(argv.indexOf('gate'));
+        const digestIndex = recoveryArgs.indexOf('--recover-publication-sha256') + 1;
+        assert.ok(digestIndex > 0, command);
+        assert.equal(recoveryArgs[digestIndex], fileSha256ForTest(fixture.launchArtifactPath));
 
-        const recovered = await runCliWithCapturedOutput(completionArgs, { cwd: repoRoot });
+        fs.writeFileSync(fixture.launchArtifactPath, persistedLaunchedArtifactText + '\n', 'utf8');
+        const staleRecovery = await runCliWithCapturedOutput(recoveryArgs, { cwd: repoRoot });
+        assert.notEqual(staleRecovery.exitCode, 0);
+        assert.match(staleRecovery.errors.join('\n'), /refused changed artifact bytes\. Run next-step again/u);
+        assert.equal(fs.readFileSync(fixture.launchArtifactPath, 'utf8'), persistedLaunchedArtifactText + '\n');
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId)
+            .filter((event) => event.event_type === 'REVIEWER_LAUNCH_COMPLETED').length, 0);
+        fs.writeFileSync(fixture.launchArtifactPath, persistedLaunchedArtifactText, 'utf8');
+
+        // Renaming the digest key must not leave a recovery that proceeds while the result gate loses the report binding.
+        const renamedText = persistedLaunchedArtifactText.replace('"review_output_sha256"', '"reviewOutputSha256"');
+        assert.notEqual(renamedText, persistedLaunchedArtifactText);
+        fs.writeFileSync(fixture.launchArtifactPath, renamedText, 'utf8');
+        const renamedRoute = await runCliWithCapturedOutput(['next-step', taskId, '--repo-root', repoRoot, '--as-json'], { cwd: repoRoot });
+        const renamed = JSON.parse(renamedRoute.logs.join('\n')) as ReturnType<typeof projectNextStepJson>;
+        assert.equal(renamed.next_gate, 'restart-review-cycle');
+        assert.notEqual(renamed.recommended_action?.kind, 'mechanical');
+        assert.doesNotMatch(renamed.commands.map(entry => entry.command).join('\n'), /--recover-publication-sha256/u);
+        assert.match(renamed.commands[0].command, /restart-review-cycle/u);
+        const renamedRecovery = await runCliWithCapturedOutput([
+            ...completionArgs, '--recover-publication-sha256', fileSha256ForTest(fixture.launchArtifactPath)
+        ], { cwd: repoRoot });
+        assert.notEqual(renamedRecovery.exitCode, 0);
+        assert.match(renamedRecovery.errors.join('\n'), /requires the report digest bound to the persisted completion. Run next-step again/u);
+        assert.equal(fs.readFileSync(fixture.launchArtifactPath, 'utf8'), renamedText);
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId)
+            .filter((event) => event.event_type === 'REVIEWER_LAUNCH_COMPLETED').length, 0);
+        fs.writeFileSync(fixture.launchArtifactPath, persistedLaunchedArtifactText, 'utf8');
+
+        const recovered = await runCliWithCapturedOutput([
+            'task', taskId, 'advance', '--repo-root', repoRoot, '--as-json'
+        ], { cwd: repoRoot });
         assert.equal(recovered.exitCode, 0, recovered.errors.join('\n'));
+        assert.match(recovered.logs.join('\n'), /"gate": "complete-reviewer-launch"/u);
         assert.equal(
             fs.readFileSync(fixture.launchArtifactPath, 'utf8'),
             persistedLaunchedArtifactText,
@@ -1320,6 +1419,7 @@ describe('cli/commands/gates review launch completion', () => {
             launchArtifactPath: fixture.launchArtifactPath,
             providerInvocationId: 'test-invocation-explicit-failure'
         });
+        const startedArtifactBytes = fs.readFileSync(fixture.launchArtifactPath);
 
         const failure = await runCliWithCapturedOutput([
             'gate',
@@ -1357,7 +1457,7 @@ describe('cli/commands/gates review launch completion', () => {
             assert.equal((failureEvent.details as Record<string, unknown>)[field], expectedValue);
         }
 
-        const complete = await runCliWithCapturedOutput([
+        const tryToComplete = () => runCliWithCapturedOutput([
             'gate',
             'complete-reviewer-launch',
             '--task-id', taskId,
@@ -1371,11 +1471,21 @@ describe('cli/commands/gates review launch completion', () => {
             ...launchArtifactInputArgsForTest(fixture.launchArtifactPath),
             '--fork-context', 'false'
         ], { cwd: repoRoot });
+        const complete = await tryToComplete();
         assert.notEqual(complete.exitCode, 0);
         assert.ok(
             complete.errors.some((line) => line.includes('attestation_state must be one of: delegation_started')),
             complete.errors.join('\n')
         );
+
+        // The genuine started file does not reopen the attempt either.
+        fs.writeFileSync(fixture.launchArtifactPath, startedArtifactBytes);
+        const reopened = await tryToComplete();
+        assert.notEqual(reopened.exitCode, 0);
+        assert.match(reopened.errors.join('\n'), /already recorded as failed[^]*Run next-step/u);
+        assert.deepEqual(fs.readFileSync(fixture.launchArtifactPath), startedArtifactBytes);
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId)
+            .some((event) => event.event_type === 'REVIEWER_LAUNCH_COMPLETED'), false);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -2219,6 +2329,54 @@ describe('cli/commands/gates review launch completion', () => {
         const artifact = JSON.parse(fs.readFileSync(fixture.launchArtifactPath, 'utf8')) as Record<string, unknown>;
         assert.equal(artifact.attestation_state, 'prepared');
         assert.equal(artifact.provider_invocation_id, undefined);
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('complete-reviewer-launch rejects a forged earlier launch_prepared_at_utc after delegation started', async () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-016-complete-forged-prepared-time';
+        const fixture = await seedPromptBoundReviewFixture({ repoRoot, taskId });
+        await prepareReviewerLaunchForTest({
+            repoRoot,
+            taskId,
+            reviewerIdentity: fixture.reviewerIdentity,
+            launchArtifactPath: fixture.launchArtifactPath
+        });
+        await recordReviewerDelegationStartedForTest({
+            repoRoot,
+            taskId,
+            reviewerIdentity: fixture.reviewerIdentity,
+            launchArtifactPath: fixture.launchArtifactPath,
+            providerInvocationId: 'test-invocation-016-forged'
+        });
+        const startedArtifact = JSON.parse(fs.readFileSync(fixture.launchArtifactPath, 'utf8')) as Record<string, unknown>;
+        // An early prepared time would let an old copied report pass the output-age check and stretch the work windows.
+        fs.writeFileSync(fixture.launchArtifactPath, JSON.stringify({
+            ...startedArtifact,
+            launch_prepared_at_utc: '2000-01-01T00:00:00.000Z'
+        }, null, 2) + '\n', 'utf8');
+        const forgedArtifactText = fs.readFileSync(fixture.launchArtifactPath, 'utf8');
+
+        const complete = await runCliWithCapturedOutput([
+            'gate',
+            'complete-reviewer-launch',
+            '--task-id', taskId,
+            '--review-type', 'code',
+            '--repo-root', repoRoot,
+            '--reviewer-execution-mode', 'delegated_subagent',
+            '--reviewer-identity', fixture.reviewerIdentity,
+            '--reviewer-launch-artifact-path', fixture.launchArtifactPath,
+            '--provider-invocation-id', 'test-invocation-016-forged',
+            '--attestation-source', 'test_provider_controller',
+            ...launchArtifactInputArgsForTest(fixture.launchArtifactPath),
+            '--fork-context', 'false'
+        ], { cwd: repoRoot });
+
+        assert.notEqual(complete.exitCode, 0);
+        assert.match(complete.errors.join('\n'), /launch_prepared_at_utc/);
+        assert.equal(fs.readFileSync(fixture.launchArtifactPath, 'utf8'), forgedArtifactText);
+        assert.equal(readTaskTimelineEvents(repoRoot, taskId).some((event) => event.event_type === 'REVIEWER_LAUNCH_COMPLETED'), false);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

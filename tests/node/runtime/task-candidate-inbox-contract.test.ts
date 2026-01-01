@@ -34,14 +34,12 @@ function instructionsFixture(context: TestContext) {
         fs.rmSync(root, { recursive: true, force: true });
     });
     for (const [source, destination] of [
-        ['template/docs/agent-rules', 'live/docs/agent-rules'],
-        ['template/skills/orchestration', 'live/skills/orchestration']
+        ['template/docs/agent-rules', 'live/docs/agent-rules']
     ]) {
         copyDirectoryRecursive(path.join(getRepoRoot(), source), path.join(root, destination), { destinationRoot: root });
     }
     return {
-        workflow: fs.readFileSync(path.join(root, 'live/docs/agent-rules/80-task-workflow.md'), 'utf8'),
-        orchestration: fs.readFileSync(path.join(root, 'live/skills/orchestration/SKILL.md'), 'utf8')
+        workflow: fs.readFileSync(path.join(root, 'live/docs/agent-rules/80-task-workflow.md'), 'utf8')
     };
 }
 
@@ -100,7 +98,7 @@ test('template refresh prevents clobbering operator queue and candidate bytes', 
 });
 
 test('rejects missing candidate boundaries in materialized guidance', context => {
-    const { workflow, orchestration } = instructionsFixture(context);
+    const { workflow } = instructionsFixture(context);
     assert.match(workflow, /## Task Candidate Inbox/u);
     for (const field of ['source task', 'observation', 'evidence', 'suggested scope', 'severity', 'operator decision']) {
         assert.ok(workflow.includes(field), 'Missing capture field: ' + field);
@@ -112,8 +110,7 @@ test('rejects missing candidate boundaries in materialized guidance', context =>
     assert.match(workflow, /Mandatory findings.*fix_now.*cannot be demoted/u);
     assert.match(workflow, /optional additional-issues data.*not a prerequisite/u);
     assert.match(workflow, /CAND-001.*T-200/u);
-    assert.match(orchestration, /80-task-workflow\.md.*Task Candidate Inbox/u);
-    assert.match(orchestration, /non-blocking out-of-scope/u);
-    assert.match(orchestration, /never promote or execute a candidate automatically/u);
-    assert.match(orchestration, /normal native gates/u);
+    assert.match(workflow, /authorized non-blocking out-of-scope observations/u);
+    assert.match(workflow, /Do not run a candidate, add a scheduler/u);
+    assert.match(workflow, /new canonical `TODO` row in the Active Queue/u);
 });

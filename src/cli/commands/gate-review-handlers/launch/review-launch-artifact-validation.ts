@@ -3,7 +3,6 @@ export {
     LOCAL_REVIEWER_LAUNCH_TRUST_BOUNDARY,
     PREPARED_REVIEWER_LAUNCH_ATTESTATION_SOURCE,
     PREPARED_REVIEWER_LAUNCH_EVIDENCE_TYPE,
-    REVIEWER_LAUNCH_COMPLETION_FIELD_HINTS,
     findMatchingReviewerLaunchPreparedEvent,
     isForbiddenReviewerLaunchAttestationSource,
     normalizeReviewerLaunchAttestationSource,

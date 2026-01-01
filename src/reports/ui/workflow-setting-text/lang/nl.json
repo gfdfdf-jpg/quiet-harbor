@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Compile-gate-opdracht",
-    "description": "Opdracht die compile-gate uitvoert voor compile-, build- en typecheck-validatie. Zonder configuratie faalt compile-gate gesloten totdat een projectspecifieke opdracht is ingesteld."
+    "description": "Opdracht die compile-gate uitvoert voor compile-, build- en typecheck-validatie. Zonder configuratie faalt compile-gate gesloten totdat een projectspecifieke opdracht is ingesteld. Wijzigingen in de lokale interface gebruiken net als de taaktestinstellingen het gecontroleerde pad `garda workflow set` en vereisen uitdrukkelijke bevestiging."
   },
   "compile-gate-command-fallback": {
     "description": "Niet ingesteld in workflow-config; compile-gate faalt gesloten totdat een projectspecifieke opdracht is geconfigureerd."
   },
   "full-suite-enabled": {
-    "label": "Verplichte volledige testsuite",
-    "description": "Bepaalt of de geconfigureerde volledige testopdracht onderdeel is van de taaklevenscyclus.",
+    "label": "Verplichte validatie van taaktests",
+    "description": "Bepaalt of de geconfigureerde taaktestopdracht onderdeel is van de taaklevenscyclus.",
     "options": {
       "true": {
         "label": "Aan",
-        "description": "De geconfigureerde volledige testopdracht is verplicht in de taaklevenscyclus."
+        "description": "De geconfigureerde taaktestopdracht is verplicht in de taaklevenscyclus."
       },
       "false": {
         "label": "Uit",
-        "description": "De volledige testgate wordt overgeslagen, tenzij een ander workflowpad dit vereist."
+        "description": "De taaktestgate wordt overgeslagen, tenzij een ander workflowpad dit vereist."
       }
     }
   },
@@ -141,12 +141,12 @@
     }
   },
   "full-suite-command": {
-    "label": "Volledige testopdracht",
-    "description": "Opdracht die de volledige testgate uitvoert wanneer verplichte volledige validatie is ingeschakeld."
+    "label": "Taaktestopdracht",
+    "description": "Opdracht die de taaktestgate uitvoert wanneer verplichte taaktestvalidatie is ingeschakeld."
   },
   "full-suite-timeout-ms": {
-    "label": "Time-out volledige testsuite",
-    "description": "Maximale looptijd van de volledige testopdracht, in milliseconden."
+    "label": "Time-out taaktests",
+    "description": "Maximale looptijd van de taaktestopdracht, in milliseconden."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Lengte succesvolle testsamenvatting",
@@ -158,7 +158,7 @@
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Afhandeling van fouten buiten scope",
-    "description": "Wat de workflow doet wanneer de volledige testsuite een fout buiten de huidige taakscope toont.",
+    "description": "Wat de workflow doet wanneer de taaktests een fout buiten de huidige taakscope tonen.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Loggen en blokkeren",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Plaatsing volledige testsuite",
-    "description": "Waar de verplichte volledige testgate in de taaklevenscyclus wordt uitgevoerd.",
+    "label": "Plaatsing taaktests",
+    "description": "Waar de verplichte taaktestgate in de taaklevenscyclus wordt uitgevoerd.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Na compile, vóór reviews",
-        "description": "Voert de volledige testsuite uit na een geslaagde compile en vóór reviewwerk begint."
+        "description": "Voert de taaktests uit na een geslaagde compile en vóór reviewwerk begint."
       },
       "before_test_review": {
         "label": "Vóór testreview",
-        "description": "Voert de volledige testsuite direct uit vóór de testreviewlane bewijs nodig heeft."
+        "description": "Voert de taaktests direct uit vóór de testreviewlane bewijs nodig heeft."
       },
       "before_completion": {
         "label": "Vóór afronding",
-        "description": "Stelt de volledige testsuite uit tot het finale afrondingspad."
+        "description": "Stelt de taaktests uit tot het finale afrondingspad."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code eerst voor optioneel",
-        "description": "API, performance, infra en dependency wachten op code-PASS; test blijft downstream."
+        "description": "De code-review loopt eerst; na code-PASS lopen alle andere vereiste specialistische reviews parallel; test blijft downstream."
       },
       "strict_sequential": {
         "label": "Strikt sequentieel",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Limiet mislukte niet-test reviews",
-    "description": "Maximaal aantal mislukte niet-test reviewpogingen voordat de review-cyclusbewaking reageert."
+    "description": "Maximaal aantal mislukte niet-test reviewpogingen voordat de review-cyclusbewaking reageert. In parallelle reviewmodi (alle behalve strict_sequential) is de effectieve limiet deze waarde × 1,5, naar boven afgerond."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Totale limiet niet-test reviews",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Full-suite time-outblokkering",
-    "description": "Bepaalt of herhaalde full-suite time-outs de taak blokkeren en een reparatietaak voorstellen, of doorgaan als laatste waarschuwing.",
+    "label": "Taaktesttime-outblokkering",
+    "description": "Bepaalt of herhaalde taaktesttime-outs de taak blokkeren en een reparatietaak voorstellen, of doorgaan als laatste waarschuwing.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Herhaalde full-suite time-outs blokkeren afronding en stellen een reparatietaak voor."
+        "description": "Herhaalde taaktesttime-outs blokkeren afronding en stellen een reparatietaak voor."
       },
       "false": {
         "label": "false",
-        "description": "Herhaalde full-suite time-outs worden als waarschuwing gemeld en blokkeren afronding niet."
+        "description": "Herhaalde taaktesttime-outs worden als waarschuwing gemeld en blokkeren afronding niet."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Full-suite time-out retries",
-    "description": "Hoe vaak de full-suite opdracht na een time-out opnieuw wordt geprobeerd voordat de time-outpolicy geldt."
+    "label": "Taaktesttime-out retries",
+    "description": "Hoe vaak de taaktestopdracht na een time-out opnieuw wordt geprobeerd voordat de time-outpolicy geldt."
   },
   "optional-checks-enabled": {
     "label": "Optionele kwaliteitscontroles",
-    "description": "Bepaalt of adviserende zelfcontrole-regels vóór compile, review en full-suite validatie draaien. Regelwijzigingen hieronder gebruiken hetzelfde geaudite workflow set pad.",
+    "description": "Bepaalt of adviserende zelfcontrole-regels vóór compile, review en taaktestvalidatie draaien. Regelwijzigingen hieronder gebruiken hetzelfde geaudite workflow set pad.",
     "options": {
       "true": {
         "label": "Aan",
-        "description": "Agents voeren de geconfigureerde adviserende zelfcontroles uit vóór dure gates."
+        "description": "Wanneer checklistbewijs nodig is, voeren agents de ingestelde adviserende zelfcontroles uit vóór compilatie, review of taaktests."
       },
       "false": {
         "label": "Uit",
-        "description": "De optionele quality-checklist gate wordt overgeslagen zonder verplichte compile-, review- of full-suite-gates te vervangen."
+        "description": "De optionele quality-checklist gate wordt overgeslagen zonder verplichte compile-, review- of taaktest-gates te vervangen."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Uit",
         "description": "Automatisch sluiten na acceptatie van alle deeltaken."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Review-delegatie uitschakelen",
+    "description": "Indien aan, kunnen verplichte reviews niet aan reviewer-agents worden gedelegeerd en stoppen taak- en reviewgates veilig in plaats van reviews uit te voeren.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Review-delegatie staat uit; gates die een review nodig hebben, stoppen."
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Verplichte reviews worden aan reviewer-agents gedelegeerd."
       }
     }
   }

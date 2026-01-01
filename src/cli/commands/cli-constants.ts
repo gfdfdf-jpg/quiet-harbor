@@ -77,3 +77,46 @@ export const COMMAND_SUMMARY = Object.freeze<readonly CommandSummaryEntry[]>([
     ['diff-managed', 'Show managed vs user-owned block ownership'],
     ['gate', 'Run an agent gate (gate <name>)']
 ]);
+
+/** Option definitions of update, check-update and rollback; kept here so help output reads them without loading the commands. */
+export const updateDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--package-spec': { key: 'packageSpec', type: 'string' },
+    '--source-path': { key: 'sourcePath', type: 'string' },
+    '--no-prompt': { key: 'noPrompt', type: 'boolean' },
+    '--dry-run': { key: 'dryRun', type: 'boolean' },
+    '--skip-verify': { key: 'skipVerify', type: 'boolean' },
+    '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
+    '--trust-override': { key: 'trustOverride', type: 'boolean' },
+    '--json': { key: 'json', type: 'boolean' }
+};
+
+export const checkUpdateDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--package-spec': { key: 'packageSpec', type: 'string' },
+    '--source-path': { key: 'sourcePath', type: 'string' },
+    '--apply': { key: 'apply', type: 'boolean' },
+    '--no-prompt': { key: 'noPrompt', type: 'boolean' },
+    '--dry-run': { key: 'dryRun', type: 'boolean' },
+    '--skip-verify': { key: 'skipVerify', type: 'boolean' },
+    '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
+    '--trust-override': { key: 'trustOverride', type: 'boolean' },
+    '--json': { key: 'json', type: 'boolean' }
+};
+
+export const rollbackDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--snapshot-path': { key: 'snapshotPath', type: 'string' },
+    '--to-version': { key: 'toVersion', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--source-path': { key: 'sourcePath', type: 'string' },
+    '--package-spec': { key: 'packageSpec', type: 'string' },
+    '--trust-override': { key: 'trustOverride', type: 'boolean' },
+    '--no-prompt': { key: 'noPrompt', type: 'boolean' },
+    '--skip-verify': { key: 'skipVerify', type: 'boolean' },
+    '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
+    '--dry-run': { key: 'dryRun', type: 'boolean' },
+    '--json': { key: 'json', type: 'boolean' }
+};

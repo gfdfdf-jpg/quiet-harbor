@@ -11,8 +11,7 @@ import {
     buildRestartReviewCycleCommand
 } from '../../../../src/gates/next-step/next-step-review-command-builders';
 import { quoteCommandValue } from '../../../../src/core/command-quoting';
-import { REMEDIATION_IMPACT_ANALYSIS_TOPICS, resolveReviewRemediationImpactAnalysis }
-    from '../../../../src/cli/commands/gate-flows/recovery/recovery-flow-remediation-impact-analysis';
+import { resolveRestartTaskIntentFromPreflightPath } from '../../../../src/gates/review-context/review-context-task-criteria-binding';
 
 function writeTaskMode(repoRoot: string, taskId: string, payload: Record<string, unknown> = {}): string {
     const taskModePath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews', `${taskId}-task-mode.json`);
@@ -29,30 +28,78 @@ function writeTaskMode(repoRoot: string, taskId: string, payload: Record<string,
 }
 
 describe('gates/next-step review command builders', () => {
-    it('shows every required impact topic and rejects untouched or partially filled guidance', () => {
-        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-impact-guidance-'));
+    it('keeps staged replay when a planned test remains unchanged', t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'planned-test-'));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const planned = ['src/cart.ts', 'tests/cart.test.ts'];
+        const mode = writeTaskMode(root, 'T-1', { planned_changed_files: planned, workflow_config_work: false });
+        for (const source of ['git_staged_only', 'git_staged_plus_untracked']) {
+            fs.writeFileSync(path.join(root, 'preflight.json'), JSON.stringify({
+                detection_source: source, changed_files: ['src/cart.ts']
+            }));
+            const command = buildRestartReviewCycleCommand(root, 'cli', 'T-1', 'cart', 'preflight.json', mode,
+                planned, { reviewType: 'code' });
+            assert.match(command, /--use-staged/u);
+            assert.doesNotMatch(command, /--changed-file/u);
+        }
+    });
+
+    it('names the full review fix when a regression test joins a staged task', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'staged-fix-'));
         try {
-            const command = buildRestartReviewCycleCommand(repoRoot, 'node bin/garda.js', 'T-IMPACT',
-                'Repair review finding', 'missing-preflight.json', null, [], { includeChangedFileScope: false });
-            const analysis = /--impact-analysis "([^"]+)"/u.exec(command)?.[1];
-            assert.ok(analysis, command);
-            for (const topic of REMEDIATION_IMPACT_ANALYSIS_TOPICS) assert.ok(analysis.toLowerCase().includes(topic), topic);
-            assert.equal(analysis.match(/<analysis>/gu)?.length, 8);
-            const details = [
-                'missing empty-input assertions in src/app.ts', 'add explicit empty-input rejection and assertions',
-                'src/app.ts and its existing input contract', 'only empty inputs are rejected; stored outputs remain unchanged',
-                'older callers might rely on accepting empty input', 'execute the empty-input and normal-input regression cases',
-                'the existing code and test review lanes remain required', 'resolve the original finding in this task without a separate child'
-            ];
-            for (let filled = 0; filled < 8; filled++) {
-                let index = 0;
-                const partial = analysis.replace(/<analysis>/gu, () => index < filled ? details[index++] : '<analysis>');
-                assert.throws(() => resolveReviewRemediationImpactAnalysis(repoRoot, { impactAnalysis: partial }, ['src/app.ts']),
-                    /replace help\/command placeholders/u);
+            for (const source of ['git_staged_only', 'git_staged_plus_untracked']) {
+                fs.writeFileSync(path.join(root, 'preflight.json'), JSON.stringify({
+                    detection_source: source, changed_files: ['src/cart.ts']
+                }));
+                const restart = (files: string[]) => buildRestartReviewCycleCommand(root, 'cli', 'T-1', 'cart',
+                    'preflight.json', null, files, { reviewType: 'code' });
+                assert.match(restart(['src/cart.ts']), /--use-staged/u);
+                const command = restart(['tests/regression.test.ts', 'src/cart.ts']);
+                assert.doesNotMatch(command, /--use-staged/u);
+                assert.match(command, /--changed-file "src\/cart.ts" --changed-file "tests\/regression.test.ts"/u);
             }
-            let index = 0;
-            const complete = analysis.replace(/<analysis>/gu, () => details[index++]);
-            assert.equal(resolveReviewRemediationImpactAnalysis(repoRoot, { impactAnalysis: complete }, ['src/app.ts']).status, 'RECORDED');
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
+    it('preserves staged-only review scope when an unrelated attachment appears', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-staged-'));
+        try {
+            const staged = ['src/cart.ts', 'src/order.ts', 'test/cart.ts', 'test/order.ts'];
+            fs.writeFileSync(path.join(root, 'preflight.json'), JSON.stringify({
+                detection_source: 'git_staged_only', changed_files: staged
+            }));
+            fs.writeFileSync(path.join(root, 'attachment.txt'), 'unrelated');
+            for (const refresh of [[], staged, [...staged, 'attachment.txt']]) {
+                const command = buildRestartReviewCycleCommand(root, 'garda', 'T-100', 'cart', 'preflight.json', null, refresh);
+                assert.match(command, /--use-staged/u);
+                assert.doesNotMatch(command, /--changed-file|attachment.txt/u);
+            }
+            const evidenceOnly = buildRestartReviewCycleCommand(root, 'garda', 'T-100', 'cart', 'preflight.json', null,
+                staged, { includeChangedFileScope: false, reviewEvidenceOnly: true });
+            assert.doesNotMatch(evidenceOnly, /--changed-file|--use-staged/u);
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
+    it('keeps refined preflight intent in later restart suggestions', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-refined-restart-'));
+        try {
+            const intent = 'Export personal data securely: authentication and authorization';
+            fs.writeFileSync(path.join(repoRoot, 'preflight.json'), JSON.stringify({
+                effective_review_snapshot: { inputs: { task_intent: intent } }
+            }));
+            const resolved = resolveRestartTaskIntentFromPreflightPath(repoRoot, 'T-1', 'preflight.json', { task_summary: 'Original wording' });
+            const command = buildRestartReviewCycleCommand(repoRoot, 'node bin/garda.js', 'T-1', resolved,
+                'preflight.json', null, [], { includeChangedFileScope: false });
+            assert.ok(command.includes(`--task-intent "${intent}"`), command);
+        } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+    });
+    it('prints a restart command that is complete without any text from the agent', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-restart-complete-'));
+        try {
+            const command = buildRestartReviewCycleCommand(repoRoot, 'node bin/garda.js', 'T-RESTART',
+                'Repair review finding', 'missing-preflight.json', null, [], { includeChangedFileScope: false });
+            assert.match(command, /gate restart-review-cycle --task-id "T-RESTART"/u);
+            assert.doesNotMatch(command, /--impact-analysis|<[^>]+>/u);
         } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
     });
     it('carries source-checkout workflow-config scope in restart-review-cycle commands', () => {

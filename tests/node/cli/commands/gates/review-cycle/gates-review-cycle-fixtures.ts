@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -9,8 +10,8 @@ import { buildBuiltInReviewTypeDefinitions } from '../../../../../../src/core/re
 import { readTimelineEventsSummary, runBuildReviewContextCommand } from '../../../../../../src/cli/commands/gate-build-handlers';
 import {
     runCompileGateCommand,
+    runFullSuiteValidationCommand,
     runQualityChecklistCommand,
-    runRecordReviewCycleSplitDecisionCommand,
     runRestartCoherentCycleCommand,
     runRestartReviewCycleCommand as runRestartReviewCycleCommandRaw,
     runRequiredReviewsCheckCommand
@@ -26,23 +27,18 @@ import {
     TRUST_BOUNDARY_ANALYSIS_RULE_ID
 } from '../../../../../../src/core/trust-boundary-analysis';
 import {
+    buildQualityChecklistAnswersTemplate,
     QUALITY_CHECKLIST_ID,
     resolveDefaultQualityChecklistArtifactPath
 } from '../../../../../../src/gates/quality-checklist';
 import { serializeTaskPlan, validateTaskPlan } from '../../../../../../src/schemas/task-plan';
-import { buildReviewContext } from '../../../../../../src/gates/review-context/build-review-context';
 import { buildScopedDiff } from '../../../../../../src/gates/preflight/build-scoped-diff';
 import { buildReviewContextPreflightDiffExpectations } from '../../../../../../src/gates/review-context/review-context-contract';
-import { buildReviewTreeState } from '../../../../../../src/gates/review/review-tree-state';
-import {
-    computeReviewRelevantScopeFingerprint,
-    isNonTestReviewScope
-} from '../../../../../../src/gates/review-reuse';
 import { resolveRuntimeReviewerIdentity } from '../../../../../../src/gates/review/reviewer-routing';
 import { getTaskModeEvidence } from '../../../../../../src/gates/task-mode';
 import { getCurrentWorkflowConfigFileHashes } from '../../../../../../src/gates/workflow-config/workflow-config-work';
 import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
-import { buildScopeContentFingerprint, getWorkspaceSnapshot } from '../../../../../../src/gates/compile/compile-gate';
+import { buildScopeContentFingerprint, getPreflightContext, getWorkspaceSnapshot } from '../../../../../../src/gates/compile/compile-gate';
 import { pathListSha256 } from '../../../../../../src/gates/shared/canonical-path-list';
 import { inspectQualityValidationPhases, type QualityValidationPhases, type QualityValidationObligation } from '../../../../../../src/gates/quality-checklist/quality-checklist-validation-phases';
 import { runIntermediateCommandCommand } from '../../../../../../src/cli/commands/gate-flows/command-run/command-run-flow';
@@ -52,13 +48,13 @@ import { ensureSkillsHeadlinesCurrent } from '../../../../../../src/runtime/skil
 import { writeOptionalSkillSelectionArtifact } from '../../../../../../src/runtime/optional-skill-selection';
 import {
     DEFAULT_OPTIONAL_QUALITY_CHECK_RULES,
-    isOptionalQualityCheckRuleActiveForScope
+    isOptionalQualityCheckRuleActiveForScope,
+    normalizeOptionalQualityChecksConfig
 } from '../../../../../../src/core/workflow-config';
 import {
     cloneRunScopedTempRepo,
     cloneTempRepo,
     createRunScopedTempRepo,
-    createTempRepo as createBaseTempRepo,
     getOrchestratorRoot,
     getReviewsRoot,
     initializeGitRepo,
@@ -72,19 +68,20 @@ import {
     runHandshakeForTask,
     runShellSmokeForTask,
     seedReusableReviewEvidence as seedReusableReviewEvidenceRaw,
-    writeCleanReviewArtifact,
     writeBudgetOutputFilters,
     writeCompilePassEvidence,
-    writeHandshakeArtifact,
     writePreflight,
     writeReceiptBackedReviewArtifact as writeReceiptBackedReviewArtifactRaw,
     writeReviewCapabilitiesConfig,
-    writeShellSmokeArtifact,
-    appendPreflightClassifiedEvent,
     findLastTimelineEventIndex
 } from '../../gate-test-helpers';
 
 import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
+import {
+    readReviewRecoveryValidation
+} from '../../../../../../src/cli/commands/gate-flows/recovery/recovery-flow-validation-checkpoint';
+import { selectConfiguredTaskTests } from '../../../../task-test-selection-fixtures';
+import { rebuildAndPersistIndex } from '../../../../../../src/gate-runtime/reviews-index';
 const TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH =
     'tests/node/gates/review-context/review-context-trust-boundary-fixture.test.ts';
 
@@ -99,54 +96,67 @@ function markAsSourceCheckout(repoRoot: string): void {
         'utf8'
     );
     fs.mkdirSync(path.join(repoRoot, 'bin'), { recursive: true });
-    fs.writeFileSync(path.join(repoRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
 }
 
-function readPreflightChangedFiles(preflightPath: unknown): string[] {
-    const resolvedPath = String(preflightPath || '').trim();
-    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
-        return [];
-    }
-    try {
-        const preflight = JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) as Record<string, unknown>;
-        return Array.isArray(preflight.changed_files)
-            ? preflight.changed_files.map((entry) => String(entry).replace(/\\/g, '/')).filter(Boolean)
-            : [];
-    } catch {
-        return [];
-    }
-}
+type RecoveryFixtureResult = Awaited<ReturnType<typeof runRestartReviewCycleCommandRaw>> & {
+    validationPreparation?: Awaited<ReturnType<typeof runRestartReviewCycleCommandRaw>>;
+};
 
-function buildDefaultRemediationImpactAnalysis(changedFiles: unknown, preflightPath: unknown): string {
-    const normalizedChangedFiles = Array.isArray(changedFiles)
-        ? changedFiles.map((entry) => String(entry).replace(/\\/g, '/')).filter(Boolean)
-        : [];
-    const knownFiles = [...new Set([...normalizedChangedFiles, ...readPreflightChangedFiles(preflightPath)])];
-    const affectedFiles = knownFiles.length > 0
-        ? knownFiles.join(', ')
-        : 'src/app.ts, tests/app.test.ts';
-    return [
-        `Reviewer finding: failed review blocker requires a same-task remediation pass for ${affectedFiles}.`,
-        `Intended fix: apply only the blocker fix in ${affectedFiles} and preserve the existing remediation scope boundary.`,
-        `Affected files/contracts: ${affectedFiles} are the affected files; public contracts stay unchanged unless refreshed preflight proves otherwise.`,
-        `API/runtime/artifact/test impact: ${affectedFiles} require refreshed preflight, rule-pack, compile evidence, review contexts, and test evidence.`,
-        'Possible side effects: review reuse must fail closed if the remediation expands outside the failed review boundary.',
-        'Required targeted checks: compile gate and the relevant review-cycle regression assertions must run after the fix.',
-        'Scope or review-type changes: changed review requirements must come only from refreshed preflight evidence.',
-        'Related blockers/follow-up: fix in scope only when covered by the same failed-review blocker, otherwise queue a separate follow-up.'
-    ].join(' ');
-}
-
-function runRestartReviewCycleCommand(
+async function runRestartReviewCycleCommand(
     options: Parameters<typeof runRestartReviewCycleCommandRaw>[0]
-): ReturnType<typeof runRestartReviewCycleCommandRaw> {
-    return runRestartReviewCycleCommandRaw({
-        impactAnalysis: buildDefaultRemediationImpactAnalysis(
-            (options as Record<string, unknown>).changedFiles,
-            (options as Record<string, unknown>).preflightPath
-        ),
-        ...options
-    });
+): Promise<RecoveryFixtureResult> {
+    const restarted = await runRestartReviewCycleCommandRaw(options);
+    if (restarted.exitCode !== 0 || options.reviewEvidenceOnly) return restarted;
+    const repoRoot = path.resolve(String(options.repoRoot));
+    const taskId = String(options.taskId);
+    const preflightPath = String(options.preflightOutputPath || options.preflightPath
+        || path.join(getReviewsRoot(repoRoot), `${taskId}-preflight.json`));
+    if (readReviewRecoveryValidation(repoRoot, taskId).ready) return restarted;
+    const preparedPreflight = fs.readFileSync(preflightPath);
+    // The restart completes first, then the new cycle gets its validation. Never manufacture a pause or repeat the
+    // classification to obtain it.
+    await observeCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
+    if (!readReviewRecoveryValidation(repoRoot, taskId).ready) {
+        selectConfiguredTaskTests(repoRoot, taskId, preflightPath);
+        const nestedContext = process.env.NODE_TEST_CONTEXT;
+        try {
+            delete process.env.NODE_TEST_CONTEXT;
+            const suite = await runFullSuiteValidationCommand({ repoRoot, taskId, preflightPath });
+            assert.equal(suite.exitCode, 0, suite.outputText);
+        } finally {
+            if (nestedContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+            else process.env.NODE_TEST_CONTEXT = nestedContext;
+        }
+    }
+    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+    const taskMode = getTaskModeEvidence(repoRoot, taskId, String(options.taskModePath || ''));
+    for (const [reviewType, required] of Object.entries(preflight.required_reviews)) {
+        if (!required) continue;
+        try {
+            prepareScopedDiffFixture(repoRoot, preflightPath, reviewType);
+            await runBuildReviewContextCommand({ repoRoot, reviewType, depth: taskMode.effective_depth,
+                preflightPath, taskModePath: options.taskModePath });
+        } catch (error) {
+            if (!(error instanceof Error) || !error.message.includes('is blocked until upstream reviews pass for the current cycle:')) throw error;
+        }
+    }
+    assert.deepEqual(fs.readFileSync(preflightPath), preparedPreflight, 'new-cycle validation must preserve classified preflight bytes');
+    return { ...restarted, validationPreparation: restarted };
+}
+
+function assertDeferredReviewValidation(result: RecoveryFixtureResult, expectedReviewTypes: readonly string[]): void {
+    const prepared = result.validationPreparation;
+    assert.ok(prepared, 'the fixture must retain the actual restart before new-cycle validation');
+    assert.equal(prepared.exitCode, 0);
+    const output = prepared.outputLines.join('\n');
+    assert.match(output, /REVIEW_CYCLE_RESTARTED/u);
+    assert.doesNotMatch(output, /REVIEW_CYCLE_RECOVERY_PENDING|PreparedReviewContext\[/u);
+    const preflightPath = prepared.outputLines.find(line => line.startsWith('PreflightPath: '))?.slice('PreflightPath: '.length);
+    assert.ok(preflightPath);
+    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+    const required = Object.keys(preflight.required_reviews).filter(type => preflight.required_reviews[type]);
+    assert.deepEqual(required.sort(), [...expectedReviewTypes].sort());
 }
 
 function runExplicitPreflight(
@@ -163,6 +173,7 @@ function getInitializedTempRepoTemplate(): string {
     if (initializedTempRepoTemplate === null) {
         initializedTempRepoTemplate = createRunScopedTempRepo();
         ensureSkillsHeadlinesCurrent(path.join(initializedTempRepoTemplate, 'garda-agent-orchestrator'));
+        seedCompletedAgentInitialization(initializedTempRepoTemplate);
         writeProfilesConfig(initializedTempRepoTemplate);
         initializeGitRepo(initializedTempRepoTemplate);
     }
@@ -378,17 +389,14 @@ function seedRemediationRepoBase(repoRoot: string): void {
         { recursive: true }
     );
     fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-    fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
     for (const skillId of new Set(buildBuiltInReviewTypeDefinitions().flatMap((definition) => definition.skill_ids))) {
         const skillRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'skills', skillId);
         fs.mkdirSync(skillRoot, { recursive: true });
         fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), `# ${skillId}\n\nReview fixture entrypoint.\n`, 'utf8');
     }
-    fs.writeFileSync(
-        path.join(repoRoot, TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH),
-        "test('rejects replaced trust-boundary evidence', () => { assert.equal(true, true); });\n",
-        'utf8'
-    );
+    seedCompletedAgentInitialization(repoRoot);
+    writeCurrentReviewCycleValidationSource(repoRoot);
     writeProfilesConfig(repoRoot);
 }
 
@@ -398,7 +406,13 @@ function seedTrustBoundaryChecklistIfRequired(repoRoot: string, taskId: string):
         return;
     }
     const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    if (!assessTrustBoundaryAnalysisApplicability(preflight).required) {
+    const workflowPath = path.join(getOrchestratorRoot(repoRoot), 'live/config/workflow-config.json');
+    const workflow = fs.existsSync(workflowPath) ? JSON.parse(fs.readFileSync(workflowPath, 'utf8')) : {};
+    const quality = normalizeOptionalQualityChecksConfig(workflow.optional_quality_checks);
+    const matrixRule = quality.rules.find(rule => rule.id === TRUST_BOUNDARY_ANALYSIS_RULE_ID);
+    const configuredMatrix = quality.enabled && matrixRule
+        && isOptionalQualityCheckRuleActiveForScope(matrixRule, preflight.scope_category, preflight.changed_files as string[]);
+    if (!assessTrustBoundaryAnalysisApplicability(preflight).required && !configuredMatrix) {
         return;
     }
     const preflightSha256 = fileSha256(preflightPath);
@@ -493,6 +507,33 @@ function writeCurrentReviewCycleValidationSource(repoRoot: string): void {
     ].join('\n'), 'utf8');
 }
 
+async function observeCurrentReviewCycleValidation(repoRoot: string, taskId: string, preflightPath: string): Promise<void> {
+    if (readReviewRecoveryValidation(repoRoot, taskId).ready) return;
+    const artifactPath = resolveDefaultQualityChecklistArtifactPath(repoRoot, taskId);
+    const previous = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+    const matrix = previous.answers.find((answer: { rule_id: string }) => answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID)
+        ?.trust_boundary_matrix;
+    const nestedContext = process.env.NODE_TEST_CONTEXT;
+    try {
+        delete process.env.NODE_TEST_CONTEXT;
+        const execution = await runIntermediateCommandCommand({ repoRoot, taskId, preflightPath,
+            commandSource: 'targeted-test',
+            command: `node --experimental-strip-types --test --test-reporter=tap ${TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH}` });
+        assert.equal(execution.exitCode, 0, execution.outputLines.join('\n'));
+    } finally {
+        if (nestedContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+        else process.env.NODE_TEST_CONTEXT = nestedContext;
+    }
+    // Answer exactly the rules the product's answers template lists, as an agent following next-step does.
+    const activeRuleIds = buildQualityChecklistAnswersTemplate({ repoRoot, taskId, preflightPath }).active_rule_ids;
+    const quality = runQualityChecklistCommand({ repoRoot, taskId, preflightPath, emitMetrics: false,
+        answersJson: JSON.stringify(activeRuleIds.map(ruleId => ({ rule_id: ruleId, status: 'PASS',
+            answer: `Verified ${ruleId} in the isolated recovery fixture with genuine current execution.`,
+            evidence_files: [TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH], actions_taken: [], actions_required: [],
+            ...(ruleId === TRUST_BOUNDARY_ANALYSIS_RULE_ID ? { trust_boundary_matrix: matrix } : {}) }))) });
+    assert.equal(quality.exitCode, 0, quality.outputLines.join('\n'));
+}
+
 async function prepareCurrentReviewCycleValidation(
     repoRoot: string,
     taskId: string,
@@ -502,7 +543,8 @@ async function prepareCurrentReviewCycleValidation(
     const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
     const files = preflight.changed_files as string[];
     const source = String(preflight.detection_source);
-    const snapshot = getWorkspaceSnapshot(repoRoot, source, true, files);
+    const context = getPreflightContext(preflightPath, taskId);
+    const snapshot = getWorkspaceSnapshot(repoRoot, source, context.include_untracked, context.authorized_files);
     const metrics = {
         ...(preflight.metrics as Record<string, unknown>),
         changed_files_sha256: pathListSha256(files),
@@ -515,8 +557,9 @@ async function prepareCurrentReviewCycleValidation(
         'Current selected review-cycle fixture preflight.', {
             output_path: normalizePath(preflightPath),
             ...metrics,
+            output_sha256: fileSha256(preflightPath),
             effective_review_snapshot: preflight.effective_review_snapshot
-        });
+        }, { actor: 'gate' });
     writeCompilePassEvidence(repoRoot, taskId, preflightPath);
     const testContext = process.env.NODE_TEST_CONTEXT;
     let execution: Awaited<ReturnType<typeof runIntermediateCommandCommand>>;
@@ -537,7 +580,7 @@ async function prepareCurrentReviewCycleValidation(
     seedQualityChecklistIfRequired(repoRoot, taskId);
     const artifactPath = resolveDefaultQualityChecklistArtifactPath(repoRoot, taskId);
     const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8')) as Record<string, unknown>;
-    const answers = artifact.answers as Array<{ trust_boundary_matrix: unknown }>;
+    const answers = artifact.answers as Array<{ rule_id: string; trust_boundary_matrix?: unknown }>;
     const preflightSha256 = fileSha256(preflightPath);
     assert.ok(preflightSha256);
     const validation = inspectQualityValidationPhases({
@@ -546,9 +589,9 @@ async function prepareCurrentReviewCycleValidation(
         preflight,
         preflightSha256,
         matrixRequired: true,
-        matrix: answers[0].trust_boundary_matrix
+        matrix: answers.find(answer => answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID)?.trust_boundary_matrix
     });
-    assert.equal(validation?.phases.structural, 'BOUND');
+    assert.equal(validation?.phases.structural, 'BOUND', JSON.stringify(validation?.phases.execution_diagnostics));
     assert.equal(validation?.phases.execution, 'OBSERVED', JSON.stringify(validation?.phases.execution_diagnostics));
     assert.equal(validation.phases.obligations.length, 1);
     readPassedReviewCycleFixtureQuote(repoRoot, validation.phases.obligations[0]);
@@ -589,7 +632,7 @@ function buildCurrentReviewCycleCaseResolutions(repoRoot: string, taskId: string
     const quote = readPassedReviewCycleFixtureQuote(repoRoot, binding);
     const execution = binding.case_execution;
     assert.ok(execution);
-    // Modeled reviewer input for this temporary fixture; actual root reviews remain separate.
+    // Reviewer answers modeled for this fixture.
     return {
         [`VALIDATION-${binding.id.toUpperCase()}`]: {
             binding_sha256: validationDigest(binding),
@@ -647,14 +690,18 @@ function seedReusableReviewEvidence(
     ...args: Parameters<typeof seedReusableReviewEvidenceRaw>
 ): ReturnType<typeof seedReusableReviewEvidenceRaw> {
     seedQualityChecklistIfRequired(args[0], args[1]);
-    return seedReusableReviewEvidenceRaw(...args);
+    const result = seedReusableReviewEvidenceRaw(...args);
+    rebuildAndPersistIndex(getReviewsRoot(args[0]));
+    return result;
 }
 
 function writeReceiptBackedReviewArtifact(
     ...args: Parameters<typeof writeReceiptBackedReviewArtifactRaw>
 ): ReturnType<typeof writeReceiptBackedReviewArtifactRaw> {
     seedQualityChecklistIfRequired(args[0], args[1]);
-    return writeReceiptBackedReviewArtifactRaw(...args);
+    const result = writeReceiptBackedReviewArtifactRaw(...args);
+    rebuildAndPersistIndex(getReviewsRoot(args[0]));
+    return result;
 }
 
 function writeSimpleCompileCommandsFile(
@@ -684,7 +731,6 @@ export {
     readTimelineEventsSummary,
     runBuildReviewContextCommand,
     runCompileGateCommand,
-    runRecordReviewCycleSplitDecisionCommand,
     runRestartCoherentCycleCommand,
     runRequiredReviewsCheckCommand,
     formatCompletionGateResult,
@@ -694,30 +740,22 @@ export {
     writeProtectedControlPlaneManifest,
     serializeTaskPlan,
     validateTaskPlan,
-    buildReviewContext,
-    buildScopedDiff,
-    buildReviewContextPreflightDiffExpectations,
-    buildReviewTreeState,
-    computeReviewRelevantScopeFingerprint,
-    isNonTestReviewScope,
     resolveRuntimeReviewerIdentity,
     getTaskModeEvidence,
     getCurrentWorkflowConfigFileHashes,
     appendTaskEvent,
     withFilesystemLockAsync,
-    ensureSkillsHeadlinesCurrent,
     writeOptionalSkillSelectionArtifact,
     cloneRunScopedTempRepo,
-    cloneTempRepo,
-    createBaseTempRepo,
     getOrchestratorRoot,
     getReviewsRoot,
     initializeGitRepo,
     loadPostPreflightRulePack,
     loadTaskEntryRulePack,
-    prepareReviewDiffFixture,
     readTaskTimelineEvents,
     prepareCurrentReviewCycleValidation,
+    observeCurrentReviewCycleValidation,
+    assertDeferredReviewValidation,
     buildCurrentReviewCycleCaseResolutions,
     TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH,
     writeCurrentReviewCycleValidationSource,
@@ -727,19 +765,13 @@ export {
     runHandshakeForTask,
     runShellSmokeForTask,
     seedReusableReviewEvidence,
-    writeCleanReviewArtifact,
     writeCompilePassEvidence,
-    writeHandshakeArtifact,
     writePreflight,
     writeReceiptBackedReviewArtifact,
     writeReviewCapabilitiesConfig,
-    writeShellSmokeArtifact,
-    appendPreflightClassifiedEvent,
     findLastTimelineEventIndex,
     escapeRegExp,
     markAsSourceCheckout,
-    readPreflightChangedFiles,
-    buildDefaultRemediationImpactAnalysis,
     runRestartReviewCycleCommand,
     runRestartReviewCycleCommandRaw,
     createTempRepo,

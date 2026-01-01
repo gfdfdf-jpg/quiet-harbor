@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
+    hasSameBoundPath,
     isPathInsideRoot,
     isPathRealpathInsideRoot,
     normalizeRelativePath,
@@ -13,6 +14,25 @@ import {
 
 test('normalizeRelativePath canonicalizes separators for repo-relative paths', () => {
     assert.equal(normalizeRelativePath('.\\src\\core\\paths.ts'), 'src/core/paths.ts');
+});
+
+test('hasSameBoundPath only compares alternate spelling of one Windows drive letter', () => {
+    const upper = 'C:/Repo/current.json';
+    const lower = 'c:/Repo/current.json';
+    assert.equal(hasSameBoundPath(upper, lower, 'win32'), true);
+    assert.equal(hasSameBoundPath(lower, upper, 'win32'), true);
+    assert.equal(hasSameBoundPath('C:\\Repo\\current.json', 'c:\\Repo\\current.json', 'win32'), true);
+    for (const other of [
+        'd:/Repo/current.json', 'c:/Repo/neighbor.json', 'c:/repo/current.json',
+        'c:/Repo/./current.json', 'c:/Repo/sub/../current.json', 'c:\\Repo\\current.json', null
+    ]) assert.equal(hasSameBoundPath(upper, other, 'win32'), false);
+    assert.equal(hasSameBoundPath('C:file', 'c:file', 'win32'), false);
+    assert.equal(hasSameBoundPath('\\\\server\\Share', '\\\\Server\\Share', 'win32'), false);
+    assert.equal(hasSameBoundPath('\\\\?\\C:\\file', '\\\\?\\c:\\file', 'win32'), false);
+    assert.equal(hasSameBoundPath(upper, lower, 'linux'), false);
+    assert.equal(hasSameBoundPath('/repo/A', '/repo/a', 'linux'), false);
+    assert.equal(hasSameBoundPath('/repo/A', '/repo/A', 'linux'), true);
+    assert.equal(hasSameBoundPath(null, null, 'win32'), true);
 });
 
 test('isPathInsideRoot respects platform-specific case sensitivity', () => {

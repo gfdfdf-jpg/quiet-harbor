@@ -70,7 +70,7 @@ test('collectUpdateAnnouncements returns unseen registry messages and release no
     }
 });
 
-test('release 1.1.0 registry announces project memory refresh', () => {
+test('release 1.1.0 and 1.2.0 announcements retain their release wording', () => {
     const repoRoot = process.cwd();
     const bundleRoot = makeTempBundleRoot();
     const liveConfigDir = path.join(bundleRoot, 'live', 'config');
@@ -90,11 +90,13 @@ test('release 1.1.0 registry announces project memory refresh', () => {
             'utf8'
         );
 
-        const result = collectUpdateAnnouncements(bundleRoot, '1.0.0', '1.1.0');
+        const result = collectUpdateAnnouncements(bundleRoot, '1.0.0', '1.2.0');
         const message = result.updateMessages.find((entry) => entry.version === '1.1.0');
         assert.equal(message?.title, 'Project memory refresh');
         assert.ok(message?.body.some((line) => line.includes('project-memory refresh prompt')));
         assert.ok(message?.body.some((line) => line.includes('full-suite validation placement to after_compile_before_reviews')));
+        const qualityGateMessage = result.updateMessages.find((entry) => entry.version === '1.2.0');
+        assert.ok(qualityGateMessage?.body.includes('This gate is advisory and does not replace mandatory compile, full-suite, or independent review gates.'));
     } finally {
         cleanupBundleRoot(bundleRoot);
     }

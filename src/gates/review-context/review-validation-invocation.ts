@@ -1,4 +1,4 @@
-import { executeClosedObservationPlan, unwrapObservationCapture } from '../../core/derivation-observation-recorder';
+import { executeClosedObservationPlan } from '../../core/derivation-observation-recorder';
 import { describeProcessInputs } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -40,7 +40,7 @@ export function readReviewValidationBytes(filePath: string): Buffer {
     if (!observed) return fs.readFileSync(filePath);
     if (observed.size <= 128 * 1024 * 1024) return observed.copyBytes();
     // Large observations retain their digest rather than their bytes. The old reader
-    // accepted these files: read them natively and bind exactly those bytes to Q2.
+    // accepted these files: read them natively and bind exactly those bytes to the invocation observation.
     const bytes = fs.readFileSync(filePath);
     if (createHash('sha256').update(bytes).digest('hex') !== observed.sha256) {
         throw new Error('Quality-checklist artifact changed during invocation capture: ' + filePath);
@@ -51,5 +51,5 @@ export function readReviewValidationBytes(filePath: string): Buffer {
 export function parseObservedQualityArtifactJson(filePath: string, bytes: Buffer, sha256: string): unknown {
     if (!isInvocationReadObservationActive()) return JSON.parse(bytes.toString('utf8')) as unknown;
     const plan = { operation: 'quality-artifact-json' as const, path: filePath, text: bytes.toString('utf8'), sha256 };
-    return cloneJson(unwrapObservationCapture(executeClosedObservationPlan(plan)));
+    return cloneJson(executeClosedObservationPlan(plan));
 }

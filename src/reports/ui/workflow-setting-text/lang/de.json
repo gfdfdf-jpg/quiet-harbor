@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Compile-gate-Befehl",
-    "description": "Befehl, den compile-gate für Compile-, Build- und Type-Check-Validierung ausführt. Wenn in workflow-config nicht gesetzt, schlägt compile-gate fehl (fail-closed), bis ein projektspezifischer Befehl konfiguriert ist."
+    "description": "Befehl, den compile-gate für Compile-, Build- und Type-Check-Validierung ausführt. Wenn in workflow-config nicht gesetzt, schlägt compile-gate fehl (fail-closed), bis ein projektspezifischer Befehl konfiguriert ist. Änderungen in der lokalen Oberfläche nutzen wie die Aufgabentest-Einstellungen den protokollierten Befehl `garda workflow set` und erfordern eine ausdrückliche Bestätigung."
   },
   "compile-gate-command-fallback": {
     "description": "Nicht in workflow-config gesetzt; compile-gate schlägt fehl (fail-closed), bis ein projektspezifischer Befehl konfiguriert ist."
   },
   "full-suite-enabled": {
-    "label": "Pflicht-Volltestsuite",
-    "description": "Legt fest, ob der konfigurierte Volltest-Befehl Teil des Task-Lifecycles ist.",
+    "label": "Verpflichtende Aufgabentest-Validierung",
+    "description": "Legt fest, ob der konfigurierte Aufgabentest-Befehl Teil des Task-Lifecycles ist.",
     "options": {
       "true": {
         "label": "Ein",
-        "description": "Der konfigurierte Volltest-Befehl ist im Task-Lifecycle erforderlich."
+        "description": "Der konfigurierte Aufgabentest-Befehl ist im Task-Lifecycle erforderlich."
       },
       "false": {
         "label": "Aus",
-        "description": "Das Volltest-Gate wird übersprungen, sofern kein anderer Workflow-Pfad es erfordert."
+        "description": "Das Aufgabentest-Gate wird übersprungen, sofern kein anderer Workflow-Pfad es erfordert."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Volltest-Befehl",
-    "description": "Befehl, den das Volltest-Gate ausführt, wenn die Pflicht-Volltestsuite aktiviert ist."
+    "label": "Aufgabentest-Befehl",
+    "description": "Befehl, den das Aufgabentest-Gate ausführt, wenn die verpflichtende Aufgabentest-Validierung aktiviert ist."
   },
   "full-suite-timeout-ms": {
-    "label": "Volltest-Timeout",
-    "description": "Maximale Laufzeit des Volltest-Befehls in Millisekunden."
+    "label": "Aufgabentest-Timeout",
+    "description": "Maximale Laufzeit des Aufgabentest-Befehls in Millisekunden."
   },
   "full-suite-green-summary-max-lines": {
-    "label": "Grüne Volltest-Zusammenfassung",
-    "description": "Wie viele erfolgreiche Volltest-Ausgabezeilen in kompakten Task-Nachweisen sichtbar bleiben."
+    "label": "Länge der Zusammenfassung erfolgreicher Aufgabentests",
+    "description": "Wie viele erfolgreiche Aufgabentest-Ausgabezeilen in kompakten Task-Nachweisen sichtbar bleiben."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Fehlerausgabe-Chunk-Größe",
-    "description": "Wie viele fehlgeschlagene Volltest-Zeilen pro kompaktem Fehlerblock gespeichert werden."
+    "description": "Wie viele fehlgeschlagene Aufgabentest-Zeilen pro kompaktem Fehlerblock gespeichert werden."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Fehler außerhalb des Task-Scopes",
-    "description": "Was der Workflow tut, wenn die Volltestsuite einen Fehler außerhalb des aktuellen Task-Scopes findet.",
+    "description": "Was der Workflow tut, wenn die Aufgabentests einen Fehler außerhalb des aktuellen Aufgabenbereichs finden.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Protokollieren und blockieren",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Position der Volltestsuite",
-    "description": "An welcher Stelle im Task-Lifecycle das Pflicht-Volltest-Gate ausgeführt wird.",
+    "label": "Position der Aufgabentests",
+    "description": "An welcher Stelle im Task-Lifecycle das verpflichtende Aufgabentest-Gate ausgeführt wird.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Nach Compile, vor Reviews",
-        "description": "Führt die Volltestsuite nach erfolgreichem Compile und vor Beginn der Review-Arbeit aus."
+        "description": "Führt die Aufgabentests nach erfolgreichem Compile und vor Beginn der Review-Arbeit aus."
       },
       "before_test_review": {
         "label": "Vor Test-Review",
-        "description": "Führt die Volltestsuite unmittelbar vor dem Test-Review-Lane aus, wenn dessen Nachweise benötigt werden."
+        "description": "Führt die Aufgabentests unmittelbar vor dem Test-Review-Lane aus, wenn dessen Nachweise benötigt werden."
       },
       "before_completion": {
         "label": "Vor Abschluss",
-        "description": "Verschiebt die Volltestsuite auf den finalen Abschlusspfad."
+        "description": "Verschiebt die Aufgabentests auf den finalen Abschlusspfad."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code zuerst für optionale",
-        "description": "API, performance, infra und dependency warten auf Code-PASS; test bleibt downstream aller erforderlichen upstream Reviews."
+        "description": "Das Code-Review läuft zuerst; nach Code-PASS laufen alle anderen erforderlichen Fach-Reviews parallel; test bleibt downstream aller erforderlichen upstream Reviews."
       },
       "strict_sequential": {
         "label": "Strikt sequenziell",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Limit fehlgeschlagener non-test Reviews",
-    "description": "Maximale Anzahl fehlgeschlagener non-test Review-Versuche, bevor der Review-Cycle-Schutz reagiert."
+    "description": "Maximale Anzahl fehlgeschlagener non-test Review-Versuche, bevor der Review-Cycle-Schutz reagiert. In parallelen Review-Modi (alle außer strict_sequential) gilt als wirksames Limit dieser Wert × 1,5, aufgerundet."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Gesamtlimit non-test Reviews",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Full-suite-Timeout-Blocker",
-    "description": "Steuert, ob wiederholte Full-suite-Zeitüberschreitungen die Aufgabe blockieren und eine Reparaturaufgabe vorschlagen oder nur als finale Warnung weiterlaufen.",
+    "label": "Aufgabentest-Timeout-Blocker",
+    "description": "Steuert, ob wiederholte Aufgabentest-Zeitüberschreitungen die Aufgabe blockieren und eine Reparaturaufgabe vorschlagen oder nur als finale Warnung weiterlaufen.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Wiederholte Full-suite-Zeitüberschreitungen blockieren den Abschluss und schlagen eine Reparaturaufgabe vor."
+        "description": "Wiederholte Aufgabentest-Zeitüberschreitungen blockieren den Abschluss und schlagen eine Reparaturaufgabe vor."
       },
       "false": {
         "label": "false",
-        "description": "Wiederholte Full-suite-Zeitüberschreitungen werden als Warnung gemeldet und blockieren den Abschluss nicht."
+        "description": "Wiederholte Aufgabentest-Zeitüberschreitungen werden als Warnung gemeldet und blockieren den Abschluss nicht."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Full-suite-Timeout-Wiederholungen",
-    "description": "Wie oft der Full-suite-Befehl nach einer Zeitüberschreitung erneut versucht wird, bevor die Timeout-Regel greift."
+    "label": "Aufgabentest-Timeout-Wiederholungen",
+    "description": "Wie oft der Aufgabentest-Befehl nach einer Zeitüberschreitung erneut versucht wird, bevor die Timeout-Regel greift."
   },
   "optional-checks-enabled": {
     "label": "Optionale Qualitätsprüfungen",
-    "description": "Steuert, ob beratende Selbstprüfungsregeln vor Compile, Review und Full-Suite-Validierung laufen. Regeländerungen unten verwenden denselben auditierten workflow set Pfad.",
+    "description": "Steuert, ob beratende Selbstprüfungsregeln vor Compile, Review und Aufgabentest-Validierung laufen. Regeländerungen unten verwenden denselben auditierten workflow set Pfad.",
     "options": {
       "true": {
         "label": "Ein",
-        "description": "Agenten führen die konfigurierten beratenden Selbstprüfungen vor teuren Gates aus."
+        "description": "Wenn Checklisten-Nachweise erforderlich sind, führen Agenten die konfigurierten beratenden Selbstprüfungen vor dem Kompilieren, der Review oder den Aufgabentests aus."
       },
       "false": {
         "label": "Aus",
-        "description": "Das optionale Quality-Checklist-Gate wird übersprungen, ohne verpflichtende Compile-, Review- oder Full-Suite-Gates zu ersetzen."
+        "description": "Das optionale Quality-Checklist-Gate wird übersprungen, ohne verpflichtende Compile-, Review- oder Aufgabentest-Gates zu ersetzen."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Aus",
         "description": "Nach Annahme aller Kinder automatisch abschließen."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Review-Delegation deaktivieren",
+    "description": "Wenn aktiv, können Pflicht-Reviews nicht an Reviewer-Agenten delegiert werden; Aufgaben- und Review-Gates stoppen sicher, statt Reviews auszuführen.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Review-Delegation ist aus; Gates, die ein Review brauchen, stoppen."
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Pflicht-Reviews werden an Reviewer-Agenten delegiert."
       }
     }
   }

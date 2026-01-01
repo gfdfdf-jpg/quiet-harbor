@@ -6,10 +6,19 @@ import {
     resolveBundleNameForTarget
 } from '../../../../core/constants';
 import { quoteCommandValue } from '../../../../core/command-quoting';
+import { REVIEWER_PROVIDER_HINT, REVIEWER_PROVIDER_PLACEHOLDER } from '../../../../gate-runtime/review/reviewer-provider-model';
 import {
+    REVIEW_CONTEXT_OPAQUE_HANDOFF_INSTRUCTION,
+    REVIEWER_LAUNCH_ACCESS,
     REVIEWER_ONE_SHOT_LAUNCH_DEFAULT_INSTRUCTION,
     REVIEWER_REAL_SUBAGENT_OR_STOP_INSTRUCTION
 } from '../../../../gate-runtime/reviewer-session-contract';
+import {
+    REVIEWER_CALLER_OUTPUT_CHECK_NOTE,
+    REVIEWER_RETURNED_OUTPUT_SAVE_NOTE,
+    REVIEWER_START_PLACEHOLDER_NOTE,
+    SECURITY_REVIEW_OTHER_MODEL_NOTE
+} from '../../../../gates/review/reviewer-execution-contract';
 import { isOrchestratorSourceCheckout, normalizePath } from '../../../../gates/shared/helpers';
 
 export interface ReviewerLaunchCommandTemplateOptions {
@@ -21,6 +30,8 @@ export interface ReviewerLaunchCommandTemplateOptions {
     launchInputArtifactPath: string;
     launchInputArtifactSha256: string;
     copyPasteReviewerLaunchPromptSha256: string;
+    /** The client whose own reviewer this launch starts. */
+    reviewerProvider: string | null;
 }
 
 interface ReviewerLaunchInputCommandTemplateOptions extends ReviewerLaunchCommandTemplateOptions {
@@ -57,24 +68,6 @@ function buildLaunchCommandCliPrefix(repoRoot: string): string {
         : getBundleCliCommand(resolveBundleNameForTarget(repoRoot));
 }
 
-export function printReviewerLaunchHandoffLines(): void {
-    console.log('OneShotLaunchState: default_handoff_ready_not_review_evidence');
-    console.log('ReviewerLaunchInputArtifactRole: reviewer_facing_handoff_not_launcher_control_metadata');
-    console.log(`OneShotLaunchInstruction: ${REVIEWER_ONE_SHOT_LAUNCH_DEFAULT_INSTRUCTION}`);
-}
-
-export function buildReviewerLaunchNextAction(): string {
-    return (
-        `${REVIEWER_ONE_SHOT_LAUNCH_DEFAULT_INSTRUCTION} ` +
-        'ReviewerLaunchArtifactPath is main-agent control metadata; ReviewerLaunchInputArtifactPath is the reviewer-facing handoff. ' +
-        'Do not reconstruct reviewer prompts from memory. ' +
-        `${REVIEWER_REAL_SUBAGENT_OR_STOP_INSTRUCTION} ` +
-        'Immediately run record-reviewer-delegation-started with the resolved provider reviewer identity and launch_input evidence. ' +
-        'If the reviewer returns a transport or runtime error without valid review output, run record-reviewer-launch-failed and do not run complete-reviewer-launch. ' +
-        'Run complete-reviewer-launch only after successful reviewer completion and after the returned review output is available at ReviewOutputPath.'
-    );
-}
-
 export function buildPreparedReviewerLaunchNextAction(handoffArtifactNames: string): string {
     return (
         `Launch a fresh delegated reviewer once with ${handoffArtifactNames} as opaque handoff artifacts using the exact CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath. ` +
@@ -83,10 +76,25 @@ export function buildPreparedReviewerLaunchNextAction(handoffArtifactNames: stri
         `${REVIEWER_REAL_SUBAGENT_OR_STOP_INSTRUCTION} ` +
         'Do not open or summarize the generated review context in the main agent. Then update only the ' +
         'after_launch_required_updates fields while preserving the prepared hashes. ' +
-        'Run record-reviewer-delegation-started immediately after provider launch. ' +
+        'Run record-reviewer-delegation-started as soon as the provider launch returns the reviewer id. ' +
         'If the reviewer returns a transport or runtime error without valid review output, run record-reviewer-launch-failed and do not run complete-reviewer-launch. ' +
         'Run complete-reviewer-launch only after successful reviewer completion and after the returned review output is available at ReviewOutputPath.'
     );
+}
+
+/** What the main agent may need while it launches a reviewer and is not printed with the launch. */
+export function buildReviewerLauncherInstructions(reviewType: string): string[] {
+    return [
+        ...(reviewType === 'security' ? [SECURITY_REVIEW_OTHER_MODEL_NOTE] : []),
+        REVIEW_CONTEXT_OPAQUE_HANDOFF_INSTRUCTION,
+        `${REVIEWER_LAUNCH_ACCESS} Run --check-only before completion.`,
+        REVIEWER_START_PLACEHOLDER_NOTE,
+        REVIEWER_PROVIDER_HINT,
+        'For launch_artifact_path mode, pass reviewer_launch_input_artifact_sha256 to --launch-input-sha256; '
+            + 'launch_input_sha256 and launch_input_artifact_sha256 are artifact JSON fields, not CLI flags.',
+        REVIEWER_RETURNED_OUTPUT_SAVE_NOTE,
+        REVIEWER_CALLER_OUTPUT_CHECK_NOTE
+    ];
 }
 
 function buildLaunchInputCommandArguments(options: ReviewerLaunchInputCommandTemplateOptions): string[] {
@@ -124,6 +132,7 @@ export function buildRecordReviewerDelegationStartedCommandTemplate(
         '--reviewer-launch-artifact-path', quoteLaunchCommandValue(toRepoRelativeLaunchCommandPath(options.repoRoot, options.launchArtifactPath)),
         '--provider-invocation-id', quoteLaunchCommandValue(PROVIDER_INVOCATION_ID_PLACEHOLDER),
         '--attestation-source', quoteLaunchCommandValue(PROVIDER_ATTESTATION_SOURCE_PLACEHOLDER),
+        '--reviewer-provider', quoteLaunchCommandValue(options.reviewerProvider || REVIEWER_PROVIDER_PLACEHOLDER),
         ...buildLaunchInputCommandArguments(options),
         '--fork-context', 'false',
         '--repo-root', quoteLaunchCommandValue('.')

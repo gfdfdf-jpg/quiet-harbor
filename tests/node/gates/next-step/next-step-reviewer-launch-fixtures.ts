@@ -6,13 +6,13 @@ import {
     buildReviewerLaunchBindingSha256
 } from '../../../../src/cli/commands/gate-review-handlers/launch/review-launch-input-attestation';
 
-export interface ReviewerLaunchEventIntegrity {
+interface ReviewerLaunchEventIntegrity {
     task_sequence: number;
     prev_event_sha256: string | null;
     event_sha256: string;
 }
 
-export type AppendReviewerLaunchEvent = (
+type AppendReviewerLaunchEvent = (
     repoRoot: string,
     taskId: string,
     eventType: string,
@@ -21,7 +21,7 @@ export type AppendReviewerLaunchEvent = (
     timestampUtc?: string
 ) => ReviewerLaunchEventIntegrity;
 
-export interface AuthenticatedReviewerLaunchFixture {
+interface AuthenticatedReviewerLaunchFixture {
     routeIntegrity: ReviewerLaunchEventIntegrity;
     preparedIntegrity: ReviewerLaunchEventIntegrity;
     pinnedInputIntegrity: ReviewerLaunchEventIntegrity;
@@ -240,6 +240,7 @@ export function seedAuthenticatedReviewerLaunchFixture(options: {
         schema_version: 1,
         evidence_type: 'delegated_reviewer_launch',
         attestation_state: 'launched',
+        planned_reviewer_identity: options.reviewerIdentity,
         ...(options.provider ? { provider: options.provider } : {}),
         ...options.reviewExecutionBindings,
         task_id: options.taskId,
@@ -256,6 +257,7 @@ export function seedAuthenticatedReviewerLaunchFixture(options: {
         evidence_manifest_sha256: evidenceManifestSha256,
         launch_binding_sha256: launchBindingSha256,
         prepared_launch_event_sha256: preparedIntegrity.event_sha256,
+        prepared_launch_event_task_sequence: preparedIntegrity.task_sequence,
         reviewer_launch_attempt_id: reviewerLaunchAttemptId,
         reviewer_launch_artifact_path: normalizePath(launchArtifactPath),
         reviewer_launch_input_artifact_path: normalizePath(launchInputArtifactPath),

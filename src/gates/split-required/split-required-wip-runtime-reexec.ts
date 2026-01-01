@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { spawnShellCommand, spawnStreamed } from '../../core/subprocess';
-import { redactSecretText } from '../../core/redaction';
+import { REDACTED_LINE_PLACEHOLDER, redactSecretText } from '../../core/redaction';
 import { resolveExecutablePath } from '../../cli/gate-cli/gates-subprocess';
 
 import {
@@ -63,7 +63,8 @@ function lastOutputLines(value: unknown): string {
     for (let index = redacted.length - 1; index >= -1 && lines.length < 20; index -= 1) {
         if (index >= 0 && redacted.charCodeAt(index) !== 10) continue;
         const line = redacted.slice(index + 1, lineEnd).trimEnd();
-        if (line) lines.push(line);
+        // A run of hidden lines (for example a private key block) counts once, so it cannot push the diagnostic out.
+        if (line && !(line === REDACTED_LINE_PLACEHOLDER && lines[lines.length - 1] === line)) lines.push(line);
         lineEnd = index;
     }
     return lines.reverse().join(' | ');

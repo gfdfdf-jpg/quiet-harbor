@@ -16,7 +16,7 @@ describe('classifyGitDiagnostic', () => {
         );
     });
 
-    it('classifies auth failures', () => {
+    it('classifies Git auth failures', () => {
         assert.equal(
             classifyGitDiagnostic('fatal: Authentication failed for https://example.com/repo.git'),
             'GIT_AUTH_FAILURE'
@@ -30,7 +30,7 @@ describe('classifyGitDiagnostic', () => {
         );
     });
 
-    it('classifies network failures', () => {
+    it('classifies Git network failures', () => {
         assert.equal(
             classifyGitDiagnostic('fatal: unable to access https://example.com/repo.git: Could not resolve host: example.com'),
             'GIT_NETWORK_FAILURE'
@@ -46,14 +46,14 @@ describe('classifyNpmDiagnostic', () => {
         );
     });
 
-    it('classifies auth failures', () => {
+    it('classifies npm auth failures', () => {
         assert.equal(
             classifyNpmDiagnostic('npm ERR! code E401\nnpm ERR! Unable to authenticate, need: Bearer authorization'),
             'NPM_AUTH_FAILURE'
         );
     });
 
-    it('classifies network failures', () => {
+    it('classifies npm network failures', () => {
         assert.equal(
             classifyNpmDiagnostic('npm ERR! code ENOTFOUND\nnpm ERR! network request to https://registry.npmjs.org failed'),
             'NPM_NETWORK_FAILURE'

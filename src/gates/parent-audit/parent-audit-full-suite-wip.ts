@@ -22,7 +22,7 @@ export function assertFullSuiteRepairParentWipPreserved(root: string,
         && event.details.split_required_artifact_path === splitDetails.artifact_path);
     const details = events[materializedIndex]?.details;
     if (!isPlainRecord(details) || typeof details.artifact_path !== 'string' || typeof details.artifact_sha256 !== 'string') {
-        throw new Error('Full-suite repair parent has no authenticated materialization archive.');
+        throw new Error('Task-test repair parent has no authenticated materialization archive.');
     }
     const artifactPath = path.resolve(root, details.artifact_path);
     const artifact = readParentAuditProofRecord(root, artifactPath, details.artifact_sha256);
@@ -32,7 +32,7 @@ export function assertFullSuiteRepairParentWipPreserved(root: string,
         || artifact.split_required_artifact_sha256 !== splitDetails.artifact_sha256
         || typeof artifact.wip_manifest_path !== 'string' || typeof artifact.wip_manifest_sha256 !== 'string'
         || artifact.wip_manifest_path !== details.wip_manifest_path) {
-        throw new Error('Full-suite repair parent materialization bindings changed.');
+        throw new Error('Task-test repair parent materialization bindings changed.');
     }
     const manifestPath = path.resolve(root, artifact.wip_manifest_path);
     const parsed = parseRepairWipManifest(root, manifestPath,
@@ -42,7 +42,7 @@ export function assertFullSuiteRepairParentWipPreserved(root: string,
         || manifest.preflight_sha256 !== artifact.preflight_sha256
         || manifest.full_suite_artifact_sha256 !== artifact.full_suite_artifact_sha256
         || JSON.stringify(manifest.child_scopes) !== JSON.stringify(artifact.child_scopes)) {
-        throw new Error('Full-suite repair parent WIP manifest is invalid: ' + parsed.violations.join(' | '));
+        throw new Error('Task-test repair parent WIP manifest is invalid: ' + parsed.violations.join(' | '));
     }
     const restored = events.some((event, index) => {
         const restore = isPlainRecord(event.details) ? event.details : null;
@@ -52,11 +52,11 @@ export function assertFullSuiteRepairParentWipPreserved(root: string,
             && resumed?.task_id === contract.task_id && resumed.next_status === 'IN_PROGRESS'
             && ['updated', 'already_synced'].includes(String(resumed.outcome));
     });
-    if (!restored) throw new Error('Full-suite repair parent WIP has no authenticated successful restore.');
+    if (!restored) throw new Error('Task-test repair parent WIP has no authenticated successful restore.');
     for (const [kind, patch] of Object.entries(manifest.patches)) {
         const snapshot = readVerifiedCaptureFile({ repoRoot: root, filePath: path.resolve(root, patch.path),
             label: 'parent WIP ' + kind + ' patch', expectedSha256: patch.sha256, expectedBytes: patch.bytes });
-        if (patch.empty !== (snapshot.content.length === 0)) throw new Error('Full-suite repair parent patch empty flag changed.');
+        if (patch.empty !== (snapshot.content.length === 0)) throw new Error('Task-test repair parent patch empty flag changed.');
     }
     for (const file of manifest.untracked_files) readVerifiedCaptureFile({ repoRoot: root,
         filePath: path.resolve(root, file.artifact_path), label: 'parent WIP untracked archive',

@@ -57,6 +57,7 @@ docs_local
 /QWEN.md
 /garda-agent-orchestrator/
 /TASK.md
+/TASK-ARCHIVE.md
 
 # Per-task change notes stay local (moved to docs_local/changes)
 docs/changes/

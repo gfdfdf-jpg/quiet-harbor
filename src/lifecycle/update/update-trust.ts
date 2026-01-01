@@ -22,7 +22,6 @@ export const TRUSTED_NPM_PACKAGE_NAMES = Object.freeze([
 ]);
 
 export const TRUST_OVERRIDE_ENV_VAR = 'GARDA_UPDATE_TRUST_OVERRIDE';
-export const LEGACY_TRUST_OVERRIDE_ENV_VAR = TRUST_OVERRIDE_ENV_VAR;
 
 interface TrustOverrideOptions {
     trustOverride?: boolean;

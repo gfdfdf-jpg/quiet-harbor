@@ -1,209 +1,181 @@
 import * as path from 'node:path';
-import { countNextStepWork } from '../../core/next-step-measurement';
 import { readTaskQueueEntries } from '../../core/task-queue-read';
+import { readTaskQueueStatusToken } from '../../core/task-queue/task-queue-status';
 import { isPlainRecord } from '../../core/records';
 import { readValidationFile, validationDigest } from '../../core/project-validation-identity';
-import { assertCurrentIntermediateSelection, isIntermediateSelection, latestMatchingIntermediateAttempt } from '../../core/intermediate-selected-cases';
-import { readValidationEventSnapshot, type ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
-import { readBoundIntermediateCommandEvidence } from '../review/focused-intermediate-evidence';
-import { readPolicyValidationCarry } from '../review/policy-validation-carry';
-import { requiredExpectedRedFiles } from './expected-red-scope';
-import { NativeCaseExecutionUnavailableError, readNativeCaseObligations, retainedNativeCaseOutput, type NativeCaseExecution } from '../review/native-case-semantics';
+import { ProjectValidationAuthorityError } from '../../core/project-validation-errors';
+import { currentProjectValidationAuthority } from '../project-validation/authority';
+import { assertCurrentIntermediateSelection, isIntermediateSelection, latestMatchingIntermediateAttempt,
+    selectionMatchesCase } from '../../core/intermediate-selected-cases';
+import { parseValidationReportFiles, type ValidationReportFile } from '../../core/validation-report-contract';
+import { readValidationEventSnapshot } from '../project-validation/attempt-evidence';
 import type { QualityValidationObligation } from '../quality-checklist/quality-checklist-validation-phases';
-import { readReportedTestCases, getCurrentIntermediateTestTargets } from '../../cli/commands/gate-flows/command-run/intermediate-command-scope';
+import { omitsNamedCase } from '../review/native-case-semantics';
+import { getCurrentIntermediateTestTargets } from '../../cli/commands/gate-flows/command-run/intermediate-command-scope';
+import { requiredExpectedRedFiles } from './expected-red-scope';
 import { hasTestFirstExpectedRedDeclaration } from './test-first-declaration';
-import { readRecipeExpectedRedObligations, readRetainedRecipeExpectedRedRejection } from './expected-red-recipe-evidence';
+import { readRecipeExpectedRedObligations, readRecipeExpectedRedPreparation, readRetainedRecipeExpectedRedRejection,
+    RECIPE_RED_INSPECTION_FAILURE } from './expected-red-recipe-evidence';
+import { readExpectedRedVerdict, type ExpectedRedEvidenceOptions, type ExpectedRedVerdict } from './expected-red-native-projection';
 
-export interface ExpectedRedExecutionEvidence {
-    schema_version: 1;
-    task_id: string;
-    preflight_sha256: string;
-    scope_content_sha256: string;
-    obligations: QualityValidationObligation[];
-    sha256: string;
-}
+export { readExpectedRedVerdict, type ExpectedRedVerdict, type ExpectedRedRun } from './expected-red-native-projection';
 
 export function taskRequiresExpectedRed(repoRoot: string, taskId: string): boolean {
     return hasTestFirstExpectedRedDeclaration(readTaskQueueEntries(repoRoot).get(taskId));
 }
 
-/** A current execution projection; assertion semantics remain pending the ordinary independent review. */
-interface ExpectedRedEvidenceOptions {
-    repoRoot: string; taskId: string; preflightPath: string; preflightSha256: string | null;
-    inspection?: ValidationEvidenceInspection;
-}
-
-function projectExpectedRedExecutions(options: ExpectedRedEvidenceOptions, currentOnly: boolean): ExpectedRedExecutionEvidence | null {
-    if (!options.preflightSha256 || !hasTestFirstExpectedRedDeclaration(readTaskQueueEntries(options.repoRoot).get(options.taskId)))
-        return null;
-    const relative = path.relative(path.resolve(options.repoRoot), path.resolve(options.repoRoot, options.preflightPath)).replace(/\\/gu, '/');
-    const retained = readValidationFile(options.repoRoot, relative);
-    const preflight: unknown = JSON.parse(retained.bytes.toString('utf8'));
-    if (retained.identity.sha256 !== options.preflightSha256 || !isPlainRecord(preflight)
-        || preflight.task_id !== options.taskId || currentOnly && preflight.scope_category !== 'test-only') return null;
-    const snapshot = readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection);
-    if (snapshot.preflight_sha256 !== options.preflightSha256
-        || path.resolve(snapshot.preflight_path) !== path.resolve(options.repoRoot, options.preflightPath)) return null;
-    const carry = readPolicyValidationCarry(options.repoRoot, options.taskId, snapshot);
-    const cycle = carry ? snapshot.events.filter(event => (countNextStepWork('visit:expected_red_event'),
-        Number(event.integrity?.task_sequence) > carry.source_mode_sequence))
-        : snapshot.events.slice(snapshot.events.map(event => (countNextStepWork('visit:expected_red_event'), event.event_type)).lastIndexOf('TASK_MODE_ENTERED') + 1);
-    const attempts = cycle.filter(event => (countNextStepWork('visit:expected_red_event'), ['INTERMEDIATE_COMMAND_RUN', 'INTERMEDIATE_COMMAND_STARTED',
-        'TEST_FIRST_EXPECTED_FAILURE_RECORDED'].includes(event.event_type)
-        && (!currentOnly || event.details?.preflight_sha256 === (carry?.source_preflight_sha256 ?? snapshot.preflight_sha256)
-            && Number(event.integrity?.task_sequence) > (carry?.source_preflight_sequence ?? snapshot.preflight_sequence))));
-    const redIds = new Set(attempts.filter(event => (countNextStepWork('visit:expected_red_event'), event.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED'))
-        .map(event => (countNextStepWork('visit:expected_red_event'), event.details?.execution_id)));
-    const redAttempts = attempts.filter(event => (countNextStepWork('visit:expected_red_event'), event.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED'
-        || event.event_type === 'INTERMEDIATE_COMMAND_STARTED'
-            && (event.details?.expected_failure === true || redIds.has(event.details?.execution_id))));
-    const relevantAttempts = currentOnly ? attempts : redAttempts;
-    const obligations = new Map<string, QualityValidationObligation>();
-    for (const event of [...attempts].reverse()) {
-        countNextStepWork('visit:expected_red_event');
-        if (event.event_type !== 'TEST_FIRST_EXPECTED_FAILURE_RECORDED') continue;
-        const recordedBinding = event.details?.selected_case_binding;
-        const observed = isPlainRecord(recordedBinding) ? recordedBinding.before : undefined;
-        if (isIntermediateSelection(observed)) {
-            const claims = observed.cases.length ? observed.cases
-                : observed.sources.map(source => (countNextStepWork('visit:expected_red_source'), ({ source: source.path, case_id: undefined })));
-            if (!claims.some(claim => (countNextStepWork('visit:expected_red_case'), snapshot.changed_files.includes(claim.source)
-                && latestMatchingIntermediateAttempt(relevantAttempts, claim.source, claim.case_id) === event))) continue;
-        }
-        const originalScope = String(event.details?.test_scope_sha256 ?? '');
-        const { entry, violation } = readBoundIntermediateCommandEvidence({ ...options, event, expectedFailure: true,
-            policyCarry: carry ?? undefined,
-            reviewsRoot: path.dirname(snapshot.preflight_path), executionOnly: true,
-            expectedPreflightPath: snapshot.preflight_path, expectedPreflightSha256: String(event.details?.preflight_sha256 ?? ''),
-            expectedScopeContentSha256: originalScope });
-        if (!entry && !currentOnly) throw new Error(`Retained expected-RED execution rejected: ${violation}`);
-        if (!entry?.selected_case_binding || !entry.execution_id) continue;
-        const selection = entry.selected_case_binding.before;
-        const starts = attempts.filter(item => (countNextStepWork('visit:expected_red_event'), item.event_type === 'INTERMEDIATE_COMMAND_STARTED'
-            && item.details?.execution_id === entry.execution_id));
-        const start = starts[0];
-        if (starts.length !== 1 || Number(start.integrity?.task_sequence) >= entry.event_task_sequence
-            || start.details?.command !== entry.command || start.details?.artifact_path !== event.details?.artifact_path
-            || validationDigest(start.details?.selected_case_selection) !== validationDigest(selection)
-            || validationDigest(start.details?.report_evidence ?? null) !== validationDigest(entry.report_evidence ?? null)) continue;
-        const execution: NativeCaseExecution = { record_path: entry.artifact_path, record_sha256: entry.artifact_sha256,
-            output_path: entry.output_artifact_path, output_sha256: entry.output_artifact_sha256,
-            output_size_bytes: entry.output_artifact_size_bytes, output_encoding: entry.output_encoding ?? 'utf8',
-            event_task_sequence: entry.event_task_sequence, scope_content_sha256: originalScope,
-            expected_failure: true, exit_code: entry.exit_code,
-            ...(entry.report_evidence ? { report_evidence: entry.report_evidence } : {}) };
-        let cases = selection.cases;
-        if (!cases.length) {
-            const sources = getCurrentIntermediateTestTargets(options.repoRoot, entry.command, snapshot.changed_files, selection);
-            const reported = readReportedTestCases(retainedNativeCaseOutput(options.repoRoot, execution).text);
-            if (sources.length !== 1 || !reported?.length) continue;
-            cases = reported.map(item => (countNextStepWork('visit:expected_red_case'), ({ source: sources[0], case_id: item.id, selector: item.id })));
-        }
-        for (const claim of cases) {
-            countNextStepWork('visit:expected_red_case');
-            if (!snapshot.changed_files.includes(claim.source)
-                || latestMatchingIntermediateAttempt(relevantAttempts, claim.source, claim.case_id) !== event) continue;
-            assertCurrentIntermediateSelection(options.repoRoot, entry.selected_case_binding, [claim.source]);
-            const source = selection.sources.find(item => (countNextStepWork('visit:expected_red_source'), item.path === claim.source));
-            if (!source) throw new Error('Expected-red selected source was not observed before execution.');
-            const key = JSON.stringify([source.path, claim.case_id]);
-            const bindingPreflight = carry?.source_preflight_sha256 ?? snapshot.preflight_sha256;
-            const binding = { task_id: options.taskId, preflight_sha256: bindingPreflight,
-                source_identity: source, case_id: claim.case_id, case_execution: execution };
-            obligations.set(key, { id: validationDigest(binding), recipe_id: 'native-task-command',
-                target_id: claim.case_id, selector: claim.selector, source_identity: source,
-                snapshot_sha256: bindingPreflight, execution: 'OBSERVED', attempt_id: entry.artifact_sha256,
-                result_status: 'UNRESOLVED', result_sha256: null, case_execution: execution });
-        }
-    }
-    const requiredSources = new Set(requiredExpectedRedFiles(preflight, options.repoRoot));
-    if (!obligations.size || currentOnly && snapshot.changed_files.some(file => requiredSources.has(file)
-        && ![...obligations.values()].some(item => (countNextStepWork('visit:expected_red_obligation'), item.source_identity.path === file))))
-        return null;
-    if (readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection).timeline_sha256 !== snapshot.timeline_sha256)
-        throw new Error('Expected-red timeline changed during evidence projection.');
-    const value = { schema_version: 1 as const, task_id: options.taskId, preflight_sha256: snapshot.preflight_sha256,
-        scope_content_sha256: snapshot.scope_content_sha256,
-        obligations: [...obligations.values()].sort((left, right) => (countNextStepWork('visit:expected_red_obligation', 2), left.id.localeCompare(right.id))) };
-    return { ...value, sha256: validationDigest(value) };
-}
-
-/** Capture precedes implementation; semantic acceptance belongs to the ordinary final review. */
-export function readExpectedRedExecutionEvidence(options: ExpectedRedEvidenceOptions): ExpectedRedExecutionEvidence | null {
-    return projectExpectedRedExecutions(options, true);
-}
-
-function projectExpectedRedReviewObligations(options: ExpectedRedEvidenceOptions,
-    currentObligations: readonly QualityValidationObligation[] = []): QualityValidationObligation[] {
-    const recipeRed = readRecipeExpectedRedObligations(options, currentObligations);
-    const red = projectExpectedRedExecutions(options, false);
-    if (!red) {
-        if (recipeRed.length) return recipeRed;
-        throw new Error('Expected-RED evidence for the unchanged selected test sources is missing.');
-    }
-    const native = readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection);
-    const green = readNativeCaseObligations({ ...options, preflightSha256: native.preflight_sha256,
-        preserveSemanticBinding: true,
-        scopeContentSha256: native.scope_content_sha256, sources: red.obligations.map(item => (countNextStepWork('visit:expected_red_obligation'), ({
-            source_identity: item.source_identity, case_id: item.target_id, selector: item.selector, syntax_status: 'UNRESOLVED' }))) });
-    for (const failed of red.obligations) {
-        countNextStepWork('visit:expected_red_obligation');
-        const passed = green.find(item => (countNextStepWork('visit:expected_red_obligation'), item.target_id === failed.target_id
-            && validationDigest(item.source_identity) === validationDigest(failed.source_identity)));
-        if (!passed?.case_execution || passed.case_execution.event_task_sequence <= failed.case_execution!.event_task_sequence)
-            throw new Error('Expected-RED requires a later current GREEN for every unchanged selected case.');
-    }
-    if (readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection).timeline_sha256 !== native.timeline_sha256)
-        throw new Error('Expected-RED/GREEN timeline changed during review projection.');
-    return [...red.obligations, ...green, ...recipeRed];
-}
-
-export const EXPECTED_RED_RECOVERY = 'Record a fresh RED for the current test bytes when the implementation can still fail it, '
-    + 'or with operator approval remove the `Test-first: expected-red` marker from TASK.md and continue the ordinary cycle; '
-    + 'tests, compile, full suite and every required review remain mandatory. Do not use task-reset for this.';
+export const EXPECTED_RED_RECOVERY = 'To record it, set the fix aside so the test fails, run the same command with --expect-failure, '
+    + 'restore the fix and run it again without --expect-failure; or with operator approval remove the `Test-first: expected-red` '
+    + 'marker from TASK.md and continue the ordinary cycle. Tests, compile, task-test validation and every required review remain mandatory. '
+    + 'Do not use task-reset for this.';
 
 export class ExpectedRedEvidenceError extends Error {
     constructor(message: string, readonly needsGreen = false) { super(message); }
 }
 
-function expectedRedError(error: unknown): ExpectedRedEvidenceError {
-    return new ExpectedRedEvidenceError(`${String(error)} ${EXPECTED_RED_RECOVERY}`);
+/** The one wording of a verdict that is not yet complete; the navigator adds the exact commands. */
+export function describeExpectedRedVerdict(verdict: Exclude<ExpectedRedVerdict, { state: 'complete' }>): string {
+    if (verdict.state === 'missing') return 'Expected-RED is missing: no recorded run of the task tests failed before the fix. '
+        + EXPECTED_RED_RECOVERY;
+    if (verdict.state === 'stale') return `The RED test source changed after RED: ${verdict.changed.join(', ')}. `
+        + `Record a fresh RED for the current test bytes with the same command and --expect-failure. ${EXPECTED_RED_RECOVERY}`;
+    return 'GREEN is missing for the recorded RED: after the fix, run the same command (same --command and --command-source) '
+        + 'without --expect-failure while the RED test sources keep their bytes.';
 }
 
-/** Diagnostics only: the existing projection still authenticates and selects every retained execution. */
-export function readRetainedExpectedRedRejection(options: ExpectedRedEvidenceOptions): string | null {
-    if (!taskRequiresExpectedRed(options.repoRoot, options.taskId)) return null;
-    let snapshot: ReturnType<typeof readValidationEventSnapshot>;
-    try { snapshot = readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection); }
-    catch { return null; } // Startup/timeline failures retain their own blocking routes; no retained RED is proven here.
+function rethrowCurrentAuthorityRejection(options: ExpectedRedEvidenceOptions, error: unknown): void {
+    if (error instanceof ProjectValidationAuthorityError) throw error;
+    let preflight: unknown;
     try {
-        const history = snapshot.events.filter(event => (countNextStepWork('visit:expected_red_event'), event.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED'));
-        if (!history.length || projectExpectedRedExecutions(options, false)) return null;
-        const entry = snapshot.events.map(event => (countNextStepWork('visit:expected_red_event'), event.event_type)).lastIndexOf('TASK_MODE_ENTERED');
-        const predatesEntry = history.every(event => (countNextStepWork('visit:expected_red_event'), snapshot.events.indexOf(event) < entry));
-        return expectedRedError(`Retained expected-RED ${predatesEntry ? 'predates task re-entry' : 'is unavailable for the current selected sources'}: ${snapshot.changed_files.join(', ')}.`).message;
-    } catch (error) { return expectedRedError(error).message; }
+        const relative = path.relative(options.repoRoot, path.resolve(options.repoRoot, options.preflightPath));
+        const file = readValidationFile(options.repoRoot, relative.split(path.sep).join('/'));
+        if (file.identity.sha256 !== options.preflightSha256) return;
+        preflight = JSON.parse(file.bytes.toString('utf8'));
+    }
+    catch { return; } // An unreadable preflight keeps the original rejection below.
+    if (!isPlainRecord(preflight) || preflight.task_id !== options.taskId) return;
+    try { currentProjectValidationAuthority(options.repoRoot, preflight); }
+    catch (authority) { if (authority instanceof ProjectValidationAuthorityError) throw authority; }
 }
 
+/** RED and GREEN obligations for the ordinary test review: the native verdict plus admitted recipe RED, if declared. */
 export function readExpectedRedReviewObligations(options: ExpectedRedEvidenceOptions,
     currentObligations: readonly QualityValidationObligation[] = []): QualityValidationObligation[] {
-    try { return projectExpectedRedReviewObligations(options, currentObligations); }
-    catch (error) {
-        const retainedRejection = readRetainedExpectedRedRejection(options);
-        if (retainedRejection) throw new ExpectedRedEvidenceError(retainedRejection);
-        const recipeRejection = readRetainedRecipeExpectedRedRejection(options);
-        if (recipeRejection) throw expectedRedError(recipeRejection);
-        if (error instanceof NativeCaseExecutionUnavailableError || /GREEN|successful execution/iu.test(String(error)))
-            throw new ExpectedRedEvidenceError(`${String(error)} Run and record current passing focused tests for the unchanged selected cases, then retry review.`, true);
-        throw expectedRedError(error);
+    let recipe: QualityValidationObligation[];
+    let verdict: ExpectedRedVerdict;
+    try {
+        recipe = readRecipeExpectedRedObligations(options, currentObligations);
+        verdict = readExpectedRedVerdict(options);
+    } catch (error) {
+        // Garda's typed authority rejection keeps its type: callers route it as such, never as a missing or stale RED.
+        rethrowCurrentAuthorityRejection(options, error);
+        const rejection = readRetainedRecipeExpectedRedRejection(options);
+        if (!rejection && /GREEN/u.test(String(error))) throw new ExpectedRedEvidenceError(String(error), true);
+        throw new ExpectedRedEvidenceError(`${rejection ?? String(error)} ${EXPECTED_RED_RECOVERY}`);
     }
+    if (verdict.state === 'complete') return [...verdict.obligations, ...recipe];
+    if (verdict.state === 'missing' && recipe.length) return recipe;
+    // A retained recipe RED that no longer applies is reported as itself. One that cannot be read is no evidence of a
+    // stale RED, so it carries no recovery advice.
+    const recipeRejection = verdict.state === 'missing' ? readRetainedRecipeExpectedRedRejection(options) : null;
+    const error = new ExpectedRedEvidenceError(recipeRejection
+        ? recipeRejection + (recipeRejection.startsWith(RECIPE_RED_INSPECTION_FAILURE) ? '' : ` ${EXPECTED_RED_RECOVERY}`)
+        : describeExpectedRedVerdict(verdict), verdict.state === 'needs-green');
+    rethrowCurrentAuthorityRejection(options, error);
+    throw error;
 }
 
-export function currentExpectedRedExecutionEvidence(repoRoot: string, taskId: string): ExpectedRedExecutionEvidence | null {
-    if (!hasTestFirstExpectedRedDeclaration(readTaskQueueEntries(repoRoot).get(taskId))) return null;
-    try {
-        const snapshot = readValidationEventSnapshot(repoRoot, taskId);
-        return readExpectedRedExecutionEvidence({ repoRoot, taskId, preflightPath: snapshot.preflight_path,
-            preflightSha256: snapshot.preflight_sha256 });
-    } catch { return null; }
+/**
+ * RED recorded before implementation, for a prepared coherent recovery: the RED bindings of the one verdict plus admitted
+ * recipe RED. Null when no RED is recorded or a RED test changed; GREEN and semantic review remain separate proofs.
+ */
+export function readExpectedRedPreparation(options: ExpectedRedEvidenceOptions): { obligations: QualityValidationObligation[] } | null {
+    if (!taskRequiresExpectedRed(options.repoRoot, options.taskId)) return null;
+    const verdict = readExpectedRedVerdict(options);
+    const red = verdict.state === 'needs-green' || verdict.state === 'complete'
+        ? verdict.obligations.filter(item => item.case_execution?.expected_failure) : [];
+    const obligations = [...red, ...readRecipeExpectedRedPreparation(options)];
+    return obligations.length ? { obligations } : null;
+}
+
+/** Authenticated invocation hint only; old execution and assertion semantics remain rejected. */
+export interface FocusedCommandHint {
+    command: string;
+    cases: Array<{ source: string; case_id: string; selector: string }>;
+    reports: ValidationReportFile[];
+}
+export function readFocusedCommandHints(repoRoot: string, taskId: string,
+    options: { sources?: readonly string[]; cases?: readonly { source: string; case_id: string }[];
+        expectedFailureOnly?: boolean } = {}): FocusedCommandHint[] | null {
+    const status = readTaskQueueStatusToken(readTaskQueueEntries(repoRoot).get(taskId)?.status ?? null);
+    if (status !== 'IN_PROGRESS' && status !== 'IN_REVIEW') return null;
+    const snapshot = readValidationEventSnapshot(repoRoot, taskId);
+    const preflight = JSON.parse(readValidationFile(repoRoot,
+        path.relative(repoRoot, snapshot.preflight_path).replace(/\\/gu, '/')).bytes.toString('utf8'));
+    const required = options.sources ?? requiredExpectedRedFiles(preflight, repoRoot).filter((file): file is string => typeof file === 'string');
+    if (!required.length) return null;
+    const cycle = snapshot.events.slice(snapshot.events.map(event => event.event_type).lastIndexOf('TASK_MODE_ENTERED') + 1);
+    const attempts = cycle.filter(event => ['INTERMEDIATE_COMMAND_STARTED', 'INTERMEDIATE_COMMAND_RUN',
+        'TEST_FIRST_EXPECTED_FAILURE_RECORDED'].includes(event.event_type));
+    if (required.some(source => latestMatchingIntermediateAttempt(attempts, source)?.event_type === 'INTERMEDIATE_COMMAND_STARTED'))
+        return null;
+    const all = options.cases ?? [];
+    const remaining = new Set(all);
+    let fallback: FocusedCommandHint | null = null;
+    const hints: FocusedCommandHint[] = [];
+    for (const event of [...snapshot.events].reverse()) {
+        const details = event.details;
+        if (!(options.expectedFailureOnly ? event.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED'
+            : ['INTERMEDIATE_COMMAND_RUN', 'TEST_FIRST_EXPECTED_FAILURE_RECORDED'].includes(event.event_type))
+            || details?.command_source !== 'targeted-test' || typeof details.command !== 'string'
+            || typeof details.artifact_path !== 'string' || typeof details.artifact_sha256 !== 'string') continue;
+        try {
+            const retained = readValidationFile(repoRoot,
+                path.relative(repoRoot, path.resolve(repoRoot, details.artifact_path)).replace(/\\/gu, '/'));
+            if (retained.identity.sha256 !== details.artifact_sha256) continue;
+            const record: unknown = JSON.parse(retained.bytes.toString('utf8'));
+            if (!isPlainRecord(record) || record.task_id !== taskId || record.command !== details.command
+                || record.command_source !== details.command_source
+                || record.execution_id !== details.execution_id || !isPlainRecord(record.selected_case_binding)
+                || !isIntermediateSelection(record.selected_case_binding.before)
+                || validationDigest(record.selected_case_binding) !== validationDigest(details.selected_case_binding)) continue;
+            assertCurrentIntermediateSelection(repoRoot, record.selected_case_binding, []);
+            const selection = record.selected_case_binding.before;
+            const start = snapshot.events.filter(item => item.event_type === 'INTERMEDIATE_COMMAND_STARTED'
+                && item.details?.execution_id === record.execution_id);
+            if (start.length !== 1 || start[0].details?.command !== details.command
+                || start[0].details?.command_source !== details.command_source || start[0].details?.artifact_path !== details.artifact_path
+                || Number(start[0].integrity?.task_sequence) >= Number(event.integrity?.task_sequence)
+                || validationDigest(start[0].details?.selected_case_selection) !== validationDigest(selection)) continue;
+            if (validationDigest(record.report_evidence ?? null) !== validationDigest(details.report_evidence ?? null)) continue;
+            const reports = parseValidationReportFiles(isPlainRecord(record.report_evidence) ? record.report_evidence.declarations : undefined);
+            const targets = getCurrentIntermediateTestTargets(repoRoot, details.command,
+                [...new Set([...snapshot.changed_files, ...required])], selection);
+            const hint = { command: details.command, cases: selection.cases, reports };
+            // A timed-out combined run must not displace the individual checks that replaced it.
+            if (record.timed_out === true || record.cancelled === true) continue;
+            if (!remaining.size) {
+                if (required.every(source => targets.includes(source))) return [hint];
+                continue;
+            }
+            // Replaying a filter that leaves a requested case out would only repeat the gap.
+            const selects = (claim: { source: string; case_id: string }) => targets.includes(claim.source)
+                && selectionMatchesCase(selection, claim.source, claim.case_id)
+                && !omitsNamedCase(selection, details.command, claim.source, claim.case_id, all);
+            if (!fallback && all.length && all.every(selects)
+                && (!selection.cases.length || selection.cases.every(i => all.some(c => c.source === i.source && c.case_id === i.case_id))))
+                fallback = hint;
+            const covered = [...remaining].filter(selects);
+            if (!covered.length) continue;
+            if (selection.cases.length && selection.cases.some(item => !covered.some(claim =>
+                claim.source === item.source && claim.case_id === item.case_id))) continue;
+            if (!selection.cases.length && (hints.length || covered.length !== remaining.size)) continue;
+            hints.push(hint);
+            for (const claim of covered) remaining.delete(claim);
+            if (!remaining.size) return hints.reverse();
+        } catch {
+            // Unavailable historical metadata supplies no hint and never grants execution readiness.
+        }
+    }
+    return fallback ? [fallback] : null;
 }

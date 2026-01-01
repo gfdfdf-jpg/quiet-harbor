@@ -7,7 +7,8 @@ import {
     buildRefreshAgentInitState,
     doesAgentInitStateMatchAnswers,
     readAgentInitStateSafe,
-    writeAgentInitState
+    writeAgentInitState,
+    type AgentInitState
 } from '../runtime/agent-init-state';
 import { getCanonicalEntrypointFile, convertActiveAgentEntrypointFilesToString } from './common';
 import { GARDA_OWNED_RULE_FILES, MIXED_RULE_FILES, refreshMixedRule } from './rule-refresh';
@@ -19,7 +20,8 @@ import { writeProtectedControlPlaneManifest } from '../gates/shared/helpers';
 import { getExpectedBundleInvariantPaths, validateBundleInvariants } from '../validators/workspace-layout';
 import { resolveBundleName } from '../core/constants';
 import { cleanupStaleTaskEventLocks } from '../gate-runtime/task-events';
-import { withLifecycleOperationLock } from '../lifecycle/common';
+import { syncAssistantDefaults } from '../lifecycle/agent-init/assistant-defaults';
+import { validateTargetRoot, withLifecycleOperationLock } from '../lifecycle/common';
 import {
     seedProjectMemoryFromTemplate,
     validateSeededProjectMemory,
@@ -70,7 +72,150 @@ function asObjectRecord(value: unknown): Record<string, unknown> | null {
         : null;
 }
 
-export function runReinit(options: ReinitOptions) {
+function readOptionalJsonObject(filePath: string): Record<string, unknown> | null {
+    if (!pathExists(filePath)) return null;
+    try {
+        return asObjectRecord(readJsonFile(filePath));
+    } catch {
+        return null;
+    }
+}
+
+function refreshManagedRules(
+    targetRoot: string, bundleRoot: string, sourceRoot: string, language: string, brevity: string
+): { ruleRefresh: RuleRefreshEntry[]; coreRuleUpdated: boolean } {
+    const refreshId = newRuleRefreshId();
+    const ruleRefresh: RuleRefreshEntry[] = [];
+    let coreRuleUpdated = false;
+    for (const ruleFile of [...GARDA_OWNED_RULE_FILES, ...MIXED_RULE_FILES]) {
+        const templatePath = path.join(sourceRoot, 'docs/agent-rules', ruleFile);
+        const livePath = path.join(bundleRoot, 'live/docs/agent-rules', ruleFile);
+        const template = fs.readFileSync(templatePath, 'utf8');
+        const existing = pathExists(livePath) ? fs.readFileSync(livePath, 'utf8') : null;
+        const refreshed = existing !== null && MIXED_RULE_FILES.includes(ruleFile)
+            ? refreshMixedRule(fs.readFileSync(livePath), template, ruleFile) : { content: template, warning: null };
+        const content = applyAssistantDefaults(refreshed.content, ruleFile, language, brevity);
+        const entry = writeRefreshedRule({ targetRoot, bundleRoot, livePath, ruleFile,
+            content, refreshId, dryRun: false, warning: refreshed.warning });
+        if ('notice' in refreshed && typeof refreshed.notice === 'string') entry.warning = refreshed.notice;
+        ruleRefresh.push(entry);
+        if (ruleFile === '00-core.md') coreRuleUpdated = existing !== content;
+    }
+    writeRuleRefreshReport(targetRoot, bundleRoot, refreshId, ruleRefresh);
+    return { ruleRefresh, coreRuleUpdated };
+}
+
+function refreshProjectMemory(bundleRoot: string, sourceRoot: string) {
+    const liveRoot = path.join(bundleRoot, 'live');
+    const timestampIso = new Date().toISOString();
+    const seed = seedProjectMemoryFromTemplate({
+        templateRoot: sourceRoot,
+        liveRoot
+    });
+    const summaryPath = path.join(liveRoot, 'docs', 'agent-rules', '15-project-memory.md');
+    ensureDirectory(path.dirname(summaryPath));
+    fs.writeFileSync(
+        summaryPath,
+        generateProjectMemorySummary(seed.projectMemoryDir, timestampIso),
+        'utf8'
+    );
+    const validation = validateSeededProjectMemory(seed, { mode: 'check' });
+    const bootstrapReport = writeProjectMemoryBootstrapReport({
+        bundleRoot,
+        timestampIso,
+        seedResult: seed,
+        validation,
+        summaryPath
+    });
+    return { seed, validation, bootstrapReport };
+}
+
+function describeProjectMemoryChanges(
+    seed: Pick<ReturnType<typeof seedProjectMemoryFromTemplate>, 'copiedFiles' | 'templateUpdateNotices'>
+): ReinitChange[] {
+    return [
+        ...seed.copiedFiles.map((fileName) => ({
+            key: `ProjectMemory.${fileName}`,
+            action: 'seeded_missing',
+            value: fileName,
+            source: 'template_project_memory',
+            note: 'Missing project-memory seed file added without overwriting existing files.'
+        })),
+        ...seed.templateUpdateNotices.map((notice) => ({
+            key: `ProjectMemory.${notice.fileName}`,
+            action: 'preserved_user_owned',
+            value: notice.livePath,
+            source: 'template_project_memory',
+            note: notice.action
+        }))
+    ];
+}
+
+function readDeployedBundleVersion(bundleRoot: string): string {
+    const bundleVersionPath = path.join(bundleRoot, 'VERSION');
+    if (!pathExists(bundleVersionPath)) {
+        throw new Error(`Bundle version file not found: ${bundleVersionPath}`);
+    }
+    return readTextFile(bundleVersionPath).trim();
+}
+
+/** Recollects the init answers, checks them and saves them before anything else is refreshed. */
+function refreshInitAnswers(
+    targetRoot: string, bundleRoot: string, resolvedInitPath: string, overrides: Record<string, unknown>
+) {
+    const changes: ReinitChange[] = [];
+    const initAnswers = recollectInitAnswers({
+        existingAnswers: readOptionalJsonObject(resolvedInitPath),
+        liveVersion: readOptionalJsonObject(path.join(bundleRoot, 'live', 'version.json')),
+        tokenEconomyConfig: readOptionalJsonObject(path.join(bundleRoot, 'live', 'config', 'token-economy.json')),
+        overrides,
+        changes
+    });
+    const answers = validateInitAnswers(initAnswers);
+    const activeAgentFiles = answers.ActiveAgentFiles || [];
+    const serializedAnswers = serializeInitAnswers({
+        ...initAnswers,
+        ActiveAgentFiles: activeAgentFiles
+    });
+
+    if (answers.EnforceNoAutoCommit) {
+        const gitDir = path.join(targetRoot, '.git');
+        if (!pathExists(gitDir)) {
+            throw new Error(
+                `EnforceNoAutoCommit=true but .git directory is missing at '${gitDir}'. Initialize git or rerun reinit with EnforceNoAutoCommit=false.`
+            );
+        }
+    }
+
+    ensureDirectory(path.dirname(resolvedInitPath));
+    writeJsonFile(resolvedInitPath, serializedAnswers);
+    return { answers: { ...answers, ActiveAgentFiles: activeAgentFiles }, changes };
+}
+
+function refreshAgentInitState(
+    normalizedTarget: string,
+    previousState: AgentInitState | null,
+    answers: { AssistantLanguage: string; SourceOfTruth: string; ActiveAgentFiles: string[] },
+    orchestratorVersion: string
+): void {
+    const preserveExistingCheckpoints = doesAgentInitStateMatchAnswers(previousState, answers);
+    const state = buildRefreshAgentInitState({
+        previousState,
+        preserveExistingCheckpoints,
+        assistantLanguage: answers.AssistantLanguage,
+        sourceOfTruth: answers.SourceOfTruth,
+        orchestratorVersion,
+        activeAgentFiles: answers.ActiveAgentFiles
+    });
+    if (preserveExistingCheckpoints && previousState) {
+        state.AssistantLanguageConfirmed = previousState.AssistantLanguageConfirmed;
+    }
+    writeAgentInitState(normalizedTarget, state);
+}
+
+function reinitWhileLocked(
+    options: ReinitOptions, sourceRoot: string, normalizedTarget: string, expectedInvariantPaths: string[]
+) {
     const {
         targetRoot,
         bundleRoot,
@@ -79,234 +224,99 @@ export function runReinit(options: ReinitOptions) {
         skipVerify = false,
         skipManifestValidation = false
     } = options;
+    const resolvedInitPath = path.isAbsolute(initAnswersPath)
+        ? initAnswersPath
+        : path.resolve(targetRoot, initAnswersPath);
 
+    const bundleVersion = readDeployedBundleVersion(bundleRoot);
+    const previousAgentInitState = readAgentInitStateSafe(normalizedTarget).state;
+
+    const { answers, changes } = refreshInitAnswers(targetRoot, bundleRoot, resolvedInitPath, overrides);
+    const { ruleRefresh, coreRuleUpdated } = refreshManagedRules(
+        normalizedTarget, bundleRoot, sourceRoot, answers.AssistantLanguage, answers.AssistantBrevity);
+    syncAssistantDefaults(bundleRoot, answers.AssistantLanguage, answers.AssistantBrevity);
+    const tokenEconomyUpdated = updateTokenEconomyConfig(bundleRoot, sourceRoot, answers.TokenEconomyEnabled);
+
+    runInstall({
+        targetRoot,
+        bundleRoot,
+        preserveExisting: true,
+        alignExisting: true,
+        runInit: false,
+        answerDependentOnly: true,
+        skipBackups: true,
+        assistantLanguage: answers.AssistantLanguage,
+        assistantBrevity: answers.AssistantBrevity,
+        sourceOfTruth: answers.SourceOfTruth,
+        initAnswersPath: resolvedInitPath
+    });
+
+    const projectMemory = refreshProjectMemory(bundleRoot, sourceRoot);
+    refreshAgentInitState(normalizedTarget, previousAgentInitState, answers, bundleVersion);
+
+    // Best-effort stale task-event lock cleanup so reinit recovers provider state without reinstall.
+    try {
+        cleanupStaleTaskEventLocks(path.join(normalizedTarget, resolveBundleName()), { dryRun: false });
+    } catch {
+        // Ignore lock cleanup failures here; reinit still updates the workspace state and bundle surface.
+    }
+
+    const invariantResult = validateBundleInvariants(path.join(normalizedTarget, resolveBundleName()), expectedInvariantPaths);
+    if (!invariantResult.isValid) {
+        throw new Error(`Bundle invariant violation after reinit: ${invariantResult.violations.join('; ')}`);
+    }
+    writeProtectedControlPlaneManifest(normalizedTarget);
+
+    return {
+        targetRoot: normalizedTarget,
+        initAnswersPath: resolvedInitPath,
+        interactivePrompting: false,
+        changes: [...changes, ...describeProjectMemoryChanges(projectMemory.seed)],
+        assistantLanguage: answers.AssistantLanguage,
+        assistantBrevity: answers.AssistantBrevity,
+        sourceOfTruth: answers.SourceOfTruth,
+        canonicalEntrypoint: getCanonicalEntrypointFile(answers.SourceOfTruth),
+        activeAgentFiles: convertActiveAgentEntrypointFilesToString(answers.ActiveAgentFiles) || 'n/a',
+        enforceNoAutoCommit: answers.EnforceNoAutoCommit,
+        claudeOrchestratorFullAccess: answers.ClaudeOrchestratorFullAccess,
+        tokenEconomyEnabled: answers.TokenEconomyEnabled,
+        providerMinimalism: answers.ProviderMinimalism,
+        coreRuleUpdated,
+        ruleRefresh,
+        tokenEconomyConfigUpdated: tokenEconomyUpdated.updated,
+        tokenEconomyConfigPath: tokenEconomyUpdated.path,
+        projectMemoryBootstrapReportPath: projectMemory.bootstrapReport.path,
+        projectMemoryBootstrapReport: projectMemory.bootstrapReport.report,
+        projectMemoryValidation: projectMemory.validation,
+        verifyStatus: skipVerify ? 'SKIPPED' : 'NOT_RUN',
+        manifestValidationStatus: skipManifestValidation ? 'SKIPPED' : 'NOT_RUN'
+    };
+}
+
+export function runReinit(options: ReinitOptions) {
+    const { targetRoot, bundleRoot } = options;
     const sourceRoot = path.join(bundleRoot, 'template');
     const expectedInvariantPaths = getExpectedBundleInvariantPaths(bundleRoot);
     if (!pathExists(sourceRoot)) {
         throw new Error(`Template directory not found: ${sourceRoot}`);
     }
+    const normalizedTarget = validateTargetRoot(targetRoot, bundleRoot);
 
-    const normalizedTarget = path.resolve(targetRoot);
-    const normalizedBundle = path.resolve(bundleRoot);
-    if (normalizedTarget.toLowerCase() === normalizedBundle.toLowerCase()) {
-        throw new Error(
-            `TargetRoot points to orchestrator bundle directory '${bundleRoot}'. Use the project root parent directory instead.`
-        );
+    return withLifecycleOperationLock(normalizedTarget, 'reinit', () => (
+        reinitWhileLocked(options, sourceRoot, normalizedTarget, expectedInvariantPaths)
+    ));
+}
+
+/** The first non-empty value that the live files hold for an answer. */
+function inferInitAnswer(
+    inferFrom: InitAnswerInference[],
+    sources: Record<InitAnswerInference['source'], Record<string, unknown> | null | undefined>
+): { value: string; inference: InitAnswerInference } | null {
+    for (const inference of inferFrom) {
+        const value = getOptionalValue(sources[inference.source], inference.property);
+        if (value) return { value, inference };
     }
-
-    return withLifecycleOperationLock(normalizedTarget, 'reinit', () => {
-        const resolvedInitPath = path.isAbsolute(initAnswersPath)
-            ? initAnswersPath
-            : path.resolve(targetRoot, initAnswersPath);
-
-        // Read bundle version from the deployed runtime.
-        const bundleVersionPath = path.join(bundleRoot, 'VERSION');
-        if (!pathExists(bundleVersionPath)) {
-            throw new Error(`Bundle version file not found: ${bundleVersionPath}`);
-        }
-        const bundleVersion = readTextFile(bundleVersionPath).trim();
-
-        const previousAgentInitStateResult = readAgentInitStateSafe(normalizedTarget);
-        const previousAgentInitState = previousAgentInitStateResult.state;
-
-        let existingAnswers: Record<string, unknown> | null = null;
-        if (pathExists(resolvedInitPath)) {
-            try {
-                existingAnswers = asObjectRecord(readJsonFile(resolvedInitPath));
-            } catch {
-                existingAnswers = null;
-            }
-        }
-
-        const liveVersionPath = path.join(bundleRoot, 'live', 'version.json');
-        let existingLiveVersion: Record<string, unknown> | null = null;
-        if (pathExists(liveVersionPath)) {
-            try {
-                existingLiveVersion = asObjectRecord(readJsonFile(liveVersionPath));
-            } catch {
-                existingLiveVersion = null;
-            }
-        }
-
-        const tokenEconomyConfigPath = path.join(bundleRoot, 'live', 'config', 'token-economy.json');
-        let existingTokenEconomyConfig: Record<string, unknown> | null = null;
-        if (pathExists(tokenEconomyConfigPath)) {
-            try {
-                existingTokenEconomyConfig = asObjectRecord(readJsonFile(tokenEconomyConfigPath));
-            } catch {
-                existingTokenEconomyConfig = null;
-            }
-        }
-
-        const changes: ReinitChange[] = [];
-        const initAnswers = recollectInitAnswers({
-            existingAnswers,
-            liveVersion: existingLiveVersion,
-            tokenEconomyConfig: existingTokenEconomyConfig,
-            overrides,
-            changes
-        });
-
-        const validated = validateInitAnswers(initAnswers);
-        const resolvedLanguage = validated.AssistantLanguage;
-        const resolvedBrevity = validated.AssistantBrevity;
-        const resolvedSourceOfTruth = validated.SourceOfTruth;
-        const resolvedEnforceNoAutoCommit = validated.EnforceNoAutoCommit;
-        const resolvedClaudeOrchestratorFullAccess = validated.ClaudeOrchestratorFullAccess;
-        const resolvedTokenEconomyEnabled = validated.TokenEconomyEnabled;
-        const resolvedProviderMinimalism = validated.ProviderMinimalism;
-        const resolvedActiveFiles = validated.ActiveAgentFiles || [];
-        const resolvedActiveAgentFilesStr = convertActiveAgentEntrypointFilesToString(resolvedActiveFiles);
-
-        const serializedAnswers = serializeInitAnswers({
-            ...initAnswers,
-            ActiveAgentFiles: resolvedActiveFiles
-        });
-
-        if (resolvedEnforceNoAutoCommit) {
-            const gitDir = path.join(targetRoot, '.git');
-            if (!pathExists(gitDir)) {
-                throw new Error(
-                    `EnforceNoAutoCommit=true but .git directory is missing at '${gitDir}'. Initialize git or rerun reinit with EnforceNoAutoCommit=false.`
-                );
-            }
-        }
-
-        ensureDirectory(path.dirname(resolvedInitPath));
-        writeJsonFile(resolvedInitPath, serializedAnswers);
-
-        const refreshId = newRuleRefreshId();
-        const ruleRefresh: RuleRefreshEntry[] = [];
-        let coreRuleUpdated = false;
-        for (const ruleFile of [...GARDA_OWNED_RULE_FILES, ...MIXED_RULE_FILES]) {
-            const templatePath = path.join(sourceRoot, 'docs/agent-rules', ruleFile);
-            const livePath = path.join(bundleRoot, 'live/docs/agent-rules', ruleFile);
-            const template = fs.readFileSync(templatePath, 'utf8');
-            const existing = pathExists(livePath) ? fs.readFileSync(livePath, 'utf8') : null;
-            const refreshed = existing !== null && MIXED_RULE_FILES.includes(ruleFile)
-                ? refreshMixedRule(fs.readFileSync(livePath), template, ruleFile) : { content: template, warning: null };
-            const content = applyAssistantDefaults(refreshed.content, ruleFile, resolvedLanguage, resolvedBrevity);
-            const entry = writeRefreshedRule({ targetRoot: normalizedTarget, bundleRoot, livePath, ruleFile,
-                content, refreshId, dryRun: false, warning: refreshed.warning });
-            ruleRefresh.push(entry);
-            if (ruleFile === '00-core.md') coreRuleUpdated = existing !== content;
-        }
-        writeRuleRefreshReport(normalizedTarget, bundleRoot, refreshId, ruleRefresh);
-
-        const tokenEconomyUpdated = updateTokenEconomyConfig(bundleRoot, sourceRoot, resolvedTokenEconomyEnabled);
-
-        runInstall({
-            targetRoot,
-            bundleRoot,
-            preserveExisting: true,
-            alignExisting: true,
-            runInit: false,
-            answerDependentOnly: true,
-            skipBackups: true,
-            assistantLanguage: resolvedLanguage,
-            assistantBrevity: resolvedBrevity,
-            sourceOfTruth: resolvedSourceOfTruth,
-            initAnswersPath: resolvedInitPath
-        });
-
-        const liveRoot = path.join(bundleRoot, 'live');
-        const liveRuleRoot = path.join(liveRoot, 'docs', 'agent-rules');
-        const timestampIso = new Date().toISOString();
-        const projectMemorySeed = seedProjectMemoryFromTemplate({
-            templateRoot: sourceRoot,
-            liveRoot
-        });
-        const projectMemorySummaryPath = path.join(liveRuleRoot, '15-project-memory.md');
-        ensureDirectory(path.dirname(projectMemorySummaryPath));
-        fs.writeFileSync(
-            projectMemorySummaryPath,
-            generateProjectMemorySummary(projectMemorySeed.projectMemoryDir, timestampIso),
-            'utf8'
-        );
-        const projectMemoryValidation = validateSeededProjectMemory(projectMemorySeed, { mode: 'check' });
-        const projectMemoryBootstrapReport = writeProjectMemoryBootstrapReport({
-            bundleRoot,
-            timestampIso,
-            seedResult: projectMemorySeed,
-            validation: projectMemoryValidation,
-            summaryPath: projectMemorySummaryPath
-        });
-
-        for (const fileName of projectMemorySeed.copiedFiles) {
-            changes.push({
-                key: `ProjectMemory.${fileName}`,
-                action: 'seeded_missing',
-                value: fileName,
-                source: 'template_project_memory',
-                note: 'Missing project-memory seed file added without overwriting existing files.'
-            });
-        }
-        for (const notice of projectMemorySeed.templateUpdateNotices) {
-            changes.push({
-                key: `ProjectMemory.${notice.fileName}`,
-                action: 'preserved_user_owned',
-                value: notice.livePath,
-                source: 'template_project_memory',
-                note: notice.action
-            });
-        }
-
-        const preserveExistingCheckpoints = doesAgentInitStateMatchAnswers(previousAgentInitState, {
-            AssistantLanguage: resolvedLanguage,
-            SourceOfTruth: resolvedSourceOfTruth,
-            ActiveAgentFiles: resolvedActiveFiles
-        });
-        writeAgentInitState(normalizedTarget, buildRefreshAgentInitState({
-            previousState: previousAgentInitState,
-            preserveExistingCheckpoints,
-            assistantLanguage: resolvedLanguage,
-            sourceOfTruth: resolvedSourceOfTruth,
-            orchestratorVersion: bundleVersion,
-            activeAgentFiles: resolvedActiveFiles,
-            autoConfirmPrompts: true,
-            autoAcceptRules: true
-        }));
-
-        // Best-effort stale task-event lock cleanup so reinit recovers provider state without reinstall.
-        try {
-            cleanupStaleTaskEventLocks(path.join(normalizedTarget, resolveBundleName()), { dryRun: false });
-        } catch {
-            // Ignore lock cleanup failures here; reinit still updates the workspace state and bundle surface.
-        }
-
-        const canonicalEntrypoint = getCanonicalEntrypointFile(resolvedSourceOfTruth);
-
-        const invariantResult = validateBundleInvariants(path.join(normalizedTarget, resolveBundleName()), expectedInvariantPaths);
-        if (!invariantResult.isValid) {
-            throw new Error(`Bundle invariant violation after reinit: ${invariantResult.violations.join('; ')}`);
-        }
-        writeProtectedControlPlaneManifest(normalizedTarget);
-
-        return {
-            targetRoot: normalizedTarget,
-            initAnswersPath: resolvedInitPath,
-            interactivePrompting: false,
-            changes,
-            assistantLanguage: resolvedLanguage,
-            assistantBrevity: resolvedBrevity,
-            sourceOfTruth: resolvedSourceOfTruth,
-            canonicalEntrypoint,
-            activeAgentFiles: resolvedActiveAgentFilesStr || 'n/a',
-            enforceNoAutoCommit: resolvedEnforceNoAutoCommit,
-            claudeOrchestratorFullAccess: resolvedClaudeOrchestratorFullAccess,
-            tokenEconomyEnabled: resolvedTokenEconomyEnabled,
-            providerMinimalism: resolvedProviderMinimalism,
-            coreRuleUpdated,
-            ruleRefresh,
-            tokenEconomyConfigUpdated: tokenEconomyUpdated.updated,
-            tokenEconomyConfigPath: tokenEconomyUpdated.path,
-            projectMemoryBootstrapReportPath: projectMemoryBootstrapReport.path,
-            projectMemoryBootstrapReport: projectMemoryBootstrapReport.report,
-            projectMemoryValidation,
-            verifyStatus: skipVerify ? 'SKIPPED' : 'NOT_RUN',
-            manifestValidationStatus: skipManifestValidation ? 'SKIPPED' : 'NOT_RUN'
-        };
-    });
+    return null;
 }
 
 export function recollectInitAnswers(opts: RecollectInitAnswersOptions): RecollectedInitAnswers {
@@ -331,20 +341,14 @@ export function recollectInitAnswers(opts: RecollectInitAnswersOptions): Recolle
             continue;
         }
 
-        if (def.inferFrom) {
-            for (const inference of def.inferFrom) {
-                const source = inference.source === 'version.json' ? liveVersion
-                    : inference.source === 'token-economy.json' ? tokenEconomyConfig : null;
-                if (source) {
-                    const val = getOptionalValue(source, inference.property);
-                    if (val) {
-                        result[key] = String(val);
-                        changes.push({ key, action: 'inferred', value: result[key], source: inference.source, note: `from ${inference.property}` });
-                        break;
-                    }
-                }
-            }
-            if (result[key] !== undefined) continue;
+        const inferred = def.inferFrom && inferInitAnswer(def.inferFrom, {
+            'version.json': liveVersion,
+            'token-economy.json': tokenEconomyConfig
+        });
+        if (inferred) {
+            result[key] = inferred.value;
+            changes.push({ key, action: 'inferred', value: result[key], source: inferred.inference.source, note: `from ${inferred.inference.property}` });
+            continue;
         }
 
         result[key] = def.defaultValue;
@@ -426,38 +430,6 @@ export function getOptionalValue(obj: Record<string, unknown> | null | undefined
     return null;
 }
 
-export function updateCoreRuleFile(bundleRoot: string, sourceRoot: string, language: string, brevity: string): boolean {
-    const livePath = path.join(bundleRoot, 'live/docs/agent-rules/00-core.md');
-    const templatePath = path.join(sourceRoot, 'docs/agent-rules/00-core.md');
-
-    const sourcePath = pathExists(templatePath) ? templatePath : null;
-    if (!sourcePath) {
-        throw new Error(`Core rule source not found. Checked: ${livePath} and ${templatePath}`);
-    }
-
-    const content = readTextFile(sourcePath);
-    if (!content || !content.trim()) {
-        throw new Error(`Core rule source is empty: ${sourcePath}`);
-    }
-
-    const updatedContent = applyAssistantDefaults(content, '00-core.md', language, brevity);
-
-    let existingContent = null;
-    if (pathExists(livePath)) {
-        existingContent = readTextFile(livePath);
-    }
-
-    if (existingContent === updatedContent) {
-        return false;
-    }
-
-    const refreshId = newRuleRefreshId();
-    const entry = writeRefreshedRule({ targetRoot: path.dirname(bundleRoot), bundleRoot, livePath,
-        ruleFile: '00-core.md', content: updatedContent, refreshId, dryRun: false });
-    writeRuleRefreshReport(path.dirname(bundleRoot), bundleRoot, refreshId, [entry]);
-    return true;
-}
-
 export function updateTokenEconomyConfig(
     bundleRoot: string,
     sourceRoot: string,
@@ -474,14 +446,7 @@ export function updateTokenEconomyConfig(
     if (!templateConfig) {
         throw new Error(`Token economy template config must be a JSON object: ${templatePath}`);
     }
-    let existingConfig: Record<string, unknown> | null = null;
-    if (pathExists(destPath)) {
-        try {
-            existingConfig = asObjectRecord(readJsonFile(destPath));
-        } catch {
-            existingConfig = null;
-        }
-    }
+    const existingConfig = readOptionalJsonObject(destPath);
 
     // Merge (simple for token economy)
     const merged: Record<string, unknown> = existingConfig

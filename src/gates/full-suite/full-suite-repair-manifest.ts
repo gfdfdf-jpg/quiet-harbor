@@ -1,7 +1,4 @@
 import * as childProcess from 'node:child_process';
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
-import { lstatFileIdentitySync, statFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 
 import { runWipGit as runGit, WIP_GIT_TIMEOUT_MS, WIP_GIT_MAX_BUFFER_BYTES } from '../shared/wip-git';
@@ -21,283 +18,25 @@ import {
     parseRepairChildScopeEvidence
 } from './full-suite-repair-child-scope';
 import type {
-    CapturedUntrackedFileEvidence,
     RepairWipManifest
 } from './full-suite-repair-contracts';
+import {
+    isContainedPath,
+    resolveInputPathInsideRepo
+} from './full-suite-repair-file-boundary';
 
-export function resolveInputPathInsideRepo(repoRoot: string, inputPath: string, label: string): string {
-    const rawPath = String(inputPath || '').trim();
-    if (!rawPath) {
-        throw new Error(`${label} must not be empty.`);
-    }
-    const resolved = path.isAbsolute(rawPath)
-        ? path.resolve(rawPath)
-        : path.resolve(repoRoot, rawPath);
-    const root = path.resolve(repoRoot);
-    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
-        throw new Error(`${label} escapes repo root: ${inputPath}`);
-    }
-    return resolved;
-}
-
-export function isContainedPath(rootPath: string, candidatePath: string): boolean {
-    const relativePath = path.relative(rootPath, candidatePath);
-    return relativePath === ''
-        || (!path.isAbsolute(relativePath) && relativePath !== '..' && !relativePath.startsWith(`..${path.sep}`));
-}
-
-export function validatePhysicalRepoContainment(repoRoot: string, absolutePath: string, label: string): string[] {
-    const root = path.resolve(repoRoot);
-    const target = path.resolve(absolutePath);
-    if (!isContainedPath(root, target)) {
-        return [`${label} escapes repo root: ${normalizePath(target)}`];
-    }
-    let canonicalRoot = '';
-    try {
-        canonicalRoot = fs.realpathSync.native(root);
-    } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        return [`${label} cannot resolve repository root: ${message}`];
-    }
-    const relativePath = path.relative(root, target);
-    const segments = relativePath ? relativePath.split(path.sep).filter(Boolean) : [];
-    let currentPath = root;
-    for (const segment of segments) {
-        currentPath = path.join(currentPath, segment);
-        let stat: fs.Stats;
-        try {
-            stat = lstatFileIdentitySync(currentPath);
-        } catch (error: unknown) {
-            const code = error != null && typeof error === 'object' && 'code' in error
-                ? String((error as { code?: unknown }).code || '')
-                : '';
-            if (code === 'ENOENT') {
-                break;
-            }
-            const message = error instanceof Error ? error.message : String(error);
-            return [`${label} cannot inspect path component ${normalizePath(currentPath)}: ${message}`];
-        }
-        if (stat.isSymbolicLink()) {
-            return [`${label} traverses a symbolic-link or junction component: ${normalizePath(currentPath)}`];
-        }
-        let canonicalCurrent = '';
-        try {
-            canonicalCurrent = fs.realpathSync.native(currentPath);
-        } catch (error: unknown) {
-            const message = error instanceof Error ? error.message : String(error);
-            return [`${label} cannot resolve path component ${normalizePath(currentPath)}: ${message}`];
-        }
-        if (!isContainedPath(canonicalRoot, canonicalCurrent)) {
-            return [`${label} physically escapes repo root through ${normalizePath(currentPath)}`];
-        }
-    }
-    return [];
-}
-
-export function sameFileIdentity(left: fs.Stats, right: fs.Stats): boolean {
-    return left.dev === right.dev
-        && left.ino === right.ino
-        && left.birthtimeMs === right.birthtimeMs;
-}
-
-export function sameFileSnapshot(left: fs.Stats, right: fs.Stats): boolean {
-    return sameFileIdentity(left, right)
-        && left.size === right.size
-        && left.mode === right.mode
-        && left.mtimeMs === right.mtimeMs
-        && left.ctimeMs === right.ctimeMs;
-}
-
-export function assertSingleLinkIdentity(identity: fs.Stats, label: string): void {
-    if (!identity.isFile()) {
-        throw new Error(`${label} must be a regular file.`);
-    }
-    if (identity.nlink !== 1) {
-        throw new Error(`${label} must not have additional hard links.`);
-    }
-}
-
-export function restoreContainedUntrackedFile(params: {
-    repoRoot: string;
-    entry: CapturedUntrackedFileEvidence;
-}): void {
-    const artifactPath = resolveInputPathInsideRepo(
-        params.repoRoot,
-        params.entry.artifact_path,
-        `untracked artifact ${params.entry.path}`
-    );
-    const artifactContainment = validatePhysicalRepoContainment(
-        params.repoRoot,
-        artifactPath,
-        `untracked artifact ${params.entry.path}`
-    );
-    if (artifactContainment.length > 0) {
-        throw new Error(artifactContainment.join(' '));
-    }
-    const artifactIdentityBeforeRead = statFileIdentitySync(artifactPath);
-    assertSingleLinkIdentity(artifactIdentityBeforeRead, `untracked artifact ${params.entry.path}`);
-    const artifactMode = artifactIdentityBeforeRead.mode & 0o777;
-    if (artifactMode !== params.entry.mode) {
-        throw new Error(
-            `untracked artifact ${params.entry.path} mode mismatch: expected=${params.entry.mode.toString(8)}; actual=${artifactMode.toString(8)}`
-        );
-    }
-    const artifactBytes = fs.readFileSync(artifactPath);
-    const artifactIdentityAfterRead = statFileIdentitySync(artifactPath);
-    if (!sameFileIdentity(artifactIdentityBeforeRead, artifactIdentityAfterRead)) {
-        throw new Error(`untracked artifact identity changed while reading: ${params.entry.path}`);
-    }
-    assertSingleLinkIdentity(artifactIdentityAfterRead, `untracked artifact ${params.entry.path}`);
-    if ((artifactIdentityAfterRead.mode & 0o777) !== params.entry.mode) {
-        throw new Error(`untracked artifact mode changed while reading: ${params.entry.path}`);
-    }
-    const actualSha256 = createHash('sha256').update(artifactBytes).digest('hex');
-    if (actualSha256 !== params.entry.sha256) {
-        throw new Error(
-            `untracked artifact ${params.entry.path} sha256 mismatch: expected=${params.entry.sha256}; actual=${actualSha256}`
-        );
-    }
-    if (artifactBytes.byteLength !== params.entry.bytes) {
-        throw new Error(
-            `untracked artifact ${params.entry.path} byte count mismatch: expected=${params.entry.bytes}; actual=${artifactBytes.byteLength}`
-        );
-    }
-    restoreContainedUntrackedBytes({
-        repoRoot: params.repoRoot,
-        entry: params.entry,
-        content: artifactBytes
-    });
-}
-
-export function restoreContainedUntrackedBytes(params: {
-    repoRoot: string;
-    entry: CapturedUntrackedFileEvidence;
-    content: Buffer;
-}): void {
-    const targetPath = resolveRepoPath(params.repoRoot, params.entry.path);
-    const targetParentPath = path.dirname(targetPath);
-    let targetParentIdentity: fs.Stats;
-    try {
-        targetParentIdentity = lstatFileIdentitySync(targetParentPath);
-    } catch (error: unknown) {
-        const code = error != null && typeof error === 'object' && 'code' in error
-            ? String((error as { code?: unknown }).code || '')
-            : '';
-        if (code === 'ENOENT') {
-            throw new Error(
-                `untracked restore target parent directory must already exist: ${params.entry.path}`
-            );
-        }
-        throw error;
-    }
-    if (targetParentIdentity.isSymbolicLink() || !targetParentIdentity.isDirectory()) {
-        throw new Error(
-            `untracked restore target parent must be a physical directory: ${params.entry.path}`
-        );
-    }
-    const preOpenContainment = validatePhysicalRepoContainment(
-        params.repoRoot,
-        targetPath,
-        `untracked restore target ${params.entry.path}`
-    );
-    if (preOpenContainment.length > 0) {
-        throw new Error(preOpenContainment.join(' '));
-    }
-
-    let targetFd: number | null = null;
-    let openedIdentity: fs.Stats | null = null;
-    let contentWritten = false;
-    try {
-        const noFollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
-        targetFd = fs.openSync(
-            targetPath,
-            fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | noFollowFlag,
-            0o600
-        );
-        openedIdentity = fs.fstatSync(targetFd);
-        const postOpenContainment = validatePhysicalRepoContainment(
-            params.repoRoot,
-            targetPath,
-            `untracked restore target ${params.entry.path}`
-        );
-        if (postOpenContainment.length > 0) {
-            throw new Error(postOpenContainment.join(' '));
-        }
-        const targetParentIdentityAfterOpen = lstatFileIdentitySync(targetParentPath);
-        if (!sameFileIdentity(targetParentIdentity, targetParentIdentityAfterOpen)) {
-            throw new Error(`untracked restore target parent identity changed during creation: ${params.entry.path}`);
-        }
-        if (targetParentIdentityAfterOpen.isSymbolicLink() || !targetParentIdentityAfterOpen.isDirectory()) {
-            throw new Error(
-                `untracked restore target parent changed to a non-directory or symbolic link: ${params.entry.path}`
-            );
-        }
-        const pathIdentity = statFileIdentitySync(targetPath);
-        if (!sameFileIdentity(openedIdentity, pathIdentity)) {
-            throw new Error(`untracked restore target identity changed during creation: ${params.entry.path}`);
-        }
-        assertSingleLinkIdentity(openedIdentity, `untracked restore target ${params.entry.path}`);
-        assertSingleLinkIdentity(pathIdentity, `untracked restore target ${params.entry.path}`);
-        fs.writeFileSync(targetFd, params.content);
-        contentWritten = true;
-        fs.fchmodSync(targetFd, params.entry.mode);
-        fs.fsyncSync(targetFd);
-        const finalOpenedIdentity = fs.fstatSync(targetFd);
-        const finalPathIdentity = statFileIdentitySync(targetPath);
-        const finalContainment = validatePhysicalRepoContainment(
-            params.repoRoot,
-            targetPath,
-            `untracked restore target ${params.entry.path}`
-        );
-        if (finalContainment.length > 0) {
-            throw new Error(finalContainment.join(' '));
-        }
-        if (!sameFileIdentity(finalOpenedIdentity, finalPathIdentity)) {
-            throw new Error(`untracked restore target identity changed after write: ${params.entry.path}`);
-        }
-        assertSingleLinkIdentity(finalOpenedIdentity, `untracked restore target ${params.entry.path}`);
-        assertSingleLinkIdentity(finalPathIdentity, `untracked restore target ${params.entry.path}`);
-    } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        let cleanupViolation = '';
-        if (targetFd !== null && contentWritten) {
-            try {
-                fs.ftruncateSync(targetFd, 0);
-                fs.fsyncSync(targetFd);
-            } catch (scrubError: unknown) {
-                const scrubMessage = scrubError instanceof Error ? scrubError.message : String(scrubError);
-                cleanupViolation = `; failed to scrub rejected restore target ${params.entry.path}: ${scrubMessage}`;
-            }
-        }
-        if (targetFd !== null) {
-            try {
-                fs.closeSync(targetFd);
-            } catch (closeError: unknown) {
-                const closeMessage = closeError instanceof Error ? closeError.message : String(closeError);
-                cleanupViolation += `; failed to close rejected restore target ${params.entry.path}: ${closeMessage}`;
-            }
-            targetFd = null;
-        }
-        if (openedIdentity) {
-            try {
-                const currentIdentity = statFileIdentitySync(targetPath);
-                if (!sameFileIdentity(openedIdentity, currentIdentity)) {
-                    cleanupViolation += `; cleanup refused because target identity changed: ${params.entry.path}`;
-                } else {
-                    fs.unlinkSync(targetPath);
-                }
-            } catch (cleanupError: unknown) {
-                const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-                cleanupViolation += `; failed to clean up exclusively created target ${params.entry.path}: ${cleanupMessage}`;
-            }
-        }
-        throw new Error(`${message}${cleanupViolation}`);
-    } finally {
-        if (targetFd !== null) {
-            fs.closeSync(targetFd);
-        }
-    }
-}
+export {
+    assertSingleLinkIdentity,
+    isContainedPath,
+    resolveInputPathInsideRepo,
+    sameFileIdentity,
+    sameFileSnapshot,
+    validatePhysicalRepoContainment
+} from './full-suite-repair-file-boundary';
+export {
+    restoreContainedUntrackedBytes,
+    restoreContainedUntrackedFile
+} from './full-suite-repair-untracked-restore';
 
 export function getHeadCommit(repoRoot: string): string {
     return runGit(repoRoot, ['rev-parse', 'HEAD']).trim();
@@ -371,6 +110,13 @@ function validateManifestArtifactPath(repoRoot: string, value: unknown, label: s
     return [];
 }
 
+function isCanonicalText(value: unknown): value is string {
+    return typeof value === 'string'
+        && value.length > 0
+        && value === value.trim()
+        && !/[\u0000-\u001F\u007F]/u.test(value);
+}
+
 function isCanonicalIsoUtcTimestamp(value: unknown): value is string {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value)) {
         return false;
@@ -383,8 +129,8 @@ export function isSha256(value: unknown): value is string {
     return typeof value === 'string' && /^[0-9a-f]{64}$/iu.test(value);
 }
 
-function isGitObjectIdOrNull(value: unknown): value is string | null {
-    return value === null || (typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(value));
+function isGitObjectId(value: unknown): value is string {
+    return typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(value);
 }
 
 function sameResolvedPath(left: string, right: string): boolean {
@@ -396,11 +142,7 @@ function validateManifestCaptureOwnership(
     manifestPath: string,
     value: Record<string, unknown>
 ): string[] {
-    if (typeof value.task_id !== 'string'
-        || !value.task_id.trim()
-        || value.task_id !== value.task_id.trim()
-        || /[\u0000-\u001F\u007F]/u.test(value.task_id)
-        || !isCanonicalIsoUtcTimestamp(value.created_at_utc)) {
+    if (!isCanonicalText(value.task_id) || !isCanonicalIsoUtcTimestamp(value.created_at_utc)) {
         return [];
     }
     const violations: string[] = [];
@@ -471,18 +213,11 @@ function validateManifestCaptureOwnership(
     return violations;
 }
 
-export function parseRepairWipManifest(repoRoot: string, manifestPath: string, value: unknown): {
-    manifest: RepairWipManifest | null;
-    violations: string[];
-} {
-    if (!isPlainRecord(value) || value.kind !== 'full_suite_repair_wip') {
-        return { manifest: null, violations: ['WIP manifest is missing or invalid.'] };
-    }
+function validateManifestIdentity(value: Record<string, unknown>): string[] {
     const violations: string[] = [];
-    const schemaVersion = value.schema_version;
     if (
-        schemaVersion !== WIP_MANIFEST_SCHEMA_VERSION
-        && schemaVersion !== LEGACY_WIP_MANIFEST_SCHEMA_VERSION
+        value.schema_version !== WIP_MANIFEST_SCHEMA_VERSION
+        && value.schema_version !== LEGACY_WIP_MANIFEST_SCHEMA_VERSION
     ) {
         violations.push(
             `WIP manifest schema_version must be ${WIP_MANIFEST_SCHEMA_VERSION} `
@@ -492,38 +227,33 @@ export function parseRepairWipManifest(repoRoot: string, manifestPath: string, v
     if (value.status !== 'suspended') {
         violations.push('WIP manifest status must be suspended.');
     }
-    for (const fieldName of ['task_id'] as const) {
-        const fieldValue = value[fieldName];
-        if (typeof fieldValue !== 'string'
-            || !fieldValue.trim()
-            || fieldValue !== fieldValue.trim()
-            || /[\u0000-\u001F\u007F]/u.test(fieldValue)) {
-            violations.push(`WIP manifest ${fieldName} must be a non-empty string.`);
-        }
+    if (!isCanonicalText(value.task_id)) {
+        violations.push('WIP manifest task_id must be a non-empty string.');
     }
+    return violations;
+}
+
+function validateManifestChildren(repoRoot: string, value: Record<string, unknown>): string[] {
+    const violations: string[] = [];
     const childTaskIds = Array.isArray(value.child_task_ids)
         ? value.child_task_ids
         : [];
     if (childTaskIds.length < 1) {
         violations.push('WIP manifest child_task_ids must contain at least one repair child task id.');
     }
+    if (!childTaskIds.every(isCanonicalText)) {
+        violations.push('WIP manifest child_task_ids entries must be non-empty canonical strings.');
+    }
     const normalizedChildTaskIds = childTaskIds.map((entry) => (
         typeof entry === 'string' ? entry.trim() : ''
     ));
-    if (normalizedChildTaskIds.some((entry, index) => (
-        !entry
-        || entry !== childTaskIds[index]
-        || /[\u0000-\u001F\u007F]/u.test(entry)
-    ))) {
-        violations.push('WIP manifest child_task_ids entries must be non-empty canonical strings.');
-    }
     if (new Set(normalizedChildTaskIds).size !== normalizedChildTaskIds.length) {
         violations.push('WIP manifest child_task_ids entries must be unique.');
     }
     if (Object.prototype.hasOwnProperty.call(value, 'child_task_id')) {
         violations.push('WIP manifest child_task_id is not allowed; a repair handoff requires child_task_ids.');
     }
-    if (schemaVersion === WIP_MANIFEST_SCHEMA_VERSION) {
+    if (value.schema_version === WIP_MANIFEST_SCHEMA_VERSION) {
         const childScopes = parseRepairChildScopeEvidence(
             repoRoot,
             value.child_scopes,
@@ -536,6 +266,11 @@ export function parseRepairWipManifest(repoRoot: string, manifestPath: string, v
             `legacy WIP manifest schema_version ${LEGACY_WIP_MANIFEST_SCHEMA_VERSION} must not claim child_scopes.`
         );
     }
+    return violations;
+}
+
+function validateManifestEvidenceBindings(repoRoot: string, value: Record<string, unknown>): string[] {
+    const violations: string[] = [];
     if (!isCanonicalIsoUtcTimestamp(value.created_at_utc)) {
         violations.push('WIP manifest created_at_utc must be a canonical ISO-8601 UTC timestamp.');
     }
@@ -551,120 +286,147 @@ export function parseRepairWipManifest(repoRoot: string, manifestPath: string, v
     if (!isSha256(value.full_suite_artifact_sha256)) {
         violations.push('WIP manifest full_suite_artifact_sha256 must be a 64-character SHA-256 value.');
     }
-    if (typeof value.base_commit !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(value.base_commit)) {
+    if (!isGitObjectId(value.base_commit)) {
         violations.push('WIP manifest base_commit must be a full Git object id.');
     }
-    if (!isPlainRecord(value.patches) || !isPlainRecord(value.patches.staged) || !isPlainRecord(value.patches.unstaged)) {
-        violations.push('WIP manifest patch references are missing or invalid.');
-    } else {
-        for (const [label, patch] of [['staged', value.patches.staged], ['unstaged', value.patches.unstaged]] as const) {
-            violations.push(...validateManifestArtifactPath(repoRoot, patch.path, `WIP manifest ${label} patch path`));
-            if (typeof patch.sha256 !== 'string' || !/^[0-9a-f]{64}$/iu.test(patch.sha256)) {
-                violations.push(`WIP manifest ${label} patch sha256 is invalid.`);
-            }
-            if (typeof patch.bytes !== 'number' || !Number.isSafeInteger(patch.bytes) || patch.bytes < 0) {
-                violations.push(`WIP manifest ${label} patch bytes must be a non-negative safe integer.`);
-            }
-            if (typeof patch.empty !== 'boolean') {
-                violations.push(`WIP manifest ${label} patch empty flag must be boolean.`);
-            }
+    return violations;
+}
+
+function validateManifestPatches(repoRoot: string, patches: unknown): string[] {
+    if (!isPlainRecord(patches) || !isPlainRecord(patches.staged) || !isPlainRecord(patches.unstaged)) {
+        return ['WIP manifest patch references are missing or invalid.'];
+    }
+    const violations: string[] = [];
+    for (const [label, patch] of [['staged', patches.staged], ['unstaged', patches.unstaged]] as const) {
+        violations.push(...validateManifestArtifactPath(repoRoot, patch.path, `WIP manifest ${label} patch path`));
+        if (!isSha256(patch.sha256)) {
+            violations.push(`WIP manifest ${label} patch sha256 is invalid.`);
+        }
+        if (typeof patch.bytes !== 'number' || !Number.isSafeInteger(patch.bytes) || patch.bytes < 0) {
+            violations.push(`WIP manifest ${label} patch bytes must be a non-negative safe integer.`);
+        }
+        if (typeof patch.empty !== 'boolean') {
+            violations.push(`WIP manifest ${label} patch empty flag must be boolean.`);
         }
     }
-    if (!Array.isArray(value.tracked_files)) {
-        violations.push('WIP manifest tracked_files must be an array.');
-    } else {
-        const trackedPaths = new Set<string>();
-        value.tracked_files.forEach((entry, index) => {
-            if (!isPlainRecord(entry)) {
-                violations.push(`WIP manifest tracked_files[${index}] must be an object.`);
-                return;
-            }
-            violations.push(...validateManifestRelativePath(repoRoot, entry.path, `WIP manifest tracked_files[${index}].path`));
-            if (typeof entry.staged !== 'boolean' || typeof entry.unstaged !== 'boolean') {
-                violations.push(`WIP manifest tracked_files[${index}] staged and unstaged flags must be boolean.`);
-            } else if (!entry.staged && !entry.unstaged) {
-                violations.push(`WIP manifest tracked_files[${index}] must belong to at least one captured patch.`);
-            }
-            if (!isGitObjectIdOrNull(entry.head_sha256)) {
-                violations.push(
-                    `WIP manifest tracked_files[${index}].head_sha256 must be null or a full Git object id.`
-                );
-            }
-            if (entry.worktree_sha256 !== null && !isSha256(entry.worktree_sha256)) {
-                violations.push(
-                    `WIP manifest tracked_files[${index}].worktree_sha256 must be null or a 64-character SHA-256 value.`
-                );
-            }
-            if (entry.head_sha256 === null && entry.worktree_sha256 === null) {
-                violations.push(
-                    `WIP manifest tracked_files[${index}] cannot have both head_sha256 and worktree_sha256 set to null.`
-                );
-            }
-            if (typeof entry.path === 'string') {
-                const normalizedPath = normalizeGitPath(entry.path);
-                if (trackedPaths.has(normalizedPath)) {
-                    violations.push(`WIP manifest tracked_files contains duplicate path: ${entry.path}`);
-                }
-                trackedPaths.add(normalizedPath);
-            }
-        });
+    return violations;
+}
+
+function recordUniqueManifestPath(seenPaths: Set<string>, value: unknown, listName: string): string[] {
+    if (typeof value !== 'string') {
+        return [];
     }
-    if (!Array.isArray(value.untracked_files)) {
-        violations.push('WIP manifest untracked_files must be an array.');
-    } else {
-        const untrackedPaths = new Set<string>();
-        value.untracked_files.forEach((entry, index) => {
-            if (!isPlainRecord(entry)) {
-                violations.push(`WIP manifest untracked_files[${index}] must be an object.`);
-                return;
-            }
-            violations.push(...validateManifestRelativePath(repoRoot, entry.path, `WIP manifest untracked_files[${index}].path`));
-            violations.push(...validateManifestArtifactPath(
-                repoRoot,
-                entry.artifact_path,
-                `WIP manifest untracked_files[${index}].artifact_path`
-            ));
-            if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/iu.test(entry.sha256)) {
-                violations.push(`WIP manifest untracked_files[${index}].sha256 is invalid.`);
-            }
-            if (typeof entry.bytes !== 'number' || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0) {
-                violations.push(`WIP manifest untracked_files[${index}].bytes must be a non-negative safe integer.`);
-            }
-            if (typeof entry.mode !== 'number'
-                || !Number.isSafeInteger(entry.mode)
-                || entry.mode < 0
-                || entry.mode > 0o777) {
-                violations.push(`WIP manifest untracked_files[${index}].mode must be an integer between 0 and 0777.`);
-            }
-            if (typeof entry.path === 'string') {
-                const normalizedPath = normalizeGitPath(entry.path);
-                if (untrackedPaths.has(normalizedPath)) {
-                    violations.push(`WIP manifest untracked_files contains duplicate path: ${entry.path}`);
-                }
-                untrackedPaths.add(normalizedPath);
-            }
-        });
+    const normalizedPath = normalizeGitPath(value);
+    if (seenPaths.has(normalizedPath)) {
+        return [`WIP manifest ${listName} contains duplicate path: ${value}`];
     }
-    if (!Array.isArray(value.unrelated_untracked_files)) {
-        violations.push('WIP manifest unrelated_untracked_files must be an array of strings.');
-    } else {
-        const unrelatedPaths = new Set<string>();
-        value.unrelated_untracked_files.forEach((entry, index) => {
-            violations.push(...validateManifestRelativePath(
-                repoRoot,
-                entry,
-                `WIP manifest unrelated_untracked_files[${index}]`
-            ));
-            if (typeof entry === 'string') {
-                const normalizedPath = normalizeGitPath(entry);
-                if (unrelatedPaths.has(normalizedPath)) {
-                    violations.push(`WIP manifest unrelated_untracked_files contains duplicate path: ${entry}`);
-                }
-                unrelatedPaths.add(normalizedPath);
-            }
-        });
+    seenPaths.add(normalizedPath);
+    return [];
+}
+
+function validateManifestTrackedFiles(repoRoot: string, trackedFiles: unknown): string[] {
+    if (!Array.isArray(trackedFiles)) {
+        return ['WIP manifest tracked_files must be an array.'];
     }
-    violations.push(...validateManifestCaptureOwnership(repoRoot, manifestPath, value));
+    const violations: string[] = [];
+    const seenPaths = new Set<string>();
+    trackedFiles.forEach((entry, index) => {
+        if (!isPlainRecord(entry)) {
+            violations.push(`WIP manifest tracked_files[${index}] must be an object.`);
+            return;
+        }
+        violations.push(...validateManifestRelativePath(repoRoot, entry.path, `WIP manifest tracked_files[${index}].path`));
+        if (typeof entry.staged !== 'boolean' || typeof entry.unstaged !== 'boolean') {
+            violations.push(`WIP manifest tracked_files[${index}] staged and unstaged flags must be boolean.`);
+        } else if (!entry.staged && !entry.unstaged) {
+            violations.push(`WIP manifest tracked_files[${index}] must belong to at least one captured patch.`);
+        }
+        if (entry.head_sha256 !== null && !isGitObjectId(entry.head_sha256)) {
+            violations.push(
+                `WIP manifest tracked_files[${index}].head_sha256 must be null or a full Git object id.`
+            );
+        }
+        if (entry.worktree_sha256 !== null && !isSha256(entry.worktree_sha256)) {
+            violations.push(
+                `WIP manifest tracked_files[${index}].worktree_sha256 must be null or a 64-character SHA-256 value.`
+            );
+        }
+        if (entry.head_sha256 === null && entry.worktree_sha256 === null) {
+            violations.push(
+                `WIP manifest tracked_files[${index}] cannot have both head_sha256 and worktree_sha256 set to null.`
+            );
+        }
+        violations.push(...recordUniqueManifestPath(seenPaths, entry.path, 'tracked_files'));
+    });
+    return violations;
+}
+
+function validateManifestUntrackedFiles(repoRoot: string, untrackedFiles: unknown): string[] {
+    if (!Array.isArray(untrackedFiles)) {
+        return ['WIP manifest untracked_files must be an array.'];
+    }
+    const violations: string[] = [];
+    const seenPaths = new Set<string>();
+    untrackedFiles.forEach((entry, index) => {
+        if (!isPlainRecord(entry)) {
+            violations.push(`WIP manifest untracked_files[${index}] must be an object.`);
+            return;
+        }
+        violations.push(...validateManifestRelativePath(repoRoot, entry.path, `WIP manifest untracked_files[${index}].path`));
+        violations.push(...validateManifestArtifactPath(
+            repoRoot,
+            entry.artifact_path,
+            `WIP manifest untracked_files[${index}].artifact_path`
+        ));
+        if (!isSha256(entry.sha256)) {
+            violations.push(`WIP manifest untracked_files[${index}].sha256 is invalid.`);
+        }
+        if (typeof entry.bytes !== 'number' || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0) {
+            violations.push(`WIP manifest untracked_files[${index}].bytes must be a non-negative safe integer.`);
+        }
+        if (typeof entry.mode !== 'number'
+            || !Number.isSafeInteger(entry.mode)
+            || entry.mode < 0
+            || entry.mode > 0o777) {
+            violations.push(`WIP manifest untracked_files[${index}].mode must be an integer between 0 and 0777.`);
+        }
+        violations.push(...recordUniqueManifestPath(seenPaths, entry.path, 'untracked_files'));
+    });
+    return violations;
+}
+
+function validateManifestUnrelatedUntrackedFiles(repoRoot: string, unrelatedFiles: unknown): string[] {
+    if (!Array.isArray(unrelatedFiles)) {
+        return ['WIP manifest unrelated_untracked_files must be an array of strings.'];
+    }
+    const seenPaths = new Set<string>();
+    return unrelatedFiles.flatMap((entry, index) => [
+        ...validateManifestRelativePath(
+            repoRoot,
+            entry,
+            `WIP manifest unrelated_untracked_files[${index}]`
+        ),
+        ...recordUniqueManifestPath(seenPaths, entry, 'unrelated_untracked_files')
+    ]);
+}
+
+export function parseRepairWipManifest(repoRoot: string, manifestPath: string, value: unknown): {
+    manifest: RepairWipManifest | null;
+    violations: string[];
+} {
+    if (!isPlainRecord(value) || value.kind !== 'full_suite_repair_wip') {
+        return { manifest: null, violations: ['WIP manifest is missing or invalid.'] };
+    }
+    const violations = [
+        ...validateManifestIdentity(value),
+        ...validateManifestChildren(repoRoot, value),
+        ...validateManifestEvidenceBindings(repoRoot, value),
+        ...validateManifestPatches(repoRoot, value.patches),
+        ...validateManifestTrackedFiles(repoRoot, value.tracked_files),
+        ...validateManifestUntrackedFiles(repoRoot, value.untracked_files),
+        ...validateManifestUnrelatedUntrackedFiles(repoRoot, value.unrelated_untracked_files),
+        ...validateManifestCaptureOwnership(repoRoot, manifestPath, value)
+    ];
     return violations.length > 0
         ? { manifest: null, violations }
         : { manifest: value as unknown as RepairWipManifest, violations: [] };

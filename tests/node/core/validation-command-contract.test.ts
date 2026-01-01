@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { inspectValidationCommand, type ValidationCommandPurpose } from '../../../src/core/validation-command-contract';
+import { inspectValidationCommand, splitValidationConjunction, type ValidationCommandPurpose } from '../../../src/core/validation-command-contract';
 import { validateCompileGateCommand } from '../../../src/gates/compile/compile-gate';
 
 const purposes: ValidationCommandPurpose[] = ['compile', 'test', 'validation'];
@@ -63,9 +63,17 @@ describe('ordinary validation command projection', () => {
         assert.throws(() => validateCompileGateCommand('proof-driver build', 'compile slot', { purpose: 'test' }), /declared purpose/);
         assert.throws(() => validateCompileGateCommand('proof-driver suite', 'compile slot', {
             fullSuiteCommand: 'proof-driver suite'
-        }), /matches the configured full-suite/);
+        }), /matches the configured task-test validation command/);
         assert.throws(() => validateCompileGateCommand('node -e "0"', 'compile slot', {
             allowFullTestCompileCommand: true, allowFullTestCompileCommandReason: 'approved mixed command'
         }), /inline/);
     });
+});
+
+it('only a conjunction of runnable commands is split into its parts', () => {
+    assert.deepEqual(splitValidationConjunction('npm run lint && npm run typecheck'), ['npm run lint', 'npm run typecheck']);
+    for (const whole of ['npm test', 'node check.cjs "a && b"', 'node check.cjs "a && b" && npm test', 'npm test | tee log && npm run lint',
+        'cd packages/api && npm test', 'export NODE_ENV=test && npm test', 'npm run migrate && npm run migrate']) {
+        assert.deepEqual(splitValidationConjunction(whole), [whole]);
+    }
 });

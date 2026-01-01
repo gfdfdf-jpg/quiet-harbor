@@ -26,21 +26,26 @@ function sha(value: unknown): string {
 
 /** Authenticate a materialized intermediate reused receipt without granting review authority. */
 export function hasAuthenticatedIntermediateGroupedReceiptSource(options: IntermediateGroupedReceiptSourceOptions): boolean {
+    return sha(options.sourceReceiptSha256) !== sha(options.receiptSha256) && hasAuthenticatedReusedReceiptSource(options);
+}
+
+/** A child may have been published on this reuse or an earlier reuse of the same original review. */
+export function hasAuthenticatedReusedReceiptSource(options: IntermediateGroupedReceiptSourceOptions): boolean {
     try {
-        return authenticateIntermediateGroupedReceiptSource(options);
+        return authenticateReusedReceiptSource(options);
     } catch {
         return false;
     }
 }
 
-function authenticateIntermediateGroupedReceiptSource(options: IntermediateGroupedReceiptSourceOptions): boolean {
+function authenticateReusedReceiptSource(options: IntermediateGroupedReceiptSourceOptions): boolean {
     const current = options.receipt;
     const sourceSha = sha(options.sourceReceiptSha256);
     const currentSha = sha(options.receiptSha256);
     const reused = current.reused_existing_review === true;
     const originalSha = reused ? sha(current.reused_from_receipt_sha256) : currentSha;
     if (!sourceSha || !currentSha || !originalSha
-        || sourceSha === currentSha || sourceSha === originalSha
+        || sourceSha === originalSha
         || !pathsEqual(options.sourceReceiptPath, options.receiptPath)) return false;
     const timeline = joinOrchestratorPath(options.repoRoot, path.join('runtime/task-events', `${options.taskId}.jsonl`));
     return withTaskTimelineFileReadSnapshot(timeline, () => {
@@ -60,7 +65,7 @@ function authenticateIntermediateGroupedReceiptSource(options: IntermediateGroup
             if (currentIndex < 0 && matches(events[index], currentSha)) currentIndex = index;
             if (sourceIndex < 0 && matches(events[index], sourceSha)) sourceIndex = index;
         }
-        if (sourceIndex < 0 || currentIndex < 0 || sourceIndex >= currentIndex) return false;
+        if (sourceIndex < 0 || currentIndex < 0 || sourceIndex > currentIndex) return false;
         for (const event of events.slice(sourceIndex + 1, currentIndex)) {
             if (event.event_type !== 'REVIEW_CYCLE_RESTARTED' || event.actor !== 'gate') continue;
             const details = isPlainRecord(event.details) ? event.details : null;

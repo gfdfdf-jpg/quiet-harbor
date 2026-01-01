@@ -9,8 +9,10 @@ import * as path from 'node:path';
 import { withRuntimeMutationGeneration } from '../../../src/gate-runtime/runtime-mutation-generation';
 import { collectToxinSnapshot } from '../../../src/runtime/toxin-metrics';
 import {
+    collectRuntimeToxinScanWithCache,
     resolveToxinSnapshotCacheAnchorPath,
-    resolveToxinSnapshotCachePath
+    resolveToxinSnapshotCachePath,
+    type RuntimeToxinScanCacheValue
 } from '../../../src/runtime/toxin-snapshot-cache';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -584,4 +586,50 @@ test('generation change during a scan retries before publishing cache evidence',
         fsModule.readdirSync = originalReaddirSync;
         fs.rmSync(orchestratorRoot, { recursive: true, force: true });
     }
+});
+
+test('a toxin snapshot is still answered, uncached, when no lock may be created', t => {
+    const orchestratorRoot = createRuntimeRoot('garda-toxin-denied-');
+    t.after(() => fs.rmSync(orchestratorRoot, { recursive: true, force: true }));
+    writeJournaledFile(orchestratorRoot, 'runtime/reviews/T-1-code.md', 'review\n');
+    const runtimeRoot = path.join(orchestratorRoot, 'runtime');
+    const original = fs.mkdirSync;
+    t.mock.method(require('node:fs') as typeof import('node:fs'), 'mkdirSync', (...args: unknown[]) => {
+        if (path.dirname(String(args[0])) === runtimeRoot) {
+            throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+        return Reflect.apply(original, fs, args);
+    });
+    const startedAt = Date.now();
+    const denied = collectToxinSnapshot(orchestratorRoot);
+    assert.ok(Date.now() - startedAt < 2000);
+    assert.equal(fs.existsSync(resolveToxinSnapshotCachePath(runtimeRoot)), false);
+    t.mock.restoreAll();
+    assert.deepEqual(collectToxinSnapshot(orchestratorRoot).runtime_disk, denied.runtime_disk);
+});
+
+test('a scan without write permission starts again when the runtime changes underneath it', t => {
+    const orchestratorRoot = createRuntimeRoot('garda-toxin-denied-change-');
+    t.after(() => fs.rmSync(orchestratorRoot, { recursive: true, force: true }));
+    writeJournaledFile(orchestratorRoot, 'runtime/reviews/T-1-code.md', 'review\n');
+    const runtimeRoot = path.join(orchestratorRoot, 'runtime');
+    const nodeFs = require('node:fs') as typeof import('node:fs');
+    const original = fs.mkdirSync;
+    const denied = t.mock.method(nodeFs, 'mkdirSync', (...args: unknown[]) => {
+        if (String(args[0]).startsWith(resolveToxinSnapshotCachePath(runtimeRoot).replace(/\.json$/u, ''))) {
+            throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+        return Reflect.apply(original, fs, args);
+    });
+    let scans = 0;
+    const scan = (label: string) => ({ label }) as unknown as RuntimeToxinScanCacheValue;
+    const result = collectRuntimeToxinScanWithCache({ orchestratorRoot, runtimeRoot, cleanupMaxAgeDays: 7, nowMs: Date.now(), cacheEnabled: true,
+        collectFresh: () => {
+            scans += 1;
+            if (scans === 1) writeJournaledFile(orchestratorRoot, 'runtime/reviews/T-2-code.md', 'review\n');
+            return scan(`scan ${scans}`);
+        } });
+    assert.ok(denied.mock.callCount() > 0);
+    assert.deepEqual(result, scan('scan 2'));
+    assert.equal(fs.existsSync(resolveToxinSnapshotCachePath(runtimeRoot)), false);
 });

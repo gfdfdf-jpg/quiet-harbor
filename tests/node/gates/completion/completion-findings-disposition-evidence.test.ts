@@ -59,7 +59,6 @@ function writePassedReviewGate(repoRoot: string, taskId: string, preflightPath: 
         review_checks: {
             code: {
                 required: true,
-                skipped_by_override: false,
                 verdict: 'REVIEW PASSED',
                 pass_token: 'REVIEW PASSED',
                 receipt_valid: true,

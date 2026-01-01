@@ -26,8 +26,7 @@ export function readRoutingDecision(
         taskId,
         taskModePath,
         executionProvider: providerOverride,
-        routedTo: routedToOverride,
-        allowLegacyFallback: false
+        routedTo: routedToOverride
     });
     return {
         provider: identity.execution_provider,

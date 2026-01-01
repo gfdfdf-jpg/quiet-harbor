@@ -218,13 +218,13 @@ describe('gates/next-step review cycle guard attempts', () => {
         assert.equal(reused.timelineValid, true, 'one lost snapshot is lost evidence of the latest result, not damaged history');
         assert.deepEqual(reused.lostCurrentResultReviewTypes, ['code']);
 
-        // A separate earlier result with its own lost snapshot is still relied upon in the open cycle.
+        // A separate earlier result only counts attempts, from its signed verdict; without one nothing says how it ended.
         const other = makeTempRepo();
         fs.mkdirSync(reviewsRoot(other), { recursive: true });
-        const recordOther = (index: number, content: string) => {
+        const recordOther = (index: number, content: string, verdict = 'REVIEW PASSED') => {
             const sha = sha256Text(content);
             appendEvent(other, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
-                review_type: 'code', reviewer_identity: `agent:code-${index}`, verdict_token: 'REVIEW PASSED',
+                review_type: 'code', reviewer_identity: `agent:code-${index}`, verdict_token: verdict,
                 review_context_sha256: sha256Text(`code-context-${index}`),
                 review_artifact_path: path.join(reviewsRoot(other), `${TASK_ID}-code.md`),
                 review_artifact_snapshot_path: path.join(reviewsRoot(other), `${TASK_ID}-code-artifact-${sha}.md`),
@@ -234,9 +234,13 @@ describe('gates/next-step review cycle guard attempts', () => {
         };
         recordOther(1, '# first code review\n');
         recordOther(2, '# second code review\n');
-        assert.equal(readReviewCycleGuardAttempts(other, path.join(eventsRoot(other), `${TASK_ID}.jsonl`), TASK_ID,
+        const otherTimelineValid = () => readReviewCycleGuardAttempts(other, path.join(eventsRoot(other), `${TASK_ID}.jsonl`), TASK_ID,
             normalizeReviewCycleGuardConfig({ enabled: true, action: 'BLOCK_FOR_OPERATOR_DECISION', max_failed_non_test_reviews: 99,
-                max_total_non_test_reviews: 99, excluded_review_types: [], auto_split_enabled: false }), null).timelineValid, false);
+                max_total_non_test_reviews: 99, excluded_review_types: [], auto_split_enabled: false }), null).timelineValid;
+        assert.equal(otherTimelineValid(), true);
+        recordOther(3, '# unreadable verdict\n', '');
+        recordOther(4, '# fourth code review\n');
+        assert.equal(otherTimelineValid(), false);
     });
 
     it('does not block closeout when successful non-test review attempts exceed the total limit', () => {
@@ -329,7 +333,7 @@ describe('gates/next-step review cycle guard attempts', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
         assert.ok(result.reason.includes('timeline_integrity=1>0'));
         assert.equal(result.reason.includes('total_non_test_review_count=2>1'), false);
@@ -381,7 +385,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
         assert.ok(result.reason.includes('total_non_test_review_count=3>2'));
         assert.ok(result.reason.includes('excluded_review_types="test"'));
@@ -401,6 +405,11 @@ describe('gates/next-step review cycle guard attempts', () => {
         });
         assert.ok(text.includes('NextGate: review-cycle-attempt-guard'));
         assert.ok(text.includes('LatestFailedReview: review_type="security"'));
+        const markBlocked = result.review_cycle_block?.operator_choice_guidance
+            .find(guidance => guidance.startsWith('mark_blocked:')) ?? '';
+        assert.match(markBlocked, /if reset is disabled.*workflow set --target-root "\." --task-reset-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"/u);
+        assert.ok(markBlocked.includes(`gate task-reset --task-id "${TASK_ID}" --reopen --confirm --repo-root "."`));
+        assert.match(text, /mark_blocked:.*gate task-reset/u);
     });
 
     it('blocks when the latest same-key review record fails after a later unique PASS key was inserted', () => {
@@ -451,7 +460,7 @@ describe('gates/next-step review cycle guard attempts', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
         assert.ok(result.reason.includes('total_non_test_review_count=2>1'));
         assert.deepEqual(result.review_cycle_block?.counts_by_review_type.code, {
@@ -549,7 +558,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const text = formatNextStepText(result);
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
-        assert.ok(result.reason.includes('failed_non_test_review_count=2>=1'));
+        assert.ok(result.reason.includes('failed_non_test_review_count=2>=2 (1 × 1.5 for parallel reviews)'));
         assert.equal(result.review_cycle_block?.latest_failed_review?.review_type, 'security');
         assert.equal(result.review_cycle_block?.latest_failed_review?.summary, 'security finding 1');
         assert.ok(text.includes('LatestFailedReview: review_type="security"'));
@@ -784,10 +793,10 @@ describe('gates/next-step review cycle guard attempts', () => {
         assert.ok(result.reason.includes('total_non_test_review_count=4>1'));
         assert.equal(result.reason.includes('timeline_integrity'), false);
         assert.equal(result.review_cycle_block?.max_total_non_test_reviews, 1);
-        assert.equal(result.review_cycle_block?.max_failed_non_test_reviews, 15);
+        assert.equal(result.review_cycle_block?.max_failed_non_test_reviews, 23);
         assert.equal(result.review_cycle_block?.latest_failed_review?.review_type, 'security');
         assert.equal(result.review_cycle_block?.latest_failed_review?.summary, 'latest failure after total threshold');
-        assert.ok(formatNextStepText(result).includes('ReviewCycleLimits: max_total_non_test_reviews=1; max_failed_non_test_reviews=15'));
+        assert.ok(formatNextStepText(result).includes('ReviewCycleLimits: max_total_non_test_reviews=1; max_failed_non_test_reviews=23'));
     });
 
     it('counts failed review records by reading immutable review artifact snapshot verdicts', () => {
@@ -838,7 +847,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
-        assert.ok(result.reason.includes('failed_non_test_review_count=2>=1'));
+        assert.ok(result.reason.includes('failed_non_test_review_count=2>=2 (1 × 1.5 for parallel reviews)'));
     });
 
     it('validates repeated immutable review evidence with one indexed snapshot read per file', () => {
@@ -921,7 +930,7 @@ describe('gates/next-step review cycle guard attempts', () => {
 
             assert.equal(result.timelineValid, true);
             assert.equal(result.attempts.length, 2);
-            assert.equal(reviewDirectoryReads, 1);
+            assert.equal(reviewDirectoryReads, 0, 'Exact snapshot membership must not enumerate the review catalog');
             assert.equal(immutableSnapshotReads.get(artifactSnapshotKey), 1);
             assert.equal(immutableSnapshotReads.get(receiptSnapshotKey), 1);
         } finally {
@@ -1129,7 +1138,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
-        assert.ok(result.reason.includes('failed_non_test_review_count=2>=1'));
+        assert.ok(result.reason.includes('failed_non_test_review_count=2>=2 (1 × 1.5 for parallel reviews)'));
         assert.deepEqual(result.review_cycle_block?.counts_by_review_type.code, {
             total: 2,
             passed: 0,
@@ -1494,7 +1503,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const repoRoot = makeTempRepo();
         writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json'), {
             full_suite_validation: { enabled: false },
-            review_execution_policy: { mode: 'code_first_optional' },
+            review_execution_policy: { mode: 'strict_sequential' },
             review_cycle_guard: {
                 enabled: true,
                 action: 'BLOCK_FOR_OPERATOR_DECISION',
@@ -1505,7 +1514,7 @@ describe('gates/next-step review cycle guard attempts', () => {
             }
         });
         seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, { reviewPolicyMode: 'strict_sequential' });
         const artifactPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code.md`);
         const content = '# code review\n\nCODE REVIEW PASSED\n';
         const digest = sha256Text(content);
@@ -1699,7 +1708,7 @@ describe('gates/next-step review cycle guard attempts', () => {
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
         assert.ok(!result.reason.includes('timeline_integrity'), result.reason);
-        assert.ok(result.reason.includes('failed_non_test_review_count=2>=1'));
+        assert.ok(result.reason.includes('failed_non_test_review_count=2>=2 (1 × 1.5 for parallel reviews)'));
         assert.equal(
             result.review_cycle_block?.latest_failed_review?.summary,
             'explicit security failure with forged PASS snapshot 1'
@@ -1785,7 +1794,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
-        assert.ok(result.reason.includes('failed_non_test_review_count=2>=1'));
+        assert.ok(result.reason.includes('failed_non_test_review_count=2>=2 (1 × 1.5 for parallel reviews)'));
     });
 
     it('surfaces WARN_ONLY review cycle violations without blocking the next gate', () => {
@@ -1945,7 +1954,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const text = formatNextStepText(result);
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
-        assert.ok(result.reason.includes('failed_non_test_review_count=45>=15'));
+        assert.ok(result.reason.includes('failed_non_test_review_count=45>=23 (15 × 1.5 for parallel reviews)'));
         assert.ok(result.reason.includes('total_non_test_review_count=45>30'));
         assert.ok(result.reason.includes('cumulative_total_attempts=54'));
         assert.ok(result.reason.includes('cumulative_non_test_reviews=45'));

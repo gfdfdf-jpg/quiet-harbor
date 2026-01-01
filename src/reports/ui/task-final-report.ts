@@ -19,7 +19,6 @@ export interface TaskFinalReport {
 }
 
 export const MAX_TASK_FINAL_REPORT_BYTES = 256 * 1024;
-const MAX_REPORT_DIAGNOSTIC_CHARS = 512;
 
 function sameReportFile(left: fs.Stats, right: fs.Stats): boolean {
     return left.isFile() && right.isFile() && left.nlink === 1 && right.nlink === 1
@@ -97,8 +96,8 @@ export function readTaskFinalReport(options: {
         report.sha256 = createHash('sha256').update(bytes).digest('hex');
         report.state = reportState(options.reference, report.sha256);
         return report;
-    } catch (error) {
-        report.diagnostics.push((error instanceof Error ? error.message : String(error)).slice(0, MAX_REPORT_DIAGNOSTIC_CHARS));
+    } catch {
+        report.diagnostics.push('The final report could not be read.');
         return report;
     }
 }

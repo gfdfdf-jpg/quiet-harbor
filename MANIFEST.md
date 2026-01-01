@@ -11,7 +11,6 @@ Managed in project root by `garda install` (or `node garda-agent-orchestrator/bi
 - .qwen/settings.json (only when already present in the project)
 - TASK.md
 - .antigravity/rules.md
-- .github/agents/orchestrator.md
 - .github/agents/reviewer.md
 - .github/agents/code-review.md
 - .github/agents/db-review.md
@@ -24,7 +23,6 @@ Managed in project root by `garda install` (or `node garda-agent-orchestrator/bi
 - .github/agents/dependency-review.md
 - .github/copilot-instructions.md
 - .junie/guidelines.md
-- .junie/agents/orchestrator.md
 - .windsurf/rules/rules.md
 - .windsurf/agents/orchestrator.md
 - .antigravity/agents/orchestrator.md
@@ -125,5 +123,3 @@ Kept inside bundle:
 - AGENT_INIT_PROMPT.md
 - MANIFEST.md
 - VERSION
-- tsconfig.json
-- tsconfig.node-foundation.json

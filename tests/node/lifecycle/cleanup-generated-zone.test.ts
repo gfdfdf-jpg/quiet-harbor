@@ -238,7 +238,6 @@ describe('runGc', () => {
     });
 
     it('reports staleLocksCleaned from task-event lock subsystem', () => {
-        // Create task-events dir and a stale lock within it
         const eventsDir = path.join(runtimeDir, 'task-events');
         fs.mkdirSync(eventsDir, { recursive: true });
         const staleLock = path.join(eventsDir, '.T-999.jsonl.lock');
@@ -370,7 +369,6 @@ describe('runGc', () => {
         const eventItems = result.removed.filter(i => i.category === 'task-events');
         assert.ok(backupItems.length > 0, 'should remove backups');
         assert.equal(eventItems.length, 0, 'should not remove task-events when filtered out');
-        // Task events should still exist
         assert.ok(fs.existsSync(compactableDone.timelinePath));
     });
 

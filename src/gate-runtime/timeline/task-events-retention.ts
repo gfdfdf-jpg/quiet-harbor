@@ -18,7 +18,7 @@ const AGGREGATE_COUNT_CACHE_LIMIT = 64;
 const AGGREGATE_PRUNE_HEADROOM_DIVISOR = 100;
 const AGGREGATE_PRUNE_HEADROOM_MAX_LINES = 100;
 
-export type AggregateAppendMode = 'lock_free' | 'locked' | 'locked_prune' | 'skipped_low_noise';
+export type AggregateAppendMode = 'locked' | 'locked_prune' | 'skipped_low_noise';
 
 export interface AggregateRetentionResult {
     pruned: boolean;
@@ -60,11 +60,11 @@ function parseAggregateTaskId(line: string): string | null {
     }
 }
 
-function removeAggregateTaskRecords(allTasksPath: string, taskId: string): AggregateRetentionResult {
-    if (!fs.existsSync(allTasksPath)) {
-        return { pruned: false, lines_before: 0, lines_after: 0 };
-    }
-
+/** Streams the log into a replacement without the removed lines. The log stays untouched when no line is removed. */
+function rewriteAggregateLog(
+    allTasksPath: string,
+    shouldRemoveLine: (line: string) => boolean
+): { pruned: boolean; linesBefore: number; linesAfter: number } {
     const tempPath = `${allTasksPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     let readFd: number | null = null;
     let writeFd: number | null = null;
@@ -72,16 +72,13 @@ function removeAggregateTaskRecords(allTasksPath: string, taskId: string): Aggre
     let pending = '';
     let linesBefore = 0;
     let linesAfter = 0;
-    let pruned = false;
 
     function processLine(line: string): void {
         if (line.trim().length === 0) {
             return;
         }
         linesBefore += 1;
-        const lineTaskId = parseAggregateTaskId(line);
-        if (lineTaskId && taskIdsEqualCaseInsensitive(lineTaskId, taskId)) {
-            pruned = true;
+        if (shouldRemoveLine(line)) {
             return;
         }
         fs.writeSync(writeFd!, `${line}\n`, undefined, 'utf8');
@@ -89,10 +86,6 @@ function removeAggregateTaskRecords(allTasksPath: string, taskId: string): Aggre
     }
 
     try {
-        const stat = fs.statSync(allTasksPath);
-        if (!stat.isFile() || stat.size === 0) {
-            return { pruned: false, lines_before: 0, lines_after: 0 };
-        }
         readFd = fs.openSync(allTasksPath, 'r');
         writeFd = fs.openSync(tempPath, 'wx');
         const buf = Buffer.alloc(AGGREGATE_PRUNE_CHUNK_SIZE);
@@ -119,13 +112,13 @@ function removeAggregateTaskRecords(allTasksPath: string, taskId: string): Aggre
         fs.closeSync(writeFd);
         writeFd = null;
 
-        if (!pruned) {
+        const pruned = linesAfter !== linesBefore;
+        if (pruned) {
+            fs.renameSync(tempPath, allTasksPath);
+        } else {
             fs.rmSync(tempPath, { force: true });
-            return { pruned: false, lines_before: linesBefore, lines_after: linesBefore };
         }
-
-        fs.renameSync(tempPath, allTasksPath);
-        return { pruned: true, lines_before: linesBefore, lines_after: linesAfter };
+        return { pruned, linesBefore, linesAfter };
     } catch (error) {
         if (readFd !== null) {
             try { fs.closeSync(readFd); } catch { /* ignore cleanup failure */ }
@@ -136,6 +129,21 @@ function removeAggregateTaskRecords(allTasksPath: string, taskId: string): Aggre
         try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore cleanup failure */ }
         throw error;
     }
+}
+
+export function removeAggregateTaskRecords(allTasksPath: string, taskId: string): AggregateRetentionResult {
+    if (!fs.existsSync(allTasksPath)) {
+        return { pruned: false, lines_before: 0, lines_after: 0 };
+    }
+    const stat = fs.statSync(allTasksPath);
+    if (!stat.isFile() || stat.size === 0) {
+        return { pruned: false, lines_before: 0, lines_after: 0 };
+    }
+    const { pruned, linesBefore, linesAfter } = rewriteAggregateLog(allTasksPath, (line) => {
+        const lineTaskId = parseAggregateTaskId(line);
+        return lineTaskId !== null && taskIdsEqualCaseInsensitive(lineTaskId, taskId);
+    });
+    return { pruned, lines_before: linesBefore, lines_after: linesAfter };
 }
 
 function toNonNegativeInteger(value: unknown, fallback: number): number {
@@ -161,12 +169,12 @@ function inspectAggregateLineCount(filePath: string): AggregateLineCount | null 
             const bytesRead = fs.readSync(fd, buf, 0, buf.length, position);
             if (bytesRead === 0) break;
             for (let i = 0; i < bytesRead; i++) {
-                if (buf[i] === 0x0A) {
-                    if (lineHasContent) count++;
-                    lineHasContent = false;
-                } else {
+                if (buf[i] !== 0x0A) {
                     lineHasContent = true;
+                    continue;
                 }
+                if (lineHasContent) count++;
+                lineHasContent = false;
             }
             position += bytesRead;
         }
@@ -187,79 +195,47 @@ function pruneAggregateLogWithProtectedTasksStreaming(
     linesBefore: number,
     protectedTaskIds: ReadonlySet<string>
 ): AggregateRetentionResult {
-    const removableTarget = linesBefore - maxLines;
-    if (removableTarget <= 0) {
+    let removable = linesBefore - maxLines;
+    if (removable <= 0) {
         return { pruned: false, lines_before: linesBefore, lines_after: linesBefore };
     }
-
-    const tempPath = `${allTasksPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    let readFd: number | null = null;
-    let writeFd: number | null = null;
-    let removable = removableTarget;
-    let keptLines = 0;
-    let pruned = false;
-    const decoder = new StringDecoder('utf8');
-    let pending = '';
-
-    function processLine(line: string): void {
-        if (line.trim().length === 0) {
-            return;
-        }
-        const taskId = parseAggregateTaskId(line);
-        const protectedLine = taskId ? protectedTaskIds.has(taskId) : true;
-        if (!protectedLine && removable > 0) {
-            removable -= 1;
-            pruned = true;
-            return;
-        }
-        fs.writeSync(writeFd!, `${line}\n`, undefined, 'utf8');
-        keptLines += 1;
-    }
-
     try {
-        readFd = fs.openSync(allTasksPath, 'r');
-        writeFd = fs.openSync(tempPath, 'wx');
-        const buf = Buffer.alloc(AGGREGATE_PRUNE_CHUNK_SIZE);
-        let position = 0;
-        while (true) {
-            const bytesRead = fs.readSync(readFd, buf, 0, buf.length, position);
-            if (bytesRead === 0) break;
-            pending += decoder.write(buf.subarray(0, bytesRead));
-            let newlineIndex = pending.indexOf('\n');
-            while (newlineIndex >= 0) {
-                const line = pending.slice(0, newlineIndex).replace(/\r$/, '');
-                processLine(line);
-                pending = pending.slice(newlineIndex + 1);
-                newlineIndex = pending.indexOf('\n');
+        const { pruned, linesAfter } = rewriteAggregateLog(allTasksPath, (line) => {
+            const taskId = parseAggregateTaskId(line);
+            const protectedLine = taskId ? protectedTaskIds.has(taskId) : true;
+            if (protectedLine || removable <= 0) {
+                return false;
             }
-            position += bytesRead;
-        }
-        pending += decoder.end();
-        if (pending.length > 0) {
-            processLine(pending.replace(/\r$/, ''));
-        }
-        fs.closeSync(readFd);
-        readFd = null;
-        fs.closeSync(writeFd);
-        writeFd = null;
-
-        if (!pruned) {
-            fs.rmSync(tempPath, { force: true });
-            return { pruned: false, lines_before: linesBefore, lines_after: linesBefore };
-        }
-
-        fs.renameSync(tempPath, allTasksPath);
-        return { pruned: true, lines_before: linesBefore, lines_after: keptLines };
+            removable -= 1;
+            return true;
+        });
+        return { pruned, lines_before: linesBefore, lines_after: pruned ? linesAfter : linesBefore };
     } catch {
-        if (readFd !== null) {
-            try { fs.closeSync(readFd); } catch { /* ignore cleanup failure */ }
-        }
-        if (writeFd !== null) {
-            try { fs.closeSync(writeFd); } catch { /* ignore cleanup failure */ }
-        }
-        try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore cleanup failure */ }
         return { pruned: false, lines_before: linesBefore, lines_after: linesBefore };
     }
+}
+
+/** Byte offset after the given number of nonempty lines, or 0 when the file ends first. */
+function findOffsetAfterLines(fd: number, fileSize: number, lineCount: number): number {
+    const buf = Buffer.alloc(AGGREGATE_PRUNE_CHUNK_SIZE);
+    let found = 0;
+    let position = 0;
+    let lineHasContent = false;
+    while (position < fileSize) {
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, position);
+        if (bytesRead === 0) break;
+        for (let i = 0; i < bytesRead; i++) {
+            if (buf[i] !== 0x0A) {
+                lineHasContent = true;
+                continue;
+            }
+            if (lineHasContent) found++;
+            if (found >= lineCount) return position + i + 1;
+            lineHasContent = false;
+        }
+        position += bytesRead;
+    }
+    return 0;
 }
 
 export function pruneAggregateLog(
@@ -285,8 +261,6 @@ export function pruneAggregateLog(
         return pruneAggregateLogWithProtectedTasksStreaming(allTasksPath, maxLines, linesBefore, protectedTaskIds);
     }
 
-    const linesToSkip = linesBefore - maxLines;
-
     let fd: number;
     try {
         fd = fs.openSync(allTasksPath, 'r');
@@ -296,33 +270,7 @@ export function pruneAggregateLog(
 
     try {
         const fileSize = fs.fstatSync(fd).size;
-        const buf = Buffer.alloc(AGGREGATE_PRUNE_CHUNK_SIZE);
-        let skipped = 0;
-        let position = 0;
-        let cutOffset = 0;
-        let lineHasContent = false;
-
-        outer:
-        while (position < fileSize) {
-            const bytesRead = fs.readSync(fd, buf, 0, buf.length, position);
-            if (bytesRead === 0) break;
-            for (let i = 0; i < bytesRead; i++) {
-                if (buf[i] === 0x0A) {
-                    if (lineHasContent) {
-                        skipped++;
-                        if (skipped >= linesToSkip) {
-                            cutOffset = position + i + 1;
-                            break outer;
-                        }
-                    }
-                    lineHasContent = false;
-                } else {
-                    lineHasContent = true;
-                }
-            }
-            position += bytesRead;
-        }
-
+        const cutOffset = findOffsetAfterLines(fd, fileSize, linesBefore - maxLines);
         const tailSize = fileSize - cutOffset;
         if (tailSize <= 0) {
             fs.closeSync(fd);
@@ -500,52 +448,6 @@ export async function appendAggregateEventAsync(
     return {
         appendMode: retention ? 'locked_prune' : 'locked',
         retention,
-        telemetry: lockResult.telemetry
-    };
-}
-
-export function applyAggregateRetentionSync(
-    allTasksPath: string,
-    aggregateLockPath: string,
-    maxLines: unknown,
-    lockOptions: LockOptions = {}
-): AggregateRetentionApplyResult {
-    const resolvedMaxLines = toNonNegativeInteger(maxLines, DEFAULT_AGGREGATE_MAX_LINES);
-    if (resolvedMaxLines <= 0) {
-        return { appendMode: 'lock_free' };
-    }
-
-    if (!isAggregateAboveSizeTrigger(allTasksPath, resolvedMaxLines)) {
-        return { appendMode: 'lock_free' };
-    }
-
-    const lockResult = withFilesystemLock(aggregateLockPath, lockOptions, () => applyAutomaticAggregateRetention(allTasksPath, resolvedMaxLines));
-    return {
-        appendMode: lockResult.result ? 'locked_prune' : 'locked',
-        retention: lockResult.result ?? undefined,
-        telemetry: lockResult.telemetry
-    };
-}
-
-export async function applyAggregateRetentionAsync(
-    allTasksPath: string,
-    aggregateLockPath: string,
-    maxLines: unknown,
-    lockOptions: LockOptions = {}
-): Promise<AggregateRetentionApplyResult> {
-    const resolvedMaxLines = toNonNegativeInteger(maxLines, DEFAULT_AGGREGATE_MAX_LINES);
-    if (resolvedMaxLines <= 0) {
-        return { appendMode: 'lock_free' };
-    }
-
-    if (!isAggregateAboveSizeTrigger(allTasksPath, resolvedMaxLines)) {
-        return { appendMode: 'lock_free' };
-    }
-
-    const lockResult = await withFilesystemLockAsync(aggregateLockPath, lockOptions, async () => applyAutomaticAggregateRetention(allTasksPath, resolvedMaxLines));
-    return {
-        appendMode: lockResult.result ? 'locked_prune' : 'locked',
-        retention: lockResult.result ?? undefined,
         telemetry: lockResult.telemetry
     };
 }

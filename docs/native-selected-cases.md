@@ -32,6 +32,13 @@ are bounded and cannot authorize a command, change its arguments or establish
 that an assertion ran. A direct file operand uses the same relation without
 requiring explicit case metadata.
 
+Without case metadata, a command that selects a whole source covers every case
+of it. A filter attached to a suite, such as `RefundTest#rejectsEmpty` or
+`--tests shop.RefundTest.rejectsEmpty`, covers only the cases it names in that
+suite. `next-step` asks for a run of the other selected cases before it offers
+the review. If a runner uses another name for a case, state the relation with
+`--selected-case`.
+
 Each case uses its latest matching execution by attempt start order. An older
 process finishing later cannot override a newer attempt. An unsuccessful or unfinished
 matching attempt supersedes an older success, including a repeated identical
@@ -85,3 +92,40 @@ review. Its canonical result stays `UNRESOLVED` until the existing semantic
 contract is satisfied. Failed, cancelled, timed-out or altered recipe evidence
 cannot supply successful process observation. Recipe working-directory and
 environment requirements remain explicit.
+
+## Equivalent preflight refreshes
+
+New native observations can survive a preflight refresh inside the same authenticated
+execution context when only `budget_forecast.timestamp_utc` changes. Object keys are
+canonicalized, while array order, unknown fields, policy, authorized scope and the
+source/index fingerprints remain binding. A malformed timestamp or unsupported
+identity version cannot authorize this equivalence.
+
+The timestamp field must remain present with a valid UTC value. Removing it,
+changing another forecast field or adding a new field changes the semantic hash.
+The semantic hash establishes execution eligibility; it never replaces a raw
+artifact hash used to authenticate retained bytes.
+
+The versioned identity binds the physical repository/worktree, task, task-mode run
+and execution epoch. Task re-entry, rework and recorded review/recovery failure
+boundaries require their own current observation. Successful review preparation
+does not relabel an earlier execution. Recovery controllers must establish a new
+meaningful epoch before obtaining the execution they intend to retain.
+
+Native classification records both the exact raw preflight hash and its semantic
+hash. Command START records the observed identity; the immutable command record
+and terminal event bind observations from before and after execution. Every
+intervening classification must preserve the same semantic identity. An A-to-B-to-A
+scope or policy transition cannot revive A's old success, even if the final source
+bytes match again. Missing, malformed or legacy intermediate bindings cannot bridge
+a refresh.
+
+The original command, selected inputs, record bytes, raw hashes and retained output
+are preserved. Current case obligations bind the current raw preflight and still
+require independent assertion review. Later overlapping failed, cancelled or
+unfinished attempts can veto older success across an equivalent refresh. Existing
+coverage bindings and caller-supplied review freshness boundaries remain mandatory.
+
+Legacy command records keep their strict raw-hash and sequence rules. No old record
+is rewritten or promoted to the new identity format. Recipe contracts and expected-RED
+run boundaries keep their existing separate validation rules.

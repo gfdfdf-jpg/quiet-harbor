@@ -9,6 +9,7 @@ import {
     removeBoundContainedPath
 } from '../../core/contained-filesystem';
 import { PUBLIC_BUNDLE_ASSETS, RETIRED_PUBLIC_BUNDLE_ASSETS } from '../../core/public-bundle-assets';
+import { assertNoActiveTasksBeforeUpdateApply } from '../../lifecycle/update/active-task-preflight';
 import {
     isPathInsideRoot,
     isPathRealpathInsideRoot
@@ -25,10 +26,6 @@ import type { PackageJsonLike } from './cli-types';
 
 export function normalizePathValue(value: unknown): string {
     return path.resolve(String(value || '.'));
-}
-
-export function toPosixPath(value: string): string {
-    return value.replace(/\\/g, '/');
 }
 
 export function ensureDirectoryExists(directoryPath: string, label: string): void {
@@ -228,10 +225,20 @@ export function deployFreshBundle(sourceRoot: string, destinationPath: string): 
     copyCompiledRuntimeArtifacts(sourceRoot, destinationPath, { replaceExisting: false });
 }
 
-export function syncBundleItems(sourceRoot: string, destinationPath: string): void {
+/** Refuses what syncBundleItems would refuse, without changing anything. */
+export function assertBundleItemsSyncAllowed(destinationPath: string): void {
     if (fs.existsSync(destinationPath) && !fs.lstatSync(destinationPath).isDirectory()) {
         throw new Error(`Bundle path exists and is not a directory: ${destinationPath}`);
     }
+    // The lifecycle lock creates runtime/ even for a first install. Only a deployed bundle is being replaced.
+    if ([...DEPLOY_ITEMS, ...COMPILED_RUNTIME_DEPLOY_CANDIDATES, 'live'].some(item =>
+        fs.existsSync(path.join(destinationPath, item)))) {
+        assertNoActiveTasksBeforeUpdateApply(path.dirname(destinationPath), destinationPath);
+    }
+}
+
+export function syncBundleItems(sourceRoot: string, destinationPath: string): void {
+    assertBundleItemsSyncAllowed(destinationPath);
     fs.mkdirSync(destinationPath, { recursive: true });
     for (const relativePath of DEPLOY_ITEMS) {
         const sourcePath = ensureSourceItemExists(sourceRoot, relativePath);

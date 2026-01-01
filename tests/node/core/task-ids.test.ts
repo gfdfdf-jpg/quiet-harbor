@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { allocateNextParentDerivedTaskId } from '../../../src/core/task-id-allocation';
 import {
     assertCanonicalTaskId,
     KNOWN_REVIEW_ARTIFACT_SUFFIXES,
@@ -13,6 +16,17 @@ test('assertCanonicalTaskId accepts semantic task ids', () => {
     assert.equal(assertCanonicalTaskId('T-704-1'), 'T-704-1');
     assert.equal(assertCanonicalTaskId('T-CLI-ART'), 'T-CLI-ART');
     assert.equal(assertCanonicalTaskId('T-608-1-1-2'), 'T-608-1-1-2');
+});
+
+test('agent workflow documents IDs emitted by the shared task allocator', () => {
+    const text = fs.readFileSync(path.resolve(__dirname, '../../../../template/docs/agent-rules/80-task-workflow.md'), 'utf8');
+    const root = assertCanonicalTaskId('T-006');
+    const child = allocateNextParentDerivedTaskId({
+        parentTaskId: root, kind: 'child', existingTaskIds: Array.from({ length: 5 }, (_, i) => `${root}-${i + 1}`)
+    });
+    const nested = allocateNextParentDerivedTaskId({ parentTaskId: child, kind: 'child', existingTaskIds: [] });
+    const followup = allocateNextParentDerivedTaskId({ parentTaskId: root, kind: 'followup', existingTaskIds: [] });
+    for (const id of [root, child, nested, followup, 'CAND-n']) assert.ok(text.includes(`\`${id}\``), id);
 });
 
 test('assertCanonicalTaskId rejects invalid and reserved runtime names', () => {
@@ -70,6 +84,7 @@ test('parseStructuredTaskArtifactTaskId keeps legacy numeric unknown artifact ow
 
 test('canonical cleanup suffixes retain semantic and nested task ownership', () => {
     const suffixes = [
+        '-composite-recommendation-stop.json',
         '-final-user-report.md',
         '-coherent-cycle-restart.json',
         '-review-cycle-restart.json',

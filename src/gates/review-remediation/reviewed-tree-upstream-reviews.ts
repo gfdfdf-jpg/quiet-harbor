@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { joinOrchestratorPath } from '../../core/orchestrator-paths';
 import { isPlainRecord } from '../../core/records';
 import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
-import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus } from '../../gate-runtime/task-events';
 import { getSafeWorktreePathState } from '../workspace/worktree-path-state';
 import { buildReviewDependencyDiagnostics, type ReviewDependencyTimelineEvent } from '../review/review-dependencies';
 import { collectRemediationLaneHistory, readAuthenticatedRemediationLaneReceipt } from './review-remediation-scope-review-types';
@@ -25,16 +25,8 @@ export function reviewerFinishedBeforeWorkspaceChange(options: {
     /** Only a completed launch authenticated against the timeline may supply this original timestamp. */
     authenticatedOutputMtimeMs?: number | null;
 }): boolean {
-    let reviewContext: unknown = options.reviewContext;
-    if (typeof reviewContext === 'string') {
-        try {
-            reviewContext = JSON.parse(fs.readFileSync(reviewContext, 'utf8'));
-        } catch {
-            return false;
-        }
-    }
-    const treeState = isPlainRecord(reviewContext) && isPlainRecord(reviewContext.tree_state) ? reviewContext.tree_state : null;
-    if (!treeState || treeState.use_staged !== false || !Array.isArray(treeState.entries)) {
+    const entries = readReviewedWorktreeEntries(options.reviewContext);
+    if (!entries) {
         return false;
     }
     let outputMtimeMs: number;
@@ -48,22 +40,47 @@ export function reviewerFinishedBeforeWorkspaceChange(options: {
             return false;
         }
     }
-    return treeState.entries.every((entry) => {
-        if (!isPlainRecord(entry) || !isPlainRecord(entry.worktree)) {
-            return false;
-        }
-        const relativePath = String(entry.path || '');
-        const reviewed = entry.worktree;
+    return entries.every((entry) => {
         try {
-            const current: Record<string, unknown> = { ...getSafeWorktreePathState(options.repoRoot, relativePath) };
-            if (current.status === reviewed.status && current.sha256 === reviewed.sha256 && current.mode === reviewed.mode) {
-                return true;
-            }
-            return fs.lstatSync(path.resolve(options.repoRoot, relativePath)).mtimeMs > outputMtimeMs;
+            return isReviewedEntryUnchanged(options.repoRoot, entry)
+                || isPlainRecord(entry) && isPlainRecord(entry.worktree)
+                    && fs.lstatSync(path.resolve(options.repoRoot, String(entry.path || ''))).mtimeMs > outputMtimeMs;
         } catch {
             return false;
         }
     });
+}
+
+/** Whether every file the review context names still has the content the reviewer was given; a staged tree proves nothing. */
+export function reviewedFilesUnchanged(repoRoot: string, reviewContextPath: string): boolean {
+    try {
+        return readReviewedWorktreeEntries(reviewContextPath)?.every((entry) => isReviewedEntryUnchanged(repoRoot, entry)) ?? false;
+    } catch {
+        return false;
+    }
+}
+
+/** The files of the reviewed tree, or null when the context is unreadable or binds the index instead of the worktree. */
+function readReviewedWorktreeEntries(source: Record<string, unknown> | string): unknown[] | null {
+    let reviewContext: unknown = source;
+    if (typeof reviewContext === 'string') {
+        try {
+            reviewContext = JSON.parse(fs.readFileSync(reviewContext, 'utf8'));
+        } catch {
+            return null;
+        }
+    }
+    const treeState = isPlainRecord(reviewContext) && isPlainRecord(reviewContext.tree_state) ? reviewContext.tree_state : null;
+    return treeState?.use_staged === false && Array.isArray(treeState.entries) ? treeState.entries : null;
+}
+
+function isReviewedEntryUnchanged(repoRoot: string, entry: unknown): boolean {
+    if (!isPlainRecord(entry) || !isPlainRecord(entry.worktree)) {
+        return false;
+    }
+    const current: Record<string, unknown> = { ...getSafeWorktreePathState(repoRoot, String(entry.path || '')) };
+    const reviewed = entry.worktree;
+    return current.status === reviewed.status && current.sha256 === reviewed.sha256 && current.mode === reviewed.mode;
 }
 
 /**
@@ -124,7 +141,7 @@ export function resolveReviewedTreeUpstreamReadiness(options: {
             }
         }
     });
-    if (integrity.status !== 'PASS') {
+    if (!isAuthenticatedTaskHistoryStatus(integrity.status)) {
         return { ready: false, reason: `the task timeline cannot be authenticated (${integrity.status})` };
     }
     const blocked = buildReviewDependencyDiagnostics({
@@ -164,7 +181,7 @@ export function resolveReviewedTreeUpstreamReadiness(options: {
             repoRoot: options.repoRoot, taskId: options.taskId, reviewType: upstreamReviewType, details: event.details,
             timingEvents: history.timingEvents, trustedReceipts: history.trustedReceipts
         });
-        if (history.integrity.status !== 'PASS' || !receipt.authenticated || !receipt.passed
+        if (!isAuthenticatedTaskHistoryStatus(history.integrity.status) || !receipt.authenticated || !receipt.passed
             || !artifactMatches(options.repoRoot, event.details)) {
             return { ready: false, reason: `the '${upstreamReviewType}' evidence is not the authenticated passed review it recorded` };
         }
@@ -183,7 +200,7 @@ export function hasAuthenticatedPassedReceiptForLostContext(options: {
     const history = collectRemediationLaneHistory({ repoRoot: options.repoRoot, taskId: options.taskId });
     const lane = history.lanes.get(options.reviewType);
     const details = lane?.details;
-    if (history.integrity.status !== 'PASS' || !details || details.review_context_sha256 !== options.contextSha256) return false;
+    if (!isAuthenticatedTaskHistoryStatus(history.integrity.status) || !details || details.review_context_sha256 !== options.contextSha256) return false;
     let latestRecordIsGatePass = false;
     const timeline = joinOrchestratorPath(options.repoRoot, `runtime/task-events/${options.taskId}.jsonl`);
     const inspection = inspectTaskEventFile(timeline, options.taskId, { onIntegrityEvent: (event) => {
@@ -193,7 +210,7 @@ export function hasAuthenticatedPassedReceiptForLostContext(options: {
             && event.details.task_id === options.taskId && event.details.review_context_sha256 === options.contextSha256
             && isPlainRecord(event.integrity) && Number(event.integrity.task_sequence) === lane?.sequence;
     } });
-    if (inspection.status !== 'PASS' || !latestRecordIsGatePass) return false;
+    if (!isAuthenticatedTaskHistoryStatus(inspection.status) || !latestRecordIsGatePass) return false;
     const receiptPath = path.join(options.reviewsRoot, `${options.taskId}-${options.reviewType}-receipt.json`);
     if (path.resolve(options.repoRoot, String(details.receipt_path || '')) !== path.resolve(receiptPath)
         || readReviewArtifactFileSha256(receiptPath) !== details.receipt_sha256) return false;

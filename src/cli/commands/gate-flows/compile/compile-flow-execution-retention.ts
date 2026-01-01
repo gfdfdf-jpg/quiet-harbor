@@ -1,6 +1,7 @@
 import {
     DEFAULT_COMPILE_TIMEOUT_MS
 } from '../../../../core/subprocess';
+import { redactSecretText } from '../../../../core/redaction';
 import {
     getCompileCommandProfile,
     getCompileInvocationProfile,
@@ -33,7 +34,41 @@ import {
 
 type CompileCommandProfile = ReturnType<typeof getCompileCommandProfile>;
 
+const MEANINGFUL_FAILURE_LINE = /\b(?:\w*(?:error|exception)|fail(?:ed|ure)?|missing|cannot|not found|undefined)\b/iu;
+
+function clip(text: string, limit: number): string {
+    return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
+}
+
+// Short failure line: failed chain step, its first meaningful error and truncation state (already redacted).
+export function summarizeCompileFailure(
+    execution: { exitCode: number; outputLines: string[]; invocationOutput?: string; outputTruncated?: boolean },
+    selected: CommandInvocationExecution | undefined
+): string {
+    const lines = (execution.invocationOutput ?? execution.outputLines.join('\n')).split(/\r?\n/u);
+    const header = selected ? lines.findIndex(line => line.startsWith(`==== INVOCATION ${selected.invocationIndex}/`)) : -1;
+    const marker = lines.findIndex(line => line.startsWith('[... output truncated'));
+    const section = lines.slice(header >= 0 ? header + 1 : marker + 1);
+    const end = section.findIndex(line => line.startsWith('EXIT_CODE: '));
+    const candidates = section.slice(0, end < 0 ? undefined : end).map(line => line.trim())
+        .filter(line => line && !line.startsWith('ARGV: ') && !line.startsWith('[... output truncated'));
+    const firstError = candidates.find(line => MEANINGFUL_FAILURE_LINE.test(line)) ?? candidates.at(-1) ?? 'no output';
+    const total = header >= 0 ? /^==== INVOCATION \d+\/(\d+) ====$/u.exec(lines[header])?.[1] : undefined;
+    const step = selected
+        ? `step ${selected.invocationIndex}${total ? `/${total}` : ''} \`${clip(redactSecretText(
+            [selected.executable, ...selected.argv].join(' ')), 120)}\``
+        : 'step';
+    const exit = selected?.exitCode === null ? 'could not start' : `exited with code ${selected?.exitCode ?? execution.exitCode}`;
+    return `${step} ${exit}; first error: ${clip(redactSecretText(firstError), 240)}`
+        + (execution.outputTruncated ? '; output truncated' : '');
+}
+
+export function formatCompileFailureLine(summary: string | null, logPath: string | null): string | null {
+    return summary ? `CompileFailure: ${summary}${logPath ? `; full log: ${logPath}` : ''}` : null;
+}
+
 export interface CompileCommandExecutionSummary {
+    failureSummary: string | null;
     invocationExecutions: Array<CommandInvocationExecution & { commandIndex: number }>;
     selectedInvocationIndex: number | null;
     selectedInvocationExecutable: string | null;
@@ -47,6 +82,13 @@ export interface CompileCommandExecutionSummary {
     selectedCommandProfile: CompileCommandProfile | null;
     warningCount: number;
 }
+
+/** What the gate records when no compile command was run. */
+export const NO_COMPILE_EXECUTION: Readonly<CompileCommandExecutionSummary> = Object.freeze({
+    failureSummary: null, invocationExecutions: [], selectedInvocationIndex: null, selectedInvocationExecutable: null,
+    commandAudits: [], errorCount: 0, exceptionMessage: null, exitCode: 0, outputChunks: [], outputLines: [],
+    selectedCommandIndex: 0, selectedCommandProfile: null, warningCount: 0
+});
 
 export interface CompileOutputPresentation {
     compileOutputRetention: RawOutputRetentionEvidence;
@@ -72,6 +114,7 @@ export async function executeCompileCommands(params: {
     let errorCount = 0;
     let exitCode = 0;
     let exceptionMessage: string | null = null;
+    let failureSummary: string | null = null;
     let selectedCommandProfile: CompileCommandProfile | null = null;
     let selectedCommandIndex = 0;
     let selectedInvocationIndex: number | null = null;
@@ -95,7 +138,8 @@ export async function executeCompileCommands(params: {
         const stats = getOutputStats(execution.outputLines);
         commandAudits.push(auditGateCommand(compileCommand, 'compile-gate'));
 
-        outputLines.push(...execution.outputLines);
+        // Spreading long output into call arguments overflows the stack.
+        for (const line of execution.outputLines) outputLines.push(line);
         warningCount += stats.warningLines;
         errorCount += stats.errorLines;
         outputChunks.push(
@@ -110,6 +154,8 @@ export async function executeCompileCommands(params: {
                 .find(Boolean);
             exceptionMessage = `Compile command #${index + 1} exited with code ${execution.exitCode}.`
                 + (missingToolchain ? ` ${missingToolchain}` : '');
+            failureSummary = (params.commands.length > 1 ? `command ${index + 1}/${params.commands.length} ` : '')
+                + summarizeCompileFailure(execution, selected);
             selectedCommandProfile = commandProfile;
             selectedCommandIndex = index + 1;
             selectedInvocationIndex = selected?.invocationIndex ?? null;
@@ -126,6 +172,7 @@ export async function executeCompileCommands(params: {
     }
 
     return {
+        failureSummary,
         invocationExecutions,
         selectedInvocationIndex,
         selectedInvocationExecutable,

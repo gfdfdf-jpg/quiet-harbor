@@ -1,8 +1,8 @@
-import type { ReviewDependencyGraphDeclaration } from '../../../core/review-dependency-graph';
 import type { NormalizedReviewCatalog } from '../../../core/review-catalog';
 import type { ReviewCapabilitiesConfigMap } from '../../../core/review-capabilities';
 import type { ReviewCatalogMigrationParity } from '../../../core/review-catalog-migration';
 import type { ProfilesData } from '../../../policy/profile-resolver';
+import type { SkillRiskBinding } from '../../../runtime/skill-content-risk-acceptance';
 
 export type ReviewCatalogMutationOperation =
     | 'create'
@@ -95,6 +95,7 @@ export interface ReviewCatalogManagementPlan {
     before_state_sha256: string;
     after_state_sha256: string;
     plan_sha256: string;
+    skill_content_bindings?: SkillRiskBinding[];
     changed: boolean;
     changes: ReviewCatalogManagedFileChange[];
     diff: ReviewCatalogSemanticDiffEntry[];
@@ -128,7 +129,3 @@ export interface ReviewCatalogTransactionResult {
     backup_path: string | null;
     protected_manifest_path: string;
 }
-
-export type MutableProfileWithGraph = ProfilesData['built_in_profiles'][string] & {
-    review_dependency_graph?: ReviewDependencyGraphDeclaration;
-};

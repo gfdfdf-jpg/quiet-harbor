@@ -77,102 +77,48 @@ export function runInstallTaskStage(options: RunInstallTaskStageOptions): void {
     ));
 }
 
-function runInstallTaskStageLocked(options: RunInstallTaskStageOptions): void {
-    const {
-        sourceRoot,
-        targetRoot,
-        dryRun,
-        preserveExisting,
-        answerDependentOnly,
-        filesystem
-    } = options;
+/** Moves the rows of an existing queue onto the current template. */
+function alignExistingTaskFile(options: RunInstallTaskStageOptions, sourcePath: string, destPath: string): void {
+    const { dryRun, preserveExisting, answerDependentOnly, filesystem } = options;
     const { metrics } = filesystem;
-
-    if (!answerDependentOnly) {
-        for (const relativePath of [TASK_QUEUE_FILENAME]) {
-            const sourcePath = path.join(sourceRoot, relativePath);
-            if (!pathExists(sourcePath)) continue;
-            const destPath = path.join(targetRoot, relativePath);
-            const destDir = path.dirname(destPath);
-            if (!pathExists(destDir) && !dryRun) {
-                ensureDirectory(destDir);
-            }
-
-            if (inspectSafeTaskFile(destPath, targetRoot)) {
-                if (!dryRun) {
-                    filesystem.backupFile(destPath, relativePath);
-                }
-                const templateContent = filesystem.getTemplateContent(sourcePath, relativePath);
-                if (templateContent !== null) {
-                    const existingContent = readTextFile(destPath);
-                    const nextContent = buildTaskContentPreservingExplicitEmptyQueue(
-                        templateContent,
-                        existingContent
-                    );
-                    if (preserveExisting) metrics.skippedExisting++;
-                    if (nextContent && nextContent !== existingContent) {
-                        if (!dryRun) {
-                            filesystem.writeTextFile(destPath, nextContent);
-                        }
-                        metrics.aligned++;
-                    }
-                    if (!preserveExisting) metrics.deployed++;
-                }
-                continue;
-            }
-
-            const content = filesystem.getTemplateContent(sourcePath, relativePath);
-            if (content && !dryRun) {
-                filesystem.writeTextFile(destPath, content);
-            }
-            metrics.deployed++;
-        }
-        return;
-    }
-
-    const taskSourcePath = path.join(sourceRoot, TASK_QUEUE_FILENAME);
-    const taskDestPath = path.join(targetRoot, TASK_QUEUE_FILENAME);
-    if (!pathExists(taskSourcePath)) {
-        return;
-    }
-    if (inspectSafeTaskFile(taskDestPath, targetRoot)) {
-        if (!dryRun) {
-            filesystem.backupFile(taskDestPath, TASK_QUEUE_FILENAME);
-        }
-        const templateContent = filesystem.getTemplateContent(
-            taskSourcePath,
-            TASK_QUEUE_FILENAME
-        );
-        if (templateContent !== null) {
-            if (dryRun) {
-                const existingContent = readTextFile(taskDestPath);
-                const nextContent = buildTaskContentPreservingExplicitEmptyQueue(
-                    templateContent,
-                    existingContent
-                );
-                if (nextContent && nextContent !== existingContent) {
-                    metrics.aligned++;
-                }
-            } else {
-                const existingContent = readTextFile(taskDestPath);
-                const nextContent = buildTaskContentPreservingExplicitEmptyQueue(
-                    templateContent,
-                    existingContent
-                );
-                if (nextContent && nextContent !== existingContent) {
-                    filesystem.writeTextFile(taskDestPath, nextContent);
-                    metrics.aligned++;
-                }
-            }
-        }
-        return;
-    }
     if (!dryRun) {
-        ensureDirectory(path.dirname(taskDestPath));
-        const content = filesystem.getTemplateContent(taskSourcePath, TASK_QUEUE_FILENAME);
-        if (content) {
-            filesystem.writeTextFile(taskDestPath, content);
+        filesystem.backupFile(destPath, TASK_QUEUE_FILENAME);
+    }
+    const templateContent = filesystem.getTemplateContent(sourcePath, TASK_QUEUE_FILENAME);
+    if (templateContent === null) return;
+
+    const existingContent = readTextFile(destPath);
+    const nextContent = buildTaskContentPreservingExplicitEmptyQueue(templateContent, existingContent);
+    if (!answerDependentOnly && preserveExisting) metrics.skippedExisting++;
+    if (nextContent && nextContent !== existingContent) {
+        if (!dryRun) {
+            filesystem.writeTextFile(destPath, nextContent);
+        }
+        metrics.aligned++;
+    }
+    if (!answerDependentOnly && !preserveExisting) metrics.deployed++;
+}
+
+function runInstallTaskStageLocked(options: RunInstallTaskStageOptions): void {
+    const { sourceRoot, targetRoot, dryRun, answerDependentOnly, filesystem } = options;
+    const sourcePath = path.join(sourceRoot, TASK_QUEUE_FILENAME);
+    const destPath = path.join(targetRoot, TASK_QUEUE_FILENAME);
+    if (!pathExists(sourcePath)) return;
+    const destDir = path.dirname(destPath);
+    if (!dryRun && !pathExists(destDir)) {
+        ensureDirectory(destDir);
+    }
+
+    if (inspectSafeTaskFile(destPath, targetRoot)) {
+        alignExistingTaskFile(options, sourcePath, destPath);
+        return;
+    }
+    // An answer-dependent dry run only counts the missing file.
+    if (!answerDependentOnly || !dryRun) {
+        const content = filesystem.getTemplateContent(sourcePath, TASK_QUEUE_FILENAME);
+        if (content && !dryRun) {
+            filesystem.writeTextFile(destPath, content);
         }
     }
-    metrics.deployed++;
+    filesystem.metrics.deployed++;
 }

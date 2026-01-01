@@ -1,7 +1,9 @@
 import * as path from 'node:path';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { evaluateReviewCycleGuard } from '../../core/review-cycle-guard';
-import { readNormalizedReviewCycleGuardConfig } from './next-step-review-cycle-guard-config';
+import { readInvocationVerifiedEventIndex } from '../../gate-runtime/timeline/task-events-integrity';
+import { normalizedEventsOfType } from '../../gate-runtime/timeline/task-verified-event-index';
+import { readTaskReviewCycleGuardConfig } from './next-step-review-cycle-guard-config';
 import { readCapturedClosedReviewGuard } from '../review-attempts/review-closed-cycle-capture';
 import { readCurrentReviewCyclePreflightFingerprints } from './next-step-review-cycle-scope';
 import { readReviewCycleGuardAttempts } from './next-step-review-cycle-guard-attempts';
@@ -12,8 +14,13 @@ export function readReviewCycleGuardEvaluation(
     eventsRoot: string,
     taskId: string
 ): ReviewCycleGuardReadEvaluationResult {
-    const reviewCycleGuardConfig = readNormalizedReviewCycleGuardConfig(repoRoot);
-    if (!reviewCycleGuardConfig.enabled) {
+    const reviewCycleGuardConfig = readTaskReviewCycleGuardConfig(repoRoot, eventsRoot, taskId);
+    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
+    const verified = reviewCycleGuardConfig.enabled ? readInvocationVerifiedEventIndex(timelinePath, taskId) : null;
+    // With no recorded attempts the verified timeline is sufficient to evaluate the empty history.
+    // Only histories with review evidence need to authenticate a derived summary and its producer code.
+    if (!reviewCycleGuardConfig.enabled
+        || (verified && normalizedEventsOfType(verified.normalizedEvents, 'REVIEW_RECORDED')?.length === 0)) {
         const diagnostics = buildReviewCycleAttemptDiagnostics([], reviewCycleGuardConfig.excluded_review_types);
         const evaluation = evaluateReviewCycleGuard(reviewCycleGuardConfig, {
             attempts: [],
@@ -25,7 +32,6 @@ export function readReviewCycleGuardEvaluation(
         };
     }
 
-    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     const closed = readCapturedClosedReviewGuard({ repoRoot, eventsRoot, taskId, config: reviewCycleGuardConfig });
     if (closed) return closed;
     const reviewCycleAttempts = readReviewCycleGuardAttempts(

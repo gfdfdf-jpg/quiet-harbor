@@ -1,7 +1,7 @@
 import { filterBuildOutputScopePaths } from '../../core/build-output-paths';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
 import { parsePorcelainV1Z, splitNulRecords } from '../../core/git-path-output';
-import { getWorkspaceSnapshot } from '../compile/compile-gate';
+import { readTaskWorkspaceSnapshot } from '../workspace/task-workspace-scope';
 import { isSplitCheckpointDetectionSource } from '../split-required/split-checkpoint-scope';
 import {
     buildDomainScopeFingerprints,
@@ -17,7 +17,7 @@ import { validateReviewTriggerPolicy, type ReviewTriggerPolicy } from '../../pol
 
 const STAGED_DETECTION_SOURCES = new Set(['git_staged_only', 'git_staged_plus_untracked']);
 
-type WorkspaceSnapshot = ReturnType<typeof getWorkspaceSnapshot>;
+type WorkspaceSnapshot = ReturnType<typeof readTaskWorkspaceSnapshot>;
 
 export interface ReviewTreeStateFreshnessCache {
     currentScopeSnapshots: Map<string, WorkspaceSnapshot>;
@@ -371,6 +371,7 @@ function formatPathList(paths: string[], max = 8): string {
 }
 
 function getCurrentScopeSnapshot(options: {
+    taskId: string;
     repoRoot: string;
     detectionSource: string;
     includeUntracked: boolean;
@@ -382,19 +383,15 @@ function getCurrentScopeSnapshot(options: {
         repo_root: normalizePath(options.repoRoot),
         detection_source: options.detectionSource,
         include_untracked: options.includeUntracked,
+        task_id: options.taskId,
         stored_changed_files: normalizedStoredChangedFiles
     });
     const cached = options.freshnessCache?.currentScopeSnapshots.get(key);
     if (cached) {
         return cached;
     }
-    const snapshot = getWorkspaceSnapshot(
-        options.repoRoot,
-        options.detectionSource,
-        options.includeUntracked,
-        options.detectionSource === 'explicit_changed_files' || isSplitCheckpointDetectionSource(options.detectionSource)
-            ? normalizedStoredChangedFiles
-            : []
+    const snapshot = readTaskWorkspaceSnapshot(
+        options.repoRoot, options.taskId, options.detectionSource, options.includeUntracked, normalizedStoredChangedFiles
     );
     options.freshnessCache?.currentScopeSnapshots.set(key, snapshot);
     return snapshot;
@@ -471,10 +468,8 @@ export function assertReviewTreeStateFresh(options: {
     const includeUntracked = getOptionalBoolean(storedTreeState.include_untracked);
     const storedChangedFiles = normalizeStringArray(storedTreeState.changed_files);
     const currentScopeSnapshot = getCurrentScopeSnapshot({
-        repoRoot: options.repoRoot,
-        detectionSource,
-        includeUntracked,
-        storedChangedFiles,
+        repoRoot: options.repoRoot, taskId: String(options.reviewContext.task_id || ''),
+        detectionSource, includeUntracked, storedChangedFiles,
         freshnessCache: options.freshnessCache
     });
     const currentChangedFiles = normalizeStringArray(currentScopeSnapshot.changed_files);

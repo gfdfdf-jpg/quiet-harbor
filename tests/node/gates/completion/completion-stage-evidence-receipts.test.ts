@@ -216,7 +216,6 @@ describe('gates/completion — review receipt field validation', () => {
             '/repo/garda-agent-orchestrator/runtime/task-events/T-123.jsonl',
             'GitHubCopilot',
             'Codex',
-            false,
             'provider_bridge'
         );
 

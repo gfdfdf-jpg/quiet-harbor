@@ -5,11 +5,10 @@ import {
     PROJECT_MEMORY_REFRESH_HANDOFF_PROMPT
 } from '../../core/project-memory-rollout';
 import {
-    buildFullSuiteDisabledGuidance,
     buildNextStepNavigatorGuidance,
-    buildTaskStartNavigatorPrompt
+    buildTaskStartNavigatorPrompt,
+    FOREIGN_CHANGES_RULE
 } from '../../core/onboarding-contract';
-import { resolveBundleName } from '../../core/constants';
 import { buildSetupStartBannerSentence } from '../../core/orchestrator-start-banner';
 import { writeProtectedControlPlaneManifest } from '../../gates/shared';
 import { computeReviewCapabilities, syncReviewCapabilities, writeSkillsIndex } from '../../runtime/skills';
@@ -18,6 +17,7 @@ import { readReviewCapabilitiesConfigFile } from '../../core/review-capabilities
 import { isDeepStrictEqual } from 'node:util';
 import {
     buildGitignoreEntries,
+    excludeUserOwnedAgentsFile,
     syncManagedAgentignoreActiveBlockInContent,
     syncManagedGitignoreBlockInContent
 } from '../content-builders';
@@ -35,7 +35,6 @@ import {
 } from '../command-constants';
 import { buildMigrationReportLines, type ProjectMemoryMigrationResult } from '../project-memory/project-memory-migration';
 import type { ProjectMemoryBootstrapReport } from '../project-memory/project-memory-builder';
-import { ruleRefreshReportLines } from '../rule-refresh-files';
 import { RULE_FILES } from '../rule-materialization';
 import type {
     InitProjectDiscovery,
@@ -47,37 +46,14 @@ import {
     buildSourceInventoryLines,
     collectSourceInventory
 } from './init-filesystem';
-import { getFullSuiteEnabledDiagnostic, hasAnyActiveTask } from './init-config-stage';
-
-interface BuildInitReportOptions {
-    timestampIso: string;
-    projectName: string;
-    targetRoot: string;
-    ruleSourceMap: RuleSourceMapEntry[];
-    ruleFiles: readonly string[];
-    copiedSupportDirs: number;
-    configMergeStatuses: Record<string, string>;
-    lang: string;
-    brevity: string;
-    trimmedSoT: string;
-    enforceNoAutoCommit: boolean;
-    tokenEconomyEnabled: boolean;
-    discovery: InitProjectDiscovery;
-    sourceInventory: SourceInventory;
-    reviewCapabilitiesSync: ReviewCapabilitiesSyncResult | null;
-    projectMemoryBootstrapReport: ProjectMemoryBootstrapReport;
-    projectMemoryMaintenanceSummaryLine: string;
-    projectMemoryRefreshHandoffPrompt: string;
-    optionalQualityChecksNotice: string | null;
-    legacyStyleGuidanceActive?: boolean;
-}
+import { hasAnyActiveTask } from './init-config-stage';
+import { buildInitReportLines } from './init-report';
 
 interface BuildUsageOptions {
     lang: string;
     brevity: string;
     canonicalEntrypoint: string;
     enforceNoAutoCommit: boolean;
-    fullSuiteValidationEnabled: boolean;
 }
 
 export interface RunInitReportingStageOptions {
@@ -129,134 +105,10 @@ export const USAGE_CONTRACT_MARKERS = {
     indexingNote: '<!-- garda:usage-contract:indexing-note -->'
 } as const;
 
-function buildInitReportLines(opts: BuildInitReportOptions): string[] {
-    const {
-        timestampIso,
-        projectName,
-        targetRoot,
-        ruleSourceMap,
-        ruleFiles,
-        copiedSupportDirs,
-        configMergeStatuses,
-        lang,
-        brevity,
-        trimmedSoT,
-        enforceNoAutoCommit,
-        tokenEconomyEnabled,
-        discovery,
-        sourceInventory,
-        reviewCapabilitiesSync,
-        projectMemoryBootstrapReport,
-        projectMemoryMaintenanceSummaryLine,
-        projectMemoryRefreshHandoffPrompt,
-        optionalQualityChecksNotice,
-        legacyStyleGuidanceActive
-    } = opts;
-    const normalized = targetRoot.replace(/\\/g, '/');
-    const tick = '`';
-    const stackSummary = discovery.detectedStacks.length > 0
-        ? discovery.detectedStacks.join(', ')
-        : 'none detected';
-    const dirSummary = discovery.topLevelDirectories.length > 0
-        ? discovery.topLevelDirectories.slice(0, 10).join(', ')
-        : 'none detected';
-    const enabledOptionalReviews = reviewCapabilitiesSync
-        ? Object.entries(reviewCapabilitiesSync.capabilities)
-            .filter(([key, enabled]) => !['code', 'db', 'security', 'refactor'].includes(key) && enabled)
-            .map(([key]) => key)
-            .sort()
-        : [];
-
-    const lines = [
-        '# Init Report', '',
-        `Generated at: ${timestampIso}`,
-        `Project: ${projectName}`,
-        `Target root: ${normalized}`, '',
-        '## Summary',
-        `- Rule files materialized in ${tick}${resolveBundleName()}/live/docs/agent-rules${tick}: ${ruleFiles.length}`,
-        `- Support directories synced into ${tick}${resolveBundleName()}/live${tick}: ${copiedSupportDirs}`,
-        '- Review capabilities config sync policy: preserve existing live values, normalize legacy keys/shapes, and fill missing keys from template.',
-        `- Review capabilities config merge status: ${configMergeStatuses['review-capabilities'] || 'n/a'}`,
-        '- Paths config sync policy: preserve existing live values, normalize legacy keys/shapes, and fill missing keys from template.',
-        `- Paths config merge status: ${configMergeStatuses['paths'] || 'n/a'}`,
-        '- Token economy config sync policy: preserve existing live values, normalize legacy keys/shapes, and fill missing keys from template.',
-        `- Token economy config merge status: ${configMergeStatuses['token-economy'] || 'n/a'}`,
-        '- Output filters config sync policy: preserve existing live values, normalize legacy keys/shapes, and fill missing keys from template.',
-        `- Output filters config merge status: ${configMergeStatuses['output-filters'] || 'n/a'}`,
-        '- Skill packs config sync policy: preserve existing live values, normalize legacy keys/shapes, and fill missing keys from template.',
-        `- Skill packs config merge status: ${configMergeStatuses['skill-packs'] || 'n/a'}`,
-        '- Optional skill selection policy config sync policy: preserve existing live values and fill missing keys from template.',
-        `- Optional skill selection policy config merge status: ${configMergeStatuses['optional-skill-selection-policy'] || 'n/a'}`,
-        '- Isolation mode config sync policy: preserve existing live values, fill missing keys from template.',
-        `- Isolation mode config merge status: ${configMergeStatuses['isolation-mode'] || 'n/a'}`,
-        '- Profiles config sync policy: preserve existing live values and user profiles, fill ordinary missing keys from template, and keep legacy remediation-mode policy omission FULL-only until explicit migration.',
-        `- Profiles config merge status: ${configMergeStatuses['profiles'] || 'n/a'}`,
-        '- Review artifact storage config sync policy: preserve existing live values, fill missing keys from template.',
-        `- Review artifact storage config merge status: ${configMergeStatuses['review-artifact-storage'] || 'n/a'}`,
-        '- Runtime retention config sync policy: preserve existing live values, fill missing keys from template.',
-        `- Runtime retention config merge status: ${configMergeStatuses['runtime-retention'] || 'n/a'}`,
-        '- Workflow config sync policy: preserve existing live values, fill missing keys from template; if the live file is missing, malformed, or non-object, apply template defaults and report the effective full-suite setting.',
-        `- Workflow config merge status: ${configMergeStatuses['workflow-config'] || 'n/a'}`,
-        '- Root config manifest sync policy: rewrite the canonical root manifest from template on every init/update.',
-        `- Root config manifest merge status: ${configMergeStatuses['garda.config'] || 'n/a'}`,
-        `- Assistant response language: ${lang}`,
-        `- Assistant response brevity: ${brevity}`,
-        `- Source of truth entrypoint: ${trimmedSoT}`,
-        `- Hard no-auto-commit guard: ${enforceNoAutoCommit ? 'enabled' : 'disabled'}`,
-        `- Token economy mode: ${tokenEconomyEnabled ? 'enabled' : 'disabled'}`,
-        `- Project discovery source: ${discovery.source}`,
-        `- Project discovery stack signals: ${stackSummary}`,
-        `- Project discovery top-level directories: ${dirSummary}`,
-        `- Legacy docs discovered in \`docs/agent-rules\`: ${sourceInventory.legacyRuleFiles.length} files`,
-        `- Optional review capabilities enabled from live skills: ${enabledOptionalReviews.length > 0 ? enabledOptionalReviews.join(', ') : 'none'}`,
-        '- Project memory sync policy: add missing seed files only; preserve existing user-owned files without overwrite.',
-        `- ${projectMemoryMaintenanceSummaryLine}`,
-        `- Project memory init/refresh prompt: ${projectMemoryRefreshHandoffPrompt}`,
-        `- Project memory copied missing files: ${projectMemoryBootstrapReport.seed.copied_files.length > 0 ? projectMemoryBootstrapReport.seed.copied_files.join(', ') : 'none'}`,
-        `- Project memory preserved files: ${projectMemoryBootstrapReport.seed.preserved_files.length}`,
-        `- Project memory template update notices: ${projectMemoryBootstrapReport.seed.template_update_notices.length}`,
-        '- Contract migration snippets auto-applied: 0',
-        '- No files were moved or deleted; discovery sources were read-only.', '',
-        '## Rule Source Mapping',
-        '| Rule file | Source | Origin | Destination |',
-        '|---|---|---|---|'
-    ];
-
-    if (optionalQualityChecksNotice) {
-        lines.splice(
-            lines.indexOf('- Contract migration snippets auto-applied: 0'),
-            0,
-            `- Optional quality checks notice: ${optionalQualityChecksNotice}`
-        );
-    }
-
-    for (const item of ruleSourceMap) {
-        lines.push(`| ${item.ruleFile} | ${tick}${item.source}${tick} | ${item.origin} | ${tick}${item.destination}${tick} |`);
-    }
-
-    lines.push('', ...ruleRefreshReportLines(ruleSourceMap));
-    lines.push('', '## Context Fill Policy');
-    lines.push('- Project-owned rules (`10/20/30`) prefer legacy docs, then live content, then template defaults.');
-    lines.push('- Garda-owned rules (`00/35/70/80/90`) always use current templates. Mixed rules (`40/50/60`) refresh marked Garda sections and retain project bytes; unrecognized structures are preserved with warnings. Prior replaced live copies are saved under runtime/update-reports.');
-    lines.push(`- Selected source-of-truth entrypoint (${tick}${trimmedSoT}${tick}) is provided by installer and points to ${tick}${resolveBundleName()}/live/docs/agent-rules/*${tick}.`);
-
-    if (legacyStyleGuidanceActive) {
-        lines.push('', '## Update Notices');
-        lines.push('- **Style Guidance Update**: A new style contract is available, but was not applied because `docs/project-memory/` already has content and your `30-code-style.md` contains custom rules.');
-        lines.push(`- The updated templates have been scaffolded as ${tick}${resolveBundleName()}/live/docs/agent-rules/30-code-style.template.md${tick} and ${tick}${resolveBundleName()}/live/docs/project-memory/conventions.template.md${tick}.`);
-        lines.push('- Review them and manually update your code style or project memory to adopt the new contract. Delete the `.legacy-style-contract` marker when done.');
-    }
-
-    if (projectMemoryBootstrapReport.seed.template_update_notices.length > 0) {
-        lines.push('', '## Project Memory Update Notices');
-        lines.push(`- Existing files under ${tick}${resolveBundleName()}/live/docs/project-memory${tick} are user-owned and were preserved.`);
-        lines.push('- Template guidance changed for the files below; review manually if you want to adopt the new guidance.');
-        for (const notice of projectMemoryBootstrapReport.seed.template_update_notices) {
-            lines.push(`- ${tick}${notice.livePath}${tick} preserved; compare with template ${tick}${notice.templatePath}${tick}.`);
-        }
-    }
-
-    return lines;
+/** Replaces only the two header lines of USAGE.md that `buildUsageLines` writes from the answers. */
+export function applyUsageAssistantDefaults(content: string, language: string, brevity: string): string {
+    return content.replace(/^(# Usage Instructions\r?\n\r?\nPath: `garda-agent-orchestrator\/live\/USAGE\.md`\r?\n\r?\n)Language: .*(\r?\n)Default response brevity: .*/,
+        (_header, heading: string, newline: string) => `${heading}Language: ${language}${newline}Default response brevity: ${brevity}`);
 }
 
 function buildUsageLines(opts: BuildUsageOptions): string[] {
@@ -264,16 +116,13 @@ function buildUsageLines(opts: BuildUsageOptions): string[] {
         lang,
         brevity,
         canonicalEntrypoint,
-        enforceNoAutoCommit,
-        fullSuiteValidationEnabled
+        enforceNoAutoCommit
     } = opts;
     const cliCommand = getNodeBundleCliCommand();
     const commitGuardLine = enforceNoAutoCommit
         ? `Hard no-auto-commit guard is enabled. It blocks detected agent-session commits while normal human commits remain available; for intentional manual commits from the same agent shell use: \`${getNodeHumanCommitCommand()}\`.`
         : 'Hard no-auto-commit guard is disabled.';
-    const fullSuiteLine = fullSuiteValidationEnabled
-        ? '- Mandatory full-suite validation is enabled through `garda-agent-orchestrator/live/config/workflow-config.json`; `next-step` routes `full-suite-validation` with the configured command when required.'
-        : `- ${buildFullSuiteDisabledGuidance(cliCommand)}`;
+    const fullSuiteLine = `- Run \`${cliCommand} workflow show --target-root "."\` for current task test settings. Follow \`next-step\` when task-test-validation is required.`;
 
     return [
         '# Usage Instructions', '',
@@ -299,15 +148,15 @@ function buildUsageLines(opts: BuildUsageOptions): string[] {
         '- Scope budget, review-cycle guard, task-reset availability, and project-memory maintenance are workflow settings. Change them only through `node garda-agent-orchestrator/bin/garda.js workflow set ... --target-root "."`.',
         '- Ordinary document path exceptions live in `garda-agent-orchestrator/live/config/paths.json` as `ordinary_doc_paths`; they are auditable planning/changelog doc exceptions, not a global ignore list.', '',
         USAGE_CONTRACT_MARKERS.fullSuiteValidation,
-        '## Full-Suite Validation',
+        '## Task Test Validation',
         fullSuiteLine,
-        '- Full-suite out-of-scope handling is configured in `workflow-config.json`; do not change it to bypass a failing gate.', '',
+        '- Task test out-of-scope handling is configured in `workflow-config.json`; do not change it to bypass a failing gate.', '',
         USAGE_CONTRACT_MARKERS.indexingNote,
         '## Indexing Note',
         '- Where the host supports indexing controls, exclude `garda-agent-orchestrator/` from application-code, stack-detection, and IDE/AI semantic indexing. Keep explicit Garda rule/config/skill paths and `bin/garda.js` readable to agents.',
         '- Do not infer the project stack or commands from the orchestrator bundle; inspect the host repository outside `garda-agent-orchestrator/` for application evidence.', '',
         '## Scope Safety',
-        '- If the workspace is already dirty before task-mode entry, do not continue as a normal run; isolate the task scope with `--use-staged` or repeated `--changed-file` values before preflight.',
+        `- ${FOREIGN_CHANGES_RULE}`,
         '- Keep generated runtime artifacts out of task scope unless the task explicitly owns them.', '',
         '## Update Workspace',
         `- Interactive update: \`${getNodeInteractiveUpdateCommand()}\``,
@@ -340,29 +189,18 @@ function syncReviewCapabilitiesUnlessTaskActive(targetRoot: string, bundleRoot: 
     return { configPath, capabilities: current };
 }
 
-export function runInitReportingStage(
-    options: RunInitReportingStageOptions
-): InitReportingStageResult {
-    const sourceInventoryPath = path.join(options.liveRoot, 'source-inventory.md');
-    const initReportPath = path.join(options.liveRoot, 'init-report.md');
-    const projectDiscoveryPath = path.join(options.liveRoot, 'project-discovery.md');
-    const usagePath = path.join(options.liveRoot, 'USAGE.md');
-    const skillsIndexPath = path.join(options.liveRoot, 'config', 'skills-index.json');
+/** Refreshes the managed .gitignore block and returns the number of entries it added. */
+function syncGitignore(options: Pick<RunInitReportingStageOptions,
+    'normalizedTarget' | 'resolvedActiveEntryFiles' | 'providerOrchestratorProfiles'
+    | 'claudeOrchestratorFullAccess' | 'providerMinimalism' | 'dryRun'>): number {
     const gitignorePath = path.join(options.normalizedTarget, '.gitignore');
-    const agentignorePath = path.join(options.normalizedTarget, '.agentignore');
-    const sourceInventory = collectSourceInventory(options.targetRoot);
-    const reviewCapabilitiesSync = options.dryRun
-        ? null
-        : syncReviewCapabilitiesUnlessTaskActive(options.targetRoot, options.bundleRoot);
-    const gitignoreEntries = buildGitignoreEntries(
+    const gitignoreEntries = excludeUserOwnedAgentsFile(options.normalizedTarget, buildGitignoreEntries(
         options.resolvedActiveEntryFiles,
         options.providerOrchestratorProfiles,
         options.claudeOrchestratorFullAccess,
         pathExists(path.join(options.normalizedTarget, '.qwen', 'settings.json')),
         options.providerMinimalism
-    );
-    let gitignoreEntriesAdded = 0;
-    let agentignoreUpdated = false;
+    ));
 
     bindContainedDestination(options.normalizedTarget, gitignorePath);
     const existingGitignoreContent = pathExists(gitignorePath)
@@ -373,11 +211,15 @@ export function runInitReportingStage(
         gitignoreEntries,
         options.claudeOrchestratorFullAccess
     );
-    gitignoreEntriesAdded = gitignoreSync.addedEntries;
     if (!options.dryRun && gitignoreSync.changed) {
         writeContainedFile(options.normalizedTarget, gitignorePath, gitignoreSync.content);
     }
+    return gitignoreSync.addedEntries;
+}
 
+/** Refreshes the managed .agentignore block and reports whether its text changed. */
+function syncAgentignore(options: Pick<RunInitReportingStageOptions, 'normalizedTarget' | 'bundleRoot' | 'dryRun'>): boolean {
+    const agentignorePath = path.join(options.normalizedTarget, '.agentignore');
     bindContainedDestination(options.normalizedTarget, agentignorePath);
     const existingAgentignoreContent = pathExists(agentignorePath)
         ? readTextFile(agentignorePath)
@@ -386,10 +228,26 @@ export function runInitReportingStage(
         existingAgentignoreContent,
         path.basename(options.bundleRoot)
     );
-    agentignoreUpdated = agentignoreSync.changed;
     if (!options.dryRun && agentignoreSync.changed) {
         writeContainedFile(options.normalizedTarget, agentignorePath, agentignoreSync.content);
     }
+    return agentignoreSync.changed;
+}
+
+export function runInitReportingStage(
+    options: RunInitReportingStageOptions
+): InitReportingStageResult {
+    const sourceInventoryPath = path.join(options.liveRoot, 'source-inventory.md');
+    const initReportPath = path.join(options.liveRoot, 'init-report.md');
+    const projectDiscoveryPath = path.join(options.liveRoot, 'project-discovery.md');
+    const usagePath = path.join(options.liveRoot, 'USAGE.md');
+    const skillsIndexPath = path.join(options.liveRoot, 'config', 'skills-index.json');
+    const sourceInventory = collectSourceInventory(options.targetRoot);
+    const reviewCapabilitiesSync = options.dryRun
+        ? null
+        : syncReviewCapabilitiesUnlessTaskActive(options.targetRoot, options.bundleRoot);
+    const gitignoreEntriesAdded = syncGitignore(options);
+    const agentignoreUpdated = syncAgentignore(options);
 
     if (!options.dryRun) {
         const inventoryLines = buildSourceInventoryLines(
@@ -434,10 +292,7 @@ export function runInitReportingStage(
                 lang: options.lang,
                 brevity: options.brevity,
                 canonicalEntrypoint: options.canonicalEntrypoint,
-                enforceNoAutoCommit: options.enforceNoAutoCommit,
-                fullSuiteValidationEnabled: (
-                    getFullSuiteEnabledDiagnostic(options.materializedWorkflowConfig) === 'true'
-                )
+                enforceNoAutoCommit: options.enforceNoAutoCommit
             });
             writeContainedFile(options.normalizedTarget, usagePath, usageLines.join('\r\n'));
         }

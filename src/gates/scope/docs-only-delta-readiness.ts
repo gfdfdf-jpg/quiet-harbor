@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import { hasGitWorktreeMetadata } from '../../core/git-helpers';
 
 import {
     getClassificationConfig,
@@ -288,7 +289,8 @@ export function readCurrentGitWorkspaceSnapshot(
                 noCache: true,
                 readOnly: true
             });
-    } catch {
+    } catch (error) {
+        if (hasGitWorktreeMetadata(repoRoot)) throw error;
         return null;
     }
 }

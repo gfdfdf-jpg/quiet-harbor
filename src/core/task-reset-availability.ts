@@ -1,3 +1,4 @@
+import { readInvocationTextFile } from './invocation-file-observation';
 import * as fs from 'node:fs';
 import { assertWorkflowTransactionReadable } from './workflow-transaction-state';
 import * as path from 'node:path';
@@ -10,9 +11,11 @@ import {
     resolveProtectedControlPlaneManifestPath
 } from './protected-control-plane-contracts';
 import { validateWorkflowConfig } from '../schemas/config-artifacts';
+import { isAuthenticatedWorkflowMigration } from './auth/local-commit-availability';
 import { isPlainRecord } from './records';
 
 export interface TaskResetAvailability {
+    configInvalid?: boolean;
     enabled: boolean;
     configuredEnabled: boolean;
     auditedEnablement: boolean;
@@ -21,13 +24,10 @@ export interface TaskResetAvailability {
     remediationCommand: string;
 }
 
-interface WorkflowConfigAuditRecord {
-    event_source?: unknown;
-    command?: unknown;
-    changed_fields?: unknown;
-    before_sha256?: unknown;
-    after_sha256?: unknown;
-    line_sha256?: string;
+interface WorkflowConfigAuditEntry {
+    /** Exactly the parsed line: migration signatures cover every field, so nothing may be added here. */
+    record: Record<string, unknown>;
+    lineSha256: string;
 }
 
 interface TaskResetEnablementReceipt {
@@ -65,17 +65,21 @@ function normalizeSha256(value: unknown): string | null {
     return /^[a-f0-9]{64}$/u.test(text) ? text : null;
 }
 
-function recordChangedTaskResetEnabled(record: WorkflowConfigAuditRecord): boolean {
+function resolveLiveWorkflowConfigPath(repoRoot: string): string {
+    return joinOrchestratorPath(repoRoot, path.join('live', 'config', 'workflow-config.json'));
+}
+
+function recordChangedTaskResetEnabled(record: Record<string, unknown>): boolean {
     return Array.isArray(record.changed_fields)
         && record.changed_fields.some((field) => String(field || '').trim() === 'task_reset.enabled');
 }
 
-function readWorkflowConfigAuditRecords(auditPath: string): WorkflowConfigAuditRecord[] {
+function readWorkflowConfigAuditEntries(auditPath: string): WorkflowConfigAuditEntry[] {
     if (!fileExists(auditPath)) {
         return [];
     }
 
-    const records: WorkflowConfigAuditRecord[] = [];
+    const entries: WorkflowConfigAuditEntry[] = [];
     for (const line of fs.readFileSync(auditPath, 'utf8').split(/\r?\n/u)) {
         const trimmed = line.trim();
         if (!trimmed) {
@@ -84,16 +88,13 @@ function readWorkflowConfigAuditRecords(auditPath: string): WorkflowConfigAuditR
         try {
             const parsed = JSON.parse(trimmed) as unknown;
             if (isPlainRecord(parsed)) {
-                records.push({
-                    ...(parsed as WorkflowConfigAuditRecord),
-                    line_sha256: sha256Text(trimmed)
-                });
+                entries.push({ record: parsed, lineSha256: sha256Text(trimmed) });
             }
         } catch {
             // Ignore malformed legacy audit rows; they cannot authorize reset.
         }
     }
-    return records;
+    return entries;
 }
 
 export function resolveTaskResetEnablementReceiptPath(repoRoot: string): string {
@@ -176,7 +177,7 @@ function readProtectedReceiptEvidence(repoRoot: string): ProtectedReceiptEvidenc
 function receiptMatchesAuditRecord(
     receipt: TaskResetEnablementReceipt | null,
     protectedReceiptEvidence: ProtectedReceiptEvidence,
-    record: WorkflowConfigAuditRecord
+    { record, lineSha256 }: WorkflowConfigAuditEntry
 ): boolean {
     if (!receipt) {
         return false;
@@ -197,7 +198,7 @@ function receiptMatchesAuditRecord(
     if (normalizeSha256(receipt.after_sha256) !== normalizeSha256(record.after_sha256)) {
         return false;
     }
-    if (normalizeSha256(receipt.audit_record_sha256) !== normalizeSha256(record.line_sha256)) {
+    if (normalizeSha256(receipt.audit_record_sha256) !== lineSha256) {
         return false;
     }
     const receiptSha256 = normalizeSha256(receipt.receipt_sha256);
@@ -205,6 +206,39 @@ function receiptMatchesAuditRecord(
         return false;
     }
     return receiptSha256 === sha256Text(JSON.stringify(buildTaskResetReceiptHashPayload(receipt)));
+}
+
+function isSameResolvedPath(left: string, right: string): boolean {
+    const normalize = (value: string): string => process.platform === 'win32' ? value.toLowerCase() : value;
+    return normalize(path.resolve(left)) === normalize(path.resolve(right));
+}
+
+/**
+ * Lifecycle migrations rewrite the config bytes but are signed as preserving permissions, so they carry the grant
+ * forward without a new receipt. Entries are read in audit order: a link counts only after the config it starts from
+ * is already covered. Every other row neither extends nor revokes the grant; revocation rewrites the receipt.
+ */
+function isConfigCoveredBySignedMigrations(
+    repoRoot: string,
+    grantedConfigHash: string,
+    laterEntries: readonly WorkflowConfigAuditEntry[],
+    currentConfigHash: string
+): boolean {
+    const liveConfigPath = resolveLiveWorkflowConfigPath(repoRoot);
+    const coveredConfigHashes = new Set([grantedConfigHash]);
+    for (const { record } of laterEntries) {
+        const beforeHash = normalizeSha256(record.before_sha256);
+        const afterHash = normalizeSha256(record.after_sha256);
+        if (!beforeHash || !afterHash || !coveredConfigHashes.has(beforeHash)) {
+            continue;
+        }
+        if (typeof record.config_path === 'string'
+            && isSameResolvedPath(path.resolve(repoRoot, record.config_path), liveConfigPath)
+            && isAuthenticatedWorkflowMigration(repoRoot, record)) {
+            coveredConfigHashes.add(afterHash);
+        }
+    }
+    return coveredConfigHashes.has(currentConfigHash);
 }
 
 export function hasAuditedTaskResetEnablement(repoRoot: string, currentConfigSha256: string): boolean {
@@ -215,30 +249,27 @@ export function hasAuditedTaskResetEnablement(repoRoot: string, currentConfigSha
     if (!currentConfigHash) {
         return false;
     }
-    for (const record of readWorkflowConfigAuditRecords(auditPath)) {
-        if (String(record.event_source || '') !== 'workflow-config-set') {
-            continue;
-        }
-        if (String(record.command || '') !== 'workflow set') {
-            continue;
-        }
-        if (normalizeSha256(record.after_sha256) === currentConfigHash
-            && recordChangedTaskResetEnabled(record)
-            && receiptMatchesAuditRecord(receipt, protectedReceiptEvidence, record)) {
-            return true;
-        }
+    const entries = readWorkflowConfigAuditEntries(auditPath);
+    const grantIndex = entries.findIndex((entry) => String(entry.record.event_source || '') === 'workflow-config-set'
+        && String(entry.record.command || '') === 'workflow set'
+        && recordChangedTaskResetEnabled(entry.record)
+        && receiptMatchesAuditRecord(receipt, protectedReceiptEvidence, entry));
+    const grantedConfigHash = grantIndex < 0 ? null : normalizeSha256(entries[grantIndex].record.after_sha256);
+    if (!grantedConfigHash) {
+        return false;
     }
-    return false;
+    return grantedConfigHash === currentConfigHash
+        || isConfigCoveredBySignedMigrations(repoRoot, grantedConfigHash, entries.slice(grantIndex + 1), currentConfigHash);
 }
 
-function buildRemediationCommand(): string {
-    return 'garda workflow set --target-root "." --task-reset-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"';
+export function buildTaskResetEnablementCommand(cliPrefix = 'garda'): string {
+    return `${cliPrefix} workflow set --target-root "." --task-reset-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`;
 }
 
 export function resolveTaskResetAvailability(repoRoot: string): TaskResetAvailability {
-    const configPath = joinOrchestratorPath(repoRoot, path.join('live', 'config', 'workflow-config.json'));
+    const configPath = resolveLiveWorkflowConfigPath(repoRoot);
     assertWorkflowTransactionReadable(path.dirname(path.dirname(path.dirname(configPath))));
-    const remediationCommand = buildRemediationCommand();
+    const remediationCommand = buildTaskResetEnablementCommand();
     if (!fileExists(configPath)) {
         return {
             enabled: false,
@@ -251,7 +282,7 @@ export function resolveTaskResetAvailability(repoRoot: string): TaskResetAvailab
     }
 
     try {
-        const configText = fs.readFileSync(configPath, 'utf8');
+        const configText = readInvocationTextFile(configPath);
         const parsed = JSON.parse(configText) as unknown;
         const validated = validateWorkflowConfig(parsed);
         const defaultTaskReset = buildDefaultWorkflowConfig().task_reset as unknown as Record<string, unknown>;
@@ -286,6 +317,7 @@ export function resolveTaskResetAvailability(repoRoot: string): TaskResetAvailab
             configuredEnabled: false,
             auditedEnablement: false,
             configPath,
+            configInvalid: true,
             disabledReason: `workflow-config.json is invalid: ${error instanceof Error ? error.message : String(error)}`,
             remediationCommand
         };

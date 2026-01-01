@@ -308,8 +308,7 @@ describe('gates/build-review-context excerpt selection and runtime identity', ()
             assert.match(blockedLaunchError.message, /provider-native\/internal agent or subagent tool/i);
             assert.match(blockedLaunchError.message, /not a shell command or hand-written artifact/i);
             assert.match(blockedLaunchError.message, /Launch a real subagent using built-in tools/i);
-            assert.match(blockedLaunchError.message, /if for some reason that is impossible right now, you must stop and report this to the user/i);
-            assert.match(blockedLaunchError.message, /this is expected behavior in this repository/i);
+            assert.match(blockedLaunchError.message, /Only when this client cannot start any reviewer at all, stop and report this to the user/i);
             assert.match(blockedLaunchError.message, /stop and report that blocker/i);
             assert.match(blockedLaunchError.message, /instead of fabricating routing, launch, review, receipt, or telemetry evidence/i);
 
@@ -452,7 +451,8 @@ describe('gates/build-review-context excerpt selection and runtime identity', ()
                 runtime_identity_status: customTaskMode.runtime_identity_status,
                 plan_guided: true,
                 plan_path: customTaskMode.plan.plan_path,
-                plan_sha256: customTaskMode.plan.plan_sha256
+                plan_sha256: customTaskMode.plan.plan_sha256,
+                plan_has_required_validation_commands: false
             });
 
             fs.writeFileSync(path.join(orchestratorRoot, 'live', 'config', 'token-economy.json'), JSON.stringify({

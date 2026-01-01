@@ -33,6 +33,7 @@ import {
     releaseFilesystemLock
 } from '../../../../src/gate-runtime/task-events-locking';
 import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { readReviewTaskCard } from '../../../../src/gates/review-context/review-context-task-card';
 import {
     runCliWithCapturedOutput
 } from '../../cli/commands/gate-test-cli-capture';
@@ -112,11 +113,198 @@ function capture(repoRoot: string, changedFiles: string[]) {
     });
 }
 
+function failEventWrite<T>(action: () => T, beforeFailure?: () => void): T {
+    const io = require('../../../../src/gate-runtime/timeline/task-events-io') as {
+        appendMandatoryTaskEvent: typeof appendMandatoryTaskEvent;
+    };
+    const append = io.appendMandatoryTaskEvent;
+    io.appendMandatoryTaskEvent = () => {
+        beforeFailure?.();
+        throw new Error('injected event write failure');
+    };
+    try {
+        return action();
+    } finally {
+        io.appendMandatoryTaskEvent = append;
+    }
+}
+
+function eventCount(repoRoot: string, type: string): number {
+    return readFile(repoRoot, `garda-agent-orchestrator/runtime/task-events/${TASK_ID}.jsonl`)
+        .trim().split('\n').filter(line => JSON.parse(line).event_type === type).length;
+}
+
 describe('split-required WIP capture and restore', () => {
+    it('split recovery keeps child scratch files and accepts only the parent status change', () => {
+        const repoRoot = makeRepo();
+        const child = TASK_ID + '-2';
+        const queue = readFile(repoRoot, 'TASK.md')
+            + `| ${child} | TODO | P1 | workflow | Child | unassigned | 2026-06-30 | strict | Notes |\n`;
+        writeFile(repoRoot, 'TASK.md', queue);
+        runGit(repoRoot, ['commit', '-am', 'add child row']);
+        const prefix = 'garda-agent-orchestrator/runtime/tmp/';
+        const explicit = prefix + child + '-explicit.md';
+        writeFile(repoRoot, explicit, 'explicit');
+        writeFile(repoRoot, prefix + child + '-notes.md', 'child');
+        writeFile(repoRoot, prefix + TASK_ID + '-notes.md', 'parent');
+        writeFile(repoRoot, 'src/a.ts', 'parent work\n');
+        const captured = capture(repoRoot, ['src/a.ts', explicit]);
+        assert.ok(captured.manifest_path, captured.violations.join('\n'));
+        assert.deepEqual(captured.untracked_files, [prefix + TASK_ID + '-notes.md', explicit].sort());
+        assert.equal(fs.existsSync(path.join(repoRoot, explicit)), false);
+        assert.equal(readFile(repoRoot, prefix + child + '-notes.md'), 'child');
+        const request = { repoRoot, taskId: TASK_ID, manifestPath: captured.manifest_path };
+        const split = queue.replace('IN_PROGRESS', '🟫 SPLIT_REQUIRED');
+        writeFile(repoRoot, 'TASK.md', split.replace('Notes', 'Independent change'));
+        assert.equal(restoreSplitRequiredWip(request).status, 'BLOCKED');
+        writeFile(repoRoot, 'TASK.md', split);
+        const restored = restoreSplitRequiredWip(request);
+        assert.equal(restored.status, 'RESTORED', restored.violations.join('\n'));
+        assert.equal(readFile(repoRoot, 'TASK.md'), split);
+        assert.equal(readFile(repoRoot, prefix + TASK_ID + '-notes.md'), 'parent');
+        assert.equal(readFile(repoRoot, explicit), 'explicit');
+        if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(repoRoot, explicit)).mode & 0o077, 0);
+    });
+
+    it('split recovery rejects oversized individual and combined artifacts before suspension', () => {
+        const repoRoot = makeRepo();
+        const large = 'src/large.bin';
+        const file = path.join(repoRoot, large);
+        writeFile(repoRoot, large, '');
+        fs.truncateSync(file, 64 * 1024 * 1024 + 1);
+        const rejected = capture(repoRoot, [large]);
+        assert.equal(rejected.status, 'BLOCKED');
+        assert.match(rejected.violations.join('\n'), /restore limit.*large.bin/u);
+        assert.equal(fs.statSync(file).size, 64 * 1024 * 1024 + 1);
+        fs.truncateSync(file, 3);
+        writeFile(repoRoot, 'src/small.bin', 'abc');
+        // Use a tiny aggregate budget to exercise the boundary without allocating 256 MiB.
+        const limits = require('../../../../src/gates/split-required/split-required-wip-contracts') as {
+            MAX_RESTORE_ARTIFACT_AGGREGATE_BYTES: number;
+        };
+        const normal = limits.MAX_RESTORE_ARTIFACT_AGGREGATE_BYTES;
+        try {
+            limits.MAX_RESTORE_ARTIFACT_AGGREGATE_BYTES = 5;
+            const combined = capture(repoRoot, [large, 'src/small.bin']);
+            assert.equal(combined.status, 'BLOCKED');
+            assert.match(combined.violations.join('\n'), /restore limit.*small.bin/u);
+            assert.equal(readFile(repoRoot, 'src/small.bin'), 'abc');
+            assert.equal(fs.statSync(file).size, 3);
+        } finally {
+            limits.MAX_RESTORE_ARTIFACT_AGGREGATE_BYTES = normal;
+        }
+    });
+
+    for (const advanced of [false, true]) {
+        it('split recovery retries failed restore recording once on ' + (advanced ? 'advanced' : 'original') + ' HEAD', () => {
+            const repoRoot = makeRepo();
+            writeFile(repoRoot, 'src/a.ts', 'parent work\n');
+            runGit(repoRoot, ['add', 'src/a.ts']);
+            writeFile(repoRoot, 'run.sh', '#!/bin/sh\n');
+            if (process.platform !== 'win32') fs.chmodSync(path.join(repoRoot, 'run.sh'), 0o755);
+            const files = ['src/a.ts', 'run.sh'];
+            const captured = capture(repoRoot, files);
+            assert.ok(captured.manifest_path, captured.violations.join('\n'));
+            if (advanced) {
+                writeFile(repoRoot, 'src/b.ts', 'child work\n');
+                runGit(repoRoot, ['commit', '-am', 'child changes']);
+            }
+            const request = { repoRoot, taskId: TASK_ID, manifestPath: captured.manifest_path,
+                includePaths: advanced ? files : [] };
+            const refused = failEventWrite(() => restoreSplitRequiredWip(request));
+            assert.equal(refused.status, 'BLOCKED');
+            assert.match(refused.violations.join('\n'), /injected event write failure/u);
+            assert.equal(runGit(repoRoot, ['status', '--porcelain']), '');
+            assert.equal(eventCount(repoRoot, 'SPLIT_REQUIRED_WIP_RESTORED'), 0);
+            const retried = restoreSplitRequiredWip(request);
+            assert.equal(retried.status, 'RESTORED', retried.violations.join('\n'));
+            assert.equal(eventCount(repoRoot, 'SPLIT_REQUIRED_WIP_RESTORED'), 1);
+            assert.equal(runGit(repoRoot, ['show', ':src/a.ts']), 'parent work\n');
+            assert.equal(readFile(repoRoot, 'run.sh'), '#!/bin/sh\n');
+            if (process.platform !== 'win32') {
+                assert.equal(fs.statSync(path.join(repoRoot, 'run.sh')).mode & 0o777, 0o755 & ~process.umask());
+            }
+        });
+    }
+
+    it('split recovery keeps the previous index if the rollback cannot acquire the index lock', () => {
+        const repoRoot = makeRepo();
+        writeFile(repoRoot, 'src/a.ts', 'parent work\n');
+        runGit(repoRoot, ['add', 'src/a.ts']);
+        const captured = capture(repoRoot, ['src/a.ts']);
+        assert.ok(captured.manifest_path, captured.violations.join('\n'));
+        writeFile(repoRoot, 'src/b.ts', 'child work\n');
+        runGit(repoRoot, ['commit', '-am', 'child changes']);
+        const previous = fs.readFileSync(path.join(repoRoot, '.git/index'));
+        const request = { repoRoot, taskId: TASK_ID, manifestPath: captured.manifest_path, includePaths: ['src/a.ts'] };
+        const refused = failEventWrite(() => restoreSplitRequiredWip(request),
+            () => writeFile(repoRoot, '.git/index.lock', 'busy'));
+        assert.equal(refused.status, 'BLOCKED');
+        const failure = refused.violations.join('\n');
+        assert.match(failure, /injected event write failure/u);
+        const retained = failure.match(/Previous index retained at (.+)/u)?.[1];
+        assert.ok(retained, failure);
+        const temp = path.dirname(retained);
+        assert.equal(path.dirname(temp), os.tmpdir());
+        assert.match(path.basename(temp), /^garda-wip-restore-/u);
+        try {
+            assert.deepEqual(fs.readFileSync(retained), previous);
+            assert.equal(readFile(repoRoot, '.git/index.lock'), 'busy');
+        } finally {
+            fs.rmSync(temp, { recursive: true, force: true });
+        }
+    });
+
+    it('split recovery completes missing retirement evidence exactly once with the original reason', () => {
+        const repoRoot = makeRepo();
+        writeFile(repoRoot, 'src/a.ts', 'work\n');
+        const captured = capture(repoRoot, ['src/a.ts']);
+        assert.ok(captured.manifest_path);
+        const request = { repoRoot, taskId: TASK_ID, manifestPath: captured.manifest_path, reason: 'original' };
+        assert.throws(() => failEventWrite(() => retireSplitRequiredWip(request)), /injected event write failure/u);
+        const retried = retireSplitRequiredWip({ ...request, reason: 'second attempt' });
+        assert.equal(retried.status, 'RETIRED');
+        assert.ok(retried.output_lines.includes('Reason: original'));
+        assert.equal(retireSplitRequiredWip(request).status, 'ALREADY_RETIRED');
+        assert.equal(eventCount(repoRoot, 'SPLIT_REQUIRED_WIP_RETIRED'), 1);
+    });
+
     it('keeps the compatibility facade bound to the extracted operations', () => {
         assert.equal(listSplitRequiredWip, listSplitRequiredWipOperation);
         assert.equal(restoreSplitRequiredWip, restoreSplitRequiredWipOperation);
         assert.equal(retireSplitRequiredWip, retireSplitRequiredWipOperation);
+    });
+
+    it('retries a rolled-back split without losing staged work or review evidence', () => {
+        const repoRoot = makeRepo();
+        writeFile(repoRoot, 'src/a.ts', 'export const a = 2;\n');
+        const preflightPath = writePreflight(repoRoot, ['src/a.ts']);
+
+        const retry = () => materializeSplitRequiredLatch({
+            repoRoot,
+            eventsRoot: path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events'),
+            reviewsRoot: path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews'),
+            taskId: TASK_ID,
+            guardKind: 'scope_budget',
+            guardReason: 'scope was too large',
+            rawGuardSummary: 'scope budget guard',
+            preflightPath,
+            guardDetails: {}
+        });
+
+        runGit(repoRoot, ['add', 'src/a.ts']);
+        const evidence = 'garda-agent-orchestrator/runtime/reviews/retained.json';
+        writeFile(repoRoot, evidence, '{}');
+        writeFile(repoRoot, 'attachment.txt', 'outside');
+        const refused = retry();
+        assert.match(refused.status_sync.error_message ?? '', /attachment.txt.*rerun next-step/u);
+        assert.match(readFile(repoRoot, 'TASK.md'), /IN_PROGRESS/u);
+        assert.match(runGit(repoRoot, ['diff', '--cached']), /a = 2/u);
+        fs.unlinkSync(path.join(repoRoot, 'attachment.txt'));
+        const retried = retry();
+        assert.equal(retried.wip_capture?.status, 'CAPTURED', retried.status_sync.error_message ?? '');
+        assert.match(fs.readFileSync(path.join(path.dirname(retried.wip_capture!.manifest_path!), 'staged.patch'), 'utf8'), /a = 2/u);
+        assert.equal(readFile(repoRoot, evidence), '{}');
     });
 
     it('captures WIP when ordinary split-required latch materializes in a git worktree', () => {
@@ -937,6 +1125,78 @@ describe('split-required WIP capture and restore', () => {
         assert.deepEqual(restored.restored_files, ['src/a.ts']);
         assert.equal(readFile(repoRoot, 'src/a.ts'), 'export const a = 2;\n');
         assert.equal(readFile(repoRoot, 'src/b.ts'), 'export const b = 1;\n');
+    });
+
+    it('previews restore of hundreds of long untracked paths without passing them on the git command line', () => {
+        const repoRoot = makeRepo();
+        writeFile(repoRoot, 'src/a.ts', 'export const a = 2;\n');
+        const cacheFiles = Array.from({ length: 400 }, (_, index) => (
+            `garda-agent-orchestrator/runtime/tmp/.review-context-cache/${TASK_ID}/${String(index).padStart(64, '0')}`
+        ));
+        for (const relativePath of cacheFiles) writeFile(repoRoot, relativePath, '{}\n');
+
+        const captured = capture(repoRoot, ['src/a.ts']);
+        assert.equal(captured.status, 'CAPTURED', captured.violations.join('\n'));
+        assert.ok(captured.manifest_path);
+        assert.equal(captured.untracked_files.length, cacheFiles.length);
+
+        const dryRun = restoreSplitRequiredWip({
+            repoRoot,
+            taskId: TASK_ID,
+            manifestPath: captured.manifest_path,
+            dryRun: true,
+            includePaths: ['src/a.ts']
+        });
+        assert.equal(dryRun.status, 'DRY_RUN_OK', dryRun.violations.join('\n'));
+    });
+
+    for (const link of ['docs/tasks/phase.md', './docs/tasks/phase.md']) {
+        it(`keeps an ignored linked task card (${link}) in place while suspending the rest of the task WIP`, () => {
+            const repoRoot = makeRepo();
+            writeFile(repoRoot, '.gitignore', 'garda-agent-orchestrator/runtime/\n/docs/tasks/\n');
+            writeFile(repoRoot, 'TASK.md', readFile(repoRoot, 'TASK.md')
+                .replace(`| ${TASK_ID} |`, `| [${TASK_ID}](${link}#${TASK_ID.toLowerCase()}) |`));
+            runGit(repoRoot, ['add', '.']);
+            runGit(repoRoot, ['commit', '-m', 'link task card']);
+            const card = `## ${TASK_ID}\n\n### Acceptance criteria\n- Edited by the task.\n`;
+            writeFile(repoRoot, 'docs/tasks/phase.md', card);
+            writeFile(repoRoot, 'src/a.ts', 'export const a = 2;\n');
+
+            const captured = capture(repoRoot, ['src/a.ts', 'docs/tasks/phase.md']);
+            assert.equal(captured.status, 'CAPTURED', captured.violations.join('\n'));
+            assert.ok(captured.manifest_path);
+            assert.deepEqual(captured.untracked_files, []);
+            assert.equal(readFile(repoRoot, 'docs/tasks/phase.md'), card);
+            assert.equal(readFile(repoRoot, 'src/a.ts'), 'export const a = 1;\n');
+            assert.deepEqual(readReviewTaskCard(repoRoot, TASK_ID)?.acceptance_criteria, ['Edited by the task.'],
+                'the navigator still reads the card while the WIP is suspended');
+            const preview = restoreSplitRequiredWip({
+                repoRoot, taskId: TASK_ID, manifestPath: captured.manifest_path, dryRun: true
+            });
+            assert.equal(preview.status, 'DRY_RUN_OK', preview.violations.join('\n'));
+        });
+    }
+
+    it('captures a visible untracked linked task card so a capture rerun recognizes the suspended checkout', () => {
+        const repoRoot = makeRepo();
+        writeFile(repoRoot, 'TASK.md', readFile(repoRoot, 'TASK.md')
+            .replace(`| ${TASK_ID} |`, `| [${TASK_ID}](./docs/tasks/phase.md#${TASK_ID.toLowerCase()}) |`));
+        runGit(repoRoot, ['add', '.']);
+        runGit(repoRoot, ['commit', '-m', 'link task card']);
+        const card = `## ${TASK_ID}\n\n### Acceptance criteria\n- Edited by the task.\n`;
+        writeFile(repoRoot, 'docs/tasks/phase.md', card);
+        writeFile(repoRoot, 'src/a.ts', 'export const a = 2;\n');
+
+        const captured = capture(repoRoot, ['src/a.ts', 'docs/tasks/phase.md']);
+        assert.equal(captured.status, 'CAPTURED', captured.violations.join('\n'));
+        assert.deepEqual(captured.untracked_files, ['docs/tasks/phase.md']);
+        assert.equal(fs.existsSync(path.join(repoRoot, 'docs/tasks/phase.md')), false);
+        const rerun = capture(repoRoot, ['src/a.ts', 'docs/tasks/phase.md']);
+        assert.equal(rerun.status, 'ALREADY_CAPTURED', rerun.violations.join('\n'));
+
+        const restored = restoreSplitRequiredWip({ repoRoot, taskId: TASK_ID, manifestPath: captured.manifest_path! });
+        assert.equal(restored.status, 'RESTORED', restored.violations.join('\n'));
+        assert.equal(readFile(repoRoot, 'docs/tasks/phase.md'), card);
     });
 
     it('restores disjoint tracked subsets sequentially and rejects drift in an earlier subset', () => {

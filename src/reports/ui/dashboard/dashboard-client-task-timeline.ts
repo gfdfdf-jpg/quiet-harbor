@@ -1,7 +1,13 @@
 import { MAX_TASK_TIMELINE_DETAILS_CHARS, MAX_TASK_TIMELINE_EVENTS } from '../../report-data/task-timeline';
 
 /** Browser-side presentation of the bounded canonical task-event projection. */
-export const UI_DASHBOARD_CLIENT_TASK_TIMELINE = `function taskTimelineText(value, limit) {
+export const UI_DASHBOARD_CLIENT_TASK_TIMELINE = `const taskTestTimelineTextKeys = {
+  FULL_SUITE_VALIDATION_PASSED: 'fullSuiteTimelinePassed',
+  FULL_SUITE_VALIDATION_FAILED: 'fullSuiteTimelineFailed',
+  FULL_SUITE_VALIDATION_WARNED: 'fullSuiteTimelineWarned',
+  FULL_SUITE_VALIDATION_SKIPPED: 'fullSuiteTimelineSkipped'
+};
+function taskTimelineText(value, limit) {
   return typeof value === 'string' ? value.slice(0, limit || 512) : '';
 }
 function taskTimelineEventModel(event) {
@@ -20,12 +26,14 @@ function taskTimelineEventModel(event) {
   };
 }
 function taskTimelineEntry(event) {
+  const description = Object.hasOwn(taskTestTimelineTextKeys, event.event_type)
+    ? t(taskTestTimelineTextKeys[event.event_type]) : event.description;
   const timestamp = event.timestamp_utc;
   const validTime = timestamp && Number.isFinite(Date.parse(timestamp));
   const time = validTime ? '<time datetime="' + safe(timestamp) + '">' + safe(timestamp) + '</time>'
     : '<span>Recorded time unavailable' + (timestamp ? ': <code>' + safe(timestamp) + '</code>' : '') + '</span>';
   return '<li class="task-timeline-event">' + time + ' <code>#' + safe(event.index === null ? '?' : event.index) + '</code>'
-    + '<p>' + safe(event.description) + '</p>'
+    + '<p>' + safe(description) + '</p>'
     + '<p><code>' + safe(event.event_type) + '</code> · <code>' + safe(event.outcome) + '</code>'
     + (event.review_type ? ' · ' + safe(event.review_type) + ' review' + (event.review_attempt ? ' · attempt ' + safe(event.review_attempt) : '') : '') + '</p>'
     + '<details><summary>' + safe(t('preview')) + ' · JSON</summary><pre>' + safe(event.details_json) + '</pre>'

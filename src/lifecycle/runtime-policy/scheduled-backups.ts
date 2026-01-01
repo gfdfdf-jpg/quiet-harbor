@@ -92,7 +92,7 @@ function readSuccessfulDailyReport(reportPath: string): boolean {
 }
 
 function latestScheduledBackup(targetRoot: string): BackupSummary | null {
-    return listBackups(targetRoot).find((backup) => backup.reason === 'scheduled') ?? null;
+    return listBackups(targetRoot).find((backup) => backup.reason === 'scheduled' && backup.health === 'AVAILABLE') ?? null;
 }
 
 function addDays(date: Date, days: number): Date {

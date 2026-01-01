@@ -11,13 +11,13 @@ import { PROTECTED_CONTROL_SETTING_REGISTRY } from '../../../../src/core/workflo
 import { REVIEW_CYCLE_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/review-cycle';
 import { REVIEW_EXECUTION_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/review-execution';
 import { PARENT_AUDIT_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/parent-audit';
+import { REVIEW_DELEGATION_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/review-delegation';
 import { SCOPE_BUDGET_CONTROL_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/scope-budget-controls';
 import { SCOPE_BUDGET_THRESHOLD_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/scope-budget-thresholds';
 import { WORKFLOW_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/registry';
 
 const registry = WORKFLOW_SETTING_REGISTRY;
-// Independent complete contract captured from accepted family HEAD 56dd690a before assembly.
-// No expectation is derived from the aggregate or report implementation under test.
+// Written out in full: no expectation is derived from the registry or the report under test.
 const EXPECTED_CONTRACT = [
     ["compact-enabled", "compact.enabled", "--compact-enabled", "boolean", true, {"kind": "workflow", "section": "compact"}],
     ["compact-git", "compact.git", "--compact-git", "boolean", true, {"kind": "workflow", "section": "compact"}],
@@ -32,7 +32,7 @@ const EXPECTED_CONTRACT = [
     ["compact-task-bytes", "compact.task_bytes", "--compact-task-bytes", "integer", 67108864, {"kind": "workflow", "section": "compact"}],
     ["compact-workspace-bytes", "compact.workspace_bytes", "--compact-workspace-bytes", "integer", 268435456, {"kind": "workflow", "section": "compact"}],
     ["compact-max-runs", "compact.max_runs", "--compact-max-runs", "integer", 2048, {"kind": "workflow", "section": "compact"}],
-    ["full-suite-enabled", "full_suite_validation.enabled", "--full-suite-enabled", "boolean", false, {"kind": "workflow", "section": "full-suite-validation"}],
+    ["full-suite-enabled", "full_suite_validation.enabled", "--full-suite-enabled", "boolean", true, {"kind": "workflow", "section": "full-suite-validation"}],
     ["optional-checks-enabled", "optional_quality_checks.enabled", "--optional-checks-enabled", "boolean", true, {"kind": "workflow", "section": "optional-quality-checks"}],
     ["optional-checks-review-failure-cadence-interval", "optional_quality_checks.review_failure_cadence_interval", "--optional-checks-review-failure-cadence-interval", "integer", 3, {"kind": "workflow", "section": "optional-quality-checks"}],
     ["compile-gate-command", "compile_gate.command", "--compile-gate-command", "string", "__COMPILE_GATE_COMMAND_UNCONFIGURED__", {"kind": "workflow", "section": "compile-gate"}],
@@ -44,8 +44,9 @@ const EXPECTED_CONTRACT = [
     ["full-suite-red-failure-chunk-lines", "full_suite_validation.red_failure_chunk_lines", "--full-suite-red-failure-chunk-lines", "integer", 50, {"kind": "workflow", "section": "full-suite-validation"}],
     ["full-suite-out-of-scope-failure-policy", "full_suite_validation.out_of_scope_failure_policy", "--full-suite-out-of-scope-failure-policy", "enum", "AUDIT_AND_BLOCK", {"kind": "workflow", "section": "full-suite-validation"}],
     ["full-suite-placement", "full_suite_validation.placement", "--full-suite-placement", "enum", "after_compile_before_reviews", {"kind": "workflow", "section": "full-suite-validation"}],
-    ["review-execution-policy", "review_execution_policy.mode", "--review-execution-policy", "enum", "strict_sequential", {"kind": "workflow", "section": "review-execution-policy"}],
+    ["review-execution-policy", "review_execution_policy.mode", "--review-execution-policy", "enum", "code_first_optional", {"kind": "workflow", "section": "review-execution-policy"}],
     ["parent-audit-enabled", "parent_audit.enabled", "--parent-audit-enabled", "boolean", false, {"kind": "workflow", "section": "parent-audit"}],
+    ["review-delegation-no-delegate", "review_delegation.no_delegate", "--review-delegation-no-delegate", "boolean", false, {"kind": "workflow", "section": "review-delegation"}],
     ["scope-budget-enabled", "scope_budget_guard.enabled", "--scope-budget-enabled", "boolean", true, {"kind": "workflow", "section": "scope-budget-guard"}],
     ["scope-budget-action", "scope_budget_guard.action", "--scope-budget-action", "enum", "WARN_ONLY", {"kind": "workflow", "section": "scope-budget-guard"}],
     ["scope-budget-profiles", "scope_budget_guard.profiles", "--scope-budget-profiles", "enum_list", ["strict"], {"kind": "workflow", "section": "scope-budget-guard"}],
@@ -70,7 +71,7 @@ const EXPECTED_CONTRACT = [
     ["project-memory-enabled", "project_memory_maintenance.enabled", "--project-memory-enabled", "boolean", true, {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-mode", "project_memory_maintenance.mode", "--project-memory-mode", "enum", "update", {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-run-before-final-closeout", "project_memory_maintenance.run_before_final_closeout", "--project-memory-run-before-final-closeout", "boolean", true, {"kind": "workflow", "section": "project-memory"}],
-    ["project-memory-require-user-approval-for-writes", "project_memory_maintenance.require_user_approval_for_writes", "--project-memory-require-user-approval-for-writes", "boolean", true, {"kind": "workflow", "section": "project-memory"}],
+    ["project-memory-require-user-approval-for-writes", "project_memory_maintenance.require_user_approval_for_writes", "--project-memory-require-user-approval-for-writes", "boolean", false, {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-max-compact-summary-chars", "project_memory_maintenance.max_compact_summary_chars", "--project-memory-max-compact-summary-chars", "integer", 12000, {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-read-strategy", "project_memory_maintenance.read_strategy", "--project-memory-read-strategy", "enum", "index_first", {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-impact-retention-days", "project_memory_maintenance.impact_artifact_retention_days", "--project-memory-impact-artifact-retention-days", "integer", 30, {"kind": "workflow", "section": "project-memory"}],
@@ -85,12 +86,13 @@ const EXPECTED_CONTRACT = [
 const families = [COMPACT_SETTING_REGISTRY, BACKUP_SETTING_REGISTRY, COMPILE_SETTING_REGISTRY,
     FULL_SUITE_SETTING_REGISTRY, OPTIONAL_QUALITY_SETTING_REGISTRY, PROJECT_MEMORY_SETTING_REGISTRY,
     PROTECTED_CONTROL_SETTING_REGISTRY, REVIEW_CYCLE_SETTING_REGISTRY, REVIEW_EXECUTION_SETTING_REGISTRY,
-    SCOPE_BUDGET_CONTROL_SETTING_REGISTRY, SCOPE_BUDGET_THRESHOLD_SETTING_REGISTRY, PARENT_AUDIT_SETTING_REGISTRY];
+    SCOPE_BUDGET_CONTROL_SETTING_REGISTRY, SCOPE_BUDGET_THRESHOLD_SETTING_REGISTRY, PARENT_AUDIT_SETTING_REGISTRY,
+    REVIEW_DELEGATION_SETTING_REGISTRY];
 
 test('aggregate retains every accepted id, key, flag, type, default, owner and deterministic order', () => {
     assert.deepEqual(registry.entries.map(entry => [entry.id, entry.key, entry.cli.flag,
         entry.value_type, entry.default_value, entry.owner]), EXPECTED_CONTRACT);
-    assert.equal(registry.entries.length, 61);
+    assert.equal(registry.entries.length, 62);
     assert.ok(Object.isFrozen(registry));
     assert.ok(Object.isFrozen(registry.entries));
     assert.throws(() => (registry.entries as unknown[]).push({}), TypeError);
@@ -101,7 +103,7 @@ test('aggregate retains every accepted id, key, flag, type, default, owner and d
 
 test('all compact and family validators and materializers are reused without competing policy', () => {
     const ownerEntries = families.flatMap(family => family.entries);
-    assert.equal(ownerEntries.length, 61);
+    assert.equal(ownerEntries.length, 62);
     for (const ownerEntry of ownerEntries) {
         const entry = registry.require(ownerEntry.id);
         assert.equal(entry.validate, ownerEntry.validate);
