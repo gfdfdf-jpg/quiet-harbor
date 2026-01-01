@@ -1,6 +1,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -16,7 +17,10 @@ import {
     resolveNextStep
 } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
-import { computeOptionalSkillSelectionFingerprint } from '../../../../src/runtime/optional-skill-selection';
+import {
+    computeOptionalSkillSelectionFingerprint,
+    computeOptionalSkillTaskTextSha256
+} from '../../../../src/runtime/optional-skill-selection';
 import { normalizeReviewCatalog } from '../../../../src/core/review-catalog';
 import type { ReviewCapabilitiesConfigMap } from '../../../../src/core/review-capabilities';
 import { resolveProfileReviewCatalogPolicy } from '../../../../src/policy/profile-review-catalog-policy';
@@ -25,6 +29,18 @@ import {
     buildTaskProfilePolicySnapshot,
     type TaskProfilePolicySnapshot
 } from '../../../../src/policy/task-profile-policy-snapshot';
+import {
+    rebuildIndex,
+    resolveIndexPath,
+    writeIndex
+} from '../../../../src/gate-runtime/reviews-index';
+import { buildReviewTimingAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary-review-timing-audit';
+import { buildTaskAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary';
+import {
+    appendTaskEvent,
+    readTaskTimelineJsonlEntries,
+    withTaskTimelineReadSnapshot
+} from '../../../../src/gate-runtime/task-events';
 import { initGitRepo } from '../git-fixtures';
 
 const TASK_ID = 'T-CONTRACT-1';
@@ -43,6 +59,36 @@ function reviewsRoot(repoRoot: string): string {
 
 function eventsRoot(repoRoot: string): string {
     return path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events');
+}
+
+function isReadOnlyOpen(flags: fs.OpenMode): boolean {
+    if (typeof flags === 'string') {
+        return flags === 'r' || flags === 'rs' || flags === 'sr';
+    }
+    return (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) === 0;
+}
+
+function captureTimelineReadOpens<T>(
+    timelinePath: string,
+    callback: () => T
+): { result: T; readSites: string[] } {
+    const fsModule = require('node:fs') as typeof fs;
+    const originalOpenSync = fsModule.openSync;
+    const readSites: string[] = [];
+    fsModule.openSync = ((targetPath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+        if (
+            path.resolve(String(targetPath)) === path.resolve(timelinePath)
+            && isReadOnlyOpen(flags)
+        ) {
+            readSites.push(new Error().stack || 'stack unavailable');
+        }
+        return originalOpenSync(targetPath, flags, mode);
+    }) as typeof fsModule.openSync;
+    try {
+        return { result: callback(), readSites };
+    } finally {
+        fsModule.openSync = originalOpenSync;
+    }
 }
 
 function appendEvent(
@@ -72,7 +118,7 @@ function appendEvent(
         timestamp_utc: timestampUtc,
         details,
         integrity: {
-            schema_version: 1,
+            schema_version: previousIntegrity?.schema_version === 2 ? 2 : 1,
             task_sequence: taskSequence,
             prev_event_sha256: typeof previousIntegrity?.event_sha256 === 'string'
                 ? previousIntegrity.event_sha256
@@ -82,6 +128,52 @@ function appendEvent(
     };
     (line.integrity as Record<string, unknown>).event_sha256 = buildEventIntegrityHash(line);
     fs.appendFileSync(timelinePath, `${JSON.stringify(line)}\n`, 'utf8');
+}
+
+function inflateTaskTimeline(repoRoot: string, taskId: string, minimumBytes: number): string {
+    const timelinePath = path.join(eventsRoot(repoRoot), `${taskId}.jsonl`);
+    const existingText = fs.readFileSync(timelinePath, 'utf8');
+    const existingLines = existingText.split('\n').filter((line) => line.trim());
+    const previousEvent = existingLines.length > 0
+        ? JSON.parse(existingLines[existingLines.length - 1]) as Record<string, unknown>
+        : null;
+    const previousIntegrity = previousEvent?.integrity && typeof previousEvent.integrity === 'object'
+        ? previousEvent.integrity as Record<string, unknown>
+        : null;
+    let previousHash = typeof previousIntegrity?.event_sha256 === 'string'
+        ? previousIntegrity.event_sha256
+        : null;
+    let taskSequence = existingLines.length;
+    const chunks = [existingText.endsWith('\n') ? existingText : `${existingText}\n`];
+    let totalBytes = Buffer.byteLength(chunks[0], 'utf8');
+    while (totalBytes < minimumBytes) {
+        taskSequence += 1;
+        const event: Record<string, unknown> = {
+            task_id: taskId,
+            event_type: 'PERFORMANCE_FIXTURE_EVENT',
+            outcome: 'PASS',
+            actor: 'test',
+            message: 'large timeline fixture',
+            timestamp_utc: new Date(1_700_000_000_000 + taskSequence).toISOString(),
+            details: {
+                fixture_index: taskSequence,
+                padding: 'x'.repeat(2048)
+            },
+            integrity: {
+                schema_version: previousIntegrity?.schema_version === 2 ? 2 : 1,
+                task_sequence: taskSequence,
+                prev_event_sha256: previousHash,
+                event_sha256: null
+            }
+        };
+        previousHash = buildEventIntegrityHash(event);
+        (event.integrity as Record<string, unknown>).event_sha256 = previousHash;
+        const serialized = `${JSON.stringify(event)}\n`;
+        chunks.push(serialized);
+        totalBytes += Buffer.byteLength(serialized, 'utf8');
+    }
+    fs.writeFileSync(timelinePath, chunks.join(''), 'utf8');
+    return timelinePath;
 }
 
 function normalizeForTimeline(filePath: string): string {
@@ -350,6 +442,7 @@ function seedOptionalSkillSelectionPreflight(
         selectionPhase?: 'pre_implementation' | 'post_diff';
         pathEvidenceSource?: 'none' | 'planned_changed_files' | 'task_plan_scope' | 'explicit_scope' | 'actual_changed_files';
         includeMetrics?: boolean;
+        requireCode?: boolean;
     } = {}
 ): void {
     const policyMode = options.policyMode || 'advisory';
@@ -382,7 +475,7 @@ function seedOptionalSkillSelectionPreflight(
         recommended_missing_packs: [],
         as_is_reason: null,
         task_text_present: true,
-        task_text_sha256: 'fixture-task-text',
+        task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
         changed_paths: ['src/api/orders.ts'],
         preflight_path: preflightPath.replace(/\\/g, '/'),
         preflight_sha256: 'fixture-preflight',
@@ -412,7 +505,7 @@ function seedOptionalSkillSelectionPreflight(
             }
         } : {}),
         required_reviews: {
-            code: false,
+            code: options.requireCode === true,
             db: false,
             security: false,
             refactor: false,
@@ -583,6 +676,229 @@ function buildTaskStartReviewSnapshot(options: { zeroDiff?: boolean; requireCode
 }
 
 describe('next-step refactor contract baseline', () => {
+    it('uses one authenticated capture while accounting for every physical timeline read', () => {
+        const repoRoot = makeContractRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const timelinePath = inflateTaskTimeline(repoRoot, TASK_ID, 3 * 1024 * 1024);
+
+        const { result, readSites } = captureTimelineReadOpens(timelinePath, () => {
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            return result;
+        });
+
+        assert.equal(result.next_gate, 'record-strict-decomposition-decision');
+        assert.equal(readSites.length, 1, readSites.join('\n\n'));
+        assert.equal(
+            readSites.filter((site) => site.includes('captureTaskTimelineRead')).length,
+            1,
+            readSites.join('\n\n')
+        );
+    });
+
+    it('authenticates one post-append reread within the shared resolution snapshot', () => {
+        const repoRoot = makeContractRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const timelinePath = inflateTaskTimeline(repoRoot, TASK_ID, 3 * 1024 * 1024);
+
+        const { result, readSites } = captureTimelineReadOpens(timelinePath, () => (
+            withTaskTimelineReadSnapshot(eventsRoot(repoRoot), TASK_ID, () => {
+                assert.ok(readTaskTimelineJsonlEntries(timelinePath).length > 0);
+                const appendResult = appendTaskEvent(
+                    path.join(repoRoot, 'garda-agent-orchestrator'),
+                    TASK_ID,
+                    'POST_APPEND_FIXTURE_EVENT',
+                    'PASS',
+                    'Exercise authenticated snapshot recapture.',
+                    {},
+                    {
+                        eventsRoot: eventsRoot(repoRoot),
+                        lowNoiseRuntimeWrites: true,
+                        passThru: true
+                    }
+                );
+                assert.equal(appendResult?.canonical_committed, true);
+                return resolveNextStep({ taskId: TASK_ID, repoRoot });
+            })
+        ));
+
+        assert.equal(result.next_gate, 'record-strict-decomposition-decision');
+        assert.equal(readSites.length, 2, readSites.join('\n\n'));
+        assert.equal(
+            readSites.filter((site) => site.includes('captureTaskTimelineRead')).length,
+            2,
+            readSites.join('\n\n')
+        );
+    });
+
+    it('does not load the unrelated large reviews index or scan history for task-start navigation', () => {
+        const repoRoot = makeContractRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const root = reviewsRoot(repoRoot);
+        const indexPath = resolveIndexPath(root);
+        const largeIndex = rebuildIndex(root);
+        for (let index = 0; index < 10_000; index += 1) {
+            const taskId = `T-HISTORY-${String(index).padStart(5, '0')}`;
+            largeIndex.entries.push({
+                fileName: `${taskId}-task-mode.json`,
+                taskId,
+                artifactType: 'task-mode.json',
+                mtimeMs: 0,
+                sizeBytes: 0
+            });
+        }
+        largeIndex.directoryEntryCount = largeIndex.entries.length;
+        largeIndex.directoryUnindexedEntryCount = 0;
+        largeIndex.generatedAtMs = Date.now();
+        writeIndex(indexPath, largeIndex);
+
+        const fsModule = require('node:fs') as typeof fs;
+        const originalReadFileSync = fsModule.readFileSync;
+        const originalOpenSync = fsModule.openSync;
+        const originalReaddirSync = fsModule.readdirSync;
+        let indexReadCount = 0;
+        let reviewsDirectoryReadCount = 0;
+        fsModule.readFileSync = ((targetPath: fs.PathOrFileDescriptor, options?: unknown) => {
+            if (typeof targetPath !== 'number' && path.resolve(String(targetPath)) === path.resolve(indexPath)) {
+                indexReadCount += 1;
+            }
+            return originalReadFileSync(targetPath, options as never);
+        }) as typeof fsModule.readFileSync;
+        fsModule.openSync = ((targetPath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+            if (path.resolve(String(targetPath)) === path.resolve(indexPath)) indexReadCount += 1;
+            return originalOpenSync(targetPath, flags, mode);
+        }) as typeof fsModule.openSync;
+        fsModule.readdirSync = ((targetPath: fs.PathLike, options?: unknown) => {
+            if (path.resolve(String(targetPath)) === path.resolve(root)) {
+                reviewsDirectoryReadCount += 1;
+            }
+            return originalReaddirSync(targetPath, options as never);
+        }) as typeof fsModule.readdirSync;
+        try {
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(result.next_gate, 'record-strict-decomposition-decision');
+        } finally {
+            fsModule.readFileSync = originalReadFileSync;
+            fsModule.openSync = originalOpenSync;
+            fsModule.readdirSync = originalReaddirSync;
+        }
+
+        assert.equal(indexReadCount, 0);
+        assert.equal(reviewsDirectoryReadCount, 0);
+    });
+
+    it('uses one bounded artifact read per invocation after the generation lock is released', () => {
+        const repoRoot = makeContractRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        seedOptionalSkillSelectionPreflight(repoRoot, TASK_ID, {
+            policyMode: 'advisory',
+            requireCode: true
+        });
+        seedStrictDecompositionDecision(repoRoot, TASK_ID);
+        const root = reviewsRoot(repoRoot);
+        const receiptPath = path.join(root, `${TASK_ID}-code-receipt.json`);
+        const preflightPath = path.join(root, `${TASK_ID}-preflight.json`);
+        const transactionLockPath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', '.reviews-transaction.lock');
+        writeJson(receiptPath, {
+            task_id: TASK_ID,
+            review_type: 'code'
+        });
+        const preflight = JSON.parse(
+            fs.readFileSync(preflightPath, 'utf8')
+        ) as Record<string, unknown>;
+        const requiredReviews = preflight.required_reviews as Record<string, boolean>;
+        assert.equal(requiredReviews.code, true);
+
+        const fsModule = require('node:fs') as typeof fs;
+        const originalOpenSync = fsModule.openSync;
+        let readinessReadCount = 0;
+        let receiptReadCount = 0;
+        let readsWhileTransactionLockHeld = 0;
+        fsModule.openSync = ((targetPath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+            const resolvedTargetPath = path.resolve(String(targetPath));
+            if (resolvedTargetPath === path.resolve(receiptPath)) {
+                receiptReadCount += 1;
+            }
+            if (resolvedTargetPath === path.resolve(preflightPath)) {
+                readinessReadCount += 1;
+            }
+            if (
+                (resolvedTargetPath === path.resolve(receiptPath) || resolvedTargetPath === path.resolve(preflightPath))
+                && fs.existsSync(transactionLockPath)
+            ) {
+                readsWhileTransactionLockHeld += 1;
+            }
+            return originalOpenSync(targetPath, flags, mode);
+        }) as typeof fsModule.openSync;
+        let firstInvocationReceiptReadCount = 0;
+        try {
+            resolveNextStep({ taskId: TASK_ID, repoRoot });
+            firstInvocationReceiptReadCount = receiptReadCount;
+            writeJson(receiptPath, {
+                task_id: TASK_ID,
+                review_type: 'code',
+                invocation_marker: 'second'
+            });
+            resolveNextStep({ taskId: TASK_ID, repoRoot });
+        } finally {
+            fsModule.openSync = originalOpenSync;
+        }
+
+        assert.equal(firstInvocationReceiptReadCount, 1);
+        assert.equal(receiptReadCount - firstInvocationReceiptReadCount, 1);
+        assert.ok(readinessReadCount > 0);
+        assert.equal(readsWhileTransactionLockHeld, 0);
+    });
+
+    it('rejects a replaced immutable receipt whose content no longer matches its hash filename', () => {
+        const repoRoot = makeContractRepo();
+        const root = reviewsRoot(repoRoot);
+        const originalReceipt = {
+            task_id: TASK_ID,
+            review_type: 'code',
+            reviewer_identity: 'agent:original',
+            reviewer_execution_mode: 'delegated_subagent',
+            reused_existing_review: false,
+            recorded_at_utc: '2026-01-01T00:00:06.000Z',
+            review_result_recorded_at_utc: '2026-01-01T00:00:06.000Z'
+        };
+        const originalContent = `${JSON.stringify(originalReceipt, null, 2)}\n`;
+        const originalSha256 = createHash('sha256').update(originalContent, 'utf8').digest('hex');
+        const receiptPath = path.join(root, `${TASK_ID}-code-receipt-${originalSha256}.json`);
+        const replacedContent = originalContent.replace('agent:original', 'agent:replaced');
+        fs.writeFileSync(receiptPath, replacedContent, 'utf8');
+        const index = rebuildIndex(root);
+        writeIndex(resolveIndexPath(root), index);
+
+        const summary = buildReviewTimingAuditSummary(root, TASK_ID, [], repoRoot);
+
+        assert.equal(summary, null);
+    });
+
+    it('rejects a foreign default reviews-root junction before task-audit lock acquisition', (t) => {
+        const repoRoot = makeContractRepo();
+        const root = reviewsRoot(repoRoot);
+        const foreignRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-foreign-reviews-'));
+        tempRoots.push(foreignRoot);
+        fs.rmSync(root, { recursive: true, force: true });
+        try {
+            fs.symlinkSync(foreignRoot, root, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch (error: unknown) {
+            const code = error && typeof error === 'object' && 'code' in error
+                ? String((error as NodeJS.ErrnoException).code || '')
+                : '';
+            if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP') {
+                t.skip(`filesystem junctions unavailable: ${code}`);
+                return;
+            }
+            throw error;
+        }
+
+        assert.throws(
+            () => buildTaskAuditSummary({ taskId: TASK_ID, repoRoot }),
+            /ReviewsRoot must resolve inside repo root without symlink or junction escape/u
+        );
+    });
+
     it('builds direct task-start suggestions from current skill and required review snapshots', () => {
         const repoRoot = makeContractRepo();
         const guidance = buildNextStepTaskStartGuidance({
@@ -786,7 +1102,7 @@ describe('next-step refactor contract baseline', () => {
             recommended_missing_packs: [],
             as_is_reason: null,
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/api/orders.ts'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -883,6 +1199,41 @@ describe('next-step refactor contract baseline', () => {
         assert.match(text, /^Commands:$/mu);
         assert.match(text, /^  Activate optional skill node-backend: node bin\/garda\.js gate activate-optional-skill /mu);
         assert.match(text, /^OptionalSkillPendingActivation: node-backend$/mu);
+    });
+
+    it('refreshes classification before activation when the task summary changes', () => {
+        const repoRoot = makeContractRepo();
+        fs.mkdirSync(path.join(repoRoot, 'src', 'api'), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, 'src', 'api', 'orders.ts'), 'export const route = true;\n', 'utf8');
+        seedStartedTask(repoRoot, TASK_ID);
+        seedOptionalSkillSelectionPreflight(repoRoot, TASK_ID, { policyMode: 'required' });
+        seedStrictDecompositionDecision(repoRoot, TASK_ID);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const changedTaskTitle = 'Pin changed next-step contract';
+        fs.writeFileSync(
+            taskPath,
+            fs.readFileSync(taskPath, 'utf8').replace(TASK_TITLE, changedTaskTitle),
+            'utf8'
+        );
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const text = formatNextStepText(result);
+
+        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.next_gate, 'classify-change');
+        assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, []);
+        assert.deepEqual(result.optional_skill_selection?.activation_commands, []);
+        assert.ok(
+            result.optional_skill_selection?.artifact_violations.some((entry) => (
+                entry.includes('current task summary hash')
+            ))
+        );
+        assert.match(result.commands[0]?.command || '', /gate classify-change/u);
+        assert.ok((result.commands[0]?.command || '').includes(`--task-intent "${TASK_TITLE}"`), result.commands[0]?.command);
+        assert.doesNotMatch(result.commands[0]?.command || '', /--task-intent "Pin changed next-step contract"/u);
+        assert.doesNotMatch(result.commands[0]?.command || '', /activate-optional-skill/u);
+        assert.match(text, /^OptionalSkillArtifactViolations: .*current task summary hash/mu);
+        assert.doesNotMatch(text, /^OptionalSkillPendingActivation:/mu);
     });
 
     it('does not let declined evidence suppress mandatory optional-skill activation', () => {
@@ -1125,7 +1476,7 @@ describe('next-step refactor contract baseline', () => {
         }, '2026-01-01T00:00:06.000Z');
         const refreshedOptionalSkillArtifact = {
             ...optionalSkillArtifact,
-            task_text_sha256: 'refreshed-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/api/refreshed-orders.ts'],
             headlines_sha256: 'refreshed-headlines',
             selected_installed_skills: [
@@ -1272,7 +1623,10 @@ describe('next-step refactor contract baseline', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'load-rule-pack');
+        // An unparseable line stops every append, so the early integrity route stops before any activation.
+        assert.equal(result.next_gate, 'task-reset');
+        assert.match(result.reason, /unparseable line/u);
+        assert.match(result.commands[0]?.command || '', /gate task-reset --task-id "T-CONTRACT-1" --reopen --dry-run/u);
         assert.equal(result.optional_skill_selection?.timeline_invalid_json, true);
         assert.deepEqual(result.optional_skill_selection?.activated_skill_ids, []);
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, ['node-backend']);
@@ -1295,15 +1649,16 @@ describe('next-step refactor contract baseline', () => {
         const text = formatNextStepText(result);
 
         assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'task-events-summary');
+        // The early integrity route names the exact unparseable line and the operator repair before any activation.
+        assert.equal(result.next_gate, 'task-reset');
         assert.equal(result.optional_skill_selection?.timeline_invalid_json, true);
         assert.deepEqual(result.optional_skill_selection?.activated_skill_ids, []);
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, ['node-backend']);
-        assert.match(result.commands[0]?.command || '', /gate task-events-summary --task-id "T-CONTRACT-1" --as-json/u);
+        assert.match(result.commands[0]?.command || '', /gate task-reset --task-id "T-CONTRACT-1" --reopen --dry-run/u);
         assert.doesNotMatch(result.commands[0]?.command || '', /activate-optional-skill/u);
         assert.match(text, /^OptionalSkillTimelineInvalidJson: true$/mu);
-        assert.match(result.title, /Repair malformed task timeline/u);
-        assert.match(text, /^  Do: Inspect task timeline integrity$/mu);
+        assert.match(result.title, /remove unparseable task timeline lines/u);
+        assert.match(result.reason, /repair rebuild-indexes --confirm/u);
         assert.doesNotMatch(text, /^Title:/mu);
     });
 
@@ -1332,7 +1687,7 @@ describe('next-step refactor contract baseline', () => {
             ],
             as_is_reason: 'no_relevant_installed_skill',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/bot/telegram.ts'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1407,7 +1762,7 @@ describe('next-step refactor contract baseline', () => {
             recommended_missing_packs: [],
             as_is_reason: null,
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/telegram/client.ts'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1483,7 +1838,7 @@ describe('next-step refactor contract baseline', () => {
             ],
             as_is_reason: 'no_relevant_installed_skill',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/bot/telegram.ts'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1562,7 +1917,7 @@ describe('next-step refactor contract baseline', () => {
             recommended_missing_packs: [],
             as_is_reason: 'no_relevant_installed_skill',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/main/kotlin/App.kt'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1642,7 +1997,7 @@ describe('next-step refactor contract baseline', () => {
             ],
             as_is_reason: 'no_relevant_installed_skill',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/main/kotlin/App.kt'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1712,7 +2067,7 @@ describe('next-step refactor contract baseline', () => {
             recommended_missing_packs: [],
             as_is_reason: 'generic_context_sufficient',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/bot/telegram.ts'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1785,7 +2140,7 @@ describe('next-step refactor contract baseline', () => {
             ],
             as_is_reason: 'no_relevant_installed_skill',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: ['src/bot/telegram.ts'],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',
@@ -1850,7 +2205,7 @@ describe('next-step refactor contract baseline', () => {
             recommended_missing_packs: [],
             as_is_reason: 'low_confidence_match',
             task_text_present: true,
-            task_text_sha256: 'fixture-task-text',
+            task_text_sha256: computeOptionalSkillTaskTextSha256(TASK_TITLE),
             changed_paths: [],
             preflight_path: preflightPath.replace(/\\/g, '/'),
             preflight_sha256: 'fixture-preflight',

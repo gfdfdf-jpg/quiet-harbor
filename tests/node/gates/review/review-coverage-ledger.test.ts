@@ -122,6 +122,153 @@ test('validateReviewCoverageLedger rejects missing, duplicate, generic, and unkn
     assert.ok(result.violations.some((entry) => entry.includes('generic evidence')));
 });
 
+test('validateReviewCoverageLedger ignores generic phrases inside quoted code and names the matched rule', () => {
+    const contract = buildReviewCoverageContract({
+        reviewType: 'code',
+        changedFiles: ['src/example.ts'],
+        categoryIds: ['correctness-edge-cases']
+    });
+    for (const observation of [
+        "PermissionScope.parse rejects the invalid scope 'EVERYTHING' before any grant is stored",
+        'PermissionScope.parse rejects `valueOf("EVERYTHING")` before any grant is stored',
+        'The fixture literal "no issues" is asserted verbatim by parseExample error handling',
+        'The `PermissionScope.parse` rejects `EVERYTHING` before `grant.create` stores the request'
+    ]) {
+        const lines = contract.obligations.map((obligation, index) => ledgerLine(
+            obligation.id,
+            `src/example.ts:${index + 1}`,
+            observation
+        ));
+        const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
+        assert.equal(result.status, 'PASS', observation);
+        assert.deepEqual(result.violations, [], observation);
+    }
+    const generic = contract.obligations.map((obligation, index) => ledgerLine(
+        obligation.id,
+        `src/example.ts:${index + 1}`,
+        "parseExample handles everything that callers pass in, including the user's input"
+    ));
+    const result = validateReviewCoverageLedger(buildReviewOutput(generic), contract);
+    assert.equal(result.status, 'FAIL');
+    assert.ok(result.violations.some((entry) => entry.includes("generic phrase 'everything' outside quotes")));
+});
+
+test('validateReviewCoverageLedger distinguishes concrete quoted evidence from individually quoted approval', () => {
+    const contract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'], categoryIds: ['correctness-edge-cases'] });
+    const cases = [
+        ['FAIL', 'Overall the change "looks good" and has "no issues" at all.'],
+        ['FAIL', 'Overall the change `looks good` and has `no issues` at all.'],
+        ['FAIL', 'The patch "looks good" with "no issues" for callers.'],
+        ['FAIL', 'The patch has "absolutely no issues" for callers.'],
+        ['FAIL', 'The patch has "no issues for callers" at all.'],
+        ['FAIL', 'The patch "looks good; no issues" for callers.'],
+        ['PASS', 'Test `no issues when optional config is omitted` in config.test.ts covers the absent-config branch.'],
+        ['PASS', 'Test `returns everything when no filter is set` in filter.test.ts covers the empty-filter branch.'],
+        ['PASS', 'The `returns everything when no filter is set` test in filter.test.ts covers the empty-filter branch.'],
+        ['PASS', 'parseMode checks `everything > 0` before validation.'],
+        ['PASS', 'parseMode computes `everything / 2` before validation.'],
+        ['PASS', 'parseMode computes `everything + selected` before validation.'],
+        ['PASS', 'parseMode assigns `everything = selected` before validation.'],
+        ['PASS', 'parseMode checks `everything === selected` before validation.'],
+        ['PASS', 'parseMode checks `everything === expected` before validation.'],
+        ['PASS', 'parseMode checks `(everything === expected)` before validation.'],
+        ['PASS', 'parseMode executes `if (everything) return ALL_MODES;` before validation.'],
+        ['PASS', 'parseMode checks `selected === everything` before validation.'],
+        ['PASS', 'parseMode executes `if (flags.everything) return ALL_MODES;` before filtering individual flags.'],
+        ['PASS', 'The CLI prints "No issues found in 3 files" from report.ts:88 after collecting diagnostics.'],
+        ['PASS', 'The CLI prints: "No issues found in 3 files" from report.ts:88 after collecting diagnostics.'],
+        ['PASS', 'Keycloak "full scope" is disabled by clientScopeMapper before publishing grants.'],
+        ['PASS', 'The glob "all files" includes hidden paths through matchFiles in glob.ts.'],
+        ['PASS', "parseScope rejects 'EVERYTHING' before persisting permissions."]
+    ];
+    for (const [expected, observation] of cases) {
+        const lines = contract.obligations.map((obligation, index) => ledgerLine(obligation.id, `src/example.ts:${index + 1}`, observation));
+        const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
+        assert.equal(result.status, expected, observation);
+    }
+});
+
+test('validateReviewCoverageLedger rejects quoted approval even when it contains code tokens or a test label', async (t) => {
+    const contract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'], categoryIds: ['correctness-edge-cases'] });
+    for (const observation of [
+        '`Everything looks good, no issues in parser.ts`',
+        'Reviewed parser.ts: "everything looks good (no issues)".',
+        'The parser change "looks good / no issues" overall.',
+        'Overall "the change looks good and has no issues in a.b at all".',
+        'Test "everything looks good" passes for the parser module.',
+        '`Everything looks good, no issues in parseMode()`',
+        '`Everything looks good, no issues in src/parser_file.ts`',
+        '`EVERYTHING LOOKS GOOD, NO ISSUES IN parser.ts`',
+        'Test "no issues when parser.ts looks good" passes for the parser module.',
+        'Test "returns everything when parser.ts looks good" passes for the parser module.',
+        'Test "no issues when parser.ts" passes for the parser module.',
+        'Reviewed parser.ts: literal "everything looks good (no issues)".',
+        'Reviewed parser.ts: "looks good / parser.ts".',
+        'Reviewed parser.ts: "looks good > parser.ts".'
+    ]) {
+        await t.test(observation, () => {
+            const lines = contract.obligations.map((obligation, index) => ledgerLine(obligation.id, `src/example.ts:${index + 1}`, observation));
+            const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
+            assert.equal(result.status, 'FAIL', observation);
+            assert.ok(result.violations.some(entry => entry.includes('generic evidence')), observation);
+        });
+    }
+});
+
+test('validateReviewCoverageLedger handles code operands and reference locations without prose exemptions', async (t) => {
+    const contract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'], categoryIds: ['correctness-edge-cases'] });
+    const cases = [
+        ['FAIL', 'LGTM for parser.ts:88, ship it.'],
+        ['FAIL', 'LGTM for parser.ts:88:12, ship it.'],
+        ['FAIL', 'LGTM for parser.ts:88-90, ship it.'],
+        ['FAIL', 'LGTM for parser.ts#L88-L90, ship it.'],
+        ['FAIL', 'LGTM for parser.ts(88,12), ship it.'],
+        ['PASS', 'parseMode reads `everything[0]` before validation.'],
+        ['PASS', 'parseMode reads `everything["active"]` before validation.'],
+        ['PASS', 'parseMode reads `everything[key]` before validation.'],
+        ['PASS', 'parseMode checks `everything === "all"` before validation.'],
+        ['PASS', 'parseMode checks `everything === \'all\'` before validation.'],
+        ['PASS', 'parseMode checks `everything[0] === "all"` before validation.'],
+        ['PASS', 'parseMode invokes `read("everything")` before validation.'],
+        ['PASS', 'parseMode invokes `everything ()` before validation.'],
+        ['PASS', 'parseMode appends `everything + "suffix"` before validation.'],
+        ['PASS', 'Test `returns everything when flags.active === true` in filter.test.ts covers the enabled branch.'],
+        ['PASS', 'Test `no issues when payload.count > 0` in filter.test.ts covers positive counts.'],
+        ['PASS', 'parseMode returns the literal "everything" for an absent selector.'],
+        ['PASS', 'The literal "everything" is returned by parseMode for absent filters.'],
+        ['PASS', 'LGTM: checked `payload.mode(88,12)` for correctness.'],
+        ['PASS', 'The counter check in parser.ts:88 rejects values above 32 before indexing the result.'],
+        ['FAIL', 'Reviewed parser.ts: "everything looks good at items[0]".'],
+        ['FAIL', 'Reviewed parser.ts: "everything[no issues] looks good".'],
+        ['FAIL', 'Reviewed parser.ts: "looks good (approved)".'],
+        ['FAIL', 'Reviewed parser.ts: "looks good (noIssues)".'],
+        ['FAIL', 'Reviewed parser.ts: "looks good()".'],
+        ['FAIL', 'Reviewed parser.ts: "no issues[0]".'],
+        ['FAIL', 'Reviewed parser.ts: "no issues()".'],
+        ['FAIL', 'Reviewed parser.ts: "looks good.ts".'],
+        ['FAIL', 'Reviewed parser.ts: "no issues.ts".'],
+        ['FAIL', 'Reviewed parser.ts: "looks good/no issues".'],
+        ['PASS', 'parseMode invokes `read("no issues")` before validation.'],
+        ['FAIL', 'Test `no issues when parser.ts looks good.ts` passes for the parser module.'],
+        ['FAIL', 'Test `no issues when parser.ts looks good()` passes for the parser module.'],
+        ['FAIL', 'Reviewed parser.ts: literal "everything looks good".'],
+        ['FAIL', 'Test `no issues when parser.ts` passes for the parser module.'],
+        ['FAIL', 'Test `no issues when parser.ts:88` passes for the parser module.'],
+        ['FAIL', 'Test `no issues when parser.ts#L88-L90` passes for the parser module.'],
+        ['FAIL', 'Test `no issues when parser.ts(88,12)` passes for the parser module.'],
+        ['FAIL', 'Test `no issues when parser.ts looks good` passes for the parser module.']
+    ];
+    for (const [expected, observation] of cases) {
+        await t.test(observation, () => {
+            const lines = contract.obligations.map((obligation, index) => ledgerLine(obligation.id, `src/example.ts:${index + 1}`, observation));
+            const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
+            assert.equal(result.status, expected, observation);
+            if (expected === 'PASS') assert.deepEqual(result.violations, [], observation);
+            else assert.ok(result.violations.some(entry => entry.includes('generic evidence')), observation);
+        });
+    }
+});
+
 test('validateReviewCoverageLedger accepts reviewed as an adjective in concrete evidence', () => {
     const contract = buildReviewCoverageContract({
         reviewType: 'code',
@@ -156,6 +303,18 @@ test('validateReviewCoverageLedger rejects passive and prefixed review-status de
         'This was checked carefully and works as expected.',
         'Review completed successfully without problems.',
         'Reviewed code with no defects found.',
+        'Reviewed all files and found no defects.',
+        'Reviewed all the files and found no defects.',
+        'Checked every file in the change and found no defects.',
+        'Reviewed each file and found no problems at all.',
+        'Reviewed the code thoroughly; LGTM, ship it.',
+        'Checked the full scope, no defects found.',
+        'Reviewed the full scope carefully, nothing suspicious.',
+        '`Everything was reviewed and no issues were found`',
+        '"Everything was reviewed and no issues were found"',
+        "'Everything was reviewed and no issues were found'",
+        "'Everything' was 'reviewed' and 'no issues' were 'found'.",
+        '"Reviewed all files and found no defects."',
         'Reviewed code and found no defects.',
         'Reviewed code; no defects were found.',
         'Reviewed code; there were no defects identified.',
@@ -188,6 +347,30 @@ test('validateReviewCoverageLedger rejects passive and prefixed review-status de
     }
 });
 
+test('validateReviewCoverageLedger rejects general diff, patch and LGTM status variants', async (t) => {
+    const contract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'], categoryIds: ['correctness-edge-cases'] });
+    for (const observation of [
+        'Reviewed the patch thoroughly, LGTM.',
+        'Reviewed the diff; LGTM.',
+        'Checked all of the files and found no defects.',
+        'Reviewed the whole diff and found no defects.',
+        'LGTM for parser.ts, ship it.',
+        'LGTM for `parser.ts`, ship it.',
+        'LGTM for parser.ts (reviewed thoroughly), ship it.',
+        'LGTM for parser.ts - ship it.',
+        'LGTM for parser.ts(reviewed thoroughly), ship it.',
+        'Inspected the entire patch and found no defects.',
+        'The whole diff was reviewed; LGTM for parser.ts.'
+    ]) {
+        await t.test(observation, () => {
+            const lines = contract.obligations.map((obligation, index) => ledgerLine(obligation.id, `src/example.ts:${index + 1}`, observation));
+            const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
+            assert.equal(result.status, 'FAIL', observation);
+            assert.ok(result.violations.some(entry => entry.includes('generic evidence')), observation);
+        });
+    }
+});
+
 test('validateReviewCoverageLedger accepts concrete evidence after review-status prefixes', () => {
     const contract = buildReviewCoverageContract({
         reviewType: 'code',
@@ -195,6 +378,16 @@ test('validateReviewCoverageLedger accepts concrete evidence after review-status
         categoryIds: ['documentation-impact']
     });
     const observations = [
+        'LGTM: parseExample rejects malformed identifiers before state mutation.',
+        'LGTM: checked `payload.key === expectedKey` for correctness.',
+        'LGTM: checked payload.key === expectedKey for correctness.',
+        'LGTM: checked `payload.mode === "diff"` for correctness.',
+        'LGTM: checked `assertEqual(payload.mode, "diff")` for correctness.',
+        'LGTM: checked `payload.count - expectedCount` for correctness.',
+        'LGTM: checked `payload.count ?? expectedCount` for correctness.',
+        'LGTM: checked payload.count - expectedCount for correctness.',
+        'LGTM: checked getMode("diff") for correctness.',
+        'Reviewed the patch; parseExample rejects malformed identifiers before state mutation.',
         'The changed code was reviewed; parseExample rejects malformed identifiers before state mutation.',
         'After inspection, the file was checked: evidence validation preserves CRLF line numbers.',
         'We thoroughly validated the implementation; exact target matching rejects unrelated F-000 evidence.',
@@ -694,4 +887,67 @@ test('reserved evidence-only ledger id is rejected for ordinary findings', () =>
 
     assert.equal(result.status, 'FAIL');
     assert.ok(result.violations.some((entry) => entry.includes("'F-000' is reserved")));
+});
+
+test('coverage contract check accepts a contract stored through secret redaction and names real differences', async () => {
+    const { redactSensitiveData } = await import('../../../../src/core/redaction');
+    const selector = 'neverFollowsTokenRedirectsOrLeaksProviderBodiesIntoExceptions';
+    const binding = {
+        id: 'case-1', recipe_id: 'native-task-command', target_id: selector, selector,
+        source_identity: { path: 'src/test/KeycloakClientTest.java', sha256: 'a'.repeat(64), size: 10, identity: 'file:1' },
+        snapshot_sha256: 'b'.repeat(64), execution: 'OBSERVED', attempt_id: 'attempt-1',
+        result_status: 'PASSED', result_sha256: 'c'.repeat(64)
+    } as unknown as Parameters<typeof buildReviewCoverageContract>[0]['validationObligations'] extends readonly (infer T)[] | undefined ? T : never;
+    const expected = { reviewType: 'code', changedFiles: ['src/test/KeycloakClientTest.java'], validationObligations: [binding] };
+    const contract = buildReviewCoverageContract(expected);
+    const stored = JSON.parse(JSON.stringify(redactSensitiveData(contract)));
+    assert.notDeepEqual(stored, JSON.parse(JSON.stringify(contract)), 'fixture must reproduce redaction of the selector');
+    assert.deepEqual(getReviewCoverageContractViolations(stored, expected), []);
+
+    const tampered = { ...stored, obligations: stored.obligations.map((entry: Record<string, unknown>) => (
+        entry.kind === 'file' ? { ...entry, target: 'src/other.java' } : entry)) };
+    const violations = getReviewCoverageContractViolations(tampered, expected);
+    assert.equal(violations.length, 1);
+    assert.match(violations[0], /First difference: obligation FILE-001 field target differs/u);
+    const forgedHash = { ...stored, contract_sha256: 'd'.repeat(64) };
+    assert.equal(getReviewCoverageContractViolations(forgedHash, expected).length, 1);
+    assert.match(getReviewCoverageContractViolations(forgedHash, expected)[0], /First difference: contract_sha256 differs/u);
+    const plainForgedHash = { ...contract, contract_sha256: 'd'.repeat(64) };
+    assert.match(getReviewCoverageContractViolations(plainForgedHash, expected)[0], /First difference: contract_sha256 differs/u);
+    const plainWrongCount = { ...contract, obligation_count: contract.obligation_count + 1 };
+    assert.match(getReviewCoverageContractViolations(plainWrongCount, expected)[0], /First difference: obligation_count/u);
+});
+
+test('coverage evidence accepts technical terms full scope and all files in concrete observations', () => {
+    const contract = buildReviewCoverageContract({
+        reviewType: 'code',
+        changedFiles: ['src/example.ts'],
+        categoryIds: ['correctness-edge-cases']
+    });
+    const run = (observation: string) => validateReviewCoverageLedger(buildReviewOutput(contract.obligations.map((obligation, index) =>
+        ledgerLine(obligation.id, `src/example.ts:${index + 1}`, observation))), contract);
+    for (const observation of [
+        'The staff-invitations client disables full scope allowed, so issued tokens carry only the mapped realm roles',
+        'The provisioning glob matches all files under templates/ and skips hidden directories before upload'
+    ]) {
+        const result = run(observation);
+        assert.equal(result.status, 'PASS', observation);
+        assert.deepEqual(result.violations, [], observation);
+    }
+    for (const observation of ['Reviewed the full scope carefully and completely.', 'Checked all files thoroughly during review.']) {
+        const result = run(observation);
+        assert.equal(result.status, 'FAIL', observation);
+        assert.ok(result.violations.some((entry) => entry.includes('generic evidence')), observation);
+    }
+});
+
+
+test('acceptance criteria cannot be omitted from an otherwise complete reviewer ledger', () => {
+    const contract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'],
+        acceptanceCriteria: [{ text: 'Persist postal addresses in the organization scope', source: 'docs/tasks.md', section_sha256: 'a'.repeat(64) }] });
+    const lines = contract.obligations.filter(item => item.kind !== 'criterion').map(item => ledgerLine(item.id,
+        'src/example.ts:10', 'Inspected scoped lookup implementation and negative foreign-organization handling'));
+    const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
+    assert.equal(result.status, 'FAIL');
+    assert.ok(result.omitted_obligation_ids.includes('ACCEPTANCE-001'));
 });

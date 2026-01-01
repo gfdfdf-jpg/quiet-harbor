@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import {
+    appendTaskEvent,
+    buildEventIntegrityHash
+} from '../../../../src/gate-runtime/task-events';
 import { ORCHESTRATOR_START_BANNERS } from '../../../../src/core/orchestrator-start-banner';
 import {
     buildTaskModeArtifact,
@@ -13,6 +16,9 @@ import {
     type TaskModePlanMetadata
 } from '../../../../src/gates/task-mode';
 import {runEnterTaskModeCommand} from '../../../../src/cli/commands/gates';
+import { handleEnterTaskMode } from '../../../../src/cli/commands/gate-task-handlers';
+import { readReviewPolicyAdoption } from '../../../../src/gates/required-reviews/required-reviews-check-contracts';
+import { EXIT_GATE_FAILURE } from '../../../../src/cli/exit-codes';
 import {serializeTaskPlan, validateTaskPlan} from '../../../../src/schemas/task-plan';
 import {formatCompletionGateResult} from '../../../../src/gates/completion';
 import {
@@ -86,6 +92,18 @@ function updateLatestTaskModeProfileSnapshotHash(eventsDir: string, taskId: stri
         break;
     }
     assert.equal(updated, true, `Expected TASK_MODE_ENTERED event for ${taskId}`);
+    let previousEventSha256: string | null = null;
+    for (let index = 0; index < timelineLines.length; index += 1) {
+        const event = JSON.parse(timelineLines[index]) as Record<string, unknown>;
+        const integrity = event.integrity as Record<string, unknown>;
+        integrity.prev_event_sha256 = previousEventSha256;
+        delete integrity.event_sha256;
+        const eventSha256 = buildEventIntegrityHash(event);
+        assert.match(String(eventSha256 || ''), /^[a-f0-9]{64}$/u);
+        integrity.event_sha256 = eventSha256;
+        previousEventSha256 = eventSha256;
+        timelineLines[index] = JSON.stringify(event);
+    }
     fs.writeFileSync(eventsPath, `${timelineLines.join('\n')}\n`, 'utf8');
 }
 
@@ -296,7 +314,7 @@ test('buildTaskModeArtifact preserves blocked reviewer-subagent launch metadata 
 
 // getTaskModeEvidence — plan round-trip
 
-test('getTaskModeEvidence reads plan metadata from artifact', () => {
+test('getTaskModeEvidence rejects unbound plan metadata and reads a timeline-bound plan', () => {
     const tmpDir = makeTempDir();
     try {
         const bundleDir = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
@@ -311,6 +329,16 @@ test('getTaskModeEvidence reads plan metadata from artifact', () => {
             plan: PLAN_METADATA
         });
         fs.writeFileSync(artifactPath, JSON.stringify(artifact, null, 2));
+
+        const unboundEvidence = getTaskModeEvidence(tmpDir, 'T-099');
+        assert.equal(unboundEvidence.evidence_status, 'EVIDENCE_PLAN_BINDING_MISSING');
+        assert.ok(getTaskModeEvidenceViolations(unboundEvidence).some(message => message.includes('plan attachment')));
+        appendTaskEvent(path.join(tmpDir, 'garda-agent-orchestrator'), 'T-099', 'TASK_MODE_ENTERED', 'PASS', 'Entry with a recorded plan binding.', {
+            artifact_path: artifactPath.replace(/\\/gu, '/'),
+            plan_guided: true,
+            plan_path: PLAN_METADATA.plan_path,
+            plan_sha256: PLAN_METADATA.plan_sha256
+        });
 
         const evidence = getTaskModeEvidence(tmpDir, 'T-099');
         assert.equal(evidence.evidence_status, 'PASS');
@@ -348,7 +376,7 @@ test('getTaskModeEvidence returns null plan when artifact has no plan', () => {
     }
 });
 
-test('getTaskModeEvidence ignores malformed plan object in artifact', () => {
+test('getTaskModeEvidence rejects malformed plan object in artifact', () => {
     const tmpDir = makeTempDir();
     try {
         const bundleDir = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
@@ -367,14 +395,15 @@ test('getTaskModeEvidence ignores malformed plan object in artifact', () => {
         fs.writeFileSync(artifactPath, JSON.stringify(raw, null, 2));
 
         const evidence = getTaskModeEvidence(tmpDir, 'T-099');
-        assert.equal(evidence.evidence_status, 'PASS');
+        assert.equal(evidence.evidence_status, 'EVIDENCE_PLAN_METADATA_INVALID');
         assert.equal(evidence.plan, null);
+        assert.ok(getTaskModeEvidenceViolations(evidence).some(message => message.includes('plan attachment')));
     } finally {
         cleanupDir(tmpDir);
     }
 });
 
-test('getTaskModeEvidence ignores non-object plan value in artifact', () => {
+test('getTaskModeEvidence rejects non-object plan value in artifact', () => {
     const tmpDir = makeTempDir();
     try {
         const bundleDir = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
@@ -392,14 +421,15 @@ test('getTaskModeEvidence ignores non-object plan value in artifact', () => {
         fs.writeFileSync(artifactPath, JSON.stringify(raw, null, 2));
 
         const evidence = getTaskModeEvidence(tmpDir, 'T-099');
-        assert.equal(evidence.evidence_status, 'PASS');
+        assert.equal(evidence.evidence_status, 'EVIDENCE_PLAN_METADATA_INVALID');
         assert.equal(evidence.plan, null);
+        assert.ok(getTaskModeEvidenceViolations(evidence).some(message => message.includes('plan attachment')));
     } finally {
         cleanupDir(tmpDir);
     }
 });
 
-test('getTaskModeEvidence ignores array plan value in artifact', () => {
+test('getTaskModeEvidence rejects array plan value in artifact', () => {
     const tmpDir = makeTempDir();
     try {
         const bundleDir = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
@@ -417,8 +447,9 @@ test('getTaskModeEvidence ignores array plan value in artifact', () => {
         fs.writeFileSync(artifactPath, JSON.stringify(raw, null, 2));
 
         const evidence = getTaskModeEvidence(tmpDir, 'T-099');
-        assert.equal(evidence.evidence_status, 'PASS');
+        assert.equal(evidence.evidence_status, 'EVIDENCE_PLAN_METADATA_INVALID');
         assert.equal(evidence.plan, null);
+        assert.ok(getTaskModeEvidenceViolations(evidence).some(message => message.includes('plan attachment')));
     } finally {
         cleanupDir(tmpDir);
     }
@@ -1473,7 +1504,7 @@ test('runEnterTaskModeCommand records task-selected and runtime profiles separat
         assert.equal(artifact.profile_policy_snapshot.finding_policy.active_findings.medium, 'ignore');
         assert.equal(artifact.profile_policy_snapshot.finding_policy.residual_risks, 'ignore');
         assert.equal(artifact.profile_policy_snapshot.review_trigger_policy.schema_version, 1);
-        assert.equal(artifact.profile_policy_snapshot.review_trigger_policy.test_refactor_changed_lines_threshold, 20);
+        assert.equal(artifact.profile_policy_snapshot.review_trigger_policy.test_refactor_changed_lines_threshold, 50);
         assert.ok(artifact.profile_policy_snapshot.review_trigger_policy.refactor_path_regexes.length > 0);
         assert.ok(artifact.profile_policy_snapshot.review_trigger_policy.test_refactor_structural_path_regexes.length > 0);
         assert.match(artifact.profile_policy_snapshot.snapshot_hash, /^[a-f0-9]{64}$/);
@@ -1520,6 +1551,43 @@ test('runEnterTaskModeCommand records task-selected and runtime profiles separat
         assert.equal(rerunEvidence.evidence_status, 'PASS');
         assert.equal(rerunEvidence.profile_policy_snapshot_status, 'PASS');
         assert.equal(rerunEvidence.profile_policy_snapshot_hash, firstSnapshotHash);
+
+        // Only an operator-approved re-entry adopts the changed review policy, and it keeps the task's own profile.
+        // The navigator shows the lane changes with the digest that binds the operator's approval to them.
+        const shown = readReviewPolicyAdoption(bundleDir, artifact.profile_policy_snapshot);
+        assert.match(shown.digest ?? '', /^[a-f0-9]{64}$/u);
+        const reenter = (overrides: Record<string, unknown>) => runEnterTaskModeWithDefaultRouting({
+            repoRoot: tmpDir, taskId: 'T-100', entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 1, effectiveDepth: 1,
+            taskSummary: 'Profile routing test rerun', emitMetrics: false, adoptChangedReviewPolicy: shown.digest, ...overrides
+        });
+        assert.throws(() => reenter({}), /--operator-confirmed requires the exact value "yes"/u);
+        assert.throws(() => reenter({ operatorConfirmed: 'yes' }), /requires --operator-confirmed-at-utc/u);
+        const confirmedNow = () => ({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+        assert.throws(() => reenter({ ...confirmedNow(), adoptChangedReviewPolicy: 'yes' }), /requires the policy digest the navigator showed/u);
+        assert.throws(() => reenter({ ...confirmedNow(), adoptChangedReviewPolicy: 'b'.repeat(64) }),
+            /differs from the one approved[\s\S]*ask again/u, 'an approval of another proposal adopts nothing');
+        assert.equal(JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot.snapshot_hash, firstSnapshotHash,
+            'a refused adoption keeps the frozen policy');
+        const taskQueuePath = path.join(tmpDir, 'TASK.md');
+        fs.writeFileSync(taskQueuePath, fs.readFileSync(taskQueuePath, 'utf8').replace('| fast | fixture |', '| balanced | fixture |'), 'utf8');
+        // A finding-policy edit riding along with the lane change cannot be adopted unseen.
+        const withFindingEdit = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
+        withFindingEdit.built_in_profiles.fast.review_finding_policy.findings.critical = 'ignore';
+        fs.writeFileSync(profilesPath, JSON.stringify(withFindingEdit), 'utf8');
+        assert.throws(() => reenter({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }),
+            /adopts review-lane changes only, but the change for T-100 also alters [^.]*review_finding_policy/u);
+        assert.equal(JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot.snapshot_hash, firstSnapshotHash);
+        fs.writeFileSync(profilesPath, JSON.stringify(mutatedProfiles), 'utf8');
+        assert.equal(reenter({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }).exitCode, 0);
+        const adopted = JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot;
+        assert.notEqual(adopted.snapshot_hash, firstSnapshotHash);
+        assert.equal(adopted.review_lane_selection.effective_review_policy.test, true, 'the approved review-lane change applies');
+        assert.equal(adopted.source.task_profile, 'fast', 'the task profile frozen at first entry is kept');
+        assert.equal(adopted.source.effective_profile, 'fast');
+        assert.equal(adopted.review_finding_policy.policy_id, 'custom');
+        assert.equal(getTaskModeEvidence(tmpDir, 'T-100').profile_policy_snapshot_hash, adopted.snapshot_hash);
+        assert.throws(() => reenter({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }),
+            /applies only when the review policy frozen for T-100 has changed inputs/u);
     } finally {
         cleanupDir(tmpDir);
     }
@@ -1623,7 +1691,7 @@ test('runEnterTaskModeCommand reuses legacy strict finding-policy snapshots with
         const legacySummary = summarizeTaskProfilePolicySnapshot(legacyEvidence.profile_policy_snapshot);
         assert.equal(legacySummary.review_finding_policy.policy_id, 'strict');
         assert.equal(legacySummary.finding_policy.policy_id, 'profile_review_finding_dispositions_v1');
-        assert.equal(legacySummary.review_trigger_policy.test_refactor_changed_lines_threshold, 20);
+        assert.equal(legacySummary.review_trigger_policy.test_refactor_changed_lines_threshold, 50);
         assert.ok(legacySummary.review_trigger_policy.test_refactor_structural_path_regexes.length > 0);
         assert.equal(
             legacySummary.review_remediation_rerun_policy.rules.leaf_test.strategy,
@@ -1665,7 +1733,7 @@ test('runEnterTaskModeCommand reuses legacy strict finding-policy snapshots with
     }
 });
 
-test('runEnterTaskModeCommand fails closed when existing profile policy snapshot evidence is stripped before restart', () => {
+test('runEnterTaskModeCommand fails closed when existing profile policy snapshot evidence is stripped before restart', async () => {
     const tmpDir = makeTempDir();
     try {
         const bundleDir = path.join(tmpDir, 'garda-agent-orchestrator');
@@ -1750,6 +1818,7 @@ test('runEnterTaskModeCommand fails closed when existing profile policy snapshot
         assert.equal(missingEvidence.evidence_status, 'EVIDENCE_FILE_MISSING');
         assert.equal(missingEvidence.timeline_declares_profile_policy_snapshot, true);
         assert.equal(missingEvidence.timeline_profile_policy_snapshot_hash, firstSnapshotHash);
+        assert.match(getTaskModeEvidenceViolations(missingEvidence).join(' '), /ask the operator to reset the task/u);
         assert.throws(
             () => runEnterTaskModeWithDefaultRouting({
                 repoRoot: tmpDir,
@@ -1770,8 +1839,25 @@ test('runEnterTaskModeCommand fails closed when existing profile policy snapshot
                 taskSummary: 'Profile snapshot tamper test malformed restart',
                 emitMetrics: false
             }),
-            /could not be parsed/i
+            (error: unknown) => {
+                assert.ok(error instanceof Error);
+                assert.match(error.message, /could not be parsed/iu);
+                assert.match(error.message, /ask the operator to reset the task/u);
+                assert.ok(error.message.includes('T-100-task-mode.json'));
+                assert.doesNotMatch(error.message, /JSON at position|line 1 column/u);
+                return true;
+            }
         );
+        const output: string[] = [], originalWrite = process.stdout.write, originalExitCode = process.exitCode;
+        try {
+            process.stdout.write = ((chunk: string | Uint8Array) => { output.push(chunk.toString()); return true; }) as typeof process.stdout.write;
+            await handleEnterTaskMode(['--repo-root', tmpDir, '--task-id', 'T-100', '--entry-mode', 'EXPLICIT_TASK_EXECUTION',
+                '--task-summary', 'Profile snapshot tamper test malformed restart', '--provider', 'Codex', '--routed-to', 'AGENTS.md']);
+            assert.equal(process.exitCode, EXIT_GATE_FAILURE);
+            assert.match(output.join('\n'), /TASK_MODE_ENTRY_REFUSED/u);
+            assert.match(output.join('\n'), /ask the operator to reset the task/u);
+            assert.doesNotMatch(output.join('\n'), /\n\s+at /u);
+        } finally { process.stdout.write = originalWrite; process.exitCode = originalExitCode; }
     } finally {
         cleanupDir(tmpDir);
     }

@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "本地提交权限",
+    "description": "经过审计的明确开启会授予此工作区持续权限，允许提交已完成且已审计的任务。关闭将撤销权限。测试、审查和提交后审计仍然必须执行；不授予 push 或 CI 权限。",
+    "options": {
+      "true": {
+        "label": "开启",
+        "description": "允许原生提交已完成且已审计的任务范围。"
+      },
+      "false": {
+        "label": "关闭",
+        "description": "阻止本地提交并撤销以前的授权。"
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "紧凑输出",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。",
+    "options": {
+      "true": {
+        "label": "启用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 启用"
+      },
+      "false": {
+        "label": "禁用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 禁用"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "通过 compact 使用 Git",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。",
+    "options": {
+      "true": {
+        "label": "启用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 启用"
+      },
+      "false": {
+        "label": "禁用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 禁用"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "通过 compact 读取文件",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。",
+    "options": {
+      "true": {
+        "label": "启用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 启用"
+      },
+      "false": {
+        "label": "禁用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 禁用"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "通过 compact 搜索",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。",
+    "options": {
+      "true": {
+        "label": "启用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 启用"
+      },
+      "false": {
+        "label": "禁用",
+        "description": "compact 设置。更改需要确认；不会掩盖机密信息。 禁用"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "预览行数",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-preview-chars": {
+    "label": "预览字符数",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-exact-bytes": {
+    "label": "选定范围字节数",
+    "description": "选定范围字节数. compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-read-bytes": {
+    "label": "读取页字节数",
+    "description": "读取页字节数. compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-search-context": {
+    "label": "搜索上下文行数",
+    "description": "搜索上下文行数. compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-run-bytes": {
+    "label": "单次捕获字节上限",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-task-bytes": {
+    "label": "任务缓存字节上限",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-workspace-bytes": {
+    "label": "项目缓存字节上限",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
+  "compact-max-runs": {
+    "label": "捕获数量上限",
+    "description": "compact 设置。更改需要确认；不会掩盖机密信息。"
+  },
   "compile-gate-command": {
     "label": "compile-gate 命令",
     "description": "compile-gate 用于编译/构建/类型检查验证时执行的命令。若在 workflow-config 中未配置，则 compile-gate 将以 fail-closed 方式结束，直到配置项目专用命令。"
@@ -17,6 +123,20 @@
       "false": {
         "label": "禁用",
         "description": "除非其他工作流路径要求，否则将跳过完整套件门禁。"
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "确认任务测试选择",
+    "description": "要求操作员确认当前任务的测试选择。默认关闭。更改此设置仍需确认；必需的测试和审查保持不变。",
+    "options": {
+      "true": {
+        "label": "开启",
+        "description": "每次选择任务测试前请求确认。"
+      },
+      "false": {
+        "label": "关闭",
+        "description": "允许为当前任务选择有理由且有审计记录的测试，无需再次询问。"
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "范围预算: 评审 token - BLOCK 阻止",
     "description": "BLOCK 阻止: 评审 token above threshold; next-step 进入 split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "父任务完整审计与评审",
+    "description": "执行过程中拆分的任务，在所有子任务验收后进行一次整体评审。所有问题合并为一个 F 任务，其验收后父任务自动完成。创建时手动拆分的任务组始终自动完成。此设置仅适用于后续拆分。",
+    "options": {
+      "true": {
+        "label": "开启",
+        "description": "对整体结果进行一次独立评审。"
+      },
+      "false": {
+        "label": "关闭",
+        "description": "所有子任务验收后自动完成。"
+      }
+    }
   }
 }

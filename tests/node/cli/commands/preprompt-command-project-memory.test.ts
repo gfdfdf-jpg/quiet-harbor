@@ -84,7 +84,9 @@ function seedProjectMemoryAgentInitState(
 test('preprompt task --json returns read-only startup context for a queued task', async () => {
     const repoRoot = createTempRepo();
     const taskId = 'T-137';
+    const previousProvider = process.env.GARDA_EXECUTION_PROVIDER;
     try {
+        process.env.GARDA_EXECUTION_PROVIDER = 'Codex';
         seedTaskQueue(repoRoot, taskId, '🟦 TODO');
         seedInitAnswers(repoRoot, 'Codex');
 
@@ -107,12 +109,17 @@ test('preprompt task --json returns read-only startup context for a queued task'
         assert.equal(Object.hasOwn(payload.diagnostics as Record<string, unknown>, 'optional_skills'), false);
 
         const startupCommands = (payload.commands as Record<string, unknown>).startup_commands as string[];
-        assert.equal(startupCommands.length, 6);
+        assert.equal(payload.schema_version, 3);
+        assert.equal(startupCommands.length, 1);
         assert.ok(startupCommands[0].includes(`--task-id "${taskId}"`));
         assert.ok(startupCommands[0].includes('--provider "Codex"'));
-        assert.ok(startupCommands.some((line) => line.includes('gate classify-change')));
-        assert.ok(startupCommands.some((line) => line.includes('load-rule-pack') && line.includes('POST_PREFLIGHT')));
+        assert.ok(startupCommands[0].includes('gate enter-task-mode'));
+        const continuation = payload.continuation as Record<string, unknown>;
+        assert.equal(continuation.next_gate, 'enter-task-mode');
+        assert.equal(continuation.revalidate_before_action, true);
     } finally {
+        if (previousProvider === undefined) delete process.env.GARDA_EXECUTION_PROVIDER;
+        else process.env.GARDA_EXECUTION_PROVIDER = previousProvider;
         fs.rmSync(repoRoot, { recursive: true, force: true });
     }
 });

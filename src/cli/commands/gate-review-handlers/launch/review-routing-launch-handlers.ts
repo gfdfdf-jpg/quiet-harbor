@@ -1,5 +1,8 @@
+import { LOST_LAUNCH_CONTROL_RECOVERY, preserveReviewContextCopy } from '../../../../gates/review/review-artifact-recovery';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { stringSha256 } from '../../../../gate-runtime/hash';
+import { readTaskCriteriaBinding } from '../../../../gates/review-context/review-context-task-criteria-binding';
 import {
     applyReviewerRoutingMetadata,
     assertValidTaskId,
@@ -19,6 +22,8 @@ import {
     type ParsedOptionsRecord
 } from '../../shared-command-utils';
 import { readDependencyTimelineEvents } from '../result/review-dependency-timeline';
+import { inspectTaskEventFile } from '../../../../gate-runtime/task-events-integrity';
+import { isAuthenticatedReviewRestartBoundary } from '../../../../gates/review/review-restart-boundary';
 import { createPrepareReviewerLaunchHandler } from './review-launch-prepare-handler';
 import { createCompleteReviewerLaunchHandler } from './review-launch-complete-handler';
 import { createReviewerDelegationStartedHandler } from './review-launch-delegation-started-handler';
@@ -99,6 +104,55 @@ function buildNavigatorCommand(repoRoot: string, taskId: string): string {
     return `${buildCliPrefix(repoRoot)} next-step "${taskId}" --repo-root "."`;
 }
 
+function isCleanedLaunchConsumptionAuthenticated(
+    timelinePath: string,
+    taskId: string,
+    timelineEvents: ReturnType<typeof readDependencyTimelineEvents>,
+    completionSequence: number,
+    launchDetails: Record<string, unknown>
+): boolean {
+    if (!inspectTaskEventFile(timelinePath, taskId).status.startsWith('PASS')) return false;
+    const authenticatedHashes = new Set<string>();
+    for (const line of fs.readFileSync(timelinePath, 'utf8').split('\n').filter((entry) => entry.trim())) {
+        const event = JSON.parse(line);
+        const expectedActor = event.event_type === 'REVIEW_RECORDED' ? 'gate' : 'orchestrator';
+        if (event.task_id === taskId && event.actor === expectedActor && event.details?.task_id === taskId
+            && event.integrity?.event_sha256) {
+            authenticatedHashes.add(event.integrity.event_sha256);
+        }
+    }
+    const authenticatedEvents = timelineEvents.filter((event) => event.sequence >= completionSequence
+        && event.integrity?.event_sha256 && authenticatedHashes.has(event.integrity.event_sha256));
+    return authenticatedEvents.some((event) => event.sequence === completionSequence)
+        && isCompletedReviewerLaunchAttemptConsumed(authenticatedEvents, launchDetails);
+}
+
+/** A restarted lane may abandon a lost completed attempt, but may never accept its result. */
+function isMissingLaunchSupersededByRestart(timelinePath: string, taskId: string, reviewType: string,
+    completionSequence: number, attemptId: string): boolean {
+    if (inspectTaskEventFile(timelinePath, taskId).status !== 'PASS') return false;
+    const events = fs.readFileSync(timelinePath, 'utf8').split('\n').filter(line => line.trim())
+        .map(line => JSON.parse(line) as Record<string, unknown>);
+    const completion = events.find((event, sequence) => {
+        const details = event.details as Record<string, unknown> | undefined;
+        return sequence === completionSequence && event.event_type === 'REVIEWER_LAUNCH_COMPLETED'
+            && event.task_id === taskId && event.actor === 'orchestrator' && event.outcome === 'INFO'
+            && details?.task_id === taskId && details?.review_type === reviewType
+            && details?.reviewer_launch_attempt_id === attemptId;
+    });
+    if (!completion) return false;
+    const completedTaskSequence = Number((completion.integrity as Record<string, unknown>).task_sequence);
+    const restartSequence = Math.max(0, ...events.filter(event =>
+        isAuthenticatedReviewRestartBoundary(event, taskId, reviewType, completedTaskSequence))
+        .map(event => Number((event.integrity as Record<string, unknown>).task_sequence)));
+    return restartSequence > completedTaskSequence && !events.some(event => {
+        const integrity = event.integrity as Record<string, unknown> | undefined;
+        const details = event.details as Record<string, unknown> | undefined;
+        return event.event_type === 'REVIEWER_LAUNCH_PREPARED' && event.task_id === taskId
+            && details?.review_type === reviewType && Number(integrity?.task_sequence) > restartSequence;
+    });
+}
+
 export function createReviewRoutingLaunchHandlers(deps: ReviewRoutingLaunchHandlerDependencies) {
     const {
         assertExplicitReviewContextRuntimeIdentity,
@@ -148,7 +202,7 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
         repoRoot
     });
     if (!fs.existsSync(contextPath) || !fs.statSync(contextPath).isFile()) {
-        throw new Error(`Review context artifact not found: ${normalizePath(contextPath)}.`);
+        throw new Error(`Review context artifact not found: ${normalizePath(contextPath)}. Run next-step to recover through fresh ordered reviews; do not reconstruct authenticated context by hand.`);
     }
 
     const reviewerIdentity = resolveReviewerIdentityOption(options, taskId, reviewType);
@@ -171,6 +225,8 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
     const latestLaunchEventByArtifactPath = new Map<string, {
         eventType: string;
         attemptId: string;
+        sequence: number;
+        details: Record<string, unknown>;
     }>();
     const laneReservationPath = getReviewerLaunchLaneReservationPath(canonicalLaunchArtifactPath);
     const laneReservationExists = fs.existsSync(laneReservationPath);
@@ -178,7 +234,7 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
     if (laneReservationExists && !laneReservation) {
         throw new Error(
             `Reviewer launch lane reservation must contain valid JSON object metadata: ` +
-            `${normalizePath(laneReservationPath)}.`
+            `${normalizePath(laneReservationPath)}. ${LOST_LAUNCH_CONTROL_RECOVERY}`
         );
     }
     if (laneReservation) {
@@ -240,6 +296,8 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
             launchArtifactPaths.add(resolvedArtifactPath);
             latestLaunchEventByArtifactPath.set(getReviewerLaunchSemanticPathKey(resolvedArtifactPath), {
                 eventType: timelineEvent.event_type,
+                sequence: timelineEvent.sequence,
+                details: details || {},
                 attemptId: getStringField(
                     details || {},
                     'reviewer_launch_attempt_id',
@@ -255,6 +313,19 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
             const latestLaunchEvent = latestLaunchEventByArtifactPath.get(
                 getReviewerLaunchSemanticPathKey(launchArtifactPath)
             );
+            // Terminal cleanup can remove control files after the result has consumed the launch.
+            if (!launchArtifactExists
+                && latestLaunchEvent?.eventType === 'REVIEWER_LAUNCH_COMPLETED'
+                && isCleanedLaunchConsumptionAuthenticated(
+                    timelinePath, taskId, timelineEvents, latestLaunchEvent.sequence, latestLaunchEvent.details
+                )) {
+                continue;
+            }
+            if (!launchArtifactExists && latestLaunchEvent?.eventType === 'REVIEWER_LAUNCH_COMPLETED'
+                && isMissingLaunchSupersededByRestart(timelinePath, taskId, reviewType,
+                    latestLaunchEvent.sequence, latestLaunchEvent.attemptId)) {
+                continue;
+            }
             if (launchArtifactExists || (
                 latestLaunchEvent
                 && latestLaunchEvent.eventType !== 'REVIEWER_LAUNCH_FAILED'
@@ -263,7 +334,7 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
                     `Reviewer launch control artifact is ${launchArtifactExists ? 'malformed' : 'missing'} for ` +
                     `recorded ${latestLaunchEvent?.eventType || 'lane reservation'} attempt ` +
                     `'${latestLaunchEvent?.attemptId || 'unknown'}': ${normalizePath(launchArtifactPath)}. ` +
-                    'Restore or fail the recorded attempt before rerouting.'
+                    LOST_LAUNCH_CONTROL_RECOVERY
                 );
             }
             continue;
@@ -304,7 +375,7 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
         timelineEvents,
         taskModePath: String(options.taskModePath || '').trim()
     });
-    assertNoCurrentCycleReviewRecordedBeforeRouting(timelineEvents, reviewType);
+    assertNoCurrentCycleReviewRecordedBeforeRouting(timelineEvents, reviewType, taskId);
 
     const parsedReviewContext = JSON.parse(fs.readFileSync(contextPath, 'utf8')) as Record<string, unknown>;
     assertReviewContextContractOrThrow({
@@ -368,13 +439,26 @@ async function handleRecordReviewRouting(gateArgv: string[]): Promise<void> {
             reviewerSessionId: reviewerIdentity,
             fallbackReason: reviewerFallbackReason
         });
+        const routedContextText = fs.readFileSync(contextPath, 'utf8');
+        if (stringSha256(routedContextText) !== routingUpdate.contextSha256) {
+            throw new Error('Review context changed while binding reviewer routing.');
+        }
+        const routedContext = JSON.parse(routedContextText) as Record<string, unknown>;
+        const taskCriteria = readTaskCriteriaBinding(routedContext.task_criteria_binding);
+        const originalCriteria = readTaskCriteriaBinding(parsedReviewContext.task_criteria_binding);
+        if ((taskCriteria?.sha256 ?? null) !== (originalCriteria?.sha256 ?? null)) {
+            throw new Error('Task criteria changed while binding reviewer routing.');
+        }
+        preserveReviewContextCopy({ repoRoot, taskId, reviewType, contextPath }, routedContextText);
         const routedEvent = await emitReviewerDelegationRoutedEventAsync(
             orchestratorRoot,
             taskId,
             reviewType,
             reviewerExecutionMode,
             reviewerIdentity,
-            reviewerFallbackReason
+            reviewerFallbackReason,
+            { reviewContextSha256: routingUpdate.contextSha256, taskCriteriaBindingSha256: taskCriteria?.sha256,
+                taskCriteriaBindingSchema: taskCriteria?.schema }
         );
         if (!routedEvent || taskEventAppendHasBlockingFailure(routedEvent, false)) {
             routingError = new Error(

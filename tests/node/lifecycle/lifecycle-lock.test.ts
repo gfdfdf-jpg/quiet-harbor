@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import {
     withLifecycleOperationLock,
@@ -413,10 +414,14 @@ test('withLifecycleOperationLockAsync refreshes heartbeat during long callbacks'
             const lockPath = getLifecycleOperationLockPath(tmp);
             const ownerPath = path.join(lockPath, 'owner.json');
             const initialOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+            const initialIdentity = fs.statSync(ownerPath, { bigint: true });
             await new Promise((resolve) => setTimeout(resolve, 80));
             const refreshedOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
 
             assert.equal(refreshedOwner.lock_id, initialOwner.lock_id);
+            const refreshedIdentity = fs.statSync(ownerPath, { bigint: true });
+            assert.equal(refreshedIdentity.dev, initialIdentity.dev);
+            assert.equal(refreshedIdentity.ino, initialIdentity.ino);
             assert.ok(
                 Date.parse(refreshedOwner.heartbeat_at_utc) > Date.parse(initialOwner.heartbeat_at_utc),
                 'heartbeat should advance while async lifecycle callback is running'
@@ -425,6 +430,80 @@ test('withLifecycleOperationLockAsync refreshes heartbeat during long callbacks'
             heartbeatIntervalMs: 20
         });
     } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+// Windows denies the pinned-directory replacement; the genuine race executes on Linux.
+test('lifecycle heartbeat preserves a new owner after the stale lock is replaced by a competing process', { skip: process.platform === 'win32' }, async (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = getLifecycleOperationLockPath(tmp);
+    const ownerPath = path.join(lockPath, 'owner.json');
+    const mutableFs = require('node:fs') as typeof fs;
+    const originalWriteFile = mutableFs.writeFileSync;
+    const originalWrite = mutableFs.writeSync;
+    let replacementBytes: Buffer | null = null;
+    let replacementIdentity: fs.BigIntStats | null = null;
+    try {
+        await withLifecycleOperationLockAsync(tmp, 'heartbeat-old-owner', async () => {
+            const originalIdentity = fs.statSync(ownerPath, { bigint: true });
+            let signalWrite!: () => void;
+            const heartbeatWritten = new Promise<void>((resolve) => { signalWrite = resolve; });
+            const replaceBeforeWrite = (target: unknown): void => {
+                if (replacementBytes !== null) return;
+                if (target !== ownerPath && (typeof target !== 'number'
+                    || fs.fstatSync(target, { bigint: true }).ino !== originalIdentity.ino)) return;
+                const child = spawnSync(process.execPath, ['--eval', [
+                    "const fs = require('node:fs');",
+                    "const { withLifecycleOperationLock } = require(process.argv[1]);",
+                    "fs.renameSync(process.argv[2], process.argv[2] + '.displaced');",
+                    "withLifecycleOperationLock(process.argv[3], 'heartbeat-new-owner', () => {",
+                    "  process.stdout.write(JSON.stringify({ pid: process.pid }));",
+                    "  process.exit(0);", // Leave a real crashed owner for recovery coverage.
+                    "});"
+                ].join('\n'), require.resolve('../../../src/lifecycle/common'), lockPath, tmp], {
+                    encoding: 'utf8', timeout: 5000
+                });
+                assert.ifError(child.error);
+                assert.equal(child.status, 0, child.stderr);
+                const claimed = JSON.parse(child.stdout);
+                assert.notEqual(claimed.pid, process.pid);
+                replacementBytes = fs.readFileSync(ownerPath);
+                replacementIdentity = fs.statSync(ownerPath, { bigint: true });
+                assert.notEqual(replacementIdentity.ino, originalIdentity.ino);
+                assert.equal(JSON.parse(replacementBytes.toString('utf8')).pid, claimed.pid);
+                console.log(JSON.stringify({ case: 'lifecycle-heartbeat-replacement', competingPid: claimed.pid,
+                    originalInode: String(originalIdentity.ino), replacementInode: String(replacementIdentity.ino) }));
+                signalWrite();
+            };
+            t.mock.method(mutableFs, 'writeFileSync', (...args: unknown[]) => {
+                replaceBeforeWrite(args[0]);
+                return Reflect.apply(originalWriteFile, mutableFs, args);
+            });
+            t.mock.method(mutableFs, 'writeSync', (...args: unknown[]) => {
+                replaceBeforeWrite(args[0]);
+                return Reflect.apply(originalWrite, mutableFs, args);
+            });
+            let timeout: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([heartbeatWritten, new Promise<never>((_, reject) => {
+                    timeout = setTimeout(() => reject(new Error('heartbeat write barrier was not reached')), 5000);
+                })]);
+            } finally {
+                clearTimeout(timeout);
+            }
+            assert.ok(replacementBytes, 'a separate process must acquire the replacement');
+            assert.deepEqual(fs.readFileSync(ownerPath), replacementBytes, 'old heartbeat must preserve new owner bytes');
+            assert.equal(fs.statSync(ownerPath, { bigint: true }).ino, replacementIdentity!.ino);
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            assert.deepEqual(fs.readFileSync(ownerPath), replacementBytes, 'later old heartbeats must skip the replacement');
+        }, { heartbeatIntervalMs: 20 });
+        assert.deepEqual(fs.readFileSync(ownerPath), replacementBytes, 'old release must preserve the replacement');
+        assert.equal(withLifecycleOperationLock(tmp, 'recover-crashed-replacement', () => 'recovered'), 'recovered');
+        assert.equal(getLastLifecycleLockTelemetry()?.staleLockRecovered, true);
+        assert.equal(fs.existsSync(lockPath), false);
+    } finally {
+        t.mock.restoreAll();
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
@@ -1222,13 +1301,22 @@ test('withLifecycleOperationLock retries transient EPERM while claiming release 
 });
 
 test('withLifecycleOperationLock does not remove replacement lock when old release loses ownership race', () => {
-    const tmp = mkTmpDir();
+    const parent = fs.mkdtempSync(path.join(os.homedir(), '.garda-lifecycle-diagnostic-test-'));
+    const tmp = path.join(parent, 'project');
+    fs.mkdirSync(tmp);
     const realFs = require('node:fs');
     const originalRenameSync = realFs.renameSync;
+    const originalStderrWrite = process.stderr.write;
     let interceptedRelease = false;
+    let stderrOutput = '';
+    const replacement: { path: string; stat?: fs.BigIntStats; bytes?: Buffer } = { path: '' };
     try {
         const lockPath = getLifecycleOperationLockPath(tmp);
-        const result = withLifecycleOperationLock(tmp, 'old-owner', () => {
+        (process.stderr as unknown as { write: (...args: unknown[]) => boolean }).write = function (chunk: unknown): boolean {
+            stderrOutput += String(chunk);
+            return true;
+        };
+        assert.throws(() => withLifecycleOperationLock(tmp, 'old-owner', () => {
             realFs.renameSync = function (...args: unknown[]) {
                 const fromPath = typeof args[0] === 'string' ? path.resolve(args[0]) : '';
                 const toPath = typeof args[1] === 'string' ? path.resolve(args[1]) : '';
@@ -1249,24 +1337,80 @@ test('withLifecycleOperationLock does not remove replacement lock when old relea
                         command: 'replacement-owner',
                         target_root: path.resolve(tmp)
                     }, null, 2) + '\n', 'utf8');
+                    replacement.path = toPath;
+                    replacement.stat = fs.statSync(lockPath, { bigint: true });
+                    replacement.bytes = fs.readFileSync(path.join(lockPath, 'owner.json'));
                 }
                 return originalRenameSync.apply(realFs, args as [fs.PathLike, fs.PathLike]);
             };
             return 'ok';
+        }), (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, /Disputed lifecycle lock ownership conflict; canonical publication refused/);
+            if (process.platform !== 'win32') {
+                assert.match(error.message, /Verified disputed copy retained at/);
+                assert.ok(!error.message.replace(/\\/g, '/').includes(os.homedir().replace(/\\/g, '/')));
+            }
+            return true;
         });
 
-        assert.equal(result, 'ok');
         assert.equal(interceptedRelease, true);
-        assert.ok(fs.existsSync(lockPath), 'replacement lock must survive old owner release');
-        const owner = JSON.parse(fs.readFileSync(path.join(lockPath, 'owner.json'), 'utf8'));
+        assert.equal(fs.existsSync(lockPath), false, 'a pre-claim replacement remains in the disputed claim');
+        assert.ok(replacement.stat);
+        const retained = fs.statSync(replacement.path, { bigint: true });
+        assert.deepEqual([retained.dev, retained.ino, retained.mode, retained.birthtimeNs, retained.uid, retained.gid],
+            [replacement.stat.dev, replacement.stat.ino, replacement.stat.mode, replacement.stat.birthtimeNs, replacement.stat.uid, replacement.stat.gid]);
+        const retainedBytes = fs.readFileSync(path.join(replacement.path, 'owner.json'));
+        assert.deepEqual(retainedBytes, replacement.bytes);
+        const owner = JSON.parse(retainedBytes.toString('utf8'));
         assert.equal(owner.lock_id, 'replacement-lock-id');
         assert.equal(owner.operation, 'replacement-owner');
+        if (process.platform !== 'win32') {
+            assert.ok(!stderrOutput.replace(/\\/g, '/').includes(os.homedir().replace(/\\/g, '/')));
+            assert.equal(fs.readdirSync(path.join(parent, 'garda-recovery-preserved', 'lock-claims')).length, 1);
+        }
+    } finally {
+        realFs.renameSync = originalRenameSync;
+        (process.stderr as unknown as { write: typeof process.stderr.write }).write = originalStderrWrite;
+        fs.rmSync(parent, { recursive: true, force: true });
+    }
+    assert.equal(fs.existsSync(parent), false, 'fixture-owned capture and project are both cleaned');
+});
+
+
+test('withLifecycleOperationLockAsync advances queue after release conflict', async () => {
+    const tmp = mkTmpDir();
+    const realFs = require('node:fs');
+    const originalRenameSync = realFs.renameSync;
+    const lockPath = getLifecycleOperationLockPath(tmp);
+    let claimedPath = '';
+    try {
+        await assert.rejects(withLifecycleOperationLockAsync(tmp, 'old-async-owner', async () => {
+            realFs.renameSync = function (...args: unknown[]) {
+                const from = typeof args[0] === 'string' ? path.resolve(args[0]) : '';
+                const to = typeof args[1] === 'string' ? path.resolve(args[1]) : '';
+                if (!claimedPath && from === path.resolve(lockPath)
+                    && to.startsWith(path.resolve(`${lockPath}.releasing`))) {
+                    const ownerPath = path.join(lockPath, 'owner.json');
+                    const owner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+                    fs.writeFileSync(ownerPath, JSON.stringify({ ...owner, lock_id: 'replacement-async-owner' }));
+                    claimedPath = to;
+                }
+                return originalRenameSync.apply(realFs, args as [fs.PathLike, fs.PathLike]);
+            };
+        }), /Disputed lifecycle lock ownership conflict; canonical publication refused/);
+        realFs.renameSync = originalRenameSync;
+        assert.ok(claimedPath && fs.existsSync(claimedPath));
+        assert.equal(JSON.parse(fs.readFileSync(path.join(claimedPath, 'owner.json'), 'utf8')).lock_id,
+            'replacement-async-owner');
+        assert.equal(await withLifecycleOperationLockAsync(tmp, 'after-conflict', async () => 'next',
+            { queueTimeoutMs: 1000 }), 'next');
+        assert.ok(fs.existsSync(claimedPath), 'later queue progress must retain the disputed owner');
     } finally {
         realFs.renameSync = originalRenameSync;
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
-
 
 test('getLastLifecycleLockTelemetry returns telemetry after sync lock', () => {
     const tmp = mkTmpDir();
@@ -1317,4 +1461,3 @@ test('getLastLifecycleLockTelemetry returns telemetry after async lock', async (
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
-

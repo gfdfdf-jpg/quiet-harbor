@@ -1,3 +1,5 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as childProcess from 'node:child_process';
@@ -20,6 +22,8 @@ import {
 import {
     normalizeDirtyWorkspaceBaseline
 } from '../workspace/dirty-worktree-protection';
+import { getAuditedWorkflowConfigChangeProvenance } from '../workflow-config/workflow-config-work-audit';
+import { normalizeWorkflowConfigFileHashes } from '../workflow-config/workflow-config-work-paths';
 
 export interface CurrentGitWorkspaceSnapshotLike {
     changed_files: string[];
@@ -29,6 +33,26 @@ export interface CurrentProtectedScope {
     changedFiles: string[];
     protectedFiles: string[];
     workflowConfigFiles: string[];
+}
+
+function excludeAuditedLifecycleWorkflowFiles(
+    repoRoot: string, scope: CurrentProtectedScope | null, taskMode: Record<string, unknown> | null
+): CurrentProtectedScope | null {
+    const baseline = normalizeWorkflowConfigFileHashes(taskMode?.workflow_config_file_hashes);
+    if (!scope || scope.workflowConfigFiles.length === 0 || !baseline || typeof taskMode?.task_id !== 'string') return scope;
+    const provenance = getAuditedWorkflowConfigChangeProvenance({
+        repoRoot, taskId: taskMode.task_id, changedFiles: scope.workflowConfigFiles,
+        baselineFileHashes: baseline,
+        currentFileHashes: Object.fromEntries(scope.workflowConfigFiles.map(file => [file, fileSha256(path.resolve(repoRoot, file))]))
+    });
+    const migrated = new Set(provenance.records
+        .filter(record => (countNextStepWork('visit:next-step-protected-scope:event:46'), record.mutation_source === 'lifecycle')).map(record => (countNextStepWork('visit:next-step-protected-scope:event:46'), record.config_path)));
+    const protectedFiles = scope.protectedFiles.filter(file => !migrated.has(file));
+    return protectedFiles.length === 0 ? null : {
+        changedFiles: scope.changedFiles.filter(file => !migrated.has(file)),
+        protectedFiles,
+        workflowConfigFiles: scope.workflowConfigFiles.filter(file => !migrated.has(file))
+    };
 }
 
 function excludeUnchangedTaskModeBaselineFiles(
@@ -69,7 +93,7 @@ function readWorkflowConfigProtectedManifestCandidates(repoRoot: string): string
         return [];
     }
     try {
-        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+        const parsed = JSON.parse(readInvocationTextFile(manifestPath)) as Record<string, unknown>;
         const protectedSnapshot = parsed.protected_snapshot
             && typeof parsed.protected_snapshot === 'object'
             && !Array.isArray(parsed.protected_snapshot)
@@ -101,7 +125,7 @@ function readChangedWorkflowConfigProtectedManifestFiles(
     try {
         const gitChangedFileSet = new Set(gitChangedFiles.map((entry) => normalizePath(entry)).filter(Boolean));
         const requireCurrentWorkspaceSignal = repoHasGitMetadata(repoRoot);
-        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+        const parsed = JSON.parse(readInvocationTextFile(manifestPath)) as Record<string, unknown>;
         const protectedSnapshot = parsed.protected_snapshot
             && typeof parsed.protected_snapshot === 'object'
             && !Array.isArray(parsed.protected_snapshot)
@@ -267,9 +291,9 @@ export function readCurrentProtectedScopeBeforePreflight(
     if (protectedFiles.length === 0) {
         return null;
     }
-    return excludeUnchangedTaskModeBaselineFiles(repoRoot, {
+    return excludeAuditedLifecycleWorkflowFiles(repoRoot, excludeUnchangedTaskModeBaselineFiles(repoRoot, {
         changedFiles,
         protectedFiles,
         workflowConfigFiles: protectedFiles.filter((entry) => isWorkflowConfigControlPlanePath(entry))
-    }, taskMode);
+    }, taskMode), taskMode);
 }

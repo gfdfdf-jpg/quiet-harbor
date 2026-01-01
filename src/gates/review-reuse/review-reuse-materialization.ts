@@ -1,3 +1,6 @@
+import { captureClosedReviewGate } from '../review-attempts/review-closed-cycle-capture';
+import { publishClosedReviewAfterGate } from '../review-attempts/review-closed-cycle-gate-hooks';
+import { admitNativeReviewCadence } from '../review-attempts/review-cadence-admission';
 import * as fs from 'node:fs';
 import { sha256RedactedJsonPayload } from '../../core/redaction';
 import { stringSha256 } from '../../gate-runtime/hash';
@@ -36,7 +39,7 @@ import {
     validateReviewCoverageLedger,
     type ReviewCoverageContract
 } from '../review/review-coverage-ledger';
-import { resolveAuthoritativeReviewCoverageScope } from '../review-context/review-context-coverage';
+import { buildDeclaredReviewCoverageContract } from '../review-context/review-context-coverage';
 import {
     type JsonReviewFindingsArtifactValidation
 } from '../review/review-findings-artifact-verdict';
@@ -95,6 +98,7 @@ export interface MaterializeReusedReviewEvidenceOptions {
     expectedContextSha256: string | null;
     expectedContextReuseSha256: string | null;
     historicalSchema3ContextReuseHashMatches: boolean;
+    authenticatedHistoricalGroupedWindow?: boolean;
     expectedReviewTreeStateSha256: string | null;
     expectedReviewScopeSha256: string | null;
     expectedCodeScopeSha256: string | null;
@@ -121,17 +125,17 @@ export function getReusedReviewCoverageContractViolations(options: {
     preflight: Record<string, unknown>;
     repoRoot: string;
     coverageContract: unknown;
+    preflightPath?: string;
 }): string[] {
-    const authoritativeCoverage = resolveAuthoritativeReviewCoverageScope({
-        reviewType: options.reviewType,
-        preflight: options.preflight,
-        repoRoot: options.repoRoot
-    });
-    return getReviewCoverageContractViolations(options.coverageContract, {
-        reviewType: options.reviewType,
-        changedFiles: authoritativeCoverage.changedFiles,
-        categoryIds: authoritativeCoverage.categoryIds
-    });
+    try {
+        const authoritativeCoverage = buildDeclaredReviewCoverageContract(options);
+        return getReviewCoverageContractViolations(options.coverageContract, {
+            reviewType: options.reviewType, changedFiles: authoritativeCoverage.changedFiles,
+            acceptanceCriteria: authoritativeCoverage.acceptanceCriteria, categoryIds: authoritativeCoverage.categoryIds, validationObligations: authoritativeCoverage.validationObligations
+        });
+    } catch (error) {
+        return [`Declared reused review coverage rejected: ${error instanceof Error ? error.message : String(error)}`];
+    }
 }
 
 interface ReusedReviewFindingsDispositionEvidence {
@@ -364,6 +368,7 @@ async function materializeReusedReviewEvidenceUnderContextLock(
             reviewType: options.reviewType,
             preflight: options.preflightPayload,
             repoRoot: options.repoRoot,
+            preflightPath: options.preflightPath ?? undefined,
             coverageContract: currentReviewContext.coverage_contract
         });
         if (coverageContractViolations.length > 0) {
@@ -426,7 +431,7 @@ async function persistReusedReviewEvidence(
     const orchestratorRoot = gateHelpers.joinOrchestratorPath(options.repoRoot, '');
 
     try {
-        await writeReviewArtifactsWithRollback([
+        const admittedReview = await writeReviewArtifactsWithRollback([
             {
                 artifactPath: options.artifactPath,
                 contentType: 'text',
@@ -515,18 +520,20 @@ async function persistReusedReviewEvidence(
                 orchestratorRoot,
                 options.taskId,
                 options.reviewType,
-                buildReuseRecordedEventDetails({
+                admitNativeReviewCadence(options.repoRoot, options.taskId, buildReuseRecordedEventDetails({
                     options,
                     refreshedReceipt,
                     receiptPayloadSha256,
                     receiptSnapshotPath,
                     artifactSnapshotPath
-                })
+                }))
             );
             if (!recordedEvent || taskEventAppendHasBlockingFailure(recordedEvent, false)) {
                 throw new Error('REVIEW_RECORDED telemetry could not be persisted for review reuse.');
             }
+            return recordedEvent;
         });
+        publishClosedReviewAfterGate(captureClosedReviewGate, { repoRoot: options.repoRoot, taskId: options.taskId, kind: 'reuse' }, admittedReview);
         return { materialized: true, reason: null };
     } catch {
         return {
@@ -545,6 +552,8 @@ function buildReusedReviewFindingsValidationEvidence(
     const sourceReviewArtifactPath = getReceiptBoundFindingsReviewArtifactPath(options.receipt)
         || options.candidate.sourceArtifactPath
         || options.artifactPath;
+    const allowHistoricalScopeBindings = options.receipt.reused_existing_review === true
+        && options.authenticatedHistoricalGroupedWindow === true;
     const sourceValidation = validateReviewFindingsValidationArtifactForReceipt({
         receipt: options.receipt as unknown as Record<string, unknown>,
         reviewArtifactPath: sourceReviewArtifactPath,
@@ -554,8 +563,10 @@ function buildReusedReviewFindingsValidationEvidence(
             || getReceiptOutputContractString(options.receipt, 'raw_output_sha256'),
         expectedReviewArtifactSha256: options.historicalReviewArtifactSha256,
         expectedReviewContextSha256: options.expectedContextSha256,
-        expectedPreflightSha256: getReceiptRecordString(options.receipt, 'preflight_sha256'),
-        expectedScopeSha256: getReceiptRecordString(options.receipt, 'scope_sha256'),
+        expectedPreflightSha256: allowHistoricalScopeBindings
+            ? null : getReceiptRecordString(options.receipt, 'preflight_sha256'),
+        expectedScopeSha256: allowHistoricalScopeBindings
+            ? null : getReceiptRecordString(options.receipt, 'scope_sha256'),
         expectedReviewScopeSha256: options.expectedReviewScopeSha256,
         expectedCodeScopeSha256: options.expectedCodeScopeSha256,
         expectedReviewTreeStateSha256: options.expectedReviewTreeStateSha256,
@@ -631,7 +642,9 @@ function buildReusedReviewFindingsValidationEvidence(
         policyResolution,
         expectedReceiptPath: options.reusedFromReceiptPath,
         expectedReceiptSha256: options.reusedFromReceiptSha256,
-        preferSnapshot: true
+        preferSnapshot: true,
+        allowPendingGroupedFollowUp: true,
+        authenticatedPreflight: options.preflightPayload
     });
     if (!disposition.valid || !disposition.artifact || !disposition.artifact_sha256) {
         return {

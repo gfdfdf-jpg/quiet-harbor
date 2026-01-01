@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { assertWorkflowTransactionReadable } from '../../../core/workflow-transaction-state';
 
 import { resolveBundleName } from '../../../core/constants';
 import {
@@ -81,6 +82,7 @@ export function normalizeWorkflowFileConfig(config: WorkflowFileConfigData): Wor
     const defaultConfig = buildDefaultWorkflowConfig() as WorkflowConfigData;
     return {
         ...config,
+        parent_audit: { ...(config.parent_audit ?? defaultConfig.parent_audit) },
         compile_gate: normalizeCompileGateConfig(config.compile_gate ?? defaultConfig.compile_gate),
         full_suite_validation: config.full_suite_validation,
         review_delegation: cloneReviewDelegationConfig(
@@ -92,6 +94,7 @@ export function normalizeWorkflowFileConfig(config: WorkflowFileConfigData): Wor
             config.project_memory_maintenance ?? defaultConfig.project_memory_maintenance
         ),
         task_reset: cloneTaskResetConfig(config.task_reset ?? defaultConfig.task_reset),
+        task_test_selection: { ...(config.task_test_selection ?? defaultConfig.task_test_selection) },
         auto_backup: cloneAutoBackupConfig(
             normalizeAutoBackupConfig(config.auto_backup ?? defaultConfig.auto_backup)
         ),
@@ -105,6 +108,7 @@ export function normalizeWorkflowFileConfig(config: WorkflowFileConfigData): Wor
 }
 
 export function readWorkflowConfigState(configPath: string, bundleRoot: string): WorkflowConfigState {
+    assertWorkflowTransactionReadable(bundleRoot);
     if (!fs.existsSync(configPath) || !fs.statSync(configPath).isFile()) {
         const defaultConfig = buildDefaultWorkflowConfig() as WorkflowConfigData;
         return {

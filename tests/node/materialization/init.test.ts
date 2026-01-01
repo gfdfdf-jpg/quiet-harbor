@@ -480,6 +480,70 @@ describe('runInit', () => {
         }
     });
 
+    it('updates uncustomized 1.4.3 test paths while preserving custom lists', () => {
+        const oldTestPaths = [
+            '/src/test/', '(^|/)(__tests__|tests?)/', '\\.(spec|test)\\.(ts|tsx|js|jsx|java|kt|go|py|rb|php)$'
+        ];
+        const oldStructuralPaths = [
+            '(^|/)(?:__fixtures__|fixtures?|__mocks__|mocks?|helpers?|harness|support|setup|factories|factory|snapshots?)(?:/|\\.|-|_|$)',
+            '(?:test|spec)[-_]?(?:helpers?|fixtures?|harness|support|setup|factories?|mocks?)',
+            '(?:helpers?|fixtures?|harness|support|setup|factories?|mocks?)[-_]?(?:test|spec)'
+        ];
+        for (const customized of [false, true]) {
+            const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+            try {
+                const config = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'template/config/paths.json'), 'utf8'));
+                const testPaths = customized ? [...oldTestPaths, '(^|/)quality/'] : oldTestPaths;
+                const structuralPaths = customized ? [...oldStructuralPaths, '(^|/)quality/helpers/'] : oldStructuralPaths;
+                config.triggers.test = testPaths;
+                config.triggers.test_refactor_structural = structuralPaths;
+                const configPath = path.join(bundleRoot, 'live/config/paths.json');
+                fs.mkdirSync(path.dirname(configPath), { recursive: true });
+                fs.writeFileSync(configPath, JSON.stringify(config), 'utf8');
+                runInit({ targetRoot: projectRoot, bundleRoot, assistantLanguage: 'English',
+                    assistantBrevity: 'concise', sourceOfTruth: 'Claude' });
+                const updated = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+                assert.deepEqual(updated.triggers.test,
+                    customized ? testPaths : DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes);
+                assert.deepEqual(updated.triggers.test_refactor_structural,
+                    customized ? structuralPaths : DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_structural_path_regexes);
+            } finally {
+                fs.rmSync(projectRoot, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('updates round-2 managed test lists independently while preserving custom lists', () => {
+        const previous = JSON.parse(fs.readFileSync(
+            path.join(repoRoot, 'tests/node/materialization/fixtures/round-2-path-defaults.json'), 'utf8'
+        ));
+        for (const customTest of [false, true]) {
+            for (const customStructural of [false, true]) {
+                const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+                try {
+                    const config = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'template/config/paths.json'), 'utf8'));
+                    const testPaths = customTest ? [...previous.test, '(^|/)quality/'] : previous.test;
+                    const structuralPaths = customStructural
+                        ? [...previous.test_refactor_structural, '(^|/)quality/helpers/'] : previous.test_refactor_structural;
+                    config.triggers.test = testPaths;
+                    config.triggers.test_refactor_structural = structuralPaths;
+                    const configPath = path.join(bundleRoot, 'live/config/paths.json');
+                    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+                    fs.writeFileSync(configPath, JSON.stringify(config), 'utf8');
+                    runInit({ targetRoot: projectRoot, bundleRoot, assistantLanguage: 'English',
+                        assistantBrevity: 'concise', sourceOfTruth: 'Claude' });
+                    const updated = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+                    assert.deepEqual(updated.triggers.test,
+                        customTest ? testPaths : DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes);
+                    assert.deepEqual(updated.triggers.test_refactor_structural,
+                        customStructural ? structuralPaths : DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_structural_path_regexes);
+                } finally {
+                    fs.rmSync(projectRoot, { recursive: true, force: true });
+                }
+            }
+        }
+    });
+
     it('creates reporting files', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
@@ -617,7 +681,7 @@ describe('runInit', () => {
                 path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-commands.md'),
                 'utf8'
             );
-            const fullSuiteSection = extractMarkdownSection(discovery, 'Suggested Full-Suite Validation Command');
+            const fullSuiteSection = extractMarkdownSection(discovery, 'Suggested Full-Suite Validation Commands (Candidates)');
             const compileSection = extractMarkdownSection(discovery, 'Suggested Compile Gate Commands (Heuristic)');
 
             assert.equal(workflowConfig.full_suite_validation.command, UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND);
@@ -682,7 +746,7 @@ describe('runInit', () => {
             assert.ok(discovery.includes(`\`${expectedCommand}\``));
             assert.match(
                 commands,
-                new RegExp(`### Compile Gate \\(Mandatory\\)\\r?\\n\`\`\`bash\\r?\\n${expectedCommand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\r?\\n\`\`\``)
+                new RegExp(`### Compile Gate \\(Mandatory\\)\\r?\\n<!-- garda:project-command:compile-gate-mandatory:start -->\\r?\\n\`\`\`bash\\r?\\n${expectedCommand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\r?\\n\`\`\``)
             );
             assert.ok(workflowShow.output.includes(`CompileGateCommand: ${expectedCommand}`));
             assert.ok(!commands.includes('build.sh -f'));
@@ -714,7 +778,9 @@ describe('runInit', () => {
             assert.equal(workflowConfig.full_suite_validation.command, UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND);
             assert.equal(workflowConfig.full_suite_validation.enabled, false);
             assert.equal(workflowConfig.compile_gate.command, UNCONFIGURED_COMPILE_GATE_COMMAND);
-            assert.ok(discovery.includes('No deterministic full-suite command detected yet.'));
+            assert.ok(discovery.includes('No unambiguous single candidate.'));
+            assert.ok(discovery.includes('Coverage: unverified.'));
+            assert.ok(discovery.includes('The agent must establish the required validation surfaces'));
             const commands = fs.readFileSync(
                 path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-commands.md'),
                 'utf8'
@@ -737,20 +803,7 @@ describe('runInit', () => {
                     command: configuredCommand
                 }
             }, null, 2), 'utf8');
-            fs.mkdirSync(path.join(bundleRoot, 'live', 'docs', 'agent-rules'), { recursive: true });
-            fs.writeFileSync(
-                path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-commands.md'),
-                [
-                    '# Commands',
-                    '',
-                    '### Compile Gate (Mandatory)',
-                    '```bash',
-                    UNCONFIGURED_COMPILE_GATE_COMMAND,
-                    '```',
-                    ''
-                ].join('\n'),
-                'utf8'
-            );
+
 
             runInit({
                 targetRoot: projectRoot,
@@ -771,7 +824,7 @@ describe('runInit', () => {
             assert.equal(workflowConfig.compile_gate.command, configuredCommand);
             assert.match(
                 commands,
-                /### Compile Gate \(Mandatory\)\r?\n```bash\r?\ntsc --noEmit\r?\n```/
+                /### Compile Gate \(Mandatory\)\r?\n<!-- garda:project-command:compile-gate-mandatory:start -->\r?\n```bash\r?\ntsc --noEmit\r?\n```/
             );
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
@@ -875,11 +928,37 @@ describe('runInit', () => {
             const materializedConfig = JSON.parse(fs.readFileSync(runtimeRetentionPath, 'utf8'));
             assert.equal(materializedConfig.healthy_done.compact_after_days, 45);
             assert.equal(materializedConfig.purge.require_confirm, true);
+            assert.equal(materializedConfig.daily_maintenance.dry_run, true);
             assert.equal(result.runtimeRetentionConfigMergeStatus, 'existing_values_preserved_and_missing_keys_filled');
 
             const report = fs.readFileSync(result.initReportPath, 'utf8');
             assert.ok(report.includes('Runtime retention config sync policy: preserve existing live values, fill missing keys from template.'));
             assert.ok(report.includes('Runtime retention config merge status: existing_values_preserved_and_missing_keys_filled'));
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves runtime-retention mode choices and legacy preview on reinit', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const options = { targetRoot: projectRoot, bundleRoot, sourceOfTruth: 'Claude' as const };
+            runInit(options);
+            const configPath = path.join(bundleRoot, 'live/config/runtime-retention.json');
+            const fresh = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            assert.equal(fresh.daily_maintenance.enabled, true);
+            assert.equal(fresh.daily_maintenance.dry_run, false);
+            assert.equal(fresh.purge.require_confirm, false);
+            for (const preview of [undefined, true, false]) {
+                const legacy = JSON.parse(JSON.stringify(fresh));
+                if (preview === undefined) delete legacy.daily_maintenance.dry_run;
+                else legacy.daily_maintenance.dry_run = preview;
+                fs.writeFileSync(configPath, JSON.stringify(legacy));
+                runInit(options);
+                const updated = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+                assert.equal(updated.daily_maintenance.dry_run, preview ?? true);
+                assert.equal(updated.purge.require_confirm, false);
+            }
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -1224,7 +1303,7 @@ describe('runInit', () => {
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             fs.writeFileSync(path.join(pmDir, 'custom.md'), 'custom');
 
-            // Second init — support dirs (docs/changes, docs/reviews, docs/tasks) get re-synced
+            // Second init — support dirs (docs/reviews) get re-synced; docs/changes is create-only
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1237,6 +1316,55 @@ describe('runInit', () => {
             assert.ok(fs.existsSync(path.join(pmDir, 'custom.md')),
                 'docs/project-memory must not be affected by docs/* support directory sync');
             assert.equal(fs.readFileSync(path.join(pmDir, 'custom.md'), 'utf8'), 'custom');
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('seeds the project change log once and never ships Garda task history', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const initOptions = {
+                targetRoot: projectRoot,
+                bundleRoot,
+                assistantLanguage: 'English',
+                assistantBrevity: 'concise',
+                sourceOfTruth: 'Claude'
+            } as const;
+            runInit(initOptions);
+            const changelogPath = path.join(bundleRoot, 'live', 'docs', 'changes', 'CHANGELOG.md');
+            const seeded = fs.readFileSync(changelogPath, 'utf8');
+            assert.match(seeded, /^# Change Log/u);
+            assert.doesNotMatch(seeded, /\bT-\d{3}|Current baseline|release notes/u);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'live', 'docs', 'tasks')), false);
+
+            const projectEntry = `${seeded}\n- Checkout: idempotent order submission.\n`;
+            fs.writeFileSync(changelogPath, projectEntry);
+            runInit(initOptions);
+            assert.equal(fs.readFileSync(changelogPath, 'utf8'), projectEntry,
+                'reinit and update must not overwrite the project-owned change log');
+
+            // A change log still holding the pre-1.4.4 Garda baseline is migrated once; project lines stay.
+            fs.writeFileSync(changelogPath, [
+                '# Change Log', '', 'Current baseline:', '',
+                '- runtime is Node-only',
+                '- Checkout: idempotent order submission.',
+                '', 'For source-level release notes, see the repository root `CHANGELOG.md`.', ''
+            ].join('\n'));
+            runInit(initOptions);
+            assert.equal(fs.readFileSync(changelogPath, 'utf8'), projectEntry);
+
+            // Garda's shipped task log is removed on update; an edited copy belongs to the project and stays.
+            const taskLogPath = path.join(bundleRoot, 'live', 'docs', 'tasks', 'TASKS.md');
+            const shippedTaskLog = fs.readFileSync(path.join(repoRoot, 'tests', 'node', 'materialization', 'fixtures', 'legacy-garda-task-log.md'), 'utf8');
+            fs.mkdirSync(path.dirname(taskLogPath), { recursive: true });
+            fs.writeFileSync(taskLogPath, shippedTaskLog.replace(/\n/g, '\r\n'));
+            runInit(initOptions);
+            assert.equal(fs.existsSync(path.dirname(taskLogPath)), false);
+            fs.mkdirSync(path.dirname(taskLogPath), { recursive: true });
+            fs.writeFileSync(taskLogPath, `${shippedTaskLog}| T-900 | TODO | P2 | docs | Project row | team | 2026-10-26 | n/a | kept |\n`);
+            runInit(initOptions);
+            assert.ok(fs.existsSync(taskLogPath));
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

@@ -1,4 +1,5 @@
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { writeTaskQueueFile } from '../../core/task-queue/task-queue-repository';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -176,7 +177,7 @@ function resumeParentTaskAfterWipRestore(
                 };
             }
             lines[row.lineIndex] = updatedLine;
-            fs.writeFileSync(taskPath, formatActiveTaskQueueTable(lines.join(newline)), 'utf8');
+            writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
             return {
                 outcome: 'updated',
                 task_path: normalizePath(taskPath),
@@ -229,7 +230,7 @@ function rollbackParentTaskStatusAfterWipRestore(
                     return ['failed to roll back parent task status: TASK.md status cell replacement failed.'];
                 }
                 lines[row.lineIndex] = restoredLine;
-                fs.writeFileSync(taskPath, formatActiveTaskQueueTable(lines.join(newline)), 'utf8');
+                writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
                 return [];
             }
         );
@@ -257,8 +258,8 @@ function validateParentCanResumeAfterWipRestore(repoRoot: string, taskId: string
 
 function validateRepairChildrenDone(repoRoot: string, childTaskIds: string[]): string[] {
     const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
-    if (childTaskIds.length < 2) {
-        return ['At least two repair child task ids are required in the WIP manifest.'];
+    if (childTaskIds.length < 1) {
+        return ['At least one repair child task id is required in the WIP manifest.'];
     }
     if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
         return [`repair children completion check failed: TASK.md missing at ${normalizePath(taskPath)}.`];

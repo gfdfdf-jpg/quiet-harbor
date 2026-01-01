@@ -5,6 +5,7 @@ import {
 } from '../../core/ordinary-doc-paths';
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
 import { normalizePath, testPathPrefix } from '../shared/helpers';
+import { declaredFileRole, type FileRoleBindings } from '../../core/file-role-bindings';
 import {
     matchesConfiguredRoot,
     type ResolvedClassificationConfig
@@ -12,15 +13,7 @@ import {
 
 const DOC_LIKE_REGEXES = [
     '\\.(md|mdx|txt|rst|adoc|asciidoc|textile)$',
-    '(^|/)docs?/',
-    '(^|/)README',
-    '(^|/)CHANGELOG',
-    '(^|/)LICENSE',
-    '(^|/)CONTRIBUTING',
-    '(^|/)SECURITY\\.md$',
-    '(^|/)NOTICE$',
-    '(^|/)TRADEMARKS',
-    '(^|/)CODEOWNERS$'
+    '(^|/)(README|CHANGELOG|LICENSE|CONTRIBUTING|SECURITY|NOTICE|TRADEMARKS|CODEOWNERS)$'
 ];
 
 const CONFIG_LIKE_REGEXES = [
@@ -50,11 +43,18 @@ const DOC_LIKE_COMPILED = DOC_LIKE_REGEXES.map((p) => new RegExp(p, 'i'));
 const CONFIG_LIKE_COMPILED = CONFIG_LIKE_REGEXES.map((p) => new RegExp(p, 'i'));
 const AUDIT_ONLY_COMPILED = AUDIT_ONLY_REGEXES.map((p) => new RegExp(p, 'i'));
 
+function isExecutableMdxPath(filePath: string, config: SafeOrdinaryDocumentationPathConfig): boolean {
+    return /\.mdx$/iu.test(filePath)
+        && (!/(?:^|\/)(?:docs?|documentation)\//iu.test(filePath)
+            || matchesConfiguredRoot(filePath, config.runtime_roots, { allowNestedRoot: true }));
+}
+
 function testPrecompiled(value: string, patterns: RegExp[]): boolean {
     return patterns.some((re) => re.test(value));
 }
 
 export interface SafeOrdinaryDocumentationPathConfig {
+    file_roles?: FileRoleBindings;
     code_like_regexes: string[];
     runtime_roots: string[];
     protected_control_plane_roots: string[];
@@ -74,8 +74,19 @@ export function isOrdinaryOrchestratorCacheMaintenancePath(pathValue: string): b
 
 export function isDocumentationLikePath(pathValue: string, ordinaryDocPaths: string[] = []): boolean {
     const normalizedPath = normalizePath(pathValue);
-    return testPrecompiled(normalizedPath, DOC_LIKE_COMPILED)
-        || matchOrdinaryDocPathPattern(normalizedPath, ordinaryDocPaths) !== null;
+    if (testPrecompiled(normalizedPath, DOC_LIKE_COMPILED)) {
+        return true;
+    }
+    const filename = normalizedPath.split('/').pop() || '';
+    if (!filename || filename.includes('.')) {
+        return false;
+    }
+    // Unfamiliar extensionless documents require an exact opt-in, never a directory glob.
+    const exactPattern = matchOrdinaryDocPathPattern(
+        normalizedPath,
+        ordinaryDocPaths.filter((pattern) => !/[*?]/u.test(pattern))
+    );
+    return exactPattern !== null && !/[*?]/u.test(exactPattern);
 }
 
 export function isConfigLikePath(pathValue: string): boolean {
@@ -102,6 +113,8 @@ export function isProtectedControlPlaneDocumentationSurfacePath(
     const isDocsSurface = normalizedPath.startsWith('docs/')
         || normalizedPath.includes('/docs/');
     return isDocsSurface
+        && !declaredFileRole(normalizedPath, config.file_roles)
+        && !isExecutableMdxPath(normalizedPath, config)
         && isDocumentationLikePath(normalizedPath, config.ordinary_doc_paths)
         && !isRuntimeCodeLikePath(normalizedPath, config.code_like_regexes, config.runtime_roots)
         && !isConfigLikePath(normalizedPath)
@@ -113,7 +126,9 @@ export function isSecuritySensitiveDocumentationScopePath(
     config: SafeOrdinaryDocumentationPathConfig
 ): boolean {
     const normalizedPath = normalizePath(pathValue);
-    return testPrecompiled(normalizedPath, DOC_LIKE_COMPILED)
+    return isDocumentationLikePath(normalizedPath, config.ordinary_doc_paths)
+        && !declaredFileRole(normalizedPath, config.file_roles)
+        && !isExecutableMdxPath(normalizedPath, config)
         && !isRuntimeCodeLikePath(normalizedPath, config.code_like_regexes, config.runtime_roots)
         && !isAuditOnlyPath(normalizedPath)
         && !testPathPrefix(normalizedPath, config.protected_control_plane_roots)
@@ -149,7 +164,11 @@ export function isSafeOrdinaryDocumentationPath(
     config: SafeOrdinaryDocumentationPathConfig
 ): boolean {
     const normalizedPath = normalizePath(filePath);
-    if (isRuntimeCodeLikePath(normalizedPath, config.code_like_regexes, config.runtime_roots)
+    if (isProjectInstructionPath(normalizedPath)
+        || /(?:^|\/)requirements[^/]*\.txt$|(?:^|\/)requirements\/.*\.txt$/iu.test(normalizedPath)
+        || isExecutableMdxPath(normalizedPath, config)
+        || declaredFileRole(normalizedPath, config.file_roles)
+        || isRuntimeCodeLikePath(normalizedPath, config.code_like_regexes, config.runtime_roots)
         || isAuditOnlyPath(normalizedPath)
         || testPathPrefix(normalizedPath, config.protected_control_plane_roots)
         || isConfigLikePath(normalizedPath)
@@ -157,29 +176,21 @@ export function isSafeOrdinaryDocumentationPath(
     ) {
         return false;
     }
-    return testPrecompiled(normalizedPath, DOC_LIKE_COMPILED)
-        || matchOrdinaryDocPathPattern(normalizedPath, config.ordinary_doc_paths) !== null;
+    return isDocumentationLikePath(normalizedPath, config.ordinary_doc_paths);
+}
+
+export function isProjectInstructionPath(filePath: string): boolean {
+    return /(?:^|\/)(?:AGENTS|CLAUDE)\.md$|(?:^|\/)docs\/agent-rules\//iu.test(normalizePath(filePath));
 }
 
 export function getSafeOrdinaryDocPathMatches(
     normalizedFiles: string[],
     classificationConfig: ResolvedClassificationConfig
 ): OrdinaryDocPathMatch[] {
-    const candidateFiles = normalizedFiles.filter((filePath) => {
-        const normalizedPath = normalizePath(filePath);
-        return !isRuntimeCodeLikePath(
-            normalizedPath,
-            classificationConfig.code_like_regexes,
-            classificationConfig.runtime_roots
-        )
-            && !isAuditOnlyPath(normalizedPath)
-            && !testPathPrefix(normalizedPath, classificationConfig.protected_control_plane_roots)
-            && !isConfigLikePath(normalizedPath)
-            && !matchesSensitiveOrdinaryDocTrigger(normalizedPath, classificationConfig);
-    });
+    const candidateFiles = normalizedFiles.filter((filePath) =>
+        isSafeOrdinaryDocumentationPath(filePath, classificationConfig));
     return collectOrdinaryDocPathMatches(
         candidateFiles,
         classificationConfig.ordinary_doc_paths
-    )
-        .filter((match) => isSafeOrdinaryDocumentationPath(match.path, classificationConfig));
+    );
 }

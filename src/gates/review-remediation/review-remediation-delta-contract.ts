@@ -1,6 +1,8 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import * as fs from 'node:fs';
+import { lstatFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 
 import { redactSecretText, sha256RedactedJsonPayload } from '../../core/redaction';
@@ -107,7 +109,7 @@ function buildBoundedLineEvidence(content: Buffer): {
         lineHashes.push(sha256Buffer(content.subarray(start)));
     }
     const decoded = content.toString('utf8');
-    const redacted = redactSecretText(decoded);
+    const redacted = redactSecretText(decoded, { preserveLineCount: true });
     const redactedLines = splitLinesPreservingEndings(redacted);
     if (redactedLines.length !== lineHashes.length) {
         return null;
@@ -286,7 +288,7 @@ function buildEntry(
         if (!isPathInsideRoot(observedRealPath, repoRealPath)) {
             return { entry: buildUnreviewableEntry(normalizedPath, observedMode, linkSha256), bytes_read: 0 };
         }
-        const beforeOpen = fs.lstatSync(observedRealPath, { bigint: true });
+        const beforeOpen = lstatFileIdentitySync(observedRealPath, { bigint: true });
         if (!beforeOpen.isFile() || beforeOpen.size > BigInt(Number.MAX_SAFE_INTEGER)) {
             return { entry: buildUnreviewableEntry(normalizedPath, observedMode, linkSha256), bytes_read: 0 };
         }
@@ -334,7 +336,7 @@ function buildEntry(
             fs.closeSync(fileDescriptor);
         }
         const finalRealPath = fs.realpathSync(resolvedFile);
-        const afterPath = fs.lstatSync(observedRealPath, { bigint: true });
+        const afterPath = lstatFileIdentitySync(observedRealPath, { bigint: true });
         const finalPathState = getSafeWorktreePathState(repoRoot, normalizedPath, {
             includeContentHashes: false,
             distinguishAccessErrors: true
@@ -417,6 +419,7 @@ export function buildReviewRemediationDeltaBase(options: {
     reviewType: string;
     reviewTreeStateSha256: string;
     changedFiles: readonly string[];
+    deferSnapshotPath?: (filePath: string) => boolean;
 }): ReviewRemediationDeltaBase {
     if (options.changedFiles.length > REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_FILES) {
         throw new Error(
@@ -426,7 +429,10 @@ export function buildReviewRemediationDeltaBase(options: {
     const changedFiles = normalizeChangedFiles(options.changedFiles);
     let remainingSnapshotLines = REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_LINES;
     let remainingSnapshotBytes = REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_BYTES;
-    const entries = changedFiles.map((file) => {
+    const snapshotOrder = options.deferSnapshotPath
+        ? [...changedFiles.filter((file) => !options.deferSnapshotPath!(file)), ...changedFiles.filter(options.deferSnapshotPath)]
+        : changedFiles;
+    const entries = snapshotOrder.map((file) => {
         const built = buildEntry(options.repoRoot, file, remainingSnapshotLines, remainingSnapshotBytes);
         const entry = built.entry;
         remainingSnapshotLines -= entry.line_hashes?.length || 0;
@@ -435,7 +441,7 @@ export function buildReviewRemediationDeltaBase(options: {
             remainingSnapshotLines = 0;
         }
         return entry;
-    });
+    }).sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
     const base = {
         schema_version: REVIEW_REMEDIATION_DELTA_BASE_SCHEMA_VERSION,
         task_id: String(options.taskId || '').trim(),
@@ -511,6 +517,7 @@ export function getReviewRemediationDeltaBaseViolations(
     let lineHashCount = 0;
     let redactedTextBytes = 0;
     for (const [index, entryValue] of base.entries.entries()) {
+        countNextStepWork('visit:review-remediation-delta-contract:event:514');
         if (!entryValue || typeof entryValue !== 'object' || Array.isArray(entryValue)) {
             violations.push(`delta_base.entries[${index}] must be an object.`);
             continue;

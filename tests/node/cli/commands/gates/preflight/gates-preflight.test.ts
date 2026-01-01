@@ -19,9 +19,13 @@ import {
     runCliWithCapturedOutput,
     writeBudgetOutputFilters
 } from '../../gate-test-helpers';
-import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
+import {
+    appendTaskEvent,
+    buildEventIntegrityHash
+} from '../../../../../../src/gate-runtime/task-events';
 import { buildDefaultWorkflowConfig } from '../../../../../../src/core/workflow-config';
 import { formatReviewFollowUpTaskClosurePolicyMetadata } from '../../../../../../src/core/review-follow-up-task-closure-policy';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
 import {
     computeTaskProfilePolicySnapshotHash,
     type TaskProfilePolicySnapshot
@@ -42,7 +46,6 @@ import {
     writeHandshakeArtifact
 } from './gates-preflight-fixtures';
 
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
 
 function runClassifyChangeCommand(
     options: Parameters<typeof runSourceClassifyChangeCommand>[0]
@@ -123,6 +126,7 @@ function computeTaskTextSha256(taskText: string): string {
 }
 
 function writeConfiguredCompileGate(repoRoot: string): void {
+    writeTestCompileFixture(repoRoot);
     const configPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
     const workflowConfig = buildDefaultWorkflowConfig();
     workflowConfig.compile_gate.command = TEST_COMPILE_GATE_COMMAND;
@@ -508,6 +512,18 @@ function updateLatestTaskModeEventDetails(
         break;
     }
     assert.equal(updated, true, `Expected TASK_MODE_ENTERED event for ${taskId}`);
+    let previousEventSha256: string | null = null;
+    for (let index = 0; index < timelineLines.length; index += 1) {
+        const event = JSON.parse(timelineLines[index]) as Record<string, unknown>;
+        const integrity = event.integrity as Record<string, unknown>;
+        integrity.prev_event_sha256 = previousEventSha256;
+        delete integrity.event_sha256;
+        const eventSha256 = buildEventIntegrityHash(event);
+        assert.match(String(eventSha256 || ''), /^[a-f0-9]{64}$/u);
+        integrity.event_sha256 = eventSha256;
+        previousEventSha256 = eventSha256;
+        timelineLines[index] = JSON.stringify(event);
+    }
     fs.writeFileSync(eventsPath, `${timelineLines.join('\n')}\n`, 'utf8');
 }
 
@@ -1672,8 +1688,8 @@ describe('cli/commands/gates — preflight', () => {
                 'tests/node/cli/commands/gates-preflight.test.ts',
                 'garda-agent-orchestrator/runtime/reports/garda-report.html',
                 'garda-agent-orchestrator/runtime/task-events/T-930-generated-runtime-artifacts.jsonl',
-                'Z:/missing/root/runtime/task-events/all-tasks.jsonl',
-                'mnt/wsl/projects/missing/runtime/task-events/T-930-generated-runtime-artifacts.jsonl'
+                'runtime/task-events/all-tasks.jsonl',
+                'garda-agent-orchestrator/runtime/locks/task-lock/owner.json'
             ],
             taskId,
             taskIntent: 'Ignore generated runtime artifacts during preflight scope classification',
@@ -1687,10 +1703,10 @@ describe('cli/commands/gates — preflight', () => {
         assert.equal(payload.metrics.changed_files_count, 1);
         assert.equal(payload.metrics.ignored_generated_runtime_files_count, 4);
         assert.deepEqual(payload.triggers.ignored_generated_runtime_files, [
-            'Z:/missing/root/runtime/task-events/all-tasks.jsonl',
+            'garda-agent-orchestrator/runtime/locks/task-lock/owner.json',
             'garda-agent-orchestrator/runtime/reports/garda-report.html',
             'garda-agent-orchestrator/runtime/task-events/T-930-generated-runtime-artifacts.jsonl',
-            'mnt/wsl/projects/missing/runtime/task-events/T-930-generated-runtime-artifacts.jsonl'
+            'runtime/task-events/all-tasks.jsonl'
         ]);
         assert.equal(payload.required_reviews.code, false);
         assert.equal(payload.required_reviews.security, false);
@@ -3014,7 +3030,8 @@ describe('cli/commands/gates — preflight', () => {
 
         assert.equal(result.exitCode, EXIT_GATE_FAILURE);
         assert.equal(result.outputLines[0], 'COMPILE_GATE_FAILED');
-        assert.ok(result.outputLines.some((line) => line.includes('Optional skill selection artifact is missing for current task cycle')));
+        assert.ok(result.outputLines.some((line) => line.includes('Optional skill selection artifact is missing for current task cycle')),
+            result.outputLines.join('\n'));
         assert.equal(
             readTaskTimelineEvents(repoRoot, taskId).some((event) => event.event_type === 'IMPLEMENTATION_STARTED'),
             false

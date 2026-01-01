@@ -1,10 +1,17 @@
+import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 
+import { readInvocationPathObservation } from '../../core/invocation-file-observation';
 import { sha256RedactedJsonPayload } from '../../core/redaction';
 import { fileSha256 } from '../../gate-runtime/hash';
 import type { ReviewFindingPolicy } from '../../policy/profile-resolver';
+import { readReviewValidationBytes } from '../review-context/review-validation-invocation';
 import { normalizePath } from '../shared/helpers';
-import { parseReviewEvidenceLocation } from '../review/review-coverage-ledger';
+import {
+    getReviewCoverageContractViolations,
+    parseReviewEvidenceLocation,
+    type ReviewCoverageContract
+} from '../review/review-coverage-ledger';
 import {
     REVIEW_FINDINGS_DISPOSITION_ARTIFACT_SCHEMA_VERSION,
     REVIEW_FINDINGS_DISPOSITION_ARTIFACT_TYPE,
@@ -77,6 +84,7 @@ interface ReviewRemediationBaselineArtifactCommon {
     fix_now_items_sha256: string;
     path_line_inventory: ReviewRemediationPathLineInventoryEntry[];
     path_line_inventory_sha256: string;
+    origin_coverage_contract?: ReviewCoverageContract;
     bindings: {
         receipt: ReviewRemediationSnapshotBinding;
         review_artifact: ReviewRemediationSnapshotBinding;
@@ -143,6 +151,12 @@ export interface BuildReviewRemediationBaselineOptions {
     dispositionArtifact: ReviewFindingsDispositionArtifact;
     profilePolicySnapshot: unknown;
     deltaBase?: ReviewRemediationDeltaBase;
+    originCoverageContract?: ReviewCoverageContract;
+    /**
+     * A review without fix-now findings records its baseline too, so a later fix measures what changed after
+     * that review. Its baseline has no fix-now items; a review with fix-now findings never takes this path.
+     */
+    withoutFixNowItems?: boolean;
 }
 
 export interface ReviewRemediationBaselineValidationOptions {
@@ -285,8 +299,8 @@ function buildPathLineInventory(
             }
         }
     }
-    return [...entries.values()].sort((left, right) =>
-        left.path.localeCompare(right.path) || left.line - right.line
+    return countNextStepArrayCopy('visit:review-remediation-baseline:copy:294', [...entries.values()]).sort((left, right) =>
+        (countNextStepWork('visit:review-remediation-baseline:event:294'), left.path.localeCompare(right.path) || left.line - right.line)
     );
 }
 
@@ -334,6 +348,35 @@ export function getReviewRemediationBaselineSnapshotPath(artifactPath: string, a
     return String(artifactPath || '').replace(/\.json$/u, `-${artifactSha256}.json`);
 }
 
+function getOriginCoverageContractViolations(
+    value: unknown,
+    reviewType: string,
+    expectedSha256: unknown
+): string[] {
+    if (!isRecord(value) || !Array.isArray(value.obligations)
+        || !value.obligations.every((entry) => isRecord(entry) && typeof entry.target === 'string')) {
+        return ['origin_coverage_contract has invalid shape.'];
+    }
+    const obligations = value.obligations as ReviewCoverageContract['obligations'];
+    const validationObligations = obligations.filter((entry) => entry.kind === 'validation');
+    if (validationObligations.some((entry) => !isRecord(entry.validation_binding)
+        || typeof entry.validation_binding.id !== 'string'
+        || !isRecord(entry.validation_binding.source_identity))) {
+        return ['origin_coverage_contract has invalid validation binding.'];
+    }
+    const violations = getReviewCoverageContractViolations(value, {
+        reviewType,
+        changedFiles: obligations.filter((entry) => entry.kind === 'file').map((entry) => entry.target),
+        categoryIds: obligations.filter((entry) => entry.kind === 'category').map((entry) => entry.target),
+        acceptanceCriteria: obligations.filter((entry) => entry.kind === 'criterion').map((entry) => entry.task_criterion!),
+        validationObligations: validationObligations.map((entry) => entry.validation_binding!)
+    });
+    if (!normalizeHash(expectedSha256) || value.contract_sha256 !== normalizeHash(expectedSha256)) {
+        violations.push('origin_coverage_contract does not match the authenticated findings-validation coverage hash.');
+    }
+    return violations;
+}
+
 export function buildReviewRemediationBaselineArtifact(
     options: BuildReviewRemediationBaselineOptions & { deltaBase: ReviewRemediationDeltaBase }
 ): CurrentReviewRemediationBaselineArtifact;
@@ -373,8 +416,13 @@ export function buildReviewRemediationBaselineArtifact(
 
     const inventory = acceptedInventory(options.validationArtifact);
     const fixNowItems = buildFixNowItems(options.dispositionArtifact, inventory.findings, inventory.residualRisks);
-    if (fixNowItems.length === 0) {
-        throw new Error('Review remediation baseline requires at least one fix_now disposition.');
+    if (options.withoutFixNowItems === true ? fixNowItems.length > 0 : fixNowItems.length === 0) {
+        throw new Error(options.withoutFixNowItems === true
+            ? 'A review baseline without fix-now findings cannot contain a fix_now disposition.'
+            : 'Review remediation baseline requires at least one fix_now disposition.');
+    }
+    if (options.withoutFixNowItems === true && !options.deltaBase) {
+        throw new Error('A review baseline without fix-now findings requires delta_base evidence.');
     }
     const pathLineInventory = buildPathLineInventory(fixNowItems);
     const receiptSha256 = requireHash(options.receiptSha256, 'receipt hash');
@@ -399,6 +447,14 @@ export function buildReviewRemediationBaselineArtifact(
     const validationArtifactPath = requirePath(options.validationArtifactPath, 'validation artifact path');
     const dispositionArtifactPath = requirePath(options.dispositionArtifactPath, 'disposition artifact path');
     const policy = options.dispositionArtifact.policy.review_finding_policy;
+    if (options.originCoverageContract !== undefined) {
+        const violations = getOriginCoverageContractViolations(
+            options.originCoverageContract, options.reviewType, validationResult.bindings.coverage_contract_sha256
+        );
+        if (violations.length > 0) {
+            throw new Error(`Review remediation baseline origin coverage is invalid: ${violations.join(' ')}`);
+        }
+    }
     if (options.deltaBase) {
         const deltaBaseViolations = getReviewRemediationDeltaBaseViolations(options.deltaBase, {
             taskId: options.taskId,
@@ -420,6 +476,9 @@ export function buildReviewRemediationBaselineArtifact(
         fix_now_items_sha256: sha256RedactedJsonPayload(fixNowItems),
         path_line_inventory: pathLineInventory,
         path_line_inventory_sha256: sha256RedactedJsonPayload(pathLineInventory),
+        ...(options.originCoverageContract !== undefined ? {
+            origin_coverage_contract: structuredClone(options.originCoverageContract)
+        } : {}),
         bindings: {
             receipt: snapshotBinding(
                 receiptPath,
@@ -520,7 +579,6 @@ function validateSnapshotBinding(
     if (artifactSha256 !== snapshotSha256) {
         violations.push(`${subject} artifact and snapshot hashes differ.`);
     }
-    validateBoundFileHash(artifactPath, artifactSha256, `${subject} artifact`, violations);
     validateBoundFileHash(snapshotPath, snapshotSha256, `${subject} snapshot`, violations);
     return true;
 }
@@ -532,6 +590,7 @@ function validateBoundFileHash(
     violations: string[]
 ): void {
     try {
+        readInvocationPathObservation(filePath);
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
             violations.push(`${subject} '${filePath}' is missing.`);
             return;
@@ -623,6 +682,7 @@ function buildAcceptedItemContracts(
 ): Map<string, AcceptedItemContract> {
     const contracts = new Map<string, AcceptedItemContract>();
     for (const [index, value] of (artifact.accepted_findings as unknown[]).entries()) {
+        countNextStepWork('visit:review-remediation-baseline:event:669');
         const subject = `accepted_findings[${index}]`;
         if (!isRecord(value)) {
             violations.push(`${subject} must be an object.`);
@@ -662,6 +722,7 @@ function buildAcceptedItemContracts(
         }
     }
     for (const [index, value] of (artifact.accepted_residual_risks as unknown[]).entries()) {
+        countNextStepWork('visit:review-remediation-baseline:event:708');
         const subject = `accepted_residual_risks[${index}]`;
         if (!isRecord(value)) {
             violations.push(`${subject} must be an object.`);
@@ -702,6 +763,7 @@ function validateFixNowItems(
 ): void {
     const seenIds = new Set<string>();
     for (const [index, value] of (artifact.fix_now_items as unknown[]).entries()) {
+        countNextStepWork('visit:review-remediation-baseline:event:748');
         const subject = `fix_now_items[${index}]`;
         if (!isRecord(value)) {
             violations.push(`${subject} must be an object.`);
@@ -753,6 +815,7 @@ function readAuthenticatedSnapshot(
         return null;
     }
     try {
+        readInvocationPathObservation(snapshotPath);
         if (
             !fs.existsSync(snapshotPath)
             || !fs.statSync(snapshotPath).isFile()
@@ -766,7 +829,7 @@ function readAuthenticatedSnapshot(
         return null;
     }
     try {
-        return JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) as unknown;
+        return JSON.parse(readReviewValidationBytes(snapshotPath).toString('utf8')) as unknown;
     } catch {
         violations.push(`${subject} snapshot '${snapshotPath}' is not valid JSON.`);
         return null;
@@ -813,6 +876,7 @@ function readDispositionFixNowItems(
     const fixNowItems: ReviewFindingsDispositionArtifactItem[] = [];
     const seenIds = new Set<string>();
     for (const [index, value] of parsed.items.entries()) {
+        countNextStepWork('visit:review-remediation-baseline:event:859');
         if (!isRecord(value) || value.action !== 'fix_now') {
             continue;
         }
@@ -859,6 +923,12 @@ function validateAcceptedInventorySnapshotBinding(
         violations.push('bindings.findings_validation snapshot belongs to a foreign task or review type.');
     }
     const validationResult = parsed.validation_result;
+    if (artifact.origin_coverage_contract !== undefined) {
+        const validationBindings = isRecord(validationResult.bindings) ? validationResult.bindings : null;
+        violations.push(...getOriginCoverageContractViolations(
+            artifact.origin_coverage_contract, artifact.review_type, validationBindings?.coverage_contract_sha256
+        ));
+    }
     if (validationResult.status !== 'accepted' || validationResult.accepted !== true) {
         violations.push('bindings.findings_validation snapshot is not accepted evidence.');
     }
@@ -967,7 +1037,8 @@ function validateBaselineConsistency(
             reviewTreeStateSha256: artifact.bindings.tree?.review_tree_state_sha256
         }));
     }
-    if (artifact.fix_now_items.length === 0) {
+    // A review without fix-now findings binds its delta base only; its disposition must agree (checked below).
+    if (artifact.fix_now_items.length === 0 && !artifact.delta_base) {
         violations.push('fix_now_items must contain at least one item.');
     }
     const acceptedItems = buildAcceptedItemContracts(artifact, violations);
@@ -1037,6 +1108,8 @@ export function validateReviewRemediationBaselineArtifact(
     options: ReviewRemediationBaselineValidationOptions
 ): ReviewRemediationBaselineValidationResult {
     const artifactPath = normalizePath(options.artifactPath);
+    // Observe absence and aliases without changing the legacy exists/stat error contract.
+    readInvocationPathObservation(artifactPath);
     if (!fs.existsSync(artifactPath) || !fs.statSync(artifactPath).isFile()) {
         return {
             valid: false,
@@ -1050,7 +1123,7 @@ export function validateReviewRemediationBaselineArtifact(
     validateExpectedHash(violations, 'remediation baseline artifact hash', artifactSha256, options.expectedArtifactSha256);
     let parsed: unknown;
     try {
-        parsed = JSON.parse(fs.readFileSync(artifactPath, 'utf8')) as unknown;
+        parsed = JSON.parse(readReviewValidationBytes(artifactPath).toString('utf8')) as unknown;
     } catch {
         return {
             valid: false,

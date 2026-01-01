@@ -1,3 +1,5 @@
+import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
+import * as path from 'node:path';
 import type { TaskCycleStatusSnapshot } from '../../validators/status';
 import type { EffectiveReviewExecutionPolicyMode } from '../../core/review-execution-policy';
 import { buildReviewExecutionPolicySummaryLine } from '../../core/review-execution-policy';
@@ -5,13 +7,17 @@ import {
     buildTaskQueueStatusContract
 } from '../../core/task-queue-status-contract';
 import type { TaskCycleBindingSnapshot } from '../task-events-summary/task-events-summary';
+import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../task-mode/no-op';
+import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../full-suite/full-suite-validation-results';
 import { buildDomainScopeFingerprints } from '../scope/domain-scope-fingerprints';
+import { buildScopeContentFingerprint } from '../compile/compile-gate';
 import {
     getWorkspaceSnapshotCached,
     resolveWorkspaceSnapshotRequest,
     type WorkspaceSnapshotRequest
 } from '../workspace/workspace-snapshot-cache';
-import { toPosix } from '../shared/helpers';
+import { stringSha256, toPosix } from '../shared/helpers';
+import { canonicalPathList, pathListSha256 } from '../shared/canonical-path-list';
 import type { ProjectMemoryImpactLifecycleEvidence } from '../project-memory-impact';
 import type {
     FinalCloseoutArtifact,
@@ -47,6 +53,7 @@ import {
 
 export interface BuildFinalCloseoutArtifactInput {
     repoRoot: string;
+    eventsRoot: string;
     taskId: string;
     auditStatus: 'PASS' | 'BLOCKED' | 'INCOMPLETE';
     finalReportContract: FinalReportContract;
@@ -103,10 +110,9 @@ function readTaskModeDirtyWorkspaceBaselineChangedFiles(taskMode: Record<string,
     if (!Array.isArray(changedFiles)) {
         return [];
     }
-    return [...new Set(changedFiles
+    return canonicalPathList(changedFiles
         .map((entry) => toPosix(String(entry || '').trim()))
-        .filter(Boolean))]
-        .sort((left, right) => left.localeCompare(right));
+        .filter(Boolean));
 }
 
 function buildWorkflowConfigAuditSummary(input: BuildFinalCloseoutArtifactInput): FinalCloseoutWorkflowConfigAuditSummary {
@@ -119,6 +125,7 @@ function buildWorkflowConfigAuditSummary(input: BuildFinalCloseoutArtifactInput)
         repoRoot: input.repoRoot,
         changedFiles: changes.changed_files,
         currentFileHashes: changes.current_file_hashes,
+        baselineFileHashes: changes.baseline_file_hashes,
         taskId: input.taskId
     });
     const status = changes.changed_files.length === 0
@@ -127,14 +134,14 @@ function buildWorkflowConfigAuditSummary(input: BuildFinalCloseoutArtifactInput)
             ? 'audited'
             : 'unaudited';
     const firstTimestamp = provenance.records[0]?.timestamp_utc || null;
-    const sources = [...new Set(provenance.records.map((record) => record.mutation_source))].sort();
-    const fields = [...new Set(provenance.records.flatMap((record) => record.changed_fields))].sort();
+    const sources = countNextStepArrayCopy('visit:task-audit-summary-closeout-artifact:copy:136', [...new Set(provenance.records.map((record) => (countNextStepWork('visit:task-audit-summary-closeout-artifact:event:136'), record.mutation_source)))]).sort();
+    const fields = countNextStepArrayCopy('visit:task-audit-summary-closeout-artifact:copy:137', [...new Set(provenance.records.flatMap((record) => (countNextStepWork('visit:task-audit-summary-closeout-artifact:event:137'), record.changed_fields)))]).sort();
     return {
         status,
         changed_files: changes.changed_files,
         audited_files: provenance.audited_files,
         unaudited_files: provenance.unaudited_files,
-        records: provenance.records.map((record) => ({
+        records: provenance.records.map((record) => (countNextStepWork('visit:task-audit-summary-closeout-artifact:event:143'), ({
             timestamp_utc: record.timestamp_utc,
             mutation_source: record.mutation_source,
             actor: record.actor,
@@ -143,7 +150,7 @@ function buildWorkflowConfigAuditSummary(input: BuildFinalCloseoutArtifactInput)
             active_task_ids: record.active_task_ids,
             active_task_id: record.active_task_id,
             audit_path: record.audit_path
-        })),
+        }))),
         visible_summary_line: status === 'none'
             ? 'Workflow-config audit: no in-task workflow-config changes detected.'
             : status === 'audited'
@@ -186,10 +193,9 @@ function readPreflightChangedFiles(preflight: Record<string, unknown> | null): s
     const changedFiles = Array.isArray(preflight?.changed_files)
         ? preflight.changed_files
         : [];
-    return [...new Set(changedFiles
+    return canonicalPathList(changedFiles
         .map((entry) => toPosix(String(entry || '').trim()))
-        .filter(Boolean))]
-        .sort((left, right) => left.localeCompare(right));
+        .filter(Boolean));
 }
 
 function inferUseStaged(detectionSource: string | null, explicitValue: unknown): boolean | null {
@@ -227,8 +233,7 @@ function buildAuditedScopeProvenance(input: {
     const preflightChangedFiles = readPreflightChangedFiles(input.preflight);
     const changedFiles = preflightChangedFiles.length > 0
         ? preflightChangedFiles
-        : [...new Set(input.fallbackChangedFiles.map((entry) => toPosix(entry)).filter(Boolean))]
-            .sort((left, right) => left.localeCompare(right));
+        : canonicalPathList(input.fallbackChangedFiles.map((entry) => toPosix(entry)).filter(Boolean));
     const changedFilesSha256 = normalizeOptionalSha256(metrics?.changed_files_sha256)
         ?? input.currentCycle?.scope_binding?.changed_files_sha256
         ?? input.fallbackSnapshot?.changed_files_sha256
@@ -294,12 +299,13 @@ function normalizeForecastExcludedReasons(value: unknown): Record<string, number
     }
     const entries: [string, number][] = [];
     for (const [reason, count] of Object.entries(value)) {
+        countNextStepWork('visit:task-audit-summary-closeout-artifact:event:300');
         const normalizedCount = normalizeOptionalNumber(count);
         if (normalizedCount != null && normalizedCount > 0) {
             entries.push([reason, normalizedCount]);
         }
     }
-    return Object.fromEntries(entries.sort(([left], [right]) => left.localeCompare(right)));
+    return Object.fromEntries(entries.sort(([left], [right]) => (countNextStepWork('visit:task-audit-summary-closeout-artifact:event:306'), left.localeCompare(right))));
 }
 
 function normalizeRepairTaskProposal(value: unknown): FinalCloseoutFullSuiteTimeoutSummary['repair_task_proposal'] {
@@ -323,7 +329,7 @@ function normalizeRepairTaskProposal(value: unknown): FinalCloseoutFullSuiteTime
 
 function formatForecastExcludedReasons(reasons: Record<string, number>): string {
     const parts = Object.entries(reasons)
-        .map(([reason, count]) => `${reason}=${count}`);
+        .map(([reason, count]) => (countNextStepWork('visit:task-audit-summary-closeout-artifact:event:329'), `${reason}=${count}`));
     return parts.length > 0 ? ` (${parts.join(', ')})` : '';
 }
 
@@ -371,44 +377,63 @@ function buildFullSuiteTimeoutSummary(
     return summary;
 }
 
+function readAuditedCloseoutScopeSnapshot(
+    repoRoot: string,
+    auditedFiles: string[],
+    workspaceSnapshotRequest?: WorkspaceSnapshotRequest
+): ReturnType<typeof getWorkspaceSnapshotCached> | null {
+    const changedFiles = canonicalPathList(auditedFiles.map((entry) => toPosix(entry)).filter(Boolean));
+    if (changedFiles.length === 0) {
+        return null;
+    }
+    try {
+        const snapshot = workspaceSnapshotRequest
+            ? workspaceSnapshotRequest.read('explicit_changed_files', true, changedFiles)
+            : getWorkspaceSnapshotCached(repoRoot, 'explicit_changed_files', true, changedFiles, {
+                noCache: true,
+                readOnly: true
+            });
+        if (snapshot.authorized_files.length !== changedFiles.length
+            || !snapshot.authorized_files.every((entry, index) => entry === changedFiles[index])) {
+            return null;
+        }
+        const changedFilesSha256 = pathListSha256(changedFiles);
+        const scopeContentSha256 = buildScopeContentFingerprint(repoRoot, snapshot.detection_source, changedFiles);
+        // Git statistics can shrink after commit; completed scope identity retains every audited file.
+        return {
+            ...snapshot,
+            changed_files: changedFiles,
+            changed_files_count: changedFiles.length,
+            changed_files_sha256: changedFilesSha256,
+            scope_content_sha256: scopeContentSha256,
+            scope_sha256: stringSha256(
+                `${snapshot.detection_source}|false|${snapshot.include_untracked}|${snapshot.authorized_files_count}|` +
+                `${snapshot.authorized_files_sha256}|${changedFiles.length}|${snapshot.changed_lines_total}|` +
+                `${changedFilesSha256}|${scopeContentSha256}`
+            )
+        };
+    } catch {
+        return null;
+    }
+}
+
 export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInput): FinalCloseoutArtifact {
     const authenticatedWorkspaceSnapshotRequest = input.workspaceSnapshotRequest
         ? resolveWorkspaceSnapshotRequest(input.repoRoot, input.workspaceSnapshotRequest)
         : undefined;
-    let closeoutScopeSnapshot: ReturnType<typeof getWorkspaceSnapshotCached> | null = null;
-    if (input.changedFiles.length > 0) {
-        try {
-            closeoutScopeSnapshot = authenticatedWorkspaceSnapshotRequest
-                ? authenticatedWorkspaceSnapshotRequest.read('explicit_changed_files', true, input.changedFiles)
-                : getWorkspaceSnapshotCached(input.repoRoot, 'explicit_changed_files', true, input.changedFiles, {
-                    noCache: true,
-                    readOnly: true
-                });
-        } catch {
-            closeoutScopeSnapshot = null;
-        }
-    }
+    const closeoutScopeSnapshot = readAuditedCloseoutScopeSnapshot(
+        input.repoRoot, input.changedFiles, authenticatedWorkspaceSnapshotRequest
+    );
     const plannedChangedFiles = readTaskModePlannedChangedFiles(input.taskMode);
     const dirtyWorkspaceBaselineChangedFiles = readTaskModeDirtyWorkspaceBaselineChangedFiles(input.taskMode);
     const preflightChangedFiles = readPreflightChangedFiles(input.preflight);
     const preflightChangedFileSet = new Set(preflightChangedFiles);
-    const closeoutExtraFiles = input.changedFiles
+    const closeoutExtraFiles = canonicalPathList(input.changedFiles
         .map((entry) => toPosix(entry))
-        .filter((entry) => entry && !preflightChangedFileSet.has(entry))
-        .sort((left, right) => left.localeCompare(right));
-    let closeoutExtraSnapshot: ReturnType<typeof getWorkspaceSnapshotCached> | null = null;
-    if (closeoutExtraFiles.length > 0) {
-        try {
-            closeoutExtraSnapshot = authenticatedWorkspaceSnapshotRequest
-                ? authenticatedWorkspaceSnapshotRequest.read('explicit_changed_files', true, closeoutExtraFiles)
-                : getWorkspaceSnapshotCached(input.repoRoot, 'explicit_changed_files', true, closeoutExtraFiles, {
-                    noCache: true,
-                    readOnly: true
-                });
-        } catch {
-            closeoutExtraSnapshot = null;
-        }
-    }
+        .filter((entry) => entry && !preflightChangedFileSet.has(entry)));
+    const closeoutExtraSnapshot = readAuditedCloseoutScopeSnapshot(
+        input.repoRoot, closeoutExtraFiles, authenticatedWorkspaceSnapshotRequest
+    );
     const auditedScopeProvenance = buildAuditedScopeProvenance({
         repoRoot: input.repoRoot,
         preflight: input.preflight,
@@ -418,9 +443,10 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
         closeoutExtraSnapshot
     });
     const stagedAuditedScope = auditedScopeProvenance?.use_staged === true;
-    const implementationChangedFilesSha256 = stagedAuditedScope
-        ? auditedScopeProvenance.changed_files_sha256
-        : closeoutScopeSnapshot?.changed_files_sha256 ?? null;
+    const emptyStagedAuditedScope = stagedAuditedScope && input.changedFiles.length === 0;
+    const implementationChangedFilesSha256 = closeoutScopeSnapshot?.changed_files_sha256
+        ?? (emptyStagedAuditedScope ? pathListSha256([]) : null);
+    // Preserve reviewed index identity separately from the complete post-commit worktree binding.
     const implementationScopeContentSha256 = stagedAuditedScope
         ? auditedScopeProvenance.scope_content_sha256
         : closeoutScopeSnapshot?.scope_content_sha256 ?? null;
@@ -444,6 +470,32 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
     });
     const fullSuiteTimeoutSummary = buildFullSuiteTimeoutSummary(input.fullSuiteValidation);
     const workflowConfigAuditSummary = buildWorkflowConfigAuditSummary(input);
+    const noOpEvidence = !input.currentCycle
+        && input.preflight
+        && isFullSuiteNotRequiredForZeroDiffNoReviewableScope(input.preflight)
+        ? getNoOpEvidence(
+            input.repoRoot,
+            input.taskId,
+            path.join(path.dirname(input.finalCloseoutJsonPath), `${input.taskId}-no-op.json`),
+            path.join(path.dirname(input.finalCloseoutJsonPath), `${input.taskId}-preflight.json`)
+        )
+        : null;
+    const noOpEventSha256 = noOpEvidence
+        ? getCurrentNoOpEventSha256(input.repoRoot, input.taskId, noOpEvidence, input.eventsRoot)
+        : null;
+    const noOpBinding = noOpEvidence?.evidence_status === 'PASS'
+        && noOpEvidence.evidence_hash
+        && noOpEvidence.preflight_path
+        && noOpEvidence.preflight_sha256
+        && noOpEventSha256
+        ? {
+            preflight_path: noOpEvidence.preflight_path,
+            preflight_sha256: noOpEvidence.preflight_sha256,
+            compile_gate_timestamp: null,
+            no_op_sha256: noOpEvidence.evidence_hash,
+            no_op_event_sha256: noOpEventSha256
+        }
+        : null;
 
     return {
         schema_version: 1,
@@ -460,7 +512,7 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
                 preflight_sha256: input.currentCycle.preflight_sha256,
                 compile_gate_timestamp: input.currentCycle.compile_gate_timestamp
             }
-            : null,
+            : noOpBinding,
         artifact_paths: {
             json: toPosix(input.finalCloseoutJsonPath),
             markdown: toPosix(input.finalCloseoutMarkdownPath),
@@ -488,6 +540,11 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
             changed_files: input.changedFiles,
             changed_files_sha256: implementationChangedFilesSha256,
             scope_content_sha256: implementationScopeContentSha256,
+            ...(stagedAuditedScope ? {
+                worktree_scope_content_sha256: closeoutScopeSnapshot?.scope_content_sha256
+                    ?? (emptyStagedAuditedScope
+                        ? buildScopeContentFingerprint(input.repoRoot, 'explicit_changed_files', []) : null)
+            } : {}),
             scope_sha256: implementationScopeSha256,
             domain_scope_fingerprints: implementationDomainScopeFingerprints,
             audited_scope_provenance: auditedScopeProvenance,

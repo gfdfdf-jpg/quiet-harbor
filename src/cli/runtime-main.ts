@@ -1,11 +1,8 @@
-import { dispatchCliCommand } from './commands/command-dispatch';
+import { normalizePathValue, readPackageJson } from './commands/cli-bundle-helpers';
+import { extractGlobalFlags } from './commands/cli-parsing';
+import { applyNoColorFlag } from './commands/cli-colors';
 import {
-    applyNoColorFlag,
-    extractGlobalFlags,
-    normalizePathValue,
-    readPackageJson
-} from './commands/cli-helpers';
-import {
+    assertRuntimeRestartNotRequired,
     getCommandName,
     getPackageRoot,
     ValidationFailureError
@@ -51,6 +48,7 @@ export async function runCliRuntimeMain(
     argv: string[] = process.argv.slice(2),
     packageRoot = getPackageRoot()
 ): Promise<void> {
+    assertRuntimeRestartNotRequired();
     installSignalHandlers();
 
     const globalFlags = extractGlobalFlags(argv);
@@ -64,7 +62,7 @@ export async function runCliRuntimeMain(
         return;
     }
     if (effectiveArgv[0] === '--help' || effectiveArgv[0] === '-h') {
-        const { printHelp } = await import('./commands/cli-helpers');
+        const { printHelp } = await import('./commands/cli-help-output');
         printHelp(packageJson);
         return;
     }
@@ -92,6 +90,7 @@ export async function runCliRuntimeMain(
         }
     }
 
+    const { dispatchCliCommand } = await import('./commands/command-dispatch');
     await dispatchCliCommand({
         commandName,
         commandArgv,

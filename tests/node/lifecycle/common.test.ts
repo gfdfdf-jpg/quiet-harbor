@@ -16,6 +16,7 @@ import {
     restoreSyncedItemsFromBackup,
     syncWorkingTreeBundleItems,
     validateTargetRoot,
+    writeUninstallSentinel,
     writeRollbackRecords,
     writeSyncBackupMetadata
 } from '../../../src/lifecycle/common';
@@ -44,6 +45,38 @@ function canCreateSymlinks(): boolean {
 }
 
 const symlinkSupported = canCreateSymlinks();
+
+describe('lifecycle control file links', () => {
+    it('rejects a hard-linked uninstall sentinel without changing its outside alias', () => {
+        const root = mkTmpDir();
+        try {
+            const outside = path.join(root, 'outside');
+            const target = path.join(root, 'target');
+            fs.mkdirSync(target);
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(target, '.uninstall-in-progress'));
+            assert.throws(() => writeUninstallSentinel(target, { operation: 'uninstall' }), /hard-linked/);
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(root);
+        }
+    });
+
+    it('rejects linked sync backup metadata directory before reading JSON', { skip: !symlinkSupported && 'Symlinks/junctions not supported' }, () => {
+        const root = mkTmpDir();
+        try {
+            const outside = path.join(root, 'outside');
+            const backup = path.join(root, 'backup');
+            fs.mkdirSync(outside);
+            fs.writeFileSync(path.join(outside, 'sync-backup-metadata.json'),
+                JSON.stringify({ preexistingMap: { VERSION: true } }));
+            fs.symlinkSync(outside, backup, 'junction');
+            assert.throws(() => readSyncBackupMetadata(backup), /symlink|junction/);
+        } finally {
+            removePathRecursive(root);
+        }
+    });
+});
 
 describe('compareVersionStrings', () => {
     it('returns 0 for equal versions', () => {
@@ -237,6 +270,26 @@ describe('copyPathRecursive and removePathRecursive', () => {
         }
     });
 
+    it('rejects a nested hard-linked source before changing an existing destination', () => {
+        const dir = mkTmpDir();
+        try {
+            const src = path.join(dir, 'src');
+            const dst = path.join(dir, 'dst');
+            fs.mkdirSync(src);
+            fs.mkdirSync(dst);
+            fs.writeFileSync(path.join(src, 'first.txt'), 'new');
+            fs.writeFileSync(path.join(dst, 'first.txt'), 'old');
+            const outside = path.join(dir, 'outside.txt');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(src, 'linked.txt'));
+            assert.throws(() => copyPathRecursive(src, dst), /hard-linked/);
+            assert.equal(fs.readFileSync(path.join(dst, 'first.txt'), 'utf8'), 'old');
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
     it('removePathRecursive removes directories', () => {
         const dir = mkTmpDir();
         const target = path.join(dir, 'target');
@@ -249,6 +302,61 @@ describe('copyPathRecursive and removePathRecursive', () => {
 });
 
 describe('createRollbackSnapshot and restoreRollbackSnapshot', () => {
+    it('rejects a hard-linked integrity destination before writing rollback records', () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, 'snapshot');
+            fs.mkdirSync(snapshotRoot);
+            const outside = path.join(dir, 'outside.json');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(snapshotRoot, 'rollback-integrity.json'));
+            assert.throws(() => writeRollbackRecords(snapshotRoot, []), /hard-linked/);
+            assert.equal(fs.existsSync(getRollbackRecordsPath(snapshotRoot)), false);
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects an external snapshot destination before creating backup bytes', () => {
+        const base = mkTmpDir();
+        try {
+            const targetRoot = path.join(base, 'target');
+            const outsideSnapshot = path.join(base, 'outside-snapshot');
+            fs.mkdirSync(targetRoot);
+            fs.writeFileSync(path.join(targetRoot, 'VERSION'), '1.0.0');
+            assert.throws(() => createRollbackSnapshot(targetRoot, outsideSnapshot, ['VERSION']),
+                /outside permitted root/);
+            assert.equal(fs.existsSync(outsideSnapshot), false);
+        } finally {
+            removePathRecursive(base);
+        }
+    });
+
+    it('rejects a hard-linked restore target before any record is restored', () => {
+        const base = mkTmpDir();
+        try {
+            const targetRoot = path.join(base, 'target');
+            const snapshotRoot = path.join(base, 'snapshot');
+            fs.mkdirSync(targetRoot);
+            fs.mkdirSync(snapshotRoot);
+            fs.writeFileSync(path.join(targetRoot, 'safe.txt'), 'original');
+            fs.writeFileSync(path.join(snapshotRoot, 'safe.txt'), 'restored');
+            const outside = path.join(base, 'outside.txt');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(targetRoot, 'linked.txt'));
+            fs.writeFileSync(path.join(snapshotRoot, 'linked.txt'), 'restored');
+            assert.throws(() => restoreRollbackSnapshot(targetRoot, snapshotRoot, [
+                { relativePath: 'safe.txt', existed: true, pathType: 'file' },
+                { relativePath: 'linked.txt', existed: true, pathType: 'file' }
+            ]), /hard-linked/);
+            assert.equal(fs.readFileSync(path.join(targetRoot, 'safe.txt'), 'utf8'), 'original');
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(base);
+        }
+    });
+
     it('creates snapshot and restores it', () => {
         const dir = mkTmpDir();
         try {
@@ -280,6 +388,52 @@ describe('createRollbackSnapshot and restoreRollbackSnapshot', () => {
         }
     });
 
+    it('records content-deferred paths like every other path and seals only after the caller supplies them', () => {
+        const dir = mkTmpDir();
+        try {
+            fs.writeFileSync(path.join(dir, 'kept.txt'), 'kept');
+            fs.mkdirSync(path.join(dir, 'deferred'));
+            fs.writeFileSync(path.join(dir, 'deferred', 'inner.txt'), 'synced');
+            const snapshotRoot = path.join(dir, '_snapshot');
+            const items = ['kept.txt', 'deferred', 'missing.txt'];
+            const plain = createRollbackSnapshot(dir, path.join(dir, '_plain'), items);
+
+            const records = createRollbackSnapshot(dir, snapshotRoot, items, {
+                contentDeferredPaths: new Set(['deferred', 'missing.txt'])
+            });
+
+            assert.deepEqual(records, plain);
+            assert.equal(fs.readFileSync(path.join(snapshotRoot, 'kept.txt'), 'utf8'), 'kept');
+            assert.equal(fs.existsSync(path.join(snapshotRoot, 'deferred')), false);
+            assert.throws(() => writeRollbackRecords(snapshotRoot, records), /type mismatch/);
+
+            fs.mkdirSync(path.join(snapshotRoot, 'deferred'));
+            fs.writeFileSync(path.join(snapshotRoot, 'deferred', 'inner.txt'), 'original');
+            writeRollbackRecords(snapshotRoot, records);
+            assert.deepEqual(readRollbackRecords(snapshotRoot), plain);
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('still refuses a linked source below a content-deferred path', { skip: !symlinkSupported }, () => {
+        const dir = mkTmpDir();
+        try {
+            const outside = path.join(dir, 'outside');
+            fs.mkdirSync(outside);
+            fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+            fs.mkdirSync(path.join(dir, 'deferred'));
+            fs.symlinkSync(outside, path.join(dir, 'deferred', 'link'), 'junction');
+            const snapshotRoot = path.join(dir, '_snapshot');
+            assert.throws(() => createRollbackSnapshot(dir, snapshotRoot, ['deferred'], {
+                contentDeferredPaths: new Set(['deferred'])
+            }), /symlink or junction/);
+            assert.equal(fs.existsSync(snapshotRoot), false);
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
     it('writes and reads rollback records metadata', () => {
         const dir = mkTmpDir();
         try {
@@ -289,11 +443,155 @@ describe('createRollbackSnapshot and restoreRollbackSnapshot', () => {
                 { relativePath: 'missing.txt', existed: false, pathType: 'missing' }
             ];
 
+            fs.mkdirSync(snapshotRoot, { recursive: true });
+            fs.writeFileSync(path.join(snapshotRoot, 'file1.txt'), 'original');
             const recordsPath = writeRollbackRecords(snapshotRoot, records);
             assert.equal(recordsPath, getRollbackRecordsPath(snapshotRoot));
 
             const loaded = readRollbackRecords(snapshotRoot);
             assert.deepEqual(loaded, records);
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects changed snapshot bytes before trusting rollback records', () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            fs.mkdirSync(snapshotRoot);
+            fs.writeFileSync(path.join(snapshotRoot, 'file.txt'), 'original');
+            writeRollbackRecords(snapshotRoot, [
+                { relativePath: 'file.txt', existed: true, pathType: 'file' }
+            ]);
+            fs.writeFileSync(path.join(snapshotRoot, 'file.txt'), 'altered');
+            assert.throws(() => readRollbackRecords(snapshotRoot), /Rollback snapshot integrity mismatch/);
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('checks every required snapshot entry before changing any restore target', () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            fs.mkdirSync(snapshotRoot);
+            fs.writeFileSync(path.join(snapshotRoot, 'first.txt'), 'snapshot-first');
+            fs.writeFileSync(path.join(dir, 'first.txt'), 'current-first');
+            const records = [
+                { relativePath: 'first.txt', existed: true, pathType: 'file' },
+                { relativePath: 'missing.txt', existed: true, pathType: 'file' }
+            ];
+
+            assert.throws(() => restoreRollbackSnapshot(dir, snapshotRoot, records),
+                /Rollback snapshot entry missing/);
+            assert.equal(fs.readFileSync(path.join(dir, 'first.txt'), 'utf8'), 'current-first');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects a snapshot record beneath a symlinked directory', { skip: !symlinkSupported && 'Symlinks/junctions not supported' }, () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            const linkedDir = path.join(snapshotRoot, 'linked');
+            const outside = path.join(dir, 'outside');
+            fs.mkdirSync(linkedDir, { recursive: true });
+            fs.mkdirSync(outside);
+            fs.writeFileSync(path.join(linkedDir, 'file.txt'), 'original');
+            fs.writeFileSync(path.join(outside, 'file.txt'), 'outside');
+            writeRollbackRecords(snapshotRoot, [
+                { relativePath: 'linked/file.txt', existed: true, pathType: 'file' }
+            ]);
+            fs.rmSync(linkedDir, { recursive: true });
+            fs.symlinkSync(outside, linkedDir, 'junction');
+            assert.throws(() => readRollbackRecords(snapshotRoot), /symlink|junction|outside permitted root/);
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects a linked restore destination before touching outside files', { skip: !symlinkSupported && 'Symlinks/junctions not supported' }, () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            const outside = path.join(dir, 'outside');
+            fs.mkdirSync(path.join(snapshotRoot, 'linked'), { recursive: true });
+            fs.mkdirSync(outside);
+            fs.writeFileSync(path.join(snapshotRoot, 'linked', 'file.txt'), 'snapshot');
+            fs.writeFileSync(path.join(outside, 'file.txt'), 'outside-original');
+            const records = [{ relativePath: 'linked/file.txt', existed: true, pathType: 'file' }];
+            writeRollbackRecords(snapshotRoot, records);
+            fs.symlinkSync(outside, path.join(dir, 'linked'), 'junction');
+            assert.throws(() => restoreRollbackSnapshot(dir, snapshotRoot, records), /symlink|junction/);
+            assert.equal(fs.readFileSync(path.join(outside, 'file.txt'), 'utf8'), 'outside-original');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects changed rollback records and missing integrity metadata', () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            fs.mkdirSync(snapshotRoot);
+            writeRollbackRecords(snapshotRoot, [
+                { relativePath: 'missing.txt', existed: false, pathType: 'missing' }
+            ]);
+            fs.writeFileSync(getRollbackRecordsPath(snapshotRoot), '[]');
+            assert.throws(() => readRollbackRecords(snapshotRoot), /Rollback snapshot integrity mismatch/);
+            fs.rmSync(path.join(snapshotRoot, 'rollback-integrity.json'));
+            assert.throws(() => readRollbackRecords(snapshotRoot), /integrity metadata is missing/);
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects duplicate rollback paths and inconsistent record types', () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            fs.mkdirSync(snapshotRoot);
+            const recordsPath = getRollbackRecordsPath(snapshotRoot);
+            fs.writeFileSync(recordsPath, JSON.stringify([
+                { relativePath: 'File.txt', existed: false, pathType: 'missing' },
+                { relativePath: 'file.txt', existed: false, pathType: 'missing' }
+            ]));
+            assert.throws(() => readRollbackRecords(snapshotRoot), /Duplicate rollback record/);
+            for (const record of [
+                { relativePath: 'file.txt', existed: 'false', pathType: 'missing' },
+                { relativePath: 'file.txt', existed: false, pathType: 'file' },
+                { relativePath: 'file.txt', existed: true, pathType: 'missing' }
+            ]) {
+                fs.writeFileSync(recordsPath, JSON.stringify([record]));
+                assert.throws(() => readRollbackRecords(snapshotRoot), /invalid existence or pathType/);
+            }
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects malformed snapshot integrity schema and identity', () => {
+        const dir = mkTmpDir();
+        try {
+            const snapshotRoot = path.join(dir, '_snapshot');
+            fs.mkdirSync(snapshotRoot);
+            writeRollbackRecords(snapshotRoot, [
+                { relativePath: 'missing.txt', existed: false, pathType: 'missing' }
+            ]);
+            const integrityPath = path.join(snapshotRoot, 'rollback-integrity.json');
+            const valid = JSON.parse(fs.readFileSync(integrityPath, 'utf8'));
+            for (const change of [
+                { schemaVersion: 2 },
+                { snapshotName: 'another-snapshot' },
+                { recordsSha256: 'not-a-digest' },
+                { version: '1.0.0' },
+                { entries: [] }
+            ]) {
+                fs.writeFileSync(integrityPath, JSON.stringify({ ...valid, ...change }));
+                assert.throws(() => readRollbackRecords(snapshotRoot), /Rollback snapshot integrity mismatch/);
+            }
         } finally {
             removePathRecursive(dir);
         }
@@ -356,6 +654,66 @@ describe('createRollbackSnapshot and restoreRollbackSnapshot', () => {
 });
 
 describe('copyDirectoryContentMerge', () => {
+    it('rejects a missing source root before pruning destination files', () => {
+        const dir = mkTmpDir();
+        try {
+            const dst = path.join(dir, 'dst');
+            fs.mkdirSync(dst);
+            fs.writeFileSync(path.join(dst, 'keep.txt'), 'original');
+
+            assert.throws(() => copyDirectoryContentMerge(path.join(dir, 'missing'), dst), /ENOENT/);
+            assert.equal(fs.readFileSync(path.join(dst, 'keep.txt'), 'utf8'), 'original');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects a dangling junction source root before pruning destination files', (t) => {
+        const dir = mkTmpDir();
+        try {
+            const src = path.join(dir, 'src');
+            const dst = path.join(dir, 'dst');
+            fs.mkdirSync(dst);
+            fs.writeFileSync(path.join(dst, 'keep.txt'), 'original');
+            try {
+                fs.symlinkSync(path.join(dir, 'missing'), src, 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+
+            assert.throws(() => copyDirectoryContentMerge(src, dst), /symlink|junction/);
+            assert.equal(fs.readFileSync(path.join(dst, 'keep.txt'), 'utf8'), 'original');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects a hard-linked destination before any merge write', () => {
+        const dir = mkTmpDir();
+        try {
+            const src = path.join(dir, 'src');
+            const dst = path.join(dir, 'dst');
+            fs.mkdirSync(src);
+            fs.mkdirSync(dst);
+            fs.writeFileSync(path.join(src, 'safe.txt'), 'new-safe');
+            fs.writeFileSync(path.join(dst, 'safe.txt'), 'old-safe');
+            fs.writeFileSync(path.join(src, 'linked.txt'), 'new-linked');
+            const outside = path.join(dir, 'outside.txt');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(dst, 'linked.txt'));
+            assert.throws(() => copyDirectoryContentMerge(src, dst, []), /hard-linked/);
+            assert.equal(fs.readFileSync(path.join(dst, 'safe.txt'), 'utf8'), 'old-safe');
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
     it('merges source into destination and removes orphan files', () => {
         const dir = mkTmpDir();
         try {
@@ -448,6 +806,55 @@ describe('copyDirectoryContentMerge', () => {
 });
 
 describe('syncWorkingTreeBundleItems', () => {
+    it('rejects a dangling later source before replacing an earlier item', (t) => {
+        const dir = mkTmpDir();
+        try {
+            const src = path.join(dir, 'src');
+            const dst = path.join(dir, 'dst');
+            fs.mkdirSync(src);
+            fs.mkdirSync(dst);
+            fs.writeFileSync(path.join(src, 'a.txt'), 'new-a');
+            fs.writeFileSync(path.join(dst, 'a.txt'), 'old-a');
+            try {
+                fs.symlinkSync(path.join(src, 'missing'), path.join(src, 'b.txt'), 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+
+            assert.throws(() => syncWorkingTreeBundleItems(src, dst, ['a.txt', 'b.txt']),
+                /symlink|junction/);
+            assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'old-a');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects a hard-linked destination before replacing earlier items', () => {
+        const dir = mkTmpDir();
+        try {
+            const src = path.join(dir, 'src');
+            const dst = path.join(dir, 'dst');
+            fs.mkdirSync(src);
+            fs.mkdirSync(dst);
+            fs.writeFileSync(path.join(src, 'a.txt'), 'new-a');
+            fs.writeFileSync(path.join(src, 'b.txt'), 'new-b');
+            fs.writeFileSync(path.join(dst, 'a.txt'), 'old-a');
+            const outside = path.join(dir, 'outside.txt');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(dst, 'b.txt'));
+            assert.throws(() => syncWorkingTreeBundleItems(src, dst, ['a.txt', 'b.txt']), /hard-linked/);
+            assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'old-a');
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
     it('copies items from source to target', () => {
         const dir = mkTmpDir();
         try {
@@ -471,6 +878,44 @@ describe('syncWorkingTreeBundleItems', () => {
 });
 
 describe('restoreSyncedItemsFromBackup', () => {
+    it('rejects a missing backup before removing an earlier destination', () => {
+        const dir = mkTmpDir();
+        try {
+            const bundleRoot = path.join(dir, 'bundle');
+            const backupRoot = path.join(dir, 'backup');
+            fs.mkdirSync(bundleRoot);
+            fs.mkdirSync(backupRoot);
+            fs.writeFileSync(path.join(bundleRoot, 'a.txt'), 'keep');
+            assert.throws(() => restoreSyncedItemsFromBackup(bundleRoot, backupRoot,
+                { 'a.txt': false, 'b.txt': true }, null), /Missing backup entry/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'a.txt'), 'utf8'), 'keep');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
+    it('rejects a hard-linked restore target before replacing earlier items', () => {
+        const dir = mkTmpDir();
+        try {
+            const bundleRoot = path.join(dir, 'bundle');
+            const backupRoot = path.join(dir, 'backup');
+            fs.mkdirSync(bundleRoot);
+            fs.mkdirSync(backupRoot);
+            fs.writeFileSync(path.join(bundleRoot, 'a.txt'), 'old-a');
+            fs.writeFileSync(path.join(backupRoot, 'a.txt'), 'new-a');
+            fs.writeFileSync(path.join(backupRoot, 'b.txt'), 'new-b');
+            const outside = path.join(dir, 'outside.txt');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(bundleRoot, 'b.txt'));
+            assert.throws(() => restoreSyncedItemsFromBackup(bundleRoot, backupRoot,
+                { 'a.txt': true, 'b.txt': true }, null), /hard-linked/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'a.txt'), 'utf8'), 'old-a');
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            removePathRecursive(dir);
+        }
+    });
+
     it('writes and reads sync backup metadata', () => {
         const dir = mkTmpDir();
         try {

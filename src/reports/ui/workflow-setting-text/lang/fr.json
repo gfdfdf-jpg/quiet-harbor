@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Autorisation de commit local",
+    "description": "Une activation explicite et auditée accorde à cet espace une autorisation durable pour les tâches terminées et auditées. La désactivation la révoque. Tests, revues et audit après commit restent obligatoires ; aucun droit de push ou de CI.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Autoriser les commits natifs des tâches terminées et auditées."
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Bloquer les commits locaux et révoquer les autorisations antérieures."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Sortie compacte",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Activé"
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Désactivé"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git via compact",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Activé"
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Désactivé"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Fichiers via compact",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Activé"
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Désactivé"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Recherche via compact",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Activé"
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués. Désactivé"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Lignes d’aperçu",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-preview-chars": {
+    "label": "Caractères d’aperçu",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-exact-bytes": {
+    "label": "Octets de la plage sélectionnée",
+    "description": "Octets de la plage sélectionnée. Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-read-bytes": {
+    "label": "Octets par page de lecture",
+    "description": "Octets par page de lecture. Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-search-context": {
+    "label": "Lignes de contexte de recherche",
+    "description": "Lignes de contexte de recherche. Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-run-bytes": {
+    "label": "Limite d’octets par capture",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-task-bytes": {
+    "label": "Limite d’octets du cache de tâche",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-workspace-bytes": {
+    "label": "Limite d’octets du cache du projet",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
+  "compact-max-runs": {
+    "label": "Nombre maximal de captures",
+    "description": "Paramètre compact. Les modifications nécessitent une confirmation ; les secrets ne sont pas masqués."
+  },
   "compile-gate-command": {
     "label": "Commande compile-gate",
     "description": "Commande exécutée par compile-gate pour la validation compile, build et type-check. Si elle n'est pas définie dans workflow-config, compile-gate échoue en mode fail-closed jusqu'à la configuration d'une commande spécifique au projet."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Désactivé",
         "description": "Le gate de suite complète est ignoré sauf si un autre chemin du workflow l'exige."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Confirmer le choix des tests",
+    "description": "Exige une confirmation pour choisir les tests de la tâche active. Désactivé par défaut. Modifier ce réglage exige toujours une confirmation ; les tests et revues obligatoires restent inchangés.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Demander confirmation avant chaque choix de tests de la tâche."
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Autoriser un choix justifié et consigné pour la tâche active sans nouvelle question."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "budget de périmètre: tokens de revue - blocage BLOCK",
     "description": "blocage BLOCK: tokens de revue above threshold; next-step route vers split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Audit et revue de la tâche parente",
+    "description": "Pour les tâches divisées en cours de travail : une revue globale après acceptation des sous-tâches. Les constats sont regroupés dans une tâche F dont l’acceptation clôt le parent. Les groupes manuels créés dès le départ se clôturent automatiquement. Concerne les futures divisions.",
+    "options": {
+      "true": {
+        "label": "Activé",
+        "description": "Examiner une seule fois le résultat global."
+      },
+      "false": {
+        "label": "Désactivé",
+        "description": "Clôturer automatiquement après acceptation des sous-tâches."
+      }
+    }
   }
 }

@@ -1,4 +1,6 @@
+import { filterBuildOutputScopePaths } from '../../core/build-output-paths';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
+import { parsePorcelainV1Z, splitNulRecords } from '../../core/git-path-output';
 import { getWorkspaceSnapshot } from '../compile/compile-gate';
 import { isSplitCheckpointDetectionSource } from '../split-required/split-checkpoint-scope';
 import {
@@ -10,6 +12,8 @@ import {
 import { normalizePath, stringSha256 } from '../shared/helpers';
 import { getSafeWorktreePathState } from '../workspace/worktree-path-state';
 import { isPlainRecord } from '../../core/records';
+import { getClassificationConfig } from '../preflight/classify-change';
+import { validateReviewTriggerPolicy, type ReviewTriggerPolicy } from '../../policy/review-trigger-policy';
 
 const STAGED_DETECTION_SOURCES = new Set(['git_staged_only', 'git_staged_plus_untracked']);
 
@@ -48,6 +52,7 @@ export interface ReviewTreeState {
     scope_content_sha256: string | null;
     scope_sha256: string | null;
     domain_scope_fingerprints?: DomainScopeFingerprints | null;
+    review_trigger_policy?: ReviewTriggerPolicy;
     entries: ReviewTreeStateEntry[];
     stale_staged_snapshot_files: string[];
     mixed_staged_worktree_files: string[];
@@ -121,23 +126,12 @@ function collectStatusEntries(repoRoot: string, changedFiles: string[]): Map<str
         '--',
         ...toLiteralPathspecs(changedFiles)
     ]);
-    const parts = output.split('\0').filter((part) => part.length > 0);
-    for (let index = 0; index < parts.length; index += 1) {
-        const line = parts[index];
-        if (line.length < 3) {
-            continue;
-        }
-        const indexStatus = line[0] || ' ';
-        const worktreeStatus = line[1] || ' ';
-        const rawPath = line.slice(3);
-        const normalizedPath = normalizePath(rawPath);
+    for (const { path: filePath, indexStatus, worktreeStatus } of parsePorcelainV1Z(output)) {
+        const normalizedPath = normalizePath(filePath);
         if (!normalizedPath) {
             continue;
         }
         entries.set(normalizedPath, mergeStatusEntry(entries.get(normalizedPath), { indexStatus, worktreeStatus }));
-        if ((indexStatus === 'R' || indexStatus === 'C') && index + 1 < parts.length) {
-            index += 1;
-        }
     }
     return entries;
 }
@@ -150,11 +144,12 @@ function collectStagedEntries(repoRoot: string, changedFiles: string[]): Map<str
     const output = runGitText(repoRoot, [
         'ls-files',
         '-s',
+        '-z',
         '--',
         ...toLiteralPathspecs(changedFiles)
     ]);
-    for (const line of output.split(/\r?\n/)) {
-        const match = /^(\d+)\s+([0-9a-f]{40,64})\s+\d+\t(.+)$/.exec(line);
+    for (const line of splitNulRecords(output)) {
+        const match = /^(\d+)\s+([0-9a-f]{40,64})\s+\d+\t([\s\S]+)$/.exec(line);
         if (!match) {
             continue;
         }
@@ -194,12 +189,20 @@ export function buildReviewTreeState(options: {
     includeUntracked: boolean;
     changedFiles: string[];
     metrics?: Record<string, unknown> | null;
+    reviewTriggerPolicy?: ReviewTriggerPolicy;
 }): ReviewTreeState {
+    const reviewTriggerPolicy = options.reviewTriggerPolicy
+        ? validateReviewTriggerPolicy(options.reviewTriggerPolicy)
+        : undefined;
     const detectionSource = String(options.detectionSource || 'git_auto').trim().toLowerCase() || 'git_auto';
     const useStaged = usesStagedReviewTreeScope(detectionSource);
-    const changedFiles = [...new Set(
+    const normalizedChangedFiles = [...new Set(
         options.changedFiles.map((changedFile) => normalizePath(changedFile)).filter(Boolean)
-    )].sort();
+    )];
+    // A checkpoint contains tracked changes even when deleted endpoints are absent from today's index.
+    const changedFiles = (isSplitCheckpointDetectionSource(detectionSource)
+        ? normalizedChangedFiles
+        : filterBuildOutputScopePaths(options.repoRoot, normalizedChangedFiles)).sort();
     const statusEntries = collectStatusEntries(options.repoRoot, changedFiles);
     const stagedEntries = collectStagedEntries(options.repoRoot, changedFiles);
     const entries = changedFiles.map((changedFile): ReviewTreeStateEntry => {
@@ -237,11 +240,15 @@ export function buildReviewTreeState(options: {
         changed_files_sha256: normalizeOptionalHash(metrics.changed_files_sha256),
         scope_content_sha256: normalizeOptionalHash(metrics.scope_content_sha256),
         scope_sha256: normalizeOptionalHash(metrics.scope_sha256),
+        ...(reviewTriggerPolicy ? { review_trigger_policy: reviewTriggerPolicy } : {}),
         domain_scope_fingerprints: buildDomainScopeFingerprints({
             repoRoot: options.repoRoot,
             detectionSource,
             includeUntracked: !!options.includeUntracked,
-            changedFiles
+            changedFiles,
+            classificationConfig: reviewTriggerPolicy
+                ? getClassificationConfig(options.repoRoot, { reviewTriggerPolicy })
+                : undefined
         }),
         entries,
         stale_staged_snapshot_files: staleStagedSnapshotFiles,
@@ -319,6 +326,12 @@ function getOptionalBoolean(value: unknown): boolean {
     return value === true || String(value || '').trim().toLowerCase() === 'true';
 }
 
+function readStoredReviewTriggerPolicy(treeState: Record<string, unknown> | null): ReviewTriggerPolicy | undefined {
+    return treeState?.review_trigger_policy === undefined
+        ? undefined
+        : validateReviewTriggerPolicy(treeState.review_trigger_policy);
+}
+
 function reviewDomainStillMatches(options: {
     repoRoot: string;
     reviewContext: Record<string, unknown>;
@@ -337,7 +350,12 @@ function reviewDomainStillMatches(options: {
         repoRoot: options.repoRoot,
         detectionSource: options.detectionSource,
         includeUntracked: options.includeUntracked,
-        changedFiles: options.currentChangedFiles
+        changedFiles: options.currentChangedFiles,
+        classificationConfig: storedTreeState?.review_trigger_policy === undefined
+            ? undefined
+            : getClassificationConfig(options.repoRoot, {
+                reviewTriggerPolicy: readStoredReviewTriggerPolicy(storedTreeState)
+            })
     });
     const reviewType = String(options.reviewContext.review_type || '').trim().toLowerCase();
     return reviewLaneScopeSha256Matches(reviewType, [storedDomainFingerprints, currentDomainFingerprints]);
@@ -388,6 +406,7 @@ function getCurrentReviewTreeState(options: {
     includeUntracked: boolean;
     currentChangedFiles: string[];
     metrics: Record<string, unknown>;
+    reviewTriggerPolicy?: ReviewTriggerPolicy;
     freshnessCache?: ReviewTreeStateFreshnessCache | null;
 }): ReviewTreeState {
     const normalizedChangedFiles = normalizeStringArray(options.currentChangedFiles);
@@ -397,7 +416,8 @@ function getCurrentReviewTreeState(options: {
         detection_source: options.detectionSource,
         include_untracked: options.includeUntracked,
         current_changed_files: normalizedChangedFiles,
-        metrics: normalizedMetrics
+        metrics: normalizedMetrics,
+        review_trigger_policy: options.reviewTriggerPolicy
     });
     const cached = options.freshnessCache?.currentTreeStates.get(key);
     if (cached) {
@@ -408,7 +428,8 @@ function getCurrentReviewTreeState(options: {
         detectionSource: options.detectionSource,
         includeUntracked: options.includeUntracked,
         changedFiles: normalizedChangedFiles,
-        metrics: normalizedMetrics
+        metrics: normalizedMetrics,
+        reviewTriggerPolicy: options.reviewTriggerPolicy
     });
     options.freshnessCache?.currentTreeStates.set(key, treeState);
     return treeState;
@@ -502,6 +523,7 @@ export function assertReviewTreeStateFresh(options: {
         includeUntracked,
         currentChangedFiles,
         metrics: storedMetrics,
+        reviewTriggerPolicy: readStoredReviewTriggerPolicy(storedTreeState),
         freshnessCache: options.freshnessCache
     });
     const blockingViolations = getReviewTreeStateBlockingViolations(currentTreeState);

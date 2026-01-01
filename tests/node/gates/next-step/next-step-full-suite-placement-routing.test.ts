@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
     buildDefaultWorkflowConfig,
+    buildEventIntegrityHash,
     commitGitFixturePaths,
     formatNextStepText,
     getGitFixtureHead,
@@ -26,7 +27,8 @@ import {
     seedPostPreflightRulePack,
     normalizeForTimeline,
     writePreflight,
-    seedCompilePass,
+    seedCompilePass as seedCompilePassEvidence,
+    seedConfiguredTaskTestSelection,
     buildReviewContextScopeFixture,
     writeReviewEvidence,
     seedReviewGatePass,
@@ -39,6 +41,11 @@ import {
 import {
     buildFullSuiteValidationEvidence
 } from '../../../../src/gates/review-context/review-context-validation-evidence';
+
+function seedCompilePass(...args: Parameters<typeof seedCompilePassEvidence>): void {
+    seedCompilePassEvidence(...args);
+    seedConfiguredTaskTestSelection(args[0], args[1]);
+}
 
 function appendRepairTaskRow(repoRoot: string, taskId = `${TASK_ID}-F1`): void {
     const taskPath = path.join(repoRoot, 'TASK.md');
@@ -303,7 +310,8 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands[0].command.includes('build-review-context'));
 
         assert.ok(text.includes('FullSuite: enabled=true; placement=after_compile_before_reviews;'));
-        assert.ok(text.includes('FullSuitePerformance: mode=optimized_sharded; optimized=true; boundary=mandatory_full_suite_not_smoke_or_fast; optimized_command="npm run test:sharded"; fallback_command="npm test"'));
+        assert.ok(text.includes('FullSuitePerformance: mode=optimized_sharded; optimized=true; boundary=mandatory_full_suite_not_smoke_or_fast; optimized_command="npm run test:sharded"'));
+        assert.doesNotMatch(text, /fallback_command=/u);
 
     });
 
@@ -477,6 +485,7 @@ describe('gates/next-step', () => {
 
         writeAfterCompileFullSuiteWorkflowConfig(repoRoot, 'npm run test:changed');
         commitGitFixturePaths(repoRoot, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+        seedConfiguredTaskTestSelection(repoRoot, TASK_ID);
 
 
 
@@ -522,6 +531,7 @@ describe('gates/next-step', () => {
 
         writeAfterCompileFullSuiteWorkflowConfig(repoRoot, 'npm run test:changed');
         commitGitFixturePaths(repoRoot, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+        seedConfiguredTaskTestSelection(repoRoot, TASK_ID);
 
 
 
@@ -529,13 +539,13 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'materialize-review-follow-up-tasks');
 
-        assert.match(result.title, /after compile before reviews/);
+        assert.match(result.title, /recorded broad failure follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('materialize-review-follow-up-tasks'));
 
-        assert.ok(result.commands[0].command.includes('--preflight-path'));
+        assert.ok(result.commands[0].command.includes('--review-type recorded-out-of-scope'));
 
         assert.ok(!result.commands[0].command.includes('implementation'));
 
@@ -589,6 +599,7 @@ describe('gates/next-step', () => {
 
         writeAfterCompileFullSuiteWorkflowConfig(repoRoot, 'npm test');
         commitGitFixturePaths(repoRoot, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+        seedConfiguredTaskTestSelection(repoRoot, TASK_ID);
 
 
 
@@ -650,6 +661,7 @@ describe('gates/next-step', () => {
 
         });
         commitGitFixturePaths(repoRoot, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+        seedConfiguredTaskTestSelection(repoRoot, TASK_ID);
 
 
 
@@ -799,9 +811,9 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'implementation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /Fix full-suite failures/);
+        assert.match(result.title, /Narrow test selection/);
 
         assert.ok(!result.commands[0].command.includes('build-review-context'));
 
@@ -873,17 +885,17 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'full-suite-timeout-repair-task');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /repair task handoff/i);
+        assert.match(result.title, /Narrow test selection/);
 
-        assert.match(result.reason, new RegExp(`${TASK_ID}-F1`));
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
         assert.ok(!result.commands[0].command.includes('build-review-context'));
 
         assert.ok(!result.commands[0].command.includes('--review-type'));
 
-        assert.ok(result.commands[0].command.includes('gate materialize-full-suite-repair-task'));
+        assert.ok(result.commands.some(item => item.command.includes('gate materialize-full-suite-repair-task')));
 
     });
 
@@ -1000,9 +1012,11 @@ describe('gates/next-step', () => {
 
         const afterMaterializationArtifact = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(afterMaterializationArtifact.next_gate, 'build-review-context', afterMaterializationArtifact.reason);
+        // A repair handoff assigns the work; it does not replace passing full-suite evidence.
+        assert.equal(afterMaterializationArtifact.next_gate, 'full-suite-validation', afterMaterializationArtifact.reason);
 
-        assert.ok(afterMaterializationArtifact.commands[0].command.includes('--review-type "code"'), afterMaterializationArtifact.commands[0].command);
+        assert.ok(afterMaterializationArtifact.commands[0].command.includes('gate full-suite-validation'), afterMaterializationArtifact.commands[0].command);
+        assert.ok(afterMaterializationArtifact.commands.every(entry => !entry.command.includes('build-review-context')));
 
     });
 
@@ -1417,7 +1431,7 @@ describe('gates/next-step', () => {
 
     });
 
-    it('routes targeted diagnostic pass after failed full-suite to mandatory full-suite retry', () => {
+    it('offers own-test narrowing for broad failure: routes targeted diagnostic pass after failed full-suite to mandatory full-suite retry', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1479,15 +1493,15 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /targeted diagnostics/);
+        assert.match(result.title, /Narrow test selection/);
 
-        assert.match(result.reason, /Targeted diagnostics are recovery guidance only/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.match(result.reason, /intermediate-command-targeted-test-diagnostic\.json/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('workflow set'));
 
         assert.ok(!result.commands[0].command.includes('build-review-context'));
 
@@ -1497,7 +1511,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('retries after-compile full-suite when focused transient evidence is bound to the current failure', () => {
+    it('offers own-test narrowing for broad failure: retries after-compile full-suite when focused transient evidence is bound to the current failure', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1547,15 +1561,15 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /focused transient evidence/);
+        assert.match(result.title, /Narrow test selection/);
 
-        assert.match(result.reason, /manual-validation\/T-NEXT-1\/full-suite-retry-evidence\.json/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.match(result.reason, /does not replace mandatory full-suite evidence/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('workflow set'));
 
         assert.ok(!result.commands[0].command.includes('build-review-context'));
 
@@ -1623,9 +1637,9 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'implementation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /Fix full-suite failures/);
+        assert.match(result.title, /Narrow test selection/);
 
         assert.doesNotMatch(result.title, /focused transient evidence/);
 
@@ -1695,9 +1709,9 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'implementation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /Fix full-suite failures/);
+        assert.match(result.title, /Narrow test selection/);
 
         assert.doesNotMatch(result.reason, /full-suite-retry-evidence/);
 
@@ -1759,9 +1773,9 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'implementation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /Fix full-suite failures/);
+        assert.match(result.title, /Narrow test selection/);
 
         assert.doesNotMatch(result.reason, /full-suite-retry-evidence/);
 
@@ -1769,7 +1783,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('retries after-compile full-suite timeout when duration history recommends a longer timeout', () => {
+    it('offers own-test narrowing for broad failure: retries after-compile full-suite timeout when duration history recommends a longer timeout', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1826,15 +1840,15 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
-        assert.match(result.title, /Retry full-suite validation/);
+        assert.match(result.title, /Narrow test selection/);
 
-        assert.match(result.reason, /timed out/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.match(result.reason, /recommends a longer timeout/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('workflow set'));
 
         assert.ok(!result.commands[0].command.includes('build-review-context'));
 
@@ -2206,11 +2220,11 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'implementation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
         assert.equal(result.review.next_review_type, 'test', result.reason);
 
-        assert.match(result.title, /Fix full-suite failures/);
+        assert.match(result.title, /Narrow test selection/);
 
         assert.ok(!result.commands[0].command.includes('--review-type "test"'));
 
@@ -2274,6 +2288,7 @@ describe('gates/next-step', () => {
 
         });
         commitGitFixturePaths(repoRoot, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+        seedConfiguredTaskTestSelection(repoRoot, TASK_ID);
 
 
 
@@ -2281,13 +2296,13 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'materialize-review-follow-up-tasks');
 
         assert.equal(result.review.next_review_type, 'test', result.reason);
 
-        assert.match(result.title, /before test review/);
+        assert.match(result.title, /recorded broad failure follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('materialize-review-follow-up-tasks'));
 
         assert.ok(!result.commands[0].command.includes('--review-type "test"'));
 
@@ -2301,7 +2316,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('retries early full-suite before test review when focused evidence clears a transient failure', () => {
+    it('offers own-test narrowing for broad failure: retries early full-suite before test review when focused evidence clears a transient failure', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -2343,15 +2358,15 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
         assert.equal(result.review.next_review_type, 'test', result.reason);
 
-        assert.match(result.title, /focused transient evidence/);
+        assert.match(result.title, /Narrow test selection/);
 
-        assert.match(result.reason, /reason_kind=out_of_scope/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('workflow set'));
 
         assert.ok(!result.commands[0].command.includes('--review-type "test"'));
 
@@ -2361,7 +2376,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('retries early full-suite timeout before mandatory test review when duration history recommends a longer timeout', () => {
+    it('offers own-test narrowing for broad failure: retries early full-suite timeout before mandatory test review when duration history recommends a longer timeout', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -2402,17 +2417,17 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.next_gate, 'full-suite-validation');
+        assert.equal(result.next_gate, 'task-test-selection');
 
         assert.equal(result.review.next_review_type, 'test', result.reason);
 
-        assert.match(result.title, /Retry full-suite validation/);
+        assert.match(result.title, /Narrow test selection/);
 
-        assert.match(result.reason, /timed out/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.match(result.reason, /recommends a longer timeout/);
+        assert.match(result.reason, /entire failed run.*grouped follow-up/);
 
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.ok(result.commands[0].command.includes('workflow set'));
 
         assert.ok(!result.commands[0].command.includes('--review-type "test"'));
 
@@ -2562,11 +2577,22 @@ describe('gates/next-step', () => {
 
             .join('\n');
 
-        fs.writeFileSync(timelinePath, updatedTimeline, 'utf8');
+        let previousHash: string | null = null;
+        const authenticatedTimeline = updatedTimeline.split('\n').filter(Boolean).map(line => {
+            const event = JSON.parse(line) as Record<string, unknown>;
+            const integrity = event.integrity as Record<string, unknown>;
+            integrity.prev_event_sha256 = previousHash;
+            integrity.event_sha256 = null;
+            integrity.event_sha256 = buildEventIntegrityHash(event);
+            previousHash = String(integrity.event_sha256);
+            return JSON.stringify(event);
+        }).join('\n') + '\n';
+        fs.writeFileSync(timelinePath, authenticatedTimeline, 'utf8');
 
         seedCompilePass(repoRoot, TASK_ID, '2099-01-01T00:00:03.000Z');
 
-        writeReviewEvidence(repoRoot, TASK_ID, 'code');
+        // Refresh the code context while retaining the older receipt: code review still needs recovery.
+        writeFullSuiteBoundReviewContext(repoRoot, TASK_ID, 'code');
 
 
 
@@ -2739,7 +2765,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('records full-suite as not required for docs-only scopes when full-suite config is enabled', () => {
+    it('records full-suite as not required for docs-only scopes without walking changed tests', context => {
 
         const repoRoot = makeTempRepo();
 
@@ -2848,7 +2874,10 @@ describe('gates/next-step', () => {
 
 
 
+        const selection = require('../../../../src/gates/full-suite/full-suite-test-selection') as typeof import('../../../../src/gates/full-suite/full-suite-test-selection');
+        const walk = context.mock.method(selection, 'getChangedTestPaths');
         const beforeSkip = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(walk.mock.callCount(), 0);
 
         assert.equal(beforeSkip.next_gate, 'full-suite-validation', beforeSkip.reason);
 
@@ -2865,6 +2894,7 @@ describe('gates/next-step', () => {
         seedFullSuiteValidation(repoRoot, TASK_ID, 'SKIPPED', '2099-01-01T00:00:05.000Z');
 
         const afterSkip = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(walk.mock.callCount(), 0);
 
         assert.equal(afterSkip.next_gate, 'completion-gate', afterSkip.reason);
 

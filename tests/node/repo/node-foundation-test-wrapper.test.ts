@@ -1,12 +1,23 @@
-import test from 'node:test';
+import test, { beforeEach, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 
 import type { BuildResult } from '../../../scripts/node-foundation/build';
+import { isolateTestRunnerEnvironment, TEST_RUNNER_ENV_KEYS } from '../process-environment-fixtures';
+import {
+    addDurationReporterOptions,
+    calibrateDurationWeights,
+    createShardDurationCapture,
+    formatDurationForecastAccuracy,
+    SHARD_DURATION_OUTPUT_ENV
+} from '../../../scripts/node-foundation/test-duration-telemetry';
+
+beforeEach((context) => (context as TestContext).after(isolateTestRunnerEnvironment()));
 
 const testModule = require('../../../scripts/node-foundation/test') as typeof import('../../../scripts/node-foundation/test');
 const mutableBuildModule = require('../../../scripts/node-foundation/build') as typeof import('../../../scripts/node-foundation/build') & {
@@ -17,8 +28,19 @@ const mutableChildProcess = require('node:child_process') as typeof childProcess
     spawn: typeof childProcess.spawn;
     spawnSync: typeof childProcess.spawnSync;
 };
-const DEFAULT_SHARDED_NODE_TEST_ARGS = ['--test'];
+const mutableOs = require('node:os') as typeof os & {
+    availableParallelism: typeof os.availableParallelism;
+};
+const DEFAULT_SHARDED_NODE_TEST_CONCURRENCY = Math.max(1, Math.min(
+    4,
+    Math.floor(os.availableParallelism() / 2)
+));
+const DEFAULT_SHARDED_NODE_TEST_ARGS = [
+    '--test',
+    `--test-concurrency=${DEFAULT_SHARDED_NODE_TEST_CONCURRENCY}`
+];
 const EXPECTED_MAX_SHARD_ARG_CHARS = 24_000;
+const EXPECTED_AUTO_SHARD_MAX_FILES = 32;
 
 function createBuildResultFixture(extraTestCount = 0): { buildResult: BuildResult; cleanup: () => void; } {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-node-foundation-tests-'));
@@ -82,6 +104,32 @@ function createCompletingNodeTestChild(output = 'ok\n'): childProcess.ChildProce
     });
     return events;
 }
+
+test('isolated runner fixtures ignore hostile inherited controls and restore them after execution', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    for (const key of TEST_RUNNER_ENV_KEYS) process.env[key] = `hostile ${key}`;
+    const inherited = Object.fromEntries(TEST_RUNNER_ENV_KEYS.map((key) => [key, process.env[key]]));
+    const restore = isolateTestRunnerEnvironment();
+    let observedArgs: string[] = [];
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableChildProcess, 'spawn', (_command: string, args: readonly string[] = []) => {
+        observedArgs = Array.from(args);
+        return createCompletingNodeTestChild();
+    });
+    try {
+        process.argv = ['node', 'scripts/node-foundation/test.js', 'tests/node/cli/commands/gates.test.ts'];
+        assert.equal(await testModule.runNodeFoundationTests(), 0);
+        assert.deepEqual(observedArgs, ['--test', toNodeTestFileArg(buildResult,
+            path.join(buildResult.buildRoot, 'tests', 'node', 'cli', 'commands', 'gates.test.js'))]);
+    } finally {
+        restore();
+    }
+    assert.deepEqual(Object.fromEntries(TEST_RUNNER_ENV_KEYS.map((key) => [key, process.env[key]])), inherited);
+});
 
 test('runNodeFoundationTests forwards test-name-pattern args before compiled test files', async () => {
     const { buildResult, cleanup } = createBuildResultFixture();
@@ -196,13 +244,14 @@ test('runNodeFoundationTests fails fast when an explicit test target cannot be r
     }
 });
 
-test('runNodeFoundationTests runs prebuilt compiled tests in deterministic shards and aggregates failures', async () => {
+test('runNodeFoundationTests bounds aggregate inner concurrency across deterministic shards', async () => {
     const { buildResult, cleanup } = createBuildResultFixture();
     const originalArgv = process.argv;
     const originalShardEnv = process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS;
     const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
+    const originalAvailableParallelism = mutableOs.availableParallelism;
     const observedShardArgs: string[][] = [];
 
     try {
@@ -210,6 +259,7 @@ test('runNodeFoundationTests runs prebuilt compiled tests in deterministic shard
         process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS = '2';
         mutableBuildModule.buildPublishRuntime = () => buildResult;
         mutableBuildModule.buildNodeFoundation = () => buildResult;
+        mutableOs.availableParallelism = () => 7;
         mutableChildProcess.spawn = ((_: string, args: readonly string[] = []) => {
             observedShardArgs.push(Array.from(args));
             const events = new (require('node:events').EventEmitter)();
@@ -226,14 +276,14 @@ test('runNodeFoundationTests runs prebuilt compiled tests in deterministic shard
         assert.equal(exitCode, 7);
         assert.equal(observedShardArgs.length, 2);
         assert.deepEqual(observedShardArgs[0], [
-            ...DEFAULT_SHARDED_NODE_TEST_ARGS,
+            '--test', '--test-concurrency=4',
             toNodeTestFileArg(
                 buildResult,
                 path.join(buildResult.buildRoot, 'tests', 'node', 'cli', 'commands', 'gates.test.js')
             )
         ]);
         assert.deepEqual(observedShardArgs[1], [
-            ...DEFAULT_SHARDED_NODE_TEST_ARGS,
+            '--test', '--test-concurrency=3',
             toNodeTestFileArg(
                 buildResult,
                 path.join(buildResult.buildRoot, 'tests', 'node', 'repo', 'build-root-serialization.test.js')
@@ -249,8 +299,241 @@ test('runNodeFoundationTests runs prebuilt compiled tests in deterministic shard
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
+        mutableOs.availableParallelism = originalAvailableParallelism;
         cleanup();
     }
+});
+
+test('runNodeFoundationTests bounds inner concurrency when isolation expands requested shards', async () => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    addCompiledTestFile(
+        buildResult,
+        'tests/node/gates/compile/full-suite-validation-cli-transaction.test.js'
+    );
+    const originalArgv = process.argv;
+    const originalShardEnv = process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS;
+    const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
+    const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
+    const originalSpawn = mutableChildProcess.spawn;
+    const originalAvailableParallelism = mutableOs.availableParallelism;
+    const observedShardArgs: string[][] = [];
+
+    try {
+        process.argv = [
+            'node',
+            'scripts/node-foundation/test.js',
+            '--garda-shards',
+            '2',
+            '--garda-shard-concurrency',
+            '4'
+        ];
+        delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS;
+        mutableBuildModule.buildPublishRuntime = () => buildResult;
+        mutableBuildModule.buildNodeFoundation = () => buildResult;
+        mutableOs.availableParallelism = () => 8;
+        mutableChildProcess.spawn = ((_: string, args: readonly string[] = []) => {
+            observedShardArgs.push(Array.from(args));
+            return createCompletingNodeTestChild();
+        }) as typeof childProcess.spawn;
+
+        assert.equal(await testModule.runNodeFoundationTests(), 0);
+        assert.equal(observedShardArgs.length, 3);
+        assert.deepEqual(
+            observedShardArgs.map((args) => args.find((arg) => arg.startsWith('--test-concurrency='))).sort(),
+            ['--test-concurrency=2', '--test-concurrency=3', '--test-concurrency=3']
+        );
+    } finally {
+        process.argv = originalArgv;
+        if (originalShardEnv === undefined) {
+            delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS;
+        } else {
+            process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS = originalShardEnv;
+        }
+        mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
+        mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
+        mutableChildProcess.spawn = originalSpawn;
+        mutableOs.availableParallelism = originalAvailableParallelism;
+        cleanup();
+    }
+});
+
+test('runNodeFoundationTests allocates inner concurrency from active shard workers', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shards', '2', '--garda-shard-concurrency', '4'];
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    context.mock.method(mutableOs, 'availableParallelism', () => 8);
+    const observedShardArgs: string[][] = [];
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: readonly string[] = []) => {
+        observedShardArgs.push(Array.from(args));
+        return createCompletingNodeTestChild();
+    });
+
+    assert.equal(await testModule.runNodeFoundationTests(), 0);
+    assert.equal(observedShardArgs.length, 2);
+    assert.ok(observedShardArgs.every((args) => args.includes('--test-concurrency=4')));
+});
+
+test('runNodeFoundationTests distributes spare CPU slots across active workers', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture(2);
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shards', '4'];
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    let availableCpus = 6;
+    context.mock.method(mutableOs, 'availableParallelism', () => availableCpus);
+    let observedShardArgs: string[][] = [];
+    let observedLogs: string[] = [];
+    context.mock.method(console, 'log', (...args: unknown[]) => { observedLogs.push(args.map(String).join(' ')); });
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: readonly string[] = []) => {
+        observedShardArgs.push(Array.from(args));
+        return createCompletingNodeTestChild();
+    });
+
+    for (const [cpus, expected, expectedMarker] of [
+        [6, [1, 1, 2, 2], 'node_test_concurrency=1-2'],
+        [7, [1, 2, 2, 2], 'node_test_concurrency=1-2'],
+        [18, [4, 4, 4, 4], 'node_test_concurrency=4']
+    ] as const) {
+        availableCpus = cpus;
+        observedShardArgs = [];
+        observedLogs = [];
+        assert.equal(await testModule.runNodeFoundationTests(), 0);
+        assert.equal(observedShardArgs.length, 4);
+        const innerSlots = observedShardArgs.map((args) => Number(
+            args.find((arg) => arg.startsWith('--test-concurrency='))?.split('=')[1]
+        )).sort((left, right) => left - right);
+        assert.deepEqual(innerSlots, expected);
+        assert.ok(observedLogs.some((line) => line.includes('NODE_FOUNDATION_TEST_SHARD_RUNTIME')
+            && line.includes(expectedMarker)));
+    }
+});
+
+test('runNodeFoundationTests applies a suite shard watchdog that the environment override still wins over', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture(2);
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    const originalShardTimeoutEnv = process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS;
+    context.after(() => {
+        process.argv = originalArgv;
+        if (originalShardTimeoutEnv === undefined) delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS;
+        else process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS = originalShardTimeoutEnv;
+    });
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    let observedShardArgs: string[][] = [];
+    let observedLogs: string[] = [];
+    context.mock.method(console, 'log', (...args: unknown[]) => { observedLogs.push(args.map(String).join(' ')); });
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: readonly string[] = []) => {
+        observedShardArgs.push(Array.from(args));
+        return createCompletingNodeTestChild();
+    });
+    const runtimeLine = () => observedLogs.find((line) => line.includes('NODE_FOUNDATION_TEST_SHARD_RUNTIME')) ?? '';
+
+    for (const [environment, expected] of [[undefined, 'timeout_ms=1800000'], ['0', 'timeout_ms=0']] as const) {
+        if (environment === undefined) delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS;
+        else process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS = environment;
+        process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shard-timeout-ms', '1800000'];
+        observedShardArgs = [];
+        observedLogs = [];
+        assert.equal(await testModule.runNodeFoundationTests(), 0);
+        assert.ok(runtimeLine().includes(expected), runtimeLine());
+        assert.ok(observedShardArgs.every((args) => !args.some((arg) => arg.startsWith('--garda-shard-timeout-ms'))
+            && !args.includes('1800000')), 'the suite option is not forwarded to node --test');
+    }
+});
+
+test('explicit navigator walks keep heartbeats without a default shard deadline, with overrides respected', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    addCompiledTestFile(buildResult, 'tests/node/synthetic/synthetic-navigator-walk.test.js');
+    const originalArgv = process.argv, level = process.env.GARDA_SYNTHETIC_WALK_LEVEL;
+    context.after(() => {
+        process.argv = originalArgv;
+        if (level === undefined) delete process.env.GARDA_SYNTHETIC_WALK_LEVEL;
+        else process.env.GARDA_SYNTHETIC_WALK_LEVEL = level;
+    });
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    context.mock.method(mutableChildProcess, 'spawn', () => createCompletingNodeTestChild());
+    let logs: string[] = [];
+    context.mock.method(console, 'log', (...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+    process.env.GARDA_SYNTHETIC_WALK_LEVEL = 'full';
+    for (const [option, env, expected] of [[[], undefined, 0], [['--garda-shard-timeout-ms', '12345'], undefined, 12345],
+        [['--garda-shard-timeout-ms', '12345'], '67890', 67890]] as const) {
+        if (env === undefined) delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS;
+        else process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS = env;
+        process.argv = ['node', 'test.js', ...option, 'tests/node/synthetic/synthetic-navigator-walk.test.ts'];
+        logs = [];
+        assert.equal(await testModule.runNodeFoundationTests(), 0);
+        assert.ok(logs.some(line => line.includes('SHARD_RUNTIME') && line.includes('timeout_ms=' + expected)
+            && /heartbeat_ms=[1-9]/u.test(line)), logs.join('\n'));
+    }
+});
+
+test('runNodeFoundationTests keeps each worker concurrency positive when CPU availability shrinks', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture(2);
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shards', '4'];
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    let cpuReads = 0;
+    context.mock.method(mutableOs, 'availableParallelism', () => ++cpuReads === 1 ? 6 : 2);
+    const observedLogs: string[] = [];
+    context.mock.method(console, 'log', (...args: unknown[]) => { observedLogs.push(args.map(String).join(' ')); });
+    const observedShardArgs: string[][] = [];
+    let activeShards = 0;
+    let maxActiveShards = 0;
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: readonly string[] = []) => {
+        observedShardArgs.push(Array.from(args));
+        activeShards += 1;
+        maxActiveShards = Math.max(maxActiveShards, activeShards);
+        const child = createCompletingNodeTestChild();
+        child.once('close', () => { activeShards -= 1; });
+        return child;
+    });
+
+    assert.equal(await testModule.runNodeFoundationTests(), 0);
+    assert.equal(observedShardArgs.length, 4);
+    assert.equal(maxActiveShards, 2);
+    assert.ok(observedShardArgs.every((args) => args.includes('--test-concurrency=1')));
+    const comparisonLines = observedLogs.filter((line) => line.includes('NODE_FOUNDATION_TEST_SHARD_COMPARISON'));
+    assert.ok(comparisonLines.length > 0);
+    assert.ok(comparisonLines.every((line) => line.includes('max_worker_processes=2')));
+});
+
+test('runNodeFoundationTests caps default outer workers on a single-core host', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture(2);
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shards', '4'];
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    context.mock.method(mutableOs, 'availableParallelism', () => 1);
+    let activeShards = 0;
+    let maxActiveShards = 0;
+    const observedShardArgs: string[][] = [];
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: readonly string[] = []) => {
+        observedShardArgs.push(Array.from(args));
+        activeShards += 1;
+        maxActiveShards = Math.max(maxActiveShards, activeShards);
+        const child = createCompletingNodeTestChild();
+        child.once('close', () => { activeShards -= 1; });
+        return child;
+    });
+
+    assert.equal(await testModule.runNodeFoundationTests(), 0);
+    assert.equal(observedShardArgs.length, 4);
+    assert.equal(maxActiveShards, 1);
+    assert.ok(observedShardArgs.every((args) => args.includes('--test-concurrency=1')));
 });
 
 test('runNodeFoundationTests limits shard process concurrency from CLI option', async () => {
@@ -260,6 +543,7 @@ test('runNodeFoundationTests limits shard process concurrency from CLI option', 
     const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
+    const originalAvailableParallelism = mutableOs.availableParallelism;
     let activeShards = 0;
     let maxActiveShards = 0;
     let spawnedShardCount = 0;
@@ -277,6 +561,7 @@ test('runNodeFoundationTests limits shard process concurrency from CLI option', 
         delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS;
         mutableBuildModule.buildPublishRuntime = () => buildResult;
         mutableBuildModule.buildNodeFoundation = () => buildResult;
+        mutableOs.availableParallelism = () => 7;
         mutableChildProcess.spawn = ((_: string, args: readonly string[] = []) => {
             spawnedShardCount += 1;
             activeShards += 1;
@@ -302,6 +587,11 @@ test('runNodeFoundationTests limits shard process concurrency from CLI option', 
         assert.equal(spawnedShardCount, 4);
         assert.equal(maxActiveShards, 2);
         assert.ok(observedShardArgs.every((args) => !args.includes('--garda-shard-concurrency')));
+        assert.ok(observedShardArgs.some((args) => args.includes('--test-concurrency=4')));
+        assert.ok(observedShardArgs.some((args) => args.includes('--test-concurrency=3')));
+        assert.ok(observedShardArgs.every((args) => (
+            args.includes('--test-concurrency=4') || args.includes('--test-concurrency=3')
+        )));
     } finally {
         process.argv = originalArgv;
         if (originalShardEnv === undefined) {
@@ -312,6 +602,7 @@ test('runNodeFoundationTests limits shard process concurrency from CLI option', 
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
+        mutableOs.availableParallelism = originalAvailableParallelism;
         cleanup();
     }
 });
@@ -346,7 +637,12 @@ test('runNodeFoundationTests preserves explicit node test concurrency for shards
         assert.equal(observedShardArgs.length, 2);
         assert.ok(observedShardArgs.every((args) => args.includes('--test-concurrency')));
         assert.ok(observedShardArgs.every((args) => args.includes('3')));
-        assert.ok(observedShardArgs.every((args) => !args.includes('--test-concurrency=2')));
+        assert.ok(observedShardArgs.every((args) => (
+            !args.includes(`--test-concurrency=${DEFAULT_SHARDED_NODE_TEST_CONCURRENCY}`)
+        )));
+        assert.ok(observedShardArgs.every((args) => (
+            args.filter((arg) => arg === '--test-concurrency' || arg.startsWith('--test-concurrency=')).length === 1
+        )));
     } finally {
         process.argv = originalArgv;
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
@@ -362,7 +658,10 @@ test('runNodeFoundationTests runs contention-sensitive tests after parallel shar
     const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
+    const originalAvailableParallelism = mutableOs.availableParallelism;
     const serialTestArgs = [
+        'tests/node/core/subprocess.test.js',
+        'tests/node/core/windows-native-environment.test.js',
         'tests/node/cli/commands/gates/review-launch/gates-command-review-launch-prepared-1.test.js',
         'tests/node/cli/commands/gates/review-launch/gates-command-review-launch-prepared-2.test.js',
         'tests/node/cli/commands/gates/review-launch/gates-command-review-launch-prepared-3.test.js',
@@ -370,7 +669,11 @@ test('runNodeFoundationTests runs contention-sensitive tests after parallel shar
         'tests/node/cli/commands/gates/review-launch/gates-command-review-launch-prepared-5.test.js',
         'tests/node/cli/commands/gates/task-mode/gates-workflow-config-policy.test.js',
         'tests/node/cli/commands/profile.test.js',
-        'tests/node/gate-runtime/task-events-locks.test.js'
+        'tests/node/gate-runtime/lifecycle-events.test.js',
+        'tests/node/gate-runtime/task-events-locks.test.js',
+        'tests/node/gate-runtime/task-timeline-performance-acceptance.test.js',
+        'tests/node/gate-runtime/windows-file-identity.test.js',
+        'tests/node/gates/next-step/next-step-review-failure-routing.test.js'
     ].map((relativePath) => toNodeTestFileArg(
         buildResult,
         addCompiledTestFile(buildResult, relativePath)
@@ -380,6 +683,7 @@ test('runNodeFoundationTests runs contention-sensitive tests after parallel shar
     let maxActiveShards = 0;
 
     try {
+        mutableOs.availableParallelism = () => 6;
         process.argv = [
             'node',
             'scripts/node-foundation/test.js',
@@ -419,33 +723,42 @@ test('runNodeFoundationTests runs contention-sensitive tests after parallel shar
         assert.ok(observedShardArgs.slice(0, 2).every((args) => (
             serialTestArgs.every((testArg) => !args.includes(testArg))
         )));
+        assert.ok(observedShardArgs.slice(0, 2).every((args) => args.includes('--test-concurrency=3')));
         assert.deepEqual(
             observedShardArgs.slice(2),
-            serialTestArgs.map((testArg) => [...DEFAULT_SHARDED_NODE_TEST_ARGS, testArg])
+            serialTestArgs.map((testArg) => ['--test', '--test-concurrency=4', testArg])
         );
     } finally {
         process.argv = originalArgv;
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
+        mutableOs.availableParallelism = originalAvailableParallelism;
         cleanup();
     }
 });
 
-test('runNodeFoundationTests isolates completion rollback suite from grouped shard peers', async () => {
+test('runNodeFoundationTests isolates mutation-sensitive suites from grouped shard peers', async () => {
     const { buildResult, cleanup } = createBuildResultFixture();
     const originalArgv = process.argv;
     const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
-    const isolatedTestPath = addCompiledTestFile(
+    const originalAvailableParallelism = mutableOs.availableParallelism;
+    const isolatedTestArgs = [
+        'tests/node/cli/commands/gates/completion/gates-completion-rollback.test.js',
+        'tests/node/cli/commands/gates/review-cycle/gates-review-cycle-restart.test.js',
+        'tests/node/cli/commands/gates/review-reuse/gates-review-reuse-historical-rejections.test.js',
+        'tests/node/cli/commands/gates/review-reuse/gates-review-reuse-upstream.test.js',
+        'tests/node/cli/commands/task-events-human-format.test.js'
+    ].map((relativePath) => toNodeTestFileArg(
         buildResult,
-        'tests/node/cli/commands/gates/completion/gates-completion-rollback.test.js'
-    );
-    const isolatedTestArg = toNodeTestFileArg(buildResult, isolatedTestPath);
+        addCompiledTestFile(buildResult, relativePath)
+    ));
     const observedShardArgs: string[][] = [];
 
     try {
+        mutableOs.availableParallelism = () => 8;
         process.argv = [
             'node',
             'scripts/node-foundation/test.js',
@@ -462,27 +775,36 @@ test('runNodeFoundationTests isolates completion rollback suite from grouped sha
         const exitCode = await testModule.runNodeFoundationTests();
 
         assert.equal(exitCode, 0);
-        assert.equal(observedShardArgs.length, 3);
-        const isolatedShardArgs = observedShardArgs.filter((args) => args.includes(isolatedTestArg));
-        assert.equal(isolatedShardArgs.length, 1);
-        assert.deepEqual(isolatedShardArgs[0], [...DEFAULT_SHARDED_NODE_TEST_ARGS, isolatedTestArg]);
+        assert.equal(observedShardArgs.length, 2 + isolatedTestArgs.length);
+        for (const isolatedTestArg of isolatedTestArgs) {
+            const isolatedShardArgs = observedShardArgs.filter((args) => args.includes(isolatedTestArg));
+            assert.equal(isolatedShardArgs.length, 1);
+            assert.deepEqual(isolatedShardArgs[0], ['--test', '--test-concurrency=2', isolatedTestArg]);
+        }
     } finally {
         process.argv = originalArgv;
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
+        mutableOs.availableParallelism = originalAvailableParallelism;
         cleanup();
     }
 });
 
-test('runNodeFoundationTests keeps known 60s tests inside balanced grouped shards', async () => {
+test('runNodeFoundationTests groups 60s tests and isolates tests at the 4m threshold', async () => {
     const { buildResult, cleanup } = createBuildResultFixture();
     const originalArgv = process.argv;
     const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
+    const originalAvailableParallelism = mutableOs.availableParallelism;
     const originalConsoleLog = console.log;
     const durationFile = path.join(buildResult.repoRoot, 'duration-telemetry.json');
+    const groupedTestPath = addCompiledTestFile(
+        buildResult,
+        'tests/node/repo/dynamic-moderate.test.js'
+    );
+    const groupedTestArg = toNodeTestFileArg(buildResult, groupedTestPath);
     const isolatedTestPath = addCompiledTestFile(
         buildResult,
         'tests/node/repo/dynamic-heavy.test.js'
@@ -502,9 +824,15 @@ test('runNodeFoundationTests keeps known 60s tests inside balanced grouped shard
         schema_version: 1,
         updated_at_utc: new Date(0).toISOString(),
         entries: {
+            'tests/node/repo/dynamic-moderate.test.ts': {
+                file: 'tests/node/repo/dynamic-moderate.test.ts',
+                duration_ms: 60000,
+                samples: 2,
+                updated_at_utc: new Date(0).toISOString()
+            },
             'tests/node/repo/dynamic-heavy.test.ts': {
                 file: 'tests/node/repo/dynamic-heavy.test.ts',
-                duration_ms: 60000,
+                duration_ms: 240000,
                 samples: 2,
                 updated_at_utc: new Date(0).toISOString()
             }
@@ -512,6 +840,7 @@ test('runNodeFoundationTests keeps known 60s tests inside balanced grouped shard
     }, null, 2)}\n`, 'utf8');
 
     try {
+        mutableOs.availableParallelism = () => 8;
         process.argv = [
             'node',
             'scripts/node-foundation/test.js',
@@ -547,28 +876,31 @@ test('runNodeFoundationTests keeps known 60s tests inside balanced grouped shard
         const exitCode = await testModule.runNodeFoundationTests();
 
         assert.equal(exitCode, 0);
-        assert.equal(observedShardArgs.length, 2);
-        assert.equal(maxActiveShards, 2);
-        const groupedShardArgs = observedShardArgs.filter((args) => args.includes(isolatedTestArg));
+        assert.equal(observedShardArgs.length, 3);
+        assert.equal(maxActiveShards, 3);
+        const groupedShardArgs = observedShardArgs.filter((args) => args.includes(groupedTestArg));
         assert.equal(groupedShardArgs.length, 1);
         assert.ok(
             groupedShardArgs[0].length > DEFAULT_SHARDED_NODE_TEST_ARGS.length + 1,
             'known 60s test should retain a grouped shard peer'
         );
+        const isolatedShardArgs = observedShardArgs.filter((args) => args.includes(isolatedTestArg));
+        assert.deepEqual(isolatedShardArgs, [['--test', '--test-concurrency=3', isolatedTestArg]]);
         const comparisonLine = observedLogs.find((line) => line.startsWith('NODE_FOUNDATION_TEST_SHARD_COMPARISON '));
-        assert.match(comparisonLine || '', /current_threshold_ms=300000/);
+        assert.match(comparisonLine || '', /current_threshold_ms=240000/);
         assert.match(comparisonLine || '', /baseline_threshold_ms=60000/);
-        assert.match(comparisonLine || '', /current_isolated_files=0/);
-        assert.match(comparisonLine || '', /baseline_isolated_files=1/);
-        assert.match(comparisonLine || '', /current_scheduled_shards=2/);
-        assert.match(comparisonLine || '', /baseline_scheduled_shards=3/);
-        assert.match(comparisonLine || '', /max_worker_processes=2/);
+        assert.match(comparisonLine || '', /current_isolated_files=1/);
+        assert.match(comparisonLine || '', /baseline_isolated_files=2/);
+        assert.match(comparisonLine || '', /current_scheduled_shards=3/);
+        assert.match(comparisonLine || '', /baseline_scheduled_shards=4/);
+        assert.match(comparisonLine || '', /max_worker_processes=3/);
     } finally {
         process.argv = originalArgv;
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
         console.log = originalConsoleLog;
+        mutableOs.availableParallelism = originalAvailableParallelism;
         cleanup();
     }
 });
@@ -966,7 +1298,8 @@ test('runNodeFoundationTests times out a hung shard and records cleanup diagnost
         if (process.platform === 'win32') {
             assert.equal(hungShardKilled, true);
         } else {
-            assert.deepEqual(observedProcessKill.map((item) => item.pid), [-100, -101]);
+            // Concurrent shard timeouts may fire in either order.
+            assert.deepEqual(observedProcessKill.map((item) => item.pid).sort((left, right) => right - left), [-100, -101]);
             assert.ok(observedProcessKill.every((item) => item.signal === 'SIGKILL'));
         }
         const logDir = path.join(buildResult.repoRoot, 'timeout-shard-logs');
@@ -1186,7 +1519,7 @@ test('runNodeFoundationTests finishes timed out shards when cleanup never emits 
     }
 });
 
-test('runNodeFoundationTests does not time out a shard that keeps producing output', async () => {
+test('runNodeFoundationTests does not time out a shard that keeps producing output', async (context) => {
     const { PassThrough } = require('node:stream') as typeof import('node:stream');
     const { buildResult, cleanup } = createBuildResultFixture();
     const originalArgv = process.argv;
@@ -1196,10 +1529,14 @@ test('runNodeFoundationTests does not time out a shard that keeps producing outp
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
     const originalProcessKill = process.kill;
+    const syntheticOutputStreams: Array<InstanceType<typeof PassThrough>> = [];
+    let syntheticChildrenClosed = 0;
     let childKillCalled = false;
     const observedProcessKill: Array<{ pid: number; signal: string | number | undefined; }> = [];
 
     try {
+        // Exercise inactivity deadlines without depending on wall-clock scheduling under full-suite load.
+        context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
         process.argv = [
             'node',
             'scripts/node-foundation/test.js',
@@ -1220,6 +1557,24 @@ test('runNodeFoundationTests does not time out a shard that keeps producing outp
             const events = new (require('node:events').EventEmitter)() as childProcess.ChildProcess;
             const stdout = new PassThrough();
             const stderr = new PassThrough();
+            syntheticOutputStreams.push(stdout, stderr);
+            // Keep produced bytes buffered across real event-loop turns before delivery.
+            const resumeOutput = stdout.resume.bind(stdout);
+            let outputReleased = false;
+            let releaseScheduled = false;
+            stdout.resume = () => {
+                if (outputReleased) return resumeOutput();
+                if (!releaseScheduled) {
+                    releaseScheduled = true;
+                    let remainingTurns = 20;
+                    const releaseAfterTurns = (): void => {
+                        if (--remainingTurns > 0) setImmediate(releaseAfterTurns);
+                        else { outputReleased = true; resumeOutput(); }
+                    };
+                    setImmediate(releaseAfterTurns);
+                }
+                return stdout;
+            };
             Object.assign(events, {
                 pid: 700 + observedProcessKill.length,
                 stdout,
@@ -1239,15 +1594,31 @@ test('runNodeFoundationTests does not time out a shard that keeps producing outp
             setTimeout(() => {
                 stdout.end('active shard done\n');
                 stderr.end();
+                syntheticChildrenClosed += 1;
                 events.emit('exit', 0);
                 events.emit('close', 0);
             }, 115);
             return events;
         }) as typeof childProcess.spawn;
 
-        const exitCode = await testModule.runNodeFoundationTests();
+        const startedAt = Date.now();
+        let completed = false;
+        const execution = testModule.runNodeFoundationTests();
+        void execution.then(() => { completed = true; }, () => { completed = true; });
+        while (!completed) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            // Real log flushing after child completion must not advance the synthetic lifespan.
+            if (syntheticOutputStreams.length > 0
+                && syntheticChildrenClosed * 2 === syntheticOutputStreams.length) continue;
+            // Real streams must consume produced bytes before logical time advances.
+            if (!childKillCalled && observedProcessKill.length === 0
+                && syntheticOutputStreams.some(stream => stream.readableLength > 0)) continue;
+            context.mock.timers.tick(5);
+        }
+        const exitCode = await execution;
 
         assert.equal(exitCode, 0);
+        assert.ok(Date.now() - startedAt >= 115, 'Active output must outlive the unchanged 80 ms inactivity window.');
         assert.equal(childKillCalled, false);
         assert.deepEqual(observedProcessKill, []);
         const logDir = path.join(buildResult.repoRoot, 'active-output-shard-logs');
@@ -1266,6 +1637,7 @@ test('runNodeFoundationTests does not time out a shard that keeps producing outp
         } else {
             process.env.GARDA_NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS = originalShardHeartbeatEnv;
         }
+        context.mock.timers.reset();
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
@@ -1627,6 +1999,167 @@ test('duration telemetry writer preserves concurrent single-file updates', async
     }
 });
 
+test('duration fallback calibrates size in milliseconds and resists an outlier', () => {
+    const weights = calibrateDurationWeights([
+        { durationMs: 100, fallbackSize: 10 },
+        { durationMs: 200, fallbackSize: 20 },
+        { durationMs: 10_000, fallbackSize: 10 },
+        { durationMs: null, fallbackSize: 30 }
+    ]);
+    assert.equal(weights[3].weight, 300);
+    assert.equal(weights[3].estimatedDurationMs, 300);
+    const uncalibrated = calibrateDurationWeights([{ durationMs: null, fallbackSize: 30 }]);
+    assert.equal(uncalibrated[0].weight, 30);
+    assert.equal(uncalibrated[0].estimatedDurationMs, null);
+});
+
+test('forecast accuracy exposes the audited 6.42x underestimate and includes unknown work', () => {
+    // TASK.md preserves the audited ratio; normalized times retain it without inventing original wall times.
+    const fixture = { formerlyEstimatedMs: 1_000, observedMs: 6_420 };
+    assert.match(formatDurationForecastAccuracy(fixture.formerlyEstimatedMs, fixture.observedMs),
+        /estimated_wall_error_ms=5420 observed_to_estimated_ratio=6\.42$/);
+    const calibrated = calibrateDurationWeights([
+        { durationMs: 1_000, fallbackSize: 100 }, { durationMs: null, fallbackSize: 100 }
+    ]);
+    const estimatedMs = calibrated.reduce((sum, item) => sum + item.estimatedDurationMs!, 0);
+    assert.equal(estimatedMs, 2_000);
+    assert.match(formatDurationForecastAccuracy(estimatedMs, fixture.observedMs), /observed_to_estimated_ratio=3\.21$/);
+    assert.match(formatDurationForecastAccuracy(0, fixture.observedMs), /observed_to_estimated_ratio=unavailable$/);
+});
+
+test('duration reporter options preserve version defaults, custom destinations and Windows file URLs', () => {
+    const reporter = pathToFileURL(path.join(__dirname, 'path with spaces', 'reporter.js')).href;
+    const options = ['--test-reporter', 'tap', '--test-reporter=dot',
+        '--test-reporter-destination=stderr', '--test-reporter-destination', 'custom.txt'];
+    assert.deepEqual(addDurationReporterOptions(options, reporter), [...options,
+        `--test-reporter=${reporter}`, '--test-reporter-destination=stdout']);
+    assert.deepEqual(addDurationReporterOptions(['--test-reporter=tap'], reporter), [
+        '--test-reporter=tap', '--test-reporter-destination=stdout',
+        `--test-reporter=${reporter}`, '--test-reporter-destination=stdout'
+    ]);
+    assert.deepEqual(addDurationReporterOptions(['--test-name-pattern', '--test-reporter=dot'], reporter, 24), [
+        '--test-name-pattern', '--test-reporter=dot', '--test-reporter=spec',
+        '--test-reporter-destination=stdout', `--test-reporter=${reporter}`, '--test-reporter-destination=stdout'
+    ]);
+    const invalid = ['--test-reporter=tap', '--test-reporter=dot'];
+    assert.deepEqual(addDurationReporterOptions(invalid, reporter), invalid);
+    assert.ok(addDurationReporterOptions([], reporter, 22).includes('--test-reporter=tap'));
+    assert.ok(addDurationReporterOptions([], reporter, 24).includes('--test-reporter=spec'));
+});
+
+test('duration captures accept only selected files and discard corrupt or oversized input', (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const selected = path.join(buildResult.buildRoot, buildResult.copiedFiles[0]);
+    const capture = createShardDurationCapture(buildResult.repoRoot, [selected])!;
+    fs.writeFileSync(capture.destination, [
+        { file: selected, durationMs: 100 }, { file: selected, durationMs: 200 },
+        { file: path.join(buildResult.repoRoot, 'unselected.js'), durationMs: 300 },
+        { file: selected, durationMs: -1 }
+    ].map((record) => JSON.stringify(record)).join('\n'));
+    assert.deepEqual(capture.finish(), [{ file: selected, durationMs: 200 }]);
+    assert.equal(fs.existsSync(path.dirname(capture.destination)), false);
+    for (const content of ['{bad-json', 'x'.repeat(4_097)]) {
+        const invalid = createShardDurationCapture(buildResult.repoRoot, [selected])!;
+        fs.writeFileSync(invalid.destination, content);
+        assert.deepEqual(invalid.finish(), []);
+        assert.equal(fs.existsSync(path.dirname(invalid.destination)), false);
+    }
+    assert.equal(createShardDurationCapture(path.join(buildResult.repoRoot, 'missing'), [selected]), null);
+});
+
+test('duration reporter consumes events after optional write failure and omits failed or cumulative summaries', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const previous = process.env[SHARD_DURATION_OUTPUT_ENV];
+    context.after(() => {
+        if (previous === undefined) delete process.env[SHARD_DURATION_OUTPUT_ENV];
+        else process.env[SHARD_DURATION_OUTPUT_ENV] = previous;
+    });
+    const reporter = require('../../../scripts/node-foundation/test-duration-reporter') as
+        typeof import('../../../scripts/node-foundation/test-duration-reporter');
+    const destination = path.join(buildResult.repoRoot, 'records.jsonl');
+    const events = [
+        { type: 'test:summary', data: { file: 'passed.js', duration_ms: 100, success: true } },
+        { type: 'test:summary', data: { file: 'failed.js', duration_ms: 200, success: false } },
+        { type: 'test:summary', data: { duration_ms: 300, success: true } },
+        { type: 'test:summary', data: { file: 'invalid.js', duration_ms: Number.NaN, success: true } }
+    ];
+    let consumed = 0;
+    async function* source() { for (const event of events) { consumed += 1; yield event; } }
+    process.env[SHARD_DURATION_OUTPUT_ENV] = destination;
+    for await (const output of reporter(source())) assert.fail(`Unexpected reporter output ${output}`);
+    assert.deepEqual(fs.readFileSync(destination, 'utf8').trim().split('\n').map((line) => JSON.parse(line)),
+        [{ file: 'passed.js', durationMs: 100 }]);
+    process.env[SHARD_DURATION_OUTPUT_ENV] = buildResult.repoRoot;
+    consumed = 0;
+    for await (const output of reporter(source())) assert.fail(`Unexpected reporter output ${output}`);
+    assert.equal(consumed, events.length);
+});
+
+test('real grouped execution learns both file durations with missing or corrupt telemetry and preserves selection', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    const originalSpawn = mutableChildProcess.spawn;
+    context.mock.method(mutableChildProcess, 'spawn', (command: string, args: readonly string[], options: childProcess.SpawnOptions) => {
+        const environment = { ...options.env };
+        delete environment.NODE_TEST_CONTEXT;
+        return originalSpawn(command, args, { ...options, env: environment });
+    });
+    const lines: string[] = [];
+    context.mock.method(console, 'log', (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+    for (const relativePath of buildResult.copiedFiles) {
+        fs.writeFileSync(path.join(buildResult.buildRoot, relativePath),
+            "require('node:test')('selected file ran', async () => { await new Promise(r => setTimeout(r, 20)); });\n");
+    }
+    const telemetryPath = path.join(buildResult.repoRoot, 'telemetry.json');
+    for (const corrupt of [false, true]) {
+        if (corrupt) fs.writeFileSync(telemetryPath, '{bad-json');
+        process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shards=1',
+            '--garda-duration-file', telemetryPath];
+        assert.equal(await testModule.runNodeFoundationTests(), 0);
+        const telemetry = JSON.parse(fs.readFileSync(telemetryPath, 'utf8')) as {
+            entries: Record<string, { duration_ms: number; samples: number; }>;
+        };
+        assert.deepEqual(Object.keys(telemetry.entries).sort(), buildResult.copiedFiles
+            .map((file) => file.replace(/\.js$/, '.ts')).sort());
+        assert.ok(Object.values(telemetry.entries).every((entry) => entry.duration_ms >= 10 && entry.samples === 1));
+    }
+    assert.ok(lines.some((line) => /files=2$/.test(line)));
+});
+
+test('partial shard forecasts include calibrated unknown work and compare the original forecast with actual time', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    const lines: string[] = [];
+    context.mock.method(console, 'log', (...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+    context.mock.method(mutableChildProcess, 'spawn', () => createCompletingNodeTestChild());
+    const durationFile = path.join(buildResult.repoRoot, 'partial.json');
+    fs.writeFileSync(durationFile, JSON.stringify({ entries: {
+        'tests/node/cli/commands/gates.test.ts': {
+            file: 'tests/node/cli/commands/gates.test.ts', duration_ms: 1_000, samples: 1, updated_at_utc: 'fixture'
+        }
+    } }));
+    process.argv = ['node', 'scripts/node-foundation/test.js', '--garda-shards=2',
+        '--garda-shard-concurrency=1', '--garda-duration-file', durationFile];
+    assert.equal(await testModule.runNodeFoundationTests(), 0);
+    const before = lines.find((line) => line.includes('source=pre_run_telemetry'))!;
+    const observed = lines.find((line) => line.includes('source=observed_run'))!;
+    assert.match(before, /current_estimated_wall_ms=2000 /);
+    assert.match(before, /telemetry_known=1\/2 forecast=partial fallback=calibrated_size/);
+    assert.match(observed, /current_estimated_wall_ms=2000 /);
+    assert.match(observed, /observed_wall_ms=\d+ estimated_wall_error_ms=-?\d+ observed_to_estimated_ratio=/);
+    assert.ok(lines.some((line) => /source=post_run_telemetry/.test(line) && /forecast=complete/.test(line)));
+});
+
 test('runNodeFoundationTests balances partition wrappers by their shared suite fallback weight', async () => {
     const { buildResult, cleanup } = createBuildResultFixture();
     const originalArgv = process.argv;
@@ -1754,6 +2287,43 @@ test('runNodeFoundationTests keeps full-sized requested shards command-line safe
     }
 });
 
+test('runNodeFoundationTests keeps skewed automatic shards within the file ceiling', async (context) => {
+    const { buildResult, cleanup } = createBuildResultFixture(100);
+    context.after(cleanup);
+    const originalArgv = process.argv;
+    context.after(() => { process.argv = originalArgv; });
+    process.argv = ['node', 'scripts/node-foundation/test.js'];
+    const durationFile = path.join(buildResult.repoRoot, 'duration-telemetry.json');
+    const entries = Object.fromEntries(buildResult.copiedFiles.map((relativePath, index) => {
+        const file = relativePath.replace(/\.js$/i, '.ts');
+        return [file, {
+            file,
+            duration_ms: index < 3 ? 239_000 : 1,
+            samples: 1,
+            updated_at_utc: new Date(0).toISOString()
+        }];
+    }));
+    fs.writeFileSync(durationFile, JSON.stringify({
+        schema_version: 1,
+        updated_at_utc: new Date(0).toISOString(),
+        entries
+    }));
+    process.argv.push('--garda-duration-file', durationFile);
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    const observedShardArgs: string[][] = [];
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: readonly string[] = []) => {
+        observedShardArgs.push(Array.from(args));
+        return createCompletingNodeTestChild();
+    });
+
+    assert.equal(await testModule.runNodeFoundationTests(), 0);
+    const shardFileCounts = observedShardArgs.map((args) => args.filter((arg) => !arg.startsWith('--')).length);
+    assert.ok(shardFileCounts.length >= Math.ceil(buildResult.copiedFiles.length / EXPECTED_AUTO_SHARD_MAX_FILES));
+    assert.ok(shardFileCounts.every((count) => count <= EXPECTED_AUTO_SHARD_MAX_FILES));
+    assert.equal(shardFileCounts.reduce((sum, count) => sum + count, 0), buildResult.copiedFiles.length);
+});
+
 test('runNodeFoundationTests auto-shards when repo-relative test args still exceed the Windows limit', async () => {
     const { buildResult, cleanup } = createBuildResultFixture(600);
     const originalArgv = process.argv;
@@ -1761,16 +2331,33 @@ test('runNodeFoundationTests auto-shards when repo-relative test args still exce
     const originalBuildNodeFoundation = mutableBuildModule.buildNodeFoundation;
     const originalBuildPublishRuntime = mutableBuildModule.buildPublishRuntime;
     const originalSpawn = mutableChildProcess.spawn;
+    const originalAvailableParallelism = mutableOs.availableParallelism;
     const observedShardArgs: string[][] = [];
+    let activeShards = 0;
+    let maxActiveShards = 0;
 
     try {
+        mutableOs.availableParallelism = () => 8;
         process.argv = ['node', 'scripts/node-foundation/test.js'];
         delete process.env.GARDA_NODE_FOUNDATION_TEST_SHARDS;
         mutableBuildModule.buildPublishRuntime = () => buildResult;
         mutableBuildModule.buildNodeFoundation = () => buildResult;
         mutableChildProcess.spawn = ((_: string, args: readonly string[] = []) => {
             observedShardArgs.push(Array.from(args));
-            return createCompletingNodeTestChild();
+            activeShards += 1;
+            maxActiveShards = Math.max(maxActiveShards, activeShards);
+            const events = new (require('node:events').EventEmitter)() as childProcess.ChildProcess;
+            const stdout = new PassThrough();
+            const stderr = new PassThrough();
+            Object.assign(events, { stdout, stderr });
+            setTimeout(() => {
+                stdout.end('ok\n');
+                stderr.end();
+                activeShards -= 1;
+                events.emit('exit', 0);
+                events.emit('close', 0);
+            }, 10);
+            return events;
         }) as typeof childProcess.spawn;
 
         const exitCode = await testModule.runNodeFoundationTests();
@@ -1780,7 +2367,14 @@ test('runNodeFoundationTests auto-shards when repo-relative test args still exce
             observedShardArgs.length > 2,
             `Expected oversized repo-relative argv to auto-shard, got ${observedShardArgs.length} shard(s).`
         );
+        assert.equal(maxActiveShards, 4);
         assert.ok(observedShardArgs.every((args) => args[0] === '--test'));
+        assert.ok(
+            observedShardArgs.every((args) => (
+                args.filter((arg) => !arg.startsWith('--')).length <= EXPECTED_AUTO_SHARD_MAX_FILES
+            )),
+            `Expected automatic shards to contain at most ${EXPECTED_AUTO_SHARD_MAX_FILES} files.`
+        );
         assert.ok(
             observedShardArgs.every((args) => (
                 [process.execPath, ...args].reduce((total, arg) => total + arg.length + 3, 0)
@@ -1798,6 +2392,7 @@ test('runNodeFoundationTests auto-shards when repo-relative test args still exce
         mutableBuildModule.buildNodeFoundation = originalBuildNodeFoundation;
         mutableBuildModule.buildPublishRuntime = originalBuildPublishRuntime;
         mutableChildProcess.spawn = originalSpawn;
+        mutableOs.availableParallelism = originalAvailableParallelism;
         cleanup();
     }
 });

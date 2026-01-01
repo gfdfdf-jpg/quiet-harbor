@@ -1,9 +1,12 @@
-import { describe, it } from 'node:test';
+import { beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { assertDisposableCachePath, assertIsolatedTestHome } from '../isolate-compile-cache';
 
 import { buildUpdateLifecycleRunner } from '../../../src/cli/commands/shared-command-utils';
 import { writeProtectedControlPlaneManifest } from '../../../src/gates/shared/helpers';
@@ -12,19 +15,82 @@ import {
     runCheckUpdate
 } from '../../../src/lifecycle/check-update';
 import { runUpdate } from '../../../src/lifecycle/update';
+import * as compileCachePath from '../../../src/bin/garda/node-compile-cache-path';
+import * as compileCacheMaintenance from '../../../src/lifecycle/runtime-policy/node-compile-cache-maintenance';
+import { pruneNodeCompileCache } from '../../../src/lifecycle/runtime-policy/node-compile-cache-maintenance';
+import { getUpdateRollbackItems } from '../../../src/lifecycle/update/update';
+import { PUBLIC_BUNDLE_ASSETS, RETIRED_PUBLIC_BUNDLE_ASSETS } from '../../../src/core/public-bundle-assets';
 import { verifySyncedItemsRestoredFromBackup } from '../../../src/lifecycle/check-update/check-update-bundle-sync';
 import { runDoctor } from '../../../src/validators/doctor';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../cli/commands/gate-test-repo-bootstrap';
 import {
     BUNDLE_SYNC_ITEMS,
     removePathRecursive,
     getUpdateSentinelPath,
+    getLifecycleOperationLockPath,
     readSyncBackupMetadata,
     readUpdateSentinel,
     withLifecycleOperationLockAsync
 } from '../../../src/lifecycle/common';
-const FIRST_NPM_RELEASE_PACKAGE_SPEC = process.env.GARDA_FIRST_NPM_RELEASE_PACKAGE_SPEC || 'garda-agent-orchestrator@1.0.0';
-const NEXT_RELEASE_TEST_VERSION = process.env.GARDA_NEXT_RELEASE_TEST_VERSION || '1.0.1';
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
+const FIRST_NPM_RELEASE_PACKAGE_SPEC = 'garda-agent-orchestrator@1.0.0';
+const FIRST_NPM_RELEASE_FILENAME = 'garda-agent-orchestrator-1.0.0.tgz';
+const NEXT_RELEASE_TEST_VERSION = '1.0.1';
+const NPM_NETWORK_TESTS_ENABLED = process.env.GARDA_NPM_NETWORK_TESTS === '1';
+
+function assertOriginalBundleSnapshot(projectRoot: string, bundleRoot: string): void {
+    const snapshotsRoot = path.join(bundleRoot, 'runtime', 'update-rollbacks');
+    const snapshots = fs.readdirSync(snapshotsRoot).filter((entry) => entry.startsWith('update-'));
+    assert.equal(snapshots.length, 1);
+    assert.equal(fs.readFileSync(path.join(snapshotsRoot, snapshots[0], 'garda-agent-orchestrator', 'VERSION'), 'utf8').trim(), '0.0.1');
+    assert.equal(fs.existsSync(getLifecycleOperationLockPath(projectRoot)), false);
+}
+
+function isNpmFixtureEnvironmentKey(key: string): boolean {
+    return key.toUpperCase().startsWith('NPM_CONFIG_') || ['NPM_TOKEN', 'NODE_AUTH_TOKEN'].includes(key.toUpperCase());
+}
+
+beforeEach(async (context) => {
+    // Flush completed test results before the next synchronous fixture workload.
+    await yieldToEventLoop();
+    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-offline-npm-'));
+    const inherited = Object.entries(process.env).filter(([key]) => isNpmFixtureEnvironmentKey(key));
+    const clear = () => {
+        for (const key of Object.keys(process.env).filter(isNpmFixtureEnvironmentKey)) delete process.env[key];
+    };
+    (context as TestContext).after(() => {
+        clear();
+        for (const [key, value] of inherited) process.env[key] = value;
+        fs.rmSync(fixtureRoot, { recursive: true, force: true });
+    });
+    clear();
+    const userConfig = path.join(fixtureRoot, 'user.npmrc');
+    const globalConfig = path.join(fixtureRoot, 'global.npmrc');
+    fs.writeFileSync(userConfig, '', 'utf8');
+    fs.writeFileSync(globalConfig, '', 'utf8');
+    Object.assign(process.env, {
+        npm_config_userconfig: userConfig,
+        npm_config_globalconfig: globalConfig,
+        npm_config_cache: path.join(fixtureRoot, 'cache'),
+        npm_config_offline: String(!NPM_NETWORK_TESTS_ENABLED),
+        npm_config_registry: NPM_NETWORK_TESTS_ENABLED ? 'https://registry.npmjs.org' : 'http://127.0.0.1:9',
+        npm_config_ignore_scripts: 'true',
+        npm_config_audit: 'false',
+        npm_config_fund: 'false'
+    });
+});
+
+function getLockedLegacyPackageSpec(repoRoot: string, candidatePath?: string): string {
+    const fixtureRoot = path.join(repoRoot, 'tests', 'fixtures', 'npm');
+    const lock = JSON.parse(fs.readFileSync(path.join(fixtureRoot, 'garda-agent-orchestrator-1.0.0.lock.json'), 'utf8'));
+    assert.equal(lock.name, 'garda-agent-orchestrator');
+    assert.equal(lock.version, '1.0.0');
+    assert.equal(lock.filename, FIRST_NPM_RELEASE_FILENAME);
+    assert.match(lock.integrity, /^sha512-[A-Za-z0-9+/]{86}==$/u);
+    const tarballPath = candidatePath ?? path.join(fixtureRoot, FIRST_NPM_RELEASE_FILENAME);
+    const actualIntegrity = `sha512-${createHash('sha512').update(fs.readFileSync(tarballPath)).digest('base64')}`;
+    assert.equal(actualIntegrity, lock.integrity, 'Locked legacy release tarball integrity mismatch');
+    return tarballPath;
+}
 
 function findRepoRoot() {
     let dir = __dirname;
@@ -61,6 +127,7 @@ function seedBundleSyncSurface(sourceRoot: string, bundleRoot: string) {
 }
 
 function seedWorkflowConfigCompileGateCommand(bundleRoot: string, command: string = TEST_COMPILE_GATE_COMMAND) {
+    writeTestCompileFixture(path.dirname(bundleRoot));
     const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify({
@@ -105,7 +172,8 @@ function quoteWindowsArgument(argument: string): string {
 function spawnNpm(args: string[], cwd: string) {
     if (process.platform === 'win32') {
         const commandLine = ['npm.cmd', ...args].map(quoteWindowsArgument).join(' ');
-        return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
+        return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${commandLine}"`], {
+            windowsVerbatimArguments: true,
             cwd,
             encoding: 'utf8',
             timeout: 120_000,
@@ -404,6 +472,169 @@ function seedActiveReviewIndexLock(bundleRoot: string) {
 
 describe('runCheckUpdate', () => {
     const repoRoot = findRepoRoot();
+    it('uses an isolated home in this process and its children', () => {
+        assertIsolatedTestHome();
+        assert.throws(() => assertDisposableCachePath(path.join(os.userInfo().homedir, '.cache', 'garda', 'node-compile')),
+            /real compile cache/);
+        const child = spawnSync(process.execPath, ['-e', "process.stdout.write(require('node:os').homedir())"], {
+            encoding: 'utf8', windowsHide: true
+        });
+        assert.equal(child.status, 0, child.stderr);
+        assert.equal(path.resolve(child.stdout), path.resolve(os.homedir()));
+        assertDisposableCachePath(path.join(child.stdout, '.cache', 'garda', 'node-compile'));
+    });
+
+    it('fails a test run when a real cache access is attempted and caught', () => {
+        const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-cache-guard-probe-'));
+        try {
+            const probe = path.join(fixtureRoot, 'guard.test.cjs');
+            fs.writeFileSync(probe, [
+                `require(${JSON.stringify(require.resolve('../isolate-compile-cache'))});`,
+                "require('node:test')('attempted access', () => {",
+                "  const root = require('node:path').join(require('node:os').userInfo().homedir, '.cache', 'garda', 'node-compile');",
+                "  try { require('node:fs').lstatSync(root); } catch { /* maintenance also catches access errors */ }",
+                '});'
+            ].join('\n'));
+            const env = { ...process.env };
+            delete env.NODE_TEST_CONTEXT;
+            const child = spawnSync(process.execPath, ['--test', probe], { encoding: 'utf8', windowsHide: true, env });
+            assert.notEqual(child.status, 0, `guard must fail the child test even when the access error is caught:\n${child.stdout}\n${child.stderr}`);
+            assert.match(`${child.stdout}\n${child.stderr}`, /test attempted to access the real compile cache/);
+        } finally {
+            fs.rmSync(fixtureRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('prunes the compile cache only after successful bundle replacement, bypassing the weekly marker', async (context) => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const cacheRoot = path.join(projectRoot, 'compile-cache');
+            const activeDirectory = path.join(cacheRoot, 'v24-active');
+            fs.mkdirSync(activeDirectory, { recursive: true });
+            context.mock.method(compileCachePath, 'resolveNodeCompileCacheRoot', () => cacheRoot);
+            pruneNodeCompileCache({ cacheRoot });
+            fs.mkdirSync(activeDirectory);
+            const originalPrune = compileCacheMaintenance.pruneNodeCompileCache;
+            const prune = context.mock.method(compileCacheMaintenance, 'pruneNodeCompileCache', (options: compileCacheMaintenance.CompileCachePruneOptions) => {
+                assert.deepEqual(options, { ignoreThrottle: true, budgetMs: 30_000 });
+                return originalPrune(options);
+            });
+            const stale = path.join(cacheRoot, 'v22-old');
+            fs.mkdirSync(stale);
+            fs.writeFileSync(path.join(stale, 'entry'), 'old');
+            let deferredVersionChecked = false;
+            const result = await runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: sourceRoot,
+                noPrompt: true, apply: true, trustOverride: true,
+                _testHooks: { afterDeferredVersionSync: () => {
+                    deferredVersionChecked = true;
+                    assert.ok(fs.existsSync(stale), 'pruning must wait until the bundle transaction succeeds');
+                } }
+            });
+            assert.equal(result.checkUpdateResult, 'UPDATED');
+            assert.equal(result.updateApplied, true);
+            assert.ok(deferredVersionChecked);
+            assert.equal(prune.mock.callCount(), 1);
+            assert.equal(fs.existsSync(stale), false);
+            assert.equal(fs.existsSync(activeDirectory), false);
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('reports compile cache errors without changing update success even if warning output fails', async (context) => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const cacheRoot = path.join(projectRoot, 'invalid-cache');
+            fs.writeFileSync(cacheRoot, 'file');
+            context.mock.method(compileCachePath, 'resolveNodeCompileCacheRoot', () => cacheRoot);
+            const warnings: string[] = [];
+            context.mock.method(console, 'warn', (message: string) => {
+                warnings.push(message);
+                throw new Error('closed stderr');
+            });
+            const result = await runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: sourceRoot,
+                noPrompt: true, apply: true, trustOverride: true
+            });
+            assert.equal(result.checkUpdateResult, 'UPDATED');
+            assert.equal(result.updateApplied, true);
+            assert.equal(warnings.length, 1);
+            assert.match(warnings[0], /^Compile cache maintenance:/);
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('keeps busy build rename failures in maintenance results without warning on update', async (context) => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const cacheRoot = path.join(projectRoot, 'compile-cache');
+            for (const code of ['EPERM', 'EBUSY', 'EACCES']) fs.mkdirSync(path.join(cacheRoot, code), { recursive: true });
+            context.mock.method(compileCachePath, 'resolveNodeCompileCacheRoot', () => cacheRoot);
+            const nativeFs = require('node:fs') as typeof fs;
+            const originalRename = nativeFs.renameSync;
+            context.mock.method(nativeFs, 'renameSync', (source: fs.PathLike, destination: fs.PathLike) => {
+                if (path.dirname(String(source)) === cacheRoot) {
+                    const code = path.basename(String(source));
+                    throw Object.assign(new Error(`${code} build is busy`), { code });
+                }
+                return originalRename(source, destination);
+            });
+            const warnings: string[] = [];
+            context.mock.method(console, 'warn', (message: string) => { warnings.push(message); });
+            const originalPrune = compileCacheMaintenance.pruneNodeCompileCache;
+            const prune = context.mock.method(compileCacheMaintenance, 'pruneNodeCompileCache', originalPrune);
+            const result = await runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: sourceRoot,
+                noPrompt: true, apply: true, trustOverride: true
+            });
+            assert.equal(result.updateApplied, true);
+            const maintenance = prune.mock.calls[0].result as compileCacheMaintenance.CompileCachePruneResult;
+            assert.equal(maintenance.error_count, 3);
+            assert.equal(maintenance.errors.length, 3);
+            assert.deepEqual(maintenance.warning_errors, []);
+            assert.deepEqual(warnings, []);
+            for (const code of ['EPERM', 'EBUSY', 'EACCES']) assert.ok(fs.existsSync(path.join(cacheRoot, code)));
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('does not prune on a dry run or a failure after deferred VERSION replacement', async (context) => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const cacheRoot = path.join(projectRoot, 'compile-cache');
+            const activeDirectory = path.join(cacheRoot, 'v24-active');
+            const stale = path.join(cacheRoot, 'v22-old');
+            fs.mkdirSync(activeDirectory, { recursive: true });
+            fs.mkdirSync(stale);
+            context.mock.method(compileCachePath, 'resolveNodeCompileCacheRoot', () => cacheRoot);
+            const options = {
+                targetRoot: projectRoot, bundleRoot, sourcePath: sourceRoot,
+                noPrompt: true, apply: true, trustOverride: true
+            };
+            const preview = await runCheckUpdate({ ...options, dryRun: true });
+            assert.equal(preview.updateApplied, false);
+            assert.ok(fs.existsSync(stale));
+            await assert.rejects(runCheckUpdate({
+                ...options, _testHooks: { afterDeferredVersionSync: () => { throw new Error('post-version failure'); } }
+            }), /post-version failure/);
+            assert.ok(fs.existsSync(stale));
+            assert.equal(fs.readdirSync(cacheRoot).some(name => name.startsWith('.garda-prune-')), false);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '0.0.1');
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
     it('detects UP_TO_DATE when versions match', async () => {
         const { currentVersion, sourceRoot, projectRoot, bundleRoot } = setupUpToDateSourceWorkspace(repoRoot);
         try {
@@ -574,6 +805,7 @@ describe('runCheckUpdate', () => {
             assert.equal(result.checkUpdateResult, 'UPDATED');
             assert.equal(result.updateApplied, true);
             assert.notEqual(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '0.0.1');
+            assertOriginalBundleSnapshot(projectRoot, bundleRoot);
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -604,15 +836,46 @@ describe('runCheckUpdate', () => {
             assert.equal(result.checkUpdateResult, 'UPDATED');
             assert.equal(result.updateApplied, true);
             assert.notEqual(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '0.0.1');
+            assertOriginalBundleSnapshot(projectRoot, bundleRoot);
         } finally {
             removePathRecursive(projectRoot);
         }
     });
 
-    it('updates a workspace seeded from the published 1.0.0 npm release through the npm-backed legacy caller path', async () => {
+    it('rejects a damaged locked release tarball before package acquisition', (context) => {
+        const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-damaged-release-'));
+        context.after(() => fs.rmSync(fixtureRoot, { recursive: true, force: true }));
+        const damagedPath = path.join(fixtureRoot, FIRST_NPM_RELEASE_FILENAME);
+        const bytes = fs.readFileSync(getLockedLegacyPackageSpec(repoRoot));
+        bytes[0] ^= 1;
+        fs.writeFileSync(damagedPath, bytes);
+        assert.throws(() => getLockedLegacyPackageSpec(repoRoot, damagedPath), /tarball integrity mismatch/u);
+    });
+
+    it('covers network-enabled npm acquisition from the pinned published release', { skip: !NPM_NETWORK_TESTS_ENABLED }, async () => {
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const result = await runCheckUpdate({
+                targetRoot: projectRoot,
+                bundleRoot,
+                packageSpec: FIRST_NPM_RELEASE_PACKAGE_SPEC,
+                noPrompt: true,
+                dryRun: true,
+                trustOverride: true
+            });
+            assert.equal(result.sourceType, 'npm');
+            assert.equal(result.latestVersion, '1.0.0');
+            assert.equal(result.updateAvailable, true);
+            assert.equal(result.updateApplied, false);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('updates from the locked local 1.0.0 tarball through the npm-backed legacy caller path without registry access', async () => {
         const candidateTarball = createCandidateTarball(repoRoot);
         try {
-            const { projectRoot, bundleRoot } = setupPublishedReleaseSeededCheckUpdateWorkspace(FIRST_NPM_RELEASE_PACKAGE_SPEC);
+            const { projectRoot, bundleRoot } = setupPublishedReleaseSeededCheckUpdateWorkspace(getLockedLegacyPackageSpec(repoRoot));
             try {
                 const legacyUpdateSourceBefore = fs.readFileSync(path.join(bundleRoot, 'src', 'lifecycle', 'update.ts'), 'utf8');
                 assert.doesNotMatch(legacyUpdateSourceBefore, /hasLegacyOuterUpdateLock/);
@@ -943,6 +1206,68 @@ describe('runCheckUpdate', () => {
         }
     });
 
+    it('syncs public assets and restores their pre-update state when lifecycle fails', async () => {
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const existingDoc = path.join(bundleRoot, 'docs', 'architecture.md');
+            const newDoc = path.join(bundleRoot, 'docs', 'sbom.md');
+            fs.mkdirSync(path.dirname(existingDoc), { recursive: true });
+            fs.writeFileSync(existingDoc, 'previous architecture\n');
+            fs.rmSync(newDoc, { force: true });
+            const rollbackItems = getUpdateRollbackItems(projectRoot, path.join(bundleRoot, 'init-answers.json'));
+            for (const item of PUBLIC_BUNDLE_ASSETS) {
+                assert.ok(rollbackItems.includes(`garda-agent-orchestrator/${item}`));
+            }
+            await assert.rejects(runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: repoRoot,
+                noPrompt: true, apply: true, trustOverride: true,
+                updateRunner: () => {
+                    for (const item of PUBLIC_BUNDLE_ASSETS) {
+                        assert.deepEqual(fs.readFileSync(path.join(bundleRoot, item)), fs.readFileSync(path.join(repoRoot, item)));
+                    }
+                    throw new Error('Simulated public-assets lifecycle failure');
+                }
+            }), /sync rollback completed.*Simulated public-assets lifecycle failure/);
+            assert.equal(fs.readFileSync(existingDoc, 'utf8'), 'previous architecture\n');
+            assert.equal(fs.existsSync(newDoc), false);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '0.0.1');
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('removes retired maintainer guides on update and restores them on rollback', async () => {
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const retired = path.join(bundleRoot, 'docs', 'manual-ci.md');
+            fs.mkdirSync(path.dirname(retired), { recursive: true });
+            fs.writeFileSync(retired, 'previous maintainer guide\n');
+            const rollbackItems = getUpdateRollbackItems(projectRoot, path.join(bundleRoot, 'init-answers.json'));
+            for (const item of RETIRED_PUBLIC_BUNDLE_ASSETS) {
+                assert.ok(rollbackItems.includes(`garda-agent-orchestrator/${item}`), item);
+            }
+            await assert.rejects(runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: repoRoot,
+                noPrompt: true, apply: true, trustOverride: true,
+                updateRunner: () => {
+                    assert.equal(fs.existsSync(retired), false, 'sync must remove the retired guide');
+                    throw new Error('Simulated retired-asset lifecycle failure');
+                }
+            }), /sync rollback completed.*Simulated retired-asset lifecycle failure/);
+            assert.equal(fs.readFileSync(retired, 'utf8'), 'previous maintainer guide\n');
+
+            const result = await runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: repoRoot,
+                noPrompt: true, apply: true, trustOverride: true, updateRunner: () => {}
+            });
+            assert.equal(result.updateApplied, true);
+            assert.equal(fs.existsSync(retired), false);
+            assert.ok(result.syncedItems.includes('docs/manual-ci.md'));
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
     it('throws when deployed bundle not found', async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-checkupdate-no-bundle-'));
         const fakeBundleRoot = path.join(tmpDir, 'other');
@@ -1061,6 +1386,83 @@ describe('runCheckUpdate', () => {
             const liveVersion = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live', 'version.json'), 'utf8'));
             assert.equal(result.checkUpdateResult, 'UPDATED');
             assert.equal(liveVersion.Version, finalVersion);
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a hard-linked live version payload before creating sync backups', async () => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const outside = path.join(projectRoot, 'outside-version.json');
+            const content = JSON.stringify({ Version: '0.0.1' });
+            fs.writeFileSync(outside, content);
+            fs.linkSync(outside, path.join(bundleRoot, 'live', 'version.json'));
+
+            await assert.rejects(runCheckUpdate({
+                targetRoot: projectRoot,
+                bundleRoot,
+                sourcePath: sourceRoot,
+                noPrompt: true,
+                apply: true,
+                trustOverride: true,
+                updateRunner: () => {}
+            }), /hard-linked/);
+            assert.equal(fs.readFileSync(outside, 'utf8'), content);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'runtime', 'bundle-backups')), false);
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('fails when lifecycle introduces a hard-linked live version payload after preflight', async () => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const outside = path.join(projectRoot, 'outside-version.json');
+            const content = JSON.stringify({ Version: 'outside' });
+            fs.writeFileSync(outside, content);
+
+            await assert.rejects(runCheckUpdate({
+                targetRoot: projectRoot,
+                bundleRoot,
+                sourcePath: sourceRoot,
+                noPrompt: true,
+                apply: true,
+                trustOverride: true,
+                updateRunner: () => {
+                    fs.linkSync(outside, path.join(bundleRoot, 'live', 'version.json'));
+                }
+            }), /hard-linked/);
+            assert.equal(fs.readFileSync(outside, 'utf8'), content);
+        } finally {
+            removePathRecursive(sourceRoot);
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a hard-linked later source item before backup or earlier sync', async () => {
+        const sourceRoot = createMinimalSourcePathFixture(repoRoot);
+        const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
+        try {
+            const outside = path.join(projectRoot, 'outside-readme.md');
+            fs.writeFileSync(outside, '# Outside\n');
+            fs.linkSync(outside, path.join(sourceRoot, 'README.md'));
+
+            await assert.rejects(runCheckUpdate({
+                targetRoot: projectRoot,
+                bundleRoot,
+                sourcePath: sourceRoot,
+                noPrompt: true,
+                apply: true,
+                trustOverride: true,
+                updateRunner: () => {}
+            }), /hard-linked/);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'package.json')), false);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'runtime', 'bundle-backups')), false);
         } finally {
             removePathRecursive(sourceRoot);
             removePathRecursive(projectRoot);
@@ -1608,13 +2010,14 @@ describe('runCheckUpdate', () => {
         }
     });
 
-    it('restores previous VERSION when deferred VERSION copy fails', async () => {
+    it('restores previous VERSION when deferred VERSION copy fails', async (context) => {
         const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
         try {
             // Create a source directory that has a VERSION whose copy will fail.
             // We achieve this by making the source VERSION path point at a directory
             // (fs.copyFileSync throws EISDIR when the source is a directory).
             const fakeSourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-t092-src-'));
+            context.after(() => removePathRecursive(fakeSourceRoot));
             // Seed the fake source with a minimal VERSION that is a *directory*,
             // which will make fs.copyFileSync throw during the deferred copy.
             const fakeVersionPath = path.join(fakeSourceRoot, 'VERSION');
@@ -1729,8 +2132,9 @@ describe('runCheckUpdate', () => {
         }
     });
 
-    it('restores previous VERSION for VERSION-only sources when a later apply step fails', async () => {
+    it('restores previous VERSION for VERSION-only sources when a later apply step fails', async (context) => {
         const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-version-only-source-'));
+        context.after(() => removePathRecursive(sourceRoot));
         const { projectRoot, bundleRoot } = setupCheckUpdateWorkspace(repoRoot, '0.0.1');
         try {
             fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '9.9.9\n', 'utf8');
@@ -1758,7 +2162,6 @@ describe('runCheckUpdate', () => {
                 'VERSION-only apply failures must restore the previous VERSION'
             );
         } finally {
-            removePathRecursive(sourceRoot);
             removePathRecursive(projectRoot);
         }
     });

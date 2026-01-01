@@ -2,8 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    resolveNextStepFullSuiteValidationRoute
+    resolveNextStepFullSuiteValidationRoute,
+    buildTaskTestSelectionCommand,
+    resolveTestSelectionRoute,
+    resolveOutOfScopeFullSuiteRoute
 } from '../../../../src/gates/next-step/next-step-full-suite-routing';
+import { resolvePostReviewCloseoutRoute } from '../../../../src/gates/next-step/next-step-closeout-routing';
 
 const BASE_OPTIONS = Object.freeze({
     enabled: true,
@@ -18,6 +22,8 @@ const BASE_OPTIONS = Object.freeze({
     transientRetryEvidenceReason: null,
     configPath: 'garda-agent-orchestrator/live/config/workflow-config.json',
     commandText: 'npm test',
+    testSelectionCommand: buildTaskTestSelectionCommand('node bin/garda.js', 'T-123', ['tests/current.test.ts'], false),
+    testSelectionRequiresConfirmation: false,
     timeoutForecastLine: 'Recommended full-suite command timeout: 240s.',
     command: 'node bin/garda.js gate full-suite-validation --task-id "T-123" --preflight-path "runtime/reviews/T-123-preflight.json" --repo-root "."',
     runMarkerRecoveryCommand: 'node bin/garda.js gate full-suite-run-marker-recovery --task-id "T-123" --preflight-path "runtime/reviews/T-123-preflight.json" --repo-root "."',
@@ -28,6 +34,32 @@ const BASE_OPTIONS = Object.freeze({
 });
 
 describe('next-step full-suite route helper', () => {
+    it('revalidates the original command after authenticated repair restore without rematerializing terminal children', () => {
+        const failure = { refs: ['ModuleBoundaryTest'], repairCommand: BASE_OPTIONS.timeoutRepairTaskCommand,
+            widenScopeCommand: 'garda gate enter-task-mode', restoredRepairValidationCommand: BASE_OPTIONS.command };
+        for (const placement of ['after_compile_before_reviews', 'before_test_review'] as const) {
+            const route = resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, placement,
+                gateStatus: 'FAIL', outOfScopeFailure: failure });
+            assert.equal(route?.nextGate, 'full-suite-validation');
+            assert.equal(route?.commands[0].command, BASE_OPTIONS.command);
+            assert.match(route?.reason || '', /AUDIT_AND_BLOCK still blocks DONE until passing validation/u);
+        }
+        assert.equal(resolveOutOfScopeFullSuiteRoute(failure)?.nextGate, 'full-suite-validation',
+            'The before-completion closeout uses the same restored-repair route');
+    });
+    it('routes a blocking out-of-scope failure to repair even when retries are available', () => {
+        for (const placement of ['after_compile_before_reviews', 'before_test_review'] as const) {
+            const route = resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, placement,
+                gateStatus: 'FAIL', timedOutRetryAvailable: true, transientRetryEvidenceAvailable: true,
+                outOfScopeFailure: { refs: ['com.onlinestore.architecture.ModuleBoundaryTest'],
+                    repairCommand: BASE_OPTIONS.timeoutRepairTaskCommand,
+                    widenScopeCommand: 'garda gate enter-task-mode --upgrade-existing-task-mode --operator-confirmed yes' } });
+            assert.equal(route?.nextGate, 'materialize-full-suite-repair-task');
+            assert.equal(route?.commands[0].command, BASE_OPTIONS.timeoutRepairTaskCommand);
+            assert.match(route?.reason || '', /ModuleBoundaryTest.*entire failed run.*grouped follow-up/su);
+            assert.match(route?.reason || '', /gate enter-task-mode/u);
+        }
+    });
     it('routes after-compile placement before any reviewer launch', () => {
         const route = resolveNextStepFullSuiteValidationRoute({
             ...BASE_OPTIONS,
@@ -39,6 +71,19 @@ describe('next-step full-suite route helper', () => {
         assert.equal(route?.title, 'Run full-suite validation after compile before reviews.');
         assert.match(route?.reason || '', /after compile-gate and before launching independent reviewers/);
         assert.equal(route?.commands[0]?.command, BASE_OPTIONS.command);
+    });
+    it('offers selecting only the task tests when the recorded selection is the project-wide command', () => {
+        const reselect = 'garda workflow set --full-suite-command "<command that runs only this task\'s tests and required regressions>" --task-id "T-1"';
+        for (const [placement, nextReviewType] of [['after_compile_before_reviews', 'code'], ['before_test_review', 'test']] as const) {
+            const route = resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, placement, nextReviewType,
+                testSelectionReselectCommand: reselect });
+            assert.equal(route?.nextGate, 'full-suite-validation');
+            assert.equal(route?.commands[0]?.command, BASE_OPTIONS.command);
+            assert.equal(route?.commands[1]?.command, reselect);
+            assert.match(route?.reason || '', /current task selection is the configured project-wide command/u);
+        }
+        const plain = resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, placement: 'after_compile_before_reviews', nextReviewType: 'code' });
+        assert.equal(plain?.commands.length, 1);
     });
 
     it('routes before-test placement only when test is the next review lane', () => {
@@ -119,7 +164,7 @@ describe('next-step full-suite route helper', () => {
         assert.match(route?.title || '', /Analyze repeated full-suite blocker/);
         assert.match(route?.reason || '', /same blocker fingerprint must not create another automatic nested repair child/);
         assert.match(route?.reason || '', /TRUE_DECOMPOSITION_OR_EXPLICIT_RECOVERY_DECISION/);
-        assert.match(route?.reason || '', /at least two meaningful independently scoped repair child tasks/);
+        assert.match(route?.reason || '', /declare one meaningful linked repair task with independent Repair scope paths/);
         assert.equal(route?.commands[0]?.command, BASE_OPTIONS.timeoutRepairTaskCommand);
     });
 
@@ -390,5 +435,77 @@ describe('next-step full-suite route helper', () => {
         assert.match(route?.reason || '', /do not replace mandatory full-suite evidence/);
         assert.match(route?.reason || '', /full-suite-retry-evidence\.json/);
         assert.equal(route?.commands[0]?.command, BASE_OPTIONS.command);
+    });
+});
+
+
+describe('test selection at the test boundary', () => {
+    it('routes an excluded current test to selection before executing the test gate', () => {
+        const route = resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS,
+            testSelectionViolations: ['Configured selector excludes tests/current.test.ts'] });
+        assert.equal(route?.nextGate, 'task-test-selection');
+        assert.match(route?.reason || '', /selection applies to this task only/);
+        assert.equal(route?.commands.length, 1);
+        assert.match(route!.commands[0].command, /workflow set .*--task-id "T-123"/u);
+        assert.match(route!.commands[0].command, /--focused-required-test-path "tests\/current\.test\.ts"/u);
+        assert.match(route!.commands[0].command, /--target-root "\."/u);
+        assert.match(route!.reason, /do not manually change the project-wide test command/iu);
+        assert.match(route!.reason, /selection is bound to this task/iu);
+        assert.equal(resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, nextReviewType: 'code',
+            testSelectionViolations: ['excluded'] }), null);
+    });
+
+    it('quotes every excluded target and requests confirmation only when policy requires it', () => {
+        const command = buildTaskTestSelectionCommand('node bin/garda.js', 'T-123',
+            ['tests/one test.js', 'tests/two.test.js'], true);
+        assert.match(command, /--focused-required-test-path "tests\/one test\.js" --focused-required-test-path "tests\/two\.test\.js"/u);
+        assert.match(command, /--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of operator approval>"/u);
+        assert.match(command, /--full-suite-command "<command that runs only this task's tests and required regressions>"/u);
+        assert.doesNotMatch(BASE_OPTIONS.testSelectionCommand, /--operator-confirmed/u);
+    });
+
+    it('shows the project command only as a reference and accepts unattributed broad failure routing', () => {
+        const projectCommand = 'mvn -pl application -am verify';
+        const selection = resolveTestSelectionRoute({ ...BASE_OPTIONS,
+            testSelectionViolations: ['Select task tests'], testSelectionReferenceCommand: projectCommand });
+        assert.ok(selection!.reason.includes(`reference to narrow from): ${projectCommand}`));
+        assert.ok(!selection!.commands[0].command.includes(projectCommand));
+        const route = resolveOutOfScopeFullSuiteRoute({ refs: [], referenceCommand: projectCommand,
+            narrowCommand: BASE_OPTIONS.testSelectionCommand, followUpCommand: 'materialize-follow-up',
+            repairCommand: 'repair', widenScopeCommand: 'widen' });
+        assert.equal(route!.nextGate, 'task-test-selection');
+        assert.match(route!.reason, /not attributed.*no per-test attribution or rerun/u);
+        assert.deepEqual(route!.commands.slice(0, 2).map(item => item.command), [BASE_OPTIONS.testSelectionCommand, 'materialize-follow-up']);
+        assert.equal(resolveOutOfScopeFullSuiteRoute({ refs: [], followUpCommand: 'materialize-follow-up',
+            repairCommand: 'repair', widenScopeCommand: 'widen' })!.nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('routes before-completion exclusions through the same executable selector', () => {
+        for (const selection of [resolveTestSelectionRoute({ ...BASE_OPTIONS, testSelectionViolations: ['excluded test'] }),
+            resolveOutOfScopeFullSuiteRoute({ refs: ['ModuleBoundaryTest'], repairCommand: 'garda gate materialize-full-suite-repair-task',
+                widenScopeCommand: 'garda gate enter-task-mode --upgrade-existing-task-mode --operator-confirmed yes' })]) {
+        const route = resolvePostReviewCloseoutRoute({
+            requiredReviews: { requiredReviewsGatePassed: true, zeroDiffNoReviewCloseout: false,
+                command: { label: 'Review', command: 'review' } },
+            docImpact: { docImpactGatePassed: true, compatibilityHint: '', command: { label: 'Docs', command: 'docs' } },
+            fullSuite: { enabled: true, gatePassed: false, notRequiredForDocsOnly: false, placement: 'before_completion',
+                configPath: 'workflow-config.json', commandText: 'node --test tests/old.test.js', timeoutForecastLine: null,
+                command: { label: 'Suite', command: 'suite' }, testSelectionRoute: selection },
+            projectMemory: { required: false, evidenceCurrent: true, visibleSummaryLine: '', affectedMemoryFiles: [],
+                violations: [], command: { label: 'Memory', command: 'memory' } },
+            completion: { completionGatePassed: false, command: { label: 'Complete', command: 'complete' } }
+        });
+        assert.equal(route.nextGate, selection!.nextGate);
+        assert.equal(route.commands[0].command, selection!.commands[0].command);
+        }
+    });
+
+    it('instructs one out-of-scope repair row without operator approval, then the printed command', () => {
+        const route = resolveOutOfScopeFullSuiteRoute({ refs: ['ModuleBoundaryTest'],
+            repairCommand: 'garda gate materialize-full-suite-repair-task', widenScopeCommand: 'garda gate enter-task-mode' });
+        assert.match(route!.reason, /Declare one meaningful linked repair task.*more only when the repairs are independent/u);
+        assert.match(route!.reason, /create them without asking the operator.*Then run the printed materialization command/u);
+        assert.match(route!.reason, /current changed tests must remain selected/u);
+        assert.equal(route!.commands[0].command, 'garda gate materialize-full-suite-repair-task');
     });
 });

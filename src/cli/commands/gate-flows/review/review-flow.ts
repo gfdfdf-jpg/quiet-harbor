@@ -1,3 +1,4 @@
+import { findLostReviewGateEvidence, reviewerPromptRecovery } from '../../../../gates/review/review-artifact-recovery';
 import { TASK_QUEUE_FILENAME } from '../../../../core/orchestration-constants';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -7,7 +8,11 @@ import {
 } from '../../../exit-codes';
 import { buildOutputTelemetry, formatVisibleSavingsLine } from '../../../../gate-runtime/token-telemetry';
 import { applyOutputFilterProfile } from '../../../../gate-runtime/output-filters';
-import { withReviewArtifactReadBarrier } from '../../../../gate-runtime/review-artifacts';
+import {
+    readReviewArtifactJsonSnapshot,
+    readReviewArtifactTextSnapshot,
+    withReviewArtifactReadBarrier
+} from '../../../../gate-runtime/review-artifacts';
 import { type ReviewReceipt } from '../../../../gate-runtime/review-context';
 import {
     emitMandatoryReviewPhaseStartedEvent,
@@ -15,6 +20,7 @@ import {
 } from '../../../../gate-runtime/lifecycle-events';
 import { appendMandatoryTaskEvent } from '../../../../gate-runtime/task-events';
 import { assessDocImpact } from '../../../../gates/doc-impact/doc-impact';
+import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../../../../gates/full-suite/full-suite-validation';
 import {
     buildReviewAuthorshipAttestation,
     checkRequiredReviews,
@@ -60,6 +66,8 @@ import {
 } from '../support/gate-flow-runtime';
 import { resolveBudgetTokensFromForecast, resolveOutputFiltersPath } from '../compile/output-budget-filter';
 import { readTaskQueueStatus, syncTaskQueueStatus } from '../task/task-queue-sync';
+import { readTaskQueueEntries } from '../../../../core/task-queue-read';
+import { assertTaskRequiredReviewSelection } from '../../../../gates/preflight/classify-change-task-required-reviews';
 import {
     getCompileGateEvidence,
     formatReviewArtifactRootEscapeViolation,
@@ -171,6 +179,18 @@ function failPreflightPathEscapedRepo(preflightPath: string): { outputLines: str
     };
 }
 
+/** Why the preflight cannot be read as a JSON object, or null when it can. Assessment itself judges its content. */
+function readUnreadableDocImpactPreflight(preflightPath: string): string | null {
+    let text: string;
+    try { text = fs.readFileSync(preflightPath, 'utf8'); } catch { return 'missing or unreadable'; }
+    try {
+        const parsed: unknown = JSON.parse(text);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? null : 'not a JSON object (corrupt)';
+    } catch {
+        return 'corrupt (invalid JSON)';
+    }
+}
+
 export function runDocImpactGateCommand(options: DocImpactGateCommandOptions): { outputLines: string[]; exitCode: number } {
     const repoRoot = path.resolve(String(options.repoRoot || '.'));
     const orchestratorRoot = resolveOrchestratorRoot(repoRoot);
@@ -178,6 +198,21 @@ export function runDocImpactGateCommand(options: DocImpactGateCommandOptions): {
         gateHelpers.resolvePathInsideRepo(String(options.preflightPath || '').trim(), repoRoot),
         'PreflightPath'
     );
+    const unreadablePreflight = readUnreadableDocImpactPreflight(resolvedPreflightPath);
+    if (unreadablePreflight) {
+        // Lost or corrupt preflight evidence is never rebuilt here; next-step names its one recovery.
+        const taskText = String(options.taskId || '').trim();
+        return {
+            exitCode: EXIT_GATE_FAILURE,
+            outputLines: [
+                'DOC_IMPACT_GATE_REFUSED',
+                ...(taskText ? [`TaskId: ${taskText}`] : []),
+                `PreflightPath: ${gateHelpers.normalizePath(resolvedPreflightPath)}`,
+                `Reason: Preflight artifact is ${unreadablePreflight}. Nothing was recorded and the preflight was not rebuilt.`,
+                `Recovery: run next-step${taskText ? ` for task '${taskText}'` : ''} and follow the recovery it names for this preflight.`
+            ]
+        };
+    }
     const docsUpdated = expandValueList(options.docsUpdated, { splitDelimiters: false });
     const docImpactOptions = {
         preflightPath: resolvedPreflightPath,
@@ -280,6 +315,10 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
     const reviewBudgetTokens = resolveBudgetTokensFromForecast(preflight.budget_forecast);
 
     const resolvedTaskId = validatedPreflight.resolved_task_id;
+    if (resolvedTaskId) {
+        assertTaskRequiredReviewSelection(resolvedTaskId, readTaskQueueEntries(repoRoot).get(resolvedTaskId)?.notes,
+            preflight.required_reviews || {});
+    }
     const metricsPath = options.metricsPath
         ? requireResolvedPath(resolvePathForWrite(options.metricsPath, repoRoot), 'MetricsPath')
         : resolveDefaultMetricsPath(repoRoot);
@@ -288,6 +327,9 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         ? getReviewLifecycleGuard(repoRoot, resolvedTaskId, 'required-reviews-check', 'review_gate')
         : null;
     if (reviewLifecycleGuard?.status === 'BLOCK') {
+        const recoveryInstruction = reviewLifecycleGuard.blocking_event
+            ? `Recovery after ${reviewLifecycleGuard.blocking_event}: run next-step to continue closing or obtain the required fresh-cycle recovery. Do not repeat required-reviews-check in place.`
+            : 'Ask the operator to repair task timeline integrity before running next-step again.';
         const failureOutputLines = [
             'REVIEW_GATE_FAILED',
             `Mode: ${validatedPreflight.mode}`,
@@ -297,7 +339,7 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         const filteredFailureOutput = applyOutputFilterProfile(failureOutputLines, outputFiltersPath, 'review_gate_failure_console', {
             budgetTokens: reviewBudgetTokens
         });
-        const failureTelemetry = buildOutputTelemetry(failureOutputLines, filteredFailureOutput.lines, {
+        const failureTelemetry = buildOutputTelemetry([...failureOutputLines, recoveryInstruction], [...filteredFailureOutput.lines, recoveryInstruction], {
             filterMode: filteredFailureOutput.filter_mode,
             fallbackMode: filteredFailureOutput.fallback_mode,
             parserMode: filteredFailureOutput.parser_mode,
@@ -316,7 +358,9 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
             violations: reviewLifecycleGuard.violations,
             ...failureTelemetry
         }, parseBooleanOption(options.emitMetrics, true));
-        const outputLines = [...filteredFailureOutput.lines];
+        // Recovery instructions are required output, not budgeted diagnostics. Even a very small console
+        // profile must not leave the caller with only a truncated refusal and no executable way forward.
+        const outputLines = [...filteredFailureOutput.lines, recoveryInstruction];
         if (failureVisibleSavingsLine) {
             outputLines.push(failureVisibleSavingsLine);
         }
@@ -335,6 +379,18 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         dependency: String(options.dependencyReviewVerdict || '').trim()
     };
 
+    const zeroDiffGuard = validateZeroDiffForReviewGate(
+        preflight,
+        String(resolvedTaskId || ''),
+        repoRoot,
+        options.noOpArtifactPath || '',
+        validatedPreflight.preflight_path
+    );
+    const compileGateRequired = !(
+        isFullSuiteNotRequiredForZeroDiffNoReviewableScope(preflight)
+        && zeroDiffGuard.status === 'SATISFIED_BY_AUDITED_NO_OP'
+    );
+
     const compileGateEvidence = getCompileGateEvidence(
         repoRoot,
         resolvedTaskId,
@@ -342,7 +398,7 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         validatedPreflight.preflight_hash,
         options.compileEvidencePath || ''
     );
-    const scopeDrift = compileGateEvidence.status === 'PASS'
+    const scopeDrift = compileGateRequired && compileGateEvidence.status === 'PASS'
         ? testCompileScopeDrift(repoRoot, compileGateEvidence)
         : null;
     const dirtyWorkspaceProtectionDrift = detectProtectedDirtyWorkspaceDrift(
@@ -367,39 +423,41 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
     errors.push(...getTaskModeEvidenceViolations(taskModeEvidence));
     errors.push(...getRulePackEvidenceViolations(rulePackEvidence));
 
-    switch (compileGateEvidence.status) {
-        case 'TASK_ID_MISSING':
-            errors.push('Compile gate evidence cannot be verified: task id is missing.');
-            break;
-        case 'EVIDENCE_FILE_MISSING':
-            errors.push(`Compile gate evidence missing: file not found at '${compileGateEvidence.evidence_path}'. Run compile-gate first.`);
-            break;
-        case 'EVIDENCE_PATH_OUTSIDE_REPO':
-            errors.push(`Compile gate evidence path must resolve inside repo root without symlink or junction escape: ${compileGateEvidence.evidence_path}.`);
-            break;
-        case 'EVIDENCE_INVALID_JSON':
-            errors.push(`Compile gate evidence is invalid JSON at '${compileGateEvidence.evidence_path}'. Re-run compile-gate.`);
-            break;
-        case 'EVIDENCE_TASK_MISMATCH':
-            errors.push(`Compile gate evidence task mismatch. Expected '${resolvedTaskId}', got '${compileGateEvidence.evidence_task_id}'.`);
-            break;
-        case 'EVIDENCE_SOURCE_INVALID':
-            errors.push(`Compile gate evidence source is invalid. Expected 'compile-gate', got '${compileGateEvidence.evidence_source}'.`);
-            break;
-        case 'EVIDENCE_PREFLIGHT_HASH_MISMATCH':
-            errors.push('Compile gate evidence preflight hash mismatch. Re-run compile-gate for the current preflight artifact.');
-            break;
-        case 'EVIDENCE_PREFLIGHT_PATH_MISMATCH':
-            errors.push(`Compile gate evidence preflight path mismatch. Evidence path='${compileGateEvidence.evidence_preflight_path}'.`);
-            break;
-        case 'EVIDENCE_SCOPE_MISSING':
-            errors.push('Compile gate evidence is missing scope snapshot fields. Re-run compile-gate.');
-            break;
-        case 'EVIDENCE_NOT_PASS':
-            errors.push(`Compile gate did not pass. Evidence status='${compileGateEvidence.evidence_status}', outcome='${compileGateEvidence.evidence_outcome}'.`);
-            break;
-        default:
-            break;
+    if (compileGateRequired) {
+        switch (compileGateEvidence.status) {
+            case 'TASK_ID_MISSING':
+                errors.push('Compile gate evidence cannot be verified: task id is missing.');
+                break;
+            case 'EVIDENCE_FILE_MISSING':
+                errors.push(`Compile gate evidence missing: file not found at '${compileGateEvidence.evidence_path}'. Run compile-gate first.`);
+                break;
+            case 'EVIDENCE_PATH_OUTSIDE_REPO':
+                errors.push(`Compile gate evidence path must resolve inside repo root without symlink or junction escape: ${compileGateEvidence.evidence_path}.`);
+                break;
+            case 'EVIDENCE_INVALID_JSON':
+                errors.push(`Compile gate evidence is invalid JSON at '${compileGateEvidence.evidence_path}'. Re-run compile-gate.`);
+                break;
+            case 'EVIDENCE_TASK_MISMATCH':
+                errors.push(`Compile gate evidence task mismatch. Expected '${resolvedTaskId}', got '${compileGateEvidence.evidence_task_id}'.`);
+                break;
+            case 'EVIDENCE_SOURCE_INVALID':
+                errors.push(`Compile gate evidence source is invalid. Expected 'compile-gate', got '${compileGateEvidence.evidence_source}'.`);
+                break;
+            case 'EVIDENCE_PREFLIGHT_HASH_MISMATCH':
+                errors.push('Compile gate evidence preflight hash mismatch. Re-run compile-gate for the current preflight artifact.');
+                break;
+            case 'EVIDENCE_PREFLIGHT_PATH_MISMATCH':
+                errors.push(`Compile gate evidence preflight path mismatch. Evidence path='${compileGateEvidence.evidence_preflight_path}'.`);
+                break;
+            case 'EVIDENCE_SCOPE_MISSING':
+                errors.push('Compile gate evidence is missing scope snapshot fields. Re-run compile-gate.');
+                break;
+            case 'EVIDENCE_NOT_PASS':
+                errors.push(`Compile gate did not pass. Evidence status='${compileGateEvidence.evidence_status}', outcome='${compileGateEvidence.evidence_outcome}'.`);
+                break;
+            default:
+                break;
+        }
     }
 
     if (scopeDrift) {
@@ -427,13 +485,6 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         errors.push(...timelineReadiness.violations);
     }
 
-    const zeroDiffGuard = validateZeroDiffForReviewGate(
-        preflight,
-        String(resolvedTaskId || ''),
-        repoRoot,
-        options.noOpArtifactPath || '',
-        validatedPreflight.preflight_path
-    );
     errors.push(...zeroDiffGuard.violations);
 
     const required = validatedPreflight.required_reviews;
@@ -500,12 +551,17 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
                 try {
                     let reviewContext: Record<string, unknown> | undefined;
                     let reviewContextPath: string | null = null;
+                    let reviewContextSha256: string | null = null;
                     const artifactPath = path.resolve(entry.path);
                     if (!isReviewArtifactPathInsideRoots(repoRoot, artifactReviewsRoot, artifactPath)) {
                         errors.push(formatReviewArtifactPathEscapeViolation('Review artifact path', artifactPath));
                         continue;
                     }
-                    const artifactSha256 = gateHelpers.fileSha256(artifactPath);
+                    const artifactSnapshot = readReviewArtifactTextSnapshot(artifactPath);
+                    if (!artifactSnapshot.valid || artifactSnapshot.value === null || !artifactSnapshot.sha256) {
+                        errors.push(`Review artifact changed or became unavailable during validation: ${gateHelpers.normalizePath(artifactPath)}.`);
+                        continue;
+                    }
                     const receiptPath = artifactPath.replace(/\.md$/, '-receipt.json');
                     let receipt: ReviewReceipt | null = null;
                     let receiptReadError: string | null = null;
@@ -515,7 +571,11 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
                             continue;
                         } else {
                             try {
-                                receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as ReviewReceipt;
+                                const receiptSnapshot = readReviewArtifactJsonSnapshot(receiptPath);
+                                if (!receiptSnapshot.valid || !isPlainObject(receiptSnapshot.value)) {
+                                    throw new Error('invalid receipt snapshot');
+                                }
+                                receipt = receiptSnapshot.value as unknown as ReviewReceipt;
                             } catch {
                                 receiptReadError = `Review receipt for '${entry.review}' is invalid JSON: ${gateHelpers.normalizePath(receiptPath)}.`;
                                 receipt = null;
@@ -528,21 +588,20 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
                             errors.push(formatReviewArtifactPathEscapeViolation('Review context artifact path', reviewContextPath));
                             reviewContextPath = null;
                         } else if (fs.existsSync(reviewContextPath) && fs.statSync(reviewContextPath).isFile()) {
-                            const parsedReviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8'));
-                            if (isPlainObject(parsedReviewContext)) {
-                                reviewContext = parsedReviewContext;
+                            const reviewContextSnapshot = readReviewArtifactJsonSnapshot(reviewContextPath);
+                            if (reviewContextSnapshot.valid && isPlainObject(reviewContextSnapshot.value)) {
+                                reviewContext = reviewContextSnapshot.value;
+                                reviewContextSha256 = reviewContextSnapshot.sha256;
                             }
                         }
                     }
                     reviewArtifactsMap[entry.review] = {
                         path: artifactPath,
-                        content: fs.readFileSync(artifactPath, 'utf8'),
+                        content: artifactSnapshot.value,
                         reviewContext,
                         reviewContextPath,
-                        reviewContextSha256: reviewContextPath && fs.existsSync(reviewContextPath)
-                            ? gateHelpers.fileSha256(reviewContextPath)
-                            : null,
-                        artifactSha256,
+                        reviewContextSha256,
+                        artifactSha256: artifactSnapshot.sha256,
                         receipt,
                         receiptReadError
                     };
@@ -576,7 +635,9 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         validatedPreflight: { ...validatedPreflight, errors },
         verdicts,
         skipReviews: skipReviewsList,
-        compileGateEvidence: compileGateEvidence.status === 'PASS' ? { status: 'PASSED' } : null,
+        compileGateEvidence: !compileGateRequired || compileGateEvidence.status === 'PASS'
+            ? { status: 'PASSED' }
+            : null,
         reviewArtifacts: reviewArtifactsMap,
         preflightPayload: preflight,
         canonicalSourceOfTruth: runtimeIdentity.canonical_source_of_truth,
@@ -669,7 +730,10 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
         const filteredFailureOutput = applyOutputFilterProfile(failureOutputLines, outputFiltersPath, 'review_gate_failure_console', {
             budgetTokens: reviewBudgetTokens
         });
-        const failureTelemetry = buildOutputTelemetry(failureOutputLines, filteredFailureOutput.lines, {
+        const lostEvidence = findLostReviewGateEvidence(allViolations);
+        // Keep the complete object name and recovery outside console truncation, just like lifecycle refusals.
+        const recoveryLines = lostEvidence ? ['Recovery: ' + lostEvidence + ' ' + reviewerPromptRecovery('required-reviews-check')] : [];
+        const failureTelemetry = buildOutputTelemetry([...failureOutputLines, ...recoveryLines], [...filteredFailureOutput.lines, ...recoveryLines], {
             filterMode: filteredFailureOutput.filter_mode,
             fallbackMode: filteredFailureOutput.fallback_mode,
             parserMode: filteredFailureOutput.parser_mode,
@@ -720,7 +784,7 @@ export function runRequiredReviewsCheckCommand(options: RequiredReviewsCheckComm
             }
         }
 
-        const outputLines = [...filteredFailureOutput.lines];
+        const outputLines = [...filteredFailureOutput.lines, ...recoveryLines];
         if (failureVisibleSavingsLine) {
             outputLines.push(failureVisibleSavingsLine);
         }

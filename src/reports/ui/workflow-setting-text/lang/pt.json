@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Permissão de commit local",
+    "description": "A ativação explícita e auditada concede a este espaço permissão duradoura para tarefas concluídas e auditadas. Desativar revoga a permissão. Testes, revisões e auditoria após o commit continuam obrigatórios; não autoriza push nem CI.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Permitir commits nativos de tarefas concluídas e auditadas."
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Bloquear commits locais e revogar permissões anteriores."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Saída compacta",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Ativado"
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Desativado"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git através de compact",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Ativado"
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Desativado"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Ficheiros através de compact",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Ativado"
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Desativado"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Pesquisa através de compact",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Ativado"
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados. Desativado"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Linhas de pré-visualização",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-preview-chars": {
+    "label": "Caracteres de pré-visualização",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-exact-bytes": {
+    "label": "Bytes do intervalo selecionado",
+    "description": "Bytes do intervalo selecionado. Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-read-bytes": {
+    "label": "Bytes por página de leitura",
+    "description": "Bytes por página de leitura. Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-search-context": {
+    "label": "Linhas de contexto da pesquisa",
+    "description": "Linhas de contexto da pesquisa. Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-run-bytes": {
+    "label": "Limite de bytes por captura",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-task-bytes": {
+    "label": "Limite de bytes da cache da tarefa",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-workspace-bytes": {
+    "label": "Limite de bytes da cache do projeto",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
+  "compact-max-runs": {
+    "label": "Limite de capturas",
+    "description": "Definição de compact. As alterações exigem confirmação; os segredos não são ocultados."
+  },
   "compile-gate-command": {
     "label": "Comando compile-gate",
     "description": "Comando executado pelo compile-gate para validação de compilação, build e type-check. Sem configuração, o compile-gate falha de forma fechada até ser definido um comando específico do projeto."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Desativado",
         "description": "A gate da suite completa é ignorada, salvo se outro caminho do workflow a exigir."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Confirmar seleção de testes",
+    "description": "Exige confirmação para selecionar testes da tarefa ativa. Desativado por predefinição. Alterar esta definição continua a exigir confirmação; os testes e revisões obrigatórios mantêm-se.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Pedir confirmação antes de cada seleção de testes da tarefa."
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Permitir uma seleção justificada e registada para a tarefa ativa sem nova pergunta."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "orçamento de escopo: tokens de revisão - bloqueio BLOCK",
     "description": "bloqueio BLOCK: tokens de revisão above threshold; next-step encaminha para split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Auditoria e revisão da tarefa principal",
+    "description": "Para tarefas divididas durante o trabalho: uma revisão conjunta após aceitar todas as subtarefas. Os problemas ficam numa única tarefa F; a sua aceitação encerra a principal. Grupos manuais criados no início encerram automaticamente. Aplica-se a divisões futuras.",
+    "options": {
+      "true": {
+        "label": "Ativado",
+        "description": "Rever o resultado conjunto uma única vez."
+      },
+      "false": {
+        "label": "Desativado",
+        "description": "Encerrar automaticamente após aceitar todas as subtarefas."
+      }
+    }
   }
 }

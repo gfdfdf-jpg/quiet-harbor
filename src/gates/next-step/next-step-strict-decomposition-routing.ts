@@ -7,6 +7,7 @@ import {
 } from './next-step-task-queue-transitions';
 import {
     formatStrictDecompositionSplitRoutingViolations,
+    hasExplicitLinkedChildTasks,
     resolveStrictDecompositionSplitRoutingState,
     type TaskQueueEntry
 } from './next-step-task-queue';
@@ -29,6 +30,10 @@ import {
 import {
     suspendStrictDecompositionWipIfRequired
 } from './next-step-strict-decomposition-wip';
+import {
+    createNextStepEffectPlanner,
+    type NextStepEffectController
+} from './next-step-effects';
 import type {
     NextStepArtifactState,
     NextStepCommand,
@@ -36,6 +41,7 @@ import type {
     NextStepStatus
 } from './next-step';
 import { isPlainRecord } from '../../core/records';
+import { isTaskQueueDecomposedStatus } from '../../core/task-queue/active-task-state';
 
 const STRICT_DECOMPOSITION_STRONG_RISK_TERMS = Object.freeze([
     'strict-decomposition',
@@ -373,7 +379,8 @@ function buildStrictDecompositionDecisionCommand(params: {
         parts.push(`--expected-review-type ${quoteCommandValue(reviewType)}`);
     }
     parts.push(`--atomicity-constraint ${quoteCommandValue('<constraint or none>')}`);
-    parts.push(`[--work-package-contract-path ${quoteCommandValue('<required only for split-required>')}]`);
+    // The split-only --work-package-contract-path flag is explained in the reason: a bracketed optional
+    // tail inside the command made a verbatim run fail with an unexpected positional argument.
     parts.push('--repo-root "."');
     return parts.join(' ');
 }
@@ -399,11 +406,9 @@ export function resolveStrictDecompositionContinuationRoute(params: {
     requiredReviewTypes: string[];
     baseMissingArtifacts: NextStepArtifactState[];
     basePresentArtifacts: NextStepArtifactState[];
+    effects?: NextStepEffectController;
 }): NextStepStrictDecompositionRoute | null {
-    if (!params.requirement.required) {
-        return null;
-    }
-
+    const effects = params.effects ?? createNextStepEffectPlanner();
     const evidence = getStrictDecompositionDecisionEvidence(
         params.repoRoot,
         params.taskId,
@@ -412,6 +417,12 @@ export function resolveStrictDecompositionContinuationRoute(params: {
         params.requirement.taskProfile
     );
     const artifactState = buildStrictDecompositionEvidenceArtifactState(params.repoRoot, evidence);
+    if (!params.requirement.required && (
+        evidence.evidence_status !== 'PASS'
+        || evidence.decision !== 'split-required'
+    )) {
+        return null;
+    }
     if (evidence.evidence_status !== 'PASS') {
         return {
             status: 'BLOCKED',
@@ -450,10 +461,33 @@ export function resolveStrictDecompositionContinuationRoute(params: {
         return null;
     }
 
-    const wipSuspension = suspendStrictDecompositionWipIfRequired({
-        repoRoot: params.repoRoot,
-        taskId: params.taskId,
-        evidence
+    // Explicit child links protect child WIP regardless of an edited or legacy parent status.
+    const parentHasLinkedChildren = hasExplicitLinkedChildTasks(params.taskEntries, params.taskId);
+    const parentDecomposed = isTaskQueueDecomposedStatus(params.taskEntries.get(params.taskId)?.status ?? null);
+    const wipSuspension = parentHasLinkedChildren ? {
+        status: 'NOT_REQUIRED', manifest_path: null, manifest_sha256: null, tracked_files: [], untracked_files: [], violations: []
+    } as ReturnType<typeof suspendStrictDecompositionWipIfRequired> : effects.run({
+        kind: 'suspend-strict-decomposition-wip',
+        summary: `Capture and suspend ${params.taskId} strict-decomposition parent WIP`,
+        input: {
+            task_id: params.taskId,
+            decision_evidence_hash: evidence.evidence_hash,
+            work_package_contract_sha256: evidence.work_package_contract_sha256,
+            proposed_child_task_ids: evidence.proposed_child_task_ids
+        },
+        preview: () => ({
+            status: 'CAPTURED',
+            manifest_path: '<planned>',
+            manifest_sha256: null,
+            tracked_files: [],
+            untracked_files: [],
+            violations: []
+        } as ReturnType<typeof suspendStrictDecompositionWipIfRequired>),
+        execute: () => suspendStrictDecompositionWipIfRequired({
+            repoRoot: params.repoRoot,
+            taskId: params.taskId,
+            evidence
+        })
     });
     const wipArtifactState = wipSuspension.manifest_path
         ? {
@@ -488,22 +522,26 @@ export function resolveStrictDecompositionContinuationRoute(params: {
     const splitRoutingState = resolveStrictDecompositionSplitRoutingState(
         params.taskEntries,
         params.taskId,
-        evidence.proposed_child_task_ids
+        evidence.proposed_child_task_ids,
+        evidence.child_task_profile || 'strict'
     );
     if (!splitRoutingState.ready) {
+        const riskSignals = params.requirement.riskSignals.length > 0
+            ? formatNextStepInlineList(params.requirement.riskSignals)
+            : 'none (the authenticated split-required decision remains authoritative)';
         return {
             status: 'BLOCKED',
             nextGate: 'strict-decomposition-split-routing',
             title: 'Strict decomposition split decision is active.',
             reason:
                 'A current strict decomposition decision says split-required, so ordinary classify, compile, review, full-suite, completion, and implementation continuation are suppressed. ' +
-                `Risk signals: ${formatNextStepInlineList(params.requirement.riskSignals)}. ` +
+                `Risk signals: ${riskSignals}. ` +
                 `Proposed child tasks: ${formatNextStepInlineList(evidence.proposed_child_task_ids)}. ` +
                 `Root-cause work packages: ${formatNextStepInlineList(evidence.work_package_root_cause_areas)}. ` +
                 `Preserved finding obligations: ${formatNextStepInlineList(evidence.finding_obligation_ids)}. ` +
                 `Linked child tasks: ${formatNextStepInlineList(splitRoutingState.linkedChildTaskIds)}. ` +
                 `Child routing is not ready: ${formatStrictDecompositionSplitRoutingViolations(splitRoutingState)}. ` +
-                'Create and link parent-derived strict child task rows that match the decision artifact before continuing; later scope-budget or review-cycle split latches remain authoritative.',
+                `Create and link parent-derived ${evidence.child_task_profile || 'strict'} child task rows that match the decision artifact before continuing; later scope-budget or review-cycle split latches remain authoritative.`,
             commands: [],
             missingArtifacts: [],
             presentArtifacts: [
@@ -515,14 +553,32 @@ export function resolveStrictDecompositionContinuationRoute(params: {
         };
     }
 
-    const syncResult = transitionStrictDecompositionParentToDecomposed({
-        repoRoot: params.repoRoot,
-        eventsRoot: params.eventsRoot,
-        taskId: params.taskId,
-        proposedChildTaskIds: evidence.proposed_child_task_ids
+    const syncResult = parentDecomposed ? {
+        outcome: 'already_synced', error_message: null
+    } as ReturnType<typeof transitionStrictDecompositionParentToDecomposed> : effects.run({
+        kind: 'transition-strict-decomposition-parent-to-decomposed',
+        summary: `Transition ${params.taskId} to DECOMPOSED after strict WIP suspension`,
+        input: {
+            task_id: params.taskId,
+            decision_evidence_hash: evidence.evidence_hash,
+            proposed_child_task_ids: evidence.proposed_child_task_ids,
+            child_task_profile: evidence.child_task_profile
+        },
+        preview: () => ({
+            outcome: 'updated',
+            error_message: null
+        } as ReturnType<typeof transitionStrictDecompositionParentToDecomposed>),
+        execute: () => transitionStrictDecompositionParentToDecomposed({
+            repoRoot: params.repoRoot,
+            eventsRoot: params.eventsRoot,
+            taskId: params.taskId,
+            proposedChildTaskIds: evidence.proposed_child_task_ids,
+            expectedChildProfile: evidence.child_task_profile || 'strict'
+        })
     });
     const strictSplitRoute = resolveStrictDecompositionSplitTerminalRoute({
         taskId: params.taskId,
+        childProfile: evidence.child_task_profile || 'strict',
         transitionResult: {
             outcome: syncResult.outcome,
             errorMessage: syncResult.error_message

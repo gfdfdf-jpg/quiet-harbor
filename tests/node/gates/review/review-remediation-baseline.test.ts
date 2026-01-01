@@ -7,7 +7,9 @@ import * as path from 'node:path';
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
 import { serializeRedactedJson, sha256RedactedJsonPayload } from '../../../../src/core/redaction';
+import { buildReviewCoverageContract } from '../../../../src/gates/review/review-coverage-ledger';
 import type { ReviewFindingsDispositionArtifact } from '../../../../src/gates/review/review-findings-disposition-artifact';
 import type { ReviewFindingsValidationArtifact } from '../../../../src/gates/review/review-findings-validation-artifact';
 import {
@@ -33,6 +35,8 @@ import {
 import {
     getReviewRemediationDeltaClassificationViolations
 } from '../../../../src/gates/review-remediation/review-remediation-validation-evidence';
+import { assessReviewRemediationScopeBoundary } from '../../../../src/gates/review-remediation/review-remediation-scope-boundary';
+import { buildDefaultReviewRemediationModePolicy } from '../../../../src/policy/review-remediation-mode-policy';
 
 const temporaryRoots: string[] = [];
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -63,6 +67,9 @@ function buildFixture(root: string) {
     const preflightSha256 = hash('preflight');
     const reviewScopeSha256 = hash('review-scope');
     const codeScopeSha256 = hash('code-scope');
+    const originCoverageContract = buildReviewCoverageContract({
+        reviewType, changedFiles: ['src/example.ts', 'src/second.ts']
+    });
     const validationResult = {
         status: 'accepted' as const,
         accepted: true,
@@ -119,7 +126,7 @@ function buildFixture(root: string) {
                 code_scope_sha256: codeScopeSha256
             },
             tree: { review_tree_state_sha256: treeSha256 },
-            coverage_contract_sha256: hash('coverage')
+            coverage_contract_sha256: originCoverageContract.contract_sha256
         }
     };
     const validationArtifact: ReviewFindingsValidationArtifact = {
@@ -264,6 +271,7 @@ function buildFixture(root: string) {
         dispositionArtifactSha256,
         dispositionArtifact,
         profilePolicySnapshot: { snapshot_hash: profilePolicySnapshotSha256 },
+        originCoverageContract,
         deltaBase
     };
     const baseline = buildReviewRemediationBaselineArtifact(builderOptions);
@@ -301,6 +309,88 @@ afterEach(() => {
 });
 
 describe('review remediation baseline', () => {
+    for (const dependency of ['baseline', 'receipt', 'review_artifact', 'findings_validation', 'findings_disposition'] as const) {
+        it(`binds the ${dependency} bytes until the invocation final check`, () => {
+            const fixture = buildFixture(createTempRoot());
+            const options = {
+                artifactPath: fixture.baselinePath, expectedArtifactSha256: fixture.baselineSha256,
+                expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType
+            };
+            const expected = validateReviewRemediationBaselineArtifact(options);
+            assert.equal(expected.valid, true, expected.violations.join('\n'));
+            const dependencyPath = dependency === 'baseline'
+                ? fixture.baselinePath : fixture.baseline.bindings[dependency].snapshot_path;
+            assert.throws(() => withInvocationReadObservation(() => {
+                assert.deepEqual(validateReviewRemediationBaselineArtifact(options), expected);
+                fs.appendFileSync(dependencyPath, '\n');
+            }), /Invocation (?:file|content) observation changed/u);
+        });
+
+        it(`binds missing ${dependency} without changing its legacy violation order`, () => {
+            const fixture = buildFixture(createTempRoot());
+            const dependencyPath = dependency === 'baseline'
+                ? fixture.baselinePath : fixture.baseline.bindings[dependency].snapshot_path;
+            const bytes = fs.readFileSync(dependencyPath);
+            fs.unlinkSync(dependencyPath);
+            const options = {
+                artifactPath: fixture.baselinePath, expectedArtifactSha256: fixture.baselineSha256,
+                expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType
+            };
+            const expected = validateReviewRemediationBaselineArtifact(options);
+            assert.equal(expected.valid, false);
+            assert.deepEqual(withInvocationReadObservation(() => validateReviewRemediationBaselineArtifact(options)), expected);
+            assert.throws(() => withInvocationReadObservation(() => {
+                assert.deepEqual(validateReviewRemediationBaselineArtifact(options), expected);
+                fs.writeFileSync(dependencyPath, bytes);
+            }), /Invocation file observation changed/u);
+        });
+    }
+
+    it('keeps canonical lane artifacts outside the immutable baseline dependency set', () => {
+        const fixture = buildFixture(createTempRoot());
+        const result = withInvocationReadObservation(() => {
+            const validation = validateReviewRemediationBaselineArtifact({
+                artifactPath: fixture.baselinePath, expectedArtifactSha256: fixture.baselineSha256,
+                expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType
+            });
+            for (const binding of [fixture.baseline.bindings.receipt, fixture.baseline.bindings.review_artifact,
+                fixture.baseline.bindings.findings_validation, fixture.baseline.bindings.findings_disposition]) {
+                fs.writeFileSync(binding.artifact_path, 'later canonical artifact\n');
+            }
+            return validation;
+        });
+        assert.equal(result.valid, true, result.violations.join('\n'));
+    });
+
+    it('accepts contained baseline symlinks and rejects their same-byte target swap at final check', (context) => {
+        const fixture = buildFixture(createTempRoot());
+        const alias = path.join(fixture.root, 'baseline-alias.json');
+        const replacement = path.join(fixture.root, 'baseline-replacement.json');
+        fs.copyFileSync(fixture.baselinePath, replacement);
+        try {
+            fs.symlinkSync(fixture.baselinePath, alias, 'file');
+        } catch (error: unknown) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'EPERM' || code === 'EACCES') {
+                context.skip('Native file symlink creation is unavailable.');
+                return;
+            }
+            throw error;
+        }
+        const options = {
+            artifactPath: alias, expectedArtifactSha256: fixture.baselineSha256,
+            expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType
+        };
+        const expected = validateReviewRemediationBaselineArtifact(options);
+        assert.equal(expected.valid, true, expected.violations.join('\n'));
+        assert.deepEqual(withInvocationReadObservation(() => validateReviewRemediationBaselineArtifact(options)), expected);
+        assert.throws(() => withInvocationReadObservation(() => {
+            assert.deepEqual(validateReviewRemediationBaselineArtifact(options), expected);
+            fs.unlinkSync(alias);
+            fs.symlinkSync(replacement, alias, 'file');
+        }), /Invocation file observation changed/u);
+    });
+
     it('builds and accepts one immutable receipt-bound fix_now baseline', () => {
         const fixture = buildFixture(createTempRoot());
         const result = validateReviewRemediationBaselineArtifact({
@@ -321,6 +411,67 @@ describe('review remediation baseline', () => {
             { path: 'src/example.ts', line: 17, item_ids: ['F-001'] },
             { path: 'src/second.ts', line: 23, item_ids: ['F-002'] }
         ]);
+    });
+
+    it('keeps an immutable baseline valid after a later review replaces canonical lane artifacts', () => {
+        const fixture = buildFixture(createTempRoot());
+        for (const binding of [
+            fixture.baseline.bindings.receipt,
+            fixture.baseline.bindings.review_artifact,
+            fixture.baseline.bindings.findings_validation,
+            fixture.baseline.bindings.findings_disposition
+        ]) {
+            fs.writeFileSync(binding.artifact_path, 'later-review-artifact\n', 'utf8');
+        }
+
+        const result = validateReviewRemediationBaselineArtifact({
+            artifactPath: fixture.baselinePath,
+            expectedArtifactSha256: fixture.baselineSha256,
+            expectedTaskId: fixture.taskId,
+            expectedReviewType: fixture.reviewType,
+            expectedReceiptSha256: fixture.receiptSha256,
+            expectedReviewContextSha256: fixture.contextSha256,
+            expectedReviewTreeStateSha256: fixture.treeSha256,
+            expectedScopeSha256: fixture.scopeSha256,
+            expectedProfilePolicySnapshotSha256: fixture.profilePolicySnapshotSha256
+        });
+
+        assert.equal(result.valid, true, result.violations.join('\n'));
+    });
+
+    it('rejects a substituted origin FILE mapping even when its own contract hash is valid', () => {
+        const fixture = buildFixture(createTempRoot());
+        const forgedCoverage = buildReviewCoverageContract({
+            reviewType: fixture.reviewType, changedFiles: ['src/example.ts', 'tests/node/example.test.ts']
+        });
+        assert.throws(() => buildReviewRemediationBaselineArtifact({
+            ...fixture.builderOptions, originCoverageContract: forgedCoverage
+        }), /authenticated findings-validation coverage hash/u);
+        const forgedBaseline = { ...fixture.baseline, origin_coverage_contract: forgedCoverage };
+        const forgedSha256 = writeJson(fixture.baselinePath, forgedBaseline);
+        const result = validateReviewRemediationBaselineArtifact({
+            artifactPath: fixture.baselinePath, expectedArtifactSha256: forgedSha256,
+            expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType
+        });
+        assert.equal(result.valid, false);
+        assert.match(result.violations.join('\n'), /authenticated findings-validation coverage hash/u);
+    });
+
+    it('rejects malformed and foreign-lane origin coverage contracts', () => {
+        const fixture = buildFixture(createTempRoot());
+        for (const contract of [
+            null,
+            { ...fixture.baseline.origin_coverage_contract, obligations: [null] },
+            buildReviewCoverageContract({ reviewType: 'security', changedFiles: ['src/example.ts', 'src/second.ts'] })
+        ]) {
+            const artifact = { ...fixture.baseline, origin_coverage_contract: contract };
+            const artifactSha256 = writeJson(fixture.baselinePath, artifact);
+            const result = validateReviewRemediationBaselineArtifact({
+                artifactPath: fixture.baselinePath, expectedArtifactSha256: artifactSha256,
+                expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType
+            });
+            assert.equal(result.valid, false);
+        }
     });
 
     it('preserves legacy baseline construction until delta capture wiring is supplied', () => {
@@ -657,6 +808,62 @@ describe('review remediation delta classification', () => {
         )));
     });
 
+    it('treats a real manifest added under tests as production scope expansion', () => {
+        const fixture = buildFixture(createTempRoot());
+        const manifest = 'tests/package.json';
+        fs.writeFileSync(path.join(fixture.root, manifest), '{"private":true}\n');
+        const files = [...fixture.deltaBaseFiles, manifest];
+        const boundary = assessReviewRemediationScopeBoundary(fixture.deltaBaseFiles, files, [], ['(^|/)tests?/']);
+        assert.deepEqual(boundary.expandedNonTestFiles, [manifest]);
+        const delta = classifyFixture(fixture, files);
+        assert.equal(delta.scope.membership_unchanged, false);
+        assert.equal(delta.file_deltas.find((entry) => entry.path === manifest)?.category, 'production');
+        assert.equal(delta.full_review_required, true);
+        assert.match(delta.full_review_reasons.join(' '), /added paths require FULL/u);
+        const dataManifest = 'tests/fixtures/package.json';
+        assert.deepEqual(assessReviewRemediationScopeBoundary(fixture.deltaBaseFiles,
+            [...fixture.deltaBaseFiles, dataManifest], [], ['(^|/)tests?/']).allowedTestOnlyExpansionFiles, [dataManifest]);
+    });
+
+    it('keeps redacted data in added tests inside the test lane', () => {
+        const fixture = buildFixture(createTempRoot());
+        const added = 'tests/credentials.test.ts';
+        fs.writeFileSync(path.join(fixture.root, added), 'const apiKey = "password_abcdefghijklmnop";\n');
+        const delta = classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, baselineArtifactPath: fixture.baselinePath,
+            baselineArtifactSha256: fixture.baselineSha256, currentChangedFiles: [...fixture.deltaBaseFiles, added],
+            modePolicy: buildDefaultReviewRemediationModePolicy(), scopeReviewTypes: ['test'] });
+        assert.deepEqual(delta.mode_policy_assessment?.full_review_types, []);
+        assert.deepEqual(delta.mode_policy_assessment?.scope_review_types, ['test']);
+    });
+
+    for (const document of ['docs/guide.md', 'tests/README.md']) it('ignores safe text documents beside source without hiding unreadable changes: ' + document, () => {
+        const fixture = buildFixture(createTempRoot());
+        const documentPath = path.join(fixture.root, document);
+        fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+        fs.writeFileSync(documentPath, 'Original wording.\n'.repeat(800));
+        fixture.deltaBaseFiles.push(document);
+        fixture.baseline.delta_base = buildReviewRemediationDeltaBase({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, reviewTreeStateSha256: fixture.treeSha256, changedFiles: fixture.deltaBaseFiles });
+        fixture.baselineSha256 = writeJson(fixture.baselinePath, fixture.baseline);
+        fs.appendFileSync(path.join(fixture.root, 'src/example.ts'), 'export const fixed = true;\n');
+        fs.writeFileSync(documentPath, 'Updated wording.\n'.repeat(800));
+        const classify = () => classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, baselineArtifactPath: fixture.baselinePath,
+            baselineArtifactSha256: fixture.baselineSha256, currentChangedFiles: fixture.deltaBaseFiles,
+            isOrdinaryDocument: (file) => file === document, modePolicy: buildDefaultReviewRemediationModePolicy() });
+        const small = classify();
+        assert.deepEqual(small.changed_files, ['src/example.ts']);
+        assert.equal(small.changed_lines_total, 1);
+        assert.equal(small.mode_policy_assessment?.mode, 'DELTA');
+        assert.equal(small.full_review_required, false);
+        fs.writeFileSync(documentPath, Buffer.from([0x00, 0x01, 0x02, 0x03]));
+        const unreadable = classify();
+        assert.deepEqual(unreadable.changed_files, [document, 'src/example.ts'].sort());
+        assert.equal(unreadable.category, 'ambiguous');
+        assert.equal(unreadable.full_review_required, true);
+    });
+
     it('forces FULL when non-text content snapshot budget or path identity is invalid', () => {
         const binaryFixture = buildFixture(createTempRoot());
         fs.writeFileSync(
@@ -811,14 +1018,38 @@ describe('review remediation delta classification', () => {
         }
     });
 
-    it('fails closed with an exact reason for mixed delta classes', () => {
+    it('combines existing leaf corrections and added coverage without expanding production scope', () => {
+        const fixture = buildFixture(createTempRoot());
+        const added = 'tests/node/customer-integration.test.ts';
+        fs.appendFileSync(path.join(fixture.root, 'tests/node/example.test.ts'), 'assert.equal(fixed, true);\n');
+        fs.writeFileSync(path.join(fixture.root, added), 'it("persists", () => {});\n');
+        const result = classifyFixture(fixture, [...fixture.deltaBaseFiles, added]);
+        assert.deepEqual(result.file_deltas.map(entry => entry.category).sort(), ['leaf_test', 'leaf_test']);
+        assert.equal(result.category, 'leaf_test');
+        assert.equal(result.full_review_required, false, 'new tests alone do not expand production scope');
+        assert.equal(result.scope.membership_unchanged, true);
+        assert.deepEqual(getReviewRemediationDeltaClassificationViolations(result), []);
+    });
+
+    it('retains shared-harness impact when combined with leaf corrections', () => {
+        const fixture = buildFixture(createTempRoot());
+        fs.appendFileSync(path.join(fixture.root, 'tests/node/example.test.ts'), 'assert.equal(fixed, true);\n');
+        fs.appendFileSync(path.join(fixture.root, 'tests/node/helpers/shared.ts'), 'export const extra = true;\n');
+        const result = classifyFixture(fixture);
+        assert.deepEqual(result.file_deltas.map(entry => entry.category).sort(), ['leaf_test', 'shared_test_helper_or_harness']);
+        assert.equal(result.category, 'shared_test_helper_or_harness');
+        assert.deepEqual(getReviewRemediationDeltaClassificationViolations(result), []);
+    });
+
+    it('classifies a bounded source and test fix without treating known classes as uncertain', () => {
         const fixture = buildFixture(createTempRoot());
         fs.appendFileSync(path.join(fixture.root, 'src', 'example.ts'), 'export const fixed = true;\n', 'utf8');
         fs.appendFileSync(path.join(fixture.root, 'tests', 'node', 'example.test.ts'), 'assert.equal(fixed, true);\n', 'utf8');
 
         const result = classifyFixture(fixture);
 
-        assert.equal(result.category, 'ambiguous');
+        assert.equal(result.category, 'production');
+        assert.equal(result.full_review_required, false);
         assert.equal(result.reason, 'mixed remediation delta classes: leaf_test, production');
         assert.deepEqual(result.changed_files, ['src/example.ts', 'tests/node/example.test.ts']);
     });
@@ -1112,5 +1343,34 @@ describe('review remediation delta classification', () => {
             baselineArtifactSha256: createHash('sha256').update(fs.readFileSync(incompleteFixture.baselinePath)).digest('hex'),
             currentChangedFiles: incompleteFixture.deltaBaseFiles
         }), /delta_base/iu);
+    });
+
+    it('records the baseline of a review without fix-now findings only with its delta base, and never mixes the two kinds', () => {
+        const fixture = buildFixture(createTempRoot());
+        const disposition = structuredClone(fixture.builderOptions.dispositionArtifact);
+        disposition.items = [];
+        disposition.summary = { ...disposition.summary, item_count: 0, fix_now_count: 0, blocking_count: 0 };
+        const dispositionSha256 = writeJson(fixture.builderOptions.dispositionArtifactPath, disposition);
+        const passed = { ...fixture.builderOptions, dispositionArtifact: disposition, dispositionArtifactSha256: dispositionSha256 };
+        assert.throws(() => buildReviewRemediationBaselineArtifact(passed), /at least one fix_now disposition/u,
+            'A remediation baseline still requires fix-now findings unless it is a review baseline');
+        const { deltaBase: _deltaBase, ...withoutDelta } = passed;
+        assert.throws(() => buildReviewRemediationBaselineArtifact({ ...withoutDelta, withoutFixNowItems: true }), /requires delta_base/u);
+        assert.throws(() => buildReviewRemediationBaselineArtifact({ ...fixture.builderOptions, withoutFixNowItems: true }),
+            /cannot contain a fix_now disposition/u, 'A review with fix-now findings never records a baseline without them');
+        const baseline = buildReviewRemediationBaselineArtifact({ ...passed, withoutFixNowItems: true });
+        assert.deepEqual(baseline.fix_now_items, []);
+        fs.copyFileSync(fixture.builderOptions.dispositionArtifactPath, baseline.bindings.findings_disposition.snapshot_path);
+        const baselineSha256 = writeJson(fixture.baselinePath, baseline);
+        const valid = validateReviewRemediationBaselineArtifact({ artifactPath: fixture.baselinePath, expectedArtifactSha256: baselineSha256,
+            expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType });
+        assert.equal(valid.valid, true, valid.violations.join('\n'));
+        const forged = structuredClone(baseline);
+        forged.bindings.findings_disposition = fixture.baseline.bindings.findings_disposition;
+        const forgedSha256 = writeJson(fixture.baselinePath, forged);
+        const refused = validateReviewRemediationBaselineArtifact({ artifactPath: fixture.baselinePath, expectedArtifactSha256: forgedSha256,
+            expectedTaskId: fixture.taskId, expectedReviewType: fixture.reviewType });
+        assert.equal(refused.valid, false, 'Zero items must match the authenticated disposition');
+        assert.match(refused.violations.join(' '), /fix_now_items count 0 does not match authenticated disposition count 2/u);
     });
 });

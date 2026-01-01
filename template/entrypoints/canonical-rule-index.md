@@ -16,6 +16,7 @@ Non-selected entrypoint files must only redirect to the selected source-of-truth
 5. The `40-commands.md` restraint applies only to standalone ad-hoc commands. It does NOT exempt mandatory gates: gates like `compile-gate` and `full-suite-validation` must execute their underlying build/test/type-check commands when the workflow requires them. See `00-core.md` § Mandatory Infrastructure Integrity.
 
 ## Hard Stop For Task Execution
+- Not every request is a task: answer questions, explanations, reviews of existing code, read-only commands, status checks and Garda setup (`agent-init`) directly, without a `TASK.md` row or task mode. Change code or config only through task mode for a `TASK.md` row that already exists or that the user explicitly asks to add. If a change is needed and no row matches, propose a row (ID, title, scope) or a `CAND-<number>` candidate and wait for the user's decision; never add a row and enter it without that decision. Rows that Garda materializes itself when next-step instructs (required review follow-ups through `materialize-review-follow-up-tasks`, linked repair children) are part of the approved work: create them without asking.
 - Before implementing any task, open `TASK.md`.
 - Before implementing any task, open `.agents/workflows/start-task.md`.
 - Do not execute task work until this canonical file and `TASK.md` are both read.
@@ -25,10 +26,10 @@ Non-selected entrypoint files must only redirect to the selected source-of-truth
 - Do not use start-marker presence or exact text as hard evidence for task-mode, compile, review, completion, or task-audit gates.
 - Reviewer agents, sub-agents, sidecars, and resumed cycles that already passed the start-banner step must not repeat it.
 - Mandatory required reviewer launches must spawn a new clean-context delegated reviewer for the current review context; do not create, reserve, hold, or complete a reviewer before launch input exists, and do not reuse an existing reviewer session.
-- After the review receipt is persisted, close or release the reviewer sub-agent session.
+- After the review receipt is persisted, close or release the reviewer sub-agent session. Keep it open until the result is accepted and the receipt is persisted. If the report is rejected, ask the same open reviewer to correct it through the bound correction flow.
 - Active profile selection comes from `garda-agent-orchestrator/live/config/profiles.json` and the `TASK.md` `Profile` column; do not present `depth=<1|2|3>` as normal user task-start guidance.
 - If the workspace already contains modified files before task-mode entry and the run is not isolated through staged or explicit scope, stop and treat the start as invalid.
-- After opening downstream workflow files (`40-commands.md`, `80-task-workflow.md`, `90-skill-catalog.md`, and any risk-specific rule pack), record them via `node bin/garda.js gate load-rule-pack ...` in a self-hosted source checkout, or `node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...` inside a materialized/deployed workspace.
+- After opening downstream workflow files (`40-commands.md`, `80-task-workflow.md`, `90-skill-catalog.md`, and any risk-specific rule pack), record them via `node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...`.
 - If provider-native agent directories are available, execute through provider bridge profiles (`.github/agents/orchestrator.md`, `.windsurf/agents/orchestrator.md`, `.junie/agents/orchestrator.md`, `.antigravity/agents/orchestrator.md`).
 - Provider bridge profiles must resolve skills and lanes from `garda-agent-orchestrator/live/docs/agent-rules/90-skill-catalog.md`, `garda-agent-orchestrator/live/config/review-capabilities.json`, and the immutable current-task review snapshot (including skills added after init). They must not load the full optional `review-catalog.json` during normal task or reviewer execution.
 
@@ -39,7 +40,7 @@ Non-selected entrypoint files must only redirect to the selected source-of-truth
 | Project goals and tech stack | `garda-agent-orchestrator/live/docs/agent-rules/10-project-context.md` |
 | Durable project memory summary | `garda-agent-orchestrator/live/docs/agent-rules/15-project-memory.md` |
 | System architecture and data or event flow | `garda-agent-orchestrator/live/docs/agent-rules/20-architecture.md` |
-| Java, TypeScript, Angular code style | `garda-agent-orchestrator/live/docs/agent-rules/30-code-style.md` |
+| Code style and language conventions | `garda-agent-orchestrator/live/docs/agent-rules/30-code-style.md` |
 | Strict SOLID rules and quality gates | `garda-agent-orchestrator/live/docs/agent-rules/35-strict-coding-rules.md` |
 | Command policy and available task commands | `garda-agent-orchestrator/live/docs/agent-rules/40-commands.md` |
 | Repository structure and documentation map | `garda-agent-orchestrator/live/docs/agent-rules/50-structure-and-docs.md` |

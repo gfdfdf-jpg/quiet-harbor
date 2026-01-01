@@ -1,3 +1,4 @@
+import { prepareFixtureTaskTestSelection, runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../task-test-selection-fixtures';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -23,7 +24,6 @@ import {
 } from '../../../../src/cli/commands/gate-flows/recovery/recovery-flow-preflight-pipeline';
 import {
     runCompileGateCommand,
-    runFullSuiteValidationCommand,
     runRequiredReviewsCheckCommand
 } from '../../../../src/cli/commands/gates';
 import { EXIT_GATE_FAILURE } from '../../../../src/cli/exit-codes';
@@ -803,7 +803,7 @@ describe('compile gate shared preflight pipeline pilot', () => {
                 'COMPILE_GATE_PASSED',
                 'CompileSummary: PASSED | duration_ms=<duration> | exit_code=0 | errors=0 | warnings=0',
                 'CompileOutputRetention: retained=false reason=SUCCESS_LOG_OMITTED '
-                    + 'sha256=<sha256> lines=7 chars=<chars>'
+                    + 'sha256=<sha256> lines=11 chars=<chars>'
             ]);
             assert.equal(evidence.preflight_path, path.resolve(preflightPath).replace(/\\/g, '/'));
             assert.equal(evidence.task_mode.task_id, taskId);
@@ -994,10 +994,11 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             const workflowConfig = JSON.parse(
                 fs.readFileSync(workflowConfigPath, 'utf8')
             ) as Record<string, unknown>;
+            fs.writeFileSync(path.join(repoRoot, 'full-suite-fixture.cjs'), 'process.exit(0);\n', 'utf8');
             workflowConfig.full_suite_validation = {
                 ...(workflowConfig.full_suite_validation as Record<string, unknown>),
                 enabled: true,
-                command: `"${process.execPath.replace(/\\/g, '/')}" -e "process.exit(0)"`
+                command: 'node full-suite-fixture.cjs'
             };
             fs.writeFileSync(workflowConfigPath, JSON.stringify(workflowConfig, null, 2), 'utf8');
             initializeGitRepo(repoRoot);
@@ -1013,6 +1014,7 @@ describe('review and full-suite shared preflight pipeline migration', () => {
                 taskId,
                 taskSummary: 'Block executable full-suite without compile evidence'
             }).exitCode, 0);
+            prepareFixtureTaskTestSelection(repoRoot, taskId, preflightPath);
 
             const result = await runFullSuiteValidationCommand({
                 repoRoot,
@@ -1057,7 +1059,8 @@ describe('review and full-suite shared preflight pipeline migration', () => {
             const workflowConfig = JSON.parse(
                 fs.readFileSync(workflowConfigPath, 'utf8')
             ) as Record<string, unknown>;
-            const command = `"${process.execPath.replace(/\\/g, '/')}" -e "process.exit(0)"`;
+            fs.writeFileSync(path.join(repoRoot, 'full-suite-fixture.cjs'), 'process.exit(0);\n', 'utf8');
+            const command = 'node full-suite-fixture.cjs';
             workflowConfig.full_suite_validation = {
                 ...(workflowConfig.full_suite_validation as Record<string, unknown>),
                 enabled: true,
@@ -1077,6 +1080,7 @@ describe('review and full-suite shared preflight pipeline migration', () => {
                 taskId,
                 taskSummary: 'Reject cached full-suite success without compile evidence'
             }).exitCode, 0);
+            prepareFixtureTaskTestSelection(repoRoot, taskId, preflightPath);
 
             const artifactPath = path.join(
                 getReviewsRoot(repoRoot),

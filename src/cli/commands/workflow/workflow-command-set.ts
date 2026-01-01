@@ -1,5 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { parseValidationReportFiles } from '../../../core/validation-report-contract';
+import { approveProjectValidationContract, readValidationFile, validationDigest } from '../../../core/project-validation-identity';
+import { applyCompactSettingOptions } from '../../../core/compact/setting-definitions';
+import { withWorkflowConfigTransaction } from './workflow-command-transaction';
+import type { RecoverableFileTransaction } from '../../../core/recoverable-file-transaction';
 
 import { isRecognizedBundleName } from '../../../core/constants';
 import {
@@ -63,18 +68,21 @@ import {
     validateWorkflowCompileGateCommand
 } from './workflow-command-parsing';
 import {
+    bindCommittedWorkflowConfigAudit,
     normalizeOutputPath,
     normalizeWorkflowConfigMutationSource,
     refreshWorkflowProtectedManifest,
     resolveActualChangedFields,
     writeWorkflowConfig,
-    writeWorkflowConfigAuditRecord
+    writeWorkflowConfigAuditRecord,
+    type WorkflowConfigAuditBinding
 } from './workflow-command-mutation';
 import type {
     ParsedOptionsRecord,
     WorkflowFileConfigData,
     WorkflowSetResult
 } from './workflow-command-types';
+import { publishTaskTestSelection, resolveTaskTestSelectionAuthority } from './workflow-command-task-test-selection';
 
 function resolveProtectedManifestRefreshRoot(roots: ReturnType<typeof resolveWorkflowRoots>): string {
     return isRecognizedBundleName(path.basename(roots.bundleRoot))
@@ -278,11 +286,6 @@ function buildNextOptionalSkillSelectionPolicyConfig(
     return validateManagedConfigByName('optional-skill-selection-policy', baseConfig) as Record<string, unknown>;
 }
 
-function writeOptionalSkillSelectionPolicyConfig(policyPath: string, config: Record<string, unknown>): void {
-    fs.mkdirSync(path.dirname(policyPath), { recursive: true });
-    fs.writeFileSync(policyPath, serializeManagedConfig(config), 'utf8');
-}
-
 function applyLegacyScopeBudgetLimit(
     guard: ReturnType<typeof normalizeScopeBudgetGuardConfig>,
     metric: {
@@ -308,6 +311,22 @@ function applyLegacyScopeBudgetLimit(
 
 export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
     const roots = resolveWorkflowRoots(options);
+    const auditBindings: WorkflowConfigAuditBinding[] = [];
+    const result = withWorkflowConfigTransaction(roots, resolveProtectedManifestRefreshRoot(roots), (transaction) => (
+        handleSetLocked(options, transaction, auditBindings)
+    ));
+    for (const binding of auditBindings) bindCommittedWorkflowConfigAudit(roots.bundleRoot, binding);
+    console.log(formatWorkflowShowOutput(result, options.json === true));
+    if (options.json !== true) console.log(formatWorkflowSetSummaryOutput(result));
+    return result;
+}
+
+function handleSetLocked(
+    options: ParsedOptionsRecord,
+    transaction: RecoverableFileTransaction,
+    auditBindings: WorkflowConfigAuditBinding[]
+): WorkflowSetResult {
+    const roots = resolveWorkflowRoots(options);
     const state = readWorkflowConfigState(roots.configPath, roots.bundleRoot);
     const preserveLegacyMissingReviewExecutionPolicy = !state.exists
         && hasMaterializedWorkflowConfigBaseline(roots.bundleRoot)
@@ -324,6 +343,19 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
     ) as WorkflowConfigData['full_suite_validation'];
     const nextCompileGate = normalizeCompileGateConfig(nextConfig.compile_gate);
     const changedFields: string[] = [];
+    const projectValidationAdmissionRequested = typeof options.projectValidationContract === 'string';
+    if (projectValidationAdmissionRequested) {
+        const declarationPath = path.resolve(roots.targetRoot, options.projectValidationContract as string);
+        const relativePath = path.relative(roots.targetRoot, declarationPath).replace(/\\/gu, '/');
+        const declaration = readValidationFile(roots.targetRoot, relativePath, 8 * 1024 * 1024);
+        nextConfig.project_validation = approveProjectValidationContract(roots.targetRoot, JSON.parse(declaration.bytes.toString('utf8')));
+        changedFields.push('project_validation');
+    }
+    const compactUpdate = applyCompactSettingOptions(nextConfig.compact, options);
+    if (compactUpdate.changed.length) {
+        nextConfig.compact = compactUpdate.config;
+        changedFields.push(...compactUpdate.changed);
+    }
     const optionalSkillSelectionPolicyFields: string[] = [];
     let optionalSkillSelectionPolicyExists = false;
     let optionalSkillSelectionPolicyCurrentSerialized: string | null = null;
@@ -393,6 +425,10 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
         aliasFlag: '--optional-checks'
     });
 
+    if (typeof options.parentAuditEnabled === 'string') {
+        nextConfig.parent_audit = { enabled: parseBooleanText(options.parentAuditEnabled, '--parent-audit-enabled') };
+        changedFields.push('parent_audit.enabled');
+    }
     if (fullSuiteEnabledSetting) {
         nextFullSuiteValidation.enabled = parseBooleanText(
             fullSuiteEnabledSetting.value,
@@ -407,6 +443,21 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
         }
         nextFullSuiteValidation.command = command;
         changedFields.push('full_suite_validation.command');
+    }
+    if (options.fullSuiteReportFiles !== undefined) {
+        if (typeof options.fullSuiteReportFiles !== 'string' || Buffer.byteLength(options.fullSuiteReportFiles) > 1024 * 1024)
+            throw new Error('--full-suite-report-files requires a bounded JSON array; use [] to clear it.');
+        nextFullSuiteValidation.report_files = parseValidationReportFiles(JSON.parse(options.fullSuiteReportFiles));
+        changedFields.push('full_suite_validation.report_files');
+    }
+    if (typeof options.taskTestSelectionRequireOperatorConfirmation === 'string') {
+        nextConfig.task_test_selection = {
+            require_operator_confirmation: parseBooleanText(
+                options.taskTestSelectionRequireOperatorConfirmation,
+                '--task-test-selection-require-operator-confirmation'
+            )
+        };
+        changedFields.push('task_test_selection.require_operator_confirmation');
     }
     if (typeof options.compileGateCommand === 'string') {
         const command = options.compileGateCommand.trim();
@@ -682,6 +733,14 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
         changedFields.push('task_reset.enabled');
     }
     nextConfig.task_reset = nextTaskReset;
+    const localCommitSetting = resolveBooleanSettingOption({
+        parsedOptions: options, canonicalKey: 'localCommitEnabled', aliasKey: 'localCommitAlias',
+        canonicalFlag: '--local-commit-enabled', aliasFlag: '--local-commit'
+    });
+    if (localCommitSetting) {
+        nextConfig.local_commit = { enabled: parseBooleanText(localCommitSetting.value, localCommitSetting.flagName) };
+        changedFields.push('local_commit.enabled');
+    }
 
     const nextAutoBackup = cloneAutoBackupConfig(
         normalizeAutoBackupConfig(nextConfig.auto_backup ?? buildDefaultWorkflowConfig().auto_backup)
@@ -740,7 +799,8 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
         upsertOptionalCheckRule(nextOptionalQualityChecks.rules, options),
         options
     );
-    if (JSON.stringify(nextOptionalQualityChecks.rules) !== optionalRulesBefore) {
+    if (Object.entries(options).some(([key, value]) => key.startsWith('optionalCheckRule') && typeof value === 'string')
+        || JSON.stringify(nextOptionalQualityChecks.rules) !== optionalRulesBefore) {
         changedFields.push('optional_quality_checks.rules');
     }
     if (nextOptionalQualityChecks.baseline_version !== OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION) {
@@ -818,17 +878,41 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
     ];
     const actualChangedFieldSet = new Set(actualChangedFields);
     const noopFields = requestedFields.filter((field) => !actualChangedFieldSet.has(field));
+    const taskTestSelection = resolveTaskTestSelectionAuthority(options, roots, currentValidated, nextValidated, requestedFields);
+
+    if (taskTestSelection) {
+        if (taskTestSelection.require_operator_confirmation) {
+            requireWorkflowSetOperatorConfirmation(options);
+            taskTestSelection.operator_confirmed_at_utc = String(options.operatorConfirmedAtUtc).trim();
+        }
+        const auditPath = publishTaskTestSelection(roots, taskTestSelection);
+        return {
+            ...buildWorkflowShowResult(roots, {
+                rawConfig: currentValidated, config: currentValidated, exists: state.exists,
+                missingReviewExecutionPolicyMode: null
+            }),
+            action: 'set', status: 'CHANGED', changed: true,
+            requested_fields: requestedFields, changed_fields: ['task_test_selection.command'], noop_fields: [],
+            audit_path: normalizeOutputPath(auditPath), protected_manifest_path: null,
+            task_test_selection_command: taskTestSelection.command
+        };
+    }
 
     const taskResetAuditRepairRequested = !changed
         && requestedFields.includes('task_reset.enabled')
         && nextValidated.task_reset?.enabled === true
         && String(options.operatorConfirmed || '').trim() === 'yes';
+    const localCommitAuditRequested = requestedFields.includes('local_commit.enabled');
 
     let auditPath: string | null = null;
     let protectedManifestPath: string | null = null;
     const auditWriteOptions = {
+        ...(projectValidationAdmissionRequested ? { projectValidationAdmissionSha256: validationDigest(nextValidated.project_validation) } : {}),
+        transaction,
         mutationSource: normalizeWorkflowConfigMutationSource(options.mutationSource),
-        targetRoot: roots.targetRoot
+        taskTestSelection,
+        targetRoot: roots.targetRoot,
+        onAuditWritten: (binding: WorkflowConfigAuditBinding) => auditBindings.push(binding)
     };
     if (changed) {
         const safeSelfGuardHardening = requestedFields.length === 1
@@ -837,19 +921,20 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
         if (!safeSelfGuardHardening) {
             requireWorkflowSetOperatorConfirmation(options);
         }
-        if (workflowConfigChanged) {
-            writeWorkflowConfig(roots.configPath, nextValidated);
+        if (workflowConfigChanged || localCommitAuditRequested || projectValidationAdmissionRequested) {
+            const currentFileText = state.exists ? fs.readFileSync(roots.configPath, 'utf8') : '';
+            if (workflowConfigChanged) writeWorkflowConfig(roots.configPath, nextValidated, transaction);
             auditPath = writeWorkflowConfigAuditRecord(
                 roots.bundleRoot,
                 roots.configPath,
-                actualWorkflowConfigChangedFields,
-                currentSerialized,
-                nextSerialized,
+                [...new Set([...actualWorkflowConfigChangedFields, ...(localCommitAuditRequested ? ['local_commit.enabled'] : []), ...(projectValidationAdmissionRequested ? ['project_validation'] : [])])],
+                currentFileText,
+                workflowConfigChanged ? nextSerialized : currentFileText,
                 auditWriteOptions
             );
         }
         if (optionalSkillSelectionPolicyChanged && optionalSkillSelectionPolicyNextConfig && optionalSkillSelectionPolicyNextSerialized) {
-            writeOptionalSkillSelectionPolicyConfig(roots.optionalSkillSelectionPolicyPath, optionalSkillSelectionPolicyNextConfig);
+            transaction.write(roots.optionalSkillSelectionPolicyPath, serializeManagedConfig(optionalSkillSelectionPolicyNextConfig));
             auditPath = writeWorkflowConfigAuditRecord(
                 roots.bundleRoot,
                 roots.optionalSkillSelectionPolicyPath,
@@ -859,19 +944,19 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
                 auditWriteOptions
             );
         }
-        protectedManifestPath = refreshWorkflowProtectedManifest(resolveProtectedManifestRefreshRoot(roots));
-    } else if (taskResetAuditRepairRequested) {
+        protectedManifestPath = refreshWorkflowProtectedManifest(resolveProtectedManifestRefreshRoot(roots), transaction);
+    } else if (taskResetAuditRepairRequested || localCommitAuditRequested || projectValidationAdmissionRequested) {
         requireWorkflowSetOperatorConfirmation(options);
         const currentFileText = fs.readFileSync(roots.configPath, 'utf8');
         auditPath = writeWorkflowConfigAuditRecord(
             roots.bundleRoot,
             roots.configPath,
-            ['task_reset.enabled'],
+            [...(taskResetAuditRepairRequested ? ['task_reset.enabled'] : []), ...(localCommitAuditRequested ? ['local_commit.enabled'] : []), ...(projectValidationAdmissionRequested ? ['project_validation'] : [])],
             currentFileText,
             currentFileText,
             auditWriteOptions
         );
-        protectedManifestPath = refreshWorkflowProtectedManifest(resolveProtectedManifestRefreshRoot(roots));
+        protectedManifestPath = refreshWorkflowProtectedManifest(resolveProtectedManifestRefreshRoot(roots), transaction);
     }
 
     const result: WorkflowSetResult = {
@@ -890,9 +975,5 @@ export function handleSet(options: ParsedOptionsRecord): WorkflowSetResult {
         audit_path: auditPath ? normalizeOutputPath(auditPath) : null,
         protected_manifest_path: protectedManifestPath ? normalizeOutputPath(protectedManifestPath) : null
     };
-    console.log(formatWorkflowShowOutput(result, options.json === true));
-    if (options.json !== true) {
-        console.log(formatWorkflowSetSummaryOutput(result));
-    }
     return result;
 }

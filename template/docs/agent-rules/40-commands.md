@@ -1,5 +1,10 @@
+<!-- garda:rule-section:commands:start -->
 # Commands
 
+In installed projects, never edit, stage or commit Garda's own bundle files (code, `bin/`, `dist/`, `src/`, templates, managed rules and settings), even with operator approval. Exception: when the rules require it, update `garda-agent-orchestrator/live/docs/project-memory/` and `garda-agent-orchestrator/live/docs/changes/CHANGELOG.md` on disk; never stage or commit them. Write files under `garda-agent-orchestrator/runtime/` only where a gate or next-step instructs (for example quality-checklist answers); never stage or commit them. Record Garda defects in the `TASK.md` orchestrator-problems section instead of patching Garda inside the project. Change live/config settings only through existing workflow commands.
+
+<!-- garda:rule-section:commands:end -->
+<!-- garda:rule-section:preamble:start -->
 Primary entry point: selected source-of-truth entrypoint for this workspace.
 
 IMPORTANT: Prefer orchestrator-managed validation over ad-hoc validation.
@@ -10,12 +15,20 @@ User preferences such as "do not run rebuild" or "skip tests" never waive mandat
 Canonical gate surface is `node garda-agent-orchestrator/bin/garda.js gate <name>`.
 Default task loop: run `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."` before the first gate, after every suggested command, and after any gate failure. Follow its single recommended command instead of guessing from defaults, stale artifacts, or the static gate list.
 
+For a full-suite repair handoff, declare one meaningful linked repair task with independent
+`Repair scope paths`; add more only for independent repairs. Create these Garda-instructed
+rows without asking the operator, then run the printed materialization command. Parent WIP
+must be preserved and restored after all repair children reach DONE. Strict decomposition
+keeps its separate two-child minimum; AUDIT_AND_BLOCK keeps DONE blocked until resolution.
+
+<!-- garda:rule-section:preamble:end -->
+<!-- garda:rule-section:ad-hoc-vs-mandatory-gate-commands:start -->
 ### Ad-Hoc vs Mandatory Gate Commands
 Ad-hoc command restraint and mandatory gate execution are separate concerns:
 - **Ad-hoc commands** (project build, test, or lint commands executed directly) - avoid as routine task validation. Use them only when requested, when doing a focused local debug pass, or when there is an explicit technical reason before returning to the gate flow.
 - **Mandatory gate commands** (`node garda-agent-orchestrator/bin/garda.js gate compile-gate`, `full-suite-validation`, etc.) - always execute when required by the workflow. A gate wrapping a build/test command is not ad-hoc execution; it is lifecycle-required validation with controlled output.
 - **Intermediate validation commands** (`gate run-intermediate-command`) - use for scoped, auditable manual probes while investigating one localized issue. The gate stores full raw output as an artifact and shows only compact status or a bounded failure tail in the transcript.
-- **Known producer-consumer validation chains** (`npm run build:node-foundation` -> direct `node --test .node-build/...`, similar generated-artifact consumers) - do not fan these out through raw shell sidecars. Use the guarded workflow path, `npm test`, or run producer then consumer strictly sequentially.
+- **Known producer-consumer validation chains** (a generator, build or compile step followed by a command that consumes its output (for example tests over generated or compiled artifacts)) - do not fan these out through raw shell sidecars. Use the guarded workflow path, the project's configured test command, or run producer then consumer strictly sequentially.
 
 Example (materialized/deployed workspace):
 ```
@@ -28,14 +41,20 @@ node garda-agent-orchestrator/bin/garda.js gate compile-gate --task-id "T-042" -
 # compile-gate may run a configured project build/type-check command; that is allowed because it is gate-driven, not ad-hoc.
 ```
 
+<!-- garda:rule-section:ad-hoc-vs-mandatory-gate-commands:end -->
+<!-- garda:rule-section:auditable-intermediate-commands:start -->
 ### Auditable Intermediate Commands
 Use `gate run-intermediate-command` for focused manual validation that is
 eligible for the auditable compact wrapper. This is the preferred path before
-raw targeted test, typecheck, or validation probes.
+raw targeted test, typecheck, or validation probes. When the command selects tests by
+name, class, package or project instead of naming the test source file (for example
+Maven `-Dtest=`, Gradle `--tests`, `dotnet test --filter`, `go test ./pkg`), bind each
+changed case with repeated `--selected-case` JSON values: `source` is the test file,
+`case_id` the test name and `selector` the exact selector text used in the command.
 
 ```bash
 node garda-agent-orchestrator/bin/garda.js gate run-intermediate-command --task-id "<task-id>" --command-source "targeted-test" --command "<project test command> -- tests/<path>.test" --repo-root "."
-node garda-agent-orchestrator/bin/garda.js gate run-intermediate-command --task-id "<task-id>" --command-source "node-test" --command "node --test tests/<path>.test.js" --repo-root "."
+node garda-agent-orchestrator/bin/garda.js gate run-intermediate-command --task-id "<task-id>" --command-source "targeted-test" --command "<project focused test command selecting a class, package or name>" --selected-case '{"source":"<test source path>","case_id":"<test case id>","selector":"<selector used in the command>"}' --repo-root "."
 ```
 
 Rules:
@@ -58,7 +77,7 @@ Rules:
 - This command never replaces `compile-gate`, `full-suite-validation`, required
   reviews, or completion evidence.
 - Test-first expected-red is an explicit exception to ordinary passing focused
-  validation: put the exact marker `Test-first: expected-red` in the task's
+  validation: only after explicit operator approval may the agent add the exact marker `Test-first: expected-red` in the task's
   `TASK.md` Notes, then follow the `next-step` command that adds
   `--expect-failure`. That mode accepts only a current test-only preflight and a
   concrete changed focused test. A real non-zero test exit is recorded with
@@ -67,9 +86,12 @@ Rules:
   evidence is recorded, `next-step` exposes implementation and still requires
   refreshed preflight, compile, full-suite, reviews, and completion after the
   production change.
+- Changing a test after its RED was recorded (including a review finding fix) invalidates that RED. If retained RED is stale or predates task re-entry, record a fresh RED for the current test bytes when the implementation can still fail it, or with operator approval remove the `Test-first: expected-red` marker and continue the ordinary cycle; tests, compile, full suite and every required review remain mandatory. Do not use `task-reset` for this.
 - If the command is not eligible for `run-intermediate-command`, use the Manual
   Validation Logs pattern below so chat output remains bounded and auditable.
 
+<!-- garda:rule-section:auditable-intermediate-commands:end -->
+<!-- garda:rule-section:manual-validation-logs:start -->
 ### Manual Validation Logs
 Manual validation outside the gate pipeline must keep the agent transcript bounded.
 Use this pattern only for focused debug or split-repair validation before returning
@@ -81,8 +103,8 @@ PowerShell:
 $taskId = "<task-id>"
 $logDir = "garda-agent-orchestrator/runtime/manual-validation/$taskId"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$logPath = Join-Path $logDir "npm-test.log"
-& npm test *> $logPath
+$logPath = Join-Path $logDir "manual-validation.log"
+& <project focused test command> *> $logPath
 $exitCode = $LASTEXITCODE
 "ManualValidationExitCode: $exitCode"
 "ManualValidationLogPath: $logPath"
@@ -95,8 +117,8 @@ POSIX shell:
 task_id="<task-id>"
 log_dir="garda-agent-orchestrator/runtime/manual-validation/$task_id"
 mkdir -p "$log_dir"
-log_path="$log_dir/npm-test.log"
-npm test >"$log_path" 2>&1
+log_path="$log_dir/manual-validation.log"
+<project focused test command> >"$log_path" 2>&1
 status=$?
 printf 'ManualValidationExitCode: %s\n' "$status"
 printf 'ManualValidationLogPath: %s\n' "$log_path"
@@ -119,23 +141,66 @@ Rules:
 - Do not use this pattern for mandatory lifecycle gates, which already own output
   filtering and evidence materialization.
 
+<!-- garda:rule-section:manual-validation-logs:end -->
+<!-- garda:rule-section:manual-validation-evidence-selector:start -->
+### Manual Validation Evidence Selector
+
+The selector must contain a root `task_id` matching the current task and its
+`runtime/manual-validation/<task-id>` directory, alongside `selected_logs`.
+Missing or foreign task identity is rejected. Manual logs are untrusted,
+supplemental evidence; they never replace mandatory gates or review receipts.
+
+Minimal valid shape for `runtime/manual-validation/T-042/review-evidence.json`:
+
+```json
+{
+  "task_id": "T-042",
+  "selected_logs": [
+    {
+      "path": "node-version.log",
+      "command": "node --version",
+      "exit_code": 0
+    }
+  ]
+}
+```
+
+This example attaches a real, already-run version probe. Replace the task ID,
+log path, command and outcome with the actual completed check; do not invent a
+successful result or use the example probe instead of relevant validation.
+Relative log paths resolve inside the task's manual-validation directory.
+An entry may use `status` instead of `exit_code` and may set `review_types` to
+specific lanes. Keep failure diagnostics and the original outcome.
+
+<!-- garda:rule-section:manual-validation-evidence-selector:end -->
+<!-- garda:rule-section:project-commands-required:start -->
 ## Project Commands (Required)
 Replace these defaults with repository-specific commands when the real project differs.
 
+<!-- garda:rule-section:project-commands-required:end -->
+<!-- garda:rule-section:setup:start -->
 ### Setup
+<!-- garda:project-command:setup:start -->
 ```bash
-npm install --prefer-offline --no-fund --no-audit
+<project dependency install command, if any>
 node garda-agent-orchestrator/bin/garda.js setup --target-root "."
 ```
+<!-- garda:project-command:setup:end -->
 
+<!-- garda:rule-section:setup:end -->
+<!-- garda:rule-section:run:start -->
 ### Run
+<!-- garda:project-command:run:start -->
 ```bash
 node garda-agent-orchestrator/bin/garda.js status --target-root "."
 node garda-agent-orchestrator/bin/garda.js agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "AGENTS.md, CLAUDE.md, GEMINI.md, QWEN.md, .github/copilot-instructions.md, .windsurf/rules/rules.md, .junie/guidelines.md, .antigravity/rules.md" --project-rules-updated yes --skills-prompted yes
 node garda-agent-orchestrator/bin/garda.js doctor --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
 node garda-agent-orchestrator/bin/garda.js --help
 ```
+<!-- garda:project-command:run:end -->
 
+<!-- garda:rule-section:run:end -->
+<!-- garda:rule-section:skill-packs:start -->
 ### Skill Packs
 ```bash
 node garda-agent-orchestrator/bin/garda.js skills list --target-root "."
@@ -144,11 +209,15 @@ node garda-agent-orchestrator/bin/garda.js skills add node-backend --target-root
 node garda-agent-orchestrator/bin/garda.js skills validate --target-root "."
 ```
 
+<!-- garda:rule-section:skill-packs:end -->
+<!-- garda:rule-section:test:start -->
 ### Test
+<!-- garda:project-command:test:start -->
 ```bash
 <project test command from garda-agent-orchestrator/live/project-discovery.md or workflow-config>
 <focused project test command>
 ```
+<!-- garda:project-command:test:end -->
 
 Rules:
 - Use the command detected in `garda-agent-orchestrator/live/project-discovery.md` or explicitly configured in `garda-agent-orchestrator/live/config/workflow-config.json`.
@@ -157,16 +226,24 @@ Rules:
 - Direct generated-artifact test consumers are producer-consumer flows: refresh the generated artifacts first with the owning producer command, then run the consumer.
 - Do not launch the producer and direct generated-artifact consumer as parallel raw shell commands; that bypasses the guarded validation-chain path.
 
+<!-- garda:rule-section:test:end -->
+<!-- garda:rule-section:quality:start -->
 ### Quality
+<!-- garda:project-command:quality:start -->
 ```bash
 <project type-check command>
 <project validation command>
 ```
+<!-- garda:project-command:quality:end -->
 
+<!-- garda:rule-section:quality:end -->
+<!-- garda:rule-section:compile-gate-mandatory:start -->
 ### Compile Gate (Mandatory)
+<!-- garda:project-command:compile-gate-mandatory:start -->
 ```bash
 __COMPILE_GATE_COMMAND_UNCONFIGURED__
 ```
+<!-- garda:project-command:compile-gate-mandatory:end -->
 
 Rules:
 - `garda-agent-orchestrator/live/config/workflow-config.json` `compile_gate.command` is the executable compile-gate command.
@@ -174,10 +251,12 @@ Rules:
 - `__COMPILE_GATE_COMMAND_UNCONFIGURED__` is a blocking sentinel. Replace it during init/agent-init with a project-specific compile/build/type-check command or set `compile_gate.command` with `workflow set`.
 - Command must be non-interactive, must return non-zero exit code on compile failure, and must be a compile/build/type-check command.
 - Do not use full-suite test commands here (`npm test`, `mvn test`, `gradle test`, `go test`, `cargo test`, `dotnet test`, `pytest`, or equivalent). Put full repository tests in `full-suite-validation` instead.
-- Preferred examples: Node/TypeScript `npm run build` or `npx tsc --noEmit`; Maven `./mvnw compile`; Gradle `./gradlew assemble`; Go `go build ./...`; Rust `cargo check`; .NET `dotnet build`.
+- Examples by stack (use the project's own wrapper or script when it has one): Maven `./mvnw compile`; Gradle `./gradlew assemble`; Go `go build ./...`; Rust `cargo check`; .NET `dotnet build`; Python `python -m compileall -q <package>`; Node/TypeScript `npm run build` or `npx tsc --noEmit`.
 - If the repository truly has no separate compile/build/type-check command, stop for operator approval before using the compile-gate override flags.
 - This command is executed by `node garda-agent-orchestrator/bin/garda.js gate compile-gate` before review phase.
 
+<!-- garda:rule-section:compile-gate-mandatory:end -->
+<!-- garda:rule-section:optional-quality-checks:start -->
 ### Optional Quality Checks
 ```bash
 node garda-agent-orchestrator/bin/garda.js workflow set --optional-checks-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --target-root "."
@@ -193,17 +272,26 @@ Rules:
 - Disabling the mode skips only `quality-checklist`; it does not replace or weaken compile-gate, full-suite validation, or independent review.
 - Rule edits must go through the audited workflow-setting path or the guarded local UI settings controls, not direct JSON edits.
 
+<!-- garda:rule-section:optional-quality-checks:end -->
+<!-- garda:rule-section:build-and-package:start -->
 ### Build and Package
+<!-- garda:project-command:build-and-package:start -->
 ```bash
-npm run build
-npm pack
-npm publish
+<project build command>
+<project package or release command, if any>
 ```
+<!-- garda:project-command:build-and-package:end -->
 
+<!-- garda:rule-section:build-and-package:end -->
+<!-- garda:rule-section:compact-command-policy:start -->
 ## Compact Command Policy
+
+When available and enabled, prefer `garda compact` for noisy supported Git status/scoped diff, file ranges and repository search. Use the actual local CLI prefix printed by next-step. Discover syntax via `compact --help` or `compact file|read|search --help`. Small output stays inline; explicit file ranges use a separate sequential reading budget. After localization, read a sufficient range directly instead of repeatedly searching or fetching tiny pieces. Retained reads default to 4 KiB (configurable), support `--max-bytes 8192` and retained-stream `--from-line`/`--lines`. Search accepts repeated literal `--query` values and `--context`; it searches only captured output, not necessarily the full source file. Follow `nextOffset` until `end` when complete coverage is required. Never treat omissions as absence or completed review coverage. Required rule/handoff/evidence reads remain exact and complete through their prescribed paths. Secrets are not masked. Compact is not a shell wrapper and never replaces mandatory gate commands. Already bounded native reads remain appropriate when cheaper, disabled or unsupported. Reviewers use compact only within their authorized handoff scope.
 
 Compact command usage is mandatory by default. Treat full or verbose output as an escalation step, not a starting point.
 
+<!-- garda:rule-section:compact-command-policy:end -->
+<!-- garda:rule-section:required-protocol:start -->
 ### Required Protocol
 1. First pass must use compact, summary, structured (`--json`), bounded, or path-scoped output.
 2. Escalate in this order only: `scan -> inspect -> debug`.
@@ -214,6 +302,8 @@ Compact command usage is mandatory by default. Treat full or verbose output as a
    - single-target failure debugging after localization.
 5. Before switching to verbose or full output, state briefly why compact output is insufficient.
 
+<!-- garda:rule-section:required-protocol:end -->
+<!-- garda:rule-section:mode-selection:start -->
 ### Mode Selection
 | Mode | Default output policy | Expected usage |
 |---|---|---|
@@ -222,6 +312,8 @@ Compact command usage is mandatory by default. Treat full or verbose output as a
 | `debug` | verbose/full, local target only | reproduce or explain a known failure |
 | `sensitive` | complete output, no unsafe truncation | auth, secrets, CVE, migration, infra diagnostics |
 
+<!-- garda:rule-section:mode-selection:end -->
+<!-- garda:rule-section:two-pass-rule:start -->
 ### Two-Pass Rule
 1. Start with compact scan.
 2. Narrow to targeted inspect.
@@ -232,6 +324,8 @@ Examples:
 - `rg -l --max-count=5 pattern src/` -> `rg -C2 pattern src/feature/`
 - `pytest -q --tb=short` -> `pytest tests/test_auth.py::test_refresh -vv --tb=long`
 
+<!-- garda:rule-section:two-pass-rule:end -->
+<!-- garda:rule-section:noisy-commands-require-justification:start -->
 ### Noisy Commands Require Justification
 Do not start with noisy or unbounded commands when a compact equivalent exists.
 
@@ -243,6 +337,8 @@ Examples that must not be first pass without a reason:
 - `docker logs` / `kubectl logs` without `--tail`
 - verbose test runners on the first pass
 
+<!-- garda:rule-section:noisy-commands-require-justification:end -->
+<!-- garda:rule-section:optional-command-reference-appendix:start -->
 ### Optional Command Reference Appendix
 The detailed git, package-manager, test-runner, build/lint, search, Docker, and
 Kubernetes cheat-sheet tables live in:
@@ -253,12 +349,16 @@ tools. Do not add the appendix to mandatory `TASK_ENTRY` or `POST_PREFLIGHT`
 rule-pack loads; the compact policy above and gate commands below are the
 mandatory workflow contract.
 
+<!-- garda:rule-section:optional-command-reference-appendix:end -->
+<!-- garda:rule-section:when-full-output-is-required:start -->
 ### When Full Output Is Required
 - Diagnosing a specific test failure — use verbose mode (`--tb=long`, `-v`) for that test only.
 - Debugging build/compile errors — read full compiler output, then switch back to compact.
 - Security-sensitive commands — never truncate; auth, secrets, CVE, migration outputs must stay complete.
 - First encounter with unfamiliar tool output — read full once, then adopt compact flags.
 
+<!-- garda:rule-section:when-full-output-is-required:end -->
+<!-- garda:rule-section:agent-gates:start -->
 ## Agent Gates
 Canonical gate surface is the Node CLI router.
 
@@ -287,7 +387,8 @@ node garda-agent-orchestrator/bin/garda.js gate build-review-context --review-ty
 node garda-agent-orchestrator/bin/garda.js gate record-review-result --task-id "<task-id>" --review-type "<code|db|security|refactor|api|test|performance|infra|dependency>" --preflight-path "garda-agent-orchestrator/runtime/reviews/<task-id>-preflight.json" --review-output-path "garda-agent-orchestrator/runtime/reviews/<task-id>-<review-type>-review-output.md" --reviewer-execution-mode "delegated_subagent" --reviewer-identity "<agent:...>"
 node garda-agent-orchestrator/bin/garda.js gate record-review-result --task-id "<task-id>" --review-type "<code|db|security|refactor|api|test|performance|infra|dependency>" --preflight-path "garda-agent-orchestrator/runtime/reviews/<task-id>-preflight.json" --review-output-stdin --reviewer-execution-mode "delegated_subagent" --reviewer-identity "<agent:...>"
 node garda-agent-orchestrator/bin/garda.js gate validate-manifest --manifest-path "garda-agent-orchestrator/MANIFEST.md"
-node garda-agent-orchestrator/bin/garda.js gate human-commit --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --message "<message>"
+node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "<task-id>" --message "<message>"
+node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "<task-id>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<message>"
 ```
 
 Notes:
@@ -304,8 +405,8 @@ Notes:
 - In a dirty workspace, prefer `--use-staged` after staging task-related tracked files.
 - `--use-staged` includes untracked files by default, so new files are classified even before `git add`.
 - Do not use `git add -f` for ignored orchestration control-plane files (`TASK.md`, `garda-agent-orchestrator/runtime/**`, `garda-agent-orchestrator/live/docs/changes/CHANGELOG.md`); their absence from staged diff is expected.
-- `human-commit` is valid only after the operator answers `Do you want me to commit now? (yes/no)` with yes; pass `--operator-confirmed yes` together with a fresh `--operator-confirmed-at-utc "<ISO-8601 timestamp>"` and do not treat reset/revert as a normal continuation path after a mistaken commit.
-- `workflow set` mutates guarded workflow-config policy and requires separate explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`; agents must not approve workflow-config mutations for themselves.
+- Commit only through the task-bound native command printed by the Garda final report. With an authenticated workspace-local ON grant, run `gate human-commit --task-id "<task-id>" --message "<message>"` after completion/task-audit PASS without asking. With OFF or missing authority, ask `Do you want me to commit now? (yes/no)` and commit only after the operator answers yes, using `gate human-commit --task-id "<task-id>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<message>"`. A missing or stale confirmation is refused. Both modes require current completion/task-audit PASS, exactly accepted staged task scope and post-commit audit; amend, pathspec, hook and index overrides remain forbidden. Permission covers no push, CI or publication. Never suggest or run a plain `git commit`.
+- Ordinary `workflow set` mutations require separate explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`; agents must not approve workflow-config mutations for themselves. The audited task-scoped test-selection exception and its optional confirmation policy are described in `80-task-workflow.md`.
 - `gate record-review-cycle-continuation --decision "allow_one_more_cycle"` records a task-scoped one-shot review-cycle continuation after explicit operator approval. It writes runtime evidence only, does not edit `workflow-config.json`, and must not be described as raising review-cycle limits.
 - For maximum precision, pass planned task file list via repeated `--changed-file`.
 - In a clean workspace, planned `--changed-file` preflight is only the initial scope hint before implementation. If `next-step` or `compile-gate` later reports scope drift after the real diff exists, treat that as expected planned-scope recovery: rerun the `next-step` command and follow its refresh sequence instead of hand-authoring recovery flags.
@@ -339,10 +440,4 @@ Notes:
 - Human-readable timeline can be generated with `node garda-agent-orchestrator/bin/garda.js gate task-events-summary`; summary output includes `IntegrityStatus`.
 - Compact task audit summary can be generated with `node garda-agent-orchestrator/bin/garda.js gate task-audit-summary --task-id "<task-id>"`; it shows status, gates, changed files, evidence paths, blockers, and final closeout contract data. Use `--as-json` for structured output; on `PASS` it also materializes canonical `runtime/reviews/<task-id>-final-closeout.{json,md}` artifacts. Non-zero exit when status is not `PASS`.
 - Deterministic next-step guidance can be generated with `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."`; it reports the next gate command, effective `full_suite_validation` config path/enabled/placement/command, review execution policy, missing artifacts, and review trust status. This is the default task loop, not only a diagnostic fallback.
-
-## Project Discovery Snapshot
-- Discovery source: git_index_and_worktree
-- Files considered: 515
-- Detected stacks: Node.js or JavaScript, TypeScript
-- Top-level directories: .agents, .claude, .github, .idea, .node-build, .pytest_cache, .review-temp, .scripts-build, .vscode, docs
-- Full report: `garda-agent-orchestrator/live/project-discovery.md`
+<!-- garda:rule-section:agent-gates:end -->

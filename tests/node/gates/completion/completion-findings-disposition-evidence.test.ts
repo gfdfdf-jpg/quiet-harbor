@@ -10,6 +10,8 @@ import { runBuildReviewContextCommand } from '../../../../src/cli/commands/gate-
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { runCompletionGate } from '../../../../src/gates/completion';
 import { materializeReviewFindingsFollowUpTasks } from '../../../../src/gates/review/review-findings-follow-up-tasks';
+import { validateReviewFindingsDispositionEvidence } from '../../../../src/gates/review/review-findings-disposition-evidence';
+import { resolveLockedReviewFindingPolicyFromPreflight } from '../../../../src/gates/review/review-finding-disposition';
 import {
     createTempRepo,
     getOrchestratorRoot,
@@ -226,6 +228,32 @@ function rewriteValidationBindings(options: {
 }
 
 describe('gates/completion — findings disposition evidence', () => {
+    it('compares follow-up receipt paths with native case semantics while retaining path identity', () => {
+        const taskId = 'T-979-receipt-path-case';
+        const fixture = seedCompletionFixture({ taskId, findingSeverity: 'low' });
+        try {
+            const materialized = materializeReviewFindingsFollowUpTasks({ repoRoot: fixture.repoRoot, taskId, reviewType: 'code' });
+            assert.equal(materialized.status, 'MATERIALIZED', materialized.violations.join('\n'));
+            const receiptPath = path.join(fixture.reviewsRoot, `${taskId}-code-receipt.json`);
+            const validationPath = path.join(fixture.reviewsRoot, `${taskId}-code-findings-validation.json`);
+            const validationText = fs.readFileSync(validationPath, 'utf8');
+            const preflight = JSON.parse(fs.readFileSync(fixture.preflightPath, 'utf8')) as Record<string, unknown>;
+            const check = (expectedReceiptPath: string) => validateReviewFindingsDispositionEvidence({
+                repoRoot: fixture.repoRoot, receipt: JSON.parse(fs.readFileSync(receiptPath, 'utf8')), receiptPath,
+                reviewArtifactPath: path.join(fixture.reviewsRoot, `${taskId}-code.md`),
+                expectedTaskId: taskId, expectedReviewType: 'code', expectedReceiptPath,
+                validationArtifact: JSON.parse(validationText), validationArtifactPath: validationPath.replace(/\\/gu, '/'),
+                validationArtifactSha256: sha256Text(validationText),
+                policyResolution: resolveLockedReviewFindingPolicyFromPreflight(preflight), authenticatedPreflight: preflight
+            });
+            const sameFile = check(receiptPath.toUpperCase());
+            assert.equal(sameFile.valid, process.platform === 'win32', sameFile.violations.join('\n'));
+            const otherFile = check(path.join(fixture.reviewsRoot, `${taskId}-test-receipt.json`));
+            assert.equal(otherFile.valid, false);
+            assert.match(otherFile.violations.join('\n'), /source receipt path mismatch/u);
+        } finally { fs.rmSync(fixture.repoRoot, { recursive: true, force: true }); }
+    });
+
     it('accepts intact validated findings and disposition evidence', () => {
         const fixture = seedCompletionFixture({ taskId: 'T-979-30-valid-findings-disposition' });
         try {
@@ -343,6 +371,57 @@ describe('gates/completion — findings disposition evidence', () => {
             );
             const passed = runCompletionGate({ repoRoot: fixture.repoRoot, preflightPath: fixture.preflightPath, taskId });
             assert.equal(passed.status, 'PASSED', JSON.stringify(passed.violations, null, 2));
+        } finally {
+            fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('lets reuse defer grouped follow-up materialization but keeps closeout and per-finding mode strict', () => {
+        const taskId = 'T-979-30-grouped-follow-up-reuse';
+        const fixture = seedCompletionFixture({ taskId, findingSeverity: 'low' });
+        try {
+            const receiptPath = path.join(fixture.reviewsRoot, `${taskId}-code-receipt.json`);
+            const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+            const validationPath = path.join(fixture.reviewsRoot, `${taskId}-code-findings-validation.json`);
+            const validationText = fs.readFileSync(validationPath, 'utf8');
+            let authenticatedPreflight = JSON.parse(fs.readFileSync(fixture.preflightPath, 'utf8')) as Record<string, unknown>;
+            const check = (allowPendingGroupedFollowUp: boolean) => validateReviewFindingsDispositionEvidence({
+                repoRoot: fixture.repoRoot,
+                receipt,
+                receiptPath,
+                reviewArtifactPath: path.join(fixture.reviewsRoot, `${taskId}-code.md`),
+                expectedTaskId: taskId,
+                expectedReviewType: 'code',
+                validationArtifact: JSON.parse(validationText),
+                validationArtifactPath: validationPath.replace(/\\/gu, '/'),
+                validationArtifactSha256: sha256Text(validationText),
+                policyResolution: resolveLockedReviewFindingPolicyFromPreflight(authenticatedPreflight),
+                allowPendingGroupedFollowUp,
+                authenticatedPreflight
+            });
+            const missingFollowUp = (violations: string[]) => violations.some((violation) => (
+                violation.includes('Review findings follow-up artifact') && violation.includes('is missing')));
+
+            assert.ok(missingFollowUp(check(true).violations), 'per-finding mode keeps the materialization requirement');
+
+            const preflight = JSON.parse(fs.readFileSync(fixture.preflightPath, 'utf8')) as Record<string, unknown>;
+            preflight.profile_policy_snapshot = {
+                ...(preflight.profile_policy_snapshot as Record<string, unknown> || {}),
+                review_follow_up_policy: { schema_version: 1, materialization_mode: 'grouped_by_parent' }
+            };
+            writeJson(fixture.preflightPath, preflight);
+            assert.ok(missingFollowUp(check(true).violations), 'an unauthenticated canonical policy edit cannot enable pending reuse');
+            authenticatedPreflight = preflight;
+            writeJson(fixture.preflightPath, { ...preflight, profile_policy_snapshot: {
+                ...(preflight.profile_policy_snapshot as Record<string, unknown>),
+                review_follow_up_policy: { schema_version: 1, materialization_mode: 'per_finding' }
+            } });
+            const deferred = check(true);
+            assert.equal(missingFollowUp(deferred.violations), false, deferred.violations.join('\n'));
+            assert.ok(missingFollowUp(check(false).violations), 'closeout callers still require the grouped artifact');
+            const followUpPath = path.join(fixture.reviewsRoot, `${taskId}-code-findings-follow-ups.json`);
+            fs.symlinkSync(path.join(fixture.repoRoot, 'absent-follow-ups'), followUpPath, process.platform === 'win32' ? 'junction' : 'file');
+            assert.equal(check(true).valid, false, 'a dangling follow-up link is present and must never be treated as pending materialization');
         } finally {
             fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
         }

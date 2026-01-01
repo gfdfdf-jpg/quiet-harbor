@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto';
 import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
+import { lstatFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { splitNulList } from '../../core/git-helpers';
 import {
-    readGitTreeEntriesForPaths,
-    runGit,
-    runGitBinary,
-    splitNulList
-} from '../../core/git-helpers';
+    readWipGitTreeEntries as readGitTreeEntriesForPaths,
+    runWipGit as runGit,
+    runWipGitBinary as runGitBinary,
+    WIP_GIT_TIMEOUT_MS,
+    WIP_GIT_MAX_BUFFER_BYTES
+} from '../shared/wip-git';
 import type { GitTreeEntry } from '../../core/git-helpers';
 import { isPlainRecord } from '../../core/records';
 import {
@@ -41,6 +44,8 @@ import type {
     SplitRequiredWipTrackedFileEvidence,
     SplitRequiredWipUntrackedFileEvidence
 } from './split-required-wip-contracts';
+
+const LEGACY_TASK_QUEUE_LOCK_OWNER_PATH = `${TASK_QUEUE_FILENAME}.garda-status-sync.lock/owner.json`;
 
 interface TrackedChangeFiles {
     staged: Set<string>;
@@ -101,12 +106,13 @@ function sameFileSnapshot(left: fs.Stats, right: fs.Stats): boolean {
 }
 
 function collectTrackedChangeFiles(repoRoot: string): TrackedChangeFiles {
+    // Path inventory must retain both rename endpoints independently of patch presentation.
     const staged = new Set(
-        splitNulList(runGitBinary(repoRoot, ['diff', '--name-only', '--cached', '-z']))
+        splitNulList(runGitBinary(repoRoot, ['diff', '--no-renames', '--name-only', '--cached', '-z']))
             .map(normalizeGitPath)
     );
     const unstaged = new Set(
-        splitNulList(runGitBinary(repoRoot, ['diff', '--name-only', '-z']))
+        splitNulList(runGitBinary(repoRoot, ['diff', '--no-renames', '--name-only', '-z']))
             .map(normalizeGitPath)
     );
     return {
@@ -132,6 +138,7 @@ function excludeGateOwnedQueueFiles(changes: TrackedChangeFiles): TrackedChangeF
 function collectVisibleUntrackedFiles(repoRoot: string): string[] {
     return splitNulList(runGitBinary(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z']))
         .map(normalizeGitPath)
+        .filter((relativePath) => relativePath !== LEGACY_TASK_QUEUE_LOCK_OWNER_PATH)
         .sort();
 }
 
@@ -250,7 +257,7 @@ function writeExclusiveCaptureFile(filePath: string, content: Buffer): CaptureFi
     return {
         path: filePath,
         content,
-        identity: fs.lstatSync(filePath)
+        identity: lstatFileIdentitySync(filePath)
     };
 }
 
@@ -287,14 +294,14 @@ function readStableRepoFile(
     let current = normalizedRepoRoot;
     for (const segment of parentRelative.split(path.sep).filter(Boolean)) {
         current = path.join(current, segment);
-        const ancestorIdentity = fs.lstatSync(current);
+        const ancestorIdentity = lstatFileIdentitySync(current);
         if (!ancestorIdentity.isDirectory() || ancestorIdentity.isSymbolicLink()) {
             throw new Error(
                 `${label} path ancestry contains a symbolic link, junction, or non-directory: ${normalizePath(current)}`
             );
         }
     }
-    const identity = fs.lstatSync(sourcePath);
+    const identity = lstatFileIdentitySync(sourcePath);
     if (!identity.isFile() || identity.isSymbolicLink()) {
         throw new Error(`${label} must be a regular file: ${relativePath}`);
     }
@@ -304,7 +311,7 @@ function readStableRepoFile(
         throw new Error(`${label} resolved outside repository root: ${relativePath}`);
     }
     const content = fs.readFileSync(sourcePath);
-    const afterRead = fs.lstatSync(sourcePath);
+    const afterRead = lstatFileIdentitySync(sourcePath);
     if (!sameFileSnapshot(identity, afterRead)) {
         throw new Error(`${label} changed while reading: ${relativePath}`);
     }
@@ -392,7 +399,7 @@ function ensureDirectoryTreeWithoutLinks(repoRoot: string, directoryPath: string
         if (!fs.existsSync(current)) {
             fs.mkdirSync(current);
         }
-        const identity = fs.lstatSync(current);
+        const identity = lstatFileIdentitySync(current);
         if (!identity.isDirectory() || identity.isSymbolicLink()) {
             throw new Error(
                 `split-required WIP directory ancestry contains a symbolic link, junction, or non-directory: ${normalizePath(current)}`
@@ -416,7 +423,7 @@ function validateCaptureRootLocation(
         );
     }
     ensureDirectoryTreeWithoutLinks(normalizedRepoRoot, normalizedCaptureRoot);
-    const identity = fs.lstatSync(normalizedCaptureRoot);
+    const identity = lstatFileIdentitySync(normalizedCaptureRoot);
     if (!identity.isDirectory() || identity.isSymbolicLink()) {
         throw new Error(
             `split-required WIP capture root must be a regular directory: ${normalizePath(normalizedCaptureRoot)}`
@@ -450,7 +457,7 @@ function createExclusiveCaptureRoot(
 }
 
 function verifyCaptureFile(snapshot: CaptureFileSnapshot, label: string): void {
-    const identity = fs.lstatSync(snapshot.path);
+    const identity = lstatFileIdentitySync(snapshot.path);
     if (!identity.isFile()
         || identity.isSymbolicLink()
         || !sameFileIdentity(snapshot.identity, identity)) {
@@ -735,6 +742,9 @@ function validatePreparedCaptureSuspended(
 function runGitWithInput(repoRoot: string, args: string[], input: Buffer): void {
     childProcess.execFileSync('git', ['-C', repoRoot, ...args], {
         input,
+        timeout: WIP_GIT_TIMEOUT_MS,
+        maxBuffer: WIP_GIT_MAX_BUFFER_BYTES,
+        windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe']
     });
 }
@@ -746,7 +756,7 @@ function restoreUntrackedSnapshot(
     const targetPath = resolveRepoPath(repoRoot, snapshot.evidence.path);
     try {
         if (fs.existsSync(targetPath)) {
-            const identity = fs.lstatSync(targetPath);
+            const identity = lstatFileIdentitySync(targetPath);
             if (!identity.isFile()
                 || identity.isSymbolicLink()
                 || !fs.readFileSync(targetPath).equals(snapshot.content)) {
@@ -791,7 +801,12 @@ function rollbackSuspension(
         violations.push(...restoreUntrackedSnapshot(repoRoot, snapshot));
     }
     if (violations.length === 0) {
-        violations.push(...validateWorkspaceMatchesPreparedCapture(repoRoot, prepared, false));
+        try {
+            violations.push(...validateWorkspaceMatchesPreparedCapture(repoRoot, prepared, false));
+        } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            violations.push(`failed to verify restored WIP after suspension failure: ${message}`);
+        }
     }
     return violations;
 }
@@ -821,7 +836,7 @@ function suspendUntrackedSnapshot(
         throw new Error(`untracked WIP quarantine target already exists: ${snapshot.evidence.path}`);
     }
     fs.renameSync(sourcePath, quarantinePath);
-    const quarantinedIdentity = fs.lstatSync(quarantinePath);
+    const quarantinedIdentity = lstatFileIdentitySync(quarantinePath);
     if (!quarantinedIdentity.isFile()
         || quarantinedIdentity.isSymbolicLink()
         || !sameFileIdentity(snapshot.sourceIdentity, quarantinedIdentity)
@@ -840,16 +855,144 @@ function blockedCaptureResult(params: {
     untrackedFiles: string[];
     violations: string[];
     retainCapture?: boolean;
+    checkoutState?: SplitRequiredWipCheckoutState;
 }): SplitRequiredWipCaptureResult {
     const retainCapture = Boolean(params.retainCapture && params.prepared);
     return {
         status: 'BLOCKED',
+        checkout_state: params.checkoutState || 'restored',
         manifest_path: retainCapture ? normalizePath(params.prepared!.manifestPath) : null,
         manifest_sha256: retainCapture ? params.prepared!.manifestSha256 : null,
         tracked_files: params.trackedFiles,
         untracked_files: params.untrackedFiles,
         violations: params.violations
-    };
+    } as SplitRequiredWipCaptureResult;
+}
+
+type SplitRequiredWipCheckoutState = 'suspended' | 'restored' | 'indeterminate';
+
+function inspectCapturedWorkspaceSuspension(
+    repoRoot: string,
+    manifest: SplitRequiredWipManifest
+): {
+    checkoutState: SplitRequiredWipCheckoutState;
+    violations: string[];
+} {
+    try {
+        const currentHead = getHeadCommit(repoRoot);
+        if (currentHead !== manifest.base_commit) {
+            return {
+                checkoutState: 'indeterminate',
+                violations: [
+                    `split-required WIP checkout state identity mismatch: expected HEAD ${manifest.base_commit}; found ${currentHead}`
+                ]
+            };
+        }
+        const currentTracked = excludeGateOwnedQueueFiles(collectTrackedChangeFiles(repoRoot));
+        const trackedChanges = currentTracked.all;
+        const visibleUntrackedFiles = collectVisibleUntrackedFiles(repoRoot);
+        const capturedUntrackedAbsent = manifest.untracked_files.every((entry) => (
+            isRepoPathAbsent(repoRoot, entry.path)
+        ));
+        if (trackedChanges.length === 0
+            && visibleUntrackedFiles.length === 0
+            && capturedUntrackedAbsent) {
+            const finalHead = getHeadCommit(repoRoot);
+            if (finalHead !== currentHead) {
+                return {
+                    checkoutState: 'indeterminate',
+                    violations: [
+                        `split-required WIP checkout state identity changed during inspection: expected HEAD ${currentHead}; found ${finalHead}`
+                    ]
+                };
+            }
+            return {
+                checkoutState: 'suspended',
+                violations: []
+            };
+        }
+
+        const restoredViolations: string[] = [];
+        const expectedTrackedPaths = manifest.tracked_files.map((entry) => entry.path).sort();
+        if (JSON.stringify(trackedChanges) !== JSON.stringify(expectedTrackedPaths)) {
+            restoredViolations.push('tracked WIP path set does not match the retained capture.');
+        }
+        const expectedStaged = new Set(
+            manifest.tracked_files.filter((entry) => entry.staged).map((entry) => entry.path)
+        );
+        const expectedUnstaged = new Set(
+            manifest.tracked_files.filter((entry) => entry.unstaged).map((entry) => entry.path)
+        );
+        if (JSON.stringify([...currentTracked.staged].sort()) !== JSON.stringify([...expectedStaged].sort())) {
+            restoredViolations.push('staged WIP path set does not match the retained capture.');
+        }
+        if (JSON.stringify([...currentTracked.unstaged].sort()) !== JSON.stringify([...expectedUnstaged].sort())) {
+            restoredViolations.push('unstaged WIP path set does not match the retained capture.');
+        }
+        const stagedPatch = buildCurrentPatch(repoRoot, ['diff', '--binary', '--cached'], expectedStaged);
+        const unstagedPatch = buildCurrentPatch(repoRoot, ['diff', '--binary'], expectedUnstaged);
+        if (sha256Buffer(stagedPatch) !== manifest.patches.staged.sha256
+            || stagedPatch.byteLength !== manifest.patches.staged.bytes) {
+            restoredViolations.push('staged WIP content does not match the retained capture.');
+        }
+        if (sha256Buffer(unstagedPatch) !== manifest.patches.unstaged.sha256
+            || unstagedPatch.byteLength !== manifest.patches.unstaged.bytes) {
+            restoredViolations.push('unstaged WIP content does not match the retained capture.');
+        }
+        for (const entry of manifest.tracked_files) {
+            if (entry.worktree_sha256 === null) {
+                if (!isRepoPathAbsent(repoRoot, entry.path)) {
+                    restoredViolations.push(`restored tracked WIP path should be absent: ${entry.path}`);
+                }
+                continue;
+            }
+            const currentSource = readStableRepoFile(repoRoot, entry.path, 'restored tracked WIP source');
+            if (sha256Buffer(currentSource.content) !== entry.worktree_sha256) {
+                restoredViolations.push(`restored tracked WIP content changed: ${entry.path}`);
+            }
+        }
+        const expectedUntrackedPaths = new Set(manifest.untracked_files.map((entry) => entry.path));
+        if (visibleUntrackedFiles.some((relativePath) => !expectedUntrackedPaths.has(relativePath))) {
+            restoredViolations.push('visible untracked WIP path set does not match the retained capture.');
+        }
+        for (const entry of manifest.untracked_files) {
+            const currentSource = readStableRepoFile(repoRoot, entry.path, 'restored untracked WIP source');
+            if (currentSource.content.byteLength !== entry.bytes
+                || sha256Buffer(currentSource.content) !== entry.sha256) {
+                restoredViolations.push(`restored untracked WIP content changed: ${entry.path}`);
+            }
+        }
+        const finalHead = getHeadCommit(repoRoot);
+        if (finalHead !== currentHead) {
+            restoredViolations.push(
+                `split-required WIP checkout state identity changed during inspection: expected HEAD ${currentHead}; found ${finalHead}`
+            );
+        }
+        return restoredViolations.length === 0
+            ? { checkoutState: 'restored', violations: [] }
+            : {
+                checkoutState: 'indeterminate',
+                violations: [
+                    'retained split-required WIP checkout is neither verified suspended nor restored.',
+                    ...restoredViolations
+                ]
+            };
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+            checkoutState: 'indeterminate',
+            violations: [`split-required WIP checkout state inspection failed: ${message}`]
+        };
+    }
+}
+
+function isRepoPathAbsent(repoRoot: string, relativePath: string): boolean {
+    try {
+        lstatFileIdentitySync(resolveRepoPath(repoRoot, relativePath));
+        return false;
+    } catch (error: unknown) {
+        return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+    }
 }
 
 export function captureAndSuspendSplitRequiredWip(params: {
@@ -858,6 +1001,7 @@ export function captureAndSuspendSplitRequiredWip(params: {
     preflightPath: string;
     guardKind: SplitRequiredWipGuardKind;
     guardReason: string;
+    reuseExistingCapture?: boolean;
 }): SplitRequiredWipCaptureResult {
     const repoRoot = path.resolve(params.repoRoot || '.');
     const preflightPath = resolveInputPathInsideRepo(repoRoot, params.preflightPath, 'PreflightPath');
@@ -869,21 +1013,36 @@ export function captureAndSuspendSplitRequiredWip(params: {
             violations: ['split-required WIP capture requires a git worktree.']
         });
     }
-    const current = findCurrentCapturedManifest({
+    const current = params.reuseExistingCapture === false ? null : findCurrentCapturedManifest({
         repoRoot,
         taskId,
         preflightPath,
         guardKind: params.guardKind
     });
     if (current) {
-        return {
-            status: 'ALREADY_CAPTURED',
-            manifest_path: normalizePath(current.path),
-            manifest_sha256: sha256Buffer(fs.readFileSync(current.path)),
-            tracked_files: current.manifest.tracked_files.map((entry) => entry.path).sort(),
-            untracked_files: current.manifest.untracked_files.map((entry) => entry.path).sort(),
-            violations: []
-        };
+        const inspection = inspectCapturedWorkspaceSuspension(repoRoot, current.manifest);
+        if (inspection.checkoutState === 'suspended') {
+            return {
+                status: 'ALREADY_CAPTURED',
+                checkout_state: 'suspended',
+                manifest_path: normalizePath(current.path),
+                manifest_sha256: sha256Buffer(fs.readFileSync(current.path)),
+                tracked_files: current.manifest.tracked_files.map((entry) => entry.path).sort(),
+                untracked_files: current.manifest.untracked_files.map((entry) => entry.path).sort(),
+                violations: []
+            } as SplitRequiredWipCaptureResult;
+        }
+        if (inspection.checkoutState === 'indeterminate') {
+            return {
+                status: 'BLOCKED',
+                checkout_state: 'indeterminate',
+                manifest_path: normalizePath(current.path),
+                manifest_sha256: sha256Buffer(fs.readFileSync(current.path)),
+                tracked_files: current.manifest.tracked_files.map((entry) => entry.path).sort(),
+                untracked_files: current.manifest.untracked_files.map((entry) => entry.path).sort(),
+                violations: inspection.violations
+            } as SplitRequiredWipCaptureResult;
+        }
     }
 
     const preflightScope = readPreflightChangedFileScope(repoRoot, preflightPath, taskId);
@@ -1013,12 +1172,13 @@ export function captureAndSuspendSplitRequiredWip(params: {
 
         return {
             status: 'CAPTURED',
+            checkout_state: 'suspended',
             manifest_path: normalizePath(prepared.manifestPath),
             manifest_sha256: prepared.manifestSha256,
             tracked_files: prepared.manifest.tracked_files.map((entry) => entry.path).sort(),
             untracked_files: prepared.manifest.untracked_files.map((entry) => entry.path).sort(),
             violations: []
-        };
+        } as SplitRequiredWipCaptureResult;
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
         const rollbackViolations = suspensionStarted
@@ -1032,17 +1192,25 @@ export function captureAndSuspendSplitRequiredWip(params: {
                 prepared.captureRootIdentity
             )
             : [];
+        const suspensionInspection = rollbackViolations.length > 0
+            ? inspectCapturedWorkspaceSuspension(repoRoot, prepared.manifest)
+            : null;
         const violations = [
             `split-required WIP capture transaction failed: ${message}`,
             ...rollbackViolations,
-            ...cleanupViolations
+            ...cleanupViolations,
+            ...(suspensionInspection?.violations || [])
         ];
+        const checkoutState: SplitRequiredWipCheckoutState = rollbackViolations.length === 0
+            ? 'restored'
+            : suspensionInspection!.checkoutState;
         return blockedCaptureResult({
             prepared,
             trackedFiles: trackedChanges.all,
             untrackedFiles: capturedUntrackedFiles,
             violations,
-            retainCapture: rollbackViolations.length > 0 || cleanupViolations.length > 0
+            retainCapture: rollbackViolations.length > 0 || cleanupViolations.length > 0,
+            checkoutState
         });
     }
 }

@@ -42,6 +42,10 @@ const ENGLISH_LOCAL_UI_TEXT = Object.freeze({
     noticeActionsDisabled: 'Task details are loaded on demand from the local server. The server is bound to 127.0.0.1 and stops when this CLI process exits.',
     languageTitle: 'Language',
     languageHelp: 'UI language is local to this browser page. Commands, task IDs, config keys, enum values, file paths, and raw outputs stay unchanged.',
+    themeTitle: 'Theme',
+    themeSystem: 'Match system',
+    themeLight: 'Light',
+    themeDark: 'Dark',
     serverStatusTitle: 'Server Status',
     loadingServerSession: 'Loading server session...',
     iAmHere: "I'm here",
@@ -680,6 +684,48 @@ export const LOCAL_UI_TASK_CLOSURE_POLICY_TEXT: Readonly<
 export function formatLocalUiLanguageCliChoices(): string {
     return LOCAL_UI_LANGUAGES.map((language) => language.id).join('|');
 }
+
+const ENGLISH_LOCAL_UI_TASK_PROGRESS_TEXT = Object.freeze({
+    title: 'Task progress',
+    help: 'Recorded progress and the next required action. Remaining checks can still fail.',
+    completedStages: 'Completed stages',
+    currentStage: 'Current stage',
+    remainingStages: 'Remaining stages',
+    noCompletedStages: 'No confirmed completed stages.',
+    noCurrentStage: 'No current stage reported.',
+    noRemainingStages: 'No remaining stages reported.',
+    nextAction: 'Next action',
+    noNextAction: 'No next action reported.',
+    command: 'Next command',
+    copy: 'Copy command',
+    copied: 'Command copied.',
+    selectToCopy: 'Command selected. Copy it using your browser or keyboard.',
+    finalReport: 'Final report',
+    loadReport: 'Load existing report',
+    rawReport: 'Original report file',
+    storedReportHelp: 'The stored report keeps its original wording and language. The summary below uses recorded task data.',
+    currentSummary: 'Current summary',
+    recordedSummary: 'Recorded task summary',
+    summaryTruncated: 'The summary is bounded; inspect the existing task and evidence details for the remaining entries.',
+    legacy: 'Report without current completion evidence (legacy)',
+    invalidReport: 'The report response does not match this task or its bounded read contract.',
+    active: 'In progress',
+    blocked: 'Blocked',
+    stale: 'Stale evidence',
+    unknown: 'Unknown progress',
+    incomplete: 'Incomplete evidence',
+    completed: 'Completed',
+    unavailable: 'Unavailable',
+    available: 'Available',
+    missing: 'Missing',
+    pending: 'Pending',
+    failed: 'Failed'
+} as const);
+
+export const LOCAL_UI_TASK_PROGRESS_TEXT = buildImportedLanguageMap(
+    { en: ENGLISH_LOCAL_UI_TASK_PROGRESS_TEXT as Readonly<Record<string, string>> },
+    (pack) => Object.freeze({ ...ENGLISH_LOCAL_UI_TASK_PROGRESS_TEXT, ...pack.LOCAL_UI_TASK_PROGRESS_TEXT })
+);
 
 export function isLocalUiLanguage(value: unknown): value is LocalUiLanguage {
     return typeof value === 'string'

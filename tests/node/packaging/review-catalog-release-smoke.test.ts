@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 
+import { withPackageRootLock } from '../../../scripts/node-foundation/release-validation/package-root-lock';
 import { handleReviewCatalog } from '../../../src/cli/commands/review-catalog-command';
 import { BUILT_IN_REVIEW_TYPE_IDS } from '../../../src/core/review-catalog';
 import { analyzeReviewCatalogMigrationParity } from '../../../src/core/review-catalog-migration';
@@ -18,7 +19,8 @@ const PACKAGE_JSON = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'u
     files: string[];
 };
 const CUSTOM_REVIEW_ID = 'library-compatibility';
-const NPM_COMMAND_TIMEOUT_MS = 120_000;
+// Installing the packed 1591-file release on hosted Windows runners can exceed two minutes.
+const NPM_COMMAND_TIMEOUT_MS = 300_000;
 
 type CommandResult = Record<string, any>;
 
@@ -125,15 +127,18 @@ function installPackagedCustomCatalogFixture(
     tempRoot: string,
     requiredPackagePaths: string[]
 ): string {
-    const dryRun = runNpm(['pack', '--dry-run', '--ignore-scripts', '--json'], repoRoot);
-    const sourceReport = parseNpmPackReport(dryRun.stdout);
-    const packedPaths = new Set(sourceReport.files.map((entry) => entry.path.replace(/\\/gu, '/')));
-    for (const relativePath of requiredPackagePaths) {
-        assert.ok(packedPaths.has(relativePath), `${relativePath} must be present in the npm package report`);
-    }
-
     const stagingRoot = path.join(tempRoot, 'package-staging');
-    stagePackageFiles(repoRoot, stagingRoot, sourceReport);
+    // The listing and the copy both read the shared repository root: while they run, no other test may add or
+    // remove packed files (the package-surface measurement creates and removes template/CLAUDE.md in that root).
+    withPackageRootLock(repoRoot, () => {
+        const dryRun = runNpm(['pack', '--dry-run', '--ignore-scripts', '--json'], repoRoot);
+        const sourceReport = parseNpmPackReport(dryRun.stdout);
+        const packedPaths = new Set(sourceReport.files.map((entry) => entry.path.replace(/\\/gu, '/')));
+        for (const relativePath of requiredPackagePaths) {
+            assert.ok(packedPaths.has(relativePath), `${relativePath} must be present in the npm package report`);
+        }
+        stagePackageFiles(repoRoot, stagingRoot, sourceReport);
+    });
     configurePackagedCustomCatalog(stagingRoot);
 
     const packDestination = path.join(tempRoot, 'packed');
@@ -306,6 +311,11 @@ test('packed release fixture materializes a custom catalog across CLI, UI, and m
             assert.equal(fs.readFileSync(filePath, 'utf8'), beforeText, `${filePath} changed during preview`);
         }
     } finally {
-        fs.rmSync(tempRoot, { recursive: true, force: true });
+        fs.rmSync(tempRoot, {
+            recursive: true,
+            force: true,
+            maxRetries: 20,
+            retryDelay: 100
+        });
     }
 });

@@ -10,6 +10,7 @@ import {
     CONTEXT_RULE_FILES,
     GENERATED_RULE_FILES,
     selectRuleSource,
+    selectRuleSources,
     applyContextDefaults,
     applyAssistantDefaults,
     generateProjectMemorySummary,
@@ -20,6 +21,7 @@ import {
     PROJECT_MEMORY_MAP_READ_GUIDANCE,
     PROJECT_MEMORY_MAP_WRITE_CONTRACT
 } from '../../../src/core/project-memory';
+import { parseProjectValidationContract } from '../../../src/core/project-validation-recipes';
 
 function findRepoRoot() {
     let current = __dirname;
@@ -32,7 +34,53 @@ function findRepoRoot() {
     throw new Error('Cannot resolve repo root.');
 }
 
+describe('expected-RED operator guidance', () => {
+    it('materializes explicit approval and stale RED exits in both workflow rules', () => {
+        const repoRoot = findRepoRoot();
+        for (const name of ['40-commands.md', '80-task-workflow.md']) {
+            const source = selectRuleSources(name, {
+                targetRoot: repoRoot,
+                templateRuleRoot: path.join(repoRoot, 'template/docs/agent-rules'),
+                liveRuleRoot: path.join(repoRoot, 'live/docs/agent-rules')
+            }).find(candidate => candidate.origin === 'template');
+            assert.ok(source);
+            const rule = fs.readFileSync(source.path, 'utf8').replace(/\s+/gu, ' ');
+            assert.match(rule, /only after explicit operator approval/u);
+            assert.match(rule, /Changing a test after its RED was recorded.*invalidates that RED/u);
+            assert.match(rule, /fresh RED for the current test bytes/u);
+            assert.match(rule, /with operator approval remove.*Test-first: expected-red/u);
+            assert.match(rule, /tests, compile, full suite and every required review remain mandatory/u);
+            assert.match(rule, /Do not use.*task-reset.*for this/u);
+        }
+    });
+});
+
 describe('review catalog materialization contracts', () => {
+    it('publishes a parseable v1 declaration and offers governed recipe safety guidance', () => {
+        const repoRoot = findRepoRoot();
+        const guide = fs.readFileSync(path.join(repoRoot, 'docs/project-validation-recipes.md'), 'utf8');
+        const example = guide.match(/```json\r?\n([\s\S]*?)\r?\n```/u);
+        assert.ok(example, 'guide must contain the complete declaration shape');
+        const contract = parseProjectValidationContract(JSON.parse(example[1]));
+        const recipe = contract.recipes[0];
+        assert.equal(recipe.purpose, 'test');
+        assert.equal(recipe.result_format, 'tap');
+        assert.equal(recipe.max_attempts, 1);
+        assert.ok(recipe.inputs.some(input => input.role === 'source'));
+        assert.ok(recipe.inputs.some(input => input.role === 'test'));
+        assert.equal(recipe.targets[0].selector, 'прибавление一');
+        const source = selectRuleSources('70-security.md', {
+            targetRoot: repoRoot,
+            templateRuleRoot: path.join(repoRoot, 'template/docs/agent-rules'),
+            liveRuleRoot: path.join(repoRoot, 'live/docs/agent-rules')
+        }).find(candidate => candidate.origin === 'template');
+        assert.equal(source?.origin, 'template');
+        const rule = fs.readFileSync(source!.path, 'utf8');
+        assert.ok(rule.includes('## Project Validation Recipes'));
+        assert.ok(rule.includes('UNRESOLVED'));
+        assert.ok(rule.includes('independent semantic review'));
+    });
+
     it('keeps canonical task, skill, and provider guidance compact and legacy-compatible', () => {
         const repoRoot = findRepoRoot();
         const taskWorkflow = fs.readFileSync(
@@ -175,7 +223,7 @@ describe('selectRuleSource', () => {
         }
     });
 
-    it('prefers live for non-context, non-core rules', () => {
+    it('prefers templates for Garda-owned security rules', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-rules-live-'));
         try {
             const templateRuleRoot = path.join(tmpDir, 'template');
@@ -187,7 +235,7 @@ describe('selectRuleSource', () => {
             fs.writeFileSync(path.join(liveRuleRoot, '70-security.md'), 'live');
 
             const result = selectRuleSource('70-security.md', { targetRoot, liveRuleRoot, templateRuleRoot });
-            assert.equal(result!.origin, 'live-existing');
+            assert.equal(result!.origin, 'template');
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
@@ -264,6 +312,17 @@ describe('applyContextDefaults', () => {
         const overlay = '## Project Discovery Snapshot\n- New data';
         const result = applyContextDefaults(content, '10-project-context.md', overlay);
         assert.ok(result!.includes('New data'));
+    });
+
+    it('replaces a final overlay section completely, leaving no stale snapshot data', () => {
+        const content = '# Commands\n\n## Project Discovery Snapshot\n- Files considered: 515\n'
+            + '- Detected stacks: Node.js or JavaScript, TypeScript\n- Full report: `live/project-discovery.md`\n';
+        const overlay = '## Project Discovery Snapshot\n- Detected stacks: Go';
+        const result = applyContextDefaults(content, '40-commands.md', overlay)!;
+        assert.equal(result.match(/## Project Discovery Snapshot/gu)?.length, 1);
+        assert.ok(result.includes('Detected stacks: Go'));
+        assert.ok(!result.includes('Files considered: 515'));
+        assert.ok(!result.includes('Node.js or JavaScript'));
     });
 });
 
@@ -548,5 +607,35 @@ describe('generateProjectMemorySummary', () => {
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
+    });
+});
+
+describe('literal dollar text in generated content', () => {
+    it('keeps $&, $` and $\' literally when replacing the discovery snapshot', () => {
+        const content = '# Commands\n\n## Project Discovery Snapshot\n- Old data\n';
+        const overlay = '## Project Discovery Snapshot\n- Command: echo "$&" "$`" "$\'" "$1"';
+        const result = applyContextDefaults(content, '40-commands.md', overlay)!;
+        assert.ok(result.includes('- Command: echo "$&" "$`" "$\'" "$1"'));
+        assert.ok(!result.includes('Old data'));
+    });
+});
+
+describe('discovery snapshot upgrade from earlier releases', () => {
+    it('removes every earlier snapshot and preserves the following subsection', () => {
+        const content = [
+            '# Commands', '', '## Project Discovery Snapshot', '- Discovery source: git_index_and_worktree',
+            '- Files considered: 515', '- Detected stacks: Node.js or JavaScript, TypeScript', '',
+            '## Project Discovery Snapshot', '- Files considered: 5', '- Detected stacks: Go', '',
+            '### Manual Validation Evidence Selector', 'Keep this rule text.', '', '## Later Section', 'tail'
+        ].join('\r\n');
+        const overlay = '## Project Discovery Snapshot\r\n- Detected stacks: Go\r\n- Files considered: 6';
+        const result = applyContextDefaults(content, '40-commands.md', overlay)!;
+        assert.equal(result.match(/## Project Discovery Snapshot/gu)?.length, 1);
+        assert.ok(!result.includes('Files considered: 515'));
+        assert.ok(!result.includes('Node.js or JavaScript'));
+        assert.ok(result.includes('- Files considered: 6'));
+        assert.ok(result.includes('### Manual Validation Evidence Selector\r\nKeep this rule text.'));
+        assert.ok(result.indexOf('Files considered: 6') < result.indexOf('### Manual Validation Evidence Selector'));
+        assert.ok(result.includes('## Later Section\r\ntail'));
     });
 });

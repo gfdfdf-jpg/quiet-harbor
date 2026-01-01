@@ -1,4 +1,4 @@
-import { matchAnyRegex } from '../../gate-runtime/text-utils';
+import { declaredFileRole, isTestScopePath } from '../../core/file-role-bindings';
 import {
     readStagedBlobFingerprints,
     type StagedBlobFingerprints
@@ -20,9 +20,11 @@ import {
 import { normalizePath, stringSha256, testPathPrefix } from '../shared/helpers';
 import {
     computeReviewRelevantScopeFingerprint,
-    computeReviewReuseCodeScopeFingerprint
+    computeReviewReuseCodeScopeFingerprint,
+    resolveDocumentationReviewScopeHash
 } from '../review-reuse/review-reuse';
 import { isCloseoutEvidencePath } from './closeout-evidence-paths';
+import { canonicalPathList, pathListSha256 } from '../shared/canonical-path-list';
 
 export { DOMAIN_SCOPE_NAMES } from '../../core/domain-scope-contracts';
 export type {
@@ -40,7 +42,7 @@ function normalizeDomainScopeFiles(value: unknown): string[] {
     if (!Array.isArray(value)) {
         return [];
     }
-    return [...new Set(value.map((entry) => normalizePath(entry)).filter(Boolean))].sort();
+    return canonicalPathList(value.map((entry) => normalizePath(entry)).filter(Boolean));
 }
 
 function classifyDomainFile(
@@ -51,17 +53,18 @@ function classifyDomainFile(
     if (isCloseoutEvidencePath(normalizedPath)) {
         return 'closeout';
     }
+    const role = declaredFileRole(normalizedPath, classificationConfig.file_roles);
+    if (role === 'source') return 'implementation';
+    const protectedControlPlane = testPathPrefix(normalizedPath, classificationConfig.protected_control_plane_roots);
+    if (role === 'test' && !protectedControlPlane) return 'test';
     if (isSafeOrdinaryDocumentationPath(normalizedPath, classificationConfig)) {
         return 'docs';
     }
-    const testTriggered = matchAnyRegex(normalizedPath, classificationConfig.test_trigger_regexes, {
-        skipInvalidRegex: true,
-        caseInsensitive: true
-    });
+    const testTriggered = isTestScopePath(normalizedPath, classificationConfig.test_trigger_regexes,
+        protectedControlPlane ? undefined : classificationConfig.file_roles);
     if (testTriggered) {
         return 'test';
     }
-    const protectedControlPlane = testPathPrefix(normalizedPath, classificationConfig.protected_control_plane_roots);
     if (protectedControlPlane && isRuntimeCodeLikePath(
         normalizedPath,
         classificationConfig.code_like_regexes,
@@ -82,8 +85,8 @@ function buildScopeFingerprintEntry(
     domainFiles: string[],
     stagedBlobFingerprints?: StagedBlobFingerprints
 ): DomainScopeFingerprintEntry {
-    const changedFiles = [...new Set(domainFiles.map((entry) => normalizePath(entry)).filter(Boolean))].sort();
-    const changedFilesSha256 = stringSha256(changedFiles.join('\n'));
+    const changedFiles = canonicalPathList(domainFiles.map((entry) => normalizePath(entry)).filter(Boolean));
+    const changedFilesSha256 = pathListSha256(changedFiles);
     const scopeContentSha256 = buildScopeContentFingerprint(
         repoRoot,
         detectionSource,
@@ -119,7 +122,7 @@ export function buildDomainScopeFingerprints(options: {
     const detectionSource = String(options.detectionSource || 'git_auto').trim().toLowerCase() || 'git_auto';
     const includeUntracked = options.includeUntracked === true;
     const useStaged = ['git_staged_only', 'git_staged_plus_untracked'].includes(detectionSource);
-    const changedFiles = [...new Set(options.changedFiles.map((entry) => normalizePath(entry)).filter(Boolean))].sort();
+    const changedFiles = canonicalPathList(options.changedFiles.map((entry) => normalizePath(entry)).filter(Boolean));
     const stagedBlobFingerprints = useStaged
         ? readStagedBlobFingerprints(options.repoRoot, changedFiles)
         : undefined;
@@ -232,6 +235,15 @@ export function getReviewLaneScopeSha256(
         return null;
     }
     const normalizedReviewType = String(reviewType || '').trim().toLowerCase();
+    const documentationScopeSha256 = resolveDocumentationReviewScopeHash(fingerprints);
+    if (documentationScopeSha256) {
+        if (normalizedReviewType === 'test' && fingerprints.domains.test.changed_files.length > 0) {
+            return fingerprints.domains.test.scope_sha256
+                ? stringSha256(`${documentationScopeSha256}\n${fingerprints.domains.test.scope_sha256}`)
+                : null;
+        }
+        return documentationScopeSha256;
+    }
     if (normalizedReviewType === 'test') {
         return fingerprints.legacy.review_scope_sha256;
     }
@@ -295,11 +307,11 @@ export function getCombinedDomainScopeFingerprint(
     if (!fingerprints) {
         return null;
     }
-    const changedFiles = [...new Set(domains.flatMap((domain) => fingerprints.domains[domain].changed_files))].sort();
+    const changedFiles = canonicalPathList(domains.flatMap((domain) => fingerprints.domains[domain].changed_files));
     return {
         changed_files: changedFiles,
         changed_files_count: changedFiles.length,
-        changed_files_sha256: stringSha256(changedFiles.join('\n')),
+        changed_files_sha256: pathListSha256(changedFiles),
         scope_content_sha256: stringSha256(
             domains.map((domain) => `${domain}:${fingerprints.domains[domain].scope_content_sha256 || ''}`).join('\n')
         ),

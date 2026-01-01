@@ -1,5 +1,12 @@
-import * as fs from 'node:fs';
+import { readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
+import { routeRoutingAfter, routeQueryForEntries, routeTelemetryIndices, routeLatestSequence } from '../../gate-runtime/timeline/task-route-query';
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as path from 'node:path';
+import { readAuthenticatedCompileReplay } from '../review/review-artifact-recovery';
+import {
+    readTaskTimelineJsonlEntries,
+    type TaskTimelineJsonlEntry
+} from '../../gate-runtime/timeline/task-events-helpers';
 
 import {
     buildPlannedReviewerIdentity,
@@ -21,13 +28,14 @@ import {
     getLatestTaskSequenceForEventTypes,
     isPlainRecord
 } from './next-step-reviewer-launch-evidence-shared';
+import { withNextStepReviewEvidenceSnapshot } from './next-step-review-timeline-evidence';
 
 export interface MatchingReviewerDelegationStartedTelemetry {
     taskSequence: number | null;
 }
 
 export function findMatchingReviewerDelegationStartedTelemetry(options: {
-    lines: string[];
+    lines: readonly TaskTimelineJsonlEntry[];
     taskId: string;
     reviewType: string;
     reviewerIdentity: string;
@@ -42,9 +50,15 @@ export function findMatchingReviewerDelegationStartedTelemetry(options: {
 }): MatchingReviewerDelegationStartedTelemetry | null {
     const normalizedReviewContextSha256 = options.reviewContextSha256.toLowerCase();
     const normalizedRoutingEventSha256 = options.routingEventSha256.toLowerCase();
-    for (let index = options.lines.length - 1; index >= 0; index -= 1) {
+    const route = routeQueryForEntries(options.lines);
+    const indices = route ? routeTelemetryIndices(route, ['REVIEWER_DELEGATION_STARTED'], options.reviewType,
+        normalizedReviewContextSha256, normalizedRoutingEventSha256) : nativeReverseTelemetryIndices(options.lines);
+    for (const index of indices) {
         try {
-            const event = JSON.parse(options.lines[index]) as Record<string, unknown>;
+            const event = options.lines[index].record;
+            if (!event) {
+                continue;
+            }
             if (String(event.event_type || '').trim() !== 'REVIEWER_DELEGATION_STARTED') {
                 continue;
             }
@@ -90,7 +104,7 @@ export function hasMatchingReviewerDelegationStartedTelemetry(
     return findMatchingReviewerDelegationStartedTelemetry(options) != null;
 }
 
-export function hasControllerResumeAfterSequence(lines: string[], sequence: number | null): boolean {
+export function hasControllerResumeAfterSequence(lines: readonly TaskTimelineJsonlEntry[], sequence: number | null): boolean {
     if (sequence == null) {
         return false;
     }
@@ -100,9 +114,18 @@ export function hasControllerResumeAfterSequence(lines: string[], sequence: numb
         'HANDSHAKE_DIAGNOSTICS_RECORDED',
         'SHELL_SMOKE_PREFLIGHT_RECORDED'
     ]);
+    const route = routeQueryForEntries(lines);
+    if (route) {
+        const latest = routeLatestSequence(route, [...resumeEventTypes]);
+        return latest != null && latest > sequence;
+    }
     for (let index = lines.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:route_query_native_controller_resume');
         try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
+            const event = lines[index].record;
+            if (!event) {
+                continue;
+            }
             if (!resumeEventTypes.has(String(event.event_type || '').trim())) {
                 continue;
             }
@@ -119,7 +142,7 @@ export function hasControllerResumeAfterSequence(lines: string[], sequence: numb
 
 export function hasMatchingReviewerProviderFailureTelemetry(options: {
     timelineIntegrityVerified: boolean;
-    lines: string[];
+    lines: readonly TaskTimelineJsonlEntry[];
     taskId: string;
     reviewType: string;
     reviewerIdentity: string;
@@ -141,9 +164,15 @@ export function hasMatchingReviewerProviderFailureTelemetry(options: {
     }
     const normalizedReviewContextSha256 = options.reviewContextSha256.toLowerCase();
     const normalizedRoutingEventSha256 = options.routingEventSha256.toLowerCase();
-    for (let index = options.lines.length - 1; index >= 0; index -= 1) {
+    const route = routeQueryForEntries(options.lines);
+    const indices = route ? routeTelemetryIndices(route, REVIEWER_PROVIDER_FAILURE_EVENT_TYPES, options.reviewType,
+        normalizedReviewContextSha256, normalizedRoutingEventSha256) : nativeReverseTelemetryIndices(options.lines);
+    for (const index of indices) {
         try {
-            const event = JSON.parse(options.lines[index]) as Record<string, unknown>;
+            const event = options.lines[index].record;
+            if (!event) {
+                continue;
+            }
             const eventType = String(event.event_type || '').trim();
             if (!REVIEWER_PROVIDER_FAILURE_EVENT_TYPES.has(eventType)) {
                 continue;
@@ -224,7 +253,7 @@ export function hasMatchingReviewerProviderFailureTelemetry(options: {
 }
 
 export function hasMatchingReviewerLaunchCompletedTelemetry(options: {
-    lines: string[];
+    lines: readonly TaskTimelineJsonlEntry[];
     taskId: string;
     reviewType: string;
     reviewerIdentity: string;
@@ -240,9 +269,15 @@ export function hasMatchingReviewerLaunchCompletedTelemetry(options: {
     const normalizedReviewContextSha256 = options.reviewContextSha256.toLowerCase();
     const normalizedRoutingEventSha256 = options.routingEventSha256.toLowerCase();
     const normalizedLaunchArtifactSha256 = options.launchArtifactSha256.toLowerCase();
-    for (let index = options.lines.length - 1; index >= 0; index -= 1) {
+    const route = routeQueryForEntries(options.lines);
+    const indices = route ? routeTelemetryIndices(route, ['REVIEWER_LAUNCH_COMPLETED'], options.reviewType,
+        normalizedReviewContextSha256, normalizedRoutingEventSha256) : nativeReverseTelemetryIndices(options.lines);
+    for (const index of indices) {
         try {
-            const event = JSON.parse(options.lines[index]) as Record<string, unknown>;
+            const event = options.lines[index].record;
+            if (!event) {
+                continue;
+            }
             const eventType = String(event.event_type || '').trim();
             if (eventType !== 'REVIEWER_LAUNCH_COMPLETED') {
                 continue;
@@ -311,13 +346,16 @@ function lookupDelegatedReviewRoutingShaAfterCompile(
     latestCompileSequence: number
 ): string | null {
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
-    const lines = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean);
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const route = readTaskTimelineRouteQuery(timelinePath, taskId);
+    if (route) return routeRoutingAfter(route, reviewType, reviewerIdentity, latestCompileSequence);
+    const entries = readTaskTimelineJsonlEntries(timelinePath);
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:next-step-reviewer-launch-evidence-telemetry:event:331');
         try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
+            const event = entries[index].record;
+            if (!event) {
+                return null;
+            }
             if (String(event.event_type || '').trim() !== 'REVIEWER_DELEGATION_ROUTED') {
                 continue;
             }
@@ -350,37 +388,54 @@ export function getDelegatedReviewRoutingShaAfterCompile(
     reviewType: string,
     reviewerIdentity: string
 ): string | null {
-    if (!reviewerIdentity.startsWith('agent:')) {
-        return null;
-    }
-    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
-    if (!fileExists(timelinePath)) {
-        return null;
-    }
-    const latestCompileSequence = getLatestTaskSequenceForEventTypes(eventsRoot, taskId, ['COMPILE_GATE_PASSED']);
-    if (latestCompileSequence == null) {
-        return null;
-    }
-    const directMatch = lookupDelegatedReviewRoutingShaAfterCompile(
-        eventsRoot,
-        taskId,
-        reviewType,
-        reviewerIdentity,
-        latestCompileSequence
-    );
-    if (directMatch) {
-        return directMatch;
-    }
-    if (isResolvedReviewerIdentity(reviewerIdentity)) {
-        return lookupDelegatedReviewRoutingShaAfterCompile(
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => {
+        if (!reviewerIdentity.startsWith('agent:')) {
+            return null;
+        }
+        const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
+        if (!fileExists(timelinePath)) {
+            return null;
+        }
+        const latestCompileSequence = getLatestTaskSequenceForEventTypes(eventsRoot, taskId, ['COMPILE_GATE_PASSED']);
+        if (latestCompileSequence == null) {
+            return null;
+        }
+        const directMatch = lookupDelegatedReviewRoutingShaAfterCompile(
             eventsRoot,
             taskId,
             reviewType,
-            buildPlannedReviewerIdentity(taskId, reviewType),
+            reviewerIdentity,
             latestCompileSequence
         );
-    }
-    return null;
+        if (directMatch) {
+            return directMatch;
+        }
+        const plannedIdentity = isResolvedReviewerIdentity(reviewerIdentity)
+            ? buildPlannedReviewerIdentity(taskId, reviewType) : reviewerIdentity;
+        if (plannedIdentity !== reviewerIdentity) {
+            const plannedMatch = lookupDelegatedReviewRoutingShaAfterCompile(
+                eventsRoot,
+                taskId,
+                reviewType,
+                plannedIdentity,
+                latestCompileSequence
+            );
+            if (plannedMatch) return plannedMatch;
+        }
+        // Only an older existing routing needs a replay proof. The ordinary no-routing and current-routing
+        // paths retain their original reads and counters.
+        const olderMatch = lookupDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, reviewerIdentity, 0)
+            || (plannedIdentity !== reviewerIdentity
+                ? lookupDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, plannedIdentity, 0) : null);
+        if (!olderMatch) return null;
+        const replay = readAuthenticatedCompileReplay(timelinePath, taskId);
+        if (replay && replay.latestSequence === latestCompileSequence) {
+            return lookupDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, reviewerIdentity, replay.firstSequence)
+                || (plannedIdentity !== reviewerIdentity
+                    ? lookupDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, plannedIdentity, replay.firstSequence) : null);
+        }
+        return null;
+    });
 }
 
 export function timelineHasDelegatedReviewRoutingAfterCompile(
@@ -390,4 +445,10 @@ export function timelineHasDelegatedReviewRoutingAfterCompile(
     reviewerIdentity: string
 ): boolean {
     return getDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, reviewerIdentity) != null;
+}
+
+function* nativeReverseTelemetryIndices(lines: readonly TaskTimelineJsonlEntry[]): Iterable<number> {
+    for (let index = lines.length - 1; index >= 0; index--) {
+        countNextStepWork('visit:route_query_native_telemetry_fallback'); yield index;
+    }
 }

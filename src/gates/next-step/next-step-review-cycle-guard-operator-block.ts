@@ -1,7 +1,10 @@
+import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
+import { redactSecretText } from '../../core/redaction';
+import { writeReviewArtifactText } from '../../gate-runtime/review-artifacts';
 import {
     resolveBundleNameForTarget
 } from '../../core/constants';
@@ -163,7 +166,7 @@ function buildReviewCycleAutoSplitPromptContent(
     });
     const suggestedFollowupTaskId = allocateParentDerivedTaskIds({
         parentTaskId: taskId,
-        existingTaskIds: [...taskEntries.keys(), ...suggestedChildTaskIds],
+        existingTaskIds: countNextStepArrayCopy('visit:next-step-review-cycle-guard-operator-block:copy:168', [...taskEntries.keys(), ...suggestedChildTaskIds]),
         kind: 'followup',
         count: 1
     })[0];
@@ -267,17 +270,16 @@ export function materializeReviewCycleAutoSplitPrompt(params: {
 }): NextStepReviewCycleAutoSplitPrompt {
     const state = buildReviewCycleAutoSplitStateProjection(params);
     const artifactPath = path.join(params.reviewsRoot, `${params.taskId}-review-cycle-auto-split-prompt.md`);
-    const content = buildReviewCycleAutoSplitPromptContent(
+    const content = redactSecretText(buildReviewCycleAutoSplitPromptContent(
         params.repoRoot,
         params.taskId,
         params.evaluation,
         params.latestFailedReview,
         params.latchResult,
         state
-    );
-    fs.mkdirSync(path.dirname(artifactPath), { recursive: true });
+    ));
     if (!fs.existsSync(artifactPath) || fs.readFileSync(artifactPath, 'utf8') !== content) {
-        fs.writeFileSync(artifactPath, content, 'utf8');
+        writeReviewArtifactText(artifactPath, content);
     }
     return {
         kind: 'review_cycle_auto_split_prompt',
@@ -315,8 +317,8 @@ export function buildReviewCycleOperatorBlock(
 ): NextStepReviewCycleBlock {
     const countsByReviewType = Object.fromEntries(
         Object.entries(evaluation.counts_by_review_type)
-            .sort(([left], [right]) => left.localeCompare(right))
-            .map(([reviewType, counts]) => [
+            .sort(([left], [right]) => (countNextStepWork('visit:next-step-review-cycle-guard-operator-block:event:318'), left.localeCompare(right)))
+            .map(([reviewType, counts]) => (countNextStepWork('visit:next-step-review-cycle-guard-operator-block:event:318'), [
                 reviewType,
                 {
                     total: counts.total,
@@ -324,7 +326,7 @@ export function buildReviewCycleOperatorBlock(
                     passed: counts.passed,
                     pending: counts.pending
                 }
-            ])
+            ]))
     );
     const hasReviewCyclePressureViolation = evaluation.violations.some((violation) =>
         violation.metric === 'failed_non_test_review_count'

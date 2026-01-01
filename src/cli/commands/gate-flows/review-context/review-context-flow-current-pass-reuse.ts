@@ -18,6 +18,10 @@ import {
     getReviewContextFullSuiteValidationViolations
 } from '../../../../gates/review-context/review-context-validation-evidence';
 import {
+    buildReviewContextPreflightDiffExpectations,
+    getReviewContextContractViolations
+} from '../../../../gates/review-context/review-context-contract';
+import {
     resolveReviewerPromptArtifactBinding
 } from '../../../../gates/review/review-prompt-artifact';
 import {
@@ -28,6 +32,13 @@ import {
 import {
     validateReviewFindingsValidationArtifactForReceipt
 } from '../../../../gates/review/review-findings-validation-artifact';
+import {
+    reviewEvidenceRequiresFindingsValidation,
+    type ReviewRemediationReviewContract
+} from '../../../../gates/review-remediation/review-remediation-review-contract';
+import {
+    resolvePersistedRemediationReviewExecutionAuthority
+} from '../../../../gates/review-remediation/review-remediation-execution-authority';
 import {
     resolveLockedReviewFindingPolicyFromPreflight,
     resolveLockedReviewFindingPolicyFromReceiptDispositionEvidence,
@@ -63,10 +74,27 @@ export interface CurrentPassReviewEvidenceResult {
     reviewContextPath: string;
     ruleContextArtifactPath: string | null;
     tokenEconomyActive: boolean | null;
+    preflightSha256: string | null;
+    reviewContextSha256: string | null;
     receiptPath: string | null;
+    receiptSha256: string | null;
+    reviewArtifactPath: string | null;
+    reviewArtifactSha256: string | null;
+    findingsValidationArtifactPath: string | null;
+    findingsValidationArtifactSha256: string | null;
+    findingsDispositionArtifactPath: string | null;
+    findingsDispositionArtifactSha256: string | null;
+    findingsValidationRequired: boolean;
     reviewerExecutionMode: string | null;
     reviewerIdentity: string | null;
     reusedExistingReview: boolean;
+    reviewRecordedSequence: number | null;
+    reviewRecordedEventSha256: string | null;
+    remediationMode: string | null;
+    remediationAuthoritativeDecisionSha256: string | null;
+    remediationClassificationSha256: string | null;
+    remediationAuthorityEligible: boolean;
+    requiresCurrentCycleMaterialization?: boolean;
 }
 
 export interface CompileEvidenceSummary {
@@ -148,17 +176,6 @@ function getReceiptOutputContractString(receipt: ReviewReceipt, key: string): st
     }
     const value = (contract as Record<string, unknown>)[key];
     return typeof value === 'string' && value.trim() ? value.trim() : null;
-}
-
-function receiptRequiresFindingsValidation(receipt: ReviewReceipt, reviewContext: Record<string, unknown>): boolean {
-    const format = String(
-        getReceiptRecordString(receipt, 'review_output_format')
-        || getReceiptOutputContractString(receipt, 'format')
-        || ''
-    ).trim().toLowerCase();
-    return Number(reviewContext.schema_version) >= 3
-        || format === 'findings_json'
-        || Boolean((receipt as unknown as Record<string, unknown>).review_findings_validation);
 }
 
 function findLatestCurrentCycleReviewRecordedEvent(options: {
@@ -268,10 +285,26 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
         reviewContextPath: gateHelpers.normalizePath(options.reviewContextPath),
         ruleContextArtifactPath: null,
         tokenEconomyActive: null,
+        preflightSha256: null,
+        reviewContextSha256: null,
         receiptPath: null,
+        receiptSha256: null,
+        reviewArtifactPath: null,
+        reviewArtifactSha256: null,
+        findingsValidationArtifactPath: null,
+        findingsValidationArtifactSha256: null,
+        findingsDispositionArtifactPath: null,
+        findingsDispositionArtifactSha256: null,
+        findingsValidationRequired: false,
         reviewerExecutionMode: null,
         reviewerIdentity: null,
-        reusedExistingReview: false
+        reusedExistingReview: false,
+        reviewRecordedSequence: null,
+        reviewRecordedEventSha256: null,
+        remediationMode: null,
+        remediationAuthoritativeDecisionSha256: null,
+        remediationClassificationSha256: null,
+        remediationAuthorityEligible: false
     });
     const currentPreflightHash = normalizeOptionalSha256(gateHelpers.fileSha256(options.preflightPath));
     const normalizedPreflightPath = gateHelpers.normalizePath(options.preflightPath);
@@ -296,6 +329,9 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
     if (!reviewContext) {
         return reject(`existing review context is missing or corrupt at ${gateHelpers.normalizePath(options.reviewContextPath)}`);
     }
+    const reviewsRoot = path.dirname(options.preflightPath);
+    const artifactPath = path.join(reviewsRoot, `${options.taskId}-${options.reviewType}.md`);
+    const receiptPath = artifactPath.replace(/\.md$/, '-receipt.json');
     const fullSuiteViolations = getReviewContextFullSuiteValidationViolations({
         repoRoot: options.repoRoot,
         taskId: options.taskId,
@@ -310,6 +346,9 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
     const reviewContextSha256 = normalizeOptionalSha256(gateHelpers.fileSha256(options.reviewContextPath));
     const reviewTreeStateSha256 = getReviewTreeStateSha256FromContext(reviewContext);
     const ruleContextArtifactPath = getRuleContextArtifactPathFromContext(reviewContext);
+    const reviewExecution = isRecord(reviewContext.review_execution)
+        ? reviewContext.review_execution
+        : null;
     if (
         String(reviewContext.task_id || '').trim() !== options.taskId
         || normalizeLowerText(reviewContext.review_type) !== normalizeLowerText(options.reviewType)
@@ -323,6 +362,52 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
     }
     if (!ruleContextArtifactPath) {
         return reject('existing review context is missing the rule-context artifact path');
+    }
+    const preflightDiffExpectations = buildReviewContextPreflightDiffExpectations(
+        options.preflightPayload,
+        options.reviewType
+    );
+    const currentReviewExecutionAuthority = reviewExecution && currentPreflightHash
+        ? resolvePersistedRemediationReviewExecutionAuthority({
+            reviewsRoot,
+            taskId: options.taskId,
+            reviewType: options.reviewType,
+            preflightSha256: currentPreflightHash,
+            preflightPath: options.preflightPath,
+            fullReviewScope: preflightDiffExpectations.expectedChangedFiles,
+            reviewExecution: reviewExecution as unknown as ReviewRemediationReviewContract,
+            reviewContextPath: options.reviewContextPath,
+            receiptPath,
+            acceptPreservedPendingReuse: true
+        })
+        : null;
+    const reviewExecutionValidationAuthority = currentReviewExecutionAuthority || (reviewExecution && currentPreflightHash
+        ? resolvePersistedRemediationReviewExecutionAuthority({
+            reviewsRoot, taskId: options.taskId, reviewType: options.reviewType,
+            preflightSha256: currentPreflightHash, preflightPath: options.preflightPath,
+            fullReviewScope: preflightDiffExpectations.expectedChangedFiles,
+            reviewExecution: reviewExecution as unknown as ReviewRemediationReviewContract,
+            reviewContextPath: options.reviewContextPath, receiptPath, acceptPreservedOriginReuse: true
+        }) : null);
+    const requiresCurrentCycleMaterialization = !currentReviewExecutionAuthority && Boolean(reviewExecutionValidationAuthority);
+    const reviewContextContractViolations = getReviewContextContractViolations({
+        contextPath: options.reviewContextPath,
+        reviewContext,
+        expectedTaskId: options.taskId,
+        expectedReviewType: options.reviewType,
+        expectedPreflightPath: options.preflightPath,
+        expectedPreflightSha256: currentPreflightHash,
+        requireReviewType: true,
+        requireTaskId: true,
+        requirePreflightPath: true,
+        requirePreflightSha256: true,
+        expectedPreflightPayload: options.preflightPayload,
+        repoRoot: options.repoRoot,
+        expectedReviewExecutionValidationAuthority: reviewExecutionValidationAuthority ?? undefined,
+        ...preflightDiffExpectations
+    });
+    if (reviewContextContractViolations.length > 0) {
+        return reject(`existing review context contract is stale: ${reviewContextContractViolations.join(' ')}`);
     }
     try {
         assertReviewTreeStateFresh({
@@ -345,10 +430,6 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
     } catch (exc: unknown) {
         return reject(exc instanceof Error ? exc.message : String(exc));
     }
-
-    const reviewsRoot = path.dirname(options.preflightPath);
-    const artifactPath = path.join(reviewsRoot, `${options.taskId}-${options.reviewType}.md`);
-    const receiptPath = artifactPath.replace(/\.md$/, '-receipt.json');
     const receipt = readJsonRecord(receiptPath) as ReviewReceipt | null;
     if (!receipt) {
         return reject(`review receipt is missing or corrupt at ${gateHelpers.normalizePath(receiptPath)}`);
@@ -372,7 +453,15 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
     const expectedCodeScopeSha256 = isNonTestReviewScope(options.reviewType)
         ? normalizeOptionalSha256(codeScopeFingerprint.code_scope_sha256)
         : null;
-    if (receiptRequiresFindingsValidation(receipt, reviewContext)) {
+    let findingsValidationArtifactPath: string | null = null;
+    let findingsValidationArtifactSha256: string | null = null;
+    let findingsDispositionArtifactPath: string | null = null;
+    let findingsDispositionArtifactSha256: string | null = null;
+    const findingsValidationRequired = reviewEvidenceRequiresFindingsValidation(
+        receipt as unknown as Record<string, unknown>,
+        reviewContext
+    );
+    if (findingsValidationRequired) {
         const findingsValidation = validateReviewFindingsValidationArtifactForReceipt({
             receipt: receipt as unknown as Record<string, unknown>,
             reviewArtifactPath: artifactPath,
@@ -411,6 +500,12 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
         if (!findingsValidation.artifact || !findingsValidation.reference || !findingsValidation.artifact_sha256) {
             return reject('review findings validation artifact is missing complete authenticated evidence for current PASS reuse');
         }
+        findingsValidationArtifactPath = gateHelpers.normalizePath(
+            receipt.reused_existing_review === true && findingsValidation.reference.snapshot_path
+                ? findingsValidation.reference.snapshot_path
+                : findingsValidation.reference.artifact_path
+        );
+        findingsValidationArtifactSha256 = findingsValidation.artifact_sha256;
         const policyResolution = receipt.reused_existing_review === true
             ? resolveLockedReviewFindingPolicyFromReceiptDispositionEvidence(
                 receipt as unknown as Record<string, unknown>
@@ -433,7 +528,9 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
             expectedReceiptSha256: receipt.reused_existing_review === true
                 ? normalizeOptionalSha256(receipt.reused_from_receipt_sha256)
                 : null,
-            preferSnapshot: receipt.reused_existing_review === true
+            preferSnapshot: receipt.reused_existing_review === true,
+            allowPendingGroupedFollowUp: true,
+            authenticatedPreflight: options.preflightPayload
         });
         if (!dispositionEvidence.valid) {
             return reject(
@@ -441,6 +538,21 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
                 dispositionEvidence.violations.join(' ')
             );
         }
+        const dispositionReference = isRecord(
+            (receipt as unknown as Record<string, unknown>).review_findings_disposition_artifact
+        )
+            ? (receipt as unknown as Record<string, unknown>).review_findings_disposition_artifact
+            : null;
+        const dispositionPath = isRecord(dispositionReference)
+            ? receipt.reused_existing_review === true && typeof dispositionReference.snapshot_path === 'string'
+                ? dispositionReference.snapshot_path
+                : dispositionReference.artifact_path
+            : null;
+        if (!dispositionEvidence.artifact_sha256 || typeof dispositionPath !== 'string' || !dispositionPath.trim()) {
+            return reject('review findings disposition artifact is missing complete authenticated evidence for current PASS reuse');
+        }
+        findingsDispositionArtifactPath = gateHelpers.normalizePath(dispositionPath);
+        findingsDispositionArtifactSha256 = dispositionEvidence.artifact_sha256;
         if (reviewFindingsValidationArtifactHasBlockingFindings(
             findingsValidation.artifact,
             policyResolution
@@ -473,6 +585,8 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
         return reject('review receipt is missing a trusted reviewer execution mode or identity');
     }
     const reviewerProvenance = normalizeReviewReceiptReviewerProvenance(receipt.reviewer_provenance);
+    let reviewRecordedSequence: number | null = null;
+    let reviewRecordedEventSha256: string | null = null;
     if (receipt.reused_existing_review === true) {
         const strictReuseValidation = validateStrictReusedReviewEvidence({
             repoRoot: options.repoRoot,
@@ -574,6 +688,11 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
         ) {
             return reject('trusted current-cycle REVIEW_RECORDED telemetry must occur after reviewer invocation attestation');
         }
+        reviewRecordedSequence = currentReviewRecorded.integrity.task_sequence;
+        reviewRecordedEventSha256 = normalizeOptionalSha256(currentReviewRecorded.integrity?.event_sha256);
+        if (!reviewRecordedEventSha256) {
+            return reject('trusted current-cycle REVIEW_RECORDED telemetry is missing an authenticated event hash');
+        }
     }
 
     return {
@@ -582,9 +701,30 @@ export function tryAcceptCurrentPassReviewEvidence(options: {
         reviewContextPath: gateHelpers.normalizePath(options.reviewContextPath),
         ruleContextArtifactPath: gateHelpers.normalizePath(promptBinding.promptPath),
         tokenEconomyActive: getTokenEconomyActiveFromContext(reviewContext),
+        preflightSha256: currentPreflightHash,
+        reviewContextSha256,
         receiptPath: gateHelpers.normalizePath(receiptPath),
+        receiptSha256,
+        reviewArtifactPath: gateHelpers.normalizePath(artifactPath),
+        reviewArtifactSha256: artifactSha256,
+        findingsValidationArtifactPath,
+        findingsValidationArtifactSha256,
+        findingsDispositionArtifactPath,
+        findingsDispositionArtifactSha256,
+        findingsValidationRequired,
         reviewerExecutionMode,
         reviewerIdentity,
-        reusedExistingReview: receipt.reused_existing_review === true
+        reusedExistingReview: receipt.reused_existing_review === true,
+        reviewRecordedSequence,
+        reviewRecordedEventSha256,
+        requiresCurrentCycleMaterialization,
+        remediationMode: String(reviewExecution?.mode || '').trim().toUpperCase() || null,
+        remediationAuthoritativeDecisionSha256: normalizeOptionalSha256(
+            reviewExecution?.authoritative_decision_sha256
+        ),
+        remediationClassificationSha256: normalizeOptionalSha256(reviewExecution?.classification_sha256),
+        remediationAuthorityEligible: Boolean(
+            reviewExecution && String(reviewExecution.source || '').trim() !== 'initial_full'
+        )
     };
 }

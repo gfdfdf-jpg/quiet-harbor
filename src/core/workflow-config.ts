@@ -1,10 +1,14 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { compactSettingsToConfig } from './compact/setting-definitions';
 import {
     UNCONFIGURED_COMPILE_GATE_COMMAND,
     UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND
 } from './constants';
 import { pathExists } from './filesystem';
 import { readJsonFile, writeJsonFile } from './json';
+import { assertWorkflowTransactionReadable } from './workflow-transaction-state';
 import { cloneJsonValue, isPlainObject, mergeConfig } from './config-merge';
 import {
     buildDefaultReviewExecutionPolicyConfig,
@@ -80,6 +84,7 @@ export type {
 export interface FullSuiteValidationConfig {
     enabled: boolean;
     command: string;
+    report_files?: import('./validation-report-contract').ValidationReportFile[];
     timeout_ms: number;
     timeout_blocker: boolean;
     timeout_retry_count: number;
@@ -150,6 +155,10 @@ export interface TaskResetConfig {
     [key: string]: unknown;
 }
 
+export interface TaskTestSelectionConfig {
+    require_operator_confirmation: boolean;
+}
+
 export interface AutoBackupConfig {
     enabled: boolean;
     interval_days: number;
@@ -175,6 +184,7 @@ export interface OrchestratorWorkPolicyConfig {
 }
 
 export interface WorkflowConfigData {
+    parent_audit: { enabled: boolean };
     compile_gate: CompileGateConfig;
     full_suite_validation: FullSuiteValidationConfig;
     review_execution_policy: ReviewExecutionPolicyConfig;
@@ -183,6 +193,8 @@ export interface WorkflowConfigData {
     review_cycle_guard: ReviewCycleGuardConfig;
     project_memory_maintenance: ProjectMemoryMaintenanceConfig;
     task_reset: TaskResetConfig;
+    local_commit: { enabled: boolean };
+    task_test_selection: TaskTestSelectionConfig;
     auto_backup: AutoBackupConfig;
     optional_quality_checks: OptionalQualityChecksConfig;
     orchestrator_work_policy: OrchestratorWorkPolicyConfig;
@@ -210,6 +222,8 @@ function findOwnCaseInsensitiveKey(record: Record<string, unknown>, expectedKey:
 }
 
 const DEFAULT_WORKFLOW_CONFIG: WorkflowConfigData = Object.freeze({
+    parent_audit: Object.freeze({ enabled: false }),
+    compact: compactSettingsToConfig(),
     compile_gate: Object.freeze({
         command: UNCONFIGURED_COMPILE_GATE_COMMAND
     }),
@@ -239,6 +253,12 @@ const DEFAULT_WORKFLOW_CONFIG: WorkflowConfigData = Object.freeze({
     }),
     task_reset: Object.freeze({
         enabled: false
+    }),
+    local_commit: Object.freeze({
+        enabled: false
+    }),
+    task_test_selection: Object.freeze({
+        require_operator_confirmation: false
     }),
     auto_backup: Object.freeze({
         enabled: false,
@@ -361,6 +381,7 @@ export function shouldEmitOptionalQualityChecksEnabledNotice(options: {
 }
 
 export function readOrchestratorWorkPolicyModeForBundle(bundleRoot: string): OrchestratorWorkPolicyMode {
+    assertWorkflowTransactionReadable(bundleRoot);
     const workflowConfigPath = getWorkflowConfigPath(bundleRoot);
     if (!pathExists(workflowConfigPath)) {
         return DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy.mode;
@@ -438,6 +459,10 @@ function warnWorkflowConfigTemplateFallback(templatePath: string, reason: string
     );
 }
 
+export function resolveWorkflowConfigTemplateDefaults(templateConfig: Record<string, unknown>): WorkflowConfigData {
+    return mergeConfig(buildDefaultWorkflowConfig(), templateConfig) as WorkflowConfigData;
+}
+
 function readWorkflowConfigTemplate(bundleRoot: string): WorkflowConfigData {
     const templatePath = getWorkflowConfigTemplatePath(bundleRoot);
     if (!pathExists(templatePath)) {
@@ -450,7 +475,7 @@ function readWorkflowConfigTemplate(bundleRoot: string): WorkflowConfigData {
             warnWorkflowConfigTemplateFallback(templatePath, 'non_object_template');
             return buildDefaultWorkflowConfig();
         }
-        return mergeConfig(buildDefaultWorkflowConfig(), parsed) as WorkflowConfigData;
+        return resolveWorkflowConfigTemplateDefaults(parsed);
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
         warnWorkflowConfigTemplateFallback(templatePath, `invalid_json_template:${message}`);
@@ -712,11 +737,19 @@ export function mergeWorkflowConfigWithTemplate(
 }
 
 export function readWorkflowConfigForMerge(workflowConfigPath: string): WorkflowConfigReadResult {
-    if (!pathExists(workflowConfigPath)) {
-        return { status: 'missing', config: null };
-    }
-
+    assertWorkflowTransactionReadable(path.dirname(path.dirname(path.dirname(workflowConfigPath))));
     try {
+        let fileInfo: fs.Stats;
+        try {
+            fileInfo = fs.lstatSync(workflowConfigPath);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            assertWorkflowConfigAncestorsReadable(workflowConfigPath);
+            return { status: 'missing', config: null };
+        }
+        if (!(fileInfo.isSymbolicLink() ? fs.statSync(workflowConfigPath) : fileInfo).isFile()) {
+            return { status: 'invalid_json', config: null };
+        }
         const parsed = readJsonFile(workflowConfigPath);
         if (!isPlainObject(parsed)) {
             return { status: 'non_object', config: null };
@@ -727,15 +760,48 @@ export function readWorkflowConfigForMerge(workflowConfigPath: string): Workflow
     }
 }
 
+function assertWorkflowConfigAncestorsReadable(workflowConfigPath: string): void {
+    let ancestor = path.dirname(path.resolve(workflowConfigPath));
+    while (true) {
+        let fileInfo: fs.Stats;
+        try {
+            fileInfo = fs.lstatSync(ancestor);
+        } catch (error) {
+            const parent = path.dirname(ancestor);
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === ancestor) throw error;
+            ancestor = parent;
+            continue;
+        }
+        if (!(fileInfo.isSymbolicLink() ? fs.statSync(ancestor) : fileInfo).isDirectory()) {
+            throw new Error('Workflow-config ancestor is not a readable directory.');
+        }
+        return;
+    }
+}
+
 export function syncWorkflowConfigWithTemplate(
     bundleRoot: string,
     options: WorkflowConfigMergeOptions = {}
 ): Record<string, unknown> {
     const workflowConfigPath = getWorkflowConfigPath(bundleRoot);
+    const existing = readWorkflowConfigForMerge(workflowConfigPath);
+    if (existing.status !== 'present' && existing.status !== 'missing') {
+        throw new Error(
+            `Existing workflow-config cannot be read as a JSON object (status=${existing.status}). `
+            + 'Repair the existing configuration before retrying; its contents have been preserved.'
+        );
+    }
     const templateConfig = readWorkflowConfigTemplate(bundleRoot);
-    const existingConfig = readWorkflowConfigForMerge(workflowConfigPath).config;
 
-    const nextConfig = mergeWorkflowConfigWithTemplate(templateConfig, existingConfig, options);
-    writeJsonFile(workflowConfigPath, nextConfig);
+    const nextConfig = mergeWorkflowConfigWithTemplate(templateConfig, existing.config, options);
+    if (!isDeepStrictEqual(existing.config, nextConfig)) writeJsonFile(workflowConfigPath, nextConfig);
     return nextConfig;
+}
+
+export function writeWorkflowConfigIfChanged(configPath: string, config: Record<string, unknown>): void {
+    const existing = readWorkflowConfigForMerge(configPath);
+    if (existing.status !== 'present' && existing.status !== 'missing') {
+        throw new Error('Existing workflow-config is unreadable; preserve it and repair before writing settings.');
+    }
+    if (!isDeepStrictEqual(existing.config, config)) writeJsonFile(configPath, config);
 }

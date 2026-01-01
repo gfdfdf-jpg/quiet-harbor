@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { seedCompiledRuntimeLayout } from '../bundle-source-fixtures';
 
 import {
     getStatusSnapshot,
@@ -260,8 +261,8 @@ function seedMatchingSourceCheckoutParity(tmpDir: string) {
     writeStatusFixtureFile(path.join(tmpDir, 'VERSION'), '1.0.0\n');
     writeStatusFixtureFile(path.join(tmpDir, 'src', 'index.ts'), 'export {};\n');
     writeStatusFixtureFile(path.join(tmpDir, 'bin', 'garda.js'), '#!/usr/bin/env node\n');
-    writeStatusFixtureFile(path.join(tmpDir, 'dist', 'src', 'index.js'), 'module.exports = {};\n');
-    writeStatusFixtureFile(path.join(bundlePath, 'dist', 'src', 'index.js'), 'module.exports = {};\n');
+    seedCompiledRuntimeLayout(tmpDir);
+    seedCompiledRuntimeLayout(bundlePath);
     writeStatusFixtureFile(path.join(bundlePath, 'template', 'AGENTS.md'), '# template\n');
     writeStatusFixtureFile(path.join(bundlePath, 'template', 'entrypoints', 'canonical-rule-index.md'), '# template\n');
     writeStatusFixtureFile(path.join(bundlePath, 'template', 'config', 'garda.config.json'), '{}\n');
@@ -1447,7 +1448,8 @@ test('formatStatusSnapshot prints mandatory full-suite performance guidance when
 
         assert.ok(output.includes('MandatoryFullSuite: enabled'));
         assert.ok(output.includes('MandatoryFullSuiteCommand: npm run test:sharded'));
-        assert.ok(output.includes('MandatoryFullSuitePerformance: mode=optimized_sharded; optimized=true; boundary=mandatory_full_suite_not_smoke_or_fast; optimized_command="npm run test:sharded"; fallback_command="npm test"'));
+        assert.ok(output.includes('MandatoryFullSuitePerformance: mode=optimized_sharded; optimized=true; boundary=mandatory_full_suite_not_smoke_or_fast; optimized_command="npm run test:sharded"'));
+        assert.ok(!output.includes('fallback_command='));
     } finally {
         cleanupStatusTempDir(tmpDir);
     }
@@ -1596,7 +1598,7 @@ test('getStatusSnapshot warns about incomplete task timelines', () => {
         assert.equal(snapshot.timelineWarningDetails?.length, 1);
         assert.equal(snapshot.timelineWarningDetails?.[0]?.kind, 'INCOMPLETE');
         assert.ok(snapshot.timelineWarnings.some((warning) => warning.includes('INCOMPLETE timeline: T-001.jsonl')));
-        assert.ok(snapshot.timelineWarnings.some((warning) => warning.includes('Repair: resume T-001 with node bin/garda.js next-step "T-001" --repo-root "."')));
+        assert.ok(snapshot.timelineWarnings.some((warning) => warning.includes('Repair: resume T-001 with node garda-agent-orchestrator/bin/garda.js next-step "T-001" --repo-root "."')));
         assert.ok(snapshot.timelineWarnings.some((warning) => warning.includes('task-cycle diagnostic; workspace readiness is evaluated separately')));
         assert.ok(output.includes('TaskTimelines: 0/1 complete'));
     } finally {
@@ -1679,7 +1681,7 @@ test('getStatusSnapshot distinguishes active blocked incomplete timelines from a
         ));
         assert.ok(snapshot.timelineWarnings.some((warning) =>
             warning.includes('INCOMPLETE timeline: T-021.jsonl')
-            && warning.includes('Repair: resume T-021 with node bin/garda.js next-step "T-021" --repo-root "."')
+            && warning.includes('Repair: resume T-021 with node garda-agent-orchestrator/bin/garda.js next-step "T-021" --repo-root "."')
         ));
     } finally {
         cleanupStatusTempDir(tmpDir);

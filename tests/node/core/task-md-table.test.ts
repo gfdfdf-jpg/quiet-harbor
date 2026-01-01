@@ -1,3 +1,7 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { syncTaskQueueStatusDetailed } from '../../../src/cli/commands/gate-flows/task/task-queue-sync';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -8,6 +12,7 @@ import {
 } from '../../../src/core/active-task-state';
 import {
     formatActiveTaskQueueTable,
+    assertCanonicalActiveTaskQueueIntegrity,
     parseCanonicalActiveTaskQueue,
     parseTaskMdTableRow,
     replaceTaskMdTableCell
@@ -182,4 +187,71 @@ test('buildTaskQueueStatusContract blocks agent-authored lifecycle status edits 
     assert.equal(contract.agent_may_edit_non_status_task_content, true);
     assert.equal(contract.operator_reset_command, 'gate task-reset --task-id "T-323" --reopen --dry-run --repo-root "."');
     assert.match(contract.reason, /instead of manually editing TASK\.md status cells/);
+});
+
+const T200_HEAD = '## Active Queue\n\n| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n|---|---|---|---|---|---|---|---|---|\n';
+const t200Row = (id: string, status: string) => `| ${id} | ${status} | P2 | a | t | o | 2026-01-01 | balanced | n |`;
+
+test('trailing whitespace after the closing pipe keeps every queue row (T-200)', () => {
+    const content = T200_HEAD + t200Row('T-1', 'TODO') + '   \n' + t200Row('T-2', 'TODO') + '\t\n';
+    const queue = parseCanonicalActiveTaskQueue(content);
+    assert.deepEqual(queue.rows.map(row => row.taskId), ['T-1', 'T-2']);
+    assert.equal(queue.rows[0].rawLine, t200Row('T-1', 'TODO') + '   ');
+    assert.deepEqual(queue.diagnostics, []);
+    assert.equal(parseTaskMdTableRow('| a | b |  ').length, 2);
+    assert.equal(parseTaskMdTableRow('| a | b | tail').length, 3);
+});
+
+test('duplicate IDs and malformed rows are reported with line numbers instead of silently disappearing (T-200)', () => {
+    const content = T200_HEAD + t200Row('T-1', 'TODO') + '\n| T-2 | TODO | P2 |\n' + t200Row('T-1', 'DONE') + '\n';
+    const queue = parseCanonicalActiveTaskQueue(content);
+    assert.deepEqual(queue.rows.map(row => `${row.taskId}:${row.status}`), ['T-1:TODO', 'T-1:DONE']);
+    assert.deepEqual(queue.diagnostics?.map(item => `${item.kind}@${item.lineIndex + 1}`), ['malformed_row@6', 'duplicate_id@7']);
+    assert.throws(() => assertCanonicalActiveTaskQueueIntegrity(queue), /line 6 has 3 cells[\s\S]*line 7 repeats task ID T-1 from line 5/u);
+    assert.doesNotThrow(() => assertCanonicalActiveTaskQueueIntegrity(parseCanonicalActiveTaskQueue(T200_HEAD + t200Row('T-3', 'TODO'))));
+});
+
+
+test('long Notes do not widen other TASK.md rows or separator', () => {
+    const header = '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |';
+    const short = '| T-2 | 🟦 TODO | P1 | app | Short | agent | 2026-10-25 | balanced | kept \\| pipe |';
+    const content = ['## Active Queue', header, '|---|---|---|---|---|---|---|---|---|',
+        `| T-1 | TODO | P1 | app | Long | agent | 2026-10-25 | balanced | ${'x'.repeat(8000)} |`, short].join('\n');
+    const rows = formatActiveTaskQueueTable(content).split('\n').slice(1);
+    assert.equal(rows[0], header);
+    assert.ok(rows[1].length < 100, `separator length: ${rows[1].length}`);
+    assert.equal(rows[3], short);
+    assert.ok(rows[2].length < 8100, `long row length: ${rows[2].length}`);
+    assert.equal(parseCanonicalActiveTaskQueue(rows.join('\n')).rows[0].notes.length, 8000);
+});
+
+for (const headed of [true, false]) test(`the next native status write compacts ${headed ? 'headed' : 'headingless'} padded legacy TASK.md without losing queue data`, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-compact-queue-'));
+    try {
+        const header = ['ID', 'Status', 'Priority', 'Area', 'Title', 'Owner', 'Updated', 'Profile', 'Notes'];
+        const values = [
+            ['T-1', 'TODO', 'P1', 'app', 'Long', 'agent', '2026-10-25', 'balanced', 'x'.repeat(8000)],
+            ['T-2', 'TODO', 'P2', 'app', 'Short', 'agent', '2026-10-25', 'balanced', 'kept \\| pipe']
+        ];
+        const widths = header.map((value, i) => Math.max(value.length, ...values.map(row => row[i].length)));
+        const padded = (row: string[]) => `| ${row.map((value, i) => value.padEnd(widths[i])).join(' | ')} |`;
+        const legacy = ['# Queue', ...(headed ? ['## Active Queue'] : []), padded(header), `|${widths.map(width => '-'.repeat(width + 2)).join('|')}|`,
+            ...values.map(padded), ''].join('\r\n');
+        const before = parseCanonicalActiveTaskQueue(legacy);
+        assertCanonicalActiveTaskQueueIntegrity(before);
+        assert.equal(before.rows.length, 2);
+        const file = path.join(root, 'TASK.md');
+        fs.writeFileSync(file, legacy);
+        const result = syncTaskQueueStatusDetailed(root, 'T-2', 'IN_PROGRESS');
+        assert.equal(result.outcome, 'updated', result.error_message ?? 'status write failed');
+        const compact = fs.readFileSync(file, 'utf8');
+        const after = parseCanonicalActiveTaskQueue(compact);
+        assertCanonicalActiveTaskQueueIntegrity(after);
+        assert.deepEqual(after.rows.map(row => [row.taskId, row.title, row.notes]),
+            before.rows.map(row => [row.taskId, row.title, row.notes]));
+        assert.equal(readTaskQueueStatusToken(after.rows[1].status), 'IN_PROGRESS');
+        assert.ok(compact.length < legacy.length / 2, `compact ${compact.length}, legacy ${legacy.length}`);
+        assert.ok(compact.split('\r\n').find(line => line.startsWith('| T-2 '))!.length < 130);
+        assert.ok(compact.endsWith('\r\n'));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

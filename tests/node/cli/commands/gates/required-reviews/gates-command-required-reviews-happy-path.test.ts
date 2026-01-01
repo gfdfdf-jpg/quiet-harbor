@@ -13,6 +13,7 @@ import {
     runCliMainWithHandling
 } from '../../../../../../src/cli/main';
 import { runCompletionGate } from '../../../../../../src/gates/completion';
+import { buildTaskAuditSummary } from '../../../../../../src/gates/task-audit/task-audit-summary';
 import { buildReviewTreeState } from '../../../../../../src/gates/review/review-tree-state';
 import {
     buildReviewerLaunchBindingSha256
@@ -486,19 +487,42 @@ describe('gates command required reviews', () => {
         });
 
         writeCleanReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
+        const reviewArtifactPaths = new Set([
+            path.resolve(reviewsRoot, `${taskId}-code.md`),
+            path.resolve(reviewsRoot, `${taskId}-code-review-context.json`),
+            path.resolve(reviewsRoot, `${taskId}-code-receipt.json`)
+        ]);
+        const reviewReadSites = new Map<string, string[]>();
+        const fsModule = require('node:fs') as typeof fs;
+        const originalOpenSync = fsModule.openSync;
+        fsModule.openSync = ((targetPath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+            const resolvedPath = path.resolve(String(targetPath));
+            if (reviewArtifactPaths.has(resolvedPath)) {
+                const sites = reviewReadSites.get(resolvedPath) || [];
+                sites.push(new Error().stack || 'missing stack');
+                reviewReadSites.set(resolvedPath, sites);
+            }
+            return originalOpenSync(targetPath, flags, mode);
+        }) as typeof fsModule.openSync;
 
-        const result = runRequiredReviewsCheckCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            codeReviewVerdict: 'REVIEW PASSED',
-            reviewAuthorshipAttestationJson: '{"code":true}',
-            outputFiltersPath,
-            emitMetrics: false
-        });
+        let result: ReturnType<typeof runRequiredReviewsCheckCommand> | null = null;
+        try {
+            result = runRequiredReviewsCheckCommand({
+                repoRoot,
+                taskId,
+                preflightPath,
+                codeReviewVerdict: 'REVIEW PASSED',
+                reviewAuthorshipAttestationJson: '{"code":true}',
+                outputFiltersPath,
+                emitMetrics: false
+            });
+        } finally {
+            fsModule.openSync = originalOpenSync;
+        }
 
         const evidencePath = path.join(reviewsRoot, `${taskId}-review-gate.json`);
         const evidence = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+        assert.ok(result);
         assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
         assert.equal(result.outputLines[0], 'REVIEW_GATE_PASSED');
         assert.equal(evidence.status, 'PASSED');
@@ -513,6 +537,11 @@ describe('gates command required reviews', () => {
         )));
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, taskId), 'IN_REVIEW');
         assert.match(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'), /\|\s*T-903\s*\|\s*🟧 IN_REVIEW\s*\|/);
+        for (const reviewArtifactPath of reviewArtifactPaths) {
+            const sites = reviewReadSites.get(reviewArtifactPath) || [];
+            assert.equal(sites.length, 1, `${reviewArtifactPath}\n${sites.join('\n\n')}`);
+            assert.match(sites[0], /readReviewArtifactBytesBounded/u, sites[0]);
+        }
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -786,6 +815,20 @@ describe('gates command required reviews', () => {
             process.exitCode = previousCompletionExitCode;
         }
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, taskId), 'DONE');
+
+        // Keep accepted evidence intact: a newly recognized task requirement must not be grandfathered by DONE.
+        const receiptPath = path.join(getReviewsRoot(repoRoot), `${taskId}-test-receipt.json`);
+        const retainedReceiptSha256 = fileSha256(receiptPath);
+        const beforeDeclaration = buildTaskAuditSummary({ repoRoot, taskId });
+        assert.equal(beforeDeclaration.blockers.some(b => b.reason.includes('preflight omits currently declared')), false);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').split('\n').map(line =>
+            line.startsWith(`| ${taskId} |`) ? line.trimEnd().slice(0, -1) + '. Reviews: api; |' : line).join('\n'));
+        const afterDeclaration = buildTaskAuditSummary({ repoRoot, taskId });
+        assert.ok(afterDeclaration.blockers.some(b => b.gate === 'required-reviews-check'
+            && b.reason.includes('preflight omits currently declared required reviews: api')));
+        assert.notEqual(afterDeclaration.status, 'PASS');
+        assert.equal(fileSha256(receiptPath), retainedReceiptSha256);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

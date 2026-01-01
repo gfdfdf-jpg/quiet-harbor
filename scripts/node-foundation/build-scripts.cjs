@@ -10,7 +10,7 @@ const {
     sleepSync
 } = require('./build-root-lock.cjs');
 
-const SCRIPT_RUNTIME_SUPPORT_FILES = Object.freeze(['build-root-lock.cjs']);
+const SCRIPT_RUNTIME_SUPPORT_FILES = Object.freeze(['build-root-lock.cjs', 'package-root-lock.cjs']);
 const SCRIPTS_BUILD_FINGERPRINT_SCHEMA_VERSION = 1;
 const SCRIPTS_BUILD_FINGERPRINT_PATH = 'scripts-build-fingerprint.json';
 const SCRIPTS_BUILD_FORCE_REBUILD_ENV = 'GARDA_BUILD_SCRIPTS_FORCE_REBUILD';
@@ -45,7 +45,7 @@ function formatCommand(command, args) {
 }
 
 function resolveEntryProcessTimeoutMs(entryScript) {
-    return entryScript === 'test.js'
+    return entryScript === 'test.js' || entryScript === 'coverage.js'
         ? UNLIMITED_PROCESS_TIMEOUT_MS
         : undefined;
 }
@@ -149,7 +149,7 @@ function buildScriptsInputFingerprint(repoRoot) {
         'tsconfig.json',
         'tsconfig.scripts.json',
         'src/bin',
-        'src/core/node-foundation-test-shard-markers.ts',
+        'src/core',
         'scripts/node-foundation'
     ]).map((filePath) => {
         const stat = fs.statSync(filePath);

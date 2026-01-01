@@ -155,16 +155,19 @@ function renderSettingControl(setting, disabled, controlScope) {
 }
 function settingGroupId(setting) {
   const key = String(setting.key || '');
+  if (key.startsWith('compact.')) return 'compact';
   if (key.startsWith('compile_gate.')) return 'validation';
   if (key.startsWith('full_suite_validation.')) return 'validation';
+  if (key.startsWith('task_test_selection.')) return 'validation';
   if (key.startsWith('optional_quality_checks.')) return 'validation';
   if (key.startsWith('optional_skill_selection_policy.')) return 'validation';
-  if (key.startsWith('review_execution_policy.') || key.startsWith('review_cycle_guard.')) return 'review';
+  if (key.startsWith('review_execution_policy.') || key.startsWith('review_cycle_guard.') || key.startsWith('parent_audit.')) return 'review';
   if (key.startsWith('scope_budget_guard.')) return 'scope';
   if (key.startsWith('project_memory_maintenance.')) return 'memory';
   return 'safety';
 }
 function settingGroupLabel(groupId) {
+  if (groupId === 'compact') return 'Compact';
   if (groupId === 'validation') return t('workflowGroupValidation');
   if (groupId === 'review') return t('workflowGroupReview');
   if (groupId === 'scope') return t('workflowGroupScope');
@@ -183,11 +186,13 @@ function settingCurrentDisplay(setting) {
   return isDurationMsSetting(setting) ? formatDurationMs(setting.current_value) : JSON.stringify(setting.current_value);
 }
 function settingReadinessNote(setting) {
-  if (!setting || setting.id !== 'task-reset-enabled' || !setting.readiness) {
+  if (!setting || !['task-reset-enabled', 'local-commit-enabled'].includes(setting.id) || !setting.readiness) {
     return '';
   }
   const readiness = setting.readiness;
-  const state = readiness.ready === true ? t('taskResetReady') : t('taskResetNotReady');
+  const state = setting.id === 'local-commit-enabled'
+    ? localizedOption(settingTextPacks, setting.id, { value: readiness.ready === true ? 'true' : 'false' }, 'description', setting.description)
+    : readiness.ready === true ? t('taskResetReady') : t('taskResetNotReady');
   const reason = readiness.disabled_reason ? '<div><code>' + safe(readiness.disabled_reason) + '</code></div>' : '';
   const remediation = readiness.remediation_command ? '<div>' + safe(t('taskResetRemediation')) + ' <code>' + safe(readiness.remediation_command) + '</code></div>' : '';
   return '<div class="setting-note"><strong>' + safe(state) + '</strong>' + reason + remediation + '</div>';
@@ -268,14 +273,17 @@ function renderSettingsEditor(payload) {
   const disabledNotice = disabled
     ? '<p class="empty">' + safe(t('settingEditsDisabled')) + ' <code>garda ui --actions</code> ' + safe(t('settingEditsDisabledTail')) + '</p>'
     : '';
-  const groupOrder = ['validation', 'review', 'scope', 'safety'];
+  const groupOrder = ['validation', 'review', 'scope', 'compact', 'safety'];
   const availableGroups = groupOrder.filter(groupId => settings.some(setting => settingGroupId(setting) === groupId));
   if (!availableGroups.includes(currentWorkflowSettingGroup)) {
     currentWorkflowSettingGroup = availableGroups[0] || 'validation';
   }
   updateWorkflowPanelTitle();
   const reportForRuntimeInfo = typeof currentReport === 'undefined' ? null : currentReport;
+  const compactCache = reportForRuntimeInfo && reportForRuntimeInfo.workflow_config_tab && reportForRuntimeInfo.workflow_config_tab.compact_cache;
   settingsEditorNode.innerHTML = disabledNotice
+    + (currentWorkflowSettingGroup === 'compact' && compactCache
+      ? '<p class="meta"><code>runtime/compact: ' + (compactCache.available ? safe(compactCache.bytes) + ' bytes; ' + safe(compactCache.runs) + ' runs' : 'unavailable') + '</code></p>' : '')
     + renderValidationForecastLine(reportForRuntimeInfo)
     + (() => {
       const groupSettings = settings.filter(setting => settingGroupId(setting) === currentWorkflowSettingGroup);

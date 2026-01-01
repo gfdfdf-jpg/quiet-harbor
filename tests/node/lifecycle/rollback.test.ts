@@ -3,15 +3,22 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import '../isolate-compile-cache';
 
 import { runCheckUpdate } from '../../../src/lifecycle/check-update';
-import { runUpdate } from '../../../src/lifecycle/update';
+import { getUpdateRollbackItems, runUpdate } from '../../../src/lifecycle/update';
 import {
     findSnapshotByVersion,
     runRollback,
     runRollbackToVersion
 } from '../../../src/lifecycle/rollback';
-import { removePathRecursive } from '../../../src/lifecycle/common';
+import {
+    createRollbackSnapshot, getRollbackRecordsPath, readRollbackRecords,
+    removePathRecursive, writeRollbackRecords
+} from '../../../src/lifecycle/common';
+import { registerTestCaseProgress } from '../test-case-progress';
+
+registerTestCaseProgress();
 
 const MANAGED_END = '<!-- garda-agent-orchestrator:managed-end -->';
 
@@ -99,10 +106,442 @@ function injectBundleUpdate(bundleRoot: string, updateMarker: string, nextVersio
 }
 
 
+function setupDestinationScopeWorkspace(answersRelative = 'garda-agent-orchestrator/runtime/init-answers.json') {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-rollback-scope-'));
+    const bundleRoot = path.join(projectRoot, 'garda-agent-orchestrator');
+    const versionPath = path.join(bundleRoot, 'VERSION');
+    const hookPath = path.join(projectRoot, '.git/hooks/pre-commit');
+    const answersPath = path.resolve(projectRoot, answersRelative);
+    const userSourcePath = path.join(projectRoot, 'user-source.txt');
+    const snapshotPath = path.join(bundleRoot, 'runtime/update-rollbacks/supported-history');
+    for (const file of [versionPath, hookPath, answersPath]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(versionPath, '1.0.0\n');
+    fs.writeFileSync(hookPath, 'supported historical hook\n');
+    fs.writeFileSync(answersPath, '{"SourceOfTruth":"Codex"}\n');
+    fs.writeFileSync(userSourcePath, 'unrelated user source\n');
+    const records = createRollbackSnapshot(projectRoot, snapshotPath, getUpdateRollbackItems(projectRoot, answersPath));
+    writeRollbackRecords(snapshotPath, records);
+    fs.writeFileSync(versionPath, '2.0.0\n');
+    fs.writeFileSync(hookPath, 'current hook\n');
+    fs.writeFileSync(answersPath, '{"SourceOfTruth":"Codex","Current":true}\n');
+    return { targetRoot: projectRoot, projectRoot, bundleRoot, snapshotPath, versionPath, hookPath, answersPath, userSourcePath, records };
+}
+
+function tamperSafetyRecoverySelection(bundleRoot: string, attack: string) {
+    const snapshotsRoot = path.join(bundleRoot, 'runtime/update-rollbacks');
+    const safetyPath = path.join(snapshotsRoot, fs.readdirSync(snapshotsRoot).find(name => name.startsWith('rollback-'))!);
+    const records = readRollbackRecords(safetyPath);
+    if (attack === 'forged-hook') {
+        const relativePath = '.git/hooks/post-checkout';
+        fs.mkdirSync(path.dirname(path.join(safetyPath, relativePath)), { recursive: true });
+        fs.writeFileSync(path.join(safetyPath, relativePath), 'forged recovery hook\n');
+        writeRollbackRecords(safetyPath, [...records, { relativePath, existed: true, pathType: 'file' }]);
+    } else if (attack === 'unrelated-delete') {
+        writeRollbackRecords(safetyPath, [...records, { relativePath: 'user-source.txt', existed: false, pathType: 'missing' }]);
+    } else {
+        writeRollbackRecords(safetyPath, records.filter(record => record.relativePath !== 'garda-agent-orchestrator/VERSION'));
+    }
+    assert.ok(readRollbackRecords(safetyPath).length > 0, 'Tampered safety metadata retains valid recomputed integrity');
+}
+
+describe('snapshot rollback destination authority', () => {
+    it('rejects forged safety snapshots and changed supported recovery selections in snapshot mode', async (context) => {
+        const preserved: Array<{ extraHook: boolean; userSource: string; version: string; hook: string }> = [];
+        for (const attack of ['forged-hook', 'unrelated-delete', 'supported-selection-drift']) {
+            const fixture = setupDestinationScopeWorkspace();
+            context.after(() => removePathRecursive(fixture.projectRoot));
+            const nativeFs = require('node:fs') as typeof fs;
+            const originalRead = nativeFs.readFileSync;
+            let reads = 0;
+            const mockedRead = context.mock.method(nativeFs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+                if (String(args[0]) === getRollbackRecordsPath(fixture.snapshotPath) && ++reads === 2) {
+                    tamperSafetyRecoverySelection(fixture.bundleRoot, attack);
+                    writeRollbackRecords(fixture.snapshotPath, fixture.records.filter(record => record.relativePath !== 'AGENTS.md'));
+                }
+                return Reflect.apply(originalRead, nativeFs, args);
+            });
+            try {
+                const expected = attack === 'supported-selection-drift'
+                    ? /Safety rollback failed: Safety rollback record selection changed before restore/
+                    : /Safety rollback failed: Unsupported snapshot rollback destination/;
+                await assert.rejects(runRollback(fixture), expected);
+                assert.equal(reads, 2);
+                preserved.push({
+                    extraHook: fs.existsSync(path.join(fixture.projectRoot, '.git/hooks/post-checkout')),
+                    userSource: fs.readFileSync(fixture.userSourcePath, 'utf8'),
+                    version: fs.readFileSync(fixture.versionPath, 'utf8'),
+                    hook: fs.readFileSync(fixture.hookPath, 'utf8')
+                });
+            } finally {
+                mockedRead.mock.restore();
+            }
+        }
+        assert.deepEqual(preserved, Array(3).fill({
+            extraHook: false, userSource: 'unrelated user source\n', version: '2.0.0\n', hook: 'current hook\n'
+        }));
+    });
+
+    it('rejects forged additional hook destinations before applying a self-consistent snapshot', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        const destination = '.git/hooks/post-checkout';
+        fs.writeFileSync(path.join(fixture.snapshotPath, destination), 'forged additional hook\n');
+        writeRollbackRecords(fixture.snapshotPath, [...fixture.records,
+            { relativePath: destination, existed: true, pathType: 'file' }]);
+        const snapshotsBefore = fs.readdirSync(path.dirname(fixture.snapshotPath));
+
+        assert.ok(readRollbackRecords(fixture.snapshotPath).some(record => record.relativePath === destination));
+        await assert.rejects(runRollback(fixture), /Unsupported snapshot rollback destination.*post-checkout/);
+        assert.equal(fs.existsSync(path.join(fixture.projectRoot, destination)), false);
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+        assert.equal(fs.readFileSync(fixture.hookPath, 'utf8'), 'current hook\n');
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+        assert.deepEqual(fs.readdirSync(path.dirname(fixture.snapshotPath)), snapshotsBefore);
+    });
+
+    it('rejects unsupported rollback destinations during dry-run', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        fs.writeFileSync(path.join(fixture.snapshotPath, 'user-source.txt'), 'forged replacement\n');
+        writeRollbackRecords(fixture.snapshotPath, [...fixture.records,
+            { relativePath: 'user-source.txt', existed: true, pathType: 'file' }]);
+
+        await assert.rejects(runRollback({ ...fixture, dryRun: true }), /Unsupported snapshot rollback destination.*user-source/);
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+        assert.deepEqual(fs.readdirSync(path.dirname(fixture.snapshotPath)), ['supported-history']);
+    });
+
+    it('rejects noncanonical destination aliases with recomputed integrity', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        writeRollbackRecords(fixture.snapshotPath, [...fixture.records,
+            { relativePath: '.git/hooks/../hooks/pre-commit', existed: true, pathType: 'file' }]);
+
+        assert.ok(readRollbackRecords(fixture.snapshotPath).some(record => record.relativePath.includes('/../')));
+        await assert.rejects(runRollback(fixture), /Noncanonical snapshot rollback destination/);
+        assert.equal(fs.readFileSync(fixture.hookPath, 'utf8'), 'current hook\n');
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+    });
+
+    it('preserves legitimate pre-commit hook and historical supported destination records', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        const result = await runRollback(fixture);
+
+        assert.equal(result.restoreStatus, 'SUCCESS');
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '1.0.0\n');
+        assert.equal(fs.readFileSync(fixture.hookPath, 'utf8'), 'supported historical hook\n');
+        assert.equal(fs.readFileSync(fixture.answersPath, 'utf8'), '{"SourceOfTruth":"Codex"}\n');
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+    });
+
+    it('preserves explicitly selected custom init-answer destination authority', async (context) => {
+        const fixture = setupDestinationScopeWorkspace('config/prior-answers.json');
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        const result = await runRollback({ ...fixture, initAnswersPath: 'config/prior-answers.json' });
+
+        assert.equal(result.restoreStatus, 'SUCCESS');
+        assert.equal(fs.readFileSync(fixture.answersPath, 'utf8'), '{"SourceOfTruth":"Codex"}\n');
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+    });
+
+    it('preserves historical uninstall-only supported destination units', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        fs.writeFileSync(path.join(fixture.snapshotPath, '.agentignore'), 'historical ignore\n');
+        writeRollbackRecords(fixture.snapshotPath, [...fixture.records,
+            { relativePath: '.agentignore', existed: true, pathType: 'file' }]);
+        fs.writeFileSync(path.join(fixture.projectRoot, '.agentignore'), 'current ignore\n');
+        const result = await runRollback(fixture);
+
+        assert.equal(result.restoreStatus, 'SUCCESS');
+        assert.equal(fs.readFileSync(path.join(fixture.projectRoot, '.agentignore'), 'utf8'), 'historical ignore\n');
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '1.0.0\n');
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+    });
+
+    it('rejects snapshot-provided custom answers without a matching trusted request path', async (context) => {
+        const fixture = setupDestinationScopeWorkspace('config/prior-answers.json');
+        context.after(() => removePathRecursive(fixture.projectRoot));
+
+        await assert.rejects(runRollback(fixture), /Unsupported snapshot rollback destination.*prior-answers/);
+        assert.equal(fs.readFileSync(fixture.answersPath, 'utf8'), '{"SourceOfTruth":"Codex","Current":true}\n');
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+    });
+
+    it('rejects an external trusted init-answers path before rollback mutation', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        const externalPath = path.resolve(fixture.projectRoot, '..', 'outside-answers.json');
+
+        await assert.rejects(runRollback({ ...fixture, initAnswersPath: externalPath }), /Snapshot rollback init answers destination.*(?:outside|escapes)/);
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+        assert.deepEqual(fs.readdirSync(path.dirname(fixture.snapshotPath)), ['supported-history']);
+    });
+
+    it('rejects the workspace root as a custom init-answers destination', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+
+        await assert.rejects(runRollback({ ...fixture, initAnswersPath: '.' }), /Noncanonical snapshot rollback destination/);
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+        assert.deepEqual(fs.readdirSync(path.dirname(fixture.snapshotPath)), ['supported-history']);
+    });
+
+    it('rejects a changed supported record selection before restore', async (context) => {
+        const fixture = setupDestinationScopeWorkspace();
+        context.after(() => removePathRecursive(fixture.projectRoot));
+        const nativeFs = require('node:fs') as typeof fs;
+        const originalRead = nativeFs.readFileSync;
+        let reads = 0;
+        context.mock.method(nativeFs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+            if (String(args[0]) === getRollbackRecordsPath(fixture.snapshotPath) && ++reads === 2) {
+                writeRollbackRecords(fixture.snapshotPath, fixture.records.filter(record => record.relativePath !== 'AGENTS.md'));
+            }
+            return Reflect.apply(originalRead, nativeFs, args);
+        });
+
+        await assert.rejects(runRollback(fixture), /Snapshot rollback record selection changed before restore/);
+        assert.equal(reads, 2);
+        assert.equal(fs.readFileSync(fixture.versionPath, 'utf8'), '2.0.0\n');
+        assert.equal(fs.readFileSync(fixture.hookPath, 'utf8'), 'current hook\n');
+        assert.equal(fs.readFileSync(fixture.userSourcePath, 'utf8'), 'unrelated user source\n');
+    });
+});
+
 describe('runRollback (snapshot mode)', () => {
     const repoRoot = findRepoRoot();
 
-    it('restores the previous deployed version from the latest rollback snapshot', async () => {
+    it('rejects a linked update report directory before snapshotting or updating', (t) => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const reportDir = path.join(bundleRoot, 'runtime', 'update-reports');
+            const outsideDir = path.join(projectRoot, 'outside-reports');
+            fs.mkdirSync(outsideDir);
+            try {
+                fs.symlinkSync(outsideDir, reportDir, 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            const originalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+
+            assert.throws(() => runUpdate({ targetRoot: projectRoot, bundleRoot,
+                initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true }),
+            /symlink|junction/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), originalVersion);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'runtime', 'update-rollbacks')), false);
+            assert.deepEqual(fs.readdirSync(outsideDir), []);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a hard-linked deployed VERSION before creating a safety snapshot', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true });
+            const snapshotsRoot = path.join(bundleRoot, 'runtime', 'update-rollbacks');
+            const snapshotsBefore = fs.readdirSync(snapshotsRoot).sort();
+            const versionPath = path.join(bundleRoot, 'VERSION');
+            const outside = path.join(projectRoot, 'outside-version.txt');
+            fs.writeFileSync(outside, fs.readFileSync(versionPath));
+            fs.rmSync(versionPath);
+            fs.linkSync(outside, versionPath);
+
+            await assert.rejects(runRollback({ targetRoot: projectRoot, bundleRoot }), /hard-linked/);
+            assert.deepEqual(fs.readdirSync(snapshotsRoot).sort(), snapshotsBefore);
+            assert.equal(fs.readFileSync(outside, 'utf8'), fs.readFileSync(versionPath, 'utf8'));
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a linked rollback report directory before creating a safety snapshot', async (t) => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true });
+            const reportDir = path.join(bundleRoot, 'runtime', 'update-reports');
+            const outsideDir = path.join(projectRoot, 'outside-reports');
+            fs.rmSync(reportDir, { recursive: true });
+            fs.mkdirSync(outsideDir);
+            try {
+                fs.symlinkSync(outsideDir, reportDir, 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            const snapshotsRoot = path.join(bundleRoot, 'runtime', 'update-rollbacks');
+            const snapshotsBefore = fs.readdirSync(snapshotsRoot).sort();
+            const originalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+
+            await assert.rejects(runRollback({ targetRoot: projectRoot, bundleRoot }), /symlink|junction/);
+            assert.deepEqual(fs.readdirSync(snapshotsRoot).sort(), snapshotsBefore);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), originalVersion);
+            assert.deepEqual(fs.readdirSync(outsideDir), []);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a linked version rollback report directory before changing the bundle', async (t) => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const reportDir = path.join(bundleRoot, 'runtime', 'update-reports');
+            const outsideDir = path.join(projectRoot, 'outside-reports');
+            fs.mkdirSync(outsideDir);
+            try {
+                fs.symlinkSync(outsideDir, reportDir, 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            const originalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+
+            await assert.rejects(runRollbackToVersion({ targetRoot: projectRoot, bundleRoot,
+                targetVersion: '1.0.0', initAnswersPath: answersPath }), /symlink|junction/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), originalVersion);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'runtime', 'update-rollbacks')), false);
+            assert.deepEqual(fs.readdirSync(outsideDir), []);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('restores the safety snapshot when sentinel cleanup rejects a new hard link', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const olderSource = path.join(projectRoot, 'older-source');
+            copyDirRecursive(bundleRoot, olderSource);
+            fs.writeFileSync(path.join(olderSource, 'VERSION'), '1.0.0\n');
+            const originalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            const sentinelPath = path.join(bundleRoot, 'runtime', '.update-in-progress');
+            const outsideAlias = path.join(projectRoot, 'sentinel-alias.json');
+
+            await assert.rejects(runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0',
+                sourcePath: olderSource, trustOverride: true, initAnswersPath: answersPath,
+                installRunner: () => {
+                    fs.linkSync(sentinelPath, outsideAlias);
+                    throw new Error('INJECTED_INSTALL_FAILURE');
+                }
+            }), /safety rollback completed successfully.*INJECTED_INSTALL_FAILURE.*Sentinel cleanup failed/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), originalVersion);
+            assert.equal(fs.readFileSync(sentinelPath, 'utf8'), fs.readFileSync(outsideAlias, 'utf8'));
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a hard-linked later rollback source before creating a safety snapshot', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const olderSource = path.join(projectRoot, 'older-source');
+            copyDirRecursive(bundleRoot, olderSource);
+            fs.writeFileSync(path.join(olderSource, 'VERSION'), '1.0.0\n');
+            const outsideAlias = path.join(projectRoot, 'outside-readme.md');
+            fs.writeFileSync(outsideAlias, 'outside-original');
+            fs.linkSync(outsideAlias, path.join(olderSource, 'README.md'));
+            const originalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+
+            await assert.rejects(runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0',
+                sourcePath: olderSource, trustOverride: true, initAnswersPath: answersPath
+            }), /hard-linked/);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'runtime', 'update-rollbacks')), false);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), originalVersion);
+            assert.equal(fs.readFileSync(outsideAlias, 'utf8'), 'outside-original');
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('preserves a dangling live version when safety rollback cannot claim it', async (t) => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const probe = path.join(projectRoot, 'symlink-probe');
+            try {
+                fs.symlinkSync(path.join(projectRoot, 'missing'), probe, 'junction');
+                fs.rmSync(probe);
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            const olderSource = path.join(projectRoot, 'older-source');
+            copyDirRecursive(bundleRoot, olderSource);
+            fs.writeFileSync(path.join(olderSource, 'VERSION'), '1.0.0\n');
+            const originalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            const liveVersionPath = path.join(bundleRoot, 'live', 'version.json');
+
+            await assert.rejects(runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0',
+                sourcePath: olderSource, trustOverride: true, initAnswersPath: answersPath,
+                installRunner: () => {},
+                materializationRunner: () => {
+                    fs.symlinkSync(path.join(bundleRoot, 'live', 'missing'), liveVersionPath, 'junction');
+                }
+            }), /Safety rollback failed:.*(?:symlink|junction)/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), originalVersion);
+            assert.equal(fs.lstatSync(liveVersionPath).isSymbolicLink(), true);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a stale sync backup from an earlier update with the same VERSION', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const backupRoot = path.join(bundleRoot, 'runtime', 'bundle-backups', '20260101-000000');
+            copyDirRecursive(path.join(bundleRoot, 'template'), path.join(backupRoot, 'template'));
+            fs.copyFileSync(path.join(bundleRoot, 'VERSION'), path.join(backupRoot, 'VERSION'));
+            const metadataPath = path.join(backupRoot, 'sync-backup-metadata.json');
+            fs.writeFileSync(metadataPath, JSON.stringify({
+                createdAt: '2026-01-01T00:00:00.000Z',
+                plannedSyncItems: ['template'],
+                preexistingMap: { template: true, VERSION: true }
+            }));
+            const sentinelPath = path.join(bundleRoot, 'runtime', '.update-in-progress');
+            fs.writeFileSync(sentinelPath, JSON.stringify({
+                phase: 'lifecycle',
+                startedAt: '2026-01-01T00:00:01.000Z',
+                fromVersion: fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(),
+                plannedSyncItems: ['template'],
+                syncBackupRoot: backupRoot,
+                syncBackupMetadataPath: metadataPath
+            }));
+            const templatePath = path.join(bundleRoot, 'template', 'entrypoints', 'canonical-rule-index.md');
+            fs.appendFileSync(templatePath, '\nCURRENT_GENERATION_MARKER\n');
+
+            assert.throws(() => runUpdate({ targetRoot: projectRoot, bundleRoot,
+                initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true }),
+            /different lifecycle operation/);
+            assert.match(fs.readFileSync(templatePath, 'utf8'), /CURRENT_GENERATION_MARKER/);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects unrelated latest bundle backup during snapshot rollback', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
             runUpdate({
@@ -142,6 +581,12 @@ describe('runRollback (snapshot mode)', () => {
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '9.9.9');
             assert.match(fs.readFileSync(canonicalRuleIndexPath, 'utf8'), /ROLLBACK_TEST_MARKER/);
 
+            const unrelatedBackup = path.join(bundleRoot, 'runtime', 'bundle-backups', '99991231-235959');
+            fs.mkdirSync(unrelatedBackup, { recursive: true });
+            fs.writeFileSync(path.join(unrelatedBackup, 'VERSION'), '99.0.0\n');
+            fs.writeFileSync(path.join(unrelatedBackup, 'sync-backup-metadata.json'),
+                JSON.stringify({ preexistingMap: { VERSION: true } }));
+
             const rollbackResult = await runRollback({
                 targetRoot: projectRoot,
                 bundleRoot
@@ -150,10 +595,76 @@ describe('runRollback (snapshot mode)', () => {
             assert.equal(rollbackResult.rollbackMode, 'snapshot');
             assert.equal(rollbackResult.restoreStatus, 'SUCCESS');
             assert.equal(rollbackResult.rollbackVersion, baselineVersion);
+            assert.equal((rollbackResult as Record<string, unknown>).bundleBackupPath, 'not-used');
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), baselineVersion);
             assert.equal(fs.readFileSync(canonicalRuleIndexPath, 'utf8'), baselineCanonicalRuleIndex);
             assert.equal(rollbackResult.restoreStatus, 'SUCCESS');
             assert.ok(fs.existsSync(path.join(projectRoot, rollbackResult.rollbackReportPath)));
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects incomplete sync backup metadata before authenticating snapshot', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true });
+            const beforeVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            const sourceRoot = path.join(projectRoot, 'update-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            injectBundleUpdate(sourceRoot, 'INCOMPLETE_BACKUP_MARKER', '9.9.9');
+            await assert.rejects(
+                runCheckUpdate({
+                    targetRoot: projectRoot, bundleRoot, sourcePath: sourceRoot,
+                    apply: true, noPrompt: true, trustOverride: true,
+                    updateRunner: (runnerOptions) => {
+                        const backupsRoot = path.join(bundleRoot, 'runtime', 'bundle-backups');
+                        const backupName = fs.readdirSync(backupsRoot).sort().at(-1)!;
+                        const metadataPath = path.join(backupsRoot, backupName, 'sync-backup-metadata.json');
+                        const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+                        delete metadata.preexistingMap.template;
+                        fs.writeFileSync(metadataPath, JSON.stringify(metadata));
+                        runUpdate({ targetRoot: runnerOptions.targetRoot, bundleRoot,
+                            initAnswersPath: runnerOptions.initAnswersPath,
+                            skipVerify: true, skipManifestValidation: true });
+                    }
+                }),
+                /sync backup metadata does not cover the current sync plan/
+            );
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), beforeVersion);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects extra backup items absent from the current sync plan', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true });
+            const sourceRoot = path.join(projectRoot, 'update-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            injectBundleUpdate(sourceRoot, 'EXTRA_BACKUP_MARKER', '9.9.9');
+            await assert.rejects(runCheckUpdate({
+                targetRoot: projectRoot, bundleRoot, sourcePath: sourceRoot,
+                apply: true, noPrompt: true, trustOverride: true,
+                updateRunner: (runnerOptions) => {
+                    const backupsRoot = path.join(bundleRoot, 'runtime', 'bundle-backups');
+                    const backupName = fs.readdirSync(backupsRoot).sort().at(-1)!;
+                    const backupRoot = path.join(backupsRoot, backupName);
+                    const metadataPath = path.join(backupRoot, 'sync-backup-metadata.json');
+                    const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+                    assert.ok(!metadata.plannedSyncItems.includes('README.md'));
+                    metadata.preexistingMap['README.md'] = true;
+                    fs.writeFileSync(path.join(backupRoot, 'README.md'), 'FOREIGN_BACKUP_BYTES');
+                    fs.writeFileSync(metadataPath, JSON.stringify(metadata));
+                    runUpdate({ targetRoot: runnerOptions.targetRoot, bundleRoot,
+                        initAnswersPath: runnerOptions.initAnswersPath,
+                        skipVerify: true, skipManifestValidation: true });
+                }
+            }), /sync backup metadata does not cover the current sync plan/);
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'README.md')));
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -251,6 +762,38 @@ describe('runRollback (snapshot mode)', () => {
 describe('runRollback (version mode)', () => {
     const repoRoot = findRepoRoot();
 
+    it('rejects forged safety snapshots and changed supported recovery selections in version mode', async (context) => {
+        const preserved: Array<{ extraHook: boolean; userSource: string; versionMatchesCapture: boolean }> = [];
+        for (const attack of ['forged-hook', 'unrelated-delete', 'supported-selection-drift']) {
+            const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+            context.after(() => removePathRecursive(projectRoot));
+            const sourceRoot = path.join(projectRoot, 'local-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '1.0.0\n');
+            const beforeVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            fs.writeFileSync(path.join(projectRoot, 'user-source.txt'), 'unrelated user source\n');
+            const expected = attack === 'supported-selection-drift'
+                ? /Safety rollback failed: Safety rollback record selection changed before restore/
+                : /Safety rollback failed: Unsupported snapshot rollback destination/;
+            await assert.rejects(runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0', sourcePath: sourceRoot,
+                trustOverride: true, initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true,
+                installRunner: () => {
+                    tamperSafetyRecoverySelection(bundleRoot, attack);
+                    throw new Error('INJECTED_SAFETY_SELECTION_FAILURE');
+                }
+            }), expected);
+            preserved.push({
+                extraHook: fs.existsSync(path.join(projectRoot, '.git/hooks/post-checkout')),
+                userSource: fs.readFileSync(path.join(projectRoot, 'user-source.txt'), 'utf8'),
+                versionMatchesCapture: fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8') === beforeVersion
+            });
+        }
+        assert.deepEqual(preserved, Array(3).fill({
+            extraHook: false, userSource: 'unrelated user source\n', versionMatchesCapture: true
+        }));
+    });
+
     it('rolls back to a specific version via sourcePath', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
@@ -297,6 +840,7 @@ describe('runRollback (version mode)', () => {
                 bundleRoot,
                 targetVersion: '1.0.0',
                 sourcePath: olderSource,
+                trustOverride: true,
                 initAnswersPath: answersPath,
                 skipVerify: true,
                 skipManifestValidation: true
@@ -321,6 +865,119 @@ describe('runRollback (version mode)', () => {
             );
             assert.match(reportContent, /RollbackMode: version/);
             assert.match(reportContent, /RequestedVersion: 1\.0\.0/);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects a local rollback source without a trust override before mutation', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const sourceRoot = path.join(projectRoot, 'local-source');
+            fs.mkdirSync(sourceRoot);
+            fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '1.0.0\n');
+            const beforeVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            await assert.rejects(
+                runRollbackToVersion({
+                    targetRoot: projectRoot,
+                    bundleRoot,
+                    targetVersion: '1.0.0',
+                    sourcePath: sourceRoot,
+                    initAnswersPath: answersPath
+                }),
+                /trust policy rejected local source path/
+            );
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), beforeVersion);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects local source VERSION change and restores safety snapshot', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const sourceRoot = path.join(projectRoot, 'local-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '1.0.0\n');
+            const beforeVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            await assert.rejects(
+                runRollbackToVersion({
+                    targetRoot: projectRoot,
+                    bundleRoot,
+                    targetVersion: '1.0.0',
+                    sourcePath: sourceRoot,
+                    trustOverride: true,
+                    initAnswersPath: answersPath,
+                    installRunner: () => { fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '3.0.0\n'); },
+                    materializationRunner: () => {}
+                }),
+                /post-restore VERSION.*differs from source/
+            );
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), beforeVersion);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('runs default workspace and manifest verification after version rollback', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            for (const file of ['.gitattributes', 'AGENT_INIT_PROMPT.md', 'HOW_TO.md', 'MANIFEST.md']) {
+                fs.copyFileSync(path.join(repoRoot, file), path.join(bundleRoot, file));
+            }
+            copyDirRecursive(path.join(repoRoot, 'dist'), path.join(bundleRoot, 'dist'));
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true });
+            const sourceRoot = path.join(projectRoot, 'older-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '1.0.0\n');
+            const result = await runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0',
+                sourcePath: sourceRoot, trustOverride: true, initAnswersPath: answersPath
+            });
+            assert.equal(result.restoreStatus, 'SUCCESS');
+            assert.equal(result.updatedVersion, '1.0.0');
+            const liveVersion = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live', 'version.json'), 'utf8'));
+            assert.equal(liveVersion.Version, '1.0.0');
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects failed workspace verification and restores safety snapshot', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const sourceRoot = path.join(projectRoot, 'older-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '1.0.0\n');
+            const beforeVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            await assert.rejects(runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0',
+                sourcePath: sourceRoot, trustOverride: true, initAnswersPath: answersPath,
+                installRunner: () => {}, materializationRunner: () => {},
+                skipManifestValidation: true
+            }), /Verification failed/);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), beforeVersion);
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('rejects failed manifest validation and restores safety snapshot', async () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const sourceRoot = path.join(projectRoot, 'older-source');
+            copyDirRecursive(bundleRoot, sourceRoot);
+            fs.writeFileSync(path.join(sourceRoot, 'VERSION'), '1.0.0\n');
+            const beforeVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8');
+            await assert.rejects(runRollbackToVersion({
+                targetRoot: projectRoot, bundleRoot, targetVersion: '1.0.0',
+                sourcePath: sourceRoot, trustOverride: true, initAnswersPath: answersPath,
+                installRunner: () => {},
+                materializationRunner: () => { fs.writeFileSync(path.join(bundleRoot, 'MANIFEST.md'), 'invalid'); },
+                skipVerify: true
+            }), /manifest/i);
+            assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'), beforeVersion);
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -410,6 +1067,7 @@ describe('runRollback (version mode)', () => {
                     bundleRoot,
                     targetVersion: currentVersion,
                     sourcePath: sameVersionSource,
+                    trustOverride: true,
                     initAnswersPath: answersPath
                 }),
                 /already at the requested target version/
@@ -441,6 +1099,7 @@ describe('runRollback (version mode)', () => {
                     bundleRoot,
                     targetVersion: '2.0.0',
                     sourcePath: mismatchSource,
+                    trustOverride: true,
                     initAnswersPath: answersPath
                 }),
                 /does not match requested target version/
@@ -494,6 +1153,7 @@ describe('runRollback (version mode)', () => {
                 bundleRoot,
                 targetVersion: '1.0.0',
                 sourcePath: olderSource,
+                trustOverride: true,
                 initAnswersPath: answersPath,
                 dryRun: true
             });
@@ -557,6 +1217,7 @@ describe('runRollback (version mode)', () => {
                     bundleRoot,
                     targetVersion: '1.0.0',
                     sourcePath: olderSource,
+                    trustOverride: true,
                     initAnswersPath: answersPath,
                     installRunner: () => { throw new Error('INJECTED_INSTALL_FAILURE'); }
                 }),
@@ -597,6 +1258,36 @@ describe('runRollback (version mode)', () => {
 
 
 describe('findSnapshotByVersion', () => {
+    it('rejects a linked VERSION directory before comparing candidate versions', (t) => {
+        const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-find-snap-'));
+        try {
+            const snapshotDir = path.join(workspaceRoot, 'garda-agent-orchestrator', 'runtime',
+                'update-rollbacks', 'update-20260401-120000');
+            const bundleDir = path.join(snapshotDir, 'garda-agent-orchestrator');
+            const outsideDir = path.join(workspaceRoot, 'outside');
+            fs.mkdirSync(bundleDir, { recursive: true });
+            fs.mkdirSync(outsideDir);
+            fs.writeFileSync(path.join(bundleDir, 'VERSION'), '2.0.0\n');
+            fs.writeFileSync(path.join(outsideDir, 'VERSION'), '2.0.0\n');
+            writeRollbackRecords(snapshotDir, [
+                { relativePath: 'garda-agent-orchestrator/VERSION', existed: true, pathType: 'file' }
+            ]);
+            removePathRecursive(bundleDir);
+            try {
+                fs.symlinkSync(outsideDir, bundleDir, 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            assert.throws(() => findSnapshotByVersion(workspaceRoot, '1.0.0'), /symlink|junction/);
+        } finally {
+            removePathRecursive(workspaceRoot);
+        }
+    });
     it('returns null when no snapshots exist', () => {
         const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-find-snap-'));
         try {
@@ -616,11 +1307,9 @@ describe('findSnapshotByVersion', () => {
         const bundleInSnapshot = path.join(snapshotDir, 'garda-agent-orchestrator');
         fs.mkdirSync(bundleInSnapshot, { recursive: true });
         fs.writeFileSync(path.join(bundleInSnapshot, 'VERSION'), '2.0.0\n', 'utf8');
-        fs.writeFileSync(
-            path.join(snapshotDir, 'rollback-records.json'),
-            JSON.stringify([{ relativePath: 'test.txt', existed: true, pathType: 'file' }]),
-            'utf8'
-        );
+        writeRollbackRecords(snapshotDir, [
+            { relativePath: 'garda-agent-orchestrator/VERSION', existed: true, pathType: 'file' }
+        ]);
         try {
             const result = findSnapshotByVersion(workspaceRoot, '1.0.0');
             assert.equal(result, null);
@@ -638,11 +1327,9 @@ describe('findSnapshotByVersion', () => {
         const bundleInSnapshot = path.join(snapshotDir, 'garda-agent-orchestrator');
         fs.mkdirSync(bundleInSnapshot, { recursive: true });
         fs.writeFileSync(path.join(bundleInSnapshot, 'VERSION'), '1.5.0\n', 'utf8');
-        fs.writeFileSync(
-            path.join(snapshotDir, 'rollback-records.json'),
-            JSON.stringify([{ relativePath: 'test.txt', existed: true, pathType: 'file' }]),
-            'utf8'
-        );
+        writeRollbackRecords(snapshotDir, [
+            { relativePath: 'garda-agent-orchestrator/VERSION', existed: true, pathType: 'file' }
+        ]);
         try {
             const result = findSnapshotByVersion(workspaceRoot, '1.5.0');
             assert.ok(result);
@@ -778,6 +1465,7 @@ describe('rollback dry-run preview', () => {
                 bundleRoot,
                 targetVersion: '1.0.0',
                 sourcePath: olderSource,
+                trustOverride: true,
                 initAnswersPath: answersPath,
                 dryRun: true
             });
@@ -912,6 +1600,7 @@ describe('rollback materialization plumbing', () => {
                 bundleRoot,
                 targetVersion: '0.9.0',
                 sourcePath: olderSource,
+                trustOverride: true,
                 initAnswersPath: answersPath,
                 skipVerify: true,
                 skipManifestValidation: true,

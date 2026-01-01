@@ -1,6 +1,72 @@
 # CLI Reference
 
+## Local Commit Permission
+
+`workflow-config.local_commit.enabled` defaults to `false`, including legacy workspaces. Enable it through Garda Settings with guarded action confirmation or `garda workflow set --local-commit-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --target-root "."`. Use `--local-commit on|off` as a short alias. A copied config or unaudited flag does not create durable ON authority.
+
+The authenticated enablement grants durable permission only in its original workspace and Git metadata. Audited unrelated setting changes preserve it. Setting OFF rotates the private key and revokes earlier receipts, including replayed live/runtime copies. A failed permission publication leaves prior grants invalid; a fresh explicit audited command is required to restore durable ON authority. Private keys stay in Git metadata and must not be copied or published.
+
+New enablement receipts locate their grant by a byte offset covered by the signed audit record. Permission checks stream the complete audit suffix from that grant, skipping superseded history. Verification is limited to 8 MiB and 64 KiB per record; oversized, incomplete, moved or modified audit evidence denies permission. Legacy receipts remain supported through a bounded scan from the start. If a verification budget is exceeded, issue a fresh explicit audited ON command to establish a new grant window without deleting history. The limits apply to permission verification; normal workflow transaction size limits also apply to setting writes.
+
+With ON, agents use `garda gate human-commit --task-id "<task-id>" --message "<type>(<scope>): <summary>"` after native completion and task audit PASS without repeating the commit question. The helper enforces accepted staged scope, rejects index/pathspec/amend/hook overrides and verifies post-commit task audit. Working-tree validation requires staging the accepted bytes with Git filters applied; mode changes and nonregular files require native staged validation. With OFF or missing authority, the final report prints `Do you want me to commit now? (yes/no)` after the task-bound confirmation command. Commit only after a fresh yes using `garda gate human-commit --task-id "<task-id>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<message>"`; missing or stale confirmation is refused. Protected-mode confirmation does not enable durable ON and retains every task, scope, hook and post-commit audit check. ON revocation stops that invocation; a new protected-mode invocation still requires its own fresh confirmation. Commits already published retain mandatory post-commit audit. This grants no push, CI, publication or authority over unrelated or unaccepted work.
+
+Native commits run configured pre-commit, prepare-commit-msg, commit-msg and post-commit hooks through Git. Hook changes to accepted content or staged scope block publication and require renewed task validation. The helper publishes the pinned accepted tree with an atomic expected-HEAD update, honors configured commit signing and message cleanup, and requires an ordinary commit outside merge/rebase/sequencer operations. Once publication is attempted, post-commit audit runs even if the subprocess fails, times out or throws; existing commits are preserved for diagnosis.
+
+Initial working-tree/index comparison retains the accepted bytes needed for Git-filtered blob validation. Index and HEAD entry queries use literal accepted staged paths, so unrelated repository entries are not expanded into metadata maps. Subsequent publication checks compute the same content fingerprint one file at a time without retaining a whole-scope buffer map.
+
+String and repeated string options require a value before the next recognized option, including built-in help/version flags. Negative numbers and other dash-prefixed data remain valid. If a value is itself a recognized option name, pass it inline (`--option=--literal-option-name`); shell quotes alone cannot distinguish it once arguments reach the parser.
+
+## Review-output correction evidence commands
+
+These helper gates record actual provider evidence for a correction attempt; they do not launch a reviewer or supply missing provenance:
+
+| Gate | Evidence and principal options |
+| --- | --- |
+| `record-review-output-correction-transport` | Selected session availability, originating reviewer identity and provider invocation. Use `--session-availability`, `--reviewer-identity`, `--provider-invocation-id`, and `--attestation-source`. |
+| `record-review-output-correction-response` | Exact raw response file returned by the originating reviewer. Use `--review-output-path` with that reviewer's identity and provider invocation. |
+| `record-review-output-correction-invocation` | Actual correction producer invocation bound to its immutable launch input. Use `--correction-producer-identity`, `--launch-input-sha256`, and `--fork-context` for the selected route. |
+
+All three require the owning `--task-id`, `--review-type`, `--correction-artifact-path` and repository root. Run `garda gate <gate-name> --help` for source/deployed syntax. The action selected by the navigator determines the permitted transport and attestations.
+
+The available-gate listing also includes `decline-optional-skill`, `materialize-full-suite-repair-task`, `restore-full-suite-repair-wip`, and `record-reviewer-launch-failed`. Their existing validation and authorization requirements apply.
+
+
 Complete command reference for Garda Agent Orchestrator.
+
+### `garda compact`
+
+`garda compact` is an explicit, read-only inspection command. It does not intercept the shell or replace mandatory build/test/evidence reads. Agents and reviewers choose it when a command may produce noisy output. Short output stays inline; long output shows a bounded beginning/tail and an executable retrieval command.
+
+```text
+garda compact git status --task-id T-123
+garda compact git diff --task-id T-123 --path src/example.ts
+garda compact file --task-id T-123 --path src/example.ts --from 40 --lines 80
+garda compact file --task-id T-123 --path src/example.ts --metadata
+garda compact rg --task-id T-123 --path src --query "search text"
+garda compact read --task-id T-123 --ref <capture-id> --stream stdout --offset 0
+garda compact read --task-id T-123 --ref <capture-id> --stream stderr --tail
+garda compact read --task-id T-123 --ref <capture-id> --max-bytes 8192
+garda compact read --task-id T-123 --ref <capture-id> --from-line 40 --lines 80
+garda compact search --task-id T-123 --ref <capture-id> --query "failure" --query "error" --context 2
+garda compact file --help
+garda compact usage
+```
+
+All operations accept `--repo-root`; inspection paths must be repository-relative. Diff supports `--staged`; repository search is literal unless `--regex` is supplied. Arbitrary shell commands/flags are not accepted. Extending support requires a typed adapter, tests and a capability setting, not a UI shell-string field.
+
+Small results stay inline regardless of line count when they fit the character budget. Explicit file ranges use a separate 8192-byte budget instead of a second head/tail preview. Larger ranges show a sequential first page with an exact continuation offset. File output identifies selected source lines and whether source EOF was reached; a saved reference contains only that selection.
+
+Retained stdout/stderr preserve original bytes without secret filtering. Reads default to 4096 bytes, accept `--max-bytes 256..8192`, and support retained-stream line selection through `--from-line` and `--lines`. Line numbers refer to the captured stream, not necessarily source-file line numbers. Byte pages preserve valid UTF-8 boundaries and independently bound escaped display text. An arbitrary offset inside a character may rewind by up to three bytes. `--tail` uses the selected byte budget. Manifest size/hash verification still runs on every retrieval.
+
+Search accepts up to eight repeated literal `--query` values with OR semantics and `--context 0..8` (default 2). It shows readable line context, retained line numbers and read offsets, merging overlapping displayed ranges. Long contexts are explicitly clipped. Search scans at most 1 MiB and 20 matching positions per call; follow `nextOffset` until `end` for complete search coverage. A complete capture describes this bounded invocation, not every line of a source file. Timeouts, quota/IO failures and capped output are explicitly partial; missing references fail honestly. Overview previews may split UTF-8 boundaries; retained bytes are unchanged.
+
+UI and audited workflow settings expose separate preview, selected-range byte, read-page byte and search-context budgets. Preview defaults are 20 lines / 3000 characters, with maxima of 100 lines / 6000 characters; the line limit applies when the character budget requires an overview. Read budgets have an 8192-byte ceiling. These display settings do not raise disk-cache quotas. Existing configurations inherit defaults for missing fields.
+
+The file cache is `garda-agent-orchestrator/runtime/compact/<task-id>/<capture-id>/`, outside tracked/published source and normal managed backups. Defaults: 16 MiB per capture including metadata, 64 MiB per task, 256 MiB per workspace and 2048 captures. A full cache rejects new captures; unfinished/blocked task output is never evicted to make room. Small inline results create no capture files.
+
+Successful task completion waits for deletion of its own cache. Accepted task start/resume and completion also attempt bounded cleanup of known DONE tasks, including crash leftovers. There is no periodic collector, UI dependency or sweep on ordinary CLI reads. Unknown/unfinished task directories are preserved conservatively and still count toward limits. Disabling compact stops new inspections but does not break retained reads or boundary cleanup.
+
+Savings depend on the inspection: preview plus selective retrieval can be much smaller than a full noisy dump, but an already narrow native read can be cheaper. Discovery/reviewer guidance and follow-up reads are part of that cost.
 
 ## Public Surface
 
@@ -115,7 +181,7 @@ Notes:
 
 ### `garda preprompt`
 
-Read-only task bootstrap helper. It returns current task/workspace context together with the canonical next commands for the active lifecycle stage.
+Read-only task context helper. It projects the current validated `next-step` action alongside workspace diagnostics.
 
 ```text
 garda preprompt task --task-id "T-137" --json --target-root "."
@@ -123,8 +189,15 @@ garda preprompt task --task-id "T-137" --target-root "."
 ```
 
 Notes:
-- `preprompt task` does not modify task state, timelines, or review artifacts.
-- `preprompt task --json` reuses the current preflight artifact when present to derive required review types and the post-implementation command sequence.
+- `preprompt task` does not modify task state, timelines, review artifacts, or derived runtime caches. Status diagnostics reuse a valid metrics cache; when it is missing or stale, they scan without acquiring a cache-build lock or persisting a cache. Ordinary `status` reads retain their cache population and refresh behavior.
+- For an active task with a frozen JSON plan attachment, the current navigator rechecks its contained regular-file read, task identity, approved status and frozen digest before review or completion continuation. A missing, changed, malformed, oversized, foreign or linked attachment produces the blocked `task-plan-integrity` diagnostic with no runnable command. Restore the original approved attachment and rerun `next-step`; changing the plan uses the existing operator reset/re-entry workflow. No-plan legacy tasks, unattached plans and optional Markdown guidance retain their existing behavior.
+- JSON schema **3** adds `continuation` (inner schema 1): the task id, observation time, navigator status/gate, reason, navigator command and one current `action`. `task.current_stage` is the validated next gate or lowercase terminal status. Historical PASS events and artifact presence do not decide the route. The projection calls the shared pure query and never executes its pending effects.
+- `continuation.advisory_only` and `revalidate_before_action` are always true. Run `continuation.navigator_command` immediately before acting and follow its current output. If the navigator has multiple alternatives, `action.command` is null and `command_selection_required` is true; if it requires manual work, the command is null; terminal routes have no action. The brief does not choose an alternative or automatically re-enter task mode.
+- Schema 3 also exposes `context_selection` (inner schema 1), an advisory controller read set for `implementation`, `review_orchestration`, `docs_memory_closeout`, or `completion`, selected only from that current navigator projection. `controller_read_set` names canonical files and section bodies (up to the next Markdown heading; `*` means the whole file); the TASK entry is scoped to its task id and Notes. Unknown actions, stale evidence, query failure or an unresolved canonical entrypoint keep sufficient implementation context. Missing sections require the full source and implementation context before acting, including with older installed instructions.
+- Verified late phases defer implementation/framework skill reads and their task-start text while preserving core, task-scope, approval, exact reviewer protocol and final-report instructions. Optional-skill diagnostics remain available as metadata. Before any source or test edit, including a new failure or requested change, revalidate and read `before_code_edit_read_set` plus applicable skill references. Historical `RULE_PACK_LOADED` events never establish current-session knowledge; current gate-directed rule-pack reads and recording remain mandatory.
+- The text output shows `ControllerPhase`, `ControllerReadSet` and a code-edit reload guard. `reviewer_context.repository_rule_files` stays empty: every fresh reviewer still receives its mandatory skill and generated context through the exact prepared launch input. Context selection changes no gate, evidence, reviewer-isolation or authorization requirement and offers no manual phase override.
+- Migration from schema 2: the task/workspace/memory/artifact/diagnostic objects remain, but command batches are retired. `commands.startup_commands` contains at most the currently applicable `enter-task-mode` command, only when that is the validated route; resumed tasks receive their action in `continuation`. The deprecated `post_implementation_commands` is always empty, `post_implementation_sequence_available` is false, and its blocker points to the new contract. Consumers must check `schema_version` and use `continuation.action` instead of replaying schema 2 arrays.
+- Artifact inventory and `diagnostics.latest_preflight` are advisory observations, not current-cycle gate receipts. Reads of task-mode/preflight JSON require repository containment, the requested task id and a size of at most 1 MiB; malformed, foreign-task or oversized payloads are omitted. Navigator currentness and integrity checks remain authoritative. Query errors produce `continuation.status: "UNKNOWN"`, with null gate/action and the navigator reference for diagnostics; memory and optional-skill diagnostics remain available. Invalid task ids or escaped lifecycle roots fail closed. No error path issues fallback gate commands.
 - `preprompt task --json` exposes `project_memory.initialization_state` and `project_memory.init_refresh_prompt`; the top-level prompt is present only while `agent-init-state.json` is missing, invalid, or does not yet record both `ProjectMemoryInitialized=true` and `ProjectMemoryValidated=true`.
 - Missing or incomplete project-memory files make `project_memory.status` partial and add warnings, but they do not by themselves set the top-level `init_refresh_prompt` when agent-init state already records validated memory.
 - When the repo maps `optional-skill-selection-policy` through `garda-agent-orchestrator/live/config/garda.config.json`, `preprompt task --json` also shows `diagnostics.optional_skills`, including the canonical policy mode (`off`, `optional`, or `mandatory`), compact selection summary, selected skill ids, `selected_installed_skill_paths`, or an explicit `as_is` fallback reason. A stray policy file that is not mapped through `garda.config.json` does not activate the feature. The diagnostics reuse the current preflight scope when present and otherwise fall back to task-start context such as task summary and persisted planned scope.
@@ -318,6 +391,10 @@ garda init --target-root "." --init-answers-path "garda-agent-orchestrator/runti
 
 Change init answers without a full reinstall.
 
+To synchronize a stale deployed bundle with a source checkout, run `npm run build`
+then `node bin/garda.js setup --no-prompt`. `init` and `reinit` rematerialize the
+existing bundle and do not copy updated source artifacts.
+
 ```text
 garda reinit --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
 ```
@@ -339,6 +416,13 @@ Provider values: `Claude`, `Codex`, `Cursor`, `DeepSeek`, `Gemini`, `Qwen`, `Git
 
 Notes:
 - `verify --compact` preserves failure output but reduces the green path to `Verification: PASS | paths=<count> | violations=0`.
+- Managed root control paths accept either the legacy bare pattern or its literal
+  root-anchored form, such as `/TASK.md` or `/garda-agent-orchestrator/`.
+  Setup/update preserve existing anchored lines without adding broader bare variants.
+- This validates required pattern presence, not the effective order of every Git
+  ignore rule. A negated, commented, different or wildcard pattern cannot substitute
+  for a required literal path; a required global glob still needs its original form.
+  Use Git to inspect the complete file's effective ignore behavior.
 
 ### `garda check-update`
 
@@ -362,7 +446,7 @@ Notes:
 - Ordinary CLI/runtime flows ignore `GARDA_UPDATE_TRUST_OVERRIDE`; that environment variable is reserved for test-only harness paths, not for production or CI.
 - If Garda is off, `--apply` fails before source acquisition, bundle sync, rollback, verify, or manifest validation. Run `garda on` first. Read-only `check-update` and `--dry-run` checks remain available in off mode.
 - `--apply` runs the full update lifecycle after bundle sync, re-materializes `live/`, applies built-in live-rule contract migrations for existing workspaces, runs verify plus manifest validation, enforces a hard atomic consistency invariant for the deployed bundle, defers `VERSION` until lifecycle success, and creates rollback artifacts for the last applied update.
-- Successful apply runs also invalidate cached bundle runtime modules so long-lived host processes reload the freshly synced bundle on later commands.
+- After an apply, long-lived hosts reject later commands until Garda starts in a new process.
 - Human update output stays operator-focused and omits internal workflow-config merge and project-memory handoff text. Structured JSON output and update reports still include those fields for automation and diagnostics.
 
 ### `garda update`
@@ -384,7 +468,7 @@ Notes:
 - Use `--trust-override --no-prompt` only when you intentionally bypass the trusted-source allowlist for a local or non-standard source; the update report records that override.
 - Successful applies sync bundle files, run install, re-materialize `live/`, apply built-in live-rule contract migrations for existing workspaces, run verify plus manifest validation, and only then write the final `VERSION` marker.
 - Successful applies create rollback artifacts under `garda-agent-orchestrator/runtime/update-rollbacks/` and `garda-agent-orchestrator/runtime/bundle-backups/`.
-- Successful applies also invalidate cached bundle runtime modules so long-lived host processes do not keep stale command or validator code resident after the bundle changes.
+- Successful applies run the updated bundle lifecycle through a fixed entry in a fresh Node process. The handoff rejects a missing or linked entry and confines CommonJS and native ESM module resolution to the deployed `dist` runtime. Long-lived hosts must start a new Garda process before issuing another command after an apply.
 - Update reports now reflect actual execution status; steps with no configured runner are reported as skipped rather than pass.
 - Human output omits internal workflow-config merge and project-memory handoff text; use `--json` or the generated update report for those diagnostic details.
 - Use `garda check-update --apply` when you want a compare-first flow with optional apply.
@@ -394,20 +478,20 @@ Notes:
 Apply the update workflow from a git source explicitly.
 
 ```text
-garda update git --target-root "." --repo-url "https://github.com/Shubchynskyi/garda-agent-orchestrator.git"
+garda update git --target-root "." --repo-url "https://github.com/Garda-Studio/garda-agent-orchestrator.git"
 garda update git --target-root "." --repo-url "." --check-only
 garda update git --target-root "." --repo-url "." --branch "master"
 garda update git
 ```
 
 Notes:
-- `update git` uses `git clone --depth 1` into a temp directory, then runs the same update lifecycle as npm-based `update`.
+- `update git` clones an HTTPS repository or explicit local path into a temp directory, verifies the selected source and ref, then runs the same update lifecycle as npm-based `update`. Local paths use Git's local clone mode; `file://` URLs and URLs with credentials or parameters are rejected before clone. Applying requires `VERSION`, `package.json`, `bin/garda.js`, and `dist/src/index.js` in the selected Git commit, with a clean regular-file bundle tree. Garda does not install dependencies or run repository build scripts from the clone. A source-only ref can still be used with `--check-only`; for apply, use a ref with a committed prebuilt bundle or the trusted npm update path.
 - `--check-only` compares the git source without applying it.
 - If Garda is off, applying `update git` fails before cloning the update source. Run `garda on` first; `--check-only` remains available.
 - Trusted git sources stay in enforced mode; if you bypass git-source trust with `--trust-override --no-prompt`, that override is recorded in CLI output and the update report.
 - Git updates record a trusted-source/no-release-signature provenance status. For release-sensitive git updates, run `garda update git --check-only` or `garda update git --dry-run` first, or prefer the npm update path with registry integrity.
 - With no extra flags, `garda update git` targets the current directory and uses the default GitHub repository URL.
-- Successful applies invalidate cached bundle runtime modules just like npm-based `update`, so long-lived host processes reload the new bundle on later commands.
+- Successful applies use the same fresh-process lifecycle handoff as npm-based `update`; long-lived hosts must start a new Garda process before another command.
 - Same-version content-drift syncs keep human output focused on operator-visible status and drift fields; internal workflow-config and project-memory handoff details remain available in JSON/report output.
 
 ### `garda rollback`
@@ -419,17 +503,18 @@ garda rollback --target-root "."
 garda rollback --target-root "." --dry-run
 garda rollback --target-root "." --snapshot-path "garda-agent-orchestrator/runtime/update-rollbacks/update-20260325-114000"
 garda rollback --target-root "." --to-version "<target-version>" --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
-garda rollback --target-root "." --to-version "<target-version>" --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --source-path "."
+garda rollback --target-root "." --to-version "<target-version>" --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --source-path "." --trust-override --no-prompt
 garda rollback --target-root "." --to-version "<target-version>" --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --package-spec "garda-agent-orchestrator@<target-version>"
 ```
 
 Notes:
-- Without `--to-version`, `rollback` restores the latest saved pre-update workspace snapshot and, when available, the latest bundle backup created by `update` or `check-update --apply`.
-- With `--to-version`, `rollback` acquires that orchestrator version, syncs the bundle, re-runs install/materialization, and updates `VERSION` only after success.
+- Without `--to-version`, `rollback` restores only the selected pre-update workspace snapshot, including its recorded bundle and `VERSION`. It verifies the snapshot records and file hashes before restoration and checks the restored files afterward. Unrelated bundle backups are not overlaid.
+- With `--to-version`, `rollback` acquires that orchestrator version, syncs the bundle, re-runs install/materialization, updates `VERSION` only after success, then verifies the restored workspace and manifest unless their explicit skip flags are set.
+- `--source-path` requires `--trust-override --no-prompt`, as with a local update source. Its result receives the same post-restore verification as other version sources.
 - `--init-answers-path` is required for version-based rollback because the workspace is re-materialized for the requested version.
 - `--snapshot-path` applies to snapshot-mode rollback; with no `--snapshot-path`, `rollback` uses the latest saved rollback snapshot automatically.
-- Older updates created before rollback metadata persistence may require manual recovery.
-- Successful non-dry-run rollback also invalidates cached bundle runtime modules so later commands in the same host process reload the restored bundle instead of stale in-memory code.
+- Older snapshots without integrity metadata require manual recovery; Garda will not restore unauthenticated records automatically. The local hashes detect changes to a snapshot after capture but do not establish publisher identity or protect against a local actor who can rewrite the snapshot and its metadata together.
+- After a successful non-dry-run rollback, start a new Garda process before another command so the restored bundle is loaded from disk.
 
 ### `garda backup`
 
@@ -478,6 +563,8 @@ Notes:
 - Clean-success compile and full-suite raw logs may not exist after a green run. Those gates keep compact retention evidence with status, duration, hashes, and line/char counts; warning, failure, timeout, and non-clean runs retain raw output.
 - Full purge is not automatic. Review the dry-run output first, then rerun with `--confirm` only when you intentionally accept the deletion or compression plan.
 - Working-plan retention is limited to `garda-agent-orchestrator/runtime/plans/*.md` files named after canonical task IDs. Active task plans are preserved, and cleanup never targets user project `plans/` directories outside the Garda runtime path.
+- Task-scoped inventory also recognizes canonical JSON plans in `runtime/reviews/<task-id>-task-plan.json`, historical final reports, cycle-restart records, quality checklists, scoped summaries, compressed review artifacts and immutable review copies. Nested and semantic task IDs retain their exact ownership; conflicting or malformed JSON identities, including JSON reports stored as `.md` or `.md.gz`, and shared files are preserved by inventory and both ordinary and forensic GC storage-policy passes. Legacy Markdown remains supported. Compression preserves the source when a staging or gzip destination already exists and never replaces that destination.
+- Task-scoped purge includes `runtime/compact/<task-id>/` output, preserving active tasks, other task subtrees and linked compact namespaces or task roots. Confirmed compact removal revalidates the compact namespace under the shared compact writer lock; a busy lock preserves the output and reports a partial result. This inventory does not remove task queue rows or internal recovery snapshots, and `compact` is not a standalone `gc --category` option.
 - `runtime/task-events/all-tasks.jsonl` is subject to aggregate line-count retention (`--max-aggregate-lines` via cleanup/gc policy). Tail pruning keeps the most recent entries and discards the oldest when the aggregate exceeds the configured cap. The file is never deleted outright by cleanup.
 - `runtime/task-events/all-tasks.jsonl` is a derived aggregate index; the canonical task record remains `runtime/task-events/<task-id>.jsonl`.
 - Set `GARDA_LOW_NOISE_RUNTIME_WRITES=1` or `GARDA_RUNTIME_WRITES_MODE=low-noise` to reduce IDE file-watcher churn from rebuildable derived runtime files. In this mode ordinary gate writes still persist canonical per-task timelines, review artifacts, receipts, locks, and hash-chain data, but skip opportunistic writes to `runtime/task-events/all-tasks.jsonl`, `runtime/task-events/.timeline-summary.json`, `runtime/metrics.jsonl`, and `runtime/reviews/reviews-index.json`. Read paths can rebuild indexes in memory, and `garda repair rebuild-indexes --confirm` still persists derived indexes explicitly when the operator asks for it.
@@ -507,6 +594,8 @@ garda repair catalog repair --target-root "."
 garda repair catalog repair --target-root "." --confirm
 garda repair catalog rebuild --target-root "."
 garda repair catalog rebuild --target-root "." --confirm
+garda repair task-events migrate-legacy-suffix --task-id T-123 --target-root "." --json
+garda repair task-events migrate-legacy-suffix --task-id T-123 --target-root "." --apply --expected-plan-sha256 HASH --json
 ```
 
 Notes:
@@ -518,6 +607,9 @@ Notes:
 - `repair catalog health` validates canonical inputs, SQLite compatibility, and exact snapshot parity without changing canonical files.
 - `repair catalog drift` reports the canonical sources whose hashes differ from the current derived catalog.
 - `repair catalog repair` and `repair catalog rebuild` are dry-run by default. `--confirm` repairs drift or performs an explicit batched rebuild; confirmed corruption repair quarantines the database, WAL, and SHM recovery unit before rebuilding from canonical files.
+- `repair task-events migrate-legacy-suffix` previews a migration only when a valid terminal integrity-schema-v1 suffix is anchored directly to a trusted schema-v2 event. It preserves event payloads and rebuilds only suffix integrity metadata.
+- Applying a task-event suffix migration requires `--apply` and the exact `--expected-plan-sha256` emitted by the current preview. Apply revalidates identity and content under the task lock, creates and verifies a root-confined backup, atomically replaces the timeline, and verifies canonical integrity before reporting success.
+- Invalid, unanchored, mixed, replayed, foreign-task, symlinked, raced, oversized, or already-current timelines are not modified. A repeated apply against an already-current timeline is an idempotent no-op.
 
 ### `garda gc`
 
@@ -536,7 +628,9 @@ Notes:
 - `clean` is a public alias for `gc`.
 - `--category plans` limits `gc` to retained Markdown working plans under `garda-agent-orchestrator/runtime/plans/*.md`; active task plans are preserved.
 - `--category reviews` previews or applies retention-approved review artifact removal/compression. Healthy `DONE` tasks require verified ledger evidence before ledger-only compaction; problem tasks stay recoverable and compress only heavy forensic artifacts.
-- Daily opportunistic maintenance after final closeout uses the same retention-only GC path, is lock-bound and non-critical, and defaults to dry-run. It writes a small daily report sentinel and does not perform broad generated-zone cleanup from the finalization path.
+- Daily opportunistic maintenance after final closeout uses the same retention-only GC path and is lock-bound and non-critical. New installations apply eligible cleanup by default (`daily_maintenance.dry_run=false`, `purge.require_confirm=false`). In the UI cleanup settings, enable daily cleanup preview to inspect candidates without deletion; the optional confirmation safeguard also forces preview. Existing explicit preview/safeguard choices and legacy documents without a dry-run field remain unchanged. Manual `gc` still requires `--confirm`. Maintenance writes a small daily report sentinel and does not perform broad generated-zone cleanup from the finalization path.
+- Daily maintenance resets the shared Node compile cache at `~/.cache/garda/node-compile` at most once per UTC ISO week, coordinated across projects by an exclusive-create marker such as `.garda-prune-2026-W45` (checked with `lstat`, never read). Every build directory, including the active one, is atomically renamed to trash inside the cache root; Node recreates its cache on the next run, accepting one slower start per week. Successful `garda update` resets without the weekly throttle. Trash removal runs in process through the shared contained-removal helper, one entry at a time, with an approximately two-second budget at closeout or 30 seconds after update. Failed entries are skipped for the remainder of the pass; a bounded number of consecutive failures ends the pass, and empty trash directories are removed. Leftover trash is retried even on same-day closeouts whose daily sentinel is already present, under the lifecycle lock and without another reset or daily GC; lock contention leaves it for a later call. Preview skips cache changes. Errors are advisory; optional daily-report diagnostics include renamed directory counts, removed entry/directory counts, removed logical bytes, skipped reason, the first ten errors (each capped at 512 characters), and `error_count`. Cache diagnostics are written best-effort after the mandatory daily sentinel and cannot change maintenance success.
+  Like Garda’s shared contained-removal helper elsewhere, cache cleanup accepts path races by another process of the same user inside the user’s own cache directory, and its time budget cannot interrupt a filesystem call on a hard-hung network filesystem. Reported sizes are logical bytes, not allocated disk space.
 
 ### Task Reset Aliases
 
@@ -578,11 +672,25 @@ garda workflow explain --target-root "."
 Notes:
 - `workflow` with no subcommand behaves like `workflow show`.
 - The current surface manages repo-local `compile_gate`, `full_suite_validation`, `review_execution_policy`, `scope_budget_guard`, `review_cycle_guard`, `task_reset`, and `auto_backup` settings in `live/config/workflow-config.json`.
-- `full_suite_validation.command` uses direct argv execution. Its lexical contract rejects unquoted shell operators, direct shell interpreters, shell interpreters delegated through recognized transparent process hosts, direct executable paths with known shell-script extensions, and WSL commands without an explicit `-e` / `--exec` boundary. It does not infer the behavior of arbitrary executables or reinterpret their data arguments, and it does not inspect executable contents, symlink targets, or `PATH` identity. Put compound commands in a trusted wrapper such as an npm script and configure `npm run <wrapper-script>`.
+- `full_suite_validation.command` uses one direct argv command and validates its argument syntax with the same parser as the executor before the gate starts a child. Its contract rejects unquoted shell control operators and environment-assignment prefixes, direct shell interpreters, shell interpreters delegated through recognized transparent process hosts, direct executable paths with known shell-script extensions, and WSL commands without an explicit `-e` / `--exec` boundary. Dollar signs, parentheses and backticks in ordinary arguments stay literal, without shell expansion. Quote control operators when they are argument data; use `env NAME=value <program>` for environment delegation. It does not infer the behavior of arbitrary executables or reinterpret their data arguments, and it does not inspect executable contents, symlink targets, or `PATH` identity. Put compound commands in a trusted wrapper such as an npm script and configure `npm run <wrapper-script>`.
 - `compile_gate.command` is the executable compile-gate source. Missing values or `__COMPILE_GATE_COMMAND_UNCONFIGURED__` fail closed instead of falling back to `40-commands.md`.
+- Compile commands accept direct executable arguments and sequential unquoted `&&` chains. Each segment runs only after its predecessor succeeds; the first failure stops the chain and preserves its exit code. The timeout covers the entire chain. Async cancellation stops the active child and prevents later segments; the sync executor observes an already-aborted signal before each segment.
+- Aggregate output payload is bounded to 40 MiB for the complete chain, plus a bounded truncation marker. Overflow preserves the beginning and latest tail; the returned result is redacted, including failure and interruption diagnostics.
+- Single and double quotes preserve arguments, paths with spaces, empty direct-executable arguments, and literal `"&&"`. Executable names remain literal, including quoted whitespace; `"npm "` does not resolve to `"npm"`. Outside quotes backslashes are literal; inside double quotes they escape a double quote or backslash. Quotes may be concatenated with ordinary argument text. Ordinary unquoted `$NAME`, `folder(name)`, backticks and `$(value)` remain argument data. There is no variable, command or glob expansion.
+- Unsupported unquoted pipes, `||`, single `&`, redirects, semicolons, newlines and leading environment assignments are rejected before execution, including during compile configuration. Quote control operators when they are literal arguments; put shell behavior requiring interpretation in a trusted wrapper script. Windows batch entrypoints retain their safety checks and reject empty arguments or literals containing quotes, percent signs, exclamation marks, NUL, CR or LF.
+- For example: `npm --prefix "store frontend" run build && mvn -f "service backend/pom.xml" -DskipTests compile`. Maven skip-test flags and Gradle test exclusions are validated separately for each segment; a flag in one command cannot authorize a test-bound command elsewhere in the chain.
+- Executable strings supplied by `npm exec`/`npm x`/`npx` `--call`/`-c` or pnpm shell mode are checked with the same command syntax and compile/test restrictions, including nested supported chains. Put other shell syntax in a trusted wrapper. Normal package, path and program argument values remain data; npm's `--` boundary and npx's first positional argument end their option parsing.
+- Native shell command strings use a narrower portable subset: inner single quotes, backslashes, `$`, backticks, `%`, `!`, `^`, `*`, `?`, `[`, `]`, `{`, `}`, `~` and newlines are rejected even inside quotes; use a trusted wrapper for their shell interpretation. Unquoted grouping parentheses and shell comments also require a wrapper; parentheses inside simple double-quoted values and literal hashes such as `folder#name` remain supported. The validator accepts simple double-quoted values and supported `&&` chains, subject to the existing Windows batch argument checks. Direct argv values retain their literal contract. Configured full-suite identity is checked for the enclosing segment before its executable string is inspected.
+- Compile configuration also rejects native inline shell dispatch (`sh -c`, `cmd /c` or `/k`, PowerShell command/encoded-command options), shell dispatch builtins (`exec`, `command`, `eval`, `source`, `.`), and `env -S`/`--split-string`, including through recognized package runners. Use a trusted wrapper file for that executable text. Interpreter file forms such as `sh scripts/build.sh` and `pwsh -File scripts/build.ps1` remain supported, and later arguments belong to the wrapper. The generic command executor retains direct argv execution; these additional checks belong to compile configuration.
+- Compile configuration supports WSL only with a case-sensitive `--exec` or `-e` boundary and a nonempty delegated program. Host options before it may be `-d`/`--distribution`, `--distribution-id`, `-u`/`--user`, `--cd`, `--shell-type` with separate nonempty values, or boolean `--system`. Option operands remain data even when named `test`, `pytest` or `--exec`. After the program, every value belongs to its argv; delegated test/full-suite and inline-shell checks still apply through nested package runners. Default-shell execution, `--option=value` and unsupported host options receive an actionable error directing the operator to `wsl --exec <program> <args>` or a trusted wrapper.
+- Configured full-suite identity is checked before executable-string expansion and at every recognized executable boundary, including intermediate package runners beneath transparent wrappers and WSL. Quoted command-looking data remains literal. The validator does not inspect arbitrary executable or wrapper contents, symlinks or `PATH` identity.
+- Windows and Linux share this portable syntax contract. Local Node 24 checks cover both executors and compile configuration on Windows and Linux; actual WSL host invocation is checked on Windows. macOS was not validated for this change.
 - `--compile-gate-command` must stay a compile/build/type-check command and must not match the configured full-suite validation command.
 - Scheduled auto-backups are disabled by default and run only through the existing daily maintenance trigger when enabled; configure them with `--auto-backup-enabled`, `--auto-backup-interval-days`, and `--auto-backup-keep-latest`.
-- `workflow set` requires explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`; agents must not approve workflow-config mutations for themselves.
+- Ordinary `workflow set` changes require explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`. A standalone `--garda-self-guard on` change is permitted without confirmation because it tightens protection. A true no-op needs no approval; requesting a task-reset audit repair still requires fresh confirmation. Agents must not approve ordinary workflow-config mutations for themselves.
+- Every task subject to the full-suite gate must explicitly select tests after compile, before its first suite run at the configured placement. Choose a command that runs only this task's tests and relevant regressions. The selector prefills changed tests and carried regression targets, with a clear command placeholder; the configured project command is only a reference to narrow from. Every changed test and every target carried from failed selections must run. A failed broad command may be narrowed in the same task cycle without per-test attribution, including old events without refs or verdict. Garda retains the entire failure with its command, authenticated artifact and failure event hash in a distinct grouped child follow-up; unattributed failures are marked explicitly. Failure of the selected task tests requires repair and cannot discard required targets. Unchanged workspace scope and content retain the selection across equivalent preflight refreshes. Audited task-scoped test selection uses the current task's `next-step` command with `--task-id`, `--reason`, the selected `--full-suite-command` and repeated `--focused-required-test-path` flags. A current authenticated preflight matching the worktree is required, including when no files were planned. For an unchanged regression target, the reason must relate it to a declared task file or current changed file. A supported focused runner or a provably containing module or directory must include the current changed tests. The command and its preflight, cycle, worktree and target bindings are recorded in the task timeline; shared workflow configuration is unchanged. Production or test changes, changed targets, or a new task cycle require a fresh decision. `task_test_selection.require_operator_confirmation` defaults to `false`, including legacy configurations; when enabled, obtain real operator confirmation and pass `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of approval>"`. Changing this policy itself still requires approval. Selection does not authorize other settings, and old validation receipts must not be rewritten.
+- Maven target selection refuses skipped or ambiguous module/parent POM test configuration. A green exit requires fresh Surefire/Failsafe XML for each selected class with an executed, unskipped testcase. Missing or stale reports require fixing the runner/configuration and rerunning validation.
+- After a failed broad command, `next-step` first offers a command placeholder with changed tests and carried regression targets prefilled, then the grouped follow-up materialization. The configured project command is shown only as a reference. Narrow to the task's own tests and relevant regressions; no changed test or carried target can be dropped. Garda records the entire failed command, full-suite artifact/hash, failure event hash and task/cycle binding, with attributed tests when available or an explicit not-attributed marker. No refs, audit verdict, log parsing or rerun for attribution is required; older failure evidence is accepted under the same bindings. The `materialize-review-follow-up-tasks --review-type recorded-out-of-scope` route creates a separate grouped parent-derived follow-up and verifies its row before completion, regardless of review lanes and ordinary review follow-up policy. Create Garda-instructed follow-ups without operator confirmation. Completion and final closeout explicitly mention the recorded failures. Alternatives remain one linked repair child (more for independent repairs), or the printed operator-approved scope-upgrade command. Narrow validation must pass before DONE.
 - `--garda-self-guard on` maps to `orchestrator_work_policy.mode=deny_agent_entry`; `off` maps to `require_operator_confirmation` and requires explicit operator approval.
 - Supported `review_execution_policy` modes are `parallel_all`, `test_after_code`, `code_first_optional`, and `strict_sequential`.
 - `parallel_all` can make code, security, refactor, API, and other specialist lanes independent. Full-suite placement still applies: `before_test_review` gates only `test`, `after_compile_before_reviews` gates all reviewers after compile, and `before_completion` defers enforcement until completion.
@@ -601,6 +709,20 @@ Notes:
 - `next-step` also supports parents that were already marked `DECOMPOSED` by an agent or operator rather than by a Garda split gate. Record this audibly in Notes as `Decomposition source: manual-agent` or `Decomposition source: manual-operator` followed by an explicit `child tasks:` list or `child range <first> through <last>`. The older `Manual operator-requested decomposition (...): child range ...` form remains compatible. Manual provenance suppresses any expectation of nonexistent split-decision artifacts, but it does not weaken routing: the parent is never executed directly, missing declared child rows are named, and no child is inferred from unrelated or merely parent-prefixed task IDs.
 - `WARN_ONLY` does not block the next gate, but `next-step` prints the review-cycle violation under `Warnings` so the operator still sees the over-budget review cycle.
 - Task reset mutations are controlled by `task_reset.enabled`, default to `false`, and can be changed with `--task-reset-enabled true|false`. Enabling task reset through `workflow set` records the audit evidence required by confirmed `garda gate task-reset` mutations.
+
+#### Operator Confirmation and Automation
+
+Use canonical `--operator-confirmed yes` in commands. The confirmation parser trims surrounding whitespace and compares case-insensitively, so `YES` and ` Yes ` have the same meaning; `true`, `1`, an empty value, or a missing approval are not substitutes. This normalization does not supply operator authorization.
+
+Where fresh approval is required, pass the actual approval time in `--operator-confirmed-at-utc` as an ISO-8601 timestamp. The shared validator rejects invalid timestamps, approvals older than ten minutes, and timestamps more than one minute in the future. Do not replay a stored approval or manufacture one in unattended automation.
+
+For `restart-coherent-cycle`, confirmation is conditional on re-entry into the prior protected task mode. Ordinary unprotected restarts do not require it; follow the command printed by `next-step`. Recovery preserves the previous protected-work intent and does not use optional-looking help flags to bypass entry policy.
+
+A file changed after the required reviews passed (`REVIEW_GATE_PASSED`) does not start a new review cycle by itself. `next-step` stops, names the files, and asks the agent to revert the change and continue closing: a new cycle repeats reviews again. If the change is truly necessary, the agent tells the user. Only after the user approves does it run the printed restart command with `--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp>"`, the time of that approval. When a passed review recorded an authenticated remediation baseline, that command is `restart-review-cycle` and the approved cycle follows the same rules as a change before the review gate: a review the change does not reach keeps its result, a small fix inside a review's scope repeats it delta-only, a large one in full, and documents repeat nothing. Otherwise it is `restart-coherent-cycle`, which repeats every required review. Review-restart approval must be no older than ten minutes and no more than one minute in the future. Without the approval, either restart refuses before changing any state. The approval is recorded in the `REVIEW_CYCLE_RESTARTED` or `COHERENT_CYCLE_RESTARTED` event and is never forwarded to task-mode entry, so it neither replaces nor reuses `--operator-confirmed`. A restart that recovers lost or corrupt evidence with an unchanged workspace needs no approval.
+
+Lost or corrupt review context is recovered through fresh ordered reviews, without recreating the old receipt's authority. If a started reviewer loses its prompt inputs but retains authenticated launch controls, follow `record-reviewer-launch-failed` and then `next-step` for a fresh attempt. Lost or corrupt launch controls or lane reservations require operator reset/re-entry; do not reconstruct these artifacts. A refusal from `required-reviews-check` after the review stage passed keeps a visible `next-step` recovery instruction even under tight output filters.
+
+Inspect settings with `workflow show` or `workflow explain`. For an authorized change, invoke `workflow set` with the required confirmation flags instead of writing `workflow-config.json` directly. A wrapper must pass the real approval and propagate command failure. In `garda ui --actions`, the server checks the action boundary and the typed confirmation phrase before invoking the same audited command with a current timestamp; a preview does not apply settings. Setup/init/update materialization and test fixtures have their own configuration-writing responsibilities and are not an approval bypass for ordinary setting changes.
 
 ### `garda templates`
 
@@ -751,11 +873,83 @@ garda diff-managed --target-root "." --json
 
 Canonical gate surface is `garda gate <name>` or `node bin/garda.js gate <name>`.
 
+### Dispatched gate inventory
+
+`garda gate --help` lists the gates exposed by the current dispatcher. Use
+`garda gate <gate-name> --help` for authoritative options and source-checkout or
+deployed invocation syntax. Help is read-only and does not execute the gate.
+
+All names below are available on the public CLI surface. Recovery, review
+evidence and isolation helpers support the guarded workflow; their availability
+does not authorize running them outside their task, evidence or operator approval
+requirements. During task execution, follow the single command from `next-step`.
+The examples below are selected invocations, rather than a second gate inventory.
+
+| Gate | Workflow or maintenance role |
+|---|---|
+| `validate-manifest` | Deployment manifest validation |
+| `enter-task-mode` | Task admission and runtime identity |
+| `recover-task-mode-protected-manifest` | Protected-manifest recovery for task admission |
+| `restart-coherent-cycle` | Coherent task-cycle restart |
+| `restart-review-cycle` | Review-cycle restart after remediation |
+| `load-rule-pack` | Rule loading evidence |
+| `bind-rule-pack-to-preflight` | Current rule evidence binding |
+| `record-no-op` | Audited no-change outcome |
+| `record-review-cycle-continuation` | Operator-approved review-cycle continuation |
+| `record-review-cycle-split-decision` | Review-cycle split decision |
+| `record-strict-decomposition-decision` | Guarded decomposition decision |
+| `list-split-required-wip` | Split-required WIP inspection |
+| `restore-split-required-wip` | Split-required WIP restoration |
+| `retire-split-required-wip` | Split-required WIP retirement |
+| `compile-gate` | Compile, build or type-check validation |
+| `full-suite-validation` | Configured mandatory test validation |
+| `full-suite-run-marker-recovery` | Interrupted test-run marker recovery |
+| `materialize-full-suite-repair-task` | Test-failure repair task materialization |
+| `restore-full-suite-repair-wip` | Test-failure repair WIP restoration |
+| `completion-gate` | Task completion validation |
+| `classify-change` | Scope and required-review classification |
+| `build-scoped-diff` | Scoped reviewer diff preparation |
+| `build-review-context` | Current reviewer context preparation |
+| `activate-optional-skill` | Selected optional skill activation |
+| `decline-optional-skill` | Optional skill selection decision |
+| `doc-impact-gate` | Documentation impact evidence |
+| `required-reviews-check` | Required findings receipts and release checks |
+| `record-review-result` | Findings validation and result materialization |
+| `record-review-output-correction-transport` | Correction session and transport evidence |
+| `record-review-output-correction-response` | Original reviewer's correction response evidence |
+| `record-review-output-correction-invocation` | Correction producer invocation evidence |
+| `materialize-review-follow-up-tasks` | Required review follow-up materialization |
+| `record-review-routing` | Planned reviewer routing evidence |
+| `prepare-reviewer-launch` | Immutable reviewer launch input preparation |
+| `record-reviewer-delegation-started` | Actual delegated reviewer start evidence |
+| `record-reviewer-launch-failed` | Actual reviewer launch failure evidence |
+| `complete-reviewer-launch` | Post-return reviewer launch completion evidence |
+| `record-review-invocation` | Actual review invocation evidence |
+| `record-review-receipt` | Review receipt recording |
+| `log-task-event` | Task event recording |
+| `task-events-summary` | Task timeline inspection |
+| `task-audit-summary` | Task audit and final report materialization |
+| `next-step` | Deterministic task navigator |
+| `parent-audit` | Parent completion policy, combined review and grouped follow-up |
+| `human-commit` | Authorized accepted-scope local commit |
+| `handshake-diagnostics` | Runtime and reviewer capability diagnostics |
+| `shell-smoke-preflight` | Local shell and CLI readiness checks |
+| `command-timeout-diagnostics` | Command timeout diagnostics |
+| `quality-checklist` | Scoped implementation self-check evidence |
+| `run-intermediate-command` | Auditable focused validation |
+| `project-memory-impact` | Project-memory impact and update evidence |
+| `validate-isolation` | Isolation validation |
+| `prepare-isolation` | Isolation preparation |
+| `task-reset` | Operator-controlled task reset or discard |
+| `validate-config` | Configuration validation |
+
+### Gate invocation examples
+
 | Gate | Canonical invocation |
 |---|---|
 | Enter task mode | `garda gate enter-task-mode --task-id "T-001" --task-summary "..."` (`--orchestrator-work --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"` for tasks that modify protected control-plane paths after explicit operator approval — see [orchestrator-work-and-isolation](orchestrator-work-and-isolation.md)) |
 | Restart coherent cycle | `garda gate restart-coherent-cycle --task-id "T-001" --preflight-path "garda-agent-orchestrator/runtime/reviews/T-001-preflight.json"` |
-| Restart review cycle | `garda gate restart-review-cycle --task-id "T-001" --preflight-path "garda-agent-orchestrator/runtime/reviews/T-001-preflight.json" --impact-analysis "<replace with main-agent remediation impact analysis>"` |
+| Restart review cycle | `garda gate restart-review-cycle --task-id "T-001" --preflight-path "garda-agent-orchestrator/runtime/reviews/T-001-preflight.json" --impact-analysis "Reviewer finding: <analysis>; Intended fix: <analysis>; Affected files and contracts: <analysis>; API/runtime/artifact/test impact: <analysis>; Possible side effects: <analysis>; Required targeted checks: <analysis>; Scope or review-type changes: <analysis>; Related blocker or follow-up decision: <analysis>"` |
 | One-shot review-cycle continuation | `garda gate record-review-cycle-continuation --task-id "T-001" --decision "allow_one_more_cycle" --baseline-total-non-test-reviews "<current total>" --baseline-failed-non-test-reviews "<current failed>" --max-total-non-test-reviews "<configured total limit>" --max-failed-non-test-reviews "<configured failed limit>" --excluded-review-types "test" --reason "<operator-approved reason>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"` |
 | Load rule pack | `garda gate load-rule-pack --task-id "T-001" --stage "TASK_ENTRY" --loaded-rule-file "garda-agent-orchestrator/live/docs/agent-rules/00-core.md"` |
 | Bind rule pack to preflight | `garda gate bind-rule-pack-to-preflight --task-id "T-001" --preflight-path "garda-agent-orchestrator/runtime/reviews/T-001-preflight.json"` |
@@ -774,9 +968,21 @@ Canonical gate surface is `garda gate <name>` or `node bin/garda.js gate <name>`
 | Next step | `garda next-step T-001` or `garda gate next-step T-001` |
 | Log event | `garda gate log-task-event --task-id "T-001" --event-type "..."` |
 | Manifest validation | `garda gate validate-manifest --manifest-path "garda-agent-orchestrator/MANIFEST.md"` |
-| Human commit | `garda gate human-commit --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --message "<message>"` |
+| Human commit | `garda gate human-commit --task-id "T-001" --message "<message>"` (ON needs no confirmation; OFF or missing authority requires fresh `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>"`) |
 
 Use `garda next-step T-001` as the task-loop command before and after gates; it reports the effective full-suite config including placement, review policy, missing artifacts, review trust status, and a single recommended command. Full gate examples live in `template/docs/agent-rules/40-commands.md`.
+
+`gate run-intermediate-command` retains a separate JSON record and redacted raw
+log for every attempt, including repeated or concurrent runs of the same command.
+Default pairs live under `runtime/reviews/intermediate-attempts/<attempt-id>/`
+inside the orchestrator bundle; the event records their exact paths and hashes.
+Use those recorded paths when inspecting earlier results.
+Optional `--artifact-path` and `--output-path` select unused destinations inside
+the repository. Both files are reserved exclusively before the command starts;
+an existing destination, linked path, or shared JSON/log path is rejected without
+running the command or replacing earlier evidence. Use new paths for a retry.
+Consumer authentication still requires task-owned evidence inside the reviews
+root with matching hashes; retaining a failed attempt does not make it PASS.
 
 Task-start identity and preflight notes:
 - `enter-task-mode` and related runtime identity checks normalize explicit provider aliases such as `github-copilot-cli` to the canonical provider id `GitHubCopilot`; artifacts record the canonical id.
@@ -791,7 +997,7 @@ Task-start identity and preflight notes:
 `project-memory-impact` writes read-only impact diagnostics under `runtime/project-memory/`; update evidence is recorded with `--confirm-updated` after user-owned project memory files have been updated separately. Fresh workspaces default project-memory maintenance to `update`, and setup/update migrate the old generated `enabled=false, mode=check` default to `update` while preserving explicit existing `off`, custom `check`, `update`, or `strict` choices. After setup or update, give the agent this first-task prompt when memory may still be stale or incomplete:
 
 ```text
-Initialize or refresh Garda project memory. Inspect the repository through the normal orchestrator workflow, starting with `garda-agent-orchestrator/live/docs/project-memory/README.md` and `garda-agent-orchestrator/live/docs/project-memory/compact.md`. Project memory is a compact project map for orientation, not proof. Read README.md, then compact.md, then only focused files relevant to the task. Verify memory facts against source, tests, config, docs, and gate evidence before changing behavior. Update only `garda-agent-orchestrator/live/docs/project-memory/*.md` files that are missing, stale, template-seeded, placeholder-only, incomplete, or no longer shaped as a compact project map. Write durable current-state contracts only: module ownership, workflow invariants, commands, decisions, risks, and active unknowns. Do not store repeated task narratives, transient failures, large command outputs, or duplicated known orchestrator issues. Task ids are optional provenance only and should not be the default heading structure. Keep `compact.md` concise and link-oriented; record confirmed stack, commands, module map, decisions, risks, and unknown/custom stack fallback from source, configs, tests, durable docs, or explicit user answers. Do not edit generated `garda-agent-orchestrator/live/docs/agent-rules/15-project-memory.md`, do not invent facts, and do not overwrite user-authored memory without preserving its facts. Record project-memory update evidence when the workflow asks for it.
+Initialize or refresh Garda project memory. Inspect the repository, starting with `garda-agent-orchestrator/live/docs/project-memory/README.md` and `garda-agent-orchestrator/live/docs/project-memory/compact.md`. During agent-init onboarding, edit these files directly: do not add a TASK.md task or enter task mode for initialization, because agent-init refreshes the protected baseline itself. Inside an active task, keep these edits within that task. Project memory is a compact project map for orientation, not proof. Read README.md, then compact.md, then only focused files relevant to the task. Verify memory facts against source, tests, config, docs, and gate evidence before changing behavior. Update only `garda-agent-orchestrator/live/docs/project-memory/*.md` files that are missing, stale, template-seeded, placeholder-only, incomplete, or no longer shaped as a compact project map. Write durable current-state contracts only: module ownership, workflow invariants, commands, decisions, risks, and active unknowns. Do not store repeated task narratives, transient failures, large command outputs, or duplicated known orchestrator issues. Task ids are optional provenance only and should not be the default heading structure. Keep `compact.md` concise and link-oriented; record confirmed stack, commands, module map, decisions, risks, and unknown/custom stack fallback from source, configs, tests, durable docs, or explicit user answers. Do not edit generated `garda-agent-orchestrator/live/docs/agent-rules/15-project-memory.md`, do not invent facts, and do not overwrite user-authored memory without preserving its facts. Record project-memory update evidence when the workflow asks for it.
 ```
 
 `validate-manifest --compact` preserves failure diagnostics but reduces the green path to `MANIFEST_VALIDATION_PASSED | entries=<count>`.
@@ -803,15 +1009,83 @@ Reviewer staging note:
 - Keep transient reviewer source files under `garda-agent-orchestrator/runtime/tmp/reviews/<task-id>/<review-type>/review-output.md` when using `record-review-result --review-output-path`.
 - If `--review-output-path` points into reviewer scratch storage, the path must encode the current task id so Garda can attribute and clean it safely.
 - `build-review-context` records the fresh-context reviewer contract in `reviewer_routing`: required reviews need a new delegated reviewer session, not a reused long-lived reviewer agent. `record-review-result` prints a reviewer cleanup reminder after receipt persistence.
+- When an actual diff contains only tests, non-test review lanes receive the authenticated review-relevant test files as their concrete coverage and full-review scope. The same test bytes bind freshness and reuse under the frozen test policy; staged scopes bind index blobs. Mixed runtime and documentation lane ownership is preserved, supporting and closeout paths stay excluded, and report notes and coverage obligations still require concrete evidence.
 - `build-review-context` also prints `ReviewReuseDecision` and `ReviewReuseReason` so agents can see whether a prior PASS review was safely rebound to the current cycle or why a fresh reviewer is still required.
 - Garda cleans current-task reviewer scratch artifacts deterministically after successful review recording, removes same-task leftovers on terminal `TASK_DONE` or `TASK_BLOCKED`, sweeps aged task-attributable staging files when they no longer belong to active `IN_PROGRESS` or `IN_REVIEW` tasks, and retains stale unattributed paths instead of deleting them by guesswork.
+
+Grouped review follow-up recovery:
+- After accepted unchanged-code parent-cycle review reuse, rerun the native findings follow-up materialization gate. Garda can rebind the existing pending grouped child when every bound review lane has authenticated current-cycle reuse evidence.
+- Historical findings validation and disposition remain bound to their original review. The child receives the current parent-cycle binding without duplicating its deferred obligations.
+- Lane completeness covers every artifact for the same child and frozen snapshot across cycles, including lanes not yet rebound during partial recovery. Removing a lane from both parent and child notes does not hide its historical obligations.
+- An active child, ambiguous ownership, or incomplete reuse evidence blocks recovery. Follow `next-step` diagnostics; do not manually relabel child notes or rewrite historical evidence.
+- Every blocked materialization attempt, including accepted `fix_now` dispositions, writes diagnostics to a separate `*-blocked.json` artifact through a confined, link-safe writer. Canonical publication also rejects unsafe links. Recovery authenticates each lane's validation and disposition against its receipt, including the real deferred obligations. Integrity-bound current review events establish expected lanes even when an artifact and both queue references disappear; unreadable, missing or inconsistent native candidates fail closed. First publication of the incoming fresh-review lane remains possible, while authenticated child scope waits for all deferred lanes. The selected child must own its lane artifacts, and multiple claims to the same group block recovery. After resolving a blocker, native materialization can retry using the preserved evidence. Historical evidence alone cannot satisfy the current cycle.
 
 Zero-diff task contract:
 - A clean-tree `classify-change` result is baseline-only evidence, not proof that the task is complete.
 - `required-reviews-check` and `completion-gate` now block zero-diff implementation tasks unless the task later produces a real diff or an audited no-op artifact is recorded.
 - When `completion-gate` fails on stage-sequence or coherent-cycle ordering, it now prints a ready-to-rerun `restart-coherent-cycle` command that replays `enter-task-mode -> load-rule-pack -> handshake-diagnostics -> shell-smoke-preflight -> classify-change -> load-rule-pack -> compile-gate` before reviews continue.
-- `restart-review-cycle` is the narrower recovery path for review-only reruns: it classifies the remediation fix before review reuse decisions as `test_coverage_only`, `test_hook_isolation`, `api_surface`, `runtime_behavior`, `security_sensitive`, `refactor_structure`, or fail-closed `unknown`; records affected file groups and rationale; invalidates the owning review lane for targeted categories such as `test_hook_isolation` -> `code` and `refactor_structure` -> `refactor`; refreshes `classify-change -> POST_PREFLIGHT rule-pack binding -> compile-gate -> build-review-context`; prepares review contexts in dependency order; and reports `PendingReviewTypes` when downstream reviews are still blocked by missing same-cycle upstream PASS evidence. Preserved review lanes may reuse prior PASS evidence only through the normal receipt, provenance, tree-state, and scope-fingerprint checks; fail-closed categories relaunch all required review lanes.
+- `restart-review-cycle` is the narrower recovery path for review-only reruns: it classifies the remediation fix before review reuse decisions as `test_coverage_only`, `test_hook_isolation`, `api_surface`, `runtime_behavior`, `security_sensitive`, `refactor_structure`, or fail-closed `unknown`; records affected file groups and rationale; invalidates the owning review lane for targeted categories such as `test_hook_isolation` -> `code` and `refactor_structure` -> `refactor`; refreshes `classify-change -> POST_PREFLIGHT rule-pack binding -> compile-gate -> build-review-context`; prepares review contexts in dependency order; and reports `PendingReviewTypes` when downstream reviews are still blocked by missing same-cycle upstream PASS evidence. Preserved review lanes may reuse prior PASS evidence only through the normal receipt, provenance, tree-state, and scope-fingerprint checks; fail-closed categories relaunch all required review lanes. Without `--review-type` it measures the fix against the review `next-step` would name: the newest failed review whose recorded result binds an authenticated remediation baseline, otherwise the newest passed review whose baseline has no fix-now items; with neither, every required review repeats in FULL.
 - Use `garda gate record-no-op --task-id "<task-id>" --reason "<rationale>"` only when the task is genuinely `already done`, `no changes required`, or `audit only`.
+
+---
+
+## Diagnosing slow next-step calls
+
+Set the process environment variable **GARDA_NEXT_STEP_TIMING=1** for a normal
+next-step invocation. Garda emits one JSON line prefixed with
+**GARDA_NEXT_STEP_TIMING** on stderr; navigator text/JSON on stdout and gate
+decisions remain unchanged. Unset the variable after collecting the affected
+calls. Keep stderr beside any Node CPU profile outside the project when diagnosing
+an installed bundle.
+
+Diagnostics version 2 retains **phases_ms** and **work**, and adds **cpu_ms** and
+**runtime**. Runtime metadata identifies the Node version, platform, PID, UTC start
+time and resident memory before/after navigation. Timings cover navigation inside
+the measurement boundary, not process startup, module loading or build time.
+
+| Field or phase | Meaning |
+|---|---|
+| phases_ms | Cumulative elapsed milliseconds, including synchronous waits |
+| io.API | Counts, cumulative elapsed milliseconds, maximum call duration and thrown-call counts for filesystem APIs and JSON.parse |
+| subprocesses.KEY | The same timings per API/command/input-digest bucket, matching existing process work counters; arguments remain concealed |
+| cpu_ms | Cumulative user/system CPU milliseconds of the parent process; child CPU is excluded |
+| code.capture / code.initial_graph / code.initial_files | Loaded-code binding, dependency traversal, and source-file verification |
+| code.identity_stat / code.identity_realpath | File identity and native real-path checks within loaded-code verification |
+| code.file_content / code.native_read | Observed source contents or fallback native file reads |
+| code.final_graph | Later dependency-graph freshness checks |
+| file.path_probe / file.path_validation | Path snapshots and comparisons, including ancestor/alias checks |
+| file.content_read_hash | Content reading, hashing and its integrity checks |
+| invocation.dependency_validation | All dependency-validation passes, including explicit barriers and exit validation |
+| subprocess.API.COMMAND | Synchronous child-process duration, grouped by API and fixed command label |
+| work.closed-review-summary:rejected:STAGE | The stage that rejected a saved review result |
+| work.closed-review-summary:binding-mismatch:FIELD | First differing binding field; comparison still short-circuits |
+| work.acl_probe:initial/final:PATH | Logical per-object ACL observations, including owned initial directory/file pairs |
+| work.acl_batch_probe:initial:PATH / work.acl_batch_hit:initial | Initial leaf-directory listings and consumed records of the requested pair; final ACL reads remain individual |
+| work.acl_batch_fallback:STAGE | Unsupported or incomplete pair acquisition; individual checks remain active |
+| work.git_small_blob_batch / work.git_small_blob_batch_fallback | Small-object batch attempts and returns to the original size-first Git reader |
+
+Phase durations and CPU measurements are **inclusive and overlapping**. Do not
+sum nested phases or subprocess API wrappers as independent costs. Repeated
+phases accumulate; their work counters give the number of calls. CPU sampling is
+best effort; unavailable samples are counted, and CPU fields may be absent.
+Parent CPU versus elapsed time helps narrow down computation versus waiting, but
+does not identify a disk, antivirus, scheduler or child-process bottleneck by
+itself.
+
+New labels never contain commands, arguments, environment values, evidence
+contents, hashes being compared or exception text. Shell calls use the label
+**shell**, recognized executable names use fixed labels, and other commands use
+**other**. Existing per-file work counters still contain local file paths.
+Filesystem timings observe Node API boundaries, not kernel syscall counts. A JS
+realpath walk may issue multiple internal operations that these counters do not
+individually expose. Per-command input digests include environment and working
+directory; compare buckets within one invocation, not as stable command IDs
+across processes. A thrown-call count excludes failures returned as status
+objects by spawnSync. These fields identify expensive operations and isolated
+outliers; they do not identify AppContainer policy or the underlying OS cause.
+Instrumentation adds overhead, so compare like-for-like measured calls and use
+an uninstrumented run when assessing end-user latency. These diagnostics do not
+disable any integrity checks or authorize reuse of stale evidence.
 
 ---
 

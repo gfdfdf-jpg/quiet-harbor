@@ -1,5 +1,7 @@
 # Core Rules
 
+In installed projects, never edit, stage or commit Garda's own bundle files (code, `bin/`, `dist/`, `src/`, templates, managed rules and settings), even with operator approval. Exception: when the rules require it, update `garda-agent-orchestrator/live/docs/project-memory/` and `garda-agent-orchestrator/live/docs/changes/CHANGELOG.md` on disk; never stage or commit them. Write files under `garda-agent-orchestrator/runtime/` only where a gate or next-step instructs (for example quality-checklist answers); never stage or commit them. Record Garda defects in the `TASK.md` orchestrator-problems section instead of patching Garda inside the project. Change live/config settings only through existing workflow commands.
+
 Primary entry point: selected source-of-truth entrypoint for this workspace.
 
 ## Language
@@ -13,7 +15,8 @@ Default response brevity: {{ASSISTANT_RESPONSE_BREVITY}}.
 2. Keep responses {{ASSISTANT_RESPONSE_BREVITY}} unless the user explicitly asks for more or less detail.
 3. Keep code in English (variables, functions, classes, comments in code).
 4. Keep documentation in English (README, docs, file content).
-5. Task completion always ends with a short agent-authored summary followed by the Garda-generated final user report printed verbatim from `runtime/reviews/<task-id>-final-user-report.md`, then the suggested conventional-style `git commit -m "<type>(<scope>): <summary>"` command and explicit `Do you want me to commit now? (yes/no)` question when there are committable changes (see `80-task-workflow.md`, Mandatory Gate Contract).
+5. Not every request is a task: answer questions, explanations, reviews of existing code, read-only commands, status checks and Garda setup (`agent-init`) directly, without a `TASK.md` row or task mode. Change code or config only through task mode for a `TASK.md` row that already exists or that the user explicitly asks to add. If a change is needed and no row matches, propose a row (ID, title, scope) or a `CAND-<number>` candidate and wait for the user's decision; never add a row and enter it without that decision. Rows that Garda materializes itself when next-step instructs (required review follow-ups through `materialize-review-follow-up-tasks`, linked repair children) are part of the approved work: create them without asking.
+6. Task completion ends with a short agent-authored summary and the verbatim Garda final user report, followed by its native commit guidance and conditional question. Commit only through the task-bound native command printed by the Garda final report. With an authenticated workspace-local ON grant, run `gate human-commit --task-id "<task-id>" --message "<message>"` after completion/task-audit PASS without asking. With OFF or missing authority, ask `Do you want me to commit now? (yes/no)` and commit only after the operator answers yes, using `gate human-commit --task-id "<task-id>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<message>"`. A missing or stale confirmation is refused. Both modes require current completion/task-audit PASS, exactly accepted staged task scope and post-commit audit; amend, pathspec, hook and index overrides remain forbidden. Permission covers no push, CI or publication. Never suggest or run a plain `git commit`.
 
 ## Project Memory — Storage Directive
 1. Durable project knowledge (architecture, conventions, stack details, domain constraints, design decisions) must be written to `garda-agent-orchestrator/live/docs/project-memory/` as a compact project map, not as a task log.
@@ -21,7 +24,7 @@ Default response brevity: {{ASSISTANT_RESPONSE_BREVITY}}.
 3. The `project-memory/` directory is user-owned; lifecycle materialization may add missing seed files, but must not overwrite, merge, or delete existing files.
 4. When reading project memory, start with `README.md`, then `compact.md`, then only the focused memory files relevant to the task.
 5. Canonical focused files: `context.md`, `stack.md`, `architecture.md`, `module-map.md`, `commands.md`, `conventions.md`, `decisions.md`, `risks.md`. Add new files in lowercase kebab-case `.md` format when an existing category does not fit.
-6. Agents may read `project-memory/` at any time for context. Write access requires explicit user approval or a task instruction that authorises the update.
+6. Agents may read `project-memory/` at any time for context. Write access requires existing user approval or a task instruction that authorises the update. Required project-memory maintenance within the active authorised task covers necessary in-scope updates; do not ask for the same approval again. Obtain approval before writes outside that authorisation. Task start, memory-file existence, or suggested candidates alone do not authorise writes.
 7. Project-memory writes must record durable current-state contracts only: module ownership, workflow invariants, commands, decisions, risks, and active unknowns. Do not store repeated task narratives, transient failures, large command outputs, or duplicated known orchestrator issues. Task ids are optional provenance only and should not be the default heading structure.
 
 ## Mandatory Infrastructure Integrity
@@ -40,6 +43,8 @@ Default response brevity: {{ASSISTANT_RESPONSE_BREVITY}}.
 4. Non-security changes skip this rule by preflight scope; do not add generic threat-model boilerplate to unrelated work or treat the matrix as a replacement for independent security review.
 
 ## Code Quality
+
+For supported inspections, prefer the enabled `garda compact` CLI described in `40-commands.md`; next-step and reviewer handoffs provide the local invocation. This does not replace mandatory evidence reads or gates.
 
 ### Cleanliness and Readability
 - Code must be self-documenting.
@@ -62,15 +67,16 @@ Default response brevity: {{ASSISTANT_RESPONSE_BREVITY}}.
 - Do not comment obvious behavior.
 - Write comments only in English.
 - Use comments only for rationale or non-obvious business constraints.
+- Examples below are illustrative; apply the same rule in the project's own language.
 
 Bad example:
-```java
+```text
 // Increment counter
 counter++;
 ```
 
 Good example:
-```java
+```text
 // Skip first element due to API limitation that always returns a duplicate
 items.stream().skip(1)...
 ```

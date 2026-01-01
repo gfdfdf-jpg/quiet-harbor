@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { TaskEventIntegrity } from '../../gate-runtime/task-events';
+import { emitMandatoryLifecycleEvent, LIFECYCLE_EVENT_TYPES } from '../../gate-runtime/lifecycle-events';
 import { type ReviewReceipt } from '../../gate-runtime/review-context';
+import {
+    readReviewArtifactFileSha256,
+    readReviewArtifactFileSnapshot,
+    readReviewArtifactJsonFile
+} from '../../gate-runtime/review-artifacts';
 import {
     DEFAULT_REVIEW_EXECUTION_POLICY_MODE,
     getReviewExecutionDependencies,
@@ -18,17 +24,22 @@ import { reviewContextLaneScopeMatchesCurrentPreflight } from '../scope/domain-s
 import { REVIEW_CONTRACTS, validateReviewArtifactGateEligibility } from '../required-reviews/required-reviews-check';
 import { resolveCanonicalReviewContextPath } from '../review-context/review-context-paths';
 import {
-    jsonReviewFindingsArtifactContainsOnlyMissingFocusedValidation,
-    jsonReviewFindingsArtifactHasActiveFindings,
     parseJsonReviewFindingsArtifact,
     reviewContextRequiresFindingsOnlyArtifact,
-    resolveReviewFindingsArtifactVerdictToken
+    resolveReviewFindingsArtifactVerdictToken,
+    validateReviewFindingsContract
 } from './review-findings-artifact-verdict';
-import type { ReviewCoverageContract } from './review-coverage-ledger';
+import { isEmptyReviewCoverageContract, type ReviewCoverageContract } from './review-coverage-ledger';
+import type { ReviewRemediationReviewContract } from '../review-remediation/review-remediation-review-contract';
 import { resolveRuntimeReviewerIdentity, type RuntimeReviewerIdentity } from './reviewer-routing';
+import { restoreProvenLaneReviewerInputs } from './review-prompt-artifact';
+import { findLostReviewGateEvidence } from './review-artifact-recovery';
 
 export interface ReviewDependencyTimelineEvent {
     event_type: string;
+    task_id?: string;
+    actor?: string;
+    outcome?: string;
     sequence: number;
     details: Record<string, unknown> | null;
     integrity?: TaskEventIntegrity | null;
@@ -40,6 +51,22 @@ export interface ReviewDependencyStatus {
     reason: string;
     blockerCode: ReviewDependencyBlockerCode | null;
     dependencyEdge: boolean;
+}
+
+export function resolveValidatedUpstreamReviewDependencyStatus(
+    reviewType: string,
+    validation: {
+        violations: readonly string[];
+        findingsEvidence: { violations: readonly string[] } | null;
+    }
+): ReviewDependencyStatus {
+    const validationViolations = [
+        ...validation.violations,
+        ...(validation.findingsEvidence?.violations ?? [])
+    ];
+    return validationViolations.length > 0
+        ? blockedDependencyStatus(reviewType, 'stale_freshness', validationViolations.join('; '))
+        : readyDependencyStatus(reviewType);
 }
 
 export const REVIEW_DEPENDENCY_BLOCKER_CODES = Object.freeze([
@@ -272,7 +299,15 @@ export function assessUpstreamReviewDependencyStatus(options: {
     const artifactPath = path.join(reviewsRoot, `${options.taskId}-${options.upstreamReviewType}.md`);
     let artifactBuffer: Buffer;
     try {
-        artifactBuffer = fs.readFileSync(artifactPath);
+        const artifactSnapshot = readReviewArtifactFileSnapshot(artifactPath);
+        artifactBuffer = artifactSnapshot.active
+            ? (() => {
+                if (!artifactSnapshot.valid || !artifactSnapshot.content) {
+                    throw new Error('review artifact snapshot unavailable');
+                }
+                return artifactSnapshot.content;
+            })()
+            : fs.readFileSync(artifactPath);
     } catch {
         return blockedDependencyStatus(
             options.upstreamReviewType,
@@ -283,7 +318,7 @@ export function assessUpstreamReviewDependencyStatus(options: {
     const receiptPath = artifactPath.replace(/\.md$/, '-receipt.json');
     let receipt: ReviewReceipt;
     try {
-        receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as ReviewReceipt;
+        receipt = readReviewArtifactJsonFile(receiptPath) as ReviewReceipt;
     } catch {
         return blockedDependencyStatus(
             options.upstreamReviewType,
@@ -307,7 +342,17 @@ export function assessUpstreamReviewDependencyStatus(options: {
     }
 
     const artifactContent = artifactBuffer.toString('utf8');
-    const artifactHash = createHash('sha256').update(artifactBuffer).digest('hex').trim().toLowerCase();
+    const verifiedArtifactSnapshot = readReviewArtifactFileSnapshot(artifactPath);
+    const artifactHash = verifiedArtifactSnapshot.active
+        ? (verifiedArtifactSnapshot.valid ? verifiedArtifactSnapshot.sha256 : null)
+        : createHash('sha256').update(artifactBuffer).digest('hex').trim().toLowerCase();
+    if (!artifactHash) {
+        return blockedDependencyStatus(
+            options.upstreamReviewType,
+            'stale_freshness',
+            'review artifact changed or became unreadable during verification'
+        );
+    }
     if (String(receipt.review_artifact_sha256 || '').trim().toLowerCase() !== artifactHash) {
         return blockedDependencyStatus(
             options.upstreamReviewType,
@@ -323,7 +368,7 @@ export function assessUpstreamReviewDependencyStatus(options: {
     );
     let reviewContext: Record<string, unknown>;
     try {
-        reviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8')) as Record<string, unknown>;
+        reviewContext = readReviewArtifactJsonFile(reviewContextPath) as Record<string, unknown>;
     } catch {
         return blockedDependencyStatus(
             options.upstreamReviewType,
@@ -333,31 +378,26 @@ export function assessUpstreamReviewDependencyStatus(options: {
     }
     const passToken = REVIEW_CONTRACTS.find(([candidate]) => candidate === options.upstreamReviewType)?.[1] || null;
     const failToken = resolveReviewFailToken(options.upstreamReviewType);
-    const reviewContextSha256 = String(gateHelpers.fileSha256(reviewContextPath) || '').trim().toLowerCase() || null;
+    const reviewContextSha256 = String(readReviewArtifactFileSha256(reviewContextPath) || '').trim().toLowerCase() || null;
     const requiresFindingsOnlyArtifact = reviewContextRequiresFindingsOnlyArtifact(reviewContext);
     if (requiresFindingsOnlyArtifact) {
-        const findingsReport = parseJsonReviewFindingsArtifact(
-            artifactContent,
-            undefined,
-            reviewContext.coverage_contract as ReviewCoverageContract | null | undefined
-        );
+        const coverageContract = reviewContext.coverage_contract as ReviewCoverageContract | null | undefined;
+        const findingsReport = isEmptyReviewCoverageContract(coverageContract)
+            ? validateReviewFindingsContract({
+                content: artifactContent,
+                expectedTaskId: options.taskId,
+                expectedReviewType: options.upstreamReviewType,
+                expectedReviewContextSha256: reviewContextSha256,
+                expectedTreeStateSha256: getReviewTreeStateSha256(reviewContext),
+                coverageContract,
+                expectedReviewExecutionContract: reviewContext.review_execution as ReviewRemediationReviewContract | undefined
+            }).report
+            : parseJsonReviewFindingsArtifact(artifactContent, undefined, coverageContract);
         if (!findingsReport) {
             return blockedDependencyStatus(
                 options.upstreamReviewType,
                 'missing_upstream_pass',
                 `review artifact verdict is 'missing' instead of '${passToken || 'unknown'}'`
-            );
-        }
-        if (
-            failToken
-            && jsonReviewFindingsArtifactHasActiveFindings(findingsReport)
-            && !jsonReviewFindingsArtifactContainsOnlyMissingFocusedValidation(findingsReport)
-        ) {
-            return blockedDependencyStatus(
-                options.upstreamReviewType,
-                'missing_upstream_pass',
-                `upstream review failed with '${failToken}'; fix implementation and rerun compile plus ` +
-                `'${options.upstreamReviewType}' review before launching dependent reviews`
             );
         }
     } else {
@@ -444,15 +484,7 @@ export function assessUpstreamReviewDependencyStatus(options: {
         timelineEvents: options.timelineEvents,
         repoRoot
     });
-    if (validation.violations.length > 0) {
-        return blockedDependencyStatus(
-            options.upstreamReviewType,
-            'stale_freshness',
-            validation.violations.join('; ')
-        );
-    }
-
-    return readyDependencyStatus(options.upstreamReviewType);
+    return resolveValidatedUpstreamReviewDependencyStatus(options.upstreamReviewType, validation);
 }
 
 export function buildReviewDependencyDiagnostics(options: {
@@ -491,7 +523,7 @@ export function buildReviewDependencyDiagnostics(options: {
     const latestAnyRecordedReviewByType = latestCompilePassSequence == null
         ? new Map<string, ReviewDependencyTimelineEvent>()
         : buildLatestAnyRecordedReviewEventMap(options.timelineEvents);
-    const currentPreflightHashSha256 = String(gateHelpers.fileSha256(options.preflightPath) || '').trim().toLowerCase() || null;
+    const currentPreflightHashSha256 = String(readReviewArtifactFileSha256(options.preflightPath) || '').trim().toLowerCase() || null;
     const dependencyStatuses = upstreamReviewTypes.map((upstreamReviewType) => assessUpstreamReviewDependencyStatus({
         taskId: options.taskId,
         preflightPath: options.preflightPath,
@@ -521,11 +553,40 @@ export function assertRequiredUpstreamReviewDependencies(options: {
     taskModePath?: string | null;
     runtimeReviewerIdentity?: RuntimeReviewerIdentity | null;
 }): void {
-    const dependencyDiagnostics = buildReviewDependencyDiagnostics(options);
+    let dependencyDiagnostics = buildReviewDependencyDiagnostics(options);
+    let restored = false;
+    for (const status of dependencyDiagnostics.statuses) {
+        if (!status.dependencyEdge || status.ready) continue;
+        // The upstream reviewer already ran: only inputs its recorded result proved intact may be restored.
+        restored = restoreProvenLaneReviewerInputs({ repoRoot: resolveRepoRootFromPreflightPath(options.preflightPath),
+            taskId: options.taskId, reviewType: status.reviewType, reviewsRoot: path.dirname(options.preflightPath) }) || restored;
+    }
+    if (restored) dependencyDiagnostics = buildReviewDependencyDiagnostics(options);
     const dependencyStatuses = dependencyDiagnostics.statuses.filter((status) => status.dependencyEdge);
     const blockedDependencies = dependencyStatuses.filter((status) => !status.ready);
     if (blockedDependencies.length === 0) {
         return;
+    }
+
+    const lostInputs = blockedDependencies.find(status => findLostReviewGateEvidence([status.reason]));
+    if (lostInputs) {
+        const contextPath = path.join(path.dirname(options.preflightPath), `${options.taskId}-${lostInputs.reviewType}-review-context.json`);
+        const contextSha256 = readReviewArtifactFileSha256(contextPath);
+        if (contextSha256) {
+            // An old task may have no disposable input copy. Record the actual gate's refusal even when the
+            // downstream context does not exist yet; next-step must recover this upstream lane, not retry build.
+            emitMandatoryLifecycleEvent(gateHelpers.joinOrchestratorPath(resolveRepoRootFromPreflightPath(options.preflightPath), ''),
+                options.taskId, LIFECYCLE_EVENT_TYPES.REVIEWER_HANDOFF_INPUTS_REJECTED, 'FAIL',
+                `Upstream reviewer inputs rejected for '${options.reviewType}'.`, {
+                    task_id: options.taskId,
+                    review_type: options.reviewType,
+                    gate: 'upstream-review-dependency',
+                    upstream_review_type: lostInputs.reviewType,
+                    review_context_path: gateHelpers.normalizePath(contextPath),
+                    review_context_sha256: contextSha256,
+                    reason: lostInputs.reason.slice(0, 2000)
+                });
+        }
     }
 
     const dependencyList = blockedDependencies.map((status) => status.reviewType).join(', ');

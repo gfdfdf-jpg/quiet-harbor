@@ -35,6 +35,8 @@ export interface ProviderEntry {
     readonly entrypointFile: string;
     /** Reviewer routing capability tier. */
     readonly reviewerCapabilityTier: ReviewerCapabilityTier;
+    /** Historical model-provider identities need an explicitly selected concrete client. */
+    readonly requiresHostClient?: boolean;
     /** Optional provider-specific delegated reviewer launch guidance. */
     readonly delegatedReviewerLaunchInstruction?: string;
     /** Provider-controller capabilities that remain available through reviewer-output validation. */
@@ -186,7 +188,8 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via Agent tool (`fork_context=false`).',
         bridge: null,
         environmentDetection: {
-            markers: ['CLAUDE_CODE_SSE_PORT'],
+            // CLAUDECODE=1 is set in every Claude Code agent shell; the SSE port exists only with an attached IDE.
+            markers: ['CLAUDECODE', 'CLAUDE_CODE_SSE_PORT'],
             priority: 40
         },
         aliases: ['claude', 'claude.md']
@@ -197,7 +200,7 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         reviewerLaunchLabel: 'Codex',
         entrypointFile: 'AGENTS.md',
         reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via multi_agent_v1.spawn_agent with fork_context=false, passing the reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath (not ReviewerLaunchArtifactPath control metadata).',
+        delegatedReviewerLaunchInstruction: 'use the current Codex client\'s declared subagent tool and schema; when collaboration.spawn_agent is exposed, launch a new reviewer with fork_turns="none". Other Codex surfaces must use their declared isolation option (fork_context=false only if exposed); never infer launch capability from the provider label. Pass the exact reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath (not ReviewerLaunchArtifactPath control metadata); if no fresh isolated launch is available, stop and report the blocker.',
         reviewOutputCorrectionCapabilities: {
             liveReviewerContinuation: true,
             apiConversationContinuation: false
@@ -226,6 +229,7 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
     {
         id: 'DeepSeek',
         displayLabel: 'DeepSeek',
+        requiresHostClient: true,
         reviewerLaunchLabel: 'DeepSeek',
         entrypointFile: 'AGENTS.md',
         reviewerCapabilityTier: 'delegation_required',
@@ -252,6 +256,11 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         reviewerCapabilityTier: 'delegation_required',
         delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
+        environmentDetection: {
+            // Gemini CLI sets GEMINI_CLI=1 in the shells it runs.
+            markers: ['GEMINI_CLI'],
+            priority: 45
+        },
         aliases: ['gemini', 'gemini.md']
     },
     {

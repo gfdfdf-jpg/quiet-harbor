@@ -1,3 +1,4 @@
+import { UNTRACKED_BUILD_OUTPUT_CONFIG_KEY, normalizeUntrackedBuildOutputRegexes } from '../core/build-output-paths';
 import {
     cloneUnknownProperties,
     ensurePlainObject,
@@ -8,6 +9,7 @@ import {
     normalizeStringArray
 } from './shared';
 import { REVIEW_CAPABILITY_KEYS } from '../core/review-capabilities';
+import { TRIGGER_NAME_TOKENS_CONFIG_KEY, normalizeTriggerNameTokens } from '../gates/preflight/trigger-name-tokens';
 import { normalizeReviewCatalog } from '../core/review-catalog';
 import { normalizeReviewDependencyGraphDeclaration } from '../core/review-dependency-graph';
 import { validateReviewRemediationModePolicy } from '../policy/review-remediation-mode-policy';
@@ -55,9 +57,17 @@ export function validatePathsConfig(input: unknown): Record<string, unknown> {
         'test_refactor_changed_lines_threshold',
         'triggers',
         'code_like_regexes',
-        ORDINARY_DOC_PATHS_CONFIG_KEY
+        UNTRACKED_BUILD_OUTPUT_CONFIG_KEY,
+        ORDINARY_DOC_PATHS_CONFIG_KEY,
+        TRIGGER_NAME_TOKENS_CONFIG_KEY
     ]);
     const normalized = cloneUnknownProperties(raw, knownKeys);
+
+    if (raw[TRIGGER_NAME_TOKENS_CONFIG_KEY] !== undefined)
+        normalized[TRIGGER_NAME_TOKENS_CONFIG_KEY] = normalizeTriggerNameTokens(raw[TRIGGER_NAME_TOKENS_CONFIG_KEY], `paths.${TRIGGER_NAME_TOKENS_CONFIG_KEY}`);
+
+    if (raw[UNTRACKED_BUILD_OUTPUT_CONFIG_KEY] !== undefined)
+        normalized[UNTRACKED_BUILD_OUTPUT_CONFIG_KEY] = normalizeUntrackedBuildOutputRegexes(raw[UNTRACKED_BUILD_OUTPUT_CONFIG_KEY]);
 
     normalized.metrics_path = normalizeNonEmptyString(raw.metrics_path, 'paths.metrics_path');
     normalized.runtime_roots = normalizeStringArray(raw.runtime_roots, 'paths.runtime_roots', { allowScalar: true });

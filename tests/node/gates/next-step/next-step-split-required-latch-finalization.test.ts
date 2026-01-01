@@ -1,6 +1,12 @@
+import { syncTaskQueueStatusDetailed } from '../../../../src/cli/commands/gate-flows/task/task-queue-sync';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { syncTaskQueueStatusFromSplitRequiredToDecomposed } from '../../../../src/gates/next-step/next-step-task-queue-status-sync';
+import { captureAndSuspendSplitRequiredWip } from '../../../../src/gates/split-required/split-required-wip';
+import {
+    initializeGitRepo,
+    runGit
+} from '../../cli/commands/gate-test-repo-bootstrap';
 import * as fx from './next-step-review-cycle-fixtures';
 
 const {
@@ -71,7 +77,7 @@ const {
 void [ALL_REVIEW_FLAGS, appendEvent, buildReviewContextScopeFixture, eventsRoot, resolveNextStep, formatNextStepText, EXPECTED_LOOP_LINE, fileSha256, fs, getLoadedRuleFileBasenames, hasCompletedDecomposedParentAfterSplitRequiredClear, hasSplitRequiredClearedEvidence, launchInputEvidenceFixture, makeTempRepo, markReviewEvidenceAsStrictReuse, materializeFinalCloseout, NEXT_STEP_FULL_SUITE_TEST_CONFIG, normalizeForTimeline, os, path, PROVIDER_ENV_KEYS, readReviewContextTreeStateSha256, readSplitRequiredLatchEvidence, requireFromTest, resolveReviewCycleContinuationArtifactPath, resolveSplitRequiredArtifactPath, reviewsRoot, runRecordReviewCycleSplitDecisionCommand, seedCompilePass, seedCompletedReviewerLaunchAndInvocation, seedCompletedTaskWithIndependentCodeReview, seedCompletionPass, seedCustomStartedTask, seedDocImpactPass, seedFullSuiteValidation, seedGitAutoCompilePass, seedHandshake, seedPostPreflightRulePack, seedProjectMemory, seedProjectMemoryImpact, seedReviewGatePass, seedRulePack, seedShellSmoke, seedSourceCheckoutRuntime, seedSplitRequiredLatchEvidence, seedStartedTask, seedTaskModeOnly, sha256Text, TASK_ID, tempRoots, withProviderEnv, writeFreshReviewContextWithoutRouting, writeGitAutoPreflight, writeJson, writeJsonWithSha, writeNoOpEvidence, writePreflight, writeProjectMemoryWorkflowConfig, writeReviewContextOnly, writeReviewCycleContinuation, writeReviewEvidence, writeStrictDecompositionDecision, writeStrictIndependentCodeReviewEvidence];
 
 describe('gates/next-step split-required latch finalization', () => {
-    it('preserves done status after gate-owned split-required child completion', () => {
+    it('keeps a retained parent decomposed until compatibility policy and native child acceptance exist', () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -85,26 +91,29 @@ describe('gates/next-step split-required latch finalization', () => {
         ].join('\n'), 'utf8');
         seedSplitRequiredLatchEvidence(repoRoot, 'T-652');
         const decomposedResult = resolveNextStep({ taskId: 'T-652', repoRoot });
-        const decomposedTaskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8')
-            .replace('| T-653 | TODO |', '| T-653 | DONE |')
-            .replace('| T-654 | TODO |', '| T-654 | DONE |');
-        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), decomposedTaskMd, 'utf8');
+        for (const childId of ['T-653', 'T-654']) {
+            const updated = syncTaskQueueStatusDetailed(repoRoot, childId, 'DONE');
+            assert.equal(updated.outcome, 'updated', updated.error_message ?? childId);
+        }
         const doneResult = resolveNextStep({ taskId: 'T-652', repoRoot });
         const stableDoneResult = resolveNextStep({ taskId: 'T-652', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
         const events = fs.readFileSync(path.join(eventsRoot(repoRoot), 'T-652.jsonl'), 'utf8');
 
         assert.equal(decomposedResult.status, 'DECOMPOSED');
-        assert.equal(doneResult.status, 'DONE');
-        assert.equal(stableDoneResult.status, 'DONE');
-        assert.equal(stableDoneResult.next_gate, null);
-        assert.ok(taskMd.includes('| T-652 | 🟩 DONE |'));
+        assert.equal(doneResult.status, 'DECOMPOSED');
+        assert.equal(doneResult.next_gate, 'parent-audit');
+        assert.match(doneResult.commands[0].command, /gate parent-audit .*--phase register/u);
+        assert.equal(stableDoneResult.status, 'DECOMPOSED');
+        assert.equal(stableDoneResult.next_gate, 'parent-audit');
+        assert.deepEqual(stableDoneResult.commands, doneResult.commands);
+        assert.ok(taskMd.includes('| T-652 | 🟪 DECOMPOSED |'));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_CLEARED"'));
-        assert.ok(events.includes('"event_type":"DECOMPOSED_PARENT_COMPLETED"'));
+        assert.equal(events.includes('"event_type":"DECOMPOSED_PARENT_COMPLETED"'), false);
         assert.equal((events.match(/"event_type":"SPLIT_REQUIRED_RESTORED"/g) || []).length, 0);
     });
 
-    it('finalizes split-required parents through parent-derived suffixed child tasks', () => {
+    it('requires retained-parent compatibility policy for suffixed terminal child rows', () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -119,22 +128,24 @@ describe('gates/next-step split-required latch finalization', () => {
         seedSplitRequiredLatchEvidence(repoRoot, 'T-506');
 
         const decomposedResult = resolveNextStep({ taskId: 'T-506', repoRoot });
-        const decomposedTaskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8')
-            .replace('| T-506-1 | TODO |', '| T-506-1 | DONE |')
-            .replace('| T-506-2 | TODO |', '| T-506-2 | DONE |');
-        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), decomposedTaskMd, 'utf8');
+        for (const childId of ['T-506-1', 'T-506-2']) {
+            const updated = syncTaskQueueStatusDetailed(repoRoot, childId, 'DONE');
+            assert.equal(updated.outcome, 'updated', updated.error_message ?? childId);
+        }
         const doneResult = resolveNextStep({ taskId: 'T-506', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
         const events = fs.readFileSync(path.join(eventsRoot(repoRoot), 'T-506.jsonl'), 'utf8');
 
         assert.equal(decomposedResult.status, 'DECOMPOSED');
-        assert.equal(doneResult.status, 'DONE');
-        assert.ok(taskMd.includes('| T-506 | 🟩 DONE |'));
+        assert.equal(doneResult.status, 'DECOMPOSED');
+        assert.equal(doneResult.next_gate, 'parent-audit');
+        assert.match(doneResult.commands[0].command, /gate parent-audit .*--phase register/u);
+        assert.ok(taskMd.includes('| T-506 | 🟪 DECOMPOSED |'));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_CLEARED"'));
-        assert.ok(events.includes('"event_type":"DECOMPOSED_PARENT_COMPLETED"'));
+        assert.equal(events.includes('"event_type":"DECOMPOSED_PARENT_COMPLETED"'), false);
     });
 
-    it('finalizes nested decomposed parents when parent-derived leaf children are already done', () => {
+    it('requests original acceptance for nested decomposed parents after their leaf children finish', () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -151,14 +162,20 @@ describe('gates/next-step split-required latch finalization', () => {
         const result = resolveNextStep({ taskId: 'T-700', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        assert.equal(result.status, 'DONE');
-        assert.equal(result.next_gate, null);
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'task-audit-summary');
+        assert.match(result.commands[0].command, /gate task-audit-summary/u);
         assert.ok(taskMd.includes('| T-700 | 🟩 DONE |'));
         assert.ok(taskMd.includes('| T-700-1 | 🟩 DONE |'));
     });
 
-    it('transitions a reset split-required parent to decomposed when child tasks are linked', () => {
+    it('reuses retained WIP when restoring a reset split-required parent with linked children', () => {
         const repoRoot = makeTempRepo();
+        fs.writeFileSync(
+            path.join(repoRoot, '.gitignore'),
+            'garda-agent-orchestrator/runtime/\n',
+            'utf8'
+        );
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
             '',
@@ -169,22 +186,96 @@ describe('gates/next-step split-required latch finalization', () => {
             '| T-648 | TODO | P1 | workflow/validation | Validate transition boundary | gpt-5.4 | 2026-05-05 | strict | Verify the atomic transition contract. |',
             ''
         ].join('\n'), 'utf8');
+        initializeGitRepo(repoRoot);
+        const preflightPath = writePreflight(repoRoot, 'T-646', {
+            ...ALL_REVIEW_FLAGS,
+            code: true
+        }, { changedFiles: ['src/app.ts'] });
+        const restoredContent = 'export const value = 646;\n';
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), restoredContent, 'utf8');
+        const initialCapture = captureAndSuspendSplitRequiredWip({
+            repoRoot,
+            taskId: 'T-646',
+            preflightPath,
+            guardKind: 'scope_budget',
+            guardReason: 'Initial permanent-latch capture.'
+        });
+        assert.equal(initialCapture.status, 'CAPTURED', initialCapture.violations.join('\n'));
         seedSplitRequiredLatchEvidence(repoRoot, 'T-646');
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), restoredContent, 'utf8');
 
         const result = resolveNextStep({ taskId: 'T-646', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
         const events = fs.readFileSync(path.join(eventsRoot(repoRoot), 'T-646.jsonl'), 'utf8');
+        const appStatus = runGit(repoRoot, ['status', '--short', '--', 'src/app.ts']).stdout.trim();
 
         assert.equal(result.status, 'DECOMPOSED');
         assert.equal(result.next_gate, 'child-task');
         assert.equal(result.commands.length, 1);
         assert.ok(result.commands[0].command.includes('next-step "T-647"'));
         assert.ok(result.reason.includes('stayed permanent after later status/config/scope drift'));
-        assert.ok(result.reason.includes('Before entering the selected child task, inspect workflow-config.full_suite_validation.command against that child scope.'));
-        assert.ok(result.reason.includes('keep current-child tests covered, exclude suspended siblings, leave an already-suitable command unchanged'));
+        assert.ok(result.reason.includes('Enter the selected child task and refresh its preflight, then use the task-scoped test-selection route for that child scope.'));
+        assert.ok(result.reason.includes('Keep current-child tests covered and exclude suspended sibling tests.'));
         assert.ok(taskMd.includes('| T-646 | 🟪 DECOMPOSED |'));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_RESTORED"'));
         assert.ok(events.includes('"event_type":"SPLIT_REQUIRED_CLEARED"'));
+        assert.equal((events.match(/"event_type":"SPLIT_REQUIRED_WIP_CAPTURED"/gu) || []).length, 1);
+        assert.equal(appStatus, 'M src/app.ts');
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'src', 'app.ts'), 'utf8'), restoredContent);
+        assert.ok(initialCapture.manifest_path);
+        assert.equal(fileSha256(initialCapture.manifest_path), initialCapture.manifest_sha256);
+    });
+
+    it('preserves unrelated work while restoring a permanent latch and routing a child', () => {
+        const repoRoot = makeTempRepo();
+        const taskId = 'T-649';
+        fs.writeFileSync(
+            path.join(repoRoot, '.gitignore'),
+            'garda-agent-orchestrator/runtime/\n',
+            'utf8'
+        );
+        fs.writeFileSync(path.join(repoRoot, 'src', 'outside.ts'), 'export const outside = 1;\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${taskId} | TODO | P1 | workflow | Parent | gpt-5.6-terra | 2026-09-08 | balanced | Child tasks: \`${taskId}-1\` and \`${taskId}-2\`. |`,
+            `| ${taskId}-1 | TODO | P1 | workflow/parser | Parser child | gpt-5.6-terra | 2026-09-08 | balanced | Implement parser boundary. |`,
+            `| ${taskId}-2 | TODO | P1 | workflow/validation | Validation child | gpt-5.6-terra | 2026-09-08 | balanced | Validate transition boundary. |`,
+            ''
+        ].join('\n'), 'utf8');
+        initializeGitRepo(repoRoot);
+        const preflightPath = writePreflight(repoRoot, taskId, {
+            ...ALL_REVIEW_FLAGS,
+            code: true
+        }, { changedFiles: ['src/app.ts'] });
+        const initialCapture = captureAndSuspendSplitRequiredWip({
+            repoRoot,
+            taskId,
+            preflightPath,
+            guardKind: 'scope_budget',
+            guardReason: 'Initial permanent-latch capture.'
+        });
+        assert.equal(initialCapture.status, 'CAPTURED', initialCapture.violations.join('\n'));
+        seedSplitRequiredLatchEvidence(repoRoot, taskId);
+        fs.writeFileSync(path.join(repoRoot, 'src', 'outside.ts'), 'export const outside = 2;\n', 'utf8');
+
+        const result = resolveNextStep({ taskId, repoRoot });
+        const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
+        const events = fs.readFileSync(path.join(eventsRoot(repoRoot), `${taskId}.jsonl`), 'utf8');
+
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'child-task');
+        assert.ok(result.commands[0]?.command.includes(`next-step "${taskId}-1"`));
+        assert.ok(taskMd.includes(`| ${taskId} | 🟪 DECOMPOSED |`));
+        assert.ok(events.includes('SPLIT_REQUIRED_RESTORED'));
+        assert.ok(events.includes('SPLIT_REQUIRED_CLEARED'));
+        assert.equal((events.match(/"event_type":"SPLIT_REQUIRED_WIP_CAPTURED"/gu) || []).length, 1);
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'src', 'outside.ts'), 'utf8'), 'export const outside = 2;\n');
+        assert.equal(runGit(repoRoot, ['status', '--short', '--', 'src/outside.ts']).stdout.trim(), 'M src/outside.ts');
+        assert.ok(initialCapture.manifest_path);
+        assert.equal(fileSha256(initialCapture.manifest_path), initialCapture.manifest_sha256);
     });
 
     it('does not clear split-required latch for unrelated task mentions in parent notes', () => {
@@ -254,10 +345,184 @@ describe('gates/next-step split-required latch finalization', () => {
         assert.equal(result.commands.length, 1);
         assert.ok(result.commands[0].command.includes('next-step "T-641"'));
         assert.ok(result.reason.includes('transitioned the parent from SPLIT_REQUIRED to DECOMPOSED'));
-        assert.ok(result.reason.includes('Before entering the selected child task, inspect workflow-config.full_suite_validation.command against that child scope.'));
-        assert.ok(result.reason.includes('never retarget during an active child cycle'));
+        assert.ok(result.reason.includes('Enter the selected child task and refresh its preflight, then use the task-scoped test-selection route for that child scope.'));
+        assert.ok(result.reason.includes('operator confirmation is required only when task_test_selection.require_operator_confirmation is enabled'));
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-640 | 🟪 DECOMPOSED |'));
         assert.ok(text.includes('Status: DECOMPOSED'));
+    });
+
+    it('does not recreate captured quality checklist files while routing a suspended split parent', () => {
+        const repoRoot = makeTempRepo();
+        const taskId = 'T-646';
+        const workflowConfigPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+        const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as {
+            optional_quality_checks: { enabled: boolean };
+        };
+        workflowConfig.optional_quality_checks.enabled = true;
+        writeJson(workflowConfigPath, workflowConfig);
+        fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'garda-agent-orchestrator/runtime/\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${taskId} | SPLIT_REQUIRED | P1 | workflow | Parent | Codex | 2026-09-27 | balanced | Child tasks: \`${taskId}-1\` and \`${taskId}-2\`. |`,
+            `| ${taskId}-1 | TODO | P1 | workflow/parser | Parser child | Codex | 2026-09-27 | balanced | Implement parser boundary. |`,
+            `| ${taskId}-2 | TODO | P1 | workflow/validation | Validation child | Codex | 2026-09-27 | balanced | Validate transition boundary. |`,
+            ''
+        ].join('\n'), 'utf8');
+        initializeGitRepo(repoRoot);
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
+        const preflightPath = writePreflight(repoRoot, taskId, {
+            ...ALL_REVIEW_FLAGS,
+            code: true
+        }, { changedFiles: ['src/app.ts'] });
+        const tmpRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp');
+        fs.mkdirSync(tmpRoot, { recursive: true });
+        const checklistPaths = [
+            `${taskId}-quality-checklist-questions.md`,
+            `${taskId}-quality-checklist-answers.json`,
+            `${taskId}-quality-checklist-answers.json.binding.json`
+        ].map((name) => path.join(tmpRoot, name));
+        for (const checklistPath of checklistPaths) {
+            fs.writeFileSync(checklistPath, 'suspended author draft\n', 'utf8');
+        }
+        const capture = captureAndSuspendSplitRequiredWip({
+            repoRoot,
+            taskId,
+            preflightPath,
+            guardKind: 'scope_budget',
+            guardReason: 'Suspend parent implementation and checklist drafts before child routing.'
+        });
+        assert.equal(capture.status, 'CAPTURED', capture.violations.join('\n'));
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'src', 'app.ts'), 'utf8'), 'export const value = 1;\n');
+        assert.ok(checklistPaths.every((checklistPath) => !fs.existsSync(checklistPath)));
+        seedSplitRequiredLatchEvidence(repoRoot, taskId);
+
+        for (const parentState of ['SPLIT_REQUIRED', 'DECOMPOSED']) {
+            const result = resolveNextStep({ taskId, repoRoot });
+            assert.equal(result.status, 'DECOMPOSED', `${parentState}: ${result.reason}`);
+            assert.equal(result.next_gate, 'child-task');
+            assert.match(result.commands[0]?.command || '', /next-step "T-646-1"/u);
+            assert.equal(result.quality_checklist, null);
+            for (const checklistPath of checklistPaths) {
+                assert.equal(fs.existsSync(checklistPath), false, `${parentState}: ${checklistPath}`);
+            }
+        }
+    });
+
+    it('reuses the original capture for restored parent WIP before routing a linked child task', () => {
+        const repoRoot = makeTempRepo();
+        const taskId = 'T-644';
+        fs.writeFileSync(
+            path.join(repoRoot, '.gitignore'),
+            'garda-agent-orchestrator/runtime/\n',
+            'utf8'
+        );
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${taskId} | SPLIT_REQUIRED | P1 | workflow | Parent | gpt-5.6-terra | 2026-09-08 | balanced | Child tasks: \`${taskId}-1\` and \`${taskId}-2\`. |`,
+            `| ${taskId}-1 | TODO | P1 | workflow/parser | Parser child | gpt-5.6-terra | 2026-09-08 | balanced | Implement parser boundary. |`,
+            `| ${taskId}-2 | TODO | P1 | workflow/validation | Validation child | gpt-5.6-terra | 2026-09-08 | balanced | Validate transition boundary. |`,
+            ''
+        ].join('\n'), 'utf8');
+        initializeGitRepo(repoRoot);
+        const preflightPath = writePreflight(repoRoot, taskId, {
+            ...ALL_REVIEW_FLAGS,
+            code: true
+        }, { changedFiles: ['src/app.ts'] });
+        const restoredContent = 'export const value = 2;\n';
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), restoredContent, 'utf8');
+        const initialCapture = captureAndSuspendSplitRequiredWip({
+            repoRoot,
+            taskId,
+            preflightPath,
+            guardKind: 'scope_budget',
+            guardReason: 'Initial split-required capture.'
+        });
+        assert.equal(initialCapture.status, 'CAPTURED', initialCapture.violations.join('\n'));
+        seedSplitRequiredLatchEvidence(repoRoot, taskId);
+
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), restoredContent, 'utf8');
+        const result = resolveNextStep({ taskId, repoRoot });
+        const appStatus = runGit(repoRoot, ['status', '--short', '--', 'src/app.ts']).stdout.trim();
+        const captureEvents = fs.readFileSync(path.join(eventsRoot(repoRoot), `${taskId}.jsonl`), 'utf8')
+            .trim()
+            .split(/\r?\n/u)
+            .map((line) => JSON.parse(line) as Record<string, unknown>)
+            .filter((event) => event.event_type === 'SPLIT_REQUIRED_WIP_CAPTURED');
+        const latestCaptureDetails = captureEvents.at(-1)?.details as Record<string, unknown> | undefined;
+        const latestManifestPath = String(latestCaptureDetails?.manifest_path || '');
+        const latestManifest = JSON.parse(fs.readFileSync(latestManifestPath, 'utf8')) as {
+            tracked_files: Array<{ path: string; worktree_sha256: string | null }>;
+        };
+
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'child-task');
+        assert.ok(result.commands[0]?.command.includes(`next-step "${taskId}-1"`));
+        assert.equal(appStatus, 'M src/app.ts');
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'src', 'app.ts'), 'utf8'), restoredContent);
+        assert.equal(captureEvents.length, 1);
+        assert.equal(latestManifestPath, initialCapture.manifest_path);
+        assert.equal(latestCaptureDetails?.manifest_sha256, initialCapture.manifest_sha256);
+        assert.equal(fileSha256(latestManifestPath), initialCapture.manifest_sha256);
+        assert.equal(latestManifest.tracked_files.length, 1);
+        assert.equal(latestManifest.tracked_files[0]?.path, 'src/app.ts');
+        assert.equal(latestManifest.tracked_files[0]?.worktree_sha256, sha256Text(restoredContent));
+    });
+
+    it('preserves unrelated work while decomposing an already split-required parent', () => {
+        const repoRoot = makeTempRepo();
+        const taskId = 'T-645';
+        fs.writeFileSync(
+            path.join(repoRoot, '.gitignore'),
+            'garda-agent-orchestrator/runtime/\n',
+            'utf8'
+        );
+        fs.writeFileSync(path.join(repoRoot, 'src', 'outside.ts'), 'export const outside = 1;\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${taskId} | SPLIT_REQUIRED | P1 | workflow | Parent | gpt-5.6-terra | 2026-09-08 | balanced | Child tasks: \`${taskId}-1\` and \`${taskId}-2\`. |`,
+            `| ${taskId}-1 | TODO | P1 | workflow/parser | Parser child | gpt-5.6-terra | 2026-09-08 | balanced | Implement parser boundary. |`,
+            `| ${taskId}-2 | TODO | P1 | workflow/validation | Validation child | gpt-5.6-terra | 2026-09-08 | balanced | Validate transition boundary. |`,
+            ''
+        ].join('\n'), 'utf8');
+        initializeGitRepo(repoRoot);
+        const preflightPath = writePreflight(repoRoot, taskId, {
+            ...ALL_REVIEW_FLAGS,
+            code: true
+        }, { changedFiles: ['src/app.ts'] });
+        const initialCapture = captureAndSuspendSplitRequiredWip({
+            repoRoot,
+            taskId,
+            preflightPath,
+            guardKind: 'scope_budget',
+            guardReason: 'Initial split-required capture.'
+        });
+        assert.equal(initialCapture.status, 'CAPTURED', initialCapture.violations.join('\n'));
+        seedSplitRequiredLatchEvidence(repoRoot, taskId);
+        fs.writeFileSync(path.join(repoRoot, 'src', 'outside.ts'), 'export const outside = 2;\n', 'utf8');
+
+        const result = resolveNextStep({ taskId, repoRoot });
+        const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
+        const events = fs.readFileSync(path.join(eventsRoot(repoRoot), `${taskId}.jsonl`), 'utf8');
+
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'child-task');
+        assert.ok(result.commands[0]?.command.includes(`next-step "${taskId}-1"`));
+        assert.ok(taskMd.includes(`| ${taskId} | 🟪 DECOMPOSED |`));
+        assert.ok(events.includes('SPLIT_REQUIRED_CLEARED'));
+        assert.equal((events.match(/"event_type":"SPLIT_REQUIRED_WIP_CAPTURED"/gu) || []).length, 1);
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'src', 'outside.ts'), 'utf8'), 'export const outside = 2;\n');
+        assert.equal(runGit(repoRoot, ['status', '--short', '--', 'src/outside.ts']).stdout.trim(), 'M src/outside.ts');
+        assert.ok(initialCapture.manifest_path);
+        assert.equal(fileSha256(initialCapture.manifest_path), initialCapture.manifest_sha256);
     });
 
     it('keeps the parent and split evidence unchanged when only one child is linked', () => {

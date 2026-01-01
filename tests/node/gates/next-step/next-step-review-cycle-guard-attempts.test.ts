@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { PathLike, PathOrFileDescriptor } from 'node:fs';
+import type { Mode, OpenMode, PathLike } from 'node:fs';
+import { loadIndex, loadTaskIndex } from '../../../../src/gate-runtime/reviews-index';
 import * as fx from './next-step-review-cycle-fixtures';
 import {
     normalizeReviewCycleGuardConfig
@@ -8,6 +9,8 @@ import {
 import {
     readReviewCycleGuardAttempts
 } from '../../../../src/gates/next-step/next-step-review-cycle-guard-attempts';
+import { validateClosedReviewOutcome } from '../../../../src/gates/review-attempts/review-closed-cycle-facts';
+import { createReviewAttemptArtifactIndex } from '../../../../src/gates/review-attempts/review-attempt-artifact-index';
 import {
     buildReviewFindingsValidationArtifact,
     getReviewFindingsValidationArtifactPath,
@@ -126,6 +129,114 @@ describe('gates/next-step review cycle guard attempts', () => {
         assert.equal(result.attempts[0]?.failed, true);
         assert.equal(result.latestFailedReview?.review_type, 'security');
         assert.equal(result.latestFailedReview?.summary, 'security retry failed');
+    });
+
+    it('counts a lost immutable snapshot from its signed verdict and names only the relied-upon lane', () => {
+        const repoRoot = makeTempRepo();
+        const record = (reviewType: string, index: number, verdictToken: string | null, keepSnapshot: boolean,
+            extra: Record<string, unknown> = {}) => {
+            const content = `# ${reviewType} review ${index}\n`;
+            const sha = sha256Text(content);
+            const snapshot = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${reviewType}-artifact-${sha}.md`);
+            if (keepSnapshot) fs.writeFileSync(snapshot, content, 'utf8');
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                review_type: reviewType,
+                reviewer_identity: `agent:${reviewType}-${index}`,
+                review_context_sha256: sha256Text(`${reviewType}-context-${index}`),
+                review_artifact_path: path.join(reviewsRoot(repoRoot), `${TASK_ID}-${reviewType}.md`),
+                review_artifact_snapshot_path: snapshot,
+                review_artifact_snapshot_sha256: sha,
+                ...(verdictToken ? { verdict_token: verdictToken } : {}),
+                ...extra
+            });
+        };
+        fs.mkdirSync(reviewsRoot(repoRoot), { recursive: true });
+        record('code', 1, 'REVIEW FAILED', false); // superseded, snapshot lost, signed verdict FAILED
+        record('code', 2, null, false); // superseded, snapshot lost, unreadable verdict: counts as failed
+        record('code', 3, 'REVIEW PASSED', true); // the current code result keeps its snapshot
+        // A superseded security result lost its snapshot; its signed findings disposition still says it passed.
+        record('security', 1, null, false, { review_findings_disposition: { verdict: 'pass_no_findings' } });
+        record('security', 2, 'SECURITY REVIEW PASSED', true);
+        record('test', 1, 'TEST REVIEW PASSED', false); // the current test result lost its snapshot
+        const read = (excluded: string[]) => readReviewCycleGuardAttempts(
+            repoRoot,
+            path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`),
+            TASK_ID,
+            normalizeReviewCycleGuardConfig({
+                enabled: true,
+                action: 'BLOCK_FOR_OPERATOR_DECISION',
+                max_failed_non_test_reviews: 5,
+                max_total_non_test_reviews: 15,
+                excluded_review_types: excluded,
+                auto_split_enabled: false
+            }),
+            null
+        );
+
+        const result = read(['test']);
+        assert.equal(result.timelineValid, true, 'a lost snapshot is lost review evidence, not a damaged timeline');
+        assert.deepEqual(result.attempts.map(attempt => [attempt.reviewType, attempt.failed]),
+            [['code', true], ['code', true], ['code', false], ['security', false], ['security', false]],
+            'the excluded test lane is not counted at all');
+        assert.deepEqual(result.lostCurrentResultReviewTypes, ['test']);
+
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_CYCLE_RESTARTED', 'PASS', { invalidated_review_types: ['code'] });
+        assert.deepEqual(read(['test']).lostCurrentResultReviewTypes, ['test'],
+            'a restart that keeps the test result does not repeat it, so its lost evidence is still offered');
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_CYCLE_RESTARTED', 'PASS', { invalidated_review_types: ['test'] });
+        assert.deepEqual(read(['test']).lostCurrentResultReviewTypes, [], 'a started repeat is not offered again');
+
+        const timelinePath = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
+        const signedTimeline = fs.readFileSync(timelinePath, 'utf8');
+        fs.writeFileSync(timelinePath, signedTimeline.replace('agent:code-1', 'agent:code-x'));
+        assert.equal(read(['test']).timelineValid, false,
+            'superseded snapshot loss must not make an altered timeline trustworthy');
+    });
+
+    it('treats a lost snapshot shared with a later reuse record as lost evidence of that lane only', () => {
+        const repoRoot = makeTempRepo();
+        fs.mkdirSync(reviewsRoot(repoRoot), { recursive: true });
+        const record = (index: number, content: string, extra: Record<string, unknown> = {}) => {
+            const sha = sha256Text(content);
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                review_type: 'code', reviewer_identity: 'agent:code-1', verdict_token: 'REVIEW PASSED',
+                review_context_sha256: sha256Text(`code-context-${index}`),
+                review_artifact_path: path.join(reviewsRoot(repoRoot), `${TASK_ID}-code.md`),
+                review_artifact_snapshot_path: path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-artifact-${sha}.md`),
+                review_artifact_snapshot_sha256: sha,
+                receipt_snapshot_path: path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-receipt-${index}.json`),
+                ...extra
+            });
+        };
+        const read = () => readReviewCycleGuardAttempts(repoRoot, path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`), TASK_ID,
+            normalizeReviewCycleGuardConfig({ enabled: true, action: 'BLOCK_FOR_OPERATOR_DECISION', max_failed_non_test_reviews: 99,
+                max_total_non_test_reviews: 99, excluded_review_types: [], auto_split_enabled: false }), null);
+        // A recompile re-records the accepted code review by reuse, bound to the same immutable snapshot, which is lost.
+        record(1, '# code review\n');
+        record(2, '# code review\n', { reused_existing_review: true });
+        const reused = read();
+        assert.equal(reused.timelineValid, true, 'one lost snapshot is lost evidence of the latest result, not damaged history');
+        assert.deepEqual(reused.lostCurrentResultReviewTypes, ['code']);
+
+        // A separate earlier result with its own lost snapshot is still relied upon in the open cycle.
+        const other = makeTempRepo();
+        fs.mkdirSync(reviewsRoot(other), { recursive: true });
+        const recordOther = (index: number, content: string) => {
+            const sha = sha256Text(content);
+            appendEvent(other, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                review_type: 'code', reviewer_identity: `agent:code-${index}`, verdict_token: 'REVIEW PASSED',
+                review_context_sha256: sha256Text(`code-context-${index}`),
+                review_artifact_path: path.join(reviewsRoot(other), `${TASK_ID}-code.md`),
+                review_artifact_snapshot_path: path.join(reviewsRoot(other), `${TASK_ID}-code-artifact-${sha}.md`),
+                review_artifact_snapshot_sha256: sha,
+                receipt_snapshot_path: path.join(reviewsRoot(other), `${TASK_ID}-code-receipt-${index}.json`)
+            });
+        };
+        recordOther(1, '# first code review\n');
+        recordOther(2, '# second code review\n');
+        assert.equal(readReviewCycleGuardAttempts(other, path.join(eventsRoot(other), `${TASK_ID}.jsonl`), TASK_ID,
+            normalizeReviewCycleGuardConfig({ enabled: true, action: 'BLOCK_FOR_OPERATOR_DECISION', max_failed_non_test_reviews: 99,
+                max_total_non_test_reviews: 99, excluded_review_types: [], auto_split_enabled: false }), null).timelineValid, false);
     });
 
     it('does not block closeout when successful non-test review attempts exceed the total limit', () => {
@@ -769,24 +880,28 @@ describe('gates/next-step review cycle guard attempts', () => {
 
         const fsModule = requireFromTest('node:fs') as typeof fs;
         const originalReaddirSync = fsModule.readdirSync;
-        const originalReadFileSync = fsModule.readFileSync;
+        const originalOpenSync = fsModule.openSync;
         let reviewDirectoryReads = 0;
-        let immutableSnapshotReads = 0;
+        const artifactSnapshotKey = path.resolve(artifactSnapshotPath);
+        const receiptSnapshotKey = path.resolve(receiptSnapshotPath);
+        const immutableSnapshotReads = new Map<string, number>([
+            [artifactSnapshotKey, 0],
+            [receiptSnapshotKey, 0]
+        ]);
         fsModule.readdirSync = ((targetPath: PathLike, options?: unknown) => {
             if (path.resolve(String(targetPath)) === path.resolve(runtimeReviewsRoot)) {
                 reviewDirectoryReads += 1;
             }
             return originalReaddirSync(targetPath, options as never);
         }) as typeof fsModule.readdirSync;
-        fsModule.readFileSync = ((targetPath: PathOrFileDescriptor, options?: unknown) => {
-            if (
-                typeof targetPath !== 'number'
-                && [artifactSnapshotPath, receiptSnapshotPath].includes(path.resolve(String(targetPath)))
-            ) {
-                immutableSnapshotReads += 1;
+        fsModule.openSync = ((targetPath: PathLike, flags: OpenMode, mode?: Mode) => {
+            const snapshotKey = path.resolve(String(targetPath));
+            const priorReads = immutableSnapshotReads.get(snapshotKey);
+            if (priorReads !== undefined) {
+                immutableSnapshotReads.set(snapshotKey, priorReads + 1);
             }
-            return originalReadFileSync(targetPath, options as never);
-        }) as typeof fsModule.readFileSync;
+            return originalOpenSync(targetPath, flags, mode);
+        }) as typeof fsModule.openSync;
 
         try {
             const result = readReviewCycleGuardAttempts(
@@ -807,10 +922,11 @@ describe('gates/next-step review cycle guard attempts', () => {
             assert.equal(result.timelineValid, true);
             assert.equal(result.attempts.length, 2);
             assert.equal(reviewDirectoryReads, 1);
-            assert.equal(immutableSnapshotReads, 2);
+            assert.equal(immutableSnapshotReads.get(artifactSnapshotKey), 1);
+            assert.equal(immutableSnapshotReads.get(receiptSnapshotKey), 1);
         } finally {
             fsModule.readdirSync = originalReaddirSync;
-            fsModule.readFileSync = originalReadFileSync;
+            fsModule.openSync = originalOpenSync;
         }
     });
 
@@ -1374,6 +1490,59 @@ describe('gates/next-step review cycle guard attempts', () => {
         assert.equal(result.attempts[0]?.passed, false);
     });
 
+    it('continues after a snapshot timestamp changes and counts changed snapshot bytes as a failed attempt', () => {
+        const repoRoot = makeTempRepo();
+        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json'), {
+            full_suite_validation: { enabled: false },
+            review_execution_policy: { mode: 'code_first_optional' },
+            review_cycle_guard: {
+                enabled: true,
+                action: 'BLOCK_FOR_OPERATOR_DECISION',
+                max_failed_non_test_reviews: 1,
+                max_total_non_test_reviews: 15,
+                excluded_review_types: ['test'],
+                auto_split_enabled: false
+            }
+        });
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        const artifactPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code.md`);
+        const content = '# code review\n\nCODE REVIEW PASSED\n';
+        const digest = sha256Text(content);
+        const snapshotName = `${TASK_ID}-code-artifact-${digest}.md`;
+        const snapshotPath = path.join(reviewsRoot(repoRoot), snapshotName);
+        fs.writeFileSync(artifactPath, content);
+        fs.writeFileSync(snapshotPath, content);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+            review_type: 'code',
+            reviewer_identity: 'agent:timestamp-review',
+            review_context_sha256: sha256Text('timestamp-review-context'),
+            review_artifact_path: artifactPath,
+            review_artifact_snapshot_path: snapshotPath,
+            review_artifact_snapshot_sha256: digest
+        });
+        loadIndex(reviewsRoot(repoRoot));
+        const originalMtime = fs.statSync(snapshotPath).mtimeMs;
+        fs.utimesSync(snapshotPath, new Date(originalMtime - 120_000), new Date(originalMtime - 120_000));
+        const taskIndex = loadTaskIndex(reviewsRoot(repoRoot), TASK_ID);
+        assert.equal(taskIndex.source, 'cache');
+        assert.notEqual(taskIndex.index.entries.find(entry => entry.fileName === snapshotName)?.mtimeMs,
+            fs.statSync(snapshotPath).mtimeMs);
+
+        const unchanged = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(unchanged.next_gate, 'compile-gate');
+        assert.equal(unchanged.review_cycle_block, null);
+
+        const changed = content.replace('PASSED', 'FAILED');
+        assert.equal(changed.length, content.length);
+        fs.writeFileSync(snapshotPath, changed);
+        const tampered = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        // Changed bytes are lost evidence of that review, not a damaged timeline: without a signed verdict it counts as failed.
+        assert.equal(tampered.next_gate, 'review-cycle-attempt-guard');
+        assert.ok(tampered.reason.includes('failed_non_test_review_count=1>=1'), tampered.reason);
+        assert.ok(!tampered.reason.includes('timeline_integrity'), tampered.reason);
+    });
+
     it('keeps historical PASS verdict from immutable snapshot when mutable review artifact is later overwritten', () => {
         const repoRoot = makeTempRepo();
         writeJson(
@@ -1505,6 +1674,15 @@ describe('gates/next-step review cycle guard attempts', () => {
         const forgedSnapshotPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-security-artifact-${passSha256}.md`);
         fs.writeFileSync(forgedSnapshotPath, passContent, 'utf8');
         const mismatchedSnapshotSha256 = sha256Text('different snapshot content');
+        const closedFact = validateClosedReviewOutcome({
+            repoRoot, taskId: TASK_ID, artifactIndex: createReviewAttemptArtifactIndex(reviewsRoot(repoRoot), TASK_ID),
+            eventSha256: 'a'.repeat(64), cadenceFailed: false,
+            event: { event_type: 'REVIEW_RECORDED', outcome: 'FAIL', sequence: 0, timestamp_utc: '', details: {
+                review_type: 'security', verdict_token: 'SECURITY REVIEW PASSED',
+                review_artifact_snapshot_path: forgedSnapshotPath, review_artifact_snapshot_sha256: passSha256
+            } }
+        });
+        assert.equal(closedFact.failed, true, 'the authenticated closed-cycle reducer also keeps an explicit failure');
         for (let index = 0; index < 2; index += 1) {
             appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'FAIL', {
                 review_type: 'security',
@@ -1512,6 +1690,7 @@ describe('gates/next-step review cycle guard attempts', () => {
                 review_context_sha256: sha256Text(`forged-security-context-${index}`),
                 review_artifact_snapshot_path: forgedSnapshotPath,
                 review_artifact_snapshot_sha256: mismatchedSnapshotSha256,
+                ...(index === 1 ? { verdict_token: 'SECURITY REVIEW PASSED' } : {}),
                 summary: `explicit security failure with forged PASS snapshot ${index}`
             });
         }
@@ -1519,7 +1698,7 @@ describe('gates/next-step review cycle guard attempts', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
-        assert.ok(result.reason.includes('timeline_integrity=1>0'));
+        assert.ok(!result.reason.includes('timeline_integrity'), result.reason);
         assert.ok(result.reason.includes('failed_non_test_review_count=2>=1'));
         assert.equal(
             result.review_cycle_block?.latest_failed_review?.summary,

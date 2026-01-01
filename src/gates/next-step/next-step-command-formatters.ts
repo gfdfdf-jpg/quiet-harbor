@@ -1,3 +1,4 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as path from 'node:path';
 
 import {
@@ -84,13 +85,75 @@ export function toRepoDisplayPath(repoRoot: string, filePath: string): string {
     return normalizePath(path.relative(repoRoot, resolved));
 }
 
+/**
+ * Short instruction for a non-terminal result without an executable command, so the
+ * navigator never leaves the agent at a dead end. Kept to one line to save tokens.
+ */
+export function buildNextStepInstruction(
+    result: Pick<NextStepResult, 'status' | 'next_gate' | 'task_id' | 'navigator_command' | 'commands'> & { reason?: string }
+): string | null {
+    if (result.status === 'DONE' || result.commands.length > 0) return null;
+    const rerun = 'then rerun the Navigator.';
+    const cliPrefix = result.navigator_command.split(' next-step ')[0] || 'garda';
+    const preflightPath = `garda-agent-orchestrator/runtime/reviews/${result.task_id}-preflight.json`;
+    const focusedCommand = `${cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(result.task_id)} `
+        + `--command-source targeted-test --command "<project focused test command>" --preflight-path "${preflightPath}" --repo-root "."`;
+    switch (result.next_gate) {
+        case 'quality-checklist': {
+            // Name the file here: a long Reason can push the path out of view.
+            const answersPath = /answer in "?([^\s"]+\.json)"?/u.exec(result.reason || '')?.[1];
+            return `fill "status" (PASS, WARN or ACTION_REQUIRED) and "answer" for every active rule in `
+                + `${answersPath ? answersPath : 'the answers file named in Reason'}, `
+                + `cite trust-boundary negative-path evidence as "path#exact test name", ${rerun}`;
+        }
+        case 'run-intermediate-command':
+            return `${focusedCommand} `
+                + `(name/class selectors: add --selected-case '{"source":"<test file>","case_id":"<test>","selector":"<selector>"}'), ${rerun}`;
+        case 'project-validation-evidence': {
+            const reason = result.reason || '';
+            if (/project validation (?:authority|audited)|no audited project validation|unsupported audited|missing approved|invalid approved|approved identities|approved (?:dependency|executable identity)|recipe is not in the frozen authority/iu.test(reason)) {
+                return 'have the operator confirm or re-approve the project validation contract with '
+                    + `${cliPrefix} workflow set --project-validation-contract "<contract path>", `
+                    + `then refresh preflight with classify-change, ${rerun}`;
+            }
+            const rejectedRecipe = /\bRecipe (\S+) (?:retained\b|evidence rejected:)/iu.exec(reason);
+            if (rejectedRecipe) {
+                const recipeCommand = `${cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(result.task_id)} `
+                    + `--recipe-id ${quoteCommandValue(rejectedRecipe[1])} --repo-root "."`;
+                return `fix the recipe failure named in Reason, then record a fresh current run: ${recipeCommand}, ${rerun}`;
+            }
+            // A selected case without a bound execution: rerun the focused check bound to that case.
+            const unboundCase = /latest matching command for (\S+) \/ (\S+) is not an authenticated successful execution/u
+                .exec(reason);
+            if (unboundCase) {
+                const selectedCase = JSON.stringify({ source: unboundCase[1], case_id: unboundCase[2], selector: '<selector>' });
+                return `${focusedCommand} --selected-case '${selectedCase}', ${rerun}`;
+            }
+            if (/native case execution|focused intermediate evidence/iu.test(reason)) {
+                return `fix what Reason names, then record a fresh current run: ${focusedCommand}, ${rerun}`;
+            }
+            return 'resolve the declared validation rejection in Reason; retry recipe evidence with its admitted --recipe-id, '
+                + `or have the operator re-approve a changed contract and refresh preflight, ${rerun}`;
+        }
+        case 'await-project-validation':
+            return `wait for the running project check to finish, ${rerun}`;
+        case 'implementation':
+        case 'test-first-expected-failure':
+            return `make the code or test change described in Reason, ${rerun}`;
+        case 'materialize-planned-scope':
+            return `create or edit the planned files named in Reason, ${rerun}`;
+        default:
+            return `do what Reason says (report it to the operator if it needs an operator decision), ${rerun}`;
+    }
+}
+
 export function formatNextStepText(result: NextStepResult): string {
     const primaryCommand = result.commands.length === 1 ? result.commands[0] : null;
     const commandReference = result.status === 'DONE'
         ? 'none'
         : result.commands.length > 1
             ? `choose one of the ${result.commands.length} Commands entries below`
-            : 'inspect diagnostics; no executable command is available';
+            : null;
     const detailsPath = result.final_report?.closeout_json_path
         || `garda-agent-orchestrator/runtime/task-events/${result.task_id}.jsonl`;
     const lines = [
@@ -101,6 +164,7 @@ export function formatNextStepText(result: NextStepResult): string {
             reason: result.reason,
             command: primaryCommand?.command,
             commandReference,
+            nextInstruction: buildNextStepInstruction(result),
             detailsPath,
             detailsHint: `For structured diagnostics, rerun the navigator with --as-json.`
         }),
@@ -147,6 +211,7 @@ export function formatNextStepText(result: NextStepResult): string {
             lines.push('  none');
         } else {
             for (const [reviewType, counts] of countEntries) {
+                countNextStepWork('visit:next-step-command-formatters:event:212');
                 lines.push(`  ${formatNextStepInlineValue(reviewType)}: total=${counts.total}; passed=${counts.passed}; failed=${counts.failed}; pending=${counts.pending}`);
             }
         }
@@ -156,6 +221,7 @@ export function formatNextStepText(result: NextStepResult): string {
             lines.push('  none');
         } else {
             for (const [reviewType, counts] of currentScopeEntries) {
+                countNextStepWork('visit:next-step-command-formatters:event:221');
                 lines.push(`  ${formatNextStepInlineValue(reviewType)}: total=${counts.total}; passed=${counts.passed}; failed=${counts.failed}; pending=${counts.pending}`);
             }
         }
@@ -165,6 +231,7 @@ export function formatNextStepText(result: NextStepResult): string {
             lines.push('  none');
         } else {
             for (const [reviewType, counts] of freshReuseEntries) {
+                countNextStepWork('visit:next-step-command-formatters:event:230');
                 lines.push(`  ${formatNextStepInlineValue(reviewType)}: fresh=${counts.fresh}; reused=${counts.reused}`);
             }
         }
@@ -174,6 +241,7 @@ export function formatNextStepText(result: NextStepResult): string {
             lines.push('  none');
         } else {
             for (const [reviewType, scopeHashes] of scopeHashEntries) {
+                countNextStepWork('visit:next-step-command-formatters:event:239');
                 const uniqueCount = block.scope_hash_count_by_review_type[reviewType] ?? scopeHashes.length;
                 const topScopeHashes = scopeHashes
                     .map((entry) =>
@@ -234,7 +302,11 @@ export function formatNextStepText(result: NextStepResult): string {
         lines.push(`MarkdownWorkingPlanPath: ${result.markdown_working_plan.working_plan_path}`);
         lines.push(`MarkdownWorkingPlanSha256: ${result.markdown_working_plan.working_plan_sha256}`);
     }
-    lines.push(`FullSuite: enabled=${result.full_suite_validation.enabled}; placement=${result.full_suite_validation.placement}; command="${result.full_suite_validation.command}"; config=${result.full_suite_validation.config_path}`);
+    if (result.full_suite_validation.config_source === 'unavailable_workflow_config') {
+        lines.push(`FullSuite: unavailable; ${result.full_suite_validation.note}`);
+    } else {
+        lines.push(`FullSuite: enabled=${result.full_suite_validation.enabled}; placement=${result.full_suite_validation.placement}; command="${result.full_suite_validation.command}"; config=${result.full_suite_validation.config_path}`);
+    }
     if (result.full_suite_validation.performance_guidance_note) {
         lines.push(`FullSuitePerformance: ${result.full_suite_validation.performance_guidance_note}`);
     }
@@ -419,6 +491,7 @@ export function formatNextStepText(result: NextStepResult): string {
         lines.push(`CloseoutMarkdown: ${result.final_report.closeout_markdown_path}`);
         lines.push('FinalReportOrder:');
         for (const [index, entry] of result.final_report.required_order.entries()) {
+            countNextStepWork('visit:next-step-command-formatters:event:488');
             lines.push(`  ${index + 1}. ${entry}`);
         }
     }

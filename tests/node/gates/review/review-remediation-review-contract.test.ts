@@ -6,7 +6,27 @@ import * as path from 'node:path';
 import { describe, it } from 'node:test';
 
 import { sha256RedactedJsonPayload } from '../../../../src/core/redaction';
-import type { ReviewFindingsDispositionArtifact } from '../../../../src/gates/review/review-findings-disposition-artifact';
+import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { buildReviewReceipt } from '../../../../src/gate-runtime/review-context';
+import {
+    buildDefaultReviewRemediationRerunPolicy,
+    resolveReviewRemediationRerunLanes
+} from '../../../../src/policy/review-remediation-rerun-policy';
+import { buildReviewCoverageContract } from '../../../../src/gates/review/review-coverage-ledger';
+import { buildReviewCoverageAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary-review-coverage';
+import { validateReviewFindingsContract } from '../../../../src/gates/review/review-findings-artifact-verdict';
+import {
+    buildReviewFindingsValidationArtifact,
+    getReviewFindingsValidationArtifactPath
+} from '../../../../src/gates/review/review-findings-validation-artifact';
+import { resolveReviewContextExecutionEvidenceBindings } from '../../../../src/gates/review/review-evidence-contract';
+import {
+    buildReviewFindingsDispositionArtifact,
+    getReviewFindingsDispositionArtifactPath,
+    type ReviewFindingsDispositionArtifact
+} from '../../../../src/gates/review/review-findings-disposition-artifact';
+import { resolveLockedReviewFindingPolicyFromPreflight } from '../../../../src/gates/review/review-finding-disposition';
+import { resolvePersistedRemediationReviewExecutionAuthority } from '../../../../src/gates/review-remediation/review-remediation-execution-authority';
 import type { ReviewFindingsValidationArtifact } from '../../../../src/gates/review/review-findings-validation-artifact';
 import {
     buildReviewRemediationReviewContract,
@@ -112,6 +132,7 @@ function validationAuthority(options: {
     reviewType?: string;
     preflightSha256?: string;
     fullReviewScope?: readonly string[];
+    acceptedCurrentPassReplacement?: boolean;
 }) {
     const decision = options.decision ?? null;
     const classification = options.classification
@@ -135,7 +156,8 @@ function validationAuthority(options: {
         authoritativeDecisionSha256: decision?.decision_sha256 ?? null,
         authoritativeClassificationSha256: decision?.classification_sha256 ?? null,
         authoritativeDecision: decision,
-        authoritativeClassification: classification
+        authoritativeClassification: classification,
+        acceptedCurrentPassReplacement: options.acceptedCurrentPassReplacement
     };
 }
 
@@ -236,6 +258,10 @@ function writeJson(filePath: string, payload: unknown): string {
 
 function createAuthenticatedDeltaFixture(options: {
     changedFile?: 'source' | 'test';
+    withFileObligation?: boolean;
+    withOriginCoverage?: boolean;
+    findingEvidence?: string[];
+    fileObligationIds?: string[];
 } = {}): {
     root: string;
     delta: ReviewRemediationDeltaClassification;
@@ -252,6 +278,10 @@ function createAuthenticatedDeltaFixture(options: {
     const reviewArtifactSha256 = sha256Text('review-artifact');
     const findingsReportSha256 = sha256Text('findings-report');
     const profilePolicySnapshotSha256 = sha256Text('profile-policy-snapshot');
+    const originCoverageContract = buildReviewCoverageContract({
+        reviewType: REVIEW_TYPE,
+        changedFiles: ['src/app.ts']
+    });
     const sourcePath = path.join(root, 'src', 'app.ts');
     const testPath = path.join(root, 'tests', 'app.test.ts');
     fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
@@ -276,8 +306,8 @@ function createAuthenticatedDeltaFixture(options: {
                     severity: 'high' as const,
                     title: 'Bound source defect',
                     description: 'The source change resolves the authenticated finding.',
-                    evidence_locations: ['src/app.ts:1'],
-                    coverage_obligation_ids: []
+                    evidence_locations: options.findingEvidence ?? ['src/app.ts:1'],
+                    coverage_obligation_ids: options.fileObligationIds ?? (options.withFileObligation ? ['FILE-001'] : [])
                 }],
                 medium: [],
                 low: []
@@ -309,7 +339,7 @@ function createAuthenticatedDeltaFixture(options: {
                 code_scope_sha256: null
             },
             tree: { review_tree_state_sha256: treeSha256 },
-            coverage_contract_sha256: sha256Text('coverage')
+            coverage_contract_sha256: originCoverageContract.contract_sha256
         }
     };
     const validationArtifact: ReviewFindingsValidationArtifact = {
@@ -424,6 +454,7 @@ function createAuthenticatedDeltaFixture(options: {
         dispositionArtifactSha256,
         dispositionArtifact,
         profilePolicySnapshot: { snapshot_hash: profilePolicySnapshotSha256 },
+        ...(options.withOriginCoverage ? { originCoverageContract } : {}),
         deltaBase
     });
     fs.copyFileSync(receiptPath, baseline.bindings.receipt.snapshot_path);
@@ -750,6 +781,16 @@ describe('review remediation FULL/DELTA execution contract', () => {
         try {
             assert.equal(fixture.delta.full_review_required, false);
             assert.deepEqual(fixture.delta.scope.required_delta_targets, ['src/app.ts']);
+            const baseline = JSON.parse(fs.readFileSync(fixture.delta.baseline.artifact_path, 'utf8')) as
+                ReviewRemediationBaselineArtifact;
+            for (const binding of [
+                baseline.bindings.receipt,
+                baseline.bindings.review_artifact,
+                baseline.bindings.findings_validation,
+                baseline.bindings.findings_disposition
+            ]) {
+                fs.writeFileSync(binding.artifact_path, 'later-review-artifact\n', 'utf8');
+            }
             const decision = decisionBinding({
                 mode: 'DELTA',
                 classificationSha256: fixture.delta.classification_sha256
@@ -785,6 +826,253 @@ describe('review remediation FULL/DELTA execution contract', () => {
                     }
                 })
             ), []);
+        } finally {
+            fs.rmSync(fixture.root, { recursive: true, force: true });
+        }
+    });
+
+    it('task audit accepts authenticated DELTA coverage and rejects stale authority', () => {
+        const fixture = createAuthenticatedDeltaFixture();
+        try {
+            const bundleRoot = path.join(fixture.root, 'garda-agent-orchestrator');
+            const reviewsRoot = path.join(bundleRoot, 'runtime', 'reviews');
+            fs.mkdirSync(reviewsRoot, { recursive: true });
+            const preflightPath = path.join(reviewsRoot, `${TASK_ID}-preflight.json`);
+            const contextPath = path.join(reviewsRoot, `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
+            const reviewArtifactPath = path.join(reviewsRoot, `${TASK_ID}-${REVIEW_TYPE}.md`);
+            const receiptPath = path.join(reviewsRoot, `${TASK_ID}-${REVIEW_TYPE}-receipt.json`);
+            const fullReviewScope = ['src/app.ts', 'tests/app.test.ts'];
+            const preflightSha256 = writeJson(preflightPath, { changed_files: fullReviewScope });
+            const classification: ReviewRemediationDecisionClassification = {
+                source: 'delta',
+                delta: fixture.delta,
+                profilePolicySnapshot: null,
+                baselineProfilePolicySnapshotSha256: '8'.repeat(64)
+            };
+            const decision = decisionBinding({
+                mode: 'DELTA',
+                preflightSha256,
+                classificationSha256: fixture.delta.classification_sha256
+            });
+            appendTaskEvent(bundleRoot, TASK_ID, 'REVIEW_CYCLE_RESTARTED', 'PASS', 'Review cycle restarted.', {
+                task_id: TASK_ID,
+                event_type: 'REVIEW_CYCLE_RESTARTED',
+                status: 'PASSED',
+                preflight_sha256: preflightSha256,
+                authoritative_review_decision: decision,
+                authoritative_review_classification: classification
+            });
+            const reviewExecution = buildReviewRemediationReviewContract({
+                taskId: TASK_ID,
+                reviewType: REVIEW_TYPE,
+                preflightSha256,
+                fullReviewScope,
+                authoritativeDecision: decision,
+                classification
+            });
+            assert.equal(reviewExecution.mode, 'DELTA');
+            const deltaTargets = reviewExecution.delta?.required_delta_targets ?? [];
+            assert.deepEqual(deltaTargets, ['src/app.ts']);
+            const coverageContract = buildReviewCoverageContract({
+                reviewType: REVIEW_TYPE,
+                changedFiles: deltaTargets
+            });
+            const treeStateSha256 = sha256Text('current-tree');
+            const context = {
+                schema_version: 4,
+                task_id: TASK_ID,
+                review_type: REVIEW_TYPE,
+                preflight_path: preflightPath,
+                preflight_sha256: preflightSha256,
+                tree_state: { tree_state_sha256: treeStateSha256 },
+                coverage_contract: coverageContract,
+                review_execution: reviewExecution
+            };
+            const contextSha256 = writeJson(contextPath, context);
+            const report = {
+                schema_version: 2,
+                task_id: TASK_ID,
+                review_type: REVIEW_TYPE,
+                review_context_sha256: contextSha256,
+                tree_state_sha256: treeStateSha256,
+                validation_notes: [{
+                    id: 'N-001',
+                    topic: 'delta audit',
+                    note: 'Inspected the changed source and reconciled the prior finding.',
+                    evidence: [{ location: 'src/app.ts:1', observation: 'The changed value is now 2.' }]
+                }],
+                coverage_ledger: {
+                    coverage_contract_sha256: coverageContract.contract_sha256,
+                    entries: coverageContract.obligations.map((obligation) => ({
+                        obligation_id: obligation.id,
+                        evidence: [{
+                            location: 'src/app.ts:1',
+                            observation: `The changed value and prior finding were checked for ${obligation.id}.`
+                        }],
+                        finding_ids: []
+                    }))
+                },
+                review_execution: {
+                    mode: 'DELTA',
+                    contract_sha256: reviewExecution.contract_sha256,
+                    covered_delta_targets: deltaTargets,
+                    inspected_prior_finding_ids: ['F-001']
+                },
+                findings: { critical: [], high: [], medium: [], low: [] },
+                residual_risks: [],
+                reviewer_notes: []
+            };
+            const reviewArtifactSha256 = writeJson(reviewArtifactPath, report);
+            const validation = validateReviewFindingsContract({
+                content: fs.readFileSync(reviewArtifactPath, 'utf8'),
+                expectedTaskId: TASK_ID,
+                expectedReviewType: REVIEW_TYPE,
+                expectedReviewContextSha256: contextSha256,
+                expectedTreeStateSha256: treeStateSha256,
+                coverageContract,
+                expectedReviewExecutionContract: reviewExecution
+            });
+            assert.equal(validation.valid, true, validation.violations.join(' '));
+            const validationArtifactPath = getReviewFindingsValidationArtifactPath(reviewArtifactPath);
+            const validationArtifact = buildReviewFindingsValidationArtifact({
+                taskId: TASK_ID,
+                reviewType: REVIEW_TYPE,
+                validation,
+                reviewOutputSha256: reviewArtifactSha256,
+                reviewArtifactPath,
+                reviewArtifactSha256,
+                reviewContextPath: contextPath,
+                reviewContextSha256: contextSha256,
+                preflightPath,
+                preflightSha256,
+                scopeSha256: sha256Text('scope'),
+                reviewScopeSha256: sha256Text('review-scope'),
+                codeScopeSha256: sha256Text('code-scope'),
+                reviewTreeStateSha256: treeStateSha256,
+                coverageContract
+            });
+            const validationArtifactSha256 = writeJson(validationArtifactPath, validationArtifact);
+            const executionBindings = resolveReviewContextExecutionEvidenceBindings(context).bindings!;
+            const receipt = buildReviewReceipt({
+                taskId: TASK_ID,
+                reviewType: REVIEW_TYPE,
+                preflightSha256,
+                scopeSha256: sha256Text('scope'),
+                reviewScopeSha256: sha256Text('review-scope'),
+                codeScopeSha256: sha256Text('code-scope'),
+                reviewContextSha256: contextSha256,
+                reviewTreeStateSha256: treeStateSha256,
+                reviewExecutionMode: executionBindings.review_execution_mode,
+                reviewExecutionContractSha256: executionBindings.review_execution_contract_sha256,
+                reviewExecutionFullScopeSha256: executionBindings.review_execution_full_scope_sha256,
+                reviewExecutionCompleteScopeLineageSha256: executionBindings.review_execution_complete_scope_lineage_sha256,
+                reviewExecutionFindingReconciliationSha256: executionBindings.review_execution_finding_reconciliation_sha256,
+                reviewArtifactSha256,
+                reviewerExecutionMode: 'delegated_subagent',
+                reviewerIdentity: 'agent:delta-audit-fixture',
+                trustLevel: 'INDEPENDENT_AUDITED'
+            }) as unknown as Record<string, unknown>;
+            receipt.review_output_sha256 = reviewArtifactSha256;
+            receipt.review_coverage = validation.coverage_validation;
+            receipt.review_findings_validation = {
+                artifact_path: validationArtifactPath.replace(/\\/gu, '/'),
+                artifact_sha256: validationArtifactSha256,
+                snapshot_path: null,
+                snapshot_sha256: null,
+                status: validationArtifact.validation_result.status,
+                accepted: validationArtifact.validation_result.accepted,
+                validation_result_sha256: validationArtifact.validation_result_sha256,
+                violation_count: validationArtifact.validation_result.violations.length
+            };
+            receipt.review_output_contract = {
+                coverage_contract_sha256: coverageContract.contract_sha256,
+                validation_artifact_sha256: validationArtifactSha256,
+                validation_result_sha256: validationArtifact.validation_result_sha256,
+                ...executionBindings
+            };
+            writeJson(receiptPath, receipt);
+
+            const accepted = buildReviewCoverageAuditSummary({ reviewsRoot, taskId: TASK_ID, requiredReviews: { test: true } });
+            assert.equal(accepted.status, 'COMPLETE', JSON.stringify(accepted.entries[0]?.violations));
+            assert.equal(accepted.entries[0]?.obligation_count, coverageContract.obligation_count);
+
+            const dispositionArtifactPath = getReviewFindingsDispositionArtifactPath(reviewArtifactPath);
+            const dispositionArtifactSha256 = writeJson(dispositionArtifactPath, buildReviewFindingsDispositionArtifact({
+                taskId: TASK_ID, reviewType: REVIEW_TYPE,
+                validationArtifact, validationArtifactPath, validationArtifactSha256,
+                policyResolution: resolveLockedReviewFindingPolicyFromPreflight({ changed_files: fullReviewScope })
+            }));
+            const receiptSha256 = sha256Text(fs.readFileSync(receiptPath, 'utf8'));
+            const recordedDetails = {
+                task_id: TASK_ID, review_type: REVIEW_TYPE, preflight_sha256: preflightSha256,
+                review_context_path: contextPath, review_context_sha256: contextSha256,
+                receipt_path: receiptPath, receipt_sha256: receiptSha256,
+                review_artifact_path: reviewArtifactPath, review_artifact_sha256: reviewArtifactSha256
+            };
+            appendTaskEvent(bundleRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', 'Fresh DELTA review recorded.', recordedDetails);
+            const reconstructAuthority = () => resolvePersistedRemediationReviewExecutionAuthority({
+                reviewsRoot, taskId: TASK_ID, reviewType: REVIEW_TYPE,
+                preflightPath, preflightSha256, fullReviewScope,
+                reviewExecution, reviewContextPath: contextPath, receiptPath,
+                acceptPreservedPendingReuse: true
+            });
+            const recordedOnlyAuthority = reconstructAuthority();
+            assert.ok(recordedOnlyAuthority);
+            assert.equal(recordedOnlyAuthority.acceptedCurrentPassReplacement, false,
+                'same-decision DELTA must not treat REVIEW_RECORDED alone as accepted replacement');
+            assert.deepEqual(getReviewRemediationReviewContractViolations(reviewExecution, recordedOnlyAuthority), []);
+            const baselineBytes = fs.readFileSync(fixture.delta.baseline.artifact_path);
+            fs.writeFileSync(fixture.delta.baseline.artifact_path, '{"superseded":true}\n', 'utf8');
+            const staleBaselineAuthority = reconstructAuthority();
+            assert.ok(staleBaselineAuthority);
+            assert.ok(getReviewRemediationReviewContractViolations(reviewExecution, staleBaselineAuthority)
+                .some((entry) => entry.includes('DELTA baseline is invalid')));
+
+            const timelinePath = path.join(bundleRoot, 'runtime', 'task-events', `${TASK_ID}.jsonl`);
+            const recordedEvent = JSON.parse(fs.readFileSync(timelinePath, 'utf8').trim().split('\n').at(-1)!) as {
+                integrity: { task_sequence: number; event_sha256: string }
+            };
+            appendTaskEvent(bundleRoot, TASK_ID, 'REVIEW_CONTEXT_REUSE_ACCEPTED', 'PASS', 'DELTA replacement accepted.', {
+                ...recordedDetails, preflight_path: preflightPath,
+                current_pass_review_evidence: true, review_reuse_evidence: 'FRESH', reused_existing_review: false,
+                findings_validation_required: true,
+                findings_validation_artifact_path: validationArtifactPath,
+                findings_validation_artifact_sha256: validationArtifactSha256,
+                findings_disposition_artifact_path: dispositionArtifactPath,
+                findings_disposition_artifact_sha256: dispositionArtifactSha256,
+                review_recorded_sequence: recordedEvent.integrity.task_sequence,
+                review_recorded_event_sha256: recordedEvent.integrity.event_sha256,
+                remediation_mode: 'DELTA', remediation_authority_eligible: true,
+                remediation_authoritative_decision_sha256: decision.decision_sha256,
+                remediation_classification_sha256: decision.classification_sha256
+            });
+            const acceptedReplacementAuthority = reconstructAuthority();
+            assert.ok(acceptedReplacementAuthority);
+            assert.equal(acceptedReplacementAuthority.acceptedCurrentPassReplacement, true);
+            assert.deepEqual(getReviewRemediationReviewContractViolations(reviewExecution, acceptedReplacementAuthority), [],
+                'fully authenticated accepted replacement must still tolerate a superseded mutable baseline');
+            fs.writeFileSync(fixture.delta.baseline.artifact_path, baselineBytes);
+
+            writeJson(contextPath, {
+                ...context,
+                review_execution: {
+                    ...reviewExecution,
+                    delta: { ...reviewExecution.delta, required_delta_targets: [] }
+                }
+            });
+            const forged = buildReviewCoverageAuditSummary({ reviewsRoot, taskId: TASK_ID, requiredReviews: { test: true } });
+            assert.equal(forged.status, 'INCOMPLETE');
+            assert.equal(forged.entries[0]?.obligation_count,
+                buildReviewCoverageContract({ reviewType: REVIEW_TYPE, changedFiles: fullReviewScope }).obligation_count);
+            assert.ok(forged.entries[0]?.violations.some((entry) => entry.includes('review context execution authority')));
+            writeJson(contextPath, context);
+
+            fs.writeFileSync(path.join(bundleRoot, 'runtime', 'task-events', `${TASK_ID}.jsonl`), '', 'utf8');
+            const stale = buildReviewCoverageAuditSummary({ reviewsRoot, taskId: TASK_ID, requiredReviews: { test: true } });
+            assert.equal(stale.status, 'INCOMPLETE');
+            assert.equal(stale.entries[0]?.obligation_count,
+                buildReviewCoverageContract({ reviewType: REVIEW_TYPE, changedFiles: fullReviewScope }).obligation_count);
+            assert.ok(stale.entries[0]?.violations.includes('review context remediation review_execution authority is unavailable'));
         } finally {
             fs.rmSync(fixture.root, { recursive: true, force: true });
         }
@@ -1006,6 +1294,64 @@ describe('review remediation FULL/DELTA execution contract', () => {
 
             assert.ok(violations.some((entry) => entry.includes('classification baseline identity')));
             assert.ok(!violations.some((entry) => entry.includes('base lineage is invalid')));
+        } finally {
+            fs.rmSync(fixture.root, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects forged lineage while accepting a current PASS after its mutable DELTA baseline is superseded', () => {
+        const fixture = createAuthenticatedDeltaFixture();
+        try {
+            const decision = decisionBinding({
+                mode: 'DELTA',
+                classificationSha256: fixture.delta.classification_sha256
+            });
+            const classification: ReviewRemediationDecisionClassification = {
+                source: 'delta',
+                delta: fixture.delta,
+                profilePolicySnapshot: null,
+                baselineProfilePolicySnapshotSha256: '8'.repeat(64)
+            };
+            const contract = buildReviewRemediationReviewContract({
+                taskId: TASK_ID,
+                reviewType: REVIEW_TYPE,
+                preflightSha256: PREFLIGHT_SHA256,
+                fullReviewScope: ['src/app.ts', 'tests/app.test.ts'],
+                authoritativeDecision: decision,
+                classification
+            });
+            fs.writeFileSync(fixture.delta.baseline.artifact_path, '{"superseded":true}\n', 'utf8');
+
+            const ordinaryViolations = getReviewRemediationReviewContractViolations(
+                contract,
+                validationAuthority({ mode: 'DELTA', decision, classification })
+            );
+            assert.ok(ordinaryViolations.some((entry) => entry.includes('DELTA baseline is invalid')));
+            assert.deepEqual(getReviewRemediationReviewContractViolations(
+                contract,
+                validationAuthority({
+                    mode: 'DELTA',
+                    decision,
+                    classification,
+                    acceptedCurrentPassReplacement: true
+                })
+            ), []);
+
+            const forged = rehash({
+                ...contract,
+                delta: contract.delta
+                    ? { ...contract.delta, current_snapshot_sha256: 'f'.repeat(64) }
+                    : null
+            });
+            assert.ok(getReviewRemediationReviewContractViolations(
+                forged,
+                validationAuthority({
+                    mode: 'DELTA',
+                    decision,
+                    classification,
+                    acceptedCurrentPassReplacement: true
+                })
+            ).some((entry) => entry.includes('do not match the authenticated classification')));
         } finally {
             fs.rmSync(fixture.root, { recursive: true, force: true });
         }
@@ -1423,7 +1769,7 @@ describe('review remediation FULL/DELTA execution contract', () => {
     });
 
     it('rejects protected fix-now findings outside DELTA targets during construction and validation', () => {
-        const protectedFixture = createAuthenticatedDeltaFixture({ changedFile: 'test' });
+        const protectedFixture = createAuthenticatedDeltaFixture({ changedFile: 'test', withFileObligation: true });
         const coveredFixture = createAuthenticatedDeltaFixture();
         try {
             const protectedDecision = decisionBinding({
@@ -1437,6 +1783,7 @@ describe('review remediation FULL/DELTA execution contract', () => {
                 baselineProfilePolicySnapshotSha256: '8'.repeat(64)
             };
             assert.deepEqual(protectedFixture.delta.scope.required_delta_targets, ['tests/app.test.ts']);
+            assert.equal(protectedFixture.delta.full_review_required, true);
             assert.throws(() => buildReviewRemediationReviewContract({
                 taskId: TASK_ID,
                 reviewType: REVIEW_TYPE,
@@ -1444,7 +1791,7 @@ describe('review remediation FULL/DELTA execution contract', () => {
                 fullReviewScope: ['src/app.ts', 'tests/app.test.ts'],
                 authoritativeDecision: protectedDecision,
                 classification: protectedClassification
-            }), /fix-now findings remain outside the covered targets: F-001/u);
+            }), /non-FULL remediation delta classification/u);
 
             const coveredDecision = decisionBinding({
                 mode: 'DELTA',
@@ -1681,6 +2028,98 @@ describe('review remediation FULL/DELTA execution contract', () => {
         assert.deepEqual(complete.resolvable_finding_ids, ['F-001', 'F-002']);
         assert.deepEqual(complete.protected_open_finding_ids, []);
         assert.deepEqual(complete.protected_fix_now_finding_ids, []);
+    });
+
+    it('includes the original finding context without reclassifying a test-only remediation', () => {
+        const fixture = createAuthenticatedDeltaFixture({
+            changedFile: 'test', withFileObligation: true, withOriginCoverage: true
+        });
+        try {
+            const decision = decisionBinding({ mode: 'DELTA', classificationSha256: fixture.delta.classification_sha256 });
+            const classification: ReviewRemediationDecisionClassification = {
+                source: 'delta', delta: fixture.delta, profilePolicySnapshot: null,
+                baselineProfilePolicySnapshotSha256: '8'.repeat(64)
+            };
+            assert.equal(fixture.delta.category, 'leaf_test');
+            assert.equal(fixture.delta.full_review_required, false);
+            assert.deepEqual(fixture.delta.changed_files, ['tests/app.test.ts']);
+            const rerun = resolveReviewRemediationRerunLanes({
+                policy: buildDefaultReviewRemediationRerunPolicy(), category: fixture.delta.category,
+                currentReviewType: REVIEW_TYPE, requiredReviews: { code: true, security: true, test: true },
+                reviewExecutionPolicyMode: 'strict_sequential'
+            });
+            assert.deepEqual(rerun.ordered_rerun_lanes, ['test']);
+            const contract = buildReviewRemediationReviewContract({
+                taskId: TASK_ID, reviewType: REVIEW_TYPE, preflightSha256: PREFLIGHT_SHA256,
+                fullReviewScope: ['src/app.ts', 'tests/app.test.ts'], authoritativeDecision: decision, classification
+            });
+            assert.deepEqual(contract.delta?.required_delta_targets, ['src/app.ts', 'tests/app.test.ts']);
+            assert.deepEqual(contract.delta?.context_files, []);
+            assert.deepEqual(contract.finding_reconciliation.resolvable_finding_ids, ['F-001']);
+            assert.deepEqual(getReviewRemediationReviewContractViolations(contract,
+                validationAuthority({ mode: 'DELTA', decision, classification })), []);
+            assert.ok(getReviewerRemediationCoverageViolations({
+                mode: 'DELTA', contract_sha256: contract.contract_sha256,
+                covered_delta_targets: ['tests/app.test.ts'], inspected_prior_finding_ids: ['F-001']
+            }, contract).some((entry) => entry.includes('exhaust every assigned delta target')));
+            assert.ok(getReviewerRemediationCoverageViolations({
+                mode: 'DELTA', contract_sha256: contract.contract_sha256,
+                covered_delta_targets: ['src/app.ts', 'tests/app.test.ts'], inspected_prior_finding_ids: []
+            }, contract).some((entry) => entry.includes('must exhaust, prior findings')));
+            const forged = rehash({
+                ...contract,
+                delta: {
+                    ...contract.delta!, required_delta_targets: ['tests/app.test.ts'],
+                    required_delta_targets_sha256: sha256RedactedJsonPayload(['tests/app.test.ts']),
+                    context_files: ['src/app.ts'], context_files_sha256: sha256RedactedJsonPayload(['src/app.ts'])
+                }
+            });
+            assert.ok(getReviewRemediationReviewContractViolations(forged,
+                validationAuthority({ mode: 'DELTA', decision, classification }))
+                .some((entry) => entry.includes('do not match the authenticated classification')));
+            fs.writeFileSync(fixture.delta.baseline.artifact_path, '{"superseded":true}\n', 'utf8');
+            assert.deepEqual(getReviewRemediationReviewContractViolations(contract,
+                validationAuthority({
+                    mode: 'DELTA', decision, classification, acceptedCurrentPassReplacement: true
+                })), []);
+        } finally {
+            fs.rmSync(fixture.root, { recursive: true, force: true });
+        }
+    });
+
+    it('selects FULL early for unknown FILE ids or finding evidence outside the original task scope', () => {
+        for (const options of [
+            { fileObligationIds: ['FILE-999'] },
+            { findingEvidence: ['src/outside.ts:1'] }
+        ]) {
+            const fixture = createAuthenticatedDeltaFixture({
+                changedFile: 'test', withOriginCoverage: true, ...options
+            });
+            try {
+                assert.equal(fixture.delta.category, 'leaf_test');
+                assert.equal(fixture.delta.full_review_required, true);
+                assert.match(fixture.delta.full_review_reasons.join('\n'), /fix-now item F-001/u);
+                assert.deepEqual(fixture.delta.changed_files, ['tests/app.test.ts']);
+            } finally {
+                fs.rmSync(fixture.root, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('uses the originating lane FILE mapping, not the task-wide delta-base file order', () => {
+        const baseline = reconciliationBaseline();
+        baseline.accepted_findings = [{
+            id: 'F-003', severity: 'high', title: 'Lane-specific obligation',
+            description: 'The evidence and originating FILE obligation refer to different files.',
+            evidence_locations: ['src/covered.ts:40'], coverage_obligation_ids: ['FILE-001']
+        }];
+        Object.assign(baseline, { origin_coverage_contract: buildReviewCoverageContract({
+            reviewType: REVIEW_TYPE, changedFiles: ['src/uncovered.ts']
+        }) });
+        assert.deepEqual(buildReviewRemediationFindingReconciliation(baseline,
+            ['src/covered.ts']).protected_open_finding_ids, ['F-003']);
+        assert.deepEqual(buildReviewRemediationFindingReconciliation(baseline,
+            ['src/covered.ts', 'src/uncovered.ts']).resolvable_finding_ids, ['F-003']);
     });
 
     it('keeps FILE obligations protected without an authenticated lane-specific path mapping', () => {

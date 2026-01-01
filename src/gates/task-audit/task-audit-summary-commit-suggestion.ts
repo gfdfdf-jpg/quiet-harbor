@@ -1,6 +1,10 @@
+import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
 import { getNodeGateCommandPrefix } from '../../materialization/command-constants';
 import { toPosix } from '../shared/helpers';
 import type { TaskQueueMetadata } from './task-audit-summary-collectors';
+
+const MATERIALIZED_REVIEW_FOLLOW_UP_PROVENANCE_PATTERN =
+    /(?:^|\s)review_follow_up_(?:group_)?fingerprint=[a-f0-9]{64}\.(?=$|\s)/u;
 
 function normalizeCommitToken(value: string): string {
     return String(value || '')
@@ -79,7 +83,8 @@ function inferCommitScope(changedFiles: string[], taskMetadata: TaskQueueMetadat
 
     let bestScope: string | null = null;
     let bestScore = -1;
-    for (const [scope, score] of [...scopeScores.entries()].sort((left, right) => left[0].localeCompare(right[0]))) {
+    for (const [scope, score] of countNextStepArrayCopy('visit:task-audit-summary-commit-suggestion:copy:85', [...scopeScores.entries()]).sort((left, right) => (countNextStepWork('visit:task-audit-summary-commit-suggestion:event:85'), left[0].localeCompare(right[0])))) {
+        countNextStepWork('visit:task-audit-summary-commit-suggestion:event:85');
         if (score > bestScore || (score === bestScore && bestScope != null && scope.localeCompare(bestScope) < 0)) {
             bestScope = scope;
             bestScore = score;
@@ -103,13 +108,16 @@ function inferCommitSubject(taskMetadata: TaskQueueMetadata | null, scope: strin
     const rawArea = String(taskMetadata?.area || '').trim();
     const areaSuffix = rawArea.includes('/') ? rawArea.split('/').pop() || '' : rawArea;
     const normalizedAreaSubject = normalizeCommitSubject(areaSuffix);
-    if (!isLowQualityCommitSubject(normalizedAreaSubject, scope)) {
-        return normalizedAreaSubject;
-    }
-
     const normalizedTitleSubject = normalizeCommitSubject(String(taskMetadata?.title || ''));
-    if (!isLowQualityCommitSubject(normalizedTitleSubject, scope)) {
-        return normalizedTitleSubject;
+    const isMaterializedReviewFollowUp = MATERIALIZED_REVIEW_FOLLOW_UP_PROVENANCE_PATTERN
+        .test(String(taskMetadata?.notes || ''));
+    const candidates = isMaterializedReviewFollowUp
+        ? [normalizedTitleSubject, normalizedAreaSubject]
+        : [normalizedAreaSubject, normalizedTitleSubject];
+    for (const candidate of candidates) {
+        if (!isLowQualityCommitSubject(candidate, scope)) {
+            return candidate;
+        }
     }
 
     return '<summary>';
@@ -118,10 +126,17 @@ function inferCommitSubject(taskMetadata: TaskQueueMetadata | null, scope: strin
 export function buildCommitCommandSuggestion(
     changedFiles: string[],
     taskMetadata: TaskQueueMetadata | null,
-    commitGuardEnabled: boolean
+    commitGuardEnabled: boolean,
+    localCommit?: { taskId: string; requireOperatorConfirmation?: boolean }
 ): { template: string; suggestion: string } {
-    const template = commitGuardEnabled
-        ? `${getNodeGateCommandPrefix()} human-commit --operator-confirmed yes --message "<type>(<scope>): <summary>"`
+    const nativePrefix = localCommit
+        ? `${getNodeGateCommandPrefix()} human-commit --task-id "${localCommit.taskId}"`
+        : `${getNodeGateCommandPrefix()} human-commit --operator-confirmed yes`;
+    const permissionPrefix = localCommit?.requireOperatorConfirmation
+        ? nativePrefix + ' --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>"'
+        : nativePrefix;
+    const template = localCommit || commitGuardEnabled
+        ? `${permissionPrefix} --message "<type>(<scope>): <summary>"`
         : 'git commit -m "<type>(<scope>): <summary>"';
     const type = inferCommitType(taskMetadata);
     const scope = inferCommitScope(changedFiles, taskMetadata);
@@ -133,8 +148,8 @@ export function buildCommitCommandSuggestion(
     const message = `${type}(${scope}): ${subject}`;
     return {
         template,
-        suggestion: commitGuardEnabled
-            ? `${getNodeGateCommandPrefix()} human-commit --operator-confirmed yes --message "${message}"`
+        suggestion: localCommit || commitGuardEnabled
+            ? `${permissionPrefix} --message "${message}"`
             : `git commit -m "${message}"`
     };
 }

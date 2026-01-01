@@ -1,5 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+    bindContainedDestination,
+    ensureContainedDirectory,
+    removeContainedPath,
+    writeContainedFile
+} from '../../core/contained-filesystem';
 import { resolveBundleName } from '../../core/constants';
 import { pathExists, readTextFile } from '../../core/filesystem';
 import { validateInitAnswers } from '../../schemas/init-answers';
@@ -7,6 +13,7 @@ import { runInstall } from '../../materialization/install';
 import { runInit } from '../../materialization/init';
 import {
     BUNDLE_SYNC_ITEMS,
+    assertCopySourceTree,
     compareVersionStrings,
     copyPathRecursive,
     createRollbackSnapshot,
@@ -14,12 +21,10 @@ import {
     getRollbackRecordsPath,
     getSyncBackupMetadataPath,
     getTimestamp,
+    getUpdateSentinelPath,
     readRollbackRecords,
-    readSyncBackupMetadata,
-    removePathRecursive,
     removeUpdateSentinel,
     restoreRollbackSnapshot,
-    restoreSyncedItemsFromBackup,
     validateTargetRoot,
     withLifecycleOperationLockAsync,
     writeRollbackRecords,
@@ -28,6 +33,11 @@ import {
 } from '../common';
 import { getUpdateRollbackItems } from '../update/update';
 import { acquireUpdateSource, DEFAULT_PACKAGE_NAME } from '../check-update';
+import { validatePathSourceTrust } from '../update/update-trust';
+import { formatManifestResult, validateManifest } from '../../validators/validate-manifest';
+import { formatVerifyResult, runVerify } from '../../validators/verify';
+import { assertNoLinkedPathComponents, verifyRestoredRollbackSnapshot } from './rollback-snapshot-integrity';
+import { assertSupportedSnapshotRollbackDestinations } from './rollback-destination-scope';
 import {
     withLifecycleRuntimeMutationGeneration,
     withLifecycleRuntimeMutationGenerationAsync
@@ -53,6 +63,7 @@ interface RunRollbackToVersionOptions extends RollbackLifecycleOptions {
 
 interface RunSnapshotRollbackOptions extends RollbackLifecycleOptions {
     snapshotPath?: string | null;
+    initAnswersPath?: string;
 }
 
 interface RunRollbackOptions extends RunSnapshotRollbackOptions {
@@ -78,6 +89,50 @@ function readVersionOrFallback(versionPath: string, fallbackValue: string = 'unk
 
     const value = readTextFile(versionPath).trim();
     return value || fallbackValue;
+}
+
+function syncRestoredLiveVersion(bundleRoot: string, version: string): void {
+    const liveVersionPath = path.join(bundleRoot, 'live', 'version.json');
+    if (bindContainedDestination(bundleRoot, liveVersionPath).missingAt) return;
+    const parsed = JSON.parse(readTextFile(liveVersionPath)) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Restored live/version.json is invalid: ${liveVersionPath}`);
+    }
+    parsed.Version = version;
+    parsed.UpdatedAt = new Date().toISOString();
+    writeContainedFile(bundleRoot, liveVersionPath, JSON.stringify(parsed, null, 2) + '\n');
+}
+
+function preflightVersionRollbackPlan(
+    targetRoot: string, deployedBundleRoot: string, sourceRoot: string, bundleSyncBackupPath: string
+): string[] {
+    bindContainedDestination(targetRoot, bundleSyncBackupPath);
+    bindContainedDestination(targetRoot, getSyncBackupMetadataPath(bundleSyncBackupPath));
+    bindContainedDestination(deployedBundleRoot, getUpdateSentinelPath(deployedBundleRoot));
+    bindContainedDestination(deployedBundleRoot, path.join(deployedBundleRoot, 'live', 'version.json'));
+
+    const versionSourcePath = path.join(sourceRoot, 'VERSION');
+    bindContainedDestination(sourceRoot, versionSourcePath);
+    assertCopySourceTree(versionSourcePath);
+    const versionDestinationPath = path.join(deployedBundleRoot, 'VERSION');
+    const versionDestination = bindContainedDestination(targetRoot, versionDestinationPath);
+    if (!versionDestination.missingAt) assertCopySourceTree(versionDestinationPath);
+
+    const selected: string[] = [];
+    for (const item of BUNDLE_SYNC_ITEMS) {
+        if (item === 'VERSION') continue;
+        const sourcePath = path.join(sourceRoot, item);
+        if (bindContainedDestination(sourceRoot, sourcePath).missingAt) continue;
+        assertCopySourceTree(sourcePath);
+        const destinationPath = path.join(deployedBundleRoot, item);
+        const destination = bindContainedDestination(targetRoot, destinationPath);
+        if (!destination.missingAt) assertCopySourceTree(destinationPath);
+        const backupPath = path.join(bundleSyncBackupPath, item);
+        const backup = bindContainedDestination(targetRoot, backupPath);
+        if (!backup.missingAt) assertCopySourceTree(backupPath);
+        selected.push(item);
+    }
+    return selected;
 }
 
 export function getRollbackSnapshotsRoot(targetRoot: string): string {
@@ -140,13 +195,15 @@ function getRelativeRollbackPath(targetRoot: string, absolutePath: string): stri
 export function findSnapshotByVersion(targetRoot: string, targetVersion: string): string | null {
     const snapshots = listRollbackSnapshotPaths(targetRoot);
     for (const snapshotPath of snapshots) {
+        assertNoLinkedPathComponents(targetRoot, snapshotPath);
+        if (!pathExists(getRollbackRecordsPath(snapshotPath))) continue;
+        readRollbackRecords(snapshotPath);
         const versionPath = path.join(snapshotPath, resolveBundleName(), 'VERSION');
+        assertNoLinkedPathComponents(snapshotPath, versionPath);
         if (!pathExists(versionPath)) continue;
         const version = readTextFile(versionPath).trim();
         if (version && compareVersionStrings(version, targetVersion) === 0) {
-            if (pathExists(getRollbackRecordsPath(snapshotPath))) {
-                return snapshotPath;
-            }
+            return snapshotPath;
         }
     }
     return null;
@@ -162,8 +219,8 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
         trustOverride = false,
         initAnswersPath = path.join(resolveBundleName(), 'runtime', 'init-answers.json'),
         dryRun = false,
-        skipVerify: _skipVerify = false,
-        skipManifestValidation: _skipManifestValidation = false,
+        skipVerify = false,
+        skipManifestValidation = false,
         installRunner = null,
         materializationRunner = null
     } = options;
@@ -203,16 +260,18 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
     const safetySnapshotRecordsRelativePath = `${safetySnapshotRelativePath}/${path.basename(getRollbackRecordsPath(safetySnapshotPath))}`;
     const bundleSyncBackupRelativePath = `${resolveBundleName()}/runtime/bundle-backups/${timestamp}`;
     const bundleSyncBackupPath = path.join(normalizedTarget, bundleSyncBackupRelativePath);
+    if (!dryRun) bindContainedDestination(normalizedTarget, rollbackReportPath);
 
     let safetySnapshotCreated = false;
     let safetySnapshotRecordCount = 0;
+    let capturedSafetySelection: string | null = null;
     let safetyRollbackStatus = 'NOT_NEEDED';
     let syncStatus = 'NOT_RUN';
     let installStatus = 'NOT_RUN';
     let materializationStatus = 'NOT_RUN';
     let restoreStatus = 'NOT_RUN';
 
-    const matchingSnapshot = findSnapshotByVersion(normalizedTarget, targetVersion);
+    const matchingSnapshot = sourcePath ? null : findSnapshotByVersion(normalizedTarget, targetVersion);
     let resolvedSourceType = 'unknown';
     let resolvedSourceReference = '';
     let sourceRoot: string | null = null;
@@ -221,8 +280,12 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
 
     if (sourcePath) {
         const resolvedSourcePath = path.resolve(String(sourcePath).trim());
+        validatePathSourceTrust(resolvedSourcePath, { trustOverride });
         if (!pathExists(resolvedSourcePath)) {
             throw new Error(`Rollback source path not found: ${resolvedSourcePath}`);
+        }
+        if (!fs.lstatSync(resolvedSourcePath).isDirectory()) {
+            throw new Error(`Rollback source path is not a directory: ${resolvedSourcePath}`);
         }
         resolvedSourceType = 'path';
         resolvedSourceReference = resolvedSourcePath;
@@ -284,13 +347,17 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
     const previewAffectedItems: string[] = [];
 
     try {
+        const selectedSyncItems = !dryRun
+            ? preflightVersionRollbackPlan(normalizedTarget, deployedBundleRoot, sourceRoot, bundleSyncBackupPath)
+            : [];
         if (!dryRun) {
-            fs.mkdirSync(path.dirname(safetySnapshotPath), { recursive: true });
+            ensureContainedDirectory(normalizedTarget, path.dirname(safetySnapshotPath));
             const rollbackItems = getUpdateRollbackItems(normalizedTarget, initAnswersResolvedPath);
             const safetyRecords = createRollbackSnapshot(
                 normalizedTarget, safetySnapshotPath, rollbackItems
             );
             writeRollbackRecords(safetySnapshotPath, safetyRecords);
+            capturedSafetySelection = JSON.stringify(safetyRecords);
             safetySnapshotCreated = true;
             safetySnapshotRecordCount = safetyRecords.length;
         } else {
@@ -302,28 +369,26 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
 
         if (!dryRun) {
             const syncPreexistingMap: Record<string, boolean> = {};
-            for (const item of BUNDLE_SYNC_ITEMS) {
-                if (item === DEFERRED_VERSION_ITEM) continue;
-
+            for (const item of selectedSyncItems) {
                 const sourceItemPath = path.join(sourceRoot, item);
-                if (!fs.existsSync(sourceItemPath)) continue;
-
                 const destinationPath = path.join(deployedBundleRoot, item);
-                const destinationExists = fs.existsSync(destinationPath);
+                const destinationExists = !bindContainedDestination(normalizedTarget, destinationPath).missingAt;
 
                 if (!(item in syncPreexistingMap)) {
                     syncPreexistingMap[item] = destinationExists;
                 }
 
+                assertCopySourceTree(sourceItemPath);
                 if (destinationExists) {
                     const backupPath = path.join(bundleSyncBackupPath, item);
-                    fs.mkdirSync(path.dirname(backupPath), { recursive: true });
-                    copyPathRecursive(destinationPath, backupPath);
+                    ensureContainedDirectory(normalizedTarget, path.dirname(backupPath));
+                    copyPathRecursive(destinationPath, backupPath, normalizedTarget);
                 }
 
-                removePathRecursive(destinationPath);
-                fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-                copyPathRecursive(sourceItemPath, destinationPath);
+                assertCopySourceTree(sourceItemPath);
+                removeContainedPath(normalizedTarget, destinationPath, true);
+                ensureContainedDirectory(normalizedTarget, path.dirname(destinationPath));
+                copyPathRecursive(sourceItemPath, destinationPath, normalizedTarget);
             }
 
             if (Object.keys(syncPreexistingMap).length > 0) {
@@ -414,11 +479,30 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
 
             // Deferred VERSION sync — only after lifecycle completes
             const versionSourcePath = path.join(sourceRoot, DEFERRED_VERSION_ITEM);
-            if (fs.existsSync(versionSourcePath)) {
-                const versionDestPath = path.join(deployedBundleRoot, DEFERRED_VERSION_ITEM);
-                removePathRecursive(versionDestPath);
-                fs.mkdirSync(path.dirname(versionDestPath), { recursive: true });
-                fs.copyFileSync(versionSourcePath, versionDestPath);
+            const versionDestPath = path.join(deployedBundleRoot, DEFERRED_VERSION_ITEM);
+            assertCopySourceTree(versionSourcePath);
+            removeContainedPath(normalizedTarget, versionDestPath);
+            copyPathRecursive(versionSourcePath, versionDestPath, normalizedTarget);
+            syncRestoredLiveVersion(deployedBundleRoot, sourceVersion);
+
+            if (matchingSnapshot) {
+                readRollbackRecords(matchingSnapshot);
+            }
+            const updatedVersion = readVersionOrFallback(path.join(deployedBundleRoot, 'VERSION'));
+            if (updatedVersion !== sourceVersion) {
+                throw new Error(`Rollback post-restore VERSION '${updatedVersion}' differs from source '${sourceVersion}'.`);
+            }
+            if (!skipVerify) {
+                const verifyResult = runVerify({
+                    targetRoot: normalizedTarget,
+                    initAnswersPath: initAnswersResolvedPath,
+                    sourceOfTruth: validated.SourceOfTruth
+                });
+                if (!verifyResult.passed) throw new Error(formatVerifyResult(verifyResult));
+            }
+            if (!skipManifestValidation) {
+                const manifestResult = validateManifest(path.join(deployedBundleRoot, 'MANIFEST.md'), normalizedTarget);
+                if (!manifestResult.passed) throw new Error(formatManifestResult(manifestResult));
             }
 
             removeUpdateSentinel(deployedBundleRoot);
@@ -432,28 +516,41 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
         }
     } catch (error: unknown) {
         const errorMessage = getErrorMessage(error);
-        removeUpdateSentinel(deployedBundleRoot);
+        let sentinelCleanupError: string | null = null;
+        try {
+            removeUpdateSentinel(deployedBundleRoot);
+        } catch (cleanupError: unknown) {
+            sentinelCleanupError = getErrorMessage(cleanupError);
+        }
+        const failureMessage = sentinelCleanupError
+            ? `${errorMessage}. Sentinel cleanup failed: ${sentinelCleanupError}`
+            : errorMessage;
 
-        if (syncStatus !== 'SUCCESS') syncStatus = `FAILED: ${errorMessage}`;
+        if (syncStatus !== 'SUCCESS') syncStatus = `FAILED: ${failureMessage}`;
         if (installStatus === 'NOT_RUN') installStatus = 'FAILED';
         if (materializationStatus === 'NOT_RUN') materializationStatus = 'FAILED';
-        restoreStatus = `FAILED: ${errorMessage}`;
+        restoreStatus = `FAILED: ${failureMessage}`;
 
         if (dryRun || !safetySnapshotCreated) {
             sourceCleanup();
-            throw new Error(`Rollback to version '${targetVersion}' failed. Error: ${errorMessage}`);
+            throw new Error(`Rollback to version '${targetVersion}' failed. Error: ${failureMessage}`);
         }
 
         try {
             const safetyRecords = readRollbackRecords(safetySnapshotPath);
+            assertSupportedSnapshotRollbackDestinations(normalizedTarget, safetyRecords, initAnswersResolvedPath);
+            if (JSON.stringify(safetyRecords) !== capturedSafetySelection) {
+                throw new Error('Safety rollback record selection changed before restore.');
+            }
             restoreRollbackSnapshot(normalizedTarget, safetySnapshotPath, safetyRecords);
+            verifyRestoredRollbackSnapshot(normalizedTarget, safetySnapshotPath, safetyRecords);
             safetyRollbackStatus = 'SUCCESS';
         } catch (safetyRollbackError: unknown) {
             const safetyRollbackMessage = getErrorMessage(safetyRollbackError);
             safetyRollbackStatus = `FAILED: ${safetyRollbackMessage}`;
             sourceCleanup();
             throw new Error(
-                `Rollback to version '${targetVersion}' failed. Original error: ${errorMessage}. ` +
+                `Rollback to version '${targetVersion}' failed. Original error: ${failureMessage}. ` +
                 `Safety rollback failed: ${safetyRollbackMessage}`
             );
         }
@@ -461,7 +558,7 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
         sourceCleanup();
         throw new Error(
             `Rollback to version '${targetVersion}' failed and safety rollback completed successfully. ` +
-            `Original error: ${errorMessage}`
+            `Original error: ${failureMessage}`
         );
     }
 
@@ -469,7 +566,6 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
     const updatedVersion = readVersionOrFallback(path.join(deployedBundleRoot, 'VERSION'));
 
     if (!dryRun) {
-        fs.mkdirSync(path.dirname(rollbackReportPath), { recursive: true });
         const reportLines = [
             '# Rollback-to-Version Report',
             '',
@@ -495,7 +591,7 @@ async function runRollbackToVersionUnjournaled(options: RunRollbackToVersionOpti
             `RollbackVersion: ${sourceVersion}`,
             `UpdatedVersion: ${updatedVersion}`
         ];
-        fs.writeFileSync(rollbackReportPath, reportLines.join('\r\n'), 'utf8');
+        writeContainedFile(normalizedTarget, rollbackReportPath, reportLines.join('\r\n'));
     }
 
     return {
@@ -530,12 +626,14 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
         targetRoot,
         bundleRoot,
         snapshotPath = null,
+        initAnswersPath,
         dryRun = false
     } = options;
 
     const normalizedTarget = validateTargetRoot(targetRoot, bundleRoot);
     const deployedBundleRoot = path.join(normalizedTarget, resolveBundleName());
     const normalizedSnapshotPath = resolveRollbackSnapshotPath(normalizedTarget, snapshotPath);
+    assertNoLinkedPathComponents(normalizedTarget, normalizedSnapshotPath);
 
     if (!pathExists(normalizedSnapshotPath)) {
         throw new Error(`Rollback snapshot not found: ${normalizedSnapshotPath}`);
@@ -550,68 +648,56 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
     }
 
     const rollbackRecords = readRollbackRecords(normalizedSnapshotPath);
+    assertSupportedSnapshotRollbackDestinations(normalizedTarget, rollbackRecords, initAnswersPath);
+    const versionRelativePath = `${resolveBundleName()}/VERSION`;
+    if (!rollbackRecords.some((record) => record.relativePath.replace(/\\/g, '/') === versionRelativePath
+        && record.existed && record.pathType === 'file')) {
+        throw new Error(`Rollback snapshot does not contain an authenticated ${versionRelativePath}.`);
+    }
     const currentVersion = readVersionOrFallback(path.join(deployedBundleRoot, 'VERSION'));
     const snapshotVersion = readVersionOrFallback(path.join(normalizedSnapshotPath, resolveBundleName(), 'VERSION'));
     const timestamp = getTimestamp();
     const rollbackReportRelativePath = `${resolveBundleName()}/runtime/update-reports/rollback-${timestamp}.md`;
     const rollbackReportPath = path.join(normalizedTarget, rollbackReportRelativePath);
+    if (!dryRun) bindContainedDestination(normalizedTarget, rollbackReportPath);
     const safetySnapshotRelativePath = `${resolveBundleName()}/runtime/update-rollbacks/rollback-${timestamp}`;
     const safetySnapshotPath = path.join(normalizedTarget, safetySnapshotRelativePath);
     const safetySnapshotRecordsRelativePath = `${safetySnapshotRelativePath}/${path.basename(getRollbackRecordsPath(safetySnapshotPath))}`;
 
     let safetySnapshotCreated = false;
     let safetySnapshotRecordCount = 0;
+    let capturedSafetySelection: string | null = null;
     let restoreStatus = 'NOT_RUN';
-    let bundleRestoreStatus = 'NOT_NEEDED';
+    let bundleRestoreStatus = 'FROM_SELECTED_SNAPSHOT';
     let safetyRollbackStatus = 'NOT_NEEDED';
-    let bundleBackupPath = null;
-    let bundleBackupMetadataPath = null;
-    let bundleBackupVersion = 'unknown';
-
-    const bundleBackupCandidates = listBundleBackupPaths(normalizedTarget);
-    if (bundleBackupCandidates.length > 0) {
-        bundleBackupPath = bundleBackupCandidates[0];
-        const candidateMetadataPath = getSyncBackupMetadataPath(bundleBackupPath);
-        if (pathExists(candidateMetadataPath)) {
-            bundleBackupMetadataPath = candidateMetadataPath;
-        }
-        bundleBackupVersion = readVersionOrFallback(path.join(bundleBackupPath, 'VERSION'));
-    }
 
     if (!dryRun) {
-        fs.mkdirSync(path.dirname(safetySnapshotPath), { recursive: true });
+        ensureContainedDirectory(normalizedTarget, path.dirname(safetySnapshotPath));
         const safetyRecords = createRollbackSnapshot(
             normalizedTarget,
             safetySnapshotPath,
             rollbackRecords.map((record) => record.relativePath)
         );
         writeRollbackRecords(safetySnapshotPath, safetyRecords);
+        capturedSafetySelection = JSON.stringify(safetyRecords);
         safetySnapshotCreated = true;
         safetySnapshotRecordCount = safetyRecords.length;
     }
 
     try {
         if (!dryRun) {
-            restoreRollbackSnapshot(normalizedTarget, normalizedSnapshotPath, rollbackRecords);
-            restoreStatus = 'SUCCESS';
-            if (bundleBackupPath && bundleBackupMetadataPath) {
-                const syncBackupMetadata = readSyncBackupMetadata(bundleBackupPath);
-                restoreSyncedItemsFromBackup(
-                    deployedBundleRoot,
-                    bundleBackupPath,
-                    syncBackupMetadata.preexistingMap,
-                    null
-                );
-                bundleRestoreStatus = 'SUCCESS';
-            } else if (bundleBackupPath) {
-                bundleRestoreStatus = 'SKIPPED_MISSING_METADATA';
-            } else {
-                bundleRestoreStatus = 'SKIPPED_NO_BUNDLE_BACKUP';
+            const currentRecords = readRollbackRecords(normalizedSnapshotPath);
+            assertSupportedSnapshotRollbackDestinations(normalizedTarget, currentRecords, initAnswersPath);
+            if (JSON.stringify(currentRecords) !== JSON.stringify(rollbackRecords)) {
+                throw new Error('Snapshot rollback record selection changed before restore.');
             }
+            restoreRollbackSnapshot(normalizedTarget, normalizedSnapshotPath, rollbackRecords);
+            verifyRestoredRollbackSnapshot(normalizedTarget, normalizedSnapshotPath, rollbackRecords);
+            restoreStatus = 'SUCCESS';
             safetyRollbackStatus = 'NOT_TRIGGERED';
         } else {
             restoreStatus = 'SKIPPED_DRY_RUN';
-            bundleRestoreStatus = bundleBackupPath ? 'SKIPPED_DRY_RUN' : 'SKIPPED_NO_BUNDLE_BACKUP';
+            bundleRestoreStatus = 'SKIPPED_DRY_RUN';
             safetyRollbackStatus = 'SKIPPED_DRY_RUN';
         }
     } catch (error: unknown) {
@@ -627,7 +713,12 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
 
         try {
             const safetyRecords = readRollbackRecords(safetySnapshotPath);
+            assertSupportedSnapshotRollbackDestinations(normalizedTarget, safetyRecords, initAnswersPath);
+            if (JSON.stringify(safetyRecords) !== capturedSafetySelection) {
+                throw new Error('Safety rollback record selection changed before restore.');
+            }
             restoreRollbackSnapshot(normalizedTarget, safetySnapshotPath, safetyRecords);
+            verifyRestoredRollbackSnapshot(normalizedTarget, safetySnapshotPath, safetyRecords);
             safetyRollbackStatus = 'SUCCESS';
         } catch (safetyRollbackError: unknown) {
             const safetyRollbackMessage = getErrorMessage(safetyRollbackError);
@@ -644,7 +735,6 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
     const updatedVersion = readVersionOrFallback(path.join(deployedBundleRoot, 'VERSION'));
 
     if (!dryRun) {
-        fs.mkdirSync(path.dirname(rollbackReportPath), { recursive: true });
         const reportLines = [
             '# Rollback Report',
             '',
@@ -653,8 +743,8 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
             `RollbackMode: snapshot`,
             `RollbackSnapshotPath: ${getRelativeRollbackPath(normalizedTarget, normalizedSnapshotPath)}`,
             `RollbackSnapshotRecordCount: ${rollbackRecords.length}`,
-            `BundleBackupPath: ${bundleBackupPath ? getRelativeRollbackPath(normalizedTarget, bundleBackupPath) : 'not-found'}`,
-            `BundleBackupMetadataPath: ${bundleBackupMetadataPath ? getRelativeRollbackPath(normalizedTarget, bundleBackupMetadataPath) : 'not-found'}`,
+            'BundleBackupPath: not-used',
+            'BundleBackupMetadataPath: not-used',
             `SafetySnapshotPath: ${safetySnapshotRelativePath}`,
             `SafetySnapshotRecordsPath: ${safetySnapshotRecordsRelativePath}`,
             `SafetySnapshotRecordCount: ${safetySnapshotRecordCount}`,
@@ -665,10 +755,10 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
             '## Version',
             `CurrentVersionBeforeRollback: ${currentVersion}`,
             `SnapshotVersion: ${snapshotVersion}`,
-            `RollbackVersion: ${bundleBackupVersion !== 'unknown' ? bundleBackupVersion : snapshotVersion}`,
+            `RollbackVersion: ${snapshotVersion}`,
             `UpdatedVersion: ${updatedVersion}`
         ];
-        fs.writeFileSync(rollbackReportPath, reportLines.join('\r\n'), 'utf8');
+        writeContainedFile(normalizedTarget, rollbackReportPath, reportLines.join('\r\n'));
     }
 
     return {
@@ -679,13 +769,13 @@ function runSnapshotRollbackUnjournaled(options: RunSnapshotRollbackOptions) {
         rollbackRecordCount: rollbackRecords.length,
         currentVersion,
         snapshotVersion,
-        rollbackVersion: bundleBackupVersion !== 'unknown' ? bundleBackupVersion : snapshotVersion,
-        bundleBackupVersion,
+        rollbackVersion: snapshotVersion,
+        bundleBackupVersion: 'not-used',
         updatedVersion,
         dryRun,
         restoreStatus,
-        bundleBackupPath: bundleBackupPath ? getRelativeRollbackPath(normalizedTarget, bundleBackupPath) : 'not-found',
-        bundleBackupMetadataPath: bundleBackupMetadataPath ? getRelativeRollbackPath(normalizedTarget, bundleBackupMetadataPath) : 'not-found',
+        bundleBackupPath: 'not-used',
+        bundleBackupMetadataPath: 'not-used',
         bundleRestoreStatus,
         safetySnapshotPath: dryRun ? 'not-created-in-dry-run' : safetySnapshotRelativePath,
         safetySnapshotRecordsPath: dryRun ? 'not-created-in-dry-run' : safetySnapshotRecordsRelativePath,

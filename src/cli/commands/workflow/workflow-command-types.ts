@@ -2,6 +2,7 @@ import type {
     EffectiveReviewExecutionPolicyMode,
     ReviewExecutionPolicyMode
 } from '../../../core/review-execution-policy';
+import { COMPACT_CLI_OPTIONS } from '../../../core/compact/setting-definitions';
 import type {
     CompileGateConfig,
     ProjectMemoryMaintenanceConfig,
@@ -21,6 +22,7 @@ import type {
 export type ParsedOptionsRecord = Record<string, string | boolean | string[] | undefined>;
 
 export type WorkflowFileConfigData = {
+    parent_audit?: WorkflowConfigData['parent_audit'];
     compile_gate?: WorkflowConfigData['compile_gate'];
     full_suite_validation: WorkflowConfigData['full_suite_validation'];
     review_execution_policy?: WorkflowConfigData['review_execution_policy'];
@@ -29,6 +31,8 @@ export type WorkflowFileConfigData = {
     review_cycle_guard?: WorkflowConfigData['review_cycle_guard'];
     project_memory_maintenance?: WorkflowConfigData['project_memory_maintenance'];
     task_reset?: WorkflowConfigData['task_reset'];
+    task_test_selection?: WorkflowConfigData['task_test_selection'];
+    local_commit?: WorkflowConfigData['local_commit'];
     auto_backup?: WorkflowConfigData['auto_backup'];
     optional_quality_checks?: WorkflowConfigData['optional_quality_checks'];
     orchestrator_work_policy?: WorkflowConfigData['orchestrator_work_policy'];
@@ -65,6 +69,8 @@ export interface WorkflowConfigState {
 }
 
 export interface WorkflowCommandResultBase {
+    parent_audit: WorkflowConfigData['parent_audit'];
+    compact?: unknown;
     scope: 'repo-local';
     target_root: string;
     bundle_root: string;
@@ -78,6 +84,8 @@ export interface WorkflowCommandResultBase {
     review_cycle_guard: ReviewCycleGuardConfig;
     project_memory_maintenance: ProjectMemoryMaintenanceConfig;
     task_reset: TaskResetConfig;
+    task_test_selection: WorkflowConfigData['task_test_selection'];
+    local_commit: WorkflowConfigData['local_commit'];
     auto_backup: AutoBackupConfig;
     optional_quality_checks: OptionalQualityChecksConfig;
     optional_skill_selection_policy: {
@@ -115,6 +123,7 @@ export interface WorkflowSetResult extends WorkflowCommandResultBase {
     changed_fields: string[];
     noop_fields: string[];
     audit_path: string | null;
+    task_test_selection_command?: string;
     protected_manifest_path: string | null;
 }
 
@@ -136,11 +145,18 @@ export const WORKFLOW_SHARED_DEFINITIONS = {
 };
 
 export const WORKFLOW_SET_DEFINITIONS = {
+    '--parent-audit-enabled': { key: 'parentAuditEnabled', type: 'string' },
+    ...COMPACT_CLI_OPTIONS,
     ...WORKFLOW_SHARED_DEFINITIONS,
     '--full-suite': { key: 'fullSuiteAlias', type: 'string' },
     '--compile-gate-command': { key: 'compileGateCommand', type: 'string' },
     '--full-suite-enabled': { key: 'fullSuiteEnabled', type: 'string' },
     '--full-suite-command': { key: 'fullSuiteCommand', type: 'string' },
+    '--full-suite-report-files': { key: 'fullSuiteReportFiles', type: 'string' },
+    '--task-test-selection-require-operator-confirmation': { key: 'taskTestSelectionRequireOperatorConfirmation', type: 'string' },
+    '--task-id': { key: 'taskId', type: 'string' },
+    '--reason': { key: 'taskTestSelectionReason', type: 'string' },
+    '--focused-required-test-path': { key: 'focusedRequiredTestPath', type: 'string[]' },
     '--full-suite-timeout-ms': { key: 'fullSuiteTimeoutMs', type: 'string' },
     '--full-suite-timeout-blocker': { key: 'fullSuiteTimeoutBlocker', type: 'string' },
     '--full-suite-timeout-retry-count': { key: 'fullSuiteTimeoutRetryCount', type: 'string' },
@@ -185,6 +201,8 @@ export const WORKFLOW_SET_DEFINITIONS = {
     '--project-memory-impact-artifact-retention-days': { key: 'projectMemoryImpactArtifactRetentionDays', type: 'string' },
     '--task-reset': { key: 'taskResetAlias', type: 'string' },
     '--task-reset-enabled': { key: 'taskResetEnabled', type: 'string' },
+    '--local-commit': { key: 'localCommitAlias', type: 'string' },
+    '--local-commit-enabled': { key: 'localCommitEnabled', type: 'string' },
     '--auto-backup': { key: 'autoBackupAlias', type: 'string' },
     '--auto-backup-enabled': { key: 'autoBackupEnabled', type: 'string' },
     '--auto-backup-interval-days': { key: 'autoBackupIntervalDays', type: 'string' },
@@ -200,6 +218,7 @@ export const WORKFLOW_SET_DEFINITIONS = {
     '--optional-check-rule-delete': { key: 'optionalCheckRuleDelete', type: 'string' },
     '--optional-skill-selection-mode': { key: 'optionalSkillSelectionMode', type: 'string' },
     '--garda-self-guard': { key: 'gardaSelfGuard', type: 'string' },
+    '--project-validation-contract': { key: 'projectValidationContract', type: 'string' },
     '--mutation-source': { key: 'mutationSource', type: 'string' },
     '--operator-confirmed': { key: 'operatorConfirmed', type: 'string' },
     '--operator-confirmed-at-utc': { key: 'operatorConfirmedAtUtc', type: 'string' }

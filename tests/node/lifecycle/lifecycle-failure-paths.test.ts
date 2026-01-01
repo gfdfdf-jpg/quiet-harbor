@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import '../isolate-compile-cache';
 
 import { runUpdate } from '../../../src/lifecycle/update';
 import { runCheckUpdate } from '../../../src/lifecycle/check-update';
@@ -20,8 +21,10 @@ import { runUninstall } from '../../../src/lifecycle/uninstall';
 import {
     removePathRecursive,
     getUpdateSentinelPath,
-    readSyncBackupMetadata
+    readSyncBackupMetadata,
+    readRollbackRecords
 } from '../../../src/lifecycle/common';
+import { verifyRestoredRollbackSnapshot } from '../../../src/lifecycle/rollback/rollback-snapshot-integrity';
 import { MANAGED_START, MANAGED_END, COMMIT_GUARD_START, COMMIT_GUARD_END } from '../../../src/materialization/content-builders';
 
 
@@ -191,6 +194,36 @@ describe('Update failure-path tests', () => {
             assert.deepEqual(after, before, 'All key files must be restored after verify failure rollback');
             // Sentinel must not be left
             assert.ok(!fs.existsSync(getUpdateSentinelPath(bundleRoot)));
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('retires maintainer guides in the update lifecycle and restores them when it fails', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            // An older runtime's sync may leave retired guides in the bundle before the new lifecycle runs.
+            const retired = path.join(bundleRoot, 'docs', 'manual-ci.md');
+            fs.mkdirSync(path.dirname(retired), { recursive: true });
+            fs.writeFileSync(retired, 'maintainer guide synced by an older runtime\n');
+            assert.throws(
+                () => runUpdate({
+                    targetRoot: projectRoot,
+                    bundleRoot,
+                    initAnswersPath: answersPath,
+                    skipVerify: false,
+                    skipManifestValidation: true,
+                    verifyRunner: () => {
+                        assert.equal(fs.existsSync(retired), false, 'lifecycle must remove the retired guide');
+                        throw new Error('VERIFY_GATE_FAIL');
+                    }
+                }),
+                /rollback completed successfully.*VERIFY_GATE_FAIL/
+            );
+            assert.equal(fs.readFileSync(retired, 'utf8'), 'maintainer guide synced by an older runtime\n');
+
+            runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true });
+            assert.equal(fs.existsSync(retired), false);
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -531,43 +564,39 @@ describe('Rollback safety snapshot and failure paths', () => {
 
             assert.equal(fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(), '9.9.9');
 
-            // Now corrupt the rollback snapshot to make restore fail
+            // Keep the selected snapshot authenticated, then inject a one-shot
+            // filesystem failure during its restore so safety recovery runs.
             const rollbacksRoot = path.join(bundleRoot, 'runtime', 'update-rollbacks');
             const snapshots = fs.readdirSync(rollbacksRoot)
                 .filter((d) => d.startsWith('update-'))
                 .sort((a, b) => b.localeCompare(a)); // descending = latest first
             assert.ok(snapshots.length > 0, 'Should have at least one rollback snapshot');
 
-            // Corrupt the LATEST snapshot records (the one runSnapshotRollback will pick)
-            const snapshotDir = path.join(rollbacksRoot, snapshots[0]);
-            const records = JSON.parse(
-                fs.readFileSync(path.join(snapshotDir, 'rollback-records.json'), 'utf8')
-            );
-            // Inject a fake record that requires restoring a non-existent snapshot file
-            records.push({
-                relativePath: 'NONEXISTENT_REQUIRED_FILE.txt',
-                existed: true,
-                pathType: 'file'
-            });
-            fs.writeFileSync(
-                path.join(snapshotDir, 'rollback-records.json'),
-                JSON.stringify(records, null, 2),
-                'utf8'
-            );
-
-            // Save pre-rollback state
+            readRollbackRecords(path.join(rollbacksRoot, snapshots[0]));
             const versionBeforeRollback = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim();
+            const mutableFs = require('node:fs') as typeof fs;
+            const originalCopyFileSync = mutableFs.copyFileSync;
+            const selectedVersionPath = path.join(rollbacksRoot, snapshots[0], path.basename(bundleRoot), 'VERSION');
+            let injected = false;
+            mutableFs.copyFileSync = ((...args: Parameters<typeof fs.copyFileSync>) => {
+                if (!injected && path.resolve(String(args[0])) === path.resolve(selectedVersionPath)) {
+                    injected = true;
+                    throw Object.assign(new Error('EBUSY during selected snapshot restore'), { code: 'EBUSY' });
+                }
+                return originalCopyFileSync(...args);
+            }) as typeof fs.copyFileSync;
+            try {
+                assert.throws(() => runSnapshotRollback({ targetRoot: projectRoot, bundleRoot }),
+                    /safety rollback completed successfully.*EBUSY/);
+            } finally {
+                mutableFs.copyFileSync = originalCopyFileSync;
+            }
+            assert.equal(injected, true, 'The selected restore must reach the injected filesystem failure');
 
-            // Snapshot rollback should fail but safety rollback should fire
-            assert.throws(
-                () => runSnapshotRollback({
-                    targetRoot: projectRoot,
-                    bundleRoot
-                }),
-                /safety rollback completed|Rollback failed/
-            );
-
-            // Safety rollback should restore to pre-rollback state (version 9.9.9)
+            const safetyNames = fs.readdirSync(rollbacksRoot).filter((name) => name.startsWith('rollback-'));
+            assert.equal(safetyNames.length, 1, 'Safety snapshot must be created after selected snapshot authentication');
+            const safetySnapshot = path.join(rollbacksRoot, safetyNames[0]);
+            verifyRestoredRollbackSnapshot(projectRoot, safetySnapshot, readRollbackRecords(safetySnapshot));
             assert.equal(
                 fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(),
                 versionBeforeRollback,
@@ -621,6 +650,7 @@ describe('Rollback safety snapshot and failure paths', () => {
                     bundleRoot,
                     targetVersion: '1.0.0',
                     sourcePath: olderSource,
+                    trustOverride: true,
                     initAnswersPath: answersPath,
                     installRunner: () => {
                         // Destroy safety snapshots to make safety rollback also fail
@@ -698,6 +728,7 @@ describe('Rollback safety snapshot and failure paths', () => {
                     bundleRoot,
                     targetVersion: '1.0.0',
                     sourcePath: olderSource,
+                    trustOverride: true,
                     initAnswersPath: answersPath,
                     materializationRunner: () => {
                         throw new Error('MATERIALIZATION_ROLLBACK_FAIL');
@@ -712,6 +743,10 @@ describe('Rollback safety snapshot and failure paths', () => {
                 preRollbackVersion,
                 'Safety rollback must restore VERSION to pre-rollback value'
             );
+            const safetyRoot = path.join(bundleRoot, 'runtime', 'update-rollbacks');
+            const safetyName = fs.readdirSync(safetyRoot).filter((name) => name.startsWith('rollback-')).sort().at(-1)!;
+            const safetySnapshot = path.join(safetyRoot, safetyName);
+            verifyRestoredRollbackSnapshot(projectRoot, safetySnapshot, readRollbackRecords(safetySnapshot));
             // Sentinel must be cleaned
             assert.ok(
                 !fs.existsSync(getUpdateSentinelPath(bundleRoot)),

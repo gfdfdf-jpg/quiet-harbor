@@ -1,7 +1,15 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { fileSha256, isOrchestratorSourceCheckout } from '../shared/helpers';
+import { isSourceCheckoutGeneratedRuntimeArtifactPath, splitGeneratedRuntimeControlPlaneArtifacts } from '../shared/generated-runtime-artifacts';
+import { normalizeDirtyWorkspaceBaseline } from '../workspace/dirty-worktree-protection';
+import { filterUntrackedBuildOutputPaths } from '../../core/build-output-paths';
 import * as childProcess from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { splitNulRecords } from '../../core/git-path-output';
 import { isPlainRecord } from '../../core/records';
+import { findUnapprovedActiveImplementationOwners } from '../workspace/active-implementation-ownership';
 import {
     selectRulePackFiles
 } from '../review-context/review-context-token-economy';
@@ -118,36 +126,66 @@ function buildProtectedOperatorConfirmationCommandParts(): string[] {
     ];
 }
 
-function readGitPathLines(repoRoot: string, args: string[]): string[] | null {
+function readGitPaths(repoRoot: string, args: string[]): string[] | null {
     try {
         const output = childProcess.execFileSync('git', ['-C', repoRoot, ...args], {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
             timeout: 10000
         });
-        return String(output || '').split(/\r?\n/).map((entry) => normalizePath(entry)).filter(Boolean);
+        return splitNulRecords(String(output || '')).map((entry) => (countNextStepWork('visit:next-step-lifecycle-command-builders:event:135'), normalizePath(entry))).filter(Boolean);
     } catch {
         return null;
     }
 }
 
+interface CommandWorkspaceReadSnapshot {
+    active: boolean;
+    repositories: Map<string, { changedFiles: string[]; reliable: boolean }>;
+}
+
+const commandWorkspaceReadSnapshots = new AsyncLocalStorage<CommandWorkspaceReadSnapshot>();
+
+export function withNextStepCommandWorkspaceReadSnapshot<T>(callback: () => T): T {
+    const snapshot: CommandWorkspaceReadSnapshot = { active: true, repositories: new Map() };
+    return commandWorkspaceReadSnapshots.run(snapshot, () => {
+        try {
+            return callback();
+        } finally {
+            snapshot.active = false;
+            snapshot.repositories.clear();
+        }
+    });
+}
+
 function readCurrentWorkspaceChangedFiles(repoRoot: string): { changedFiles: string[]; reliable: boolean } {
-    const trackedChangedFiles = readGitPathLines(repoRoot, ['diff', '--name-only', '--diff-filter=ACDMRTUXB', 'HEAD', '--']);
-    const untrackedChangedFiles = readGitPathLines(repoRoot, ['ls-files', '--others', '--exclude-standard']);
+    const snapshot = commandWorkspaceReadSnapshots.getStore();
+    const resolvedRoot = path.resolve(repoRoot);
+    const key = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+    const cached = snapshot?.active ? snapshot.repositories.get(key) : null;
+    if (cached) return { changedFiles: [...cached.changedFiles], reliable: cached.reliable };
+    const result = captureCurrentWorkspaceChangedFiles(repoRoot);
+    if (snapshot?.active) snapshot.repositories.set(key, result);
+    return { changedFiles: [...result.changedFiles], reliable: result.reliable };
+}
+
+function captureCurrentWorkspaceChangedFiles(repoRoot: string): { changedFiles: string[]; reliable: boolean } {
+    const trackedChangedFiles = readGitPaths(repoRoot, ['diff', '--name-only', '-z', '--diff-filter=ACDMRTUXB', 'HEAD', '--']);
+    const untrackedChangedFiles = readGitPaths(repoRoot, ['ls-files', '-z', '--others', '--exclude-standard']);
     if (trackedChangedFiles === null || untrackedChangedFiles === null) {
         return { changedFiles: [], reliable: false };
     }
     return {
         changedFiles: [...new Set([
             ...trackedChangedFiles,
-            ...untrackedChangedFiles
+            ...filterUntrackedBuildOutputPaths(repoRoot, untrackedChangedFiles)
         ])].sort(),
         reliable: true
     };
 }
 
 export function readCurrentStagedChangedFiles(repoRoot: string): string[] | null {
-    return readGitPathLines(repoRoot, ['diff', '--cached', '--name-only', '--diff-filter=ACDMRTUXB', '--']);
+    return readGitPaths(repoRoot, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACDMRTUXB', '--']);
 }
 
 function isSafeRepoRelativePath(relativePath: string): boolean {
@@ -230,11 +268,16 @@ function expandDirectoryPlaceholdersForCommand(repoRoot: string, scopeFiles: str
     return [...expanded].sort();
 }
 
+/** Git Bash, MSYS2 and Cygwin on Windows expand POSIX `$NAME`, not PowerShell `$env:NAME`. */
+export function usesPowerShellEnvironmentSyntax(env: NodeJS.ProcessEnv = process.env, platform = process.platform): boolean {
+    return platform === 'win32' && !env.MSYSTEM && !/cygwin/iu.test(env.TERM || '');
+}
+
 export function quoteProviderForCommand(provider: string | null): string {
     if (provider) {
         return quoteCommandValue(provider);
     }
-    return process.platform === 'win32'
+    return usesPowerShellEnvironmentSyntax()
         ? '"$env:GARDA_EXECUTION_PROVIDER"'
         : '"$GARDA_EXECUTION_PROVIDER"';
 }
@@ -244,17 +287,80 @@ export function buildEnterTaskModeCommand(
     cliPrefix: string,
     taskId: string,
     taskEntry: TaskQueueEntry | null,
-    provider: string | null
+    provider: string | null,
+    taskMode: Record<string, unknown> | null = null,
+    unapprovedActiveTaskOwners?: readonly string[],
+    scopeUpgradeFiles?: readonly string[]
 ): string {
+    const requestedDepth = taskMode
+        ? resolveDefaultDepthFromTaskMode(taskMode)
+        : resolveDefaultDepthFromTaskQueue(repoRoot, taskEntry);
     const parts = [
         `${cliPrefix} gate enter-task-mode`,
         `--task-id ${quoteCommandValue(taskId)}`,
-        '--entry-mode "EXPLICIT_TASK_EXECUTION"',
-        `--requested-depth ${quoteCommandValue(resolveDefaultDepthFromTaskQueue(repoRoot, taskEntry))}`,
-        `--task-summary ${quoteCommandValue(taskEntry?.title || taskId)}`
+        `--entry-mode ${quoteCommandValue(getStringField(taskMode, 'entry_mode', 'EXPLICIT_TASK_EXECUTION'))}`,
+        `--requested-depth ${quoteCommandValue(requestedDepth)}`,
+        `--task-summary ${quoteCommandValue(getStringField(taskMode, 'task_summary', taskEntry?.title || taskId))}`
     ];
-    parts.push(`--provider ${quoteProviderForCommand(provider)}`);
+    parts.push(`--provider ${taskMode
+        ? quoteCommandValue(getStringField(taskMode, 'provider', provider || '<provider>'))
+        : quoteProviderForCommand(provider)}`);
+    if (taskMode) {
+        const plan = isPlainRecord(taskMode.plan) ? taskMode.plan : null;
+        const planPath = getStringField(plan, 'plan_path', '');
+        if (planPath) parts.push(`--plan-path ${quoteCommandValue(planPath)}`);
+        for (const [field, flag] of [['start_banner', '--start-banner'], ['routed_to', '--routed-to']]) {
+            const value = getStringField(taskMode, field, '');
+            if (value) parts.push(`${flag} ${quoteCommandValue(value)}`);
+        }
+        const effectiveDepth = getNumberField(taskMode, 'effective_depth', '');
+        if (shouldPreserveEffectiveDepthForRestart(taskMode, requestedDepth, effectiveDepth)) {
+            parts.push(`--effective-depth ${quoteCommandValue(effectiveDepth)}`);
+        }
+    }
+    const owners = unapprovedActiveTaskOwners ?? findUnapprovedActiveImplementationOwners(repoRoot, taskId);
+    if (owners.length > 0 || scopeUpgradeFiles) {
+        for (const owner of owners) parts.push(`--allow-active-task ${quoteCommandValue(owner)}`);
+        const plannedFiles = [...new Set([...(Array.isArray(taskMode?.planned_changed_files)
+            ? taskMode.planned_changed_files.map(String) : []), ...scopeUpgradeFiles ?? []])];
+        for (const file of plannedFiles.length > 0 ? plannedFiles : ['<task-owned-file>']) {
+            parts.push(`--planned-changed-file ${quoteCommandValue(file)}`);
+        }
+        if (taskMode) {
+            parts.push('--upgrade-existing-task-mode');
+            if (taskMode.orchestrator_work === true) parts.push('--orchestrator-work');
+            if (taskMode.workflow_config_work === true) parts.push('--workflow-config-work');
+        }
+        parts.push(...buildProtectedOperatorConfirmationCommandParts());
+    }
     parts.push('--repo-root "."');
+    return parts.join(' ');
+}
+
+/**
+ * Task-mode re-entry that adopts an operator-approved review-policy change. Re-entry cannot drop a protected
+ * task's authorization, so the command keeps its orchestrator and workflow-config flags and planned scope.
+ */
+export function buildReviewPolicyAdoptionCommand(
+    repoRoot: string,
+    cliPrefix: string,
+    taskId: string,
+    taskEntry: TaskQueueEntry | null,
+    provider: string | null,
+    taskMode: Record<string, unknown> | null,
+    policyDigest: string
+): string {
+    // The unfinished-task route returns before this one, so the base command carries no active-task grant.
+    const parts = [buildEnterTaskModeCommand(repoRoot, cliPrefix, taskId, taskEntry, provider, taskMode, [])
+        .replace(/ --repo-root "\."$/u, '')];
+    const protectedWork = taskMode?.orchestrator_work === true || taskMode?.workflow_config_work === true;
+    if (protectedWork && Array.isArray(taskMode?.planned_changed_files)) {
+        for (const file of taskMode.planned_changed_files.map(String)) parts.push(`--planned-changed-file ${quoteCommandValue(file)}`);
+    }
+    if (taskMode?.orchestrator_work === true) parts.push('--orchestrator-work');
+    if (taskMode?.workflow_config_work === true) parts.push('--workflow-config-work');
+    parts.push(`--adopt-changed-review-policy ${quoteCommandValue(policyDigest)}`, ...buildProtectedOperatorConfirmationCommandParts(),
+        '--repo-root "."');
     return parts.join(' ');
 }
 
@@ -296,15 +402,23 @@ export function buildOrchestratorWorkRestartCommand(
     const plannedChangedFiles = Array.isArray(taskMode?.planned_changed_files)
         ? taskMode.planned_changed_files.map((entry) => normalizePath(entry)).filter(Boolean)
         : [];
-    const dirtyBaselineChangedFiles = getTaskModeDirtyWorkspaceBaselineChangedFiles(repoRoot, taskMode);
-    const currentChangedFiles = additionalPlannedChangedFiles
-        .map((entry) => normalizePath(entry))
-        .filter(Boolean);
-    const restartScopeFiles = currentChangedFiles.length > 0
-        ? currentChangedFiles
-        : dirtyBaselineChangedFiles.length > 0
-            ? dirtyBaselineChangedFiles
-            : plannedChangedFiles;
+    const baseline = normalizeDirtyWorkspaceBaseline(taskMode?.dirty_workspace_baseline, repoRoot);
+    const planned = new Set(plannedChangedFiles);
+    const baselineFiles = new Set(baseline?.changed_files || []);
+    const current = baseline ? readCurrentWorkspaceChangedFiles(repoRoot) : null;
+    const taskChangedFiles = current?.reliable ? current.changedFiles.filter(file => {
+        if (planned.has(file) || !baselineFiles.has(file)) return true;
+        const expected = baseline?.file_hashes[file];
+        return !expected || fileSha256(path.resolve(repoRoot, file)) !== expected;
+    }) : [];
+    // Legacy entries without a readable Git workspace still need their existing fallback scope.
+    const fallbackScope = !current?.reliable && plannedChangedFiles.length === 0 && additionalPlannedChangedFiles.length === 0
+        ? getTaskModeDirtyWorkspaceBaselineCommandChangedFiles(repoRoot, taskMode)
+        : [];
+    const isSourceCheckout = isOrchestratorSourceCheckout(repoRoot);
+    const restartScopeFiles = splitGeneratedRuntimeControlPlaneArtifacts([
+        ...plannedChangedFiles, ...additionalPlannedChangedFiles, ...taskChangedFiles, ...fallbackScope
+    ], { isSourceCheckout }).reviewableFiles.filter(file => !isSourceCheckoutGeneratedRuntimeArtifactPath(file, isSourceCheckout));
     const mergedPlannedChangedFiles = expandDirectoryPlaceholdersForCommand(repoRoot, restartScopeFiles);
     const workflowConfigFileSet = includeWorkflowConfigWork
         ? new Set<string>()
@@ -406,6 +520,7 @@ export function getTaskModeDirtyWorkspaceBaselineFileHashes(
     }
     const normalized: Record<string, string> = {};
     for (const [filePath, hash] of Object.entries(fileHashes as Record<string, unknown>)) {
+        countNextStepWork('visit:next-step-lifecycle-command-builders:event:493');
         const normalizedPath = normalizeWorkspaceRelativePath(repoRoot, filePath);
         const normalizedHash = typeof hash === 'string' ? hash.trim().toLowerCase() : '';
         if (normalizedPath && normalizedHash) {
@@ -492,11 +607,14 @@ export function buildClassifyChangeCommand(params: {
     includePlannedScope: boolean;
     changedFiles?: string[];
     detectionSource?: string | null;
+    taskIntent?: string | null;
 }): string {
+    const taskIntent = String(params.taskIntent || '').trim()
+        || getStringField(params.taskMode, 'task_summary', '<task summary>');
     const parts = [
         `${params.cliPrefix} gate classify-change`,
         `--task-id ${quoteCommandValue(params.taskId)}`,
-        `--task-intent ${quoteCommandValue(getStringField(params.taskMode, 'task_summary', '<task summary>'))}`
+        `--task-intent ${quoteCommandValue(taskIntent)}`
     ];
     const changedFiles = params.changedFiles || (params.includePlannedScope
         ? getTaskModeClassifyChangedFiles(params.repoRoot, params.taskMode)
@@ -546,6 +664,7 @@ export function getPostPreflightRuleFileNames(
     const effectiveDepth = getEffectiveDepthForPostPreflightRules(preflight, taskMode);
     const fileNames = new Set<string>(selectTaskEntryRulePackFileNames({ effectiveDepth }));
     for (const [reviewType, required] of Object.entries(requiredReviews)) {
+        countNextStepWork('visit:next-step-lifecycle-command-builders:event:636');
         if (required !== true) {
             continue;
         }

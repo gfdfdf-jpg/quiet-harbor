@@ -13,6 +13,8 @@ const PRIMARY_COMPILED_CLI_RELATIVE_PATH = path.join('src', 'bin', 'garda.js');
 const PRIMARY_REPO_CLI_RELATIVE_PATH = path.join('bin', 'garda.js');
 const PRIMARY_COMPILED_CLI_COMPANION_DIRECTORY = path.join('src', 'bin', 'garda');
 const PRIMARY_REPO_CLI_COMPANION_DIRECTORY = path.join('bin', 'garda');
+const REPO_CLI_LAUNCHER_MODE = 0o755;
+const REPO_CLI_COMPANION_MODE = 0o644;
 const REPO_CLI_SYNC_LOCK_NAME = '.garda-cli-sync.lock';
 const BUILD_FINGERPRINT_SCHEMA_VERSION = 1 as const;
 const NODE_FOUNDATION_FORCE_REBUILD_ENV = 'GARDA_NODE_FOUNDATION_FORCE_REBUILD';
@@ -58,6 +60,7 @@ interface BuildManifest {
     sourceRoots?: string[];
     files?: string[];
     inputFingerprint?: BuildInputFingerprint;
+    publishedManifestSha256?: string;
 }
 
 export interface ReusableBuildCheck {
@@ -79,7 +82,7 @@ export interface RepoCliSyncFsLike {
 }
 
 const DEFAULT_REPO_CLI_SYNC_FS: RepoCliSyncFsLike = fs;
-const SCRIPT_RUNTIME_SUPPORT_FILES = Object.freeze(['build-root-lock.cjs', 'build-scripts.cjs']);
+const SCRIPT_RUNTIME_SUPPORT_FILES = Object.freeze(['build-root-lock.cjs', 'build-scripts.cjs', 'package-root-lock.cjs']);
 const SOURCE_MAPPING_URL_COMMENT_RE = /(\r?\n)\/\/# sourceMappingURL=[^\r\n]+\.map\s*$/u;
 const INPUT_FILE_EXTENSIONS = new Set(['.cjs', '.js', '.json', '.ts']);
 
@@ -298,7 +301,8 @@ export function checkReusableBuildRoot(
     manifestPath: string,
     expectedFingerprint: BuildInputFingerprint,
     forceRebuildEnvName: string,
-    requiresScriptSupport: boolean
+    requiresScriptSupport: boolean,
+    publishedManifestPath?: string
 ): ReusableBuildCheck {
     if (process.env[forceRebuildEnvName] === '1') {
         return { accepted: false, reason: `${forceRebuildEnvName}=1` };
@@ -309,6 +313,15 @@ export function checkReusableBuildRoot(
     }
     if (manifest.inputFingerprint?.sha256 !== expectedFingerprint.sha256) {
         return { accepted: false, reason: 'input_fingerprint_mismatch', manifest };
+    }
+    if (publishedManifestPath) {
+        const publishedManifest = readFileIfExists(publishedManifestPath, DEFAULT_REPO_CLI_SYNC_FS);
+        const publishedManifestSha256 = publishedManifest
+            ? crypto.createHash('sha256').update(publishedManifest).digest('hex')
+            : undefined;
+        if (!publishedManifestSha256 || manifest.publishedManifestSha256 !== publishedManifestSha256) {
+            return { accepted: false, reason: 'published_manifest_mismatch', manifest };
+        }
     }
     if (!manifestFilesExist(buildRoot, manifest)) {
         return { accepted: false, reason: 'compiled_files_missing', manifest };
@@ -437,6 +450,18 @@ function copyUiLanguagePacksFromSource(repoRoot: string, buildRoot: string): voi
         }
         fs.copyFileSync(path.join(sourceDirectory, fileName), path.join(destinationDirectory, fileName));
     }
+}
+
+function copyTestEvidenceParser(repoRoot: string, buildRoot: string): void {
+    const packageRoot = path.join(repoRoot, 'node_modules', 'typescript');
+    const library = fs.readFileSync(path.join(packageRoot, 'lib', 'typescript.js'), 'utf8');
+    const notices = ['LICENSE.txt', 'ThirdPartyNoticeText.txt']
+        .map((filename) => fs.readFileSync(path.join(packageRoot, filename), 'utf8'))
+        .join('\n');
+    const noticeComments = notices.split(/\r?\n/u).map((line) => `// ${line}`).join('\n');
+    const outputPath = path.join(buildRoot, 'src', 'core', 'vendor-typescript.js');
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, library + '\n' + noticeComments + '\n', 'utf8');
 }
 
 function copyScriptRuntimeSupportFiles(compiledRoot: string, repoRoot: string): void {
@@ -569,12 +594,12 @@ function normalizeRepoCliEntrypointContent(content: Buffer): Buffer {
     return normalized === text ? content : Buffer.from(normalized, 'utf8');
 }
 
-function ensureExecutableMode(filePath: string, fileSystem: RepoCliSyncFsLike): void {
+function ensureRepoCliFileMode(filePath: string, mode: number, fileSystem: RepoCliSyncFsLike): void {
     if (process.platform === 'win32') {
         return;
     }
     try {
-        fileSystem.chmodSync(filePath, 0o755);
+        fileSystem.chmodSync(filePath, mode);
     } catch {
         // Best-effort on filesystems that do not support POSIX modes.
     }
@@ -651,27 +676,27 @@ function releaseRepoCliSyncLock(lockPath: string, fileSystem: RepoCliSyncFsLike)
     }
 }
 
-function replaceRepoCliEntrypoint(repoCliPath: string, desiredContent: Buffer, fileSystem: RepoCliSyncFsLike): void {
+function replaceRepoCliFile(repoCliPath: string, desiredContent: Buffer, mode: number, fileSystem: RepoCliSyncFsLike): void {
     for (let attempt = 0; attempt <= REPO_CLI_SYNC_MAX_RETRIES; attempt += 1) {
         const tempCliPath = makeTempCliPath(repoCliPath);
         try {
             if (fileContentMatchesOrContended(repoCliPath, desiredContent, fileSystem)) {
-                ensureExecutableMode(repoCliPath, fileSystem);
+                ensureRepoCliFileMode(repoCliPath, mode, fileSystem);
                 return;
             }
 
             fileSystem.writeFileSync(tempCliPath, desiredContent);
-            ensureExecutableMode(tempCliPath, fileSystem);
+            ensureRepoCliFileMode(tempCliPath, mode, fileSystem);
 
             safeUnlink(repoCliPath, fileSystem);
             fileSystem.renameSync(tempCliPath, repoCliPath);
-            ensureExecutableMode(repoCliPath, fileSystem);
+            ensureRepoCliFileMode(repoCliPath, mode, fileSystem);
             return;
         } catch (error: unknown) {
             safeUnlink(tempCliPath, fileSystem);
 
             if (fileContentMatchesOrContended(repoCliPath, desiredContent, fileSystem)) {
-                ensureExecutableMode(repoCliPath, fileSystem);
+                ensureRepoCliFileMode(repoCliPath, mode, fileSystem);
                 return;
             }
             if (!isRetryableCliSyncError(error) || attempt >= REPO_CLI_SYNC_MAX_RETRIES) {
@@ -694,7 +719,7 @@ function replaceRepoCliCompanionDirectory(
         const destinationPath = path.join(repoCompanionDirectory, ...relativePath.split('/'));
         const sourceContent = normalizeRepoCliEntrypointContent(fileSystem.readFileSync(sourcePath));
         fileSystem.mkdirSync(path.dirname(destinationPath), { recursive: true });
-        replaceRepoCliEntrypoint(destinationPath, sourceContent, fileSystem);
+        replaceRepoCliFile(destinationPath, sourceContent, REPO_CLI_COMPANION_MODE, fileSystem);
     }
 
     for (const relativePath of collectCliCompanionFiles(repoCompanionDirectory, fileSystem)) {
@@ -725,7 +750,16 @@ export function syncRepoCliEntrypoint(compiledRoot: string, repoRoot: string, fi
         && fileContentMatchesOrContended(repoCliPath, desiredCliContentForCheck, fileSystem)
         && cliCompanionDirectoryMatches(compiledCompanionDirectory, repoCompanionDirectory, fileSystem)
     ) {
-        ensureExecutableMode(repoCliPath, fileSystem);
+        ensureRepoCliFileMode(repoCliPath, REPO_CLI_LAUNCHER_MODE, fileSystem);
+        if (process.platform !== 'win32') {
+            for (const relativePath of collectCliCompanionFiles(repoCompanionDirectory, fileSystem)) {
+                ensureRepoCliFileMode(
+                    path.join(repoCompanionDirectory, ...relativePath.split('/')),
+                    REPO_CLI_COMPANION_MODE,
+                    fileSystem
+                );
+            }
+        }
         return repoCliPath;
     }
 
@@ -735,7 +769,7 @@ export function syncRepoCliEntrypoint(compiledRoot: string, repoRoot: string, fi
     try {
         const compiledCliContent = normalizeRepoCliEntrypointContent(fileSystem.readFileSync(primaryCompiledPath));
         replaceRepoCliCompanionDirectory(compiledCompanionDirectory, repoCompanionDirectory, fileSystem);
-        replaceRepoCliEntrypoint(repoCliPath, compiledCliContent, fileSystem);
+        replaceRepoCliFile(repoCliPath, compiledCliContent, REPO_CLI_LAUNCHER_MODE, fileSystem);
     } finally {
         releaseRepoCliSyncLock(repoCliLockPath, fileSystem);
     }
@@ -778,6 +812,7 @@ export function buildNodeFoundation(): BuildResult {
         // Compile the maintained runtime/test/build graph into .node-build.
         runTsc(['-p', 'tsconfig.tests.json'], repoRoot);
         copyUiLanguagePacksFromSource(repoRoot, buildRoot);
+        copyTestEvidenceParser(repoRoot, buildRoot);
         copyScriptRuntimeSupportFiles(buildRoot, repoRoot);
         const generatedCliPath = syncRepoCliEntrypoint(buildRoot, repoRoot);
 
@@ -813,12 +848,14 @@ export function buildPublishRuntime(): BuildResult {
     return withBuildRootLock(buildRoot, () => {
         const inputFingerprint = buildPublishRuntimeInputFingerprint(repoRoot);
         const manifestPath = path.join(buildRoot, 'publish-runtime-manifest.json');
+        const cacheManifestPath = path.join(repoRoot, '.scripts-build', 'publish-runtime-build-cache.json');
         const reusable = checkReusableBuildRoot(
             buildRoot,
-            manifestPath,
+            cacheManifestPath,
             inputFingerprint,
             PUBLISH_RUNTIME_FORCE_REBUILD_ENV,
-            false
+            false,
+            manifestPath
         );
         printReuseDiagnostic('PUBLISH_RUNTIME_BUILD', reusable, inputFingerprint);
         if (reusable.accepted) {
@@ -836,6 +873,7 @@ export function buildPublishRuntime(): BuildResult {
 
         runTsc(['-p', 'tsconfig.build.json'], repoRoot);
         copyUiLanguagePacksFromSource(repoRoot, buildRoot);
+        copyTestEvidenceParser(repoRoot, buildRoot);
         const generatedCliPath = syncRepoCliEntrypoint(buildRoot, repoRoot);
 
         const srcBuildRoot = path.join(buildRoot, 'src');
@@ -845,16 +883,19 @@ export function buildPublishRuntime(): BuildResult {
             )
             : [];
 
-        fs.writeFileSync(
-            manifestPath,
-            JSON.stringify({
-                nodeEngineRange: getNodeEngineRange(repoRoot),
-                sourceRoots: ['src'],
-                files: copiedFiles,
-                inputFingerprint
-            }, null, 2) + '\n',
-            'utf8'
-        );
+        const publishedManifest = {
+            nodeEngineRange: getNodeEngineRange(repoRoot),
+            sourceRoots: ['src'],
+            files: copiedFiles
+        };
+        const publishedManifestContent = JSON.stringify(publishedManifest, null, 2) + '\n';
+        fs.writeFileSync(manifestPath, publishedManifestContent, 'utf8');
+        fs.mkdirSync(path.dirname(cacheManifestPath), { recursive: true });
+        fs.writeFileSync(cacheManifestPath, JSON.stringify({
+            ...publishedManifest,
+            inputFingerprint,
+            publishedManifestSha256: hashText(publishedManifestContent)
+        }, null, 2) + '\n', 'utf8');
 
         return { buildRoot, copiedFiles, generatedCliPath, manifestPath, repoRoot };
     });

@@ -1,4 +1,6 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
+import { resolveHistoricalGroupedReuseWindow } from './review-reuse-historical-window';
 import {
     buildReviewVerdictTokenSet,
     extractReviewVerdictSectionTokenMatch,
@@ -6,6 +8,12 @@ import {
     normalizeReviewReceiptReviewerProvenance,
     type ReviewReceipt
 } from '../../gate-runtime/review-context';
+import {
+    readReviewArtifactFileSha256,
+    readReviewArtifactFileSnapshot,
+    readReviewArtifactJsonFile,
+    readReviewArtifactTextFile
+} from '../../gate-runtime/review-artifacts';
 import * as gateHelpers from '../shared/helpers';
 import {
     computeReviewReuseCodeScopeFingerprint,
@@ -38,6 +46,7 @@ import {
     getReviewLaneArtifactEvidenceViolations,
     isCustomReviewLaneInSnapshot
 } from '../review-context/review-context-lane';
+import { matchesReviewPolicyLaneReuse } from './review-reuse-policy-lane';
 
 export interface HistoricalReviewReuseCandidate {
     telemetryReceiptPath: string;
@@ -69,6 +78,7 @@ export interface AcceptedReviewReuseCandidateEvidence {
     contextReuseHashMatches: boolean;
     receiptContextReuseHashMatches: boolean;
     historicalSchema3ContextReuseHashMatches: boolean;
+    authenticatedHistoricalGroupedWindow: boolean;
     testOnlyDeltaContextMismatch: boolean;
     remediationPreservedScopeMismatch: boolean;
     remediationPreservedScopeMismatchReason: string | null;
@@ -154,6 +164,7 @@ function getReceiptBoundFindingsReviewArtifactPath(receipt: ReviewReceipt): stri
 }
 
 function validateFindingsValidationForHistoricalReuse(options: {
+    preflightPayload: Record<string, unknown>;
     repoRoot: string;
     receipt: ReviewReceipt;
     receiptPath: string;
@@ -233,7 +244,9 @@ function validateFindingsValidationForHistoricalReuse(options: {
         policyResolution,
         expectedReceiptPath: dispositionReceiptPath,
         expectedReceiptSha256: dispositionReceiptSha256,
-        preferSnapshot: options.preferSnapshot
+        preferSnapshot: options.preferSnapshot,
+        allowPendingGroupedFollowUp: true,
+        authenticatedPreflight: options.preflightPayload
     });
     if (!disposition.valid) {
         return `prior findings disposition evidence is not satisfied: ${disposition.violations.join(' ')}`;
@@ -296,10 +309,16 @@ function readVerifiedCandidateReceipt(
         };
     }
     try {
+        const receipt = readReviewArtifactJsonFile(receiptPath) as ReviewReceipt;
+        const fileSnapshot = readReviewArtifactFileSnapshot(receiptPath);
         return {
-            receipt: JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as ReviewReceipt,
+            receipt,
             receiptPath,
-            receiptSha256: String(gateHelpers.fileSha256(receiptPath) || '').trim().toLowerCase() || null,
+            receiptSha256: String(
+                (fileSnapshot.active
+                    ? (fileSnapshot.valid ? fileSnapshot.sha256 : null)
+                    : gateHelpers.fileSha256(receiptPath)) || ''
+            ).trim().toLowerCase() || null,
             reason: null
         };
     } catch {
@@ -354,11 +373,19 @@ function readVerifiedCandidateReviewArtifact(
             reason: `prior review artifact is missing at ${gateHelpers.normalizePath(artifactPath)}`
         };
     }
-    return {
-        artifactPath,
-        artifactText: fs.readFileSync(artifactPath, 'utf8'),
-        reason: null
-    };
+    try {
+        return {
+            artifactPath,
+            artifactText: readReviewArtifactTextFile(artifactPath),
+            reason: null
+        };
+    } catch {
+        return {
+            artifactPath,
+            artifactText: null,
+            reason: `prior review artifact is unreadable at ${gateHelpers.normalizePath(artifactPath)}`
+        };
+    }
 }
 
 function findHistoricalReviewRecordedEventForLatestReceiptCandidate(options: {
@@ -378,6 +405,7 @@ function findHistoricalReviewRecordedEventForLatestReceiptCandidate(options: {
     }
     const expectedReceiptPath = gateHelpers.normalizePath(options.candidate.telemetryReceiptPath).toLowerCase();
     for (let index = options.timelineEvents.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:review-reuse-validation:event:405');
         const event = options.timelineEvents[index];
         if (
             event.sequence >= options.latestCompilePassSequence
@@ -424,6 +452,8 @@ export function validateHistoricalReviewReuseCandidate(options: {
     reviewType: string;
     preflightPayload: Record<string, unknown>;
     previousReviewContextReuseSha256?: string | null;
+    previousReviewContextText?: string | null;
+    currentReviewContext?: Record<string, unknown>;
     timelineEvents: readonly ReviewDependencyTimelineEvent[];
     latestCompilePassSequence: number;
     nonTestReviewScope: boolean;
@@ -438,6 +468,8 @@ export function validateHistoricalReviewReuseCandidate(options: {
     currentReviewContextContractBindings: ReviewContextReuseContractBindings;
     allowTestOnlyDeltaContextMismatch?: boolean;
     remediationPreservedScopeMismatchReason?: string | null;
+    /** Receipt trees preserved by the authenticated chain of fixes outside this lane's scope. */
+    remediationFixBaseTreeStateSha256s?: readonly string[] | null;
 }): { accepted: true; evidence: AcceptedReviewReuseCandidateEvidence } | { accepted: false; reason: string } {
     const sourceEventResolution = options.candidate.sourceKind === 'latest_receipt'
         ? findHistoricalReviewRecordedEventForLatestReceiptCandidate({
@@ -519,12 +551,21 @@ export function validateHistoricalReviewReuseCandidate(options: {
         ? normalizeReceiptSha256(receipt.reused_from_code_scope_sha256) || sourceReceiptCodeScopeSha256
         : sourceReceiptCodeScopeSha256;
     const remediationPreservedScopeMismatchReason = String(options.remediationPreservedScopeMismatchReason || '').trim() || null;
+    const documentationReview = options.codeScopeFingerprint.documentation_review;
     const acceptableContextReuseHashes = [
         expectedContextReuseSha256,
-        String(options.previousReviewContextReuseSha256 || '').trim().toLowerCase() || null
+        // Regenerated documentation contexts are mutable; receipt-bound hashes authenticate the reviewed bytes.
+        documentationReview
+            ? null
+            : String(options.previousReviewContextReuseSha256 || '').trim().toLowerCase() || null
     ].filter((value): value is string => !!value);
     const historicalSchema3ContextReuseHashMatches = !!options.currentSchema3ContextReuseSha256
         && acceptableContextReuseHashes.includes(options.currentSchema3ContextReuseSha256);
+    const policyLaneReuseMatches = options.currentReviewContext && matchesReviewPolicyLaneReuse({
+        previousContextText: options.previousReviewContextText,
+        currentContext: options.currentReviewContext,
+        receipt: receipt as unknown as Record<string, unknown>
+    });
 
     if (isCustomReviewLaneInSnapshot(options.preflightPayload, options.reviewType)) {
         try {
@@ -534,7 +575,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
                 reviewType: options.reviewType,
                 label: `Prior review receipt for '${options.reviewType}'`
             });
-            if (laneEvidenceViolations.length > 0) {
+            if (laneEvidenceViolations.length > 0 && !policyLaneReuseMatches) {
                 return { accepted: false, reason: laneEvidenceViolations.join(' ') };
             }
         } catch (error: unknown) {
@@ -599,7 +640,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
         };
     }
     const artifactText = verifiedArtifact.artifactText;
-    const historicalReviewArtifactSha256 = String(gateHelpers.fileSha256(verifiedArtifact.artifactPath) || '')
+    const historicalReviewArtifactSha256 = String(readReviewArtifactFileSha256(verifiedArtifact.artifactPath) || '')
         .trim()
         .toLowerCase();
     if (receiptRequiresFindingsValidation(receipt)) {
@@ -614,6 +655,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
             ?? verifiedArtifact.artifactPath
         ).trim();
         const findingsValidationReuseReason = validateFindingsValidationForHistoricalReuse({
+            preflightPayload: options.preflightPayload,
             repoRoot: options.repoRoot,
             receipt,
             receiptPath: sourceReceiptPath,
@@ -642,10 +684,16 @@ export function validateHistoricalReviewReuseCandidate(options: {
     if (String(receipt.review_artifact_sha256 || '').trim().toLowerCase() !== historicalReviewArtifactSha256) {
         return { accepted: false, reason: 'prior review artifact hash no longer matches the receipt' };
     }
+    const remediationFixBaseTreeStateSha256s = options.remediationFixBaseTreeStateSha256s ?? [];
+    const scopeChangedOnlyByPreservingFix = !!remediationPreservedScopeMismatchReason
+        && remediationFixBaseTreeStateSha256s.some((tree) => /^[0-9a-f]{64}$/u.test(tree)
+            && (expectedReviewTreeStateSha256 === tree
+                || (receipt.reused_existing_review === true && sourceReceiptReviewTreeStateSha256 === tree)));
     if (
         options.nonTestReviewScope
         && options.hasCurrentCodeScope
         && (!expectedCodeScopeSha256 || expectedCodeScopeSha256 !== options.currentCodeScopeSha256)
+        && !scopeChangedOnlyByPreservingFix
     ) {
         return {
             accepted: false,
@@ -659,6 +707,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
         && options.hasCurrentReviewScope
         && (!expectedReviewScopeSha256
             || expectedReviewScopeSha256 !== String(options.reviewScopeFingerprint.review_scope_sha256 || '').trim().toLowerCase())
+        && !scopeChangedOnlyByPreservingFix
     ) {
         return {
             accepted: false,
@@ -668,7 +717,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
         };
     }
 
-    const historicalInvocationEvent = options.timelineEvents.find((entry) => (
+    const historicalInvocationEvent = options.timelineEvents.find((entry) => (countNextStepWork('visit:review-reuse-validation:event:701'), (
         entry.sequence < options.latestCompilePassSequence
         && entry.event_type === 'REVIEWER_INVOCATION_ATTESTED'
         && entry.integrity
@@ -687,7 +736,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
         && String(entry.details?.review_context_sha256 || entry.details?.reviewContextSha256 || '').trim().toLowerCase() === expectedInvocationContextSha256
         && String(entry.details?.review_tree_state_sha256 || entry.details?.reviewTreeStateSha256 || '').trim().toLowerCase() === expectedReviewTreeStateSha256
         && String(entry.details?.routing_event_sha256 || entry.details?.routingEventSha256 || '').trim().toLowerCase() === historicalReviewerProvenance.routing_event_sha256
-    ));
+    )));
     if (!historicalInvocationEvent) {
         return {
             accepted: false,
@@ -724,15 +773,30 @@ export function validateHistoricalReviewReuseCandidate(options: {
         return { accepted: false, reason: 'historical REVIEW_RECORDED telemetry does not match the prior receipt' };
     }
 
+    let authenticatedHistoricalGroupedWindow = false;
     let historicalRecordedEventDetails = isRecord(sourceEventResolution.event?.details)
         ? sourceEventResolution.event?.details as Record<string, unknown>
         : null;
     if (receipt.reused_existing_review === true) {
+        const profileSnapshot = isRecord(options.preflightPayload.profile_policy_snapshot)
+            ? options.preflightPayload.profile_policy_snapshot : null;
+        const followUpPolicy = isRecord(profileSnapshot?.review_follow_up_policy)
+            ? profileSnapshot.review_follow_up_policy : null;
+        const groupedReuse = followUpPolicy?.schema_version === 1
+            && followUpPolicy.materialization_mode === 'grouped_by_parent';
+        const historicalWindow = groupedReuse ? resolveHistoricalGroupedReuseWindow({
+            repoRoot: options.repoRoot, taskId: options.taskId, reviewType: options.reviewType,
+            receipt, receiptSha256: sourceReceiptSha256, sourceEvent: sourceEventResolution.event,
+            timelineEvents: options.timelineEvents, latestCompilePassSequence: options.latestCompilePassSequence
+        }) : null;
+        if (groupedReuse && !historicalWindow) {
+            return { accepted: false, reason: 'historical grouped reused review has no authenticated uninterrupted compile window' };
+        }
         const strictReuseValidation = validateStrictReusedReviewEvidence({
             repoRoot: options.repoRoot,
             taskId: options.taskId,
             reviewType: options.reviewType,
-            events: options.timelineEvents,
+            events: historicalWindow?.events || options.timelineEvents,
             receiptPath: options.candidate.telemetryReceiptPath,
             receiptSha256: sourceReceiptSha256,
             reviewContextSha256: sourceReceiptContextSha256,
@@ -751,7 +815,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
             reviewerExecutionMode,
             reviewerIdentity,
             reviewerProvenance: { ...historicalReviewerProvenance },
-            latestCompileEventSequence: options.latestCompilePassSequence
+            latestCompileEventSequence: historicalWindow?.compileSequence ?? options.latestCompilePassSequence
         });
         if (!strictReuseValidation.valid) {
             return {
@@ -760,6 +824,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
                     + strictReuseValidation.reason
             };
         }
+        authenticatedHistoricalGroupedWindow = historicalWindow !== null;
         historicalRecordedEventDetails = strictReuseValidation.historicalReviewRecordedDetails;
     }
     const hiddenTimingTrust = evaluateHiddenReviewTimingTrust({
@@ -785,10 +850,10 @@ export function validateHistoricalReviewReuseCandidate(options: {
     }
 
     const contextHashMatches = !!expectedContextSha256 && expectedContextSha256 === options.currentReviewContextSha256;
-    const receiptContextReuseHashMatches = !!options.currentContextReuseSha256
+    const receiptContextReuseHashMatches = !!policyLaneReuseMatches || (!!options.currentContextReuseSha256
         && !!expectedContextReuseSha256
-        && expectedContextReuseSha256 === options.currentContextReuseSha256;
-    const contextReuseHashMatches = [
+        && expectedContextReuseSha256 === options.currentContextReuseSha256);
+    const contextReuseHashMatches = !!policyLaneReuseMatches || [
         options.currentContextReuseSha256,
         options.currentSchema3ContextReuseSha256
     ].some((value) => !!value && acceptableContextReuseHashes.includes(value));
@@ -809,9 +874,8 @@ export function validateHistoricalReviewReuseCandidate(options: {
     const remediationPreservedScopeMismatch = !contextHashMatches
         && !contextReuseHashMatches
         && !!remediationPreservedScopeMismatchReason
-        && options.nonTestReviewScope
-        && options.hasCurrentCodeScope
-        && codeScopeStillMatches;
+        && ((options.nonTestReviewScope && options.hasCurrentCodeScope && codeScopeStillMatches)
+            || scopeChangedOnlyByPreservingFix);
     if (!contextHashMatches && !receiptContextReuseHashMatches) {
         const contractBindingMismatch = getReviewContextReuseContractBindingMismatch(
             resolveReviewReceiptReuseContractBindings(receipt as unknown as Record<string, unknown>),
@@ -848,6 +912,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
                     contextReuseHashMatches,
                     receiptContextReuseHashMatches,
                     historicalSchema3ContextReuseHashMatches,
+                    authenticatedHistoricalGroupedWindow,
                     testOnlyDeltaContextMismatch,
                     remediationPreservedScopeMismatch,
                     remediationPreservedScopeMismatchReason
@@ -884,6 +949,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
             contextReuseHashMatches,
             receiptContextReuseHashMatches,
             historicalSchema3ContextReuseHashMatches,
+            authenticatedHistoricalGroupedWindow,
             testOnlyDeltaContextMismatch,
             remediationPreservedScopeMismatch,
             remediationPreservedScopeMismatchReason

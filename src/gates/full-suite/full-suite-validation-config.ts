@@ -41,6 +41,7 @@ export function resolveFullSuiteDurationHistoryPath(repoRoot: string): string {
 export function buildFullSuiteConfigSignature(config: FullSuiteValidationConfig): string {
     const relevantConfig = {
         command: config.command,
+        ...(config.report_files?.length ? { report_files: config.report_files } : {}),
         timeout_ms: config.timeout_ms,
         timeout_blocker: config.timeout_blocker !== false,
         timeout_retry_count: Number.isSafeInteger(config.timeout_retry_count) && (config.timeout_retry_count ?? 0) >= 0
@@ -340,7 +341,7 @@ export function buildFullSuitePerformanceGuidance(command: string): FullSuitePer
         optimized: mode !== 'standard',
         mandatory_boundary: 'mandatory full-suite evidence; not a smoke, fast, or release-smoke substitute',
         optimized_command: mode !== 'standard' && trimmedCommand ? trimmedCommand : null,
-        fallback_command: trimmedCommand && trimmedCommand !== 'npm test' ? 'npm test' : null
+        fallback_command: null
     };
 }
 

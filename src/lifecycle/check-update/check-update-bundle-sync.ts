@@ -1,13 +1,22 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+    bindContainedDestination,
+    copyContainedFile,
+    ensureContainedDirectory,
+    removeContainedPath,
+    writeContainedFile
+} from '../../core/contained-filesystem';
 import { pathExists, readTextFile } from '../../core/filesystem';
+import { RETIRED_PUBLIC_BUNDLE_ASSETS } from '../../core/public-bundle-assets';
 import {
     BUNDLE_SYNC_ITEMS,
+    assertCopySourceTree,
     compareVersionStrings,
     copyDirectoryContentMerge,
     copyPathRecursive,
     getUpdateSentinelPath,
-    removePathRecursive,
+    getSyncBackupMetadataPath,
     removeUpdateSentinel,
     readdirRecursiveFiles,
     restoreSyncedItemsFromBackup,
@@ -18,6 +27,8 @@ import {
 } from '../common';
 import { assertNoRuntimeLocksBeforeUpdateApply } from '../lock/runtime-lock-preflight';
 import { withLifecycleRuntimeMutationGenerationAsync } from '../runtime-mutation-generation';
+import { traceUpdateProgress } from '../update/update-progress';
+import { NODE_COMPILE_CACHE_UPDATE_BUDGET_MS, pruneNodeCompileCache } from '../runtime-policy/node-compile-cache-maintenance';
 import { createLifecycleDiagnosticError } from '../update/update-diagnostics';
 import { getAgentInitializationReadinessSnapshot } from '../../validators/status';
 import { buildAgentInitializationRecoveryGuidance } from '../../validators/status/status-recommendations';
@@ -42,6 +53,8 @@ interface PlannedBundleSyncItem {
     destinationPath: string;
     sourceIsDirectory: boolean;
     isNodeRuntimeDir: boolean;
+    /** The source no longer ships this item; sync removes it (backed up like any other item). */
+    retire?: boolean;
 }
 
 interface ApplyAvailableUpdateOptions {
@@ -64,19 +77,22 @@ interface ApplyAvailableUpdateOptions {
 
 function syncDeferredLiveVersionPayload(bundleRoot: string, version: string): void {
     const liveVersionPath = path.join(bundleRoot, 'live', 'version.json');
-    if (!pathExists(liveVersionPath)) {
+    if (bindContainedDestination(bundleRoot, liveVersionPath).missingAt) {
         return;
     }
 
+    let parsed: Record<string, unknown>;
     try {
-        const parsed = toObjectRecord(JSON.parse(readTextFile(liveVersionPath))) || {};
-        parsed.Version = version;
-        parsed.UpdatedAt = new Date().toISOString();
-        fs.writeFileSync(liveVersionPath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
-    } catch (_error) {
+        parsed = toObjectRecord(JSON.parse(readTextFile(liveVersionPath))) || {};
+    } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
         // Keep update success path stable when historical live/version.json is malformed.
         // Verification will still surface the malformed payload if it remains unreadable.
+        return;
     }
+    parsed.Version = version;
+    parsed.UpdatedAt = new Date().toISOString();
+    writeContainedFile(bundleRoot, liveVersionPath, JSON.stringify(parsed, null, 2) + '\n');
 }
 
 function listRelativeFiles(directoryPath: string): string[] {
@@ -260,14 +276,13 @@ function writeSyncRollbackEvidence(
     evidence: Record<string, unknown>
 ): void {
     try {
-        fs.mkdirSync(syncBackupRoot, { recursive: true });
-        fs.writeFileSync(
+        writeContainedFile(
+            path.parse(path.resolve(syncBackupRoot)).root,
             path.join(syncBackupRoot, SYNC_ROLLBACK_EVIDENCE_FILE_NAME),
             JSON.stringify({
                 writtenAt: new Date().toISOString(),
                 ...evidence
-            }, null, 2) + '\n',
-            'utf8'
+            }, null, 2) + '\n'
         );
     } catch (_error) {
         // The sync backup metadata is the primary recovery evidence.
@@ -282,19 +297,19 @@ function removeUpdateSentinelAfterVerifiedRollback(deployedBundleRoot: string): 
     }
 }
 
-function syncDeferredVersionFile(versionSourcePath: string, versionDestPath: string): void {
+function syncDeferredVersionFile(
+    versionSourcePath: string, versionDestPath: string, targetRoot: string
+): void {
+    bindContainedDestination(targetRoot, versionDestPath);
     const previousVersionContent = fs.existsSync(versionDestPath)
         ? fs.readFileSync(versionDestPath)
         : null;
     try {
-        removePathRecursive(versionDestPath);
-        fs.mkdirSync(path.dirname(versionDestPath), { recursive: true });
-        fs.copyFileSync(versionSourcePath, versionDestPath);
+        copyContainedFile(targetRoot, versionSourcePath, versionDestPath);
     } catch (versionSyncError) {
         if (previousVersionContent !== null) {
             try {
-                fs.mkdirSync(path.dirname(versionDestPath), { recursive: true });
-                fs.writeFileSync(versionDestPath, previousVersionContent);
+                writeContainedFile(targetRoot, versionDestPath, previousVersionContent);
             } catch (_restoreErr) {
                 // Best-effort restore; the outer apply catch handles rollback.
             }
@@ -304,7 +319,58 @@ function syncDeferredVersionFile(versionSourcePath: string, versionDestPath: str
 }
 
 function collectExistingSourceSyncItems(sourceRoot: string): string[] {
-    return BUNDLE_SYNC_ITEMS.filter((item) => fs.existsSync(path.join(sourceRoot, item)));
+    return BUNDLE_SYNC_ITEMS.filter((item) => {
+        try {
+            fs.lstatSync(path.join(sourceRoot, item));
+            return true;
+        } catch (error: unknown) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+            throw error;
+        }
+    });
+}
+
+// Retired assets may still ship in the npm package root, but they are never part of a deployed bundle.
+function collectRetiredSyncItems(deployedBundleRoot: string): string[] {
+    return RETIRED_PUBLIC_BUNDLE_ASSETS.filter((item) => pathExists(path.join(deployedBundleRoot, item)));
+}
+
+function planRetiredBundleSyncItems(deployedBundleRoot: string, retiredItems: string[]): PlannedBundleSyncItem[] {
+    return retiredItems.map((item) => ({
+        item,
+        sourcePath: '',
+        destinationPath: path.join(deployedBundleRoot, item),
+        sourceIsDirectory: false,
+        isNodeRuntimeDir: false,
+        retire: true
+    }));
+}
+
+function preflightBundleSyncPlan(
+    targetRoot: string, deployedBundleRoot: string, sourceRoot: string,
+    syncBackupRoot: string, plannedSyncItems: PlannedBundleSyncItem[], rollbackSyncItems: string[]
+): void {
+    bindContainedDestination(targetRoot, syncBackupRoot);
+    bindContainedDestination(targetRoot, getSyncBackupMetadataPath(syncBackupRoot));
+    bindContainedDestination(deployedBundleRoot, getUpdateSentinelPath(deployedBundleRoot));
+    bindContainedDestination(deployedBundleRoot, path.join(deployedBundleRoot, 'live', 'version.json'));
+    const versionSourcePath = path.join(sourceRoot, DEFERRED_VERSION_ITEM);
+    bindContainedDestination(sourceRoot, versionSourcePath);
+    if (fs.existsSync(versionSourcePath)) assertCopySourceTree(versionSourcePath);
+
+    for (const plan of plannedSyncItems) {
+        if (!plan.retire) assertCopySourceTree(plan.sourcePath);
+        bindContainedDestination(targetRoot, plan.destinationPath);
+        if (fs.existsSync(plan.destinationPath)) assertCopySourceTree(plan.destinationPath);
+    }
+    for (const item of rollbackSyncItems) {
+        const destinationPath = path.join(deployedBundleRoot, item);
+        const backupPath = path.join(syncBackupRoot, item);
+        bindContainedDestination(targetRoot, destinationPath);
+        bindContainedDestination(targetRoot, backupPath);
+        if (fs.existsSync(destinationPath)) assertCopySourceTree(destinationPath);
+        if (fs.existsSync(backupPath)) assertCopySourceTree(backupPath);
+    }
 }
 
 function collectRollbackSyncItems(sourceSyncItems: string[], deployedBundleRoot: string): string[] {
@@ -408,25 +474,30 @@ function writeUpdateSentinelPhase(
     );
 }
 
-function syncPlannedBundleItem(plan: PlannedBundleSyncItem, runningScriptPath: string | null): void {
+function syncPlannedBundleItem(
+    plan: PlannedBundleSyncItem, runningScriptPath: string | null, targetRoot: string
+): void {
+    if (plan.retire) {
+        removeContainedPath(targetRoot, plan.destinationPath, true);
+        return;
+    }
+    assertCopySourceTree(plan.sourcePath);
     if (plan.sourceIsDirectory) {
         if (plan.isNodeRuntimeDir) {
             if (!fs.existsSync(plan.destinationPath) || !fs.lstatSync(plan.destinationPath).isDirectory()) {
-                removePathRecursive(plan.destinationPath);
-                fs.mkdirSync(plan.destinationPath, { recursive: true });
+                removeContainedPath(targetRoot, plan.destinationPath, true);
+                ensureContainedDirectory(targetRoot, plan.destinationPath);
             }
             const skipPaths = runningScriptPath ? [path.resolve(runningScriptPath)] : [];
             copyDirectoryContentMerge(plan.sourcePath, plan.destinationPath, skipPaths);
         } else {
-            removePathRecursive(plan.destinationPath);
-            copyPathRecursive(plan.sourcePath, plan.destinationPath);
+            removeContainedPath(targetRoot, plan.destinationPath, true);
+            copyPathRecursive(plan.sourcePath, plan.destinationPath, targetRoot);
         }
         return;
     }
 
-    removePathRecursive(plan.destinationPath);
-    fs.mkdirSync(path.dirname(plan.destinationPath), { recursive: true });
-    fs.copyFileSync(plan.sourcePath, plan.destinationPath);
+    copyContainedFile(targetRoot, plan.sourcePath, plan.destinationPath);
 }
 
 function detectSyncSurfaceDrift(sourceRoot: string, deployedBundleRoot: string): string[] {
@@ -437,6 +508,7 @@ function detectSyncSurfaceDrift(sourceRoot: string, deployedBundleRoot: string):
             driftedItems.push(item);
         }
     }
+    driftedItems.push(...collectRetiredSyncItems(deployedBundleRoot));
 
     return driftedItems;
 }
@@ -541,7 +613,9 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
         syncBackupRoot
     } = options;
 
+    traceUpdateProgress('apply:wait-for-lock');
     await withLifecycleOperationLockAsync(normalizedTarget, 'update', async () => {
+        traceUpdateProgress('apply:plan');
         const currentVersion = readCurrentBundleVersionOrThrow(deployedBundleRoot);
         const latestVersion = readLatestSourceVersionOrThrow(source.sourceRoot, effectiveDiagnosticSource, effectiveDiagnosticTool);
         result.latestVersion = latestVersion;
@@ -565,30 +639,39 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
         }
 
         const sourceSyncItems = collectExistingSourceSyncItems(source.sourceRoot);
-        const plannedSyncItems = planBundleSyncItems(source.sourceRoot, deployedBundleRoot, sourceSyncItems);
+        const retiredSyncItems = collectRetiredSyncItems(deployedBundleRoot);
+        const plannedSyncItems = [
+            ...planBundleSyncItems(source.sourceRoot, deployedBundleRoot, sourceSyncItems),
+            ...planRetiredBundleSyncItems(deployedBundleRoot, retiredSyncItems)
+        ];
         const plannedSyncItemNames = plannedSyncItems.map((plan) => plan.item);
-        const rollbackSyncItemNames = collectRollbackSyncItems(sourceSyncItems, deployedBundleRoot);
+        const rollbackSyncItemNames = collectRollbackSyncItems([...sourceSyncItems, ...retiredSyncItems], deployedBundleRoot);
         const syncPreexistingMap = Object.fromEntries(
             rollbackSyncItemNames.map((item) => [item, fs.existsSync(path.join(deployedBundleRoot, item))])
         ) as Record<string, boolean>;
+        if (!dryRun) {
+            preflightBundleSyncPlan(normalizedTarget, deployedBundleRoot, source.sourceRoot,
+                syncBackupRoot, plannedSyncItems, rollbackSyncItemNames);
+        }
         let syncPreparationCompleted = false;
         let destructiveSyncStarted = false;
 
         try {
-            result.syncItemsDetected += sourceSyncItems.length;
+            result.syncItemsDetected += sourceSyncItems.length + retiredSyncItems.length;
 
             if (dryRun) {
-                result.syncedItems.push(...sourceSyncItems);
+                result.syncedItems.push(...sourceSyncItems, ...retiredSyncItems);
                 result.checkUpdateResult = 'DRY_RUN_UPDATE_AVAILABLE';
             } else {
                 for (const item of rollbackSyncItemNames) {
                     if (!syncPreexistingMap[item]) {
                         continue;
                     }
+                    traceUpdateProgress(`apply:backup:${item}`);
                     const destinationPath = path.join(deployedBundleRoot, item);
                     const backupPath = path.join(syncBackupRoot, item);
-                    fs.mkdirSync(path.dirname(backupPath), { recursive: true });
-                    copyPathRecursive(destinationPath, backupPath);
+                    ensureContainedDirectory(normalizedTarget, path.dirname(backupPath));
+                    copyPathRecursive(destinationPath, backupPath, normalizedTarget);
                     result.syncItemsBackedUp++;
                     result.syncBackupRoot = syncBackupRoot;
                 }
@@ -629,8 +712,9 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
                 destructiveSyncStarted = plannedSyncItems.length > 0;
                 for (let index = 0; index < plannedSyncItems.length; index++) {
                     const plan = plannedSyncItems[index];
+                    traceUpdateProgress(`apply:sync:${plan.item}`);
                     testHooks?.beforeSyncItemFaultInjector?.(plan.item, index);
-                    syncPlannedBundleItem(plan, runningScriptPath);
+                    syncPlannedBundleItem(plan, runningScriptPath, normalizedTarget);
                     result.syncItemsUpdated++;
                     result.syncedItems.push(plan.item);
                     testHooks?.syncItemFaultInjector?.(plan.item, index);
@@ -643,6 +727,7 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
                 );
 
                 if (updateRunner) {
+                    traceUpdateProgress('apply:lifecycle');
                     updateRunner({
                         targetRoot: normalizedTarget,
                         initAnswersPath,
@@ -670,6 +755,7 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
                     updateSentinelMetadata,
                     'version_deferred'
                 );
+                traceUpdateProgress('apply:deferred-version');
 
                 // Sync deferred VERSION only after lifecycle has completed successfully.
                 // This ensures the workspace version does not advance until the full
@@ -678,7 +764,7 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
                 if (fs.existsSync(versionSourcePath)) {
                     const versionDestPath = path.join(deployedBundleRoot, DEFERRED_VERSION_ITEM);
                     destructiveSyncStarted = true;
-                    syncDeferredVersionFile(versionSourcePath, versionDestPath);
+                    syncDeferredVersionFile(versionSourcePath, versionDestPath, normalizedTarget);
                     result.syncItemsUpdated++;
                     result.syncedItems.push(DEFERRED_VERSION_ITEM);
                     syncDeferredLiveVersionPayload(deployedBundleRoot, readTextFile(versionDestPath).trim());
@@ -693,6 +779,7 @@ async function applyAvailableUpdateUnjournaled(options: ApplyAvailableUpdateOpti
                 removeUpdateSentinel(deployedBundleRoot);
 
                 result.updateApplied = true;
+                traceUpdateProgress('apply:complete');
                 result.checkUpdateResult = 'UPDATED';
                 if (Object.keys(syncPreexistingMap).length > 0 && result.syncRollbackStatus === 'NOT_NEEDED') {
                     result.syncRollbackStatus = 'NOT_TRIGGERED';
@@ -742,9 +829,17 @@ export async function applyAvailableUpdate(options: ApplyAvailableUpdateOptions)
     if (options.dryRun) {
         return applyAvailableUpdateUnjournaled(options);
     }
-    return withLifecycleRuntimeMutationGenerationAsync(
+    await withLifecycleRuntimeMutationGenerationAsync(
         options.deployedBundleRoot,
         'lifecycle-bundle-update-apply',
         () => applyAvailableUpdateUnjournaled(options)
     );
+    if (options.result.updateApplied) {
+        const cacheResult = pruneNodeCompileCache({ ignoreThrottle: true, budgetMs: NODE_COMPILE_CACHE_UPDATE_BUDGET_MS });
+        if (cacheResult.warning_errors.length > 0) {
+            try {
+                console.warn(`Compile cache maintenance: ${cacheResult.warning_errors.join('; ')}`);
+            } catch { /* Advisory reporting must not change the update outcome. */ }
+        }
+    }
 }

@@ -55,9 +55,8 @@ Materialized (regenerated on every init, reinit, and update) inside `garda-agent
 - live/config/update-messages.json
 - live/config/garda.config.json
 - live/docs/agent-rules/** (template-materialized rules; `15-project-memory.md` is regenerated from `docs/project-memory/` sources)
-- live/docs/changes/**
+- live/docs/changes/** (project-owned; seeded once, never overwritten by init or update)
 - live/docs/reviews/**
-- live/docs/tasks/**
 - live/skills/**
 - live/source-inventory.md
 - live/init-report.md
@@ -111,16 +110,16 @@ Kept inside bundle:
 - docs/configuration.md
 - docs/control-plane-isolation.md
 - docs/database/sqlite-persistence.md
-- docs/database/sqlite-query-adoption-evidence.md
 - docs/findings-contracts.md
-- docs/node-platform-foundation.md
 - docs/node-runtime-contract.md
 - docs/operator-consistency-runbook.md
 - docs/orchestrator-work-and-isolation.md
+- docs/provider-client-evidence.md
 - docs/providers.md
-- docs/release-readiness.md
+- docs/run-methods.md
 - docs/sbom.md
 - docs/secret-scanning.md
+- docs/task-plan-workflow.md
 - docs/threat-model.md
 - docs/work-example.md
 - AGENT_INIT_PROMPT.md

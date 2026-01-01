@@ -117,8 +117,8 @@ const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?
 const AUTHORIZATION_PATTERN = /\b(Authorization\s*[:=]\s*)(Bearer|Basic)\s+([^\s"',;]+)/gi;
 const URL_PASSWORD_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi;
 const TOKEN_LITERAL_PATTERN = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,})\b/g;
-const JSON_DOUBLE_QUOTED_FIELD_PATTERN = /("((?:[^"\\]|\\.)*)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/g;
-const JSON_SINGLE_QUOTED_FIELD_PATTERN = /('((?:[^'\\]|\\.)*)'\s*:\s*')([^'\\]*(?:\\.[^'\\]*)*)(')/g;
+const JSON_DOUBLE_QUOTED_FIELD_PATTERN = /("([^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/g;
+const JSON_SINGLE_QUOTED_FIELD_PATTERN = /('([^'\\]*(?:\\.[^'\\]*)*)'\s*:\s*')([^'\\]*(?:\\.[^'\\]*)*)(')/g;
 const ASSIGNMENT_QUOTED_FIELD_PATTERN = /\b([A-Z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|API[_-]?KEY|PRIVATE[_-]?KEY|AUTHORIZATION|AUTH)[A-Z0-9_.-]*)(\s*[:=]\s*)(["'])([\s\S]*?)(\3)/gi;
 const ASSIGNMENT_UNQUOTED_FIELD_PATTERN = /\b([A-Z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|CREDENTIAL|API[_-]?KEY|PRIVATE[_-]?KEY|AUTHORIZATION|AUTH)[A-Z0-9_.-]*)(\s*[:=]\s*)([^\s"',;]+)/gi;
 const CANONICAL_REDACTED_UNQUOTED_VALUE_PATTERN = /^<redacted>(?:\\r\\n|\\r|\\n)?$/u;
@@ -220,27 +220,33 @@ function isSourceLocationAssignment(key: string, separator: string, value: strin
  * Redact secret-looking values from free-form text while preserving enough
  * surrounding syntax for diagnostics to remain useful.
  */
-export function redactSecretText(text: string): string {
+export function redactSecretText(text: string, options: { preserveLineCount?: boolean } = {}): string {
     if (!text || typeof text !== 'string') {
         return text;
     }
+    // Line-aligned evidence must keep one output line per input line, even when a redacted value spans lines.
+    const keepLineBreaks = (match: string, replacement: string): string => {
+        if (!options.preserveLineCount) return replacement;
+        const missing = (match.match(/\n/g)?.length ?? 0) - (replacement.match(/\n/g)?.length ?? 0);
+        return missing > 0 ? replacement + '\n'.repeat(missing) : replacement;
+    };
 
     return text
-        .replace(PRIVATE_KEY_BLOCK_PATTERN, '<redacted-private-key>')
+        .replace(PRIVATE_KEY_BLOCK_PATTERN, (match) => keepLineBreaks(match, '<redacted-private-key>'))
         .replace(AUTHORIZATION_PATTERN, '$1$2 <redacted>')
         .replace(URL_PASSWORD_PATTERN, '$1<redacted>$3')
         .replace(TOKEN_LITERAL_PATTERN, '<redacted-token>')
         .replace(JSON_DOUBLE_QUOTED_FIELD_PATTERN, (match, prefix: string, key: string, _value: string, suffix: string) => {
-            return isSensitiveKey(key) ? `${prefix}<redacted>${suffix}` : match;
+            return isSensitiveKey(key) ? keepLineBreaks(match, `${prefix}<redacted>${suffix}`) : match;
         })
         .replace(JSON_SINGLE_QUOTED_FIELD_PATTERN, (match, prefix: string, key: string, _value: string, suffix: string) => {
-            return isSensitiveKey(key) ? `${prefix}<redacted>${suffix}` : match;
+            return isSensitiveKey(key) ? keepLineBreaks(match, `${prefix}<redacted>${suffix}`) : match;
         })
         .replace(ASSIGNMENT_QUOTED_FIELD_PATTERN, (match, key: string, separator: string, quote: string, value: string, suffix: string) => {
             if (splitKeyParts(key).includes('authorization') && /^(Bearer|Basic)$/i.test(value)) {
                 return match;
             }
-            return isSensitiveKey(key) ? `${key}${separator}${quote}<redacted>${suffix}` : match;
+            return isSensitiveKey(key) ? keepLineBreaks(match, `${key}${separator}${quote}<redacted>${suffix}`) : match;
         })
         .replace(ASSIGNMENT_UNQUOTED_FIELD_PATTERN, (match, key: string, separator: string, value: string) => {
             if (CANONICAL_REDACTED_UNQUOTED_VALUE_PATTERN.test(value)) {
@@ -282,7 +288,16 @@ export function redactSensitiveData(value: unknown, keyHint?: string): unknown {
                     ? [...lines]
                     : lines.map(() => '<redacted>');
             }
-            return splitRedactedTextLines(redactSecretText(value.join('\n')));
+            const joinedRedacted = redactSecretText(value.join('\n'));
+            if (value.some((entry) => /[\r\n]/u.test(entry))) {
+                // Elements are multiline values, not output lines: redact them in place unless a
+                // secret spans elements, which only the joined redaction can mask.
+                const inPlace = (value as string[]).map((entry) => redactSecretText(entry));
+                if (inPlace.join('\n') === joinedRedacted) {
+                    return inPlace;
+                }
+            }
+            return splitRedactedTextLines(joinedRedacted);
         }
         return value.map((entry) => redactSensitiveData(entry));
     }
@@ -297,8 +312,8 @@ export function redactSensitiveData(value: unknown, keyHint?: string): unknown {
     return result;
 }
 
-export function serializeRedactedJson(value: unknown): string {
-    return `${JSON.stringify(redactSensitiveData(value), null, 2)}\n`;
+export function serializeRedactedJson(value: unknown, indent = 2): string {
+    return `${JSON.stringify(redactSensitiveData(value), null, indent)}\n`;
 }
 
 export function sha256RedactedJsonPayload(value: unknown): string {
@@ -343,9 +358,9 @@ export function redactDiagnosticText(text: string, repoRoot?: string): string {
     if (homedir) {
         const forwardSlash = homedir.replace(/\\/g, '/');
         const backSlash = homedir.replace(/\//g, '\\');
-        result = replaceAll(result, forwardSlash, '<home>');
+        result = replaceAllAtPathBoundary(result, forwardSlash, '<home>');
         if (backSlash !== forwardSlash) {
-            result = replaceAll(result, backSlash, '<home>');
+            result = replaceAllAtPathBoundary(result, backSlash, '<home>');
         }
     }
 
@@ -404,6 +419,16 @@ function replaceAll(source: string, search: string, replacement: string): string
     // Case-insensitive replacement for path segments that may differ in casing.
     const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return source.replace(new RegExp(escaped, 'gi'), replacement);
+}
+
+// Like replaceAll, but skips matches that continue a path segment (`/home/dev` must not
+// rewrite `/home/dev2/...`).
+function replaceAllAtPathBoundary(source: string, search: string, replacement: string): string {
+    if (!search) {
+        return source;
+    }
+    const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return source.replace(new RegExp(`${escaped}(?![\\p{L}\\p{N}_-])`, 'giu'), () => replacement);
 }
 
 // For testing: reset cached values (not exported at module level).

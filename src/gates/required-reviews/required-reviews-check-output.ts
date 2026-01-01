@@ -1,5 +1,7 @@
 // Extracted from required-reviews-check.ts; keep behavior changes in the facade tests.
 import * as path from 'node:path';
+import { isMatchingVerifiedTaskTimeline } from '../../gate-runtime/timeline/task-timeline-integrity-match';
+import { getValidationTerminalViolations } from '../review/validation-terminal';
 import { getReviewArtifactFindingsEvidence } from '../completion';
 import { normalizePath } from '../shared/helpers';
 import { getNoOpEvidence } from '../task-mode/no-op';
@@ -21,6 +23,8 @@ import {
     type ReviewArtifactEntry
 } from './required-reviews-check-evidence';
 import { validateReviewArtifactGateEligibility } from './required-reviews-check-trust';
+import { findLostReviewGateEvidence } from '../review/review-artifact-recovery';
+import { restoreProvenLaneReviewerInputs } from '../review/review-prompt-artifact';
 
 export const REVIEW_AUTHORSHIP_ATTESTATION_PROMPT = [
     'Answer true only if this review output and receipt came from a real delegated subagent.',
@@ -281,9 +285,18 @@ export function checkRequiredReviews(options: CheckRequiredReviewsOptions) {
                     ...event,
                     sequence: event.integrity?.task_sequence ?? event.sequence
                 }));
+                const evidenceOnlyRestart = dependencyOrderTimeline.some(event =>
+                    event.event_type === 'REVIEW_CYCLE_RESTARTED'
+                    && event.details?.detection_source === 'review_evidence_only');
+                const verifiedTimeline = evidenceOnlyRestart && !!timelinePath && !!resolvedTaskId
+                    && isMatchingVerifiedTaskTimeline({
+                        timelinePath, taskId: resolvedTaskId, expectedEvents: timelineEvents,
+                        readEvents: () => readReviewDependencyTimelineEvents(timelinePath)
+                    });
                 for (const violation of getReviewDependencyTimelineOrderViolations(
                     reviewDependencyGraph,
-                    dependencyOrderTimeline
+                    dependencyOrderTimeline,
+                    { verifiedTimeline }
                 )) {
                     if (violation.code === 'missing_upstream_record') {
                         errors.push(
@@ -347,6 +360,7 @@ export function checkRequiredReviews(options: CheckRequiredReviewsOptions) {
     }
 
     const reviewChecks: Record<string, unknown> = {};
+    const dispositionEvidence: Record<string, ReturnType<typeof validateReviewArtifactGateEligibility>['findingsDisposition']> = {};
     const treeStateFreshnessCache = options.repoRoot
         ? createReviewTreeStateFreshnessCache()
         : null;
@@ -368,7 +382,7 @@ export function checkRequiredReviews(options: CheckRequiredReviewsOptions) {
         let findingsEvidence: ReturnType<typeof getReviewArtifactFindingsEvidence> | null = null;
         const reviewArtifact = reviewArtifacts[reviewKey];
         if (reviewArtifact) {
-            const validation = validateReviewArtifactGateEligibility({
+            const validate = () => validateReviewArtifactGateEligibility({
                 resolvedTaskId,
                 reviewKey,
                 required,
@@ -387,6 +401,14 @@ export function checkRequiredReviews(options: CheckRequiredReviewsOptions) {
                 repoRoot: options.repoRoot || null,
                 treeStateFreshnessCache
             });
+            let validation = validate();
+            // The same rule as the dependency gate: a lost reviewer input of a recorded review is restored only when
+            // its recorded result proved that input intact after the run; otherwise this review alone repeats.
+            if (options.repoRoot && resolvedTaskId && findLostReviewGateEvidence(validation.violations)
+                && restoreProvenLaneReviewerInputs({ repoRoot: options.repoRoot, taskId: resolvedTaskId, reviewType: reviewKey,
+                    reviewsRoot: path.dirname(validatedPreflight.preflight_path) })) {
+                validation = validate();
+            }
             compactionAudit = validation.compactionAudit;
             receiptValid = validation.receiptValid;
             reusedExistingReview = validation.reusedExistingReview;
@@ -397,6 +419,7 @@ export function checkRequiredReviews(options: CheckRequiredReviewsOptions) {
             routingPolicySummary = validation.reviewerRoutingPolicy;
             trivialReview = validation.trivialReview;
             findingsEvidence = validation.findingsEvidence;
+            dispositionEvidence[reviewKey] = validation.findingsDisposition;
             errors.push(...validation.violations);
         }
 
@@ -418,6 +441,11 @@ export function checkRequiredReviews(options: CheckRequiredReviewsOptions) {
         };
     }
 
+    if (resolvedTaskId) errors.push(...getValidationTerminalViolations({
+        repoRoot: options.repoRoot || path.resolve(validatedPreflight.preflight_path, '../../../..'),
+        taskId: resolvedTaskId, preflight: preflightPayload, preflightPath: validatedPreflight.preflight_path,
+        requiredReviews, skipReviews, artifacts: reviewArtifacts, dispositionEvidence
+    }));
     const status = errors.length > 0 ? 'FAILED' : 'PASSED';
     const outcome = errors.length > 0 ? 'FAIL' : 'PASS';
 

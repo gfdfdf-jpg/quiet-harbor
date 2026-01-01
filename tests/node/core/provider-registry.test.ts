@@ -71,6 +71,13 @@ describe('provider-registry: internal consistency', () => {
         }
     });
 
+    it('marks only the historical DeepSeek model-provider identity as requiring a concrete host', () => {
+        assert.deepStrictEqual(getProviderEntries().filter((entry) => entry.requiresHostClient).map((entry) => entry.id), ['DeepSeek']);
+        assert.strictEqual(normalizeProviderId('deepseek-reasoner'), 'DeepSeek');
+        assert.strictEqual(getProviderEntrypointMap().DeepSeek, 'AGENTS.md');
+        assert.strictEqual(getReviewerCapabilityTier('DeepSeek'), 'delegation_required');
+    });
+
     it('delegation-required providers always expose launch metadata', () => {
         for (const entry of getProviderEntries().filter((provider) => provider.reviewerCapabilityTier === 'delegation_required')) {
             assert.ok(entry.reviewerLaunchLabel?.trim(), `${entry.id} is missing reviewerLaunchLabel`);
@@ -84,10 +91,20 @@ describe('provider-registry: internal consistency', () => {
     it('Codex reviewer launch guidance names the real subagent handoff contract', () => {
         const codex = getProviderEntryById('Codex');
         assert.ok(codex);
-        assert.ok(codex.delegatedReviewerLaunchInstruction?.includes('multi_agent_v1.spawn_agent'));
-        assert.ok(codex.delegatedReviewerLaunchInstruction?.includes('fork_context=false'));
-        assert.ok(codex.delegatedReviewerLaunchInstruction?.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
-        assert.ok(codex.delegatedReviewerLaunchInstruction?.includes('not ReviewerLaunchArtifactPath control metadata'));
+        const instruction = codex.delegatedReviewerLaunchInstruction;
+        assert.ok(instruction);
+        assert.match(instruction, /current Codex client's declared subagent tool and schema/);
+        assert.match(instruction, /when collaboration\.spawn_agent is exposed/);
+        assert.ok(instruction.includes('fork_turns="none"'));
+        assert.ok(instruction.includes('fork_context=false only if exposed'));
+        assert.doesNotMatch(instruction, /multi_agent_v1\.spawn_agent/);
+        assert.ok(instruction.includes('never infer launch capability from the provider label'));
+        assert.ok(instruction.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
+        assert.ok(instruction.includes('not ReviewerLaunchArtifactPath control metadata'));
+        assert.ok(instruction.includes('if no fresh isolated launch is available, stop'));
+        assert.strictEqual(codex.id, 'Codex');
+        assert.strictEqual(codex.entrypointFile, 'AGENTS.md');
+        assert.strictEqual(codex.reviewerCapabilityTier, 'delegation_required');
     });
 
     it('registry entries are deeply frozen and immutable', () => {

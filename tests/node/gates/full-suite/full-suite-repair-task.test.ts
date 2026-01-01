@@ -1,3 +1,6 @@
+import { readTaskQueueStatusToken } from '../../../../src/core/task-queue/task-queue-status';
+import { resolveActiveTaskIds } from '../../../../src/core/active-task-state';
+import { parseCanonicalActiveTaskQueue, parseTaskMdTableRow, replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
 import { afterEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import * as childProcess from 'node:child_process';
@@ -13,6 +16,13 @@ import {
 import {
     restoreFullSuiteRepairWip
 } from '../../../../src/gates/full-suite/full-suite-repair-task';
+import { hasFullSuiteRepairRestoreClearedEvidence, readSplitRequiredLatchEvidence } from '../../../../src/gates/next-step/next-step-split-required-latch';
+import { inspectTaskEventFile } from '../../../../src/gate-runtime/timeline/task-events-integrity';
+import { withTaskTimelineFileReadSnapshot } from '../../../../src/gate-runtime/timeline/task-timeline-read-snapshot';
+import { assertFullSuiteRepairParentWipPreserved } from '../../../../src/gates/parent-audit/parent-audit-full-suite-wip';
+import { readParentEvents } from '../../../../src/gates/parent-audit/parent-audit-auth';
+import { parentEventHash } from '../../../../src/gates/parent-audit/parent-audit-contract';
+import { computeTaskCriteriaBinding, hasTaskCriteriaChanged } from '../../../../src/gates/review-context/review-context-task-criteria-binding';
 import {
     acquireFilesystemLock,
     releaseFilesystemLock
@@ -145,13 +155,13 @@ function setTaskStatus(repoRoot: string, taskId: string, nextStatus: string): vo
     const content = fs.readFileSync(taskPath, 'utf8');
     let replaced = false;
     const lines = content.split('\n').map((line) => {
-        if (!line.startsWith(`| ${taskId} |`)) {
+        if (parseTaskMdTableRow(line)[0]?.trimmed !== taskId) {
             return line;
         }
-        const cells = line.split('|');
-        cells[2] = ` ${nextStatus} `;
+        const updated = replaceTaskMdTableCell(line, 1, ` ${nextStatus} `);
+        assert.ok(updated);
         replaced = true;
-        return cells.join('|');
+        return updated;
     });
     assert.equal(replaced, true, `expected TASK.md row for ${taskId}`);
     fs.writeFileSync(taskPath, lines.join('\n'), 'utf8');
@@ -220,13 +230,51 @@ function assertMaterializationControlPlaneRolledBack(repoRoot: string, originalT
 }
 
 describe('full-suite repair task materialization', () => {
+    it('materializes a single task-owned failure repair child without refs or an audit verdict', () => {
+        const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        const artifact = readJson(fullSuitePath);
+        Object.assign(artifact, { status: 'FAILED', timed_out: false });
+        delete artifact.timeout_policy;
+        writeJson(fullSuitePath, artifact);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').split('\n')
+            .filter(line => !line.startsWith(`| ${SECOND_CHILD_TASK_ID} |`))
+            .map(line => line.replace(`, \`${SECOND_CHILD_TASK_ID}\``, '')).join('\n'));
+        fs.writeFileSync(path.join(repoRoot, 'src/app.ts'), 'export const value = 2;\n');
+        const result = materializeFullSuiteRepairTask({ repoRoot, taskId: TASK_ID, preflightPath,
+            fullSuiteArtifactPath: fullSuitePath });
+        assert.equal(result.status, 'MATERIALIZED', result.violations.join('\n'));
+        assert.deepEqual(result.child_task_ids, [CHILD_TASK_ID]);
+        assert.ok(result.wip_manifest_path);
+        assert.equal(runGit(repoRoot, ['diff', 'HEAD']).trim(), '');
+    });
+
+    it('materializes blocking out-of-scope failures through the existing scoped repair handoff', () => {
+        const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        const artifact = readJson(fullSuitePath);
+        Object.assign(artifact, { status: 'FAILED', timed_out: false,
+            out_of_scope_failure_detected: true, out_of_scope_audit_verdict: 'BLOCKED',
+            out_of_scope_failure_policy: 'AUDIT_AND_BLOCK',
+            out_of_scope_failure_refs: ['com.onlinestore.architecture.ModuleBoundaryTest'] });
+        delete artifact.timeout_policy;
+        writeJson(fullSuitePath, artifact);
+        fs.writeFileSync(path.join(repoRoot, 'src/app.ts'), 'export const value = 2;\n');
+        const result = materializeFullSuiteRepairTask({ repoRoot, taskId: TASK_ID, preflightPath,
+            fullSuiteArtifactPath: fullSuitePath });
+        assert.equal(result.status, 'MATERIALIZED', result.violations.join('\n'));
+        assert.deepEqual(result.child_task_ids, [CHILD_TASK_ID, SECOND_CHILD_TASK_ID]);
+        assert.ok(result.wip_manifest_path);
+        assert.doesNotMatch(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'),
+            new RegExp(`\\| ${TASK_ID} \\| DONE \\|`));
+        assert.match(fs.readFileSync(fullSuitePath, 'utf8'), /AUDIT_AND_BLOCK/u);
+    });
     afterEach(() => {
         for (const tempRoot of tempRoots.splice(0)) {
             fs.rmSync(tempRoot, { recursive: true, force: true });
         }
     });
 
-    it('rejects a singular repair child before parent WIP is suspended', () => {
+    it('materializes one repair child, requires its completion, and restores parent WIP', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, [
@@ -240,6 +288,9 @@ describe('full-suite repair task materialization', () => {
         ].join('\n'), 'utf8');
         fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
         runGit(repoRoot, ['add', 'src/app.ts']);
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 3;\n', 'utf8');
+        const criteria = () => computeTaskCriteriaBinding({ repoRoot, taskId: TASK_ID, preflight: { task_intent: 'Repair the suite' } });
+        const beforeHandoff = criteria();
 
         const materialized = materializeFullSuiteRepairTask({
             repoRoot,
@@ -248,18 +299,43 @@ describe('full-suite repair task materialization', () => {
             fullSuiteArtifactPath: fullSuitePath
         });
 
-        assert.equal(materialized.status, 'BLOCKED');
-        assert.equal(materialized.wip_manifest_path, null);
+        assert.equal(materialized.status, 'MATERIALIZED', materialized.output_lines.join('\n'));
+        assert.ok(materialized.wip_manifest_path);
+        assert.equal(hasTaskCriteriaChanged(beforeHandoff, criteria()), false, 'A single-child WIP note is authenticated bookkeeping');
         assert.deepEqual(materialized.child_task_ids, [CHILD_TASK_ID]);
-        assert.ok(materialized.violations.some((violation) => violation.includes('requires at least two meaningful linked child tasks')));
-        assert.match(fs.readFileSync(taskPath, 'utf8'), new RegExp(`\\| ${TASK_ID} \\| IN_PROGRESS \\|`));
+        assert.deepEqual(readJson(materialized.wip_manifest_path).child_scopes, [
+            { task_id: CHILD_TASK_ID, paths: ['README.md'] }
+        ]);
+        assert.equal(runGit(repoRoot, ['diff', 'HEAD']).trim(), '');
+        const restore = () => restoreMaterializedWip({
+            repoRoot, fullSuitePath, manifestPath: materialized.wip_manifest_path!
+        });
+        assert.equal(restore().status, 'BLOCKED', 'An unfinished single child still blocks restore');
+        fs.appendFileSync(path.join(repoRoot, 'README.md'), 'Bounded timeout repair.\n');
+        runGit(repoRoot, ['add', 'README.md']);
+        runGit(repoRoot, ['commit', '-qm', 'Complete bounded repair in disposable fixture']);
+        setTaskStatus(repoRoot, CHILD_TASK_ID, 'DONE');
+        const restored = restore();
+        assert.equal(restored.status, 'RESTORED', restored.output_lines.join('\n'));
+        const eventsRoot = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events');
+        const latchEvidence = readSplitRequiredLatchEvidence({ eventsRoot, reviewsRoot: path.dirname(fullSuitePath), taskId: TASK_ID });
+        assert.equal(hasFullSuiteRepairRestoreClearedEvidence({ eventsRoot, taskId: TASK_ID, latchEvidence }), true,
+            'A single completed repair child must clear only its authenticated restored-parent latch');
+        assert.ok(resolveActiveTaskIds(repoRoot, path.join(repoRoot, 'garda-agent-orchestrator'), [], {
+            includeAmbiguousRuntimeTasks: false, includeStaleRuntimeActiveTasks: false
+        }).has(TASK_ID), 'The native restore must reactivate the parent for test selection and subsequent gates');
+        assert.match(fs.readFileSync(taskPath, 'utf8'), new RegExp(`\\| ${TASK_ID} \\| .*IN_PROGRESS .*\\|`));
+        assert.equal(normalizeNewlines(fs.readFileSync(path.join(repoRoot, 'src/app.ts'), 'utf8')), 'export const value = 3;\n');
         assert.match(runGit(repoRoot, ['diff', '--cached', '--', 'src/app.ts']), /\+export const value = 2;/);
+        assert.match(runGit(repoRoot, ['diff', '--', 'src/app.ts']), /\+export const value = 3;/);
+        assert.match(fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8'), /Bounded timeout repair/);
     });
 
-    it('rejects a repair proposal from a full-suite artifact that did not time out', () => {
+    it('rejects a repair proposal from successful validation', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
         const fullSuiteArtifact = readJson(fullSuitePath);
         fullSuiteArtifact.timed_out = false;
+        fullSuiteArtifact.status = 'PASSED';
         writeJson(fullSuitePath, fullSuiteArtifact);
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
@@ -274,7 +350,7 @@ describe('full-suite repair task materialization', () => {
 
         assert.equal(materialized.status, 'BLOCKED');
         assert.equal(materialized.wip_manifest_path, null);
-        assert.match(materialized.violations.join('\n'), /timed_out=true/);
+        assert.match(materialized.violations.join('\n'), /failed non-timeout run.*exhausted blocking timeout/);
         assert.match(fs.readFileSync(taskPath, 'utf8'), new RegExp(`\\| ${TASK_ID} \\| IN_PROGRESS \\|`));
         assert.match(runGit(repoRoot, ['diff', '--cached', '--', 'src/app.ts']), /\+export const value = 2;/);
     });
@@ -308,6 +384,8 @@ describe('full-suite repair task materialization', () => {
 
     it('suspends staged, unstaged, and task-owned ignored scratch, then restores them', () => {
         const { repoRoot, preflightPath, fullSuitePath } = makeRepo();
+        const criteria = () => computeTaskCriteriaBinding({ repoRoot, taskId: TASK_ID, preflight: { task_intent: 'Repair the suite' } });
+        const beforeHandoff = criteria();
         const appPath = path.join(repoRoot, 'src', 'app.ts');
         fs.writeFileSync(appPath, 'export const value = 2;\n', 'utf8');
         runGit(repoRoot, ['add', 'src/app.ts']);
@@ -330,6 +408,16 @@ describe('full-suite repair task materialization', () => {
         assert.equal(materialized.status, 'MATERIALIZED', materialized.output_lines.join('\n'));
         assertOperatorNextActionOutput(materialized.output_lines, 'FULL_SUITE_REPAIR_TASK_MATERIALIZED');
         assert.ok(materialized.wip_manifest_path);
+        assert.equal(hasTaskCriteriaChanged(beforeHandoff, criteria()), false, 'the authenticated WIP note is bookkeeping');
+        const materializationBefore = fs.readFileSync(materialized.artifact_path, 'utf8');
+        try {
+            const altered = JSON.parse(materializationBefore) as Record<string, unknown>;
+            altered.wip_manifest_sha256 = '0'.repeat(64);
+            writeJson(materialized.artifact_path, altered);
+            assert.equal(hasTaskCriteriaChanged(beforeHandoff, criteria()), true, 'a changed handoff artifact fails closed');
+        } finally {
+            fs.writeFileSync(materialized.artifact_path, materializationBefore);
+        }
         assert.equal(normalizeNewlines(fs.readFileSync(appPath, 'utf8')), 'export const value = 1;\n');
         assert.equal(runGit(repoRoot, ['diff', '--name-only']).trim(), '');
         assert.equal(runGit(repoRoot, ['diff', '--name-only', '--cached']).trim(), '');
@@ -343,9 +431,19 @@ describe('full-suite repair task materialization', () => {
         ]);
         const untrackedPaths = (manifest.untracked_files as Array<Record<string, unknown>>).map((entry) => entry.path);
         assert.deepEqual(untrackedPaths, ['garda-agent-orchestrator/runtime/tmp/T-FULL-SUITE-REPAIR-scratch.log']);
-        assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes(`| ${CHILD_TASK_ID} | TODO |`));
+        const queue = parseCanonicalActiveTaskQueue(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'));
+        assert.equal(readTaskQueueStatusToken(queue.rows.find(row => row.taskId === CHILD_TASK_ID)?.status ?? null), 'TODO');
         assert.match(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'), new RegExp(`\\| ${TASK_ID} \\| .*SPLIT_REQUIRED .*\\|`));
         markRepairChildDone(repoRoot);
+        const eventsRoot = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events');
+        const latchEvidence = readSplitRequiredLatchEvidence({ eventsRoot, reviewsRoot: path.dirname(fullSuitePath), taskId: TASK_ID });
+        const clearance = { eventsRoot, taskId: TASK_ID, latchEvidence };
+        assert.equal(hasFullSuiteRepairRestoreClearedEvidence(clearance), false, 'Completed children alone cannot clear the latch');
+        const parentEvents = readParentEvents(repoRoot, TASK_ID);
+        const archiveContract = { task_id: TASK_ID, child_task_ids: CHILD_TASK_IDS,
+            decomposition_sha256: parentEventHash(parentEvents.find(event => event.event_type === 'SPLIT_REQUIRED_LATCHED')) };
+        assert.throws(() => assertFullSuiteRepairParentWipPreserved(repoRoot, archiveContract, parentEvents),
+            /no authenticated successful restore/u, 'Archive existence alone cannot certify restored parent WIP');
 
         const restored = restoreMaterializedWip({
             repoRoot,
@@ -355,6 +453,35 @@ describe('full-suite repair task materialization', () => {
 
         assert.equal(restored.status, 'RESTORED', restored.output_lines.join('\n'));
         assertOperatorNextActionOutput(restored.output_lines, 'FULL_SUITE_REPAIR_WIP_RESTORED');
+        assert.equal(hasFullSuiteRepairRestoreClearedEvidence(clearance), true,
+            'The native, bound WIP restore must resume its parent instead of reactivating its permanent latch');
+        assert.equal(assertFullSuiteRepairParentWipPreserved(repoRoot, archiveContract, readParentEvents(repoRoot, TASK_ID)), true);
+        const restoredManifest = JSON.parse(fs.readFileSync(materialized.wip_manifest_path!, 'utf8')) as {
+            patches: { unstaged: { path: string } }
+        };
+        const patchPath = path.resolve(repoRoot, restoredManifest.patches.unstaged.path);
+        const originalPatch = fs.readFileSync(patchPath);
+        try {
+            fs.appendFileSync(patchPath, 'archive corruption');
+            assert.throws(() => assertFullSuiteRepairParentWipPreserved(repoRoot, archiveContract, readParentEvents(repoRoot, TASK_ID)),
+                /byte count mismatch|sha256 mismatch/u, 'A restored event cannot excuse a changed WIP archive');
+        } finally { fs.writeFileSync(patchPath, originalPatch); }
+        assert.throws(() => assertFullSuiteRepairParentWipPreserved(repoRoot,
+            { ...archiveContract, child_task_ids: [CHILD_TASK_ID, TASK_ID + '-WRONG'] }, readParentEvents(repoRoot, TASK_ID)),
+        /bindings changed/u, 'The restored archive belongs to its exact native repair child set');
+        assert.equal(hasFullSuiteRepairRestoreClearedEvidence({ ...clearance, latchEvidence: { ...latchEvidence, guard_kind: 'review_cycle' } }), false);
+        assert.equal(hasFullSuiteRepairRestoreClearedEvidence({ ...clearance, latchEvidence: { ...latchEvidence, artifact_sha256: '0'.repeat(64) } }), false);
+        const timelinePath = path.join(eventsRoot, TASK_ID + '.jsonl');
+        withTaskTimelineFileReadSnapshot(timelinePath, () => {
+            assert.match(inspectTaskEventFile(timelinePath, TASK_ID).status, /^PASS/u);
+            assert.equal(hasFullSuiteRepairRestoreClearedEvidence(clearance), true,
+                'Effect execution can reuse a verified capture created before the invocation observation');
+        });
+        const originalTimeline = fs.readFileSync(timelinePath, 'utf8');
+        try {
+            fs.writeFileSync(timelinePath, originalTimeline.replace('FULL_SUITE_REPAIR_WIP_RESTORED', 'FULL_SUITE_REPAIR_WIP_TAMPERED'));
+            assert.equal(hasFullSuiteRepairRestoreClearedEvidence(clearance), false, 'An unauthenticated or corrupt restore cannot clear the latch');
+        } finally { fs.writeFileSync(timelinePath, originalTimeline); }
         assert.equal(normalizeNewlines(fs.readFileSync(appPath, 'utf8')), 'export const value = 3;\n');
         assert.match(runGit(repoRoot, ['diff', '--cached', '--', 'src/app.ts']), /\+export const value = 2;/);
         assert.match(runGit(repoRoot, ['diff', '--', 'src/app.ts']), /[-]export const value = 2;[\s\S]*[+]export const value = 3;/);
@@ -435,19 +562,18 @@ describe('full-suite repair task materialization', () => {
         markRepairChildDone(repoRoot);
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalOpenSync = fsModule.openSync;
+        const originalMkdirSync = fsModule.mkdirSync;
         let injected = false;
-        fsModule.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+        fsModule.mkdirSync = ((filePath: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
             if (!injected
-                && path.resolve(String(filePath)) === statusLockPath
-                && flags === 'wx') {
+                && path.resolve(String(filePath)) === statusLockPath) {
                 injected = true;
                 const driftedTaskQueue = fs.readFileSync(taskPath, 'utf8')
                     .replace(`, \`${SECOND_CHILD_TASK_ID}\``, '');
                 fs.writeFileSync(taskPath, driftedTaskQueue, 'utf8');
             }
-            return originalOpenSync(filePath, flags, mode);
-        }) as typeof fsModule.openSync;
+            return Reflect.apply(originalMkdirSync, fsModule, [filePath, options]);
+        }) as typeof fsModule.mkdirSync;
         let restored: ReturnType<typeof restoreMaterializedWip> | null = null;
         try {
             restored = restoreMaterializedWip({
@@ -456,7 +582,7 @@ describe('full-suite repair task materialization', () => {
                 manifestPath: materialized.wip_manifest_path || ''
             });
         } finally {
-            fsModule.openSync = originalOpenSync;
+            fsModule.mkdirSync = originalMkdirSync;
         }
 
         assert.equal(injected, true);
@@ -487,19 +613,18 @@ describe('full-suite repair task materialization', () => {
         markRepairChildDone(repoRoot);
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalOpenSync = fsModule.openSync;
+        const originalMkdirSync = fsModule.mkdirSync;
         let injected = false;
-        fsModule.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+        fsModule.mkdirSync = ((filePath: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
             if (!injected
-                && path.resolve(String(filePath)) === statusLockPath
-                && flags === 'wx') {
+                && path.resolve(String(filePath)) === statusLockPath) {
                 injected = true;
                 const artifact = readJson(materialized.artifact_path);
                 artifact.status = 'BLOCKED';
                 fs.writeFileSync(materialized.artifact_path, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
             }
-            return originalOpenSync(filePath, flags, mode);
-        }) as typeof fsModule.openSync;
+            return Reflect.apply(originalMkdirSync, fsModule, [filePath, options]);
+        }) as typeof fsModule.mkdirSync;
         let restored: ReturnType<typeof restoreMaterializedWip> | null = null;
         try {
             restored = restoreMaterializedWip({
@@ -508,7 +633,7 @@ describe('full-suite repair task materialization', () => {
                 manifestPath: materialized.wip_manifest_path || ''
             });
         } finally {
-            fsModule.openSync = originalOpenSync;
+            fsModule.mkdirSync = originalMkdirSync;
         }
 
         assert.equal(injected, true);
@@ -1169,27 +1294,24 @@ describe('full-suite repair task materialization', () => {
         runGit(repoRoot, ['add', 'src/app.ts']);
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         let injected = false;
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-            const content = typeof data === 'string'
-                ? data
-                : Buffer.isBuffer(data)
-                    ? data.toString('utf8')
-                    : '';
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            const content = path.resolve(String(newPath)) === taskPath
+                ? fs.readFileSync(oldPath, 'utf8')
+                : '';
             if (!injected
-                && typeof filePath !== 'number'
-                && path.resolve(String(filePath)) === taskPath
+                && path.resolve(String(newPath)) === taskPath
                 && content.includes(`| ${TASK_ID} | 🟫 SPLIT_REQUIRED |`)) {
                 injected = true;
-                return originalWriteFileSync(
-                    filePath,
+                fs.writeFileSync(
+                    oldPath,
                     content.replace(`, \`${SECOND_CHILD_TASK_ID}\``, ''),
-                    options
+                    'utf8'
                 );
             }
-            return originalWriteFileSync(filePath, data, options);
-        }) as typeof fsModule.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
         let materialized: ReturnType<typeof materializeFullSuiteRepairTask> | null = null;
         try {
             materialized = materializeFullSuiteRepairTask({
@@ -1199,7 +1321,7 @@ describe('full-suite repair task materialization', () => {
                 fullSuiteArtifactPath: fullSuitePath
             });
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(injected, true);
@@ -1229,17 +1351,16 @@ describe('full-suite repair task materialization', () => {
         );
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         let injected = false;
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
             if (!injected
-                && typeof filePath !== 'number'
-                && path.resolve(String(filePath)) === splitArtifactPath) {
+                && path.resolve(String(newPath)) === splitArtifactPath) {
                 injected = true;
                 throw new Error('injected split artifact creation failure');
             }
-            return originalWriteFileSync(filePath, data, options);
-        }) as typeof fsModule.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
         let materialized: ReturnType<typeof materializeFullSuiteRepairTask> | null = null;
         try {
             materialized = materializeFullSuiteRepairTask({
@@ -1249,7 +1370,7 @@ describe('full-suite repair task materialization', () => {
                 fullSuiteArtifactPath: fullSuitePath
             });
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(injected, true);
@@ -1269,23 +1390,20 @@ describe('full-suite repair task materialization', () => {
         runGit(repoRoot, ['add', 'src/app.ts']);
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         let injected = false;
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-            const content = typeof data === 'string'
-                ? data
-                : Buffer.isBuffer(data)
-                    ? data.toString('utf8')
-                    : '';
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            const content = path.resolve(String(newPath)) === taskPath
+                ? fs.readFileSync(oldPath, 'utf8')
+                : '';
             if (!injected
-                && typeof filePath !== 'number'
-                && path.resolve(String(filePath)) === taskPath
+                && path.resolve(String(newPath)) === taskPath
                 && content.includes('SPLIT_REQUIRED')) {
                 injected = true;
                 throw new Error('injected latch status write failure');
             }
-            return originalWriteFileSync(filePath, data, options);
-        }) as typeof fsModule.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
         let materialized: ReturnType<typeof materializeFullSuiteRepairTask> | null = null;
         try {
             materialized = materializeFullSuiteRepairTask({
@@ -1295,7 +1413,7 @@ describe('full-suite repair task materialization', () => {
                 fullSuiteArtifactPath: fullSuitePath
             });
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(injected, true);
@@ -1483,17 +1601,16 @@ describe('full-suite repair task materialization', () => {
         fs.writeFileSync(repairArtifactPath, previousArtifactBytes);
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         let injected = false;
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
             if (!injected
-                && typeof filePath !== 'number'
-                && path.resolve(String(filePath)) === splitArtifactPath) {
+                && path.resolve(String(newPath)) === splitArtifactPath) {
                 injected = true;
                 throw new Error('injected split artifact failure with prior evidence');
             }
-            return originalWriteFileSync(filePath, data, options);
-        }) as typeof fsModule.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
         let materialized: ReturnType<typeof materializeFullSuiteRepairTask> | null = null;
         try {
             materialized = materializeFullSuiteRepairTask({
@@ -1503,7 +1620,7 @@ describe('full-suite repair task materialization', () => {
                 fullSuiteArtifactPath: fullSuitePath
             });
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(injected, true);
@@ -1920,14 +2037,14 @@ describe('full-suite repair task materialization', () => {
         markRepairChildDone(repoRoot);
 
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         const taskPath = path.resolve(repoRoot, 'TASK.md');
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-            if (path.resolve(String(filePath)) === taskPath) {
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            if (path.resolve(String(newPath)) === taskPath) {
                 throw new Error('injected parent status write failure');
             }
-            return originalWriteFileSync(filePath, data, options);
-        }) as typeof fsModule.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
         let restored: ReturnType<typeof restoreMaterializedWip> | null = null;
         try {
             restored = restoreMaterializedWip({
@@ -1936,7 +2053,7 @@ describe('full-suite repair task materialization', () => {
                 manifestPath: materialized.wip_manifest_path || ''
             });
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(restored?.status, 'BLOCKED');
@@ -1970,19 +2087,19 @@ describe('full-suite repair task materialization', () => {
         tempRoots.push(externalRoot);
         const externalHelperPath = path.join(externalRoot, 'helper.ts');
         const fsModule = require('node:fs') as typeof import('node:fs');
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         const taskPath = path.resolve(repoRoot, 'TASK.md');
         let hardLinkInjected = false;
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-            if (path.resolve(String(filePath)) === taskPath) {
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            if (path.resolve(String(newPath)) === taskPath) {
                 if (!hardLinkInjected) {
                     fs.linkSync(helperPath, externalHelperPath);
                     hardLinkInjected = true;
                 }
                 throw new Error('injected parent status write failure after hard link');
             }
-            return originalWriteFileSync(filePath, data, options);
-        }) as typeof fsModule.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
         let restored: ReturnType<typeof restoreMaterializedWip> | null = null;
         try {
             restored = restoreMaterializedWip({
@@ -1991,7 +2108,7 @@ describe('full-suite repair task materialization', () => {
                 manifestPath: materialized.wip_manifest_path || ''
             });
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(hardLinkInjected, true);
@@ -3033,7 +3150,7 @@ describe('full-suite repair task materialization', () => {
         });
 
         assert.equal(evidence.materialized, false);
-        assert.match(evidence.reason, /requires at least two unique child_task_ids/);
+        assert.match(evidence.reason, /requires one or more unique child_task_ids/);
     });
 
     it('blocks when the manifest path is replaced after materialization validation', () => {

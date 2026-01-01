@@ -46,6 +46,7 @@ import {
     writeCompilePassEvidence,
     writePreflight
 } from '../../gate-test-helpers';
+import { buildOperatorConfirmationArgs } from '../../operator-confirmation-test-helpers';
 
 const PACKAGE_JSON = { name: 'garda-agent-orchestrator', version: '1.0.0' };
 
@@ -689,6 +690,117 @@ describe('cli/commands/gates — workflow-config protected control-plane', () =>
             ]);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves safe initial choices and rejects direct post-entry task-test-selection edits', { concurrency: false }, () => {
+        const detectedChanges: string[][] = [];
+        for (const selection of [undefined, {}, { require_operator_confirmation: false }, { require_operator_confirmation: true }]) {
+            const taskId = 'T-900workflow-config-test-selection-safe';
+            const repoRoot = createTempRepo();
+            try {
+                writeIgnoredRuntimePolicy(repoRoot, { ignoreBundle: true });
+                writeBaselineAgentEntrypoint(repoRoot);
+                seedTaskQueue(repoRoot, taskId);
+                seedInitAnswers(repoRoot);
+                resetCompileGateCommandToUnconfigured(repoRoot);
+                initializeGitRepo(repoRoot);
+                const configPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+                const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+                if (selection === undefined) {
+                    delete config.task_test_selection;
+                } else {
+                    config.task_test_selection = selection;
+                }
+                const originalBytes = JSON.stringify(config, null, 2) + '\n';
+                fs.writeFileSync(configPath, originalBytes, 'utf8');
+
+                const baseline = getWorkflowConfigPreTaskBaselineState(repoRoot);
+                assert.deepEqual(baseline.changed_files, []);
+                assert.deepEqual(baseline.compatibility_baseline_files, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+                const entered = runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Start from safe task-test-selection choice' });
+                assert.equal(entered.exitCode, 0);
+                assert.equal(fs.readFileSync(configPath, 'utf8'), originalBytes);
+                const taskModeEvidence = getTaskModeEvidence(repoRoot, taskId);
+
+                config.task_test_selection = { require_operator_confirmation: selection?.require_operator_confirmation !== true };
+                fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+                detectedChanges.push(getCurrentWorkflowConfigChanges(repoRoot, taskModeEvidence.workflow_config_file_hashes).changed_files);
+            } finally {
+                fs.rmSync(repoRoot, { recursive: true, force: true });
+            }
+        }
+        assert.deepEqual(detectedChanges, Array.from({ length: 4 }, () => [
+            'garda-agent-orchestrator/live/config/workflow-config.json'
+        ]));
+    });
+
+    it('rejects malformed or unknown ignored task-test-selection authority before entry', { concurrency: false }, () => {
+        const invalidSelections = [
+            null, false, 0, 'false', [],
+            { require_operator_confirmation: null },
+            { require_operator_confirmation: 'false' },
+            { require_operator_confirmation: 0 },
+            { require_operator_confirmation: [] },
+            { require_operator_confirmation: {} },
+            { Require_operator_confirmation: false },
+            { require_operator_confirmation: false, unknown: true }
+        ];
+        const taskEvidenceStatuses: string[] = [];
+        for (const selection of invalidSelections) {
+            const taskId = 'T-900workflow-config-test-selection-unsafe';
+            const repoRoot = createTempRepo();
+            try {
+                writeIgnoredRuntimePolicy(repoRoot, { ignoreBundle: true });
+                writeBaselineAgentEntrypoint(repoRoot);
+                seedTaskQueue(repoRoot, taskId);
+                seedInitAnswers(repoRoot);
+                resetCompileGateCommandToUnconfigured(repoRoot);
+                initializeGitRepo(repoRoot);
+                const configPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+                const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+                config.task_test_selection = selection;
+                fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+
+                const baseline = getWorkflowConfigPreTaskBaselineState(repoRoot);
+                assert.deepEqual(baseline.compatibility_baseline_files, []);
+                assert.deepEqual(baseline.changed_files, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+                assert.throws(() => runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Reject malformed test-selection authority' }));
+                taskEvidenceStatuses.push(getTaskModeEvidence(repoRoot, taskId).evidence_status);
+            } finally {
+                fs.rmSync(repoRoot, { recursive: true, force: true });
+            }
+        }
+        assert.deepEqual(taskEvidenceStatuses, invalidSelections.map(() => 'EVIDENCE_FILE_MISSING'));
+    });
+
+    it('rejects unrelated weakening and case-mismatched top-level keys with a valid test-selection choice', { concurrency: false }, () => {
+        for (const mutation of [
+            (config: Record<string, unknown>) => { config.Task_test_selection = config.task_test_selection; delete config.task_test_selection; },
+            (config: Record<string, unknown>) => { (config.full_suite_validation as Record<string, unknown>).command = 'true'; },
+            (config: Record<string, unknown>) => { (config.full_suite_validation as Record<string, unknown>).timeout_blocker = false; },
+            (config: Record<string, unknown>) => { (config.scope_budget_guard as Record<string, unknown>).enabled = false; },
+            (config: Record<string, unknown>) => { config.local_commit = { enabled: true }; },
+            (config: Record<string, unknown>) => { config.task_reset = { enabled: true }; }
+        ]) {
+            const repoRoot = createTempRepo();
+            try {
+                writeIgnoredRuntimePolicy(repoRoot, { ignoreBundle: true });
+                writeBaselineAgentEntrypoint(repoRoot);
+                seedInitAnswers(repoRoot);
+                resetCompileGateCommandToUnconfigured(repoRoot);
+                initializeGitRepo(repoRoot);
+                const configPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+                const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+                config.task_test_selection = { require_operator_confirmation: true };
+                mutation(config);
+                fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+                const baseline = getWorkflowConfigPreTaskBaselineState(repoRoot);
+                assert.deepEqual(baseline.compatibility_baseline_files, []);
+                assert.deepEqual(baseline.changed_files, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+            } finally {
+                fs.rmSync(repoRoot, { recursive: true, force: true });
+            }
         }
     });
 
@@ -1740,18 +1852,18 @@ describe('cli/commands/gates — workflow-config protected control-plane', () =>
         }
     });
 
-    it('allows ordinary task preflight after audited workflow set refreshes protected manifest', { concurrency: false }, () => {
+    it('allows ordinary task preflight after audited workflow set while retaining the original baseline', { concurrency: false }, () => {
         const taskId = 'T-900workflow-config-workflow-set-refreshes-manifest';
         const repoRoot = prepareTaskRepo(taskId);
         const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+        const originalTaskMode = getTaskModeEvidence(repoRoot, taskId);
 
         try {
             const workflowResult = captureConsole(() => handleWorkflow([
                 'set',
                 '--bundle-root', bundleRoot,
                 '--full-suite-out-of-scope-failure-policy', 'audit_and_warn',
-                '--operator-confirmed', 'yes',
-                '--operator-confirmed-at-utc', new Date().toISOString()
+                ...buildOperatorConfirmationArgs()
             ], PACKAGE_JSON));
             assert.ok(workflowResult && workflowResult.action === 'set');
             assert.equal(workflowResult.status, 'CHANGED');
@@ -1768,6 +1880,9 @@ describe('cli/commands/gates — workflow-config protected control-plane', () =>
                 taskSummary: 'Start ordinary task after audited workflow set'
             });
             assert.equal(taskModeResult.exitCode, 0);
+            const resumedTaskMode = getTaskModeEvidence(repoRoot, taskId);
+            assert.deepEqual(resumedTaskMode.dirty_workspace_baseline, originalTaskMode.dirty_workspace_baseline);
+            assert.deepEqual(resumedTaskMode.workflow_config_file_hashes, originalTaskMode.workflow_config_file_hashes);
             assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
             runHandshakeForTask(repoRoot, taskId);
             runShellSmokeForTask(repoRoot, taskId);
@@ -1780,7 +1895,8 @@ describe('cli/commands/gates — workflow-config protected control-plane', () =>
             });
             const payload = JSON.parse(result.outputText);
             assert.equal(payload.triggers.protected_control_plane_manifest_status, 'MATCH');
-            assert.deepEqual(payload.triggers.changed_workflow_config_files, []);
+            assert.deepEqual(payload.triggers.changed_workflow_config_files, ['garda-agent-orchestrator/live/config/workflow-config.json']);
+            assert.equal(payload.triggers.workflow_config_audit_provenance.accepted, true);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
@@ -1797,8 +1913,7 @@ describe('cli/commands/gates — workflow-config protected control-plane', () =>
                 '--bundle-root', bundleRoot,
                 '--full-suite-out-of-scope-failure-policy', 'audit_and_warn',
                 '--mutation-source', 'local-ui',
-                '--operator-confirmed', 'yes',
-                '--operator-confirmed-at-utc', new Date().toISOString()
+                ...buildOperatorConfirmationArgs()
             ], PACKAGE_JSON));
             assert.ok(workflowResult && workflowResult.action === 'set');
             assert.equal(workflowResult.status, 'CHANGED');

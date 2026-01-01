@@ -1,7 +1,10 @@
+import { collectImmutableTimelineEvents as collectOrderedTimelineEvents } from './next-step-timeline-readers';
 import * as path from 'node:path';
 
+import { buildTaskPlanDiagnostics } from '../diagnostics/task-plan-diagnostics';
+import { readStartupEvidenceRecovery } from '../diagnostics/startup-evidence-recovery';
+import type { TaskModeArtifact } from '../task-mode/task-mode-contracts';
 import {
-    collectOrderedTimelineEvents,
     type TimelineEventEntry
 } from '../completion/completion-evidence';
 import {
@@ -15,13 +18,32 @@ import {
 
 export interface StartupCycleReadiness {
     ready: boolean;
-    nextGate: 'load-rule-pack' | 'handshake-diagnostics' | 'shell-smoke-preflight' | null;
+    nextGate: 'load-rule-pack' | 'handshake-diagnostics' | 'shell-smoke-preflight' | 'restart-coherent-cycle'
+        | 'startup-evidence-recovery' | null;
     title: string;
     reason: string;
 }
 
 export interface StartupCycleReadinessOptions {
     enforceLateRulePackAfterReviewPhase?: boolean;
+}
+
+export function readAttachedTaskPlanIntegrityFailure(
+    repoRoot: string,
+    taskId: string,
+    taskMode: Record<string, unknown> | null
+): string | null {
+    const plan = taskMode?.plan;
+    if (plan === undefined || plan === null) {
+        return taskMode?.plan_guided === true ? 'The frozen attached JSON task plan metadata is missing.' : null;
+    }
+    const diagnostic = buildTaskPlanDiagnostics(repoRoot, taskId, {
+        plan: plan as TaskModeArtifact['plan'],
+        markdown_working_plan: null
+    });
+    if (diagnostic.evidence === 'current') return null;
+    return `The frozen attached JSON task plan is ${diagnostic.evidence}. Restore its original approved bytes `
+        + 'and rerun the navigator; changing the plan requires the existing operator task-reset/re-entry workflow.';
 }
 
 function isPassedStartupDiagnostic(entry: TimelineEventEntry): boolean {
@@ -49,7 +71,7 @@ export function readStartupCycleReadiness(
 
     const latestTaskMode = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'TASK_MODE_ENTERED'
+        'TASK_MODE_ENTERED'
     );
     if (!latestTaskMode) {
         return {
@@ -69,11 +91,13 @@ export function readStartupCycleReadiness(
     };
     const latestRulePack = findLatestTimelineEvent(
         events,
-        (entry) => isStartupRulePackEvent(entry) && entry.sequence > latestTaskMode.sequence
+        (entry) => isStartupRulePackEvent(entry) && entry.sequence > latestTaskMode.sequence,
+        'RULE_PACK_LOADED'
     );
     const latestReviewPhaseStarted = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'REVIEW_PHASE_STARTED' && entry.sequence > latestTaskMode.sequence
+        (entry) => entry.event_type === 'REVIEW_PHASE_STARTED' && entry.sequence > latestTaskMode.sequence,
+        'REVIEW_PHASE_STARTED'
     );
     const latestPostPreflightRulePackFailureBeforeLateStartup = latestRulePack && latestReviewPhaseStarted
         ? findLatestTimelineEvent(
@@ -82,7 +106,8 @@ export function readStartupCycleReadiness(
                 entry.event_type === 'RULE_PACK_LOAD_FAILED'
                 && String(entry.details?.stage || '').trim().toUpperCase() === 'POST_PREFLIGHT'
                 && entry.sequence > latestReviewPhaseStarted.sequence
-                && entry.sequence < latestRulePack.sequence
+                && entry.sequence < latestRulePack.sequence,
+            'RULE_PACK_LOAD_FAILED'
         )
         : null;
 
@@ -98,7 +123,8 @@ export function readStartupCycleReadiness(
             (entry) =>
                 entry.event_type === 'SHELL_SMOKE_PREFLIGHT_RECORDED'
                 && entry.sequence > latestTaskMode.sequence
-                && entry.sequence < latestReviewPhaseStarted.sequence
+                && entry.sequence < latestReviewPhaseStarted.sequence,
+            'SHELL_SMOKE_PREFLIGHT_RECORDED'
         );
         const latestPreReviewHandshake = latestPreReviewShellSmoke
             ? findLatestTimelineEvent(
@@ -106,7 +132,8 @@ export function readStartupCycleReadiness(
                 (entry) =>
                     entry.event_type === 'HANDSHAKE_DIAGNOSTICS_RECORDED'
                     && entry.sequence > latestTaskMode.sequence
-                    && entry.sequence < latestPreReviewShellSmoke.sequence
+                    && entry.sequence < latestPreReviewShellSmoke.sequence,
+                'HANDSHAKE_DIAGNOSTICS_RECORDED'
             )
             : null;
         const latestPreReviewRulePack = latestPreReviewHandshake
@@ -115,7 +142,8 @@ export function readStartupCycleReadiness(
                 (entry) =>
                     isStartupRulePackEvent(entry)
                     && entry.sequence > latestTaskMode.sequence
-                    && entry.sequence < latestPreReviewHandshake.sequence
+                    && entry.sequence < latestPreReviewHandshake.sequence,
+                'RULE_PACK_LOADED'
             )
             : null;
 
@@ -170,7 +198,8 @@ export function readStartupCycleReadiness(
 
     const latestHandshake = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'HANDSHAKE_DIAGNOSTICS_RECORDED' && entry.sequence > latestRulePack.sequence
+        (entry) => entry.event_type === 'HANDSHAKE_DIAGNOSTICS_RECORDED' && entry.sequence > latestRulePack.sequence,
+        'HANDSHAKE_DIAGNOSTICS_RECORDED'
     );
     if (!latestHandshake) {
         return {
@@ -191,7 +220,8 @@ export function readStartupCycleReadiness(
 
     const latestShellSmoke = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'SHELL_SMOKE_PREFLIGHT_RECORDED' && entry.sequence > latestHandshake.sequence
+        (entry) => entry.event_type === 'SHELL_SMOKE_PREFLIGHT_RECORDED' && entry.sequence > latestHandshake.sequence,
+        'SHELL_SMOKE_PREFLIGHT_RECORDED'
     );
     if (!latestShellSmoke) {
         return {
@@ -202,6 +232,19 @@ export function readStartupCycleReadiness(
         };
     }
     if (!isPassedStartupDiagnostic(latestShellSmoke)) {
+        // A shell-smoke failure caused by lost handshake bytes cannot be fixed by retrying shell-smoke:
+        // Garda rebuilds the startup chain itself (or hands off when the timeline cannot prove it).
+        const recovery = readStartupEvidenceRecovery({ repoRoot, taskId, taskModePath, timelinePath });
+        if (recovery?.lostEvidence.includes('handshake')) {
+            return {
+                ready: false,
+                nextGate: recovery.nextGate,
+                title: recovery.recoverable
+                    ? 'Rebuild lost or corrupt startup evidence.'
+                    : 'Recover lost or corrupt startup evidence with the operator.',
+                reason: `${recovery.violations.join(' ')} ${recovery.guidance}`
+            };
+        }
         return {
             ready: false,
             nextGate: 'shell-smoke-preflight',

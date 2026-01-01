@@ -1,6 +1,6 @@
 type CommandSummaryEntry = readonly [command: string, summary: string];
 
-export const DEFAULT_REPO_URL = 'https://github.com/Shubchynskyi/garda-agent-orchestrator.git';
+export const DEFAULT_REPO_URL = 'https://github.com/Garda-Studio/garda-agent-orchestrator.git';
 
 export const SKIPPED_ENTRY_NAMES = new Set<string>([
     '__pycache__',
@@ -44,6 +44,7 @@ export const COMMAND_SUMMARY = Object.freeze<readonly CommandSummaryEntry[]>([
     ['agent-init', 'Finalize mandatory agent onboarding'],
     ['preprompt', 'Read-only task bootstrap context and exact next commands'],
     ['next-step', 'Show the deterministic next command for a task'],
+    ['compact', 'Bounded Git/file/search inspection with retained-output retrieval'],
     ['status', 'Show workspace status'],
     ['doctor', 'Run verify + manifest validation'],
     ['debug env', 'Show environment triage snapshot'],
@@ -63,7 +64,7 @@ export const COMMAND_SUMMARY = Object.freeze<readonly CommandSummaryEntry[]>([
     ['backup', 'Create manual backup snapshots'],
     ['uninstall', 'Remove orchestrator'],
     ['cleanup', 'Remove retained runtime artifacts and manage review-artifact storage policy'],
-    ['repair', 'Inspect and rebuild runtime indexes, protected manifests, and stale locks'],
+    ['repair', 'Inspect and repair runtime indexes, task timelines, protected manifests, and stale locks'],
     ['gc', 'Extended cleanup with dry-run default and alias clean'],
     ['verify', 'Verify workspace layout'],
     ['check-update', 'Check for available updates'],

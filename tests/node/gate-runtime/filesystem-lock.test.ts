@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+
+import { writeLockHeartbeat } from '../../../src/gate-runtime/timeline/task-events-locking-metadata';
 
 import {
     acquireFilesystemLock,
@@ -541,16 +543,261 @@ test('acquireFilesystemLockAsync refreshes heartbeat while lock is held', async 
         });
         const ownerPath = path.join(lockPath, 'owner.json');
         const initialOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+        const initialIdentity = fs.statSync(ownerPath, { bigint: true });
         await new Promise((resolve) => setTimeout(resolve, 80));
         const refreshedOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
 
         assert.equal(refreshedOwner.lock_id, initialOwner.lock_id);
+        const refreshedIdentity = fs.statSync(ownerPath, { bigint: true });
+        assert.equal(refreshedIdentity.dev, initialIdentity.dev);
+        assert.equal(refreshedIdentity.ino, initialIdentity.ino);
         assert.ok(
             Date.parse(refreshedOwner.heartbeat_at_utc) > Date.parse(initialOwner.heartbeat_at_utc),
             'heartbeat should advance while async lock is held'
         );
         releaseFilesystemLock(handle);
     } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+// Windows denies the pinned-directory replacement; the genuine race executes on Linux.
+test('heartbeat preserves a new owner after the stale lock is replaced by a competing process', { skip: process.platform === 'win32' }, (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.heartbeat-replacement.lock');
+    const ownerPath = path.join(lockPath, 'owner.json');
+    const mutableFs = require('node:fs') as typeof fs;
+    const originalWriteFile = mutableFs.writeFileSync;
+    const originalWrite = mutableFs.writeSync;
+    let replacementBytes: Buffer | null = null;
+    let replacementIdentity: fs.BigIntStats | null = null;
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        assert.ok(handle.lockId);
+        const originalIdentity = fs.statSync(ownerPath, { bigint: true });
+        const replaceBeforeWrite = (target: unknown): void => {
+            if (replacementBytes !== null) return;
+            if (target !== ownerPath && (typeof target !== 'number'
+                || fs.fstatSync(target, { bigint: true }).ino !== originalIdentity.ino)) return;
+            const child = spawnSync(process.execPath, ['--eval', [
+                "const fs = require('node:fs');",
+                "const { acquireFilesystemLock } = require(process.argv[1]);",
+                "const lockPath = process.argv[2];",
+                "fs.renameSync(lockPath, lockPath + '.displaced');",
+                "const { handle } = acquireFilesystemLock(lockPath);",
+                "process.stdout.write(JSON.stringify({ pid: process.pid, lockId: handle.lockId }));"
+            ].join('\n'), require.resolve('../../../src/gate-runtime/task-events'), lockPath], {
+                encoding: 'utf8', timeout: 5000
+            });
+            assert.ifError(child.error);
+            assert.equal(child.status, 0, child.stderr);
+            const claimed = JSON.parse(child.stdout);
+            assert.notEqual(claimed.pid, process.pid);
+            replacementBytes = fs.readFileSync(ownerPath);
+            replacementIdentity = fs.statSync(ownerPath, { bigint: true });
+            assert.notEqual(replacementIdentity.ino, originalIdentity.ino);
+            assert.equal(JSON.parse(replacementBytes.toString('utf8')).lock_id, claimed.lockId);
+            console.log(JSON.stringify({ case: 'heartbeat-replacement', competingPid: claimed.pid,
+                originalInode: String(originalIdentity.ino), replacementInode: String(replacementIdentity.ino) }));
+        };
+        t.mock.method(mutableFs, 'writeFileSync', (...args: unknown[]) => {
+            replaceBeforeWrite(args[0]);
+            return Reflect.apply(originalWriteFile, mutableFs, args);
+        });
+        t.mock.method(mutableFs, 'writeSync', (...args: unknown[]) => {
+            replaceBeforeWrite(args[0]);
+            return Reflect.apply(originalWrite, mutableFs, args);
+        });
+        writeLockHeartbeat(lockPath, handle.lockId);
+        assert.ok(replacementBytes, 'the competing process must actually acquire a replacement');
+        assert.deepEqual(fs.readFileSync(ownerPath), replacementBytes, 'old heartbeat must preserve new owner bytes');
+        assert.equal(fs.statSync(ownerPath, { bigint: true }).ino, replacementIdentity!.ino);
+        writeLockHeartbeat(lockPath, handle.lockId);
+        releaseFilesystemLock(handle);
+        assert.deepEqual(fs.readFileSync(ownerPath), replacementBytes, 'old release must preserve the replacement');
+        // The competing process exited without release: recovery must still reclaim its dead claim.
+        const recovered = acquireFilesystemLock(lockPath);
+        assert.equal(recovered.telemetry.staleLockRecovered, true);
+        releaseFilesystemLock(recovered.handle);
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('heartbeat handles partial descriptor writes and truncates the existing owner object', (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.heartbeat-short-write.lock');
+    const ownerPath = path.join(lockPath, 'owner.json');
+    const mutableFs = require('node:fs') as typeof fs;
+    const originalWrite = mutableFs.writeSync;
+    let writes = 0;
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        assert.ok(handle.lockId);
+        const initialBytes = fs.readFileSync(ownerPath);
+        fs.appendFileSync(ownerPath, ' '.repeat(256));
+        const initialIdentity = fs.statSync(ownerPath, { bigint: true });
+        t.mock.method(mutableFs, 'writeSync', (...args: unknown[]) => {
+            writes += 1;
+            args[3] = Math.min(Number(args[3]), 7);
+            return Reflect.apply(originalWrite, mutableFs, args);
+        });
+        writeLockHeartbeat(lockPath, handle.lockId);
+        const refreshedBytes = fs.readFileSync(ownerPath);
+        const refreshedOwner = JSON.parse(refreshedBytes.toString('utf8'));
+        assert.ok(writes > 1, 'the entire payload must be written despite short writes');
+        assert.equal(refreshedOwner.lock_id, handle.lockId);
+        assert.equal(refreshedBytes.length, initialBytes.length, 'old trailing bytes must be truncated');
+        assert.equal(fs.statSync(ownerPath, { bigint: true }).ino, initialIdentity.ino);
+        releaseFilesystemLock(handle);
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('heartbeat authenticates omitted Windows path volumes and rejects descriptor substitution', {
+    skip: process.platform !== 'win32'
+}, (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.heartbeat-path-volume.lock');
+    const ownerPath = path.join(lockPath, 'owner.json');
+    const mutableFs = require('node:fs') as typeof fs;
+    const originalLstat = mutableFs.lstatSync;
+    const originalFstat = mutableFs.fstatSync;
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        const owner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+        owner.heartbeat_at_utc = '2000-01-01T00:00:00.000Z';
+        fs.writeFileSync(ownerPath, JSON.stringify(owner));
+        t.mock.method(mutableFs, 'lstatSync', (...args: unknown[]) => {
+            const stats = Reflect.apply(originalLstat, mutableFs, args) as fs.Stats | fs.BigIntStats;
+            return args[0] === ownerPath ? Object.assign(Object.create(Object.getPrototypeOf(stats)), stats,
+                { dev: typeof stats.dev === 'bigint' ? 0n : 0 }) : stats;
+        });
+        writeLockHeartbeat(lockPath, handle.lockId!);
+        assert.notEqual(JSON.parse(fs.readFileSync(ownerPath, 'utf8')).heartbeat_at_utc, owner.heartbeat_at_utc);
+        const acceptedBytes = fs.readFileSync(ownerPath);
+        const writes = t.mock.method(mutableFs, 'writeSync');
+        const truncations = t.mock.method(mutableFs, 'ftruncateSync');
+        let observations = 0;
+        t.mock.method(mutableFs, 'fstatSync', (...args: unknown[]) => {
+            const stats = Reflect.apply(originalFstat, mutableFs, args) as fs.BigIntStats;
+            observations += 1;
+            return observations === 2 ? Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { dev: stats.dev + 1n }) : stats;
+        });
+        writeLockHeartbeat(lockPath, handle.lockId!);
+        assert.ok(observations >= 2, 'both live descriptor identities must actually be observed');
+        assert.equal(writes.mock.callCount(), 0, 'substituted native volume must not receive a write');
+        assert.equal(truncations.mock.callCount(), 0, 'substituted native volume must not be truncated');
+        assert.deepEqual(fs.readFileSync(ownerPath), acceptedBytes, 'unknown native volume must not receive a heartbeat write');
+        t.mock.restoreAll();
+        releaseFilesystemLock(handle);
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('heartbeat rejects a replaced owner file opened after identity observation even with matching metadata', (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.heartbeat-open-race.lock');
+    const ownerPath = path.join(lockPath, 'owner.json');
+    const mutableFs = require('node:fs') as typeof fs;
+    const originalOpen = mutableFs.openSync;
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        assert.ok(handle.lockId);
+        const originalBytes = fs.readFileSync(ownerPath);
+        const originalIdentity = fs.statSync(ownerPath, { bigint: true });
+        let replaced = false;
+        const ownerMutations = (['writeSync', 'writeFileSync', 'ftruncateSync'] as const)
+            .map((method) => t.mock.method(mutableFs, method));
+        t.mock.method(mutableFs, 'openSync', (...args: unknown[]) => {
+            if (args[0] === ownerPath && typeof args[1] === 'number'
+                && (args[1] & fs.constants.O_RDWR) !== 0 && !replaced) {
+                replaced = true;
+                fs.renameSync(ownerPath, ownerPath + '.displaced');
+                fs.writeFileSync(ownerPath, originalBytes);
+                ownerMutations.forEach((mutation) => mutation.mock.resetCalls());
+            }
+            return Reflect.apply(originalOpen, mutableFs, args);
+        });
+        writeLockHeartbeat(lockPath, handle.lockId);
+        assert.equal(replaced, true);
+        for (const mutation of ownerMutations) {
+            assert.equal(mutation.mock.callCount(), 0, 'replaced owner must not receive a write or truncation');
+        }
+        assert.notEqual(fs.statSync(ownerPath, { bigint: true }).ino, originalIdentity.ino);
+        assert.deepEqual(fs.readFileSync(ownerPath), originalBytes, 'matching JSON cannot authorize a new file object');
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('heartbeat preserves missing, malformed, foreign and aliased owner records', (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.heartbeat-unknown-owner.lock');
+    const ownerPath = path.join(lockPath, 'owner.json');
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        assert.ok(handle.lockId);
+        const originalBytes = fs.readFileSync(ownerPath);
+        for (const bytes of [Buffer.from('{invalid'), Buffer.from('{}'),
+            Buffer.from(JSON.stringify({ ...JSON.parse(originalBytes.toString('utf8')), lock_id: 'foreign-owner' }))]) {
+            fs.writeFileSync(ownerPath, bytes);
+            writeLockHeartbeat(lockPath, handle.lockId);
+            assert.deepEqual(fs.readFileSync(ownerPath), bytes);
+        }
+        fs.writeFileSync(ownerPath, originalBytes);
+        const alias = path.join(tmp, 'aliased-owner.json');
+        fs.linkSync(ownerPath, alias);
+        const mutableFs = require('node:fs') as typeof fs;
+        const ownerMutations = (['writeSync', 'writeFileSync', 'ftruncateSync'] as const)
+            .map((method) => t.mock.method(mutableFs, method));
+        writeLockHeartbeat(lockPath, handle.lockId);
+        for (const mutation of ownerMutations) {
+            assert.equal(mutation.mock.callCount(), 0, 'aliased owner must not receive a write or truncation');
+        }
+        assert.deepEqual(fs.readFileSync(alias), originalBytes, 'hard-link aliases must not be mutated');
+        fs.unlinkSync(ownerPath);
+        writeLockHeartbeat(lockPath, handle.lockId);
+        assert.equal(fs.existsSync(ownerPath), false, 'heartbeat must not recreate a missing owner');
+        if (process.platform !== 'win32') {
+            fs.symlinkSync(alias, ownerPath);
+            writeLockHeartbeat(lockPath, handle.lockId);
+            assert.equal(fs.lstatSync(ownerPath).isSymbolicLink(), true);
+            assert.deepEqual(fs.readFileSync(alias), originalBytes, 'symlink targets must not be mutated');
+        }
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('heartbeat closes its descriptor when a write makes no progress', (t) => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.heartbeat-failed-write.lock');
+    const ownerPath = path.join(lockPath, 'owner.json');
+    const mutableFs = require('node:fs') as typeof fs;
+    const originalOpen = mutableFs.openSync;
+    let descriptor: number | undefined;
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        assert.ok(handle.lockId);
+        t.mock.method(mutableFs, 'openSync', (...args: unknown[]) => {
+            const opened = Reflect.apply(originalOpen, mutableFs, args);
+            if (args[0] === ownerPath) descriptor = opened;
+            return opened;
+        });
+        t.mock.method(mutableFs, 'writeSync', () => 0);
+        assert.throws(() => writeLockHeartbeat(lockPath, handle.lockId!), /write made no progress/);
+        assert.notEqual(descriptor, undefined);
+        assert.throws(() => fs.fstatSync(descriptor!), { code: 'EBADF' });
+    } finally {
+        t.mock.restoreAll();
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
@@ -906,6 +1153,44 @@ test('releaseFilesystemLock retries transient EPERM and removes lock directory',
     }
 });
 
+test('releaseFilesystemLock reports failure when a transient path remains after removal returns', () => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.test-release-incomplete-removal.lock');
+    const realFs = require('node:fs');
+    const originalRmSync = realFs.rmSync;
+    const originalStderrWrite = process.stderr.write;
+    let retainedReleasingPath = '';
+    let stderrOutput = '';
+
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        realFs.rmSync = function (...args: unknown[]) {
+            const targetPath = typeof args[0] === 'string' ? path.resolve(args[0]) : '';
+            if (targetPath.startsWith(path.resolve(`${lockPath}.releasing-`))) {
+                retainedReleasingPath = targetPath;
+                return;
+            }
+            return originalRmSync.apply(realFs, args as [string, fs.RmOptions?]);
+        };
+        (process.stderr as unknown as { write: (...args: unknown[]) => boolean }).write = function (chunk: unknown): boolean {
+            stderrOutput += String(chunk);
+            return true;
+        };
+
+        assert.throws(
+            () => releaseFilesystemLock(handle),
+            /Lock path still exists after recursive removal/
+        );
+        assert.ok(retainedReleasingPath, 'release should have claimed a transient path');
+        assert.ok(fs.existsSync(retainedReleasingPath), 'incomplete removal should leave evidence for diagnostics');
+        assert.match(stderrOutput, /LOCK_RELEASE_FAILED/);
+    } finally {
+        realFs.rmSync = originalRmSync;
+        (process.stderr as unknown as { write: typeof process.stderr.write }).write = originalStderrWrite;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
 test('releaseFilesystemLock retries transient EPERM while publishing release intent', () => {
     const tmp = mkTmpDir();
     const lockPath = path.join(tmp, '.test-release-intent-publish-retry.lock');
@@ -1058,6 +1343,9 @@ test('active release intent bounds sync and async waiter metadata reads', async 
                 pid: 999999999,
                 created_at_utc: new Date().toISOString()
             }) + '\n', 'utf8');
+            // Anchor an active intent away from native file-clock precision and the future-date rejection boundary.
+            const activeIntentTime = new Date(Date.now() - 1_000);
+            fs.utimesSync(`${lockPath}.release-intent`, activeIntentTime, activeIntentTime);
             realFs.readFileSync = function (...args: unknown[]) {
                 const targetPath = typeof args[0] === 'string' ? path.resolve(args[0]) : '';
                 if (targetPath === path.resolve(ownerPath)) ownerReads += 1;
@@ -1319,15 +1607,20 @@ test('releaseFilesystemLock does not remove replacement lock after stale reclaim
     }
 });
 
-test('releaseFilesystemLock restores replacement lock if owner changes during release claim', () => {
-    const tmp = mkTmpDir();
+test('releaseFilesystemLock retains claimed replacement without canonical republish', () => {
+    const parent = fs.mkdtempSync(path.join(os.homedir(), '.garda-lock-diagnostic-test-'));
+    const tmp = path.join(parent, 'project');
+    fs.mkdirSync(tmp);
     const lockPath = path.join(tmp, '.test-release-owner-window.lock');
     const realFs = require('node:fs');
     const originalRenameSync = realFs.renameSync;
+    const originalStderrWrite = process.stderr.write;
     let interceptedReleaseClaim = false;
+    let stderrOutput = '';
+    const replacement: { path: string; stat?: fs.BigIntStats; bytes?: Buffer } = { path: '' };
 
     try {
-        const { handle } = acquireFilesystemLock(lockPath);
+        const { handle } = acquireFilesystemLock(lockPath, { projectRoot: tmp });
         const ownerPath = path.join(lockPath, 'owner.json');
         const initialOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
         const replacementLockId = 'replacement-owner-during-release';
@@ -1346,18 +1639,113 @@ test('releaseFilesystemLock restores replacement lock if owner changes during re
                 && toPath.startsWith(path.resolve(`${lockPath}.releasing`))) {
                 interceptedReleaseClaim = true;
                 fs.writeFileSync(ownerPath, JSON.stringify(replacementOwner, null, 2) + '\n', 'utf8');
+                replacement.path = toPath;
+                replacement.stat = fs.statSync(lockPath, { bigint: true });
+                replacement.bytes = fs.readFileSync(ownerPath);
             }
             return originalRenameSync.apply(realFs, args as [fs.PathLike, fs.PathLike]);
         };
 
-        releaseFilesystemLock(handle);
+        (process.stderr as unknown as { write: (...args: unknown[]) => boolean }).write = function (chunk: unknown): boolean {
+            stderrOutput += String(chunk);
+            return true;
+        };
+        assert.throws(() => releaseFilesystemLock(handle), (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, /Disputed lock ownership conflict; canonical publication refused/);
+            if (process.platform !== 'win32') {
+                assert.match(error.message, /Verified disputed copy retained at/);
+                assert.ok(!error.message.replace(/\\/g, '/').includes(os.homedir().replace(/\\/g, '/')));
+            }
+            return true;
+        });
 
         assert.equal(interceptedReleaseClaim, true, 'release claim race window should be exercised');
-        assert.ok(fs.existsSync(lockPath), 'replacement lock should be restored to the canonical lock path');
-        const restoredOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
-        assert.equal(restoredOwner.lock_id, replacementLockId);
+        assert.equal(fs.existsSync(lockPath), false, 'a pre-claim replacement stays in the disputed claim');
+        assert.ok(replacement.stat);
+        const retained = fs.statSync(replacement.path, { bigint: true });
+        assert.deepEqual([retained.dev, retained.ino, retained.mode, retained.birthtimeNs, retained.uid, retained.gid],
+            [replacement.stat.dev, replacement.stat.ino, replacement.stat.mode, replacement.stat.birthtimeNs, replacement.stat.uid, replacement.stat.gid]);
+        const retainedBytes = fs.readFileSync(path.join(replacement.path, 'owner.json'));
+        assert.deepEqual(retainedBytes, replacement.bytes);
+        assert.equal(JSON.parse(retainedBytes.toString('utf8')).lock_id, replacementLockId);
+        if (process.platform !== 'win32') {
+            assert.ok(!stderrOutput.replace(/\\/g, '/').includes(os.homedir().replace(/\\/g, '/')));
+            assert.equal(fs.readdirSync(path.join(parent, 'garda-recovery-preserved', 'lock-claims')).length, 1);
+        }
     } finally {
         realFs.renameSync = originalRenameSync;
+        (process.stderr as unknown as { write: typeof process.stderr.write }).write = originalStderrWrite;
+        fs.rmSync(parent, { recursive: true, force: true });
+    }
+    assert.equal(fs.existsSync(parent), false, 'fixture-owned capture and project are both cleaned');
+});
+
+test('releaseFilesystemLock preserves claimed and canonical owners on conflict', () => {
+    const tmp = mkTmpDir();
+    const lockPath = path.join(tmp, '.test-release-owner-restore-failure.lock');
+    const realFs = require('node:fs');
+    const originalRenameSync = realFs.renameSync;
+    const originalStderrWrite = process.stderr.write;
+    let retainedReleasingPath = '';
+    let stderrOutput = '';
+    const claimed: { stat?: fs.BigIntStats; bytes?: Buffer } = {};
+    const canonical: { stat?: fs.BigIntStats; bytes?: Buffer } = {};
+
+    try {
+        const { handle } = acquireFilesystemLock(lockPath);
+        const ownerPath = path.join(lockPath, 'owner.json');
+        const initialOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+        const changedOwner = {
+            ...initialOwner,
+            lock_id: 'changed-owner-during-release',
+            created_at_utc: new Date(Date.now() + 1000).toISOString(),
+            heartbeat_at_utc: new Date(Date.now() + 1000).toISOString()
+        };
+
+        realFs.renameSync = function (...args: unknown[]) {
+            const fromPath = typeof args[0] === 'string' ? path.resolve(args[0]) : '';
+            const toPath = typeof args[1] === 'string' ? path.resolve(args[1]) : '';
+            if (fromPath === path.resolve(lockPath)
+                && toPath.startsWith(path.resolve(`${lockPath}.releasing-`))) {
+                fs.writeFileSync(ownerPath, JSON.stringify(changedOwner, null, 2) + '\n', 'utf8');
+                claimed.stat = fs.statSync(lockPath, { bigint: true });
+                claimed.bytes = fs.readFileSync(ownerPath);
+                const result = originalRenameSync.apply(realFs, args as [fs.PathLike, fs.PathLike]);
+                retainedReleasingPath = toPath;
+                fs.mkdirSync(lockPath);
+                fs.writeFileSync(path.join(lockPath, 'owner.json'), JSON.stringify({
+                    ...changedOwner,
+                    lock_id: 'canonical-replacement-owner'
+                }, null, 2) + '\n', 'utf8');
+                canonical.stat = fs.statSync(lockPath, { bigint: true });
+                canonical.bytes = fs.readFileSync(path.join(lockPath, 'owner.json'));
+                return result;
+            }
+            return originalRenameSync.apply(realFs, args as [fs.PathLike, fs.PathLike]);
+        };
+        (process.stderr as unknown as { write: (...args: unknown[]) => boolean }).write = function (chunk: unknown): boolean {
+            stderrOutput += String(chunk);
+            return true;
+        };
+
+        assert.throws(
+            () => releaseFilesystemLock(handle),
+            /Disputed lock ownership conflict; canonical publication refused/
+        );
+        assert.ok(fs.existsSync(lockPath), 'canonical replacement lock must survive');
+        assert.ok(retainedReleasingPath && fs.existsSync(retainedReleasingPath), 'unrestored claim must remain inspectable');
+        for (const [retainedPath, expected] of [[retainedReleasingPath, claimed], [lockPath, canonical]] as const) {
+            assert.ok(expected.stat);
+            const retained = fs.statSync(retainedPath, { bigint: true });
+            assert.deepEqual([retained.dev, retained.ino, retained.mode, retained.birthtimeNs, retained.uid, retained.gid],
+                [expected.stat.dev, expected.stat.ino, expected.stat.mode, expected.stat.birthtimeNs, expected.stat.uid, expected.stat.gid]);
+            assert.deepEqual(fs.readFileSync(path.join(retainedPath, 'owner.json')), expected.bytes);
+        }
+        assert.match(stderrOutput, /LOCK_RELEASE_CONFLICT/);
+    } finally {
+        realFs.renameSync = originalRenameSync;
+        (process.stderr as unknown as { write: typeof process.stderr.write }).write = originalStderrWrite;
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
@@ -1583,6 +1971,48 @@ test('cleanupStaleTaskEventLocks removes stale locks on non-dry-run', () => {
         assert.ok(result.removed_locks.includes('.T-STALE.lock'));
         assert.ok(!fs.existsSync(staleLock));
     } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('cleanupStaleTaskEventLocks reports failure when a stale transient path remains after removal returns', () => {
+    const tmp = mkTmpDir();
+    const orchRoot = path.join(tmp, 'orch');
+    const eventsRoot = path.join(orchRoot, 'runtime', 'task-events');
+    const staleLock = path.join(eventsRoot, '.T-STALE-INCOMPLETE.lock');
+    const realFs = require('node:fs');
+    const originalRmSync = realFs.rmSync;
+    const originalStderrWrite = process.stderr.write;
+    let retainedStalePath = '';
+
+    fs.mkdirSync(staleLock, { recursive: true });
+    fs.writeFileSync(path.join(staleLock, 'owner.json'), JSON.stringify({
+        pid: 999999999,
+        hostname: os.hostname(),
+        created_at_utc: new Date().toISOString()
+    }, null, 2) + '\n', 'utf8');
+
+    try {
+        realFs.rmSync = function (...args: unknown[]) {
+            const targetPath = typeof args[0] === 'string' ? path.resolve(args[0]) : '';
+            if (targetPath.startsWith(path.resolve(`${staleLock}.stale-`))) {
+                retainedStalePath = targetPath;
+                return;
+            }
+            return originalRmSync.apply(realFs, args as [string, fs.RmOptions?]);
+        };
+        (process.stderr as unknown as { write: (...args: unknown[]) => boolean }).write = () => true;
+
+        const result = cleanupStaleTaskEventLocks(orchRoot, { dryRun: false });
+
+        assert.deepEqual(result.removed_locks, []);
+        assert.deepEqual(result.failed_locks, ['.T-STALE-INCOMPLETE.lock']);
+        assert.ok(result.warnings.some((warning) => warning.includes('Lock path still exists after recursive removal')));
+        assert.ok(retainedStalePath, 'cleanup should have claimed a stale transient path');
+        assert.ok(fs.existsSync(retainedStalePath), 'failed cleanup should leave evidence for diagnostics');
+    } finally {
+        realFs.rmSync = originalRmSync;
+        (process.stderr as unknown as { write: typeof process.stderr.write }).write = originalStderrWrite;
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });

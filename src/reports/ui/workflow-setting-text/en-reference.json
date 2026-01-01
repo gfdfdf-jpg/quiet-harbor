@@ -1,4 +1,96 @@
 {
+  "compact-enabled": {
+    "label": "Compact output",
+    "description": "Use bounded inspection output with selective retrieval.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Enabled for compact inspections."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Disabled for compact inspections."
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Compact Git",
+    "description": "Allow the shipped Git status and scoped diff adapter.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Enabled for compact inspections."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Disabled for compact inspections."
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Compact files",
+    "description": "Allow the shipped source file inspection adapter.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Enabled for compact inspections."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Disabled for compact inspections."
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Compact search",
+    "description": "Allow the shipped repository search adapter.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Enabled for compact inspections."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Disabled for compact inspections."
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Preview lines",
+    "description": "Maximum preview lines per stream."
+  },
+  "compact-preview-chars": {
+    "label": "Preview characters",
+    "description": "Maximum preview characters per stream."
+  },
+  "compact-exact-bytes": {
+    "label": "Selected range bytes",
+    "description": "Byte budget for an explicitly selected file range."
+  },
+  "compact-read-bytes": {
+    "label": "Read page bytes",
+    "description": "Default retained-output page size in bytes."
+  },
+  "compact-search-context": {
+    "label": "Search context lines",
+    "description": "Context lines around retained-output matches."
+  },
+  "compact-run-bytes": {
+    "label": "Capture byte limit",
+    "description": "Maximum bytes per capture including metadata."
+  },
+  "compact-task-bytes": {
+    "label": "Task cache byte limit",
+    "description": "Maximum compact cache bytes per task."
+  },
+  "compact-workspace-bytes": {
+    "label": "Workspace cache byte limit",
+    "description": "Maximum compact cache bytes in this workspace."
+  },
+  "compact-max-runs": {
+    "label": "Capture count limit",
+    "description": "Maximum number of retained captures in this workspace."
+  },
   "compile-gate-command-fallback": {
     "description": "Not set in workflow-config; compile-gate fails closed until a project-specific command is configured."
   },
@@ -37,6 +129,20 @@
   "optional-checks-review-failure-cadence-interval": {
     "label": "Review failures between quality checks",
     "description": "Number of recorded review-failure attempts between required quality-checklist answer runs. The counter still advances only on recorded review FAIL results; repeated next-step or preflight refreshes do not advance it."
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Confirm task test selection",
+    "description": "Require operator confirmation for audited task-scoped test selection. Off by default: agents may select relevant tests for the active task with a recorded justification. Changing this setting still requires confirmation; mandatory tests, reviews and other settings remain unchanged.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Ask for confirmation before each task-scoped test selection."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Allow justified, audited test selection for the active task without another prompt."
+      }
+    }
   },
   "full-suite-command": {
     "label": "Full-suite command",
@@ -324,6 +430,20 @@
       }
     }
   },
+  "local-commit-enabled": {
+    "label": "Local commit permission",
+    "description": "An explicit audited ON grants this workspace durable permission to commit completed and audited task scope. OFF revokes it. Reviews, tests and post-commit audit remain required; no push or CI permission is granted.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Allow native commits of completed and audited task scope in this workspace."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Block native local commits and revoke earlier grants."
+      }
+    }
+  },
   "auto-backup-enabled": {
     "label": "Scheduled auto-backups",
     "description": "Allows the daily maintenance trigger to create scheduled rollback backups when due.",
@@ -395,5 +515,19 @@
   "scope-budget-block-review-tokens": {
     "label": "Review-token forecast block",
     "description": "Estimated review-token budget above this value is reported as BLOCK and next-step routes to split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Full parent audit and review",
+    "description": "For tasks split during execution, audit the combined result once after all children are accepted. Findings become one F-task; its acceptance completes the parent. Manual decomposition at creation always completes automatically. Applies to future decompositions.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Audit and independently review the combined result once."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Complete automatically after every child is accepted."
+      }
+    }
   }
 }

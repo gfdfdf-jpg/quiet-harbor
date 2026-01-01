@@ -1,3 +1,4 @@
+import type { ClosedReviewGateCapture } from '../../../../gates/review-attempts/review-closed-cycle-gate-hooks';
 import type {
     getReviewArtifactFindingsEvidence,
     normalizeCanonicalReviewSectionHeadings
@@ -35,6 +36,7 @@ export interface ReviewMaterializationAnalysis {
 }
 
 export interface ReviewResultHandlersDependencies {
+    closedReviewGateCapture: ClosedReviewGateCapture;
     analyzeEarlyReviewMaterialization: (options: {
         artifactPath: string;
         reviewContent: string;
@@ -187,6 +189,7 @@ string,
 
 export function recordReviewResultOptionDefinitions(): Record<string, { key: string; type: 'string' | 'boolean' }> {
     return {
+        '--check-only': { key: 'checkOnly', type: 'boolean' },
         '--task-id': { key: 'taskId', type: 'string' },
         '--review-type': { key: 'reviewType', type: 'string' },
         '--preflight-path': { key: 'preflightPath', type: 'string' },

@@ -9,7 +9,11 @@ import {
     assessUpstreamReviewDependencyStatus,
     type ReviewDependencyTimelineEvent
 } from '../../../../src/gates/review/review-dependencies';
-import { writeSchema4ReviewPackage } from './review-execution-lineage-test-fixture';
+import {
+    codexRuntimeReviewerIdentityFixture,
+    writeSchema4ReviewPackage
+} from './review-execution-lineage-test-fixture';
+import { initGitRepo } from '../git-fixtures';
 
 function writeJson(filePath: string, value: unknown): void {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -181,7 +185,7 @@ function createReviewDependencyTaxonomyFixture(options: {
     }
     const recordedEvent: ReviewDependencyTimelineEvent = {
         event_type: 'REVIEW_RECORDED',
-        sequence: 2,
+        sequence: 4,
         details: {
             review_type: 'code',
             review_context_path: reviewContextPath
@@ -343,7 +347,7 @@ test('assessUpstreamReviewDependencyStatus rejects malformed verdict-free JSON a
     }
 });
 
-test('assessUpstreamReviewDependencyStatus treats verdict-free JSON residual risks as active upstream failures', () => {
+test('assessUpstreamReviewDependencyStatus blocks verdict-free JSON residual risks under strict fallback policy', () => {
     const fixture = createReviewDependencyTaxonomyFixture({
         taskId: 'T-979-json-residual-risk'
     });
@@ -369,8 +373,63 @@ test('assessUpstreamReviewDependencyStatus treats verdict-free JSON residual ris
         });
 
         assert.equal(result.ready, false);
-        assert.equal(result.blockerCode, 'missing_upstream_pass');
-        assert.match(result.reason, /upstream review failed with 'REVIEW FAILED'/);
+        assert.equal(result.blockerCode, 'stale_freshness');
+        assert.match(result.reason, /fix_now residual risks/u);
+    } finally {
+        fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
+    }
+});
+
+test('assessUpstreamReviewDependencyStatus permits non-blocking findings under the locked profile policy', () => {
+    const fixture = createReviewDependencyTaxonomyFixture({
+        taskId: 'T-979-json-non-blocking-finding'
+    });
+    try {
+        const changedFilePath = path.join(fixture.repoRoot, 'src', 'gates', 'review', 'review-dependencies.ts');
+        fs.mkdirSync(path.dirname(changedFilePath), { recursive: true });
+        fs.writeFileSync(changedFilePath, 'export const dependencyState = "baseline";\n', 'utf8');
+        initGitRepo(fixture.repoRoot);
+        fs.writeFileSync(changedFilePath, 'export const dependencyState = "changed";\n', 'utf8');
+        fixture.preflightPayload.profile_policy_snapshot = {
+            review_finding_policy: {
+                schema_version: 1,
+                policy_id: 'custom',
+                findings: {
+                    critical: 'fix_now',
+                    high: 'fix_now',
+                    medium: 'create_follow_up',
+                    low: 'create_follow_up'
+                },
+                residual_risk: 'create_follow_up'
+            }
+        };
+        writeJson(fixture.preflightPath, fixture.preflightPayload);
+        const currentPreflightSha256 = sha256Buffer(fs.readFileSync(fixture.preflightPath));
+        const reviewPackage = writeSchema4ReviewPackage({
+            reviewsRoot: path.dirname(fixture.preflightPath),
+            repoRoot: fixture.repoRoot,
+            taskId: 'T-979-json-non-blocking-finding',
+            reviewType: 'code',
+            preflightPath: fixture.preflightPath,
+            preflight: fixture.preflightPayload,
+            mediumFindings: ['Medium finding is assigned to a follow-up task by the locked profile policy.'],
+            residualRisks: ['Residual risk is assigned to a follow-up task by the locked profile policy.']
+        });
+        fixture.timelineEvents.splice(1, 0, ...reviewPackage.delegationEvents);
+
+        const result = assessUpstreamReviewDependencyStatus({
+            taskId: 'T-979-json-non-blocking-finding',
+            preflightPath: fixture.preflightPath,
+            preflightPayload: fixture.preflightPayload,
+            preflightHashSha256: currentPreflightSha256,
+            latestRecordedReviewByType: fixture.latestRecordedReviewByType,
+            upstreamReviewType: 'code',
+            timelineEvents: fixture.timelineEvents,
+            runtimeReviewerIdentity: codexRuntimeReviewerIdentityFixture()
+        });
+
+        assert.equal(result.ready, true, result.reason);
+        assert.equal(result.blockerCode, null);
     } finally {
         fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
     }

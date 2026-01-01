@@ -10,6 +10,7 @@ import {
 } from '../../../src/materialization/init';
 import { getProjectDiscovery } from '../../../src/materialization/project-discovery';
 import {
+    MANAGED_CONFIG_NAMES,
     mergeProfilesConfigWithTemplate,
     runInitConfigStage
 } from '../../../src/materialization/init/init-config-stage';
@@ -19,7 +20,9 @@ import {
 import {
     runInitRuleStage
 } from '../../../src/materialization/init/init-rule-stage';
+import { copyDirectoryRecursive as copyInitDirectory } from '../../../src/materialization/init/init-filesystem';
 import { RULE_FILES } from '../../../src/materialization/rule-materialization';
+import { syncOptionalRuleSupportFiles } from '../../../src/materialization/rule-support-files';
 import { buildDefaultReviewRemediationModePolicy } from '../../../src/policy/review-remediation-mode-policy';
 
 function findRepoRoot(): string {
@@ -48,6 +51,57 @@ function copyDirectoryRecursive(source: string, destination: string): void {
         }
     }
 }
+
+describe('init destination containment', () => {
+    it('rejects a hard-linked destination before copying any support file', () => {
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-init-contained-'));
+        try {
+            const src = path.join(base, 'src');
+            const root = path.join(base, 'root');
+            const dst = path.join(root, 'live');
+            fs.mkdirSync(src);
+            fs.mkdirSync(dst, { recursive: true });
+            fs.writeFileSync(path.join(src, 'safe.txt'), 'new-safe');
+            fs.writeFileSync(path.join(src, 'linked.txt'), 'new-linked');
+            const outside = path.join(base, 'outside.txt');
+            fs.writeFileSync(outside, 'outside');
+            fs.linkSync(outside, path.join(dst, 'linked.txt'));
+            assert.throws(() => copyInitDirectory(src, dst, { destinationRoot: root }), /hard-linked/);
+            assert.equal(fs.existsSync(path.join(dst, 'safe.txt')), false);
+            assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+        } finally {
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects a linked support directory before copying into it', (t) => {
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-init-junction-'));
+        try {
+            const src = path.join(base, 'src');
+            const root = path.join(base, 'root');
+            const outside = path.join(base, 'outside');
+            fs.mkdirSync(src);
+            fs.mkdirSync(root);
+            fs.mkdirSync(outside);
+            fs.writeFileSync(path.join(src, 'rule.md'), 'new-rule');
+            const dst = path.join(root, 'live');
+            try {
+                fs.symlinkSync(outside, dst, process.platform === 'win32' ? 'junction' : 'dir');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP') {
+                    t.skip(`Link creation is unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            assert.throws(() => copyInitDirectory(src, dst, { destinationRoot: root }), /symlink or junction/);
+            assert.equal(fs.existsSync(path.join(outside, 'rule.md')), false);
+        } finally {
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+});
 
 describe('profile config materialization migration', () => {
     it('preserves legacy remediation policy omission while applying explicit policy to fresh profiles', () => {
@@ -175,6 +229,31 @@ function createStageWorkspace(repoRoot: string): {
 }
 
 describe('init materialization stages', () => {
+    it('rejects a linked optional-rule destination directory', (t) => {
+        const workspace = createStageWorkspace(repoRoot);
+        try {
+            const outside = path.join(workspace.projectRoot, 'outside-rules');
+            fs.mkdirSync(outside);
+            const liveDocs = path.join(workspace.liveRoot, 'docs');
+            fs.mkdirSync(liveDocs, { recursive: true });
+            fs.rmdirSync(path.join(liveDocs, 'agent-rules'));
+            try {
+                fs.symlinkSync(outside, path.join(liveDocs, 'agent-rules'), 'junction');
+            } catch (error: unknown) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (['EPERM', 'EACCES', 'ENOTSUP'].includes(code || '')) {
+                    t.skip(`Junctions unavailable: ${code}`);
+                    return;
+                }
+                throw error;
+            }
+            assert.throws(() => syncOptionalRuleSupportFiles({ bundleRoot: workspace.bundleRoot }), /symlink|junction/);
+            assert.deepEqual(fs.readdirSync(outside), []);
+        } finally {
+            fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+        }
+    });
+
     const repoRoot = findRepoRoot();
 
     it('collects deterministic source-inventory entries through the filesystem contract', () => {
@@ -226,6 +305,50 @@ describe('init materialization stages', () => {
         }
     });
 
+    it('preserves project discovery snapshots byte-for-byte in existing mixed rules on update', () => {
+        const workspace = createStageWorkspace(repoRoot);
+        try {
+            const options = {
+                targetRoot: workspace.projectRoot,
+                bundleRoot: workspace.bundleRoot,
+                templateRoot: workspace.templateRoot,
+                liveRoot: workspace.liveRoot,
+                templateRuleRoot: path.join(workspace.templateRoot, 'docs', 'agent-rules'),
+                liveRuleRoot: path.join(workspace.liveRoot, 'docs', 'agent-rules'),
+                workflowConfigPath: path.join(workspace.liveRoot, 'config', 'workflow-config.json'),
+                dryRun: false,
+                timestampIso: '2026-07-26T00:00:00.000Z',
+                lang: 'English',
+                brevity: 'concise',
+                discovery: getProjectDiscovery(workspace.projectRoot),
+                preservedCompileGateCommand: null
+            };
+            runInitRuleStage(options);
+            const commandsPath = path.join(workspace.liveRoot, 'docs', 'agent-rules', '40-commands.md');
+            const live = fs.readFileSync(commandsPath, 'utf8').replace(/\n## Project Discovery Snapshot[\s\S]*$/u, '');
+            fs.writeFileSync(commandsPath, [
+                live, '## Project Discovery Snapshot', '- Files considered: 515',
+                '- Detected stacks: Node.js or JavaScript, TypeScript', '',
+                '## Project Discovery Snapshot', '- Files considered: 3', '',
+                '### Manual Validation Evidence Selector', 'Keep this user-visible rule.', ''
+            ].join('\n'), 'utf8');
+
+            const before = fs.readFileSync(commandsPath);
+            runInitRuleStage(options);
+
+            const refreshed = fs.readFileSync(commandsPath, 'utf8');
+            const snapshotStart = Buffer.from('## Project Discovery Snapshot');
+            const after = fs.readFileSync(commandsPath);
+            assert.deepEqual(after.subarray(after.indexOf(snapshotStart)), before.subarray(before.indexOf(snapshotStart)));
+            assert.equal(refreshed.match(/^## Project Discovery Snapshot/gmu)?.length, 2);
+            assert.ok(refreshed.includes('Files considered: 515'));
+            assert.ok(refreshed.includes('### Manual Validation Evidence Selector'));
+            assert.ok(refreshed.includes('Keep this user-visible rule.'));
+        } finally {
+            fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+        }
+    });
+
     it('materializes rule and project-memory outputs through the rule-stage contract', () => {
         const workspace = createStageWorkspace(repoRoot);
         try {
@@ -246,7 +369,7 @@ describe('init materialization stages', () => {
             });
 
             assert.equal(result.ruleSourceMap.length, RULE_FILES.length);
-            assert.equal(result.copiedSupportDirs, 6);
+            assert.equal(result.copiedSupportDirs, 5);
             assert.equal(result.seededDirs, 1);
             assert.ok(fs.existsSync(path.join(
                 workspace.liveRoot,
@@ -320,6 +443,152 @@ describe('init materialization stages', () => {
                 result.configMergeStatuses['workflow-config'],
                 /^existing_values_preserved_and_missing_keys_filled /
             );
+        } finally {
+            fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    for (const name of MANAGED_CONFIG_NAMES) {
+        it(`preserves malformed existing ${name} and rejects before other config writes`, () => {
+            const workspace = createStageWorkspace(repoRoot);
+            try {
+                const liveConfigRoot = path.join(workspace.liveRoot, 'config');
+                fs.mkdirSync(liveConfigRoot, { recursive: true });
+                const configPath = path.join(liveConfigRoot, `${name}.json`);
+                const original = '{ "private_fixture": "retained-marker"';
+                fs.writeFileSync(configPath, original);
+                const before = fs.readdirSync(liveConfigRoot).sort();
+                assert.throws(() => runInitConfigStage({
+                    targetRoot: workspace.projectRoot,
+                    templateRoot: workspace.templateRoot,
+                    liveRoot: workspace.liveRoot,
+                    workflowConfigExistedBeforeRun: name === 'workflow-config',
+                    preserveLegacyWorkflowConfigOmission: false,
+                    discovery: getProjectDiscovery(workspace.projectRoot),
+                    preservedCompileGateCommand: null,
+                    tokenEconomyEnabled: true,
+                    dryRun: false
+                }), (error: unknown) => {
+                    assert.ok(error instanceof Error);
+                    assert.match(error.message, /existing.*config|config.*existing/i);
+                    assert.equal(error.message.includes('retained-marker'), false);
+                    return true;
+                });
+                assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+                assert.deepEqual(fs.readdirSync(liveConfigRoot).sort(), before);
+            } finally {
+                fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+            }
+        });
+    }
+
+    it('rejects invalid existing workflow config even when startup flags describe it as absent', () => {
+        const workspace = createStageWorkspace(repoRoot);
+        try {
+            const configPath = path.join(workspace.liveRoot, 'config', 'workflow-config.json');
+            fs.mkdirSync(path.dirname(configPath), { recursive: true });
+            fs.writeFileSync(configPath, 'null');
+            for (const preserveLegacyWorkflowConfigOmission of [false, true]) {
+                assert.throws(() => runInitConfigStage({
+                    targetRoot: workspace.projectRoot,
+                    templateRoot: workspace.templateRoot,
+                    liveRoot: workspace.liveRoot,
+                    workflowConfigExistedBeforeRun: false,
+                    preserveLegacyWorkflowConfigOmission,
+                    discovery: getProjectDiscovery(workspace.projectRoot),
+                    preservedCompileGateCommand: null,
+                    tokenEconomyEnabled: true,
+                    dryRun: false
+                }), /existing.*config|config.*existing/i);
+                assert.equal(fs.readFileSync(configPath, 'utf8'), 'null');
+            }
+        } finally {
+            fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects a hard-linked live config without changing its outside alias', () => {
+        const workspace = createStageWorkspace(repoRoot);
+        try {
+            const liveConfigRoot = path.join(workspace.liveRoot, 'config');
+            fs.mkdirSync(liveConfigRoot, { recursive: true });
+            const outside = path.join(workspace.projectRoot, 'outside-config.json');
+            const original = fs.readFileSync(path.join(workspace.templateRoot, 'config', 'workflow-config.json'));
+            fs.writeFileSync(outside, original);
+            fs.linkSync(outside, path.join(liveConfigRoot, 'workflow-config.json'));
+            assert.throws(() => runInitConfigStage({
+                targetRoot: workspace.projectRoot,
+                templateRoot: workspace.templateRoot,
+                liveRoot: workspace.liveRoot,
+                workflowConfigExistedBeforeRun: true,
+                preserveLegacyWorkflowConfigOmission: false,
+                discovery: getProjectDiscovery(workspace.projectRoot),
+                preservedCompileGateCommand: null,
+                tokenEconomyEnabled: false,
+                dryRun: false
+            }), /hard-linked/);
+            assert.deepEqual(fs.readFileSync(outside), original);
+        } finally {
+            fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects unreadable existing profiles before writing any other config', (t) => {
+        const workspace = createStageWorkspace(repoRoot);
+        const configRoot = path.join(workspace.liveRoot, 'config');
+        const configPath = path.join(configRoot, 'profiles.json');
+        const original = '{"retained":true}';
+        fs.mkdirSync(configRoot, { recursive: true });
+        fs.writeFileSync(configPath, original);
+        const mutableFs = require('node:fs') as typeof fs;
+        const originalRead = mutableFs.readFileSync;
+        const readMock = t.mock.method(mutableFs, 'readFileSync', (...args: unknown[]) => {
+            if (String(args[0]) === configPath) {
+                throw Object.assign(new Error('fixture read denied'), { code: 'EACCES' });
+            }
+            return Reflect.apply(originalRead, mutableFs, args);
+        });
+        try {
+            assert.throws(() => runInitConfigStage({
+                targetRoot: workspace.projectRoot,
+                templateRoot: workspace.templateRoot,
+                liveRoot: workspace.liveRoot,
+                workflowConfigExistedBeforeRun: false,
+                preserveLegacyWorkflowConfigOmission: false,
+                discovery: getProjectDiscovery(workspace.projectRoot),
+                preservedCompileGateCommand: null,
+                tokenEconomyEnabled: true,
+                dryRun: false
+            }), /existing profiles configuration/i);
+            assert.deepEqual(fs.readdirSync(configRoot), ['profiles.json']);
+            readMock.mock.restore();
+            assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+        } finally {
+            readMock.mock.restore();
+            fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects a non-object existing profiles input during dry-run and preserves it', () => {
+        const workspace = createStageWorkspace(repoRoot);
+        const configRoot = path.join(workspace.liveRoot, 'config');
+        const configPath = path.join(configRoot, 'profiles.json');
+        try {
+            fs.mkdirSync(configRoot, { recursive: true });
+            fs.writeFileSync(configPath, '[]');
+            assert.throws(() => runInitConfigStage({
+                targetRoot: workspace.projectRoot,
+                templateRoot: workspace.templateRoot,
+                liveRoot: workspace.liveRoot,
+                workflowConfigExistedBeforeRun: false,
+                preserveLegacyWorkflowConfigOmission: false,
+                discovery: getProjectDiscovery(workspace.projectRoot),
+                preservedCompileGateCommand: null,
+                tokenEconomyEnabled: true,
+                dryRun: true
+            }), /existing profiles configuration/i);
+            assert.equal(fs.readFileSync(configPath, 'utf8'), '[]');
+            assert.deepEqual(fs.readdirSync(configRoot), ['profiles.json']);
         } finally {
             fs.rmSync(workspace.projectRoot, { recursive: true, force: true });
         }

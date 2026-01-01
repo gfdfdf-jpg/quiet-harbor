@@ -1,3 +1,4 @@
+import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -7,13 +8,9 @@ import {
 import {
     extractReviewVerdictToken
 } from '../../gate-runtime/review-context';
-import {
-    validateReviewFindingsValidationArtifactForReceipt
-} from '../review/review-findings-validation-artifact';
-import {
-    resolveLockedReviewFindingPolicyFromReceiptDisposition,
-    reviewFindingsValidationArtifactHasBlockingFindings
-} from '../review/review-finding-disposition';
+import { resolveValidatedReviewCycleArtifactForVerdict, getReviewCycleValidationArtifactVerdict } from '../review-attempts/review-history-integrity';
+import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { isAuthenticatedReviewRestartEvent } from '../../gate-runtime/review/review-restart-boundary';
 import {
     type TimelineEventEntry
 } from '../completion/completion-evidence';
@@ -97,16 +94,16 @@ function getReviewCycleAttemptScopeHash(
 }
 
 function getTimelineReviewFailure(eventType: string, details: Record<string, unknown> | null, outcome: string | null): boolean | null {
+    const normalizedOutcome = String(outcome || '').trim().toUpperCase();
+    if (normalizedOutcome === 'FAIL') {
+        return true;
+    }
     const verdictToken = String(details?.verdict_token || details?.verdictToken || '').trim().toUpperCase();
     if (verdictToken.endsWith('FAILED')) {
         return true;
     }
     if (verdictToken.endsWith('PASSED')) {
         return false;
-    }
-    const normalizedOutcome = String(outcome || '').trim().toUpperCase();
-    if (normalizedOutcome === 'FAIL') {
-        return true;
     }
     if (
         eventType === 'REVIEW_RECORDED'
@@ -120,6 +117,15 @@ function getTimelineReviewFailure(eventType: string, details: Record<string, unk
     return null;
 }
 
+/** The findings-disposition verdict the result gate signed into REVIEW_RECORDED, or null when absent. */
+function getSignedDispositionFailure(details: Record<string, unknown> | null): boolean | null {
+    const disposition = details?.review_findings_disposition;
+    const verdict = disposition && typeof disposition === 'object' && !Array.isArray(disposition)
+        ? String((disposition as Record<string, unknown>).verdict || '') : '';
+    if (verdict === 'fail_for_fix_now') return true;
+    return verdict === 'pass_no_findings' || verdict === 'pass_with_follow_up_or_ignored_findings' ? false : null;
+}
+
 function normalizeReviewCycleSha256(value: unknown): string | null {
     const normalized = String(value || '').trim().toLowerCase();
     return /^[0-9a-f]{64}$/u.test(normalized) ? normalized : null;
@@ -127,180 +133,6 @@ function normalizeReviewCycleSha256(value: unknown): string | null {
 
 function resolveReviewCycleReviewsRoot(repoRoot: string): string {
     return path.resolve(joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews')));
-}
-
-function validateReviewCycleReceiptSnapshotBinding(
-    artifactIndex: ReviewAttemptArtifactIndex,
-    taskId: string,
-    reviewType: string,
-    details: Record<string, unknown> | null,
-    reviewArtifactSnapshotSha256: string
-): boolean {
-    const receiptSnapshotPath = details?.receipt_snapshot_path ?? details?.receiptSnapshotPath;
-    const receiptSnapshotSha256 = normalizeReviewCycleSha256(details?.receipt_snapshot_sha256 ?? details?.receiptSnapshotSha256);
-    const hasReceiptSnapshotEvidence = Boolean(String(receiptSnapshotPath || '').trim() || receiptSnapshotSha256);
-    if (!hasReceiptSnapshotEvidence) {
-        return true;
-    }
-    if (!receiptSnapshotSha256) {
-        return false;
-    }
-    const receiptResult = artifactIndex.readJsonSnapshot(
-        receiptSnapshotPath,
-        `${taskId}-${reviewType}-receipt-${receiptSnapshotSha256}.json`,
-        receiptSnapshotSha256
-    );
-    const receipt = receiptResult.record;
-    if (!receipt || receipt.task_id !== taskId || receipt.review_type !== reviewType) {
-        return false;
-    }
-    return normalizeReviewCycleSha256(receipt.review_artifact_sha256) === reviewArtifactSnapshotSha256;
-}
-
-function resolveValidatedReviewCycleArtifactForVerdict(options: {
-    artifactIndex: ReviewAttemptArtifactIndex;
-    repoRoot: string;
-    taskId: string;
-    reviewType: string;
-    details: Record<string, unknown> | null;
-}): { content: string | null; resolvedPath: string | null; invalidSnapshot: boolean } {
-    const snapshotPathText = String(
-        options.details?.review_artifact_snapshot_path
-        || options.details?.reviewArtifactSnapshotPath
-        || ''
-    ).trim();
-    if (!snapshotPathText) {
-        return { content: null, resolvedPath: null, invalidSnapshot: false };
-    }
-    const snapshotSha256 = normalizeReviewCycleSha256(
-        options.details?.review_artifact_snapshot_sha256
-        ?? options.details?.reviewArtifactSnapshotSha256
-    );
-    if (!snapshotSha256) {
-        return { content: null, resolvedPath: null, invalidSnapshot: true };
-    }
-    const recordedArtifactSha256 = normalizeReviewCycleSha256(
-        options.details?.review_artifact_sha256
-        ?? options.details?.reviewArtifactSha256
-    );
-    if (recordedArtifactSha256 && recordedArtifactSha256 !== snapshotSha256) {
-        return { content: null, resolvedPath: null, invalidSnapshot: true };
-    }
-    const expectedFileName = `${options.taskId}-${options.reviewType}-artifact-${snapshotSha256}.md`;
-    const snapshotResult = options.artifactIndex.readTextSnapshot(
-        snapshotPathText,
-        expectedFileName,
-        snapshotSha256
-    );
-    if (!snapshotResult.valid || snapshotResult.content === null) {
-        return { content: null, resolvedPath: null, invalidSnapshot: true };
-    }
-    if (!validateReviewCycleReceiptSnapshotBinding(
-        options.artifactIndex,
-        options.taskId,
-        options.reviewType,
-        options.details,
-        snapshotSha256
-    )) {
-        return { content: null, resolvedPath: null, invalidSnapshot: true };
-    }
-    return {
-        content: snapshotResult.content,
-        resolvedPath: path.resolve(resolveReviewCycleReviewsRoot(options.repoRoot), expectedFileName),
-        invalidSnapshot: false
-    };
-}
-
-function readValidatedReviewCycleReceiptSnapshot(options: {
-    artifactIndex: ReviewAttemptArtifactIndex;
-    repoRoot: string;
-    taskId: string;
-    reviewType: string;
-    details: Record<string, unknown> | null;
-    reviewArtifactSha256: string;
-}): { receipt: Record<string, unknown> | null; invalidSnapshot: boolean } {
-    const receiptSnapshotSha256 = normalizeReviewCycleSha256(
-        options.details?.receipt_snapshot_sha256 ?? options.details?.receiptSnapshotSha256
-    );
-    const receiptSnapshotPath = options.details?.receipt_snapshot_path ?? options.details?.receiptSnapshotPath;
-    if (!receiptSnapshotSha256 && !String(receiptSnapshotPath || '').trim()) {
-        return { receipt: null, invalidSnapshot: false };
-    }
-    if (!receiptSnapshotSha256) {
-        return { receipt: null, invalidSnapshot: true };
-    }
-    const receiptResult = options.artifactIndex.readJsonSnapshot(
-        receiptSnapshotPath,
-        `${options.taskId}-${options.reviewType}-receipt-${receiptSnapshotSha256}.json`,
-        receiptSnapshotSha256
-    );
-    const receipt = receiptResult.record;
-    if (!receipt || receipt.task_id !== options.taskId || receipt.review_type !== options.reviewType) {
-        return { receipt: null, invalidSnapshot: true };
-    }
-    if (normalizeReviewCycleSha256(receipt.review_artifact_sha256) !== options.reviewArtifactSha256) {
-        return { receipt: null, invalidSnapshot: true };
-    }
-    return { receipt, invalidSnapshot: false };
-}
-
-function getReviewCycleValidationArtifactVerdict(options: {
-    artifactIndex: ReviewAttemptArtifactIndex;
-    repoRoot: string;
-    taskId: string;
-    reviewType: string;
-    details: Record<string, unknown> | null;
-    reviewArtifactSha256: string;
-}): ReviewCycleArtifactVerdictResult | null {
-    const receiptResult = readValidatedReviewCycleReceiptSnapshot(options);
-    if (receiptResult.invalidSnapshot) {
-        return { failed: null, invalidSnapshot: true };
-    }
-    if (!receiptResult.receipt || !receiptResult.receipt.review_findings_validation) {
-        return null;
-    }
-    const reusedExistingReview = receiptResult.receipt.reused_existing_review === true;
-    const validationResult = validateReviewFindingsValidationArtifactForReceipt({
-        receipt: receiptResult.receipt,
-        reviewArtifactPath: String(options.details?.review_artifact_path ?? options.details?.reviewArtifactPath ?? ''),
-        expectedTaskId: options.taskId,
-        expectedReviewType: options.reviewType,
-        expectedReviewOutputSha256: typeof receiptResult.receipt.review_output_sha256 === 'string'
-            ? receiptResult.receipt.review_output_sha256
-            : null,
-        expectedReviewArtifactSha256: options.reviewArtifactSha256,
-        expectedReviewContextPath: reusedExistingReview
-            ? null
-            : String(options.details?.review_context_path ?? options.details?.reviewContextPath ?? '').trim() || null,
-        expectedReviewContextSha256: reusedExistingReview
-            ? normalizeReviewCycleSha256(receiptResult.receipt.reused_from_review_context_sha256)
-            : normalizeReviewCycleSha256(options.details?.review_context_sha256 ?? options.details?.reviewContextSha256),
-        expectedPreflightSha256: reusedExistingReview
-            ? null
-            : normalizeReviewCycleSha256(options.details?.preflight_sha256 ?? options.details?.preflightSha256),
-        expectedScopeSha256: reusedExistingReview
-            ? null
-            : normalizeReviewCycleSha256(options.details?.scope_sha256 ?? options.details?.scopeSha256),
-        expectedReviewScopeSha256: reusedExistingReview
-            ? normalizeReviewCycleSha256(receiptResult.receipt.reused_from_review_scope_sha256)
-            : normalizeReviewCycleSha256(options.details?.review_scope_sha256 ?? options.details?.reviewScopeSha256),
-        expectedCodeScopeSha256: reusedExistingReview
-            ? normalizeReviewCycleSha256(receiptResult.receipt.reused_from_code_scope_sha256)
-            : normalizeReviewCycleSha256(options.details?.code_scope_sha256 ?? options.details?.codeScopeSha256),
-        expectedReviewTreeStateSha256: reusedExistingReview
-            ? normalizeReviewCycleSha256(receiptResult.receipt.reused_from_review_tree_state_sha256)
-            : normalizeReviewCycleSha256(options.details?.review_tree_state_sha256 ?? options.details?.reviewTreeStateSha256),
-        requireAccepted: true,
-        preferSnapshot: true
-    });
-    if (!validationResult.valid) {
-        return { failed: null, invalidSnapshot: true };
-    }
-    const policyResolution = resolveLockedReviewFindingPolicyFromReceiptDisposition(receiptResult.receipt);
-    return {
-        failed: reviewFindingsValidationArtifactHasBlockingFindings(validationResult.artifact, policyResolution),
-        invalidSnapshot: false
-    };
 }
 
 function getReviewCycleArtifactVerdict(
@@ -428,6 +260,11 @@ function buildLatestFailedReviewSummary(
     };
 }
 
+/** A restart or task entry after a result starts its repeat, so that result is no longer what the task relies on. */
+const REVIEW_HISTORY_RESTART_BOUNDARIES = new Set([
+    'REVIEW_CYCLE_RESTARTED', 'COHERENT_CYCLE_RESTARTED', 'TASK_MODE_ENTERED', 'TASK_RESET'
+]);
+
 function readReviewCycleGuardAttemptsUnlocked(
     repoRoot: string,
     timelinePath: string,
@@ -441,7 +278,8 @@ function readReviewCycleGuardAttemptsUnlocked(
         return {
             attempts: [],
             timelineValid: false,
-            latestFailedReview: null
+            latestFailedReview: null,
+            lostCurrentResultReviewTypes: []
         };
     }
 
@@ -459,11 +297,64 @@ function readReviewCycleGuardAttemptsUnlocked(
     const excludedReviewTypes = new Set(reviewCycleGuardConfig.excluded_review_types.map((entry) => entry.trim().toLowerCase()).filter(Boolean));
     let malformedReviewCycleEvent = false;
     let latestFailedReview: NextStepReviewCycleLatestFailedReview | null = null;
+    // A lost or altered immutable snapshot is lost evidence of that review only, never a damaged timeline.
+    const latestRecordedByLane = new Map<string, { sequence: number; lostSnapshot: boolean }>();
+    let lostSupersededSnapshot = false;
+    let latestAllLaneRestartSequence = -1;
+    const latestLaneRestartSequence = new Map<string, number>();
     let sequence = 0;
     let pending = '';
     const file = fs.openSync(resolvedPath, 'r');
     const buffer = Buffer.alloc(64 * 1024);
 
+    // Lanes whose latest recorded result lost its snapshot and that no later restart has already sent back to review.
+    const lostCurrentResultReviewTypes = (): string[] => [...latestRecordedByLane.entries()]
+        .filter(([lane, latest]) => latest.lostSnapshot && latest.sequence > latestAllLaneRestartSequence
+            && latest.sequence > (latestLaneRestartSequence.get(lane) ?? -1))
+        .map(([lane]) => lane);
+    const timelineIsValid = (): boolean => {
+        if (malformedReviewCycleEvent) return false;
+        if (!lostSupersededSnapshot) return true;
+        // Authenticate the timeline before using it to separate open attempts from closed archives.
+        const openRecords: Array<Readonly<Record<string, unknown>>> = [];
+        const inspection = inspectTaskEventFile(resolvedPath, taskId, { onIntegrityEvent: event => {
+            if (isAuthenticatedReviewRestartEvent(event, taskId)) openRecords.length = 0;
+            else if (event.event_type === 'REVIEW_RECORDED') openRecords.push(event);
+        } });
+        if (inspection.status !== 'PASS' || inspection.violations.length) return false;
+        const latestByLane = new Map<string, number>();
+        const detailsOf = (event: Readonly<Record<string, unknown>>): Record<string, unknown> | null => (
+            event.details && typeof event.details === 'object' && !Array.isArray(event.details)
+                ? event.details as Record<string, unknown> : null
+        );
+        openRecords.forEach((event, index) => latestByLane.set(getTimelineReviewType(detailsOf(event)), index));
+        return openRecords.every((event, index) => {
+            const details = detailsOf(event), lane = getTimelineReviewType(details);
+            const hasReceiptSnapshot = Boolean(getTimelineDetailText(details, ['receipt_snapshot_path', 'receiptSnapshotPath'])
+                || getTimelineDetailText(details, ['receipt_snapshot_sha256', 'receiptSnapshotSha256']));
+            if (excludedReviewTypes.has(lane) || latestByLane.get(lane) === index
+                || !hasReceiptSnapshot
+                || !getTimelineDetailText(details, ['review_artifact_snapshot_path', 'reviewArtifactSnapshotPath'])) return true;
+            // A later reuse record of the lane rebinds this very immutable snapshot: losing it is the loss of the latest
+            // result, which lane-specific recovery repeats, never damaged history of a separate earlier result.
+            const latest = detailsOf(openRecords[latestByLane.get(lane) ?? index]);
+            const snapshotSha256 = (record: Record<string, unknown> | null) => normalizeReviewCycleSha256(
+                record?.review_artifact_snapshot_sha256 ?? record?.reviewArtifactSnapshotSha256);
+            if (latest?.reused_existing_review === true && snapshotSha256(details) !== null
+                && snapshotSha256(latest) === snapshotSha256(details)) return true;
+            // An earlier committed receipt in the open cycle is still relied upon. Closed archives are checked
+            // by the full audit, while the latest lost result is routed to lane-specific recovery.
+            try {
+                const options = { artifactIndex, repoRoot, taskId, reviewType: lane, details };
+                const artifact = resolveValidatedReviewCycleArtifactForVerdict(options);
+                if (artifact.invalidSnapshot) return false;
+                const sha256 = normalizeReviewCycleSha256(details?.review_artifact_snapshot_sha256 ?? details?.reviewArtifactSnapshotSha256);
+                return sha256 !== null && getReviewCycleValidationArtifactVerdict({ ...options, reviewArtifactSha256: sha256 })?.invalidSnapshot !== true;
+            } catch {
+                return false;
+            }
+        });
+    };
     const handleLine = (rawLine: string): boolean => {
         const line = rawLine.trim();
         if (!line) {
@@ -477,6 +368,18 @@ function readReviewCycleGuardAttemptsUnlocked(
             return reviewCycleGuardConfig.action === 'BLOCK_FOR_OPERATOR_DECISION';
         } finally {
             sequence += 1;
+        }
+        if (event && REVIEW_HISTORY_RESTART_BOUNDARIES.has(event.event_type)) {
+            // A review-cycle restart repeats only the lanes it invalidated; a restart without that list, a coherent
+            // restart, a task entry or a reset repeats every lane.
+            const invalidated = event.event_type === 'REVIEW_CYCLE_RESTARTED' ? event.details?.invalidated_review_types : null;
+            if (Array.isArray(invalidated)) {
+                for (const lane of invalidated) {
+                    if (typeof lane === 'string' && lane.trim()) latestLaneRestartSequence.set(lane.trim().toLowerCase(), event.sequence);
+                }
+            } else {
+                latestAllLaneRestartSequence = event.sequence;
+            }
         }
         if (!event || event.event_type !== 'REVIEW_RECORDED') {
             return false;
@@ -501,10 +404,20 @@ function readReviewCycleGuardAttemptsUnlocked(
         const artifactVerdict = event.event_type === 'REVIEW_RECORDED' && hasArtifactEvidence
             ? getReviewCycleArtifactVerdict(artifactIndex, repoRoot, taskId, reviewType, event.details, verdictCache)
             : { failed: null, invalidSnapshot: false };
-        if (artifactVerdict.invalidSnapshot) {
-            malformedReviewCycleEvent = true;
+        const countedLane = reviewType.trim().toLowerCase();
+        if (!excludedReviewTypes.has(countedLane) && latestRecordedByLane.get(countedLane)?.lostSnapshot) {
+            lostSupersededSnapshot = true;
         }
-        const failed = timelineFailure ?? artifactVerdict.failed ?? false;
+        latestRecordedByLane.set(countedLane, { sequence: event.sequence, lostSnapshot: artifactVerdict.invalidSnapshot });
+        if (artifactVerdict.invalidSnapshot && excludedReviewTypes.has(countedLane)) {
+            // Excluded review types never count toward the guard, so their lost history changes nothing here.
+            return false;
+        }
+        // Without its snapshot the attempt counts from the gate-signed verdict; an unreadable verdict counts as
+        // failed, which can only tighten the limit.
+        const failed = artifactVerdict.invalidSnapshot
+            ? timelineFailure ?? getSignedDispositionFailure(event.details) ?? true
+            : timelineFailure ?? artifactVerdict.failed ?? false;
         const hasReviewArtifactPath = Boolean(getTimelineDetailText(event.details, ['review_artifact_path', 'reviewArtifactPath']));
         const passed = !failed && (
             timelineFailure === false
@@ -551,9 +464,10 @@ function readReviewCycleGuardAttemptsUnlocked(
                 pending = pending.slice(newlineIndex + 1);
                 if (handleLine(line)) {
                     return {
-                        attempts: [...attemptsByKey.values()].sort((left, right) => left.lastSequence - right.lastSequence),
-                        timelineValid: !malformedReviewCycleEvent,
-                        latestFailedReview
+                        attempts: countNextStepArrayCopy('visit:next-step-review-cycle-guard-attempts:copy:554', [...attemptsByKey.values()]).sort((left, right) => (countNextStepWork('visit:next-step-review-cycle-guard-attempts:event:554'), left.lastSequence - right.lastSequence)),
+                        timelineValid: timelineIsValid(),
+                        latestFailedReview,
+                        lostCurrentResultReviewTypes: lostCurrentResultReviewTypes()
                     };
                 }
                 newlineIndex = pending.indexOf('\n');
@@ -561,9 +475,10 @@ function readReviewCycleGuardAttemptsUnlocked(
         } while (bytesRead > 0);
         if (pending.trim() && handleLine(pending.replace(/\r$/, ''))) {
             return {
-                attempts: [...attemptsByKey.values()].sort((left, right) => left.lastSequence - right.lastSequence),
-                timelineValid: !malformedReviewCycleEvent,
-                latestFailedReview
+                attempts: countNextStepArrayCopy('visit:next-step-review-cycle-guard-attempts:copy:564', [...attemptsByKey.values()]).sort((left, right) => (countNextStepWork('visit:next-step-review-cycle-guard-attempts:event:564'), left.lastSequence - right.lastSequence)),
+                timelineValid: timelineIsValid(),
+                latestFailedReview,
+                lostCurrentResultReviewTypes: lostCurrentResultReviewTypes()
             };
         }
     } finally {
@@ -571,9 +486,10 @@ function readReviewCycleGuardAttemptsUnlocked(
     }
 
     return {
-        attempts: [...attemptsByKey.values()].sort((left, right) => left.lastSequence - right.lastSequence),
-        timelineValid: !malformedReviewCycleEvent,
-        latestFailedReview
+        attempts: countNextStepArrayCopy('visit:next-step-review-cycle-guard-attempts:copy:574', [...attemptsByKey.values()]).sort((left, right) => (countNextStepWork('visit:next-step-review-cycle-guard-attempts:event:574'), left.lastSequence - right.lastSequence)),
+        timelineValid: timelineIsValid(),
+        latestFailedReview,
+        lostCurrentResultReviewTypes: lostCurrentResultReviewTypes()
     };
 }
 

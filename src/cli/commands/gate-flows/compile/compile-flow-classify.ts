@@ -1,11 +1,25 @@
+import { captureClosedReviewGate } from '../../../../gates/review-attempts/review-closed-cycle-capture';
+import { publishClosedReviewAfterGate } from '../../../../gates/review-attempts/review-closed-cycle-gate-hooks';
+import { splitGeneratedRuntimeControlPlaneArtifacts } from '../../../../gates/shared/generated-runtime-artifacts';
+import { assertNoInstalledBundleScope } from '../../../../gates/protected-control-plane/installed-bundle-guard';
 import * as fs from 'node:fs';
+import { freezeProjectValidationAdmission } from '../../../../gates/project-validation/authority';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isPlainRecord } from '../../../../core/records';
+import { readValidationFile } from '../../../../core/project-validation-identity';
+import { computeTaskCriteriaBinding } from '../../../../gates/review-context/review-context-task-criteria-binding';
+import { preflightSnapshotPath, readLostPreflightSnapshot, restoredPreflightText } from '../../../../gates/preflight/preflight-restoration';
+import { hasAuthenticatedZeroDiffAuditScope } from '../../../../gates/next-step/next-step-preflight-workspace-readiness';
 import {
     emitMandatoryPreflightFailedEvent,
     emitMandatoryPreflightStartedEvent
 } from '../../../../gate-runtime/lifecycle-events';
-import { appendMandatoryTaskEvent, assertValidTaskId } from '../../../../gate-runtime/task-events';
+import { appendMandatoryTaskEvent, assertValidTaskId, inspectTaskEventFile } from '../../../../gate-runtime/task-events';
+import { readRestartReviewClassification } from '../../../../gates/review-remediation/review-remediation-classification-evidence';
+import { getReviewRemediationDeltaClassificationViolations } from '../../../../gates/review-remediation/review-remediation-validation-evidence';
+import type { ReviewRemediationDeltaClassification } from '../../../../gates/review-remediation/review-remediation-delta';
+import { getAuthoritativeReviewRemediationDecisionViolations } from '../../../../gates/review-remediation/review-remediation-recovery-routing';
 import { acquireFilesystemLock, releaseFilesystemLock } from '../../../../gate-runtime/task-events-locking';
 import { buildBudgetForecast, resolveDepthEscalation, resolveRiskAwareDepth } from '../../../../gate-runtime/budget-preflight';
 import {
@@ -41,6 +55,8 @@ import {
 import { detectCodeChanged } from '../../../../gates/preflight/preflight-code-change';
 import {
     applyTaskRequiredReviewDeclaration,
+    mergeTaskRequiredReviewDeclarations,
+    resolveTaskPlanRequiredReviewDeclaration,
     resolveTaskRequiredReviewDeclaration
 } from '../../../../gates/preflight/classify-change-task-required-reviews';
 import {
@@ -150,13 +166,25 @@ function reconcileProfileGuardrailsWithRequiredReviews(
     };
 }
 
-function applyEffectiveTaskPolicyToPreflightResult(
+function requiresCodeReviewSafetyFloor(
+    result: ClassifyChangeResult,
+    policy: ReturnType<typeof resolveTaskProfileSelection>['effective_policy'] | null
+): boolean {
+    return result.mode === 'FULL_PATH'
+        && (result.scope_category === 'code' || result.scope_category === 'mixed')
+        && policy?.guardrail_diagnostics?.is_code_changing_task === true
+        && policy.guardrail_diagnostics.decisions.some(decision =>
+            decision.review_type === 'code' && decision.effective_value === true);
+}
+
+export function applyEffectiveTaskPolicyToPreflightResult(
     result: ClassifyChangeResult,
     effectiveTaskPolicy: ReturnType<typeof resolveTaskProfileSelection>['effective_policy']
 ): void {
     const guardrailDecisions = new Map(
         (effectiveTaskPolicy.guardrail_diagnostics?.decisions || []).map((decision) => [decision.review_type, decision])
     );
+    const codeReviewSafetyFloor = requiresCodeReviewSafetyFloor(result, effectiveTaskPolicy);
     for (const [reviewType, currentValue] of Object.entries(result.required_reviews)) {
         const guardrailDecision = guardrailDecisions.get(reviewType);
         if (guardrailDecision?.decision === 'zero_diff_no_reviewable_scope') {
@@ -169,6 +197,7 @@ function applyEffectiveTaskPolicyToPreflightResult(
                 guardrailDecision.profile_wanted === true
                 || guardrailDecision.decision === 'profile_forced'
                 || guardrailDecision.decision === 'domain_triggered'
+                || (reviewType === 'code' && codeReviewSafetyFloor)
             )
         ) {
             result.required_reviews[reviewType] = true;
@@ -273,26 +302,32 @@ function readApprovedTaskPlanScopeFiles(
     taskId: string,
     taskModeEvidence: ReturnType<typeof getTaskModeEvidence>
 ): string[] {
+    const plan = readApprovedTaskPlan(repoRoot, taskId, taskModeEvidence);
+    return plan ? normalizePortablePathList(plan.scope_files) : [];
+}
+
+/** The task-mode-bound plan when it is approved, for this task and unchanged since entry; otherwise null. */
+function readApprovedTaskPlan(
+    repoRoot: string,
+    taskId: string,
+    taskModeEvidence: ReturnType<typeof getTaskModeEvidence>
+): ReturnType<typeof validateTaskPlan> | null {
     const planMetadata = taskModeEvidence.plan;
     if (!planMetadata?.plan_path || !planMetadata.plan_sha256) {
-        return [];
+        return null;
     }
     try {
         const planFilePath = gateHelpers.resolvePathInsideRepo(planMetadata.plan_path, repoRoot, { allowMissing: false });
         if (!planFilePath || !fs.existsSync(planFilePath) || !fs.statSync(planFilePath).isFile()) {
-            return [];
+            return null;
         }
         const validatedPlan = validateTaskPlan(JSON.parse(fs.readFileSync(planFilePath, 'utf8')));
         if (validatedPlan.task_id !== taskId || !isApprovedPlan(validatedPlan)) {
-            return [];
+            return null;
         }
-        const currentDigest = computeTaskPlanDigest(validatedPlan);
-        if (currentDigest !== planMetadata.plan_sha256) {
-            return [];
-        }
-        return normalizePortablePathList(validatedPlan.scope_files);
+        return computeTaskPlanDigest(validatedPlan) === planMetadata.plan_sha256 ? validatedPlan : null;
     } catch {
-        return [];
+        return null;
     }
 }
 
@@ -311,6 +346,7 @@ export interface ClassifyChangeCommandOptions {
     rulePackPath?: string;
     forceAllDomainReviews?: unknown;
     forceCodeReview?: unknown;
+    remediationRequiredReviewTypes?: readonly string[];
     outputPath?: string;
     metricsPath?: string;
     emitMetrics?: unknown;
@@ -329,19 +365,74 @@ interface PreflightFailureDiagnostics {
     include_untracked?: boolean;
 }
 
+/**
+ * Owner reviews that earlier fixes of this task entry made required. A restart without authenticated
+ * owners adds none: a task from an older version or a moved repository must not stop preflight.
+ */
+export function collectRestartRequiredReviewTypes(orchestratorRoot: string, taskId: string): string[] {
+    const restarts: Record<string, unknown>[] = [];
+    const integrity = inspectTaskEventFile(path.join(orchestratorRoot, 'runtime/task-events', taskId + '.jsonl'), taskId, {
+        onIntegrityEvent: (event) => {
+            if (['TASK_MODE_ENTERED', 'TASK_RESET', 'TASK_DISCARDED'].includes(String(event.event_type))) restarts.length = 0;
+            if (event.event_type === 'REVIEW_CYCLE_RESTARTED' && event.outcome === 'PASS' && isPlainRecord(event.details)) {
+                restarts.push(event.details);
+            }
+        }
+    });
+    if (!integrity.status.startsWith('PASS')) return [];
+    const owners = new Set<string>();
+    for (const details of restarts) {
+        try {
+            const classification = readRestartReviewClassification({
+                reviewsRoot: path.join(orchestratorRoot, 'runtime/reviews'), taskId, details
+            });
+            if (!isPlainRecord(classification) || classification.source !== 'delta') continue;
+            const delta = classification.delta;
+            const decision = details.authoritative_review_decision;
+            if (details.task_id !== taskId || details.status !== 'PASSED'
+                || details.event_type !== 'REVIEW_CYCLE_RESTARTED'
+                || !isPlainRecord(delta) || delta.task_id !== taskId
+                || getReviewRemediationDeltaClassificationViolations(delta as unknown as ReviewRemediationDeltaClassification).length
+                || getAuthoritativeReviewRemediationDecisionViolations(decision, { expectedTaskId: taskId }).length
+                || !isPlainRecord(decision) || decision.status !== 'READY'
+                || decision.preflight_sha256 !== details.preflight_sha256
+                || decision.classification_sha256 !== delta.classification_sha256) continue;
+            if (isPlainRecord(delta.mode_policy_assessment) && Array.isArray(delta.mode_policy_assessment.full_review_types)) {
+                for (const owner of delta.mode_policy_assessment.full_review_types) owners.add(String(owner));
+            }
+        } catch { /* An unreadable older restart has no authenticated owners. */ }
+    }
+    return [...owners];
+}
+
 export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions): { outputText: string } {
     const repoRoot = path.resolve(String(options.repoRoot || '.'));
     const orchestratorRoot = resolveOrchestratorRoot(repoRoot);
     const resolvedTaskId = gateHelpers.resolveTaskId(options.taskId || '', options.outputPath || '');
     const resolvedTaskModePath = String(options.taskModePath || '');
-    if (resolvedTaskId) {
-        assertValidTaskId(resolvedTaskId);
+    if (resolvedTaskId) assertValidTaskId(resolvedTaskId);
+    let lostPreflight: ReturnType<typeof readLostPreflightSnapshot> = null;
+    try {
+        const candidateOutputPath = resolveClassifyChangeOutputPath(repoRoot, resolvedTaskId || null, options.outputPath);
+        if (resolvedTaskId && candidateOutputPath) {
+            lostPreflight = readLostPreflightSnapshot(repoRoot, resolvedTaskId, candidateOutputPath);
+        }
+    } catch {
+        // The ordinary classification path records and reports invalid destinations or evidence below.
+    }
+    let started = false;
+    const emitStarted = (): void => {
+        if (!resolvedTaskId || started) return;
         const includeUntrackedForStart = parseBooleanOption(options.includeUntracked, options.useStaged ? false : true);
         emitMandatoryPreflightStartedEvent(orchestratorRoot, resolvedTaskId, {
             task_intent: String(options.taskIntent || ''),
             include_untracked: includeUntrackedForStart,
             use_staged: options.useStaged === true
         });
+        started = true;
+    };
+    if (resolvedTaskId) {
+        if (!lostPreflight) emitStarted();
     }
 
     let prePreflightSequenceLockHandle: ReturnType<typeof acquireFilesystemLock>['handle'] | null = null;
@@ -349,6 +440,10 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
     try {
     const explicitChangedFilesProvided = options.changedFiles !== undefined;
     const explicitChangedFiles = expandValueList(options.changedFiles, { splitDelimiters: true });
+    // Generated evidence is excluded by the snapshot, never admitted as task implementation scope.
+    const explicitReviewableFiles = splitGeneratedRuntimeControlPlaneArtifacts(explicitChangedFiles
+        .map(file => path.relative(repoRoot, path.resolve(repoRoot, file)))).reviewableFiles;
+    assertNoInstalledBundleScope(repoRoot, explicitReviewableFiles);
     const includeUntracked = parseBooleanOption(options.includeUntracked, options.useStaged ? false : true);
     const requestedDetectionSource = String(options.detectionSource || '').trim().toLowerCase();
     const requestedSplitCheckpointRange = parseSplitCheckpointDetectionSource(requestedDetectionSource);
@@ -400,6 +495,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
             { noCache: true, readOnly: true }
         )
         : ordinaryWorkspaceSnapshot!;
+    assertNoInstalledBundleScope(repoRoot, workspaceSnapshot.changed_files);
     const authorizedFiles = Array.isArray(workspaceSnapshot.authorized_files)
         ? workspaceSnapshot.authorized_files
         : workspaceSnapshot.changed_files;
@@ -422,8 +518,10 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
     const reviewCapabilities = getReviewCapabilities(repoRoot);
     const reviewExecutionPolicy = loadReviewExecutionPolicyConfig(repoRoot);
     const isSourceCheckout = gateHelpers.isOrchestratorSourceCheckout(repoRoot);
+    const projectValidationAdmission = freezeProjectValidationAdmission(repoRoot);
     const result: ClassifyChangeResult = classifyChange({
-        normalizedFiles: authorizedFiles,
+        declaredTestPaths: projectValidationAdmission.declared_test_paths,
+        normalizedFiles: workspaceSnapshot.changed_files,
         repoRoot,
         isSourceCheckout,
         taskIntent: String(options.taskIntent || ''),
@@ -443,6 +541,8 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
         reviewExecutionPolicyMode: reviewExecutionPolicy.mode
     });
     (result as unknown as Record<string, unknown>).authorized_files = authorizedFiles;
+    const projectValidation = projectValidationAdmission.binding;
+    if (projectValidation) (result as unknown as Record<string, unknown>).project_validation = projectValidation;
     result.changed_files = workspaceSnapshot.changed_files;
     const actualZeroDiffDetected = workspaceSnapshot.changed_files.length === 0;
     result.zero_diff_guard = {
@@ -481,6 +581,13 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
         result.metrics.ignored_generated_runtime_files_count = ignoredGeneratedRuntimeFiles.length;
         result.triggers.ignored_generated_runtime_files = ignoredGeneratedRuntimeFiles;
         result.workspace_hygiene_warnings = buildGeneratedRuntimeArtifactHygieneWarnings(ignoredGeneratedRuntimeFiles);
+    }
+
+    const ignoredBuildOutputFiles = workspaceSnapshot.ignored_build_output_files;
+    result.metrics.ignored_build_output_files_count = ignoredBuildOutputFiles.length;
+    result.triggers.ignored_build_output_files = ignoredBuildOutputFiles;
+    if (ignoredBuildOutputFiles.length > 0) {
+        result.workspace_hygiene_warnings.push(`Excluded build output from task scope: ${ignoredBuildOutputFiles.join(', ')}.`);
     }
 
     const protectedFilesSnapshot = gateHelpers.scanProtectedPathHashes(
@@ -554,11 +661,18 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
         const rawTaskProfile = taskModeEvidence.task_profile || taskQueueMetadata?.profile || null;
         const profilesConfigPath = path.join(orchestratorRoot, 'live', 'config', 'profiles.json');
         try {
-            const taskRequiredReviewDeclaration = resolveTaskRequiredReviewDeclaration({
-                taskId: resolvedTaskId,
-                notes: taskQueueMetadata?.notes,
-                reviewCapabilities
-            });
+            const taskRequiredReviewDeclaration = mergeTaskRequiredReviewDeclarations(
+                resolveTaskRequiredReviewDeclaration({
+                    taskId: resolvedTaskId,
+                    notes: taskQueueMetadata?.notes,
+                    reviewCapabilities
+                }),
+                resolveTaskPlanRequiredReviewDeclaration({
+                    taskId: resolvedTaskId,
+                    requiredReviews: readApprovedTaskPlan(repoRoot, resolvedTaskId, taskModeEvidence)?.required_reviews,
+                    reviewCapabilities
+                })
+            );
             if (taskRequiredReviewDeclaration) {
                 result.task_required_review_declaration = taskRequiredReviewDeclaration;
                 applyTaskRequiredReviewDeclaration(result.required_reviews, taskRequiredReviewDeclaration);
@@ -567,6 +681,32 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
             preflightErrors.push(error instanceof Error ? error.message : String(error));
         }
         const domainSurface = buildDomainReviewSurface(result);
+        const zeroDiffReviewPolicyRefreshAllowed = !parseBooleanOption(options.forceAllDomainReviews, false)
+            && !parseBooleanOption(options.forceCodeReview, false)
+            && (result.task_required_review_declaration?.applied_reviews.length || 0) === 0;
+        (result.triggers as unknown as Record<string, unknown>).zero_diff_review_policy_refresh_allowed =
+            actualZeroDiffDetected && zeroDiffReviewPolicyRefreshAllowed;
+        let authenticatedNoOpScope = false;
+        if (actualZeroDiffDetected && zeroDiffReviewPolicyRefreshAllowed && result.detection_source === 'git_staged_only') {
+            try {
+                const previousPath = gateHelpers.joinOrchestratorPath(repoRoot,
+                    path.join('runtime', 'reviews', `${resolvedTaskId}-preflight.json`));
+                const previous: unknown = JSON.parse(fs.readFileSync(previousPath, 'utf8'));
+                if (isPlainRecord(previous) && isPlainRecord(previous.metrics)
+                    && isPlainRecord(previous.triggers)
+                    && previous.task_id === resolvedTaskId
+                    && previous.triggers.zero_diff_review_policy_refresh_allowed === true
+                    && (previous.detection_source === 'explicit_changed_files'
+                        || (previous.detection_source === result.detection_source
+                            && previous.metrics.scope_sha256 === result.metrics.scope_sha256
+                            && previous.metrics.scope_content_sha256 === result.metrics.scope_content_sha256
+                            && previous.metrics.changed_files_sha256 === result.metrics.changed_files_sha256))) {
+                    authenticatedNoOpScope = hasAuthenticatedZeroDiffAuditScope(repoRoot, previous);
+                }
+            } catch {
+                // Initial or malformed preflight evidence cannot remove profile reviews.
+            }
+        }
         const profileGuardrailOptions = {
             domainSurface,
             forceAllDomainReviews: parseBooleanOption(options.forceAllDomainReviews, false),
@@ -574,11 +714,12 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
             localizationOnlyScope: isLocalizationOnlyReviewTriggerScope(result),
             protectedControlPlaneChanged: result.triggers.protected_control_plane_changed === true,
             protectedControlPlaneDocsOnly: result.triggers.protected_control_plane_docs_only === true,
-            zeroDiffBaselineOnly: isZeroDiffBaselineOnlyNoReviewableScope(
+            zeroDiffBaselineOnly: zeroDiffReviewPolicyRefreshAllowed && isZeroDiffBaselineOnlyNoReviewableScope(
                 result,
                 domainSurface,
                 taskModeEvidence.planned_changed_files || [],
-                taskModeEvidence.dirty_workspace_baseline?.changed_files || []
+                taskModeEvidence.dirty_workspace_baseline?.changed_files || [],
+                authenticatedNoOpScope
             )
         };
         zeroDiffBaselineOnlyNoReviewableScope = profileGuardrailOptions.zeroDiffBaselineOnly;
@@ -694,6 +835,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
             repoRoot,
             changedFiles: changedWorkflowConfigFiles,
             currentFileHashes: workflowConfigChanges.current_file_hashes,
+            baselineFileHashes: workflowConfigChanges.baseline_file_hashes,
             taskId: taskModeEvidence.task_id
         });
         if (auditedWorkflowConfigProvenance.records.length > 0 || auditedWorkflowConfigProvenance.unaudited_files.length > 0) {
@@ -802,7 +944,8 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                 repoRoot,
                 taskId: resolvedTaskId,
                 taskModePath: options.taskModePath || '',
-                timelinePath
+                timelinePath,
+                preflightPath: resolveClassifyChangeOutputPath(repoRoot, resolvedTaskId || null, options.outputPath)
             }));
         }
         const hasExplicitScopeIsolation = explicitChangedFilesProvided || options.useStaged === true;
@@ -1064,6 +1207,13 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                 profileSnapshotSha256: taskProfileSnapshot?.snapshot_hash
                     || legacyCompatibilityBinding!.profile_snapshot_sha256,
                 legacyRequiredReviews: result.required_reviews,
+                codeReviewSafetyFloor: requiresCodeReviewSafetyFloor(result, effectiveTaskPolicy),
+                taskRequiredReviewIds: [...new Set([
+                    ...result.task_required_review_declaration?.applied_reviews ?? [],
+                    ...[...options.remediationRequiredReviewTypes ?? [],
+                        ...collectRestartRequiredReviewTypes(orchestratorRoot, resolvedTaskId)]
+                        .filter((id) => profileCatalogPolicy.lanes.some((lane) => lane.id === id && lane.capability_enabled))
+                ])],
                 scopeCategory: result.scope_category,
                 taskIntent: resolveEffectiveReviewTaskIntent(options.taskIntent, currentTaskSummary),
                 changedFiles: result.changed_files,
@@ -1110,7 +1260,11 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                 });
             }
         }
-        const preflightArtifactText = `${JSON.stringify(result, null, 2)}\n`;
+        // Optional-skill evidence must bind the bytes that will be published. A retained
+        // preflight can be selected here only after the freshly computed facts match it.
+        const retainedPreflightText = lostPreflight ? restoredPreflightText(lostPreflight, result) : null;
+        if (lostPreflight && !retainedPreflightText) emitStarted();
+        const preflightArtifactText = retainedPreflightText ?? `${JSON.stringify(result, null, 2)}\n`;
         const preflightSha256 = createHash('sha256').update(preflightArtifactText, 'utf8').digest('hex');
         writeTextArtifact(outputPath, preflightArtifactText);
         if (resolvedTaskId && optionalSkillPolicyEnabled) {
@@ -1175,7 +1329,49 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
     if (resolvedTaskId) {
         const codeChanged = detectCodeChanged(result as unknown as Record<string, unknown>, repoRoot);
         try {
-            appendMandatoryTaskEvent(
+            // Preserve the original classified cycle only after a fresh classification proves the
+            // same complete result, and after rechecking the authenticated snapshot and timeline.
+            const checkedSnapshot = lostPreflight && outputPath
+                ? readLostPreflightSnapshot(repoRoot, resolvedTaskId, outputPath, true) : null;
+            const restoredText = lostPreflight ? restoredPreflightText(lostPreflight, result) : null;
+            if (outputPath && lostPreflight && checkedSnapshot?.sha256 === lostPreflight.sha256
+                && restoredText && restoredPreflightText(checkedSnapshot, result) === restoredText) {
+                writeTextArtifact(outputPath, restoredText);
+                if (gateHelpers.fileSha256(outputPath) !== lostPreflight.sha256) {
+                    throw new Error('Restored preflight does not match its authenticated snapshot.');
+                }
+                appendMandatoryTaskEvent(orchestratorRoot, resolvedTaskId, 'PREFLIGHT_EVIDENCE_RESTORED', 'PASS',
+                    'Restored equivalent preflight evidence for the existing task cycle.', {
+                        output_path: normalizeOptionalPath(outputPath), output_sha256: lostPreflight.sha256
+                    });
+                return { outputText: restoredText };
+            }
+            if (!started) emitStarted();
+            let outputSha256: string | null = null;
+            if (outputPath && path.basename(outputPath) === `${resolvedTaskId}-preflight.json`) {
+                try {
+                    const current = readValidationFile(repoRoot,
+                        path.relative(repoRoot, outputPath).replace(/\\/gu, '/'), 1024 * 1024);
+                    const snapshotPath = preflightSnapshotPath(outputPath);
+                    writeTextArtifact(snapshotPath, current.bytes.toString('utf8'));
+                    const snapshot = readValidationFile(repoRoot,
+                        path.relative(repoRoot, snapshotPath).replace(/\\/gu, '/'), 1024 * 1024);
+                    if (snapshot.identity.sha256 === current.identity.sha256) outputSha256 = current.identity.sha256;
+                } catch {
+                    // Older or unretainable preflights keep their existing recovery behavior.
+                }
+            }
+            if (outputPath && outputSha256 === null) {
+                try {
+                    // Carry needs the actual classified bytes even for a custom output path or a
+                    // preflight too large for the optional recovery snapshot. Never hash replacement bytes.
+                    const current = readValidationFile(repoRoot,
+                        path.relative(repoRoot, outputPath).replace(/\\/gu, '/'), 8 * 1024 * 1024);
+                    if (current.bytes.toString('utf8') === `${JSON.stringify(result, null, 2)}\n`)
+                        outputSha256 = current.identity.sha256;
+                } catch { /* Unreadable or replaced output grants no historical carry authority. */ }
+            }
+            const admittedPreflight = appendMandatoryTaskEvent(
                 orchestratorRoot,
                 resolvedTaskId,
                 'PREFLIGHT_CLASSIFIED',
@@ -1186,10 +1382,13 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                 {
                     mode: result.mode,
                     output_path: normalizeOptionalPath(outputPath),
+                    output_sha256: outputSha256,
                     changed_files_count: result.metrics.changed_files_count,
                     changed_lines_total: result.metrics.changed_lines_total,
                     scope_sha256: result.metrics.scope_sha256,
                     scope_content_sha256: result.metrics.scope_content_sha256,
+                    task_criteria_sha256: computeTaskCriteriaBinding({ repoRoot, taskId: resolvedTaskId,
+                        preflight: result as unknown as Record<string, unknown> }).sha256,
                     code_changed: codeChanged,
                     required_reviews: result.required_reviews,
                     review_execution_policy: result.review_execution_policy ?? null,
@@ -1203,6 +1402,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                     depth_escalation: result.depth_escalation || null
                 }
             );
+            publishClosedReviewAfterGate(captureClosedReviewGate, { repoRoot, taskId: resolvedTaskId, kind: 'preflight' }, admittedPreflight);
         } catch (error: unknown) {
             removeArtifactIfExists(outputPath);
             throw new Error(
@@ -1217,6 +1417,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
     } catch (error: unknown) {
         if (resolvedTaskId) {
             try {
+                if (!started) emitStarted();
                 emitMandatoryPreflightFailedEvent(orchestratorRoot, resolvedTaskId, {
                     error: getErrorMessage(error),
                     task_intent: String(options.taskIntent || ''),

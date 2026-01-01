@@ -1,7 +1,8 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { cloneJsonValue, isPlainObject, mergeConfig } from '../../core/config-merge';
-import { ensureDirectory, pathExists } from '../../core/filesystem';
+import { pathExists } from '../../core/filesystem';
+import { bindContainedDestination, writeContainedFile } from '../../core/contained-filesystem';
 import { readJsonFile } from '../../core/json';
 import {
     buildDefaultWorkflowConfig,
@@ -25,6 +26,8 @@ import {
     buildDefaultReviewRemediationModePolicy,
     migrateReviewRemediationModePolicyLaneDefaults
 } from '../../policy/review-remediation-mode-policy';
+import { migrateLegacyManagedPathRegexes } from '../../policy/default-path-regexes';
+import { resolveActiveTaskIds } from '../../core/task-queue/active-task-state';
 import { isSourceCheckoutRoot } from '../../validators/workspace-layout/source-runtime';
 import type { InitProjectDiscovery } from './init-contracts';
 
@@ -282,6 +285,53 @@ function applyDiscoveredCompileGateCommand(
     };
 }
 
+function readExistingInitConfigs(
+    targetRoot: string,
+    templateRoot: string,
+    liveRoot: string
+): Map<string, Record<string, unknown> | null> {
+    const configs = new Map<string, Record<string, unknown> | null>();
+    // Reject any invalid existing input before this stage writes even an earlier config.
+    for (const configName of MANAGED_CONFIG_NAMES) {
+        if (!pathExists(path.join(templateRoot, `config/${configName}.json`))) continue;
+        const configPath = path.join(liveRoot, `config/${configName}.json`);
+        const binding = bindContainedDestination(targetRoot, configPath);
+        if (binding.missingAt !== null) {
+            configs.set(configName, null);
+            continue;
+        }
+        let config: Record<string, unknown> | null = null;
+        try {
+            if (configName === 'workflow-config') {
+                const result = readWorkflowConfigForMerge(configPath);
+                if (result.status === 'present') config = result.config;
+            } else {
+                const parsed = readJsonFile(configPath);
+                if (isPlainObject(parsed)) config = parsed;
+            }
+        } catch {
+            // Report the failed input without exposing JSON contents or parser diagnostics.
+        }
+        if (config === null) {
+            throw new Error(
+                `Existing ${configName} configuration cannot be read as a JSON object. `
+                + 'Repair the existing configuration before retrying; its contents have been preserved.'
+            );
+        }
+        configs.set(configName, config);
+    }
+    return configs;
+}
+
+export function hasAnyActiveTask(targetRoot: string, bundleRoot: string): boolean {
+    try {
+        return resolveActiveTaskIds(targetRoot, bundleRoot).size > 0;
+    } catch {
+        // An unreadable queue or runtime cannot prove that no task depends on the current config.
+        return true;
+    }
+}
+
 export function runInitConfigStage(
     options: RunInitConfigStageOptions
 ): InitConfigStageResult {
@@ -296,6 +346,7 @@ export function runInitConfigStage(
         tokenEconomyEnabled,
         dryRun
     } = options;
+    const existingConfigs = readExistingInitConfigs(targetRoot, templateRoot, liveRoot);
     const configMergeStatuses: Record<string, string> = {};
     let projectMemoryMaintenanceSummaryLine = buildProjectMemoryMaintenanceSummaryLine(
         buildDefaultWorkflowConfig().project_memory_maintenance
@@ -307,6 +358,8 @@ export function runInitConfigStage(
     for (const configName of MANAGED_CONFIG_NAMES) {
         const templateConfigPath = path.join(templateRoot, `config/${configName}.json`);
         const destConfigPath = path.join(liveRoot, `config/${configName}.json`);
+        let pendingWrite: string | null = null;
+        let preserveExistingConfig = false;
 
         if (!pathExists(templateConfigPath)) {
             configMergeStatuses[configName] = 'template_missing_preservation_skipped';
@@ -323,29 +376,23 @@ export function runInitConfigStage(
             );
             const hadExistingConfig = treatWorkflowConfigAsMissingBeforeRun
                 ? false
-                : pathExists(destConfigPath);
+                : (existingConfigs.get(configName) ?? null) !== null;
 
             if (configName === 'workflow-config') {
                 if (treatWorkflowConfigAsMissingBeforeRun || !workflowConfigExistedBeforeRun) {
                     workflowConfigReadStatus = 'missing';
                     existingConfig = null;
                 } else {
-                    const readResult = readWorkflowConfigForMerge(destConfigPath);
-                    workflowConfigReadStatus = readResult.status;
-                    existingConfig = readResult.config;
+                    existingConfig = existingConfigs.get(configName) ?? null;
+                    workflowConfigReadStatus = existingConfig === null ? 'missing' : 'present';
                 }
             } else if (hadExistingConfig) {
-                try {
-                    const parsedExistingConfig = readJsonFile(destConfigPath);
-                    existingConfig = isPlainObject(parsedExistingConfig)
-                        ? parsedExistingConfig
-                        : null;
-                } catch {
-                    existingConfig = null;
-                }
+                existingConfig = existingConfigs.get(configName) ?? null;
             }
 
             const replaceWithCanonicalTemplate = configName === 'garda.config';
+            const deferPathsMigration = configName === 'paths' && existingConfig !== null
+                && hasAnyActiveTask(targetRoot, path.dirname(liveRoot));
             const materializedConfig = replaceWithCanonicalTemplate
                 ? cloneJsonValue(templateConfig)
                 : configName === 'workflow-config'
@@ -361,7 +408,40 @@ export function runInitConfigStage(
                         ? mergeProfilesConfigWithTemplate(templateConfig, existingConfig, {
                             allowedReviewTypeIds: catalogReviewTypeIds
                         })
-                        : mergeConfig(templateConfig, existingConfig);
+                        : deferPathsMigration && existingConfig !== null
+                            ? cloneJsonValue(existingConfig)
+                            : mergeConfig(templateConfig, existingConfig);
+
+            if (configName === 'paths' && hadExistingConfig) {
+                // Uncustomized legacy stack-specific defaults follow the current template. Active
+                // tasks keep the exact classification config they started with; a later init migrates.
+                if (!deferPathsMigration) {
+                    migrateLegacyManagedPathRegexes(materializedConfig, templateConfig);
+                } else if (!dryRun) {
+                    const pendingConfig = mergeConfig(templateConfig, existingConfig);
+                    migrateLegacyManagedPathRegexes(pendingConfig, templateConfig);
+                    if (!isDeepStrictEqual(materializedConfig, pendingConfig)) {
+                        process.stderr.write('NOTICE: Stack-neutral default path patterns were not applied to '
+                            + 'live/config/paths.json because a task is active. After active tasks finish, run '
+                            + '"garda init --target-root . --init-answers-path garda-agent-orchestrator/runtime/init-answers.json" '
+                            + 'to apply them; customized patterns are never replaced.\n');
+                    }
+                }
+            }
+
+            if (configName === 'runtime-retention' && hadExistingConfig) {
+                const existingDaily = existingConfig?.daily_maintenance;
+                const existingPurge = existingConfig?.purge;
+                // Missing legacy mode fields meant preview; new defaults apply only to new installations.
+                if (isPlainObject(materializedConfig.daily_maintenance)
+                    && (!isPlainObject(existingDaily) || !Object.hasOwn(existingDaily, 'dry_run'))) {
+                    materializedConfig.daily_maintenance.dry_run = true;
+                }
+                if (isPlainObject(materializedConfig.purge)
+                    && (!isPlainObject(existingPurge) || !Object.hasOwn(existingPurge, 'require_confirm'))) {
+                    materializedConfig.purge.require_confirm = true;
+                }
+            }
 
             if (configName === 'review-catalog') {
                 catalogReviewTypeIds = normalizeReviewCatalog(materializedConfig)
@@ -386,9 +466,12 @@ export function runInitConfigStage(
             }
 
             if (!dryRun) {
-                const json = JSON.stringify(materializedConfig, null, 2);
-                ensureDirectory(path.dirname(destConfigPath));
-                fs.writeFileSync(destConfigPath, json, 'utf8');
+                preserveExistingConfig = !replaceWithCanonicalTemplate
+                    && existingConfig !== null
+                    && isDeepStrictEqual(existingConfig, materializedConfig);
+                if (!preserveExistingConfig) {
+                    pendingWrite = JSON.stringify(materializedConfig, null, 2);
+                }
             }
 
             configMergeStatuses[configName] = configName === 'workflow-config'
@@ -408,6 +491,11 @@ export function runInitConfigStage(
                         : 'no_existing_live_config_template_applied');
         } catch {
             configMergeStatuses[configName] = 'merge_failed_template_applied';
+        }
+        if (preserveExistingConfig) {
+            bindContainedDestination(targetRoot, destConfigPath);
+        } else if (pendingWrite !== null) {
+            writeContainedFile(targetRoot, destConfigPath, pendingWrite);
         }
     }
 

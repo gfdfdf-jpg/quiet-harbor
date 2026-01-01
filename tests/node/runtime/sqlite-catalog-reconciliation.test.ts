@@ -15,6 +15,8 @@ import { withRuntimeMutationGeneration } from '../../../src/gate-runtime/runtime
 import { buildRuntimeRetentionPreview } from '../../../src/lifecycle/runtime-policy/runtime-retention-policy';
 import { buildReportDataContract } from '../../../src/reports/report-data-contract';
 import { renderTaskRow } from '../../../src/reports/static-html/tasks-tab';
+import { inspectTrustedWindowsWriteAuthority } from '../../../src/gate-runtime/timeline/windows-acl-authority';
+import { getWindowsSystemDirectory } from '../../../src/core/windows-native-environment';
 import {
     buildCanonicalCatalogProjection,
     CanonicalCatalogInputError,
@@ -37,6 +39,102 @@ const TASK_ID = 'T-2000-1';
 const SECOND_TASK_ID = 'T-2000-2';
 const SQLITE_CATALOG_CAPABILITY = probeSqliteCatalogCapability();
 const sqliteCatalogTest = SQLITE_CATALOG_CAPABILITY.available ? test : test.skip;
+const childProcessModule = require('node:child_process') as typeof import('node:child_process');
+const originalSpawnSync = childProcessModule.spawnSync;
+let fixtureAclInspections = 0;
+
+sqliteCatalogTest('catalog ingestion reconstructs missing devices and rejects a different-device source descriptor', () => {
+    const workspaceRoot = createWorkspace('gao-catalog-device-');
+    const target = path.join(workspaceRoot, 'TASK.md');
+    const catalog = openDerivedSqliteCatalog(workspaceRoot);
+    assert.ok(catalog.status === 'available');
+    const mutableFs = fsModule as { -readonly [Key in keyof typeof fsModule]: typeof fsModule[Key] };
+    const originalLstat = mutableFs.lstatSync;
+    const originalOpen = mutableFs.openSync;
+    const originalFstat = mutableFs.fstatSync;
+    const originalClose = mutableFs.closeSync;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    let firstTargetFd: number | undefined;
+    const liveTargetFds = new Set<number>();
+    let substitute = false;
+    mutableFs.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+        const stat = Reflect.apply(originalLstat, mutableFs, args);
+        return stat ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat,
+            { dev: typeof stat.dev === 'bigint' ? 0n : 0 }) : stat;
+    }) as typeof fs.lstatSync;
+    mutableFs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+        const fd = Reflect.apply(originalOpen, mutableFs, args);
+        if (String(args[0]) === target) {
+            liveTargetFds.add(fd);
+            if (firstTargetFd === undefined) firstTargetFd = fd;
+        }
+        return fd;
+    }) as typeof fs.openSync;
+    mutableFs.fstatSync = ((...args: Parameters<typeof fs.fstatSync>) => {
+        const stat = Reflect.apply(originalFstat, mutableFs, args);
+        return substitute && args[0] === firstTargetFd && liveTargetFds.has(args[0])
+            ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat,
+                { dev: typeof stat.dev === 'bigint' ? stat.dev + 1n : stat.dev + 1 }) : stat;
+    }) as typeof fs.fstatSync;
+    mutableFs.closeSync = (fd: number) => {
+        liveTargetFds.delete(fd);
+        originalClose(fd);
+    };
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+        assert.ok(buildCanonicalCatalogProjection(workspaceRoot).sourceFingerprints.some(source => source.sourcePath === 'TASK.md'));
+        firstTargetFd = undefined;
+        substitute = true;
+        assert.throws(() => buildCanonicalCatalogProjection(workspaceRoot), CanonicalCatalogInputError);
+    } finally {
+        mutableFs.lstatSync = originalLstat;
+        mutableFs.openSync = originalOpen;
+        mutableFs.fstatSync = originalFstat;
+        mutableFs.closeSync = originalClose;
+        Object.defineProperty(process, 'platform', platform);
+        catalog.catalog.close();
+        fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+});
+
+test.before(() => {
+    if (process.platform !== 'win32') return;
+    const trustedAclCommand = path.join(getWindowsSystemDirectory(), 'icacls.exe');
+    childProcessModule.spawnSync = ((command: string, args: string[], options: unknown) => {
+        if (command.toLowerCase() !== trustedAclCommand.toLowerCase()) {
+            return originalSpawnSync(command, args, options as never);
+        }
+        const inspectedPath = String(args[0] || 'fixture');
+        fixtureAclInspections += 1;
+        const stdout = `${inspectedPath} BUILTIN\\Users:(I)(RX)\r\n`;
+        return {
+            pid: 0,
+            output: [null, stdout, ''],
+            stdout,
+            stderr: '',
+            status: 0,
+            signal: null,
+            error: undefined
+        };
+    }) as typeof originalSpawnSync;
+});
+
+test.after(() => {
+    childProcessModule.spawnSync = originalSpawnSync;
+});
+
+test('catalog fixture intercepts the trusted native ACL tool instead of inspecting host permissions', {
+    skip: process.platform !== 'win32' ? 'Windows ACL fixture is unavailable.' : false
+}, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-catalog-acl-fixture-'));
+    const inspectionsBefore = fixtureAclInspections;
+    try {
+        assert.equal(inspectTrustedWindowsWriteAuthority(root), true);
+        assert.equal(fixtureAclInspections - inspectionsBefore, 1);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
 
 function createWorkspace(prefix: string): string {
     const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

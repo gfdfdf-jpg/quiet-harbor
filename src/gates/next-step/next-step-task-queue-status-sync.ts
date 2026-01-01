@@ -1,6 +1,9 @@
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { writeTaskQueueFile } from '../../core/task-queue/task-queue-repository';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { inspectParentCompletion } from '../parent-audit/parent-audit-state';
+import { isCompletedReviewFollowUpBridge, requiresParentCompletionContract } from '../parent-audit/parent-audit-contract';
 
 import {
     formatTaskQueueStatusCell,
@@ -47,6 +50,12 @@ export interface DecomposedParentBatchStatusSyncResult {
     next_status: 'DONE';
     error_message: string | null;
     status_contracts: Record<string, TaskQueueStatusContract>;
+}
+
+const decomposedParentStatusSyncErrors = new WeakMap<DecomposedParentBatchStatusSyncResult, unknown>();
+
+export function getDecomposedParentStatusSyncError(result: DecomposedParentBatchStatusSyncResult): unknown {
+    return decomposedParentStatusSyncErrors.get(result);
 }
 
 function fileExists(filePath: string): boolean {
@@ -182,7 +191,7 @@ function syncTaskQueueStatusToDecomposed(repoRoot: string, taskId: string, optio
             }
 
             try {
-                fs.writeFileSync(taskPath, lines.join(newline), 'utf8');
+                writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
                 return {
                     outcome: 'updated',
                     task_path: normalizePath(taskPath),
@@ -222,15 +231,16 @@ export function syncTaskQueueStatusFromSplitRequiredToDecomposed(repoRoot: strin
 export function syncTaskQueueStatusFromStrictDecompositionToDecomposed(
     repoRoot: string,
     taskId: string,
-    proposedChildTaskIds: string[]
+    proposedChildTaskIds: string[],
+    expectedChildProfile = 'strict'
 ): TaskQueueStatusSyncResult {
     return syncTaskQueueStatusToDecomposed(repoRoot, taskId, {
         allowedPreviousStatuses: ['TODO', 'IN_PROGRESS', 'IN_REVIEW'],
         validate: (taskEntries) => {
-            const state = resolveStrictDecompositionSplitRoutingState(taskEntries, taskId, proposedChildTaskIds);
+            const state = resolveStrictDecompositionSplitRoutingState(taskEntries, taskId, proposedChildTaskIds, expectedChildProfile);
             return state.ready
                 ? null
-                : 'The complete strict child task set is not valid for an atomic decomposition transition.';
+                : `The complete ${expectedChildProfile} child task set is not valid for an atomic decomposition transition.`;
         }
     });
 }
@@ -243,9 +253,10 @@ function buildDecomposedParentBatchStatusSyncResult(params: {
     previousStatuses?: Record<string, string | null>;
     outcome: TaskQueueStatusSyncResult['outcome'];
     errorMessage?: string | null;
+    primaryError?: unknown;
 }): DecomposedParentBatchStatusSyncResult {
     const taskIds = [...new Set(params.taskIds)];
-    return {
+    const result: DecomposedParentBatchStatusSyncResult = {
         outcome: params.outcome,
         task_path: normalizePath(params.taskPath),
         root_task_id: params.rootTaskId,
@@ -258,6 +269,10 @@ function buildDecomposedParentBatchStatusSyncResult(params: {
             taskIds.map((taskId) => [taskId, buildTaskQueueStatusContract(taskId)])
         )
     };
+    if (params.primaryError !== undefined) {
+        decomposedParentStatusSyncErrors.set(result, params.primaryError);
+    }
+    return result;
 }
 
 export function rollbackDecomposedParentStatusSync(
@@ -304,7 +319,7 @@ export function rollbackDecomposedParentStatusSync(
                 return `Could not find TASK.md row(s): ${[...pendingTaskIds].join(', ')}.`;
             }
             try {
-                fs.writeFileSync(taskPath, formatActiveTaskQueueTable(lines.join(newline)), 'utf8');
+                writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
                 return null;
             } catch (error: unknown) {
                 return error instanceof Error ? error.message : String(error);
@@ -332,12 +347,13 @@ export function syncDecomposedParentsToDone(
 
     return withTaskQueueStatusSyncLock(
         taskPath,
-        (message) => buildDecomposedParentBatchStatusSyncResult({
+        (message, error) => buildDecomposedParentBatchStatusSyncResult({
             taskPath,
             rootTaskId,
             taskIds: uniqueRequestedTaskIds,
             outcome: 'write_failed',
-            errorMessage: message
+            errorMessage: message,
+            primaryError: error
         }),
         () => {
             const originalContent = fs.readFileSync(taskPath, 'utf8');
@@ -411,6 +427,12 @@ export function syncDecomposedParentsToDone(
 
             const updatedTaskIds: string[] = [];
             for (const completedTaskId of freshTaskIds) {
+                if (isCompletedReviewFollowUpBridge(repoRoot, taskEntries.get(completedTaskId), taskEntries)) continue;
+                const nativeParent = inspectParentCompletion(repoRoot, completedTaskId);
+                if ((!nativeParent && requiresParentCompletionContract(repoRoot, completedTaskId, taskEntries.get(completedTaskId)?.notes ?? null))
+                    || (nativeParent && !nativeParent.ready)) {
+                    return failClosed(nativeParent?.violations.join(' ') || 'Register and satisfy the explicit parent completion contract before DONE.');
+                }
                 const completedEntry = taskEntries.get(completedTaskId);
                 if (!completedEntry) {
                     return buildDecomposedParentBatchStatusSyncResult({
@@ -491,7 +513,7 @@ export function syncDecomposedParentsToDone(
                             'TASK.md changed during decomposed parent status sync; rerun next-step so write-time revalidation can use the latest task queue snapshot.'
                     });
                 }
-                fs.writeFileSync(taskPath, formatActiveTaskQueueTable(lines.join(newline)), 'utf8');
+                writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
                 return buildDecomposedParentBatchStatusSyncResult({
                     taskPath,
                     rootTaskId,
@@ -508,7 +530,8 @@ export function syncDecomposedParentsToDone(
                     taskIds: freshTaskIds,
                     previousStatuses,
                     outcome: 'write_failed',
-                    errorMessage: error instanceof Error ? error.message : String(error)
+                    errorMessage: error instanceof Error ? error.message : String(error),
+                    primaryError: error
                 });
             }
         }

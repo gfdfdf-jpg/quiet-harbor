@@ -1,9 +1,11 @@
+import { navigationQueryForEvents, navigationAcknowledgements } from '../../gate-runtime/timeline/task-navigation-query';
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import { TASK_ID_ALLOWED_PATTERN } from '../../core/task-ids';
-import { readTaskQueueEntries, type TaskQueueEntry } from '../../core/task-queue-read';
+import { parseTaskQueueEntriesFromContent, type TaskQueueEntry } from '../../core/task-queue-read';
 import type { TaskAuditEvent } from './task-audit-summary-lifecycle';
 
 export const ORCHESTRATOR_DEFECT_ACKNOWLEDGED_EVENT = 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED';
@@ -124,7 +126,8 @@ function readTaskContent(repoRoot: string): string | null {
 
 function collectLatestAcknowledgements(events: readonly TaskAuditEvent[]): ParsedAcknowledgement[] {
     const latestByDefectId = new Map<string, ParsedAcknowledgement>();
-    events.forEach((event, eventIndex) => {
+    const collect = (event: TaskAuditEvent, eventIndex: number) => {
+        countNextStepWork('visit:task-audit-summary-orchestrator-defects:event:127');
         if (String(event.event_type || '').trim().toUpperCase() !== ORCHESTRATOR_DEFECT_ACKNOWLEDGED_EVENT) {
             return;
         }
@@ -143,7 +146,10 @@ function collectLatestAcknowledgements(events: readonly TaskAuditEvent[]): Parse
             }
         };
         latestByDefectId.set(acknowledgement.key, acknowledgement);
-    });
+    };
+    const query = navigationQueryForEvents(events);
+    if (query?.ordered) for (const entry of navigationAcknowledgements(query)) collect(entry.event, entry.index);
+    else events.forEach(collect);
     return [...latestByDefectId.values()].sort((left, right) => left.eventIndex - right.eventIndex);
 }
 
@@ -233,7 +239,7 @@ export function buildOrchestratorDefectCaptureSummary(options: {
     }
 
     const taskContent = readTaskContent(options.repoRoot);
-    const taskEntries = readTaskQueueEntries(options.repoRoot);
+    const taskEntries = parseTaskQueueEntriesFromContent(taskContent ?? '');
     const problemRecordBlocks = taskContent ? readProblemRecordBlocks(taskContent) : [];
     const records = acknowledgements.map((acknowledgement) => validateAcknowledgement(
         acknowledgement,
@@ -242,8 +248,8 @@ export function buildOrchestratorDefectCaptureSummary(options: {
         problemRecordBlocks,
         taskContent !== null
     ));
-    const violations = records.flatMap((record) => record.violations);
-    const capturedCount = records.filter((record) => record.status === 'CAPTURED').length;
+    const violations = records.flatMap((record) => (countNextStepWork('visit:task-audit-summary-orchestrator-defects:event:245'), record.violations));
+    const capturedCount = records.filter((record) => (countNextStepWork('visit:task-audit-summary-orchestrator-defects:event:246'), record.status === 'CAPTURED')).length;
     const status = violations.length === 0 ? 'CAPTURED' : 'INVALID';
     return {
         status,

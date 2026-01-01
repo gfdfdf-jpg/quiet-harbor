@@ -1,4 +1,10 @@
+import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead, registerInvocationDependency } from '../../core/invocation-read-observation';
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { invocationExpectedStatMatches, readInvocationFileContent, readInvocationFileContentWithObservation } from '../../core/invocation-file-observation';
+import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'node:fs';
+import { completePathFileIdentitySync, lstatFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 
 import { writeFileAtomically } from '../../core/filesystem';
@@ -19,6 +25,7 @@ import {
     currentProcessOwnsReviewTransactionLock,
     parseReviewArtifactFileName,
     rebuildAndPersistIndex,
+    resolveCanonicalReviewsDirectoryPath,
     resolveIndexPath,
     resolveReviewTransactionLockPath,
     type ReviewsIndexMutationStatus,
@@ -36,8 +43,97 @@ import {
 const DEFAULT_REVIEW_ARTIFACT_LOCK_TIMEOUT_MS = 5000;
 const DEFAULT_REVIEW_ARTIFACT_LOCK_RETRY_MS = 25;
 const DEFAULT_REVIEW_ARTIFACT_LOCK_STALE_MS = 30 * 1000;
+const DEFAULT_REVIEW_ARTIFACT_SNAPSHOT_MAX_ARTIFACTS = 4096;
+const DEFAULT_REVIEW_ARTIFACT_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024;
 const REVIEWS_INDEX_FILE_NAME = 'reviews-index.json';
 const inProcessReviewLockQueues = new Map<string, Promise<void>>();
+
+interface ReviewArtifactReadSnapshotState {
+    depth: number;
+    rootPath: string;
+    realRootPath: string;
+    routes: Map<string, ReviewArtifactReadSnapshotRoute>;
+    reads: Map<string, CachedReviewArtifactRead>;
+    retainedBytes: number;
+    maxArtifacts: number;
+    maxBytes: number;
+    budgetError: ReviewArtifactReadBudgetError | null;
+}
+
+interface ReviewArtifactReadSnapshotRoute {
+    canonicalRootKey: string;
+    canonicalRootPath: string;
+    invalid: boolean;
+    lexicalRootPath: string;
+}
+
+const inProcessReviewArtifactReadSnapshots = new Map<string, ReviewArtifactReadSnapshotState>();
+
+interface ReviewArtifactGenerationCapture {
+    reviewsDirectoryIdentity: fs.Stats | null;
+    indexIdentity: fs.Stats | null;
+}
+
+interface ReviewArtifactReadBarrierState {
+    expectedGeneration: ReviewArtifactGenerationCapture;
+    registeredKeys: Set<string>;
+    activeParticipants: number;
+    invalidated: boolean;
+}
+
+const inProcessReviewArtifactReadBarriers = new Map<string, ReviewArtifactReadBarrierState>();
+
+interface ReviewArtifactReadBarrierParticipantAuthority {
+    active: boolean;
+    barrier: ReviewArtifactReadBarrierState;
+    roots: ReadonlySet<string>;
+}
+
+const reviewArtifactReadBarrierParticipantAuthorities = new AsyncLocalStorage<
+    ReadonlySet<ReviewArtifactReadBarrierParticipantAuthority>
+>();
+
+interface InProcessReviewArtifactTransactionContext {
+    lockKey: string;
+    settled: boolean;
+    succeeded: boolean;
+}
+
+const reviewArtifactTransactionContext = new AsyncLocalStorage<InProcessReviewArtifactTransactionContext>();
+
+// Keys are private immutable payload buffers. A new snapshot always captures a new
+// buffer; identity/path/generation checks still run before these derived reads.
+const parsedReviewArtifactPayloads = new WeakMap<Buffer, { valid: boolean; value: unknown }>();
+
+interface CachedReviewArtifactRead {
+    content: Buffer | null;
+    exists: boolean;
+    identity?: fs.Stats;
+    sha256: string | null;
+    valid: boolean;
+}
+
+export interface ReviewArtifactFileReadSnapshot {
+    active: boolean;
+    content: Buffer | null;
+    exists: boolean;
+    sha256: string | null;
+    valid: boolean;
+}
+
+export interface ReviewArtifactJsonReadSnapshot {
+    active: boolean;
+    sha256: string | null;
+    valid: boolean;
+    value: unknown;
+}
+
+export interface ReviewArtifactTextReadSnapshot {
+    active: boolean;
+    sha256: string | null;
+    valid: boolean;
+    value: string | null;
+}
 
 export interface ReviewArtifactLockOptions {
     lockTimeoutMs?: unknown;
@@ -48,6 +144,18 @@ export interface ReviewArtifactLockOptions {
     excludeCompletionFinalizationLocks?: unknown;
     runtimeWritesMode?: unknown;
     lowNoiseRuntimeWrites?: unknown;
+    snapshotMaxArtifacts?: unknown;
+    snapshotMaxBytes?: unknown;
+}
+
+export class ReviewArtifactReadBudgetError extends Error {
+    readonly code: 'ARTIFACT_COUNT_EXCEEDED' | 'BYTE_LIMIT_EXCEEDED';
+
+    constructor(code: ReviewArtifactReadBudgetError['code'], message: string) {
+        super(message);
+        this.name = 'ReviewArtifactReadBudgetError';
+        this.code = code;
+    }
 }
 
 export interface ReviewArtifactLockTelemetry {
@@ -463,12 +571,18 @@ export async function withReviewArtifactLockAsync<T>(
     });
 }
 
-function withReviewArtifactTransactionLock<T>(
+export function withReviewArtifactTransactionLock<T>(
     reviewsDir: string,
     callback: () => T,
     options: ReviewArtifactLockOptions = {}
 ): { result: T; lock_path: string; telemetry: ReviewArtifactLockTelemetry } {
     const lockPath = resolveReviewTransactionLockPath(reviewsDir);
+    if (inProcessReviewLockQueues.has(lockPath)) {
+        throw new Error(
+            'Synchronous review artifact transaction cannot start while an asynchronous transaction is active or queued. '
+            + 'Await the asynchronous transaction before starting the synchronous write.'
+        );
+    }
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
     const { handle, telemetry } = acquireFilesystemLock(lockPath, {
         timeoutMs: options.lockTimeoutMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_TIMEOUT_MS,
@@ -477,14 +591,960 @@ function withReviewArtifactTransactionLock<T>(
         allowForeignHostStaleRecovery: options.allowForeignHostStaleRecovery,
         ownerLabel: 'review-artifact-transaction'
     });
+    let activeReadBarrier: ReviewArtifactReadBarrierState | null = null;
+    let mutationStarted = false;
     try {
+        activeReadBarrier = prepareActiveReviewArtifactReadBarrierMutation(reviewsDir);
+        mutationStarted = true;
         return {
             result: callback(),
             lock_path: lockPath,
             telemetry
         };
     } finally {
+        try {
+            if (mutationStarted && activeReadBarrier) {
+                activeReadBarrier.expectedGeneration = captureReviewArtifactGeneration(reviewsDir);
+            }
+        } finally {
+            releaseFilesystemLock(handle);
+        }
+    }
+}
+
+function normalizeReviewArtifactReadSnapshotKey(value: string): string {
+    const resolved = path.resolve(value);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function reviewArtifactPathLookupIsMissing(error: unknown): boolean {
+    if (!error || typeof error !== 'object' || !('code' in error)) {
+        return false;
+    }
+    const code = String((error as { code?: unknown }).code || '');
+    return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function resolveReviewArtifactCanonicalCandidatePath(filePath: string): string {
+    const resolvedPath = path.resolve(filePath);
+    const missingSegments: string[] = [];
+    let existingAncestor = resolvedPath;
+    while (true) {
+        try {
+            return path.resolve(fs.realpathSync.native(existingAncestor), ...missingSegments);
+        } catch (error: unknown) {
+            if (!reviewArtifactPathLookupIsMissing(error)) {
+                return resolvedPath;
+            }
+            const parentPath = path.dirname(existingAncestor);
+            if (parentPath === existingAncestor) {
+                return resolvedPath;
+            }
+            missingSegments.unshift(path.basename(existingAncestor));
+            existingAncestor = parentPath;
+        }
+    }
+}
+
+function isPathInsideReviewArtifactSnapshot(candidatePath: string, rootPath: string): boolean {
+    const relative = path.relative(rootPath, candidatePath);
+    return !relative || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function sameReviewArtifactFileIdentity(left: fs.Stats, right: fs.Stats): boolean {
+    return left.dev === right.dev
+        && left.ino === right.ino
+        && left.mode === right.mode
+        && left.size === right.size
+        && left.mtimeMs === right.mtimeMs
+        && left.ctimeMs === right.ctimeMs;
+}
+
+function freezeReviewArtifactJson(value: unknown): unknown {
+    if (!value || typeof value !== 'object' || Object.isFrozen(value)) {
+        return value;
+    }
+    countNextStepWork('visit:artifact_json_frozen_object');
+    for (const nested of Object.values(value)) {
+        freezeReviewArtifactJson(nested);
+    }
+    return Object.freeze(value);
+}
+
+// JSON payloads contain only primitives, arrays and ordinary own data properties.
+// Iteration preserves fresh identities without structuredClone's lower depth limit.
+function cloneFrozenReviewArtifactJson(value: unknown): unknown {
+    if (value === null || typeof value !== 'object') return value;
+    const root: Record<string, unknown> | unknown[] = Array.isArray(value) ? [] : {};
+    const pending = [{ source: value, target: root }];
+    while (pending.length) {
+        const { source, target } = pending.pop()!;
+        countNextStepWork('visit:artifact_json_cloned_object');
+        for (const [key, nested] of Object.entries(source)) {
+            const child: unknown = nested !== null && typeof nested === 'object'
+                ? (Array.isArray(nested) ? [] : {}) : nested;
+            // Define own keys, including __proto__, with JSON.parse semantics.
+            Object.defineProperty(target, key, { value: child, enumerable: true, writable: true, configurable: true });
+            if (nested !== null && typeof nested === 'object') {
+                pending.push({ source: nested, target: child as Record<string, unknown> | unknown[] });
+            }
+        }
+        Object.freeze(target);
+    }
+    return root;
+}
+
+function positiveReviewArtifactSnapshotLimit(value: unknown, fallback: number): number {
+    const parsed = Number(value ?? fallback);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function createReviewArtifactReadSnapshotRelease(
+    snapshotKey: string,
+    snapshot: ReviewArtifactReadSnapshotState
+): () => void {
+    let released = false;
+    return () => {
+        if (released) {
+            return;
+        }
+        released = true;
+        snapshot.depth -= 1;
+        if (snapshot.depth <= 0 && inProcessReviewArtifactReadSnapshots.get(snapshotKey) === snapshot) {
+            inProcessReviewArtifactReadSnapshots.delete(snapshotKey);
+        }
+    };
+}
+
+function registerReviewArtifactReadSnapshotRoute(
+    snapshot: ReviewArtifactReadSnapshotState,
+    lexicalRootPath: string,
+    canonicalRootPath: string
+): void {
+    const lexicalRootKey = normalizeReviewArtifactReadSnapshotKey(lexicalRootPath);
+    const canonicalRootKey = normalizeReviewArtifactReadSnapshotKey(canonicalRootPath);
+    let invalid = false;
+    for (const activeSnapshot of inProcessReviewArtifactReadSnapshots.values()) {
+        const activeRoute = activeSnapshot.routes.get(lexicalRootKey);
+        if (!activeRoute) {
+            continue;
+        }
+        if (activeRoute.invalid || activeRoute.canonicalRootKey !== canonicalRootKey) {
+            activeRoute.invalid = true;
+            invalid = true;
+        }
+    }
+    const existingRoute = snapshot.routes.get(lexicalRootKey);
+    if (existingRoute) {
+        existingRoute.invalid = existingRoute.invalid
+            || invalid
+            || existingRoute.canonicalRootKey !== canonicalRootKey;
+        registerInvocationDependency(existingRoute, () => {
+            refreshReviewArtifactReadSnapshotRoute(lexicalRootKey, existingRoute);
+            if (existingRoute.invalid) throw new Error('Review artifact read snapshot was invalidated by a changed root.');
+        });
+        registerInvocationDependency(snapshot, () => { if (snapshot.budgetError) throw snapshot.budgetError; });
+        return;
+    }
+    snapshot.routes.set(lexicalRootKey, {
+        canonicalRootKey,
+        canonicalRootPath,
+        invalid,
+        lexicalRootPath: path.resolve(lexicalRootPath)
+    });
+    const route = snapshot.routes.get(lexicalRootKey)!;
+    registerInvocationDependency(route, () => {
+        refreshReviewArtifactReadSnapshotRoute(lexicalRootKey, route);
+        if (route.invalid) throw new Error('Review artifact read snapshot was invalidated by a changed root.');
+    });
+    registerInvocationDependency(snapshot, () => { if (snapshot.budgetError) throw snapshot.budgetError; });
+}
+
+export function withReviewArtifactReadSnapshot<T>(
+    reviewsDir: string,
+    callback: () => T,
+    options: ReviewArtifactLockOptions = {}
+): T {
+    const rootPath = path.resolve(reviewsDir);
+    const realRootPath = resolveReviewArtifactCanonicalCandidatePath(rootPath);
+    const snapshotKey = normalizeReviewArtifactReadSnapshotKey(realRootPath);
+    const existing = inProcessReviewArtifactReadSnapshots.get(snapshotKey);
+    if (existing) {
+        existing.depth += 1;
+        registerReviewArtifactReadSnapshotRoute(existing, rootPath, realRootPath);
+        const release = createReviewArtifactReadSnapshotRelease(snapshotKey, existing);
+        try {
+            return settleReviewArtifactReadSnapshot(callback(), existing, release);
+        } catch (error: unknown) {
+            release();
+            throw error;
+        }
+    }
+
+    const snapshot = {
+        depth: 1,
+        rootPath,
+        realRootPath,
+        routes: new Map<string, ReviewArtifactReadSnapshotRoute>(),
+        reads: new Map<string, CachedReviewArtifactRead>(),
+        retainedBytes: 0,
+        maxArtifacts: positiveReviewArtifactSnapshotLimit(
+            options.snapshotMaxArtifacts,
+            DEFAULT_REVIEW_ARTIFACT_SNAPSHOT_MAX_ARTIFACTS
+        ),
+        maxBytes: positiveReviewArtifactSnapshotLimit(
+            options.snapshotMaxBytes,
+            DEFAULT_REVIEW_ARTIFACT_SNAPSHOT_MAX_BYTES
+        ),
+        budgetError: null
+    };
+    inProcessReviewArtifactReadSnapshots.set(snapshotKey, snapshot);
+    registerReviewArtifactReadSnapshotRoute(snapshot, rootPath, realRootPath);
+    const release = createReviewArtifactReadSnapshotRelease(snapshotKey, snapshot);
+    try {
+        return settleReviewArtifactReadSnapshot(callback(), snapshot, release);
+    } catch (error: unknown) {
+        release();
+        throw error;
+    }
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+    return (typeof value === 'object' && value !== null) || typeof value === 'function'
+        ? typeof (value as { then?: unknown }).then === 'function'
+        : false;
+}
+
+function settleReviewArtifactReadSnapshot<T>(
+    result: T,
+    snapshot: ReviewArtifactReadSnapshotState,
+    release: () => void
+): T {
+    if (isPromiseLike(result)) {
+        return Promise.resolve(result).then((value) => {
+            if (snapshot.budgetError) {
+                throw snapshot.budgetError;
+            }
+            return value;
+        }).finally(release) as T;
+    }
+    try {
+        if (snapshot.budgetError) {
+            throw snapshot.budgetError;
+        }
+        return result;
+    } finally {
+        release();
+    }
+}
+
+interface ReviewArtifactReadSnapshotMatch {
+    cacheKey: string;
+    routeInvalid: boolean;
+    snapshot: ReviewArtifactReadSnapshotState;
+}
+
+function reviewArtifactPathDepth(filePath: string): number {
+    return path.resolve(filePath).split(path.sep).filter(Boolean).length;
+}
+
+function resolveLexicalRootForCanonicalMatch(
+    lexicalCandidatePath: string
+): string {
+    return path.dirname(path.resolve(lexicalCandidatePath));
+}
+
+function invalidateReviewArtifactReadSnapshotRoute(lexicalRootKey: string): void {
+    for (const snapshot of inProcessReviewArtifactReadSnapshots.values()) {
+        const route = snapshot.routes.get(lexicalRootKey);
+        if (route) {
+            route.invalid = true;
+        }
+    }
+}
+
+function refreshReviewArtifactReadSnapshotRoute(
+    lexicalRootKey: string,
+    route: ReviewArtifactReadSnapshotRoute
+): void {
+    if (route.invalid) {
+        return;
+    }
+    const currentCanonicalRootKey = normalizeReviewArtifactReadSnapshotKey(
+        resolveReviewArtifactCanonicalCandidatePath(route.lexicalRootPath)
+    );
+    if (currentCanonicalRootKey !== route.canonicalRootKey) {
+        route.invalid = true;
+        invalidateReviewArtifactReadSnapshotRoute(lexicalRootKey);
+    }
+}
+
+function findReviewArtifactReadSnapshot(filePath: string): ReviewArtifactReadSnapshotMatch | null {
+    const resolvedPath = path.resolve(filePath);
+    const canonicalPath = resolveReviewArtifactCanonicalCandidatePath(resolvedPath);
+    const lexicalCandidatePath = normalizeReviewArtifactReadSnapshotKey(resolvedPath);
+    const canonicalCandidatePath = normalizeReviewArtifactReadSnapshotKey(canonicalPath);
+    let bestCanonicalMatch: ReviewArtifactReadSnapshotState | null = null;
+    let bestCanonicalRootPath: string | null = null;
+    let bestCanonicalDepth = -1;
+    let bestLexicalMatch: ReviewArtifactReadSnapshotMatch | null = null;
+    let bestLexicalDepth = -1;
+    let bestInvalidRouteMatch: ReviewArtifactReadSnapshotMatch | null = null;
+    let bestInvalidRouteDepth = -1;
+    for (const snapshot of inProcessReviewArtifactReadSnapshots.values()) {
+        for (const [lexicalRootKey, route] of snapshot.routes) {
+            if (!isPathInsideReviewArtifactSnapshot(lexicalCandidatePath, lexicalRootKey)) {
+                continue;
+            }
+            refreshReviewArtifactReadSnapshotRoute(lexicalRootKey, route);
+            const relativePath = path.relative(route.lexicalRootPath, resolvedPath);
+            const routeCacheKey = normalizeReviewArtifactReadSnapshotKey(
+                path.resolve(route.canonicalRootPath, relativePath)
+            );
+            const routeDepth = reviewArtifactPathDepth(lexicalRootKey);
+            if (route.invalid) {
+                if (routeDepth > bestInvalidRouteDepth) {
+                    bestInvalidRouteMatch = {
+                        cacheKey: routeCacheKey,
+                        routeInvalid: true,
+                        snapshot
+                    };
+                    bestInvalidRouteDepth = routeDepth;
+                }
+            } else if (routeDepth > bestLexicalDepth) {
+                bestLexicalMatch = {
+                    cacheKey: routeCacheKey,
+                    routeInvalid: false,
+                    snapshot
+                };
+                bestLexicalDepth = routeDepth;
+            }
+        }
+        const canonicalRootPath = normalizeReviewArtifactReadSnapshotKey(snapshot.realRootPath);
+        if (isPathInsideReviewArtifactSnapshot(canonicalCandidatePath, canonicalRootPath)) {
+            const canonicalDepth = reviewArtifactPathDepth(canonicalRootPath);
+            if (canonicalDepth > bestCanonicalDepth) {
+                bestCanonicalMatch = snapshot;
+                bestCanonicalRootPath = snapshot.realRootPath;
+                bestCanonicalDepth = canonicalDepth;
+            }
+        }
+    }
+    if (bestInvalidRouteMatch) {
+        return bestInvalidRouteMatch;
+    }
+    if (!bestCanonicalMatch || !bestCanonicalRootPath) {
+        return bestLexicalMatch;
+    }
+    const lexicalRootPath = resolveLexicalRootForCanonicalMatch(resolvedPath);
+    const canonicalLexicalRootPath = resolveReviewArtifactCanonicalCandidatePath(lexicalRootPath);
+    registerReviewArtifactReadSnapshotRoute(
+        bestCanonicalMatch,
+        lexicalRootPath,
+        canonicalLexicalRootPath
+    );
+    const registeredRoute = bestCanonicalMatch.routes.get(
+        normalizeReviewArtifactReadSnapshotKey(lexicalRootPath)
+    );
+    return {
+        cacheKey: normalizeReviewArtifactReadSnapshotKey(canonicalPath),
+        routeInvalid: registeredRoute?.invalid === true,
+        snapshot: bestCanonicalMatch
+    };
+}
+
+function hasReviewArtifactReadSnapshotForRoot(snapshotKey: string): boolean {
+    for (const snapshot of inProcessReviewArtifactReadSnapshots.values()) {
+        if (normalizeReviewArtifactReadSnapshotKey(snapshot.realRootPath) === snapshotKey) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function invalidReviewArtifactRead(active: boolean, exists = false): ReviewArtifactFileReadSnapshot {
+    return { active, content: null, exists, sha256: null, valid: false };
+}
+
+interface InvocationReviewArtifactObservation {
+    filePath: string;
+    canonicalPath: string;
+    exists: boolean;
+    identity: fs.Stats | null;
+    initialErrorCode: string | null;
+    cached: CachedReviewArtifactRead;
+    initiallyValid: boolean;
+    invalidated: boolean;
+}
+
+const INVOCATION_REVIEW_READS = createInvocationReadMemoKey<Map<string, Map<ReviewArtifactReadSnapshotState, InvocationReviewArtifactObservation>>>('review-artifact-paths');
+
+function reviewObservationErrorCode(error: unknown): string {
+    return error && typeof error === 'object' && 'code' in error ? String(error.code) : String(error);
+}
+
+function retainInvocationReviewArtifactRead(
+    snapshot: ReviewArtifactReadSnapshotState, cached: CachedReviewArtifactRead, canonicalPath: string, filePath: string
+): void {
+    if (!isInvocationReadObservationActive()) return;
+    const observations = memoizeInvocationRead(INVOCATION_REVIEW_READS, '', () => new Map<string, Map<ReviewArtifactReadSnapshotState, InvocationReviewArtifactObservation>>()).value;
+    const key = normalizeReviewArtifactReadSnapshotKey(filePath);
+    let owners = observations.get(key);
+    if (!owners) { owners = new Map(); observations.set(key, owners); }
+    const previous = owners.get(snapshot);
+    if (previous) {
+        if (previous.canonicalPath !== canonicalPath || previous.initiallyValid !== cached.valid
+            || previous.exists !== cached.exists || (previous.initiallyValid && previous.cached.sha256 !== cached.sha256)) {
+            previous.invalidated = true;
+        }
+        return;
+    }
+    let identity = cached.identity || null;
+    let initialErrorCode: string | null = null;
+    if (!identity) {
+        try { identity = lstatFileIdentitySync(filePath); }
+        catch (error: unknown) { initialErrorCode = reviewObservationErrorCode(error); }
+    }
+    const observation: InvocationReviewArtifactObservation = {
+        filePath, canonicalPath, exists: cached.exists, identity, initialErrorCode,
+        cached, initiallyValid: cached.valid, invalidated: false
+    };
+    owners.set(snapshot, observation);
+    const validate = (): void => {
+        if (snapshot.budgetError) throw snapshot.budgetError;
+        let changed = observation.invalidated || (observation.initiallyValid && !observation.cached.valid);
+        try {
+            const current = lstatFileIdentitySync(observation.filePath);
+            changed ||= !observation.exists || !observation.identity
+                || !sameReviewArtifactFileIdentity(observation.identity, current)
+                || normalizeReviewArtifactReadSnapshotKey(resolveReviewArtifactCanonicalCandidatePath(observation.filePath))
+                    !== observation.canonicalPath;
+        } catch (error: unknown) {
+            changed ||= observation.identity !== null || reviewObservationErrorCode(error) !== observation.initialErrorCode;
+        }
+        changed ||= normalizeReviewArtifactReadSnapshotKey(resolveReviewArtifactCanonicalCandidatePath(observation.filePath))
+            !== observation.canonicalPath;
+        if (changed) {
+            observation.invalidated = true;
+            throw new Error('Review artifact read snapshot was invalidated by a changed input: ' + observation.filePath);
+        }
+    };
+    registerInvocationDependency(observation, validate);
+
+}
+
+function cacheInvalidReviewArtifactRead(
+    snapshot: ReviewArtifactReadSnapshotState,
+    cacheKey: string,
+    exists: boolean,
+    filePath: string
+): ReviewArtifactFileReadSnapshot {
+    const invalid = invalidReviewArtifactRead(true, exists);
+    snapshot.reads.set(cacheKey, {
+        content: null,
+        exists,
+        sha256: null,
+        valid: false
+    });
+    retainInvocationReviewArtifactRead(snapshot, snapshot.reads.get(cacheKey)!, cacheKey, filePath);
+    return invalid;
+}
+
+function invalidateCachedReviewArtifactRead(
+    snapshot: ReviewArtifactReadSnapshotState,
+    cached: CachedReviewArtifactRead,
+    exists: boolean
+): void {
+    if (cached.content) {
+        snapshot.retainedBytes -= cached.content.length;
+    }
+    cached.content = null;
+    cached.exists = cached.exists || exists;
+    cached.sha256 = null;
+    cached.valid = false;
+    const barrier = findReviewArtifactReadBarrier(snapshot.realRootPath);
+    if (barrier) {
+        barrier.invalidated = true;
+    }
+}
+
+function reviewArtifactReadPathExists(error: unknown): boolean {
+    return !reviewArtifactPathLookupIsMissing(error);
+}
+
+function failReviewArtifactReadBudget(
+    snapshot: ReviewArtifactReadSnapshotState,
+    code: ReviewArtifactReadBudgetError['code'],
+    message: string
+): never {
+    const error = snapshot.budgetError || new ReviewArtifactReadBudgetError(code, message);
+    snapshot.budgetError = error;
+    throw error;
+}
+
+function assertReviewArtifactCountBudget(snapshot: ReviewArtifactReadSnapshotState): void {
+    if (snapshot.reads.size >= snapshot.maxArtifacts) {
+        failReviewArtifactReadBudget(
+            snapshot,
+            'ARTIFACT_COUNT_EXCEEDED',
+            `Review artifact read snapshot exceeds the ${snapshot.maxArtifacts}-artifact limit.`
+        );
+    }
+}
+
+function assertReviewArtifactByteBudget(snapshot: ReviewArtifactReadSnapshotState, nextBytes: number): void {
+    if (
+        !Number.isSafeInteger(nextBytes)
+        || nextBytes < 0
+        || nextBytes > snapshot.maxBytes - snapshot.retainedBytes
+    ) {
+        failReviewArtifactReadBudget(
+            snapshot,
+            'BYTE_LIMIT_EXCEEDED',
+            `Review artifact read snapshot exceeds the ${snapshot.maxBytes}-byte aggregate limit.`
+        );
+    }
+}
+
+function readReviewArtifactBytesBounded(filePath: string, identity: fs.Stats): Buffer | null {
+    countNextStepWork('artifact_bytes:' + filePath);
+    const observed = readInvocationFileContentWithObservation(filePath, identity.size);
+    if (observed) {
+        // Snapshot admission still checks live identity, containment, byte/count bounds and ACLs.
+        // Share bytes with other readers only when they describe that exact admitted file.
+        return invocationExpectedStatMatches(observed.alias, identity) ? observed.content.copyBytes() : null;
+    }
+    const handle = fs.openSync(filePath, 'r');
+    try {
+        const openedIdentity = fs.fstatSync(handle);
+        if (!sameReviewArtifactFileIdentity(identity, openedIdentity)) {
+            return null;
+        }
+        const content = Buffer.allocUnsafe(identity.size);
+        let offset = 0;
+        while (offset < content.length) {
+            const bytesRead = fs.readSync(handle, content, offset, content.length - offset, offset);
+            if (bytesRead === 0) {
+                return null;
+            }
+            offset += bytesRead;
+        }
+        const afterReadIdentity = fs.fstatSync(handle);
+        return sameReviewArtifactFileIdentity(openedIdentity, afterReadIdentity) ? content : null;
+    } finally {
+        fs.closeSync(handle);
+    }
+}
+
+function readReviewArtifactCanonicalSnapshot(filePath: string): ReviewArtifactFileReadSnapshot {
+    const resolvedPath = path.resolve(filePath);
+    const match = findReviewArtifactReadSnapshot(resolvedPath);
+    if (!match) {
+        return invalidReviewArtifactRead(false);
+    }
+    const { cacheKey, routeInvalid, snapshot } = match;
+    if (routeInvalid) {
+        return invalidReviewArtifactRead(true, true);
+    }
+    const cached = snapshot.reads.get(cacheKey);
+    if (cached) {
+        if (cached.valid) {
+            try {
+                const currentIdentity = lstatFileIdentitySync(resolvedPath);
+                if (!cached.identity || !sameReviewArtifactFileIdentity(cached.identity, currentIdentity)) {
+                    invalidateCachedReviewArtifactRead(snapshot, cached, true);
+                }
+            } catch (error: unknown) {
+                invalidateCachedReviewArtifactRead(snapshot, cached, reviewArtifactReadPathExists(error));
+            }
+        } else if (!cached.exists) {
+            try {
+                lstatFileIdentitySync(resolvedPath);
+                cached.exists = true;
+            } catch (error: unknown) {
+                if (reviewArtifactReadPathExists(error)) {
+                    cached.exists = true;
+                }
+            }
+        }
+        retainInvocationReviewArtifactRead(snapshot, cached, cacheKey, resolvedPath);
+        return {
+            active: true,
+            content: cached.content,
+            exists: cached.exists,
+            sha256: cached.sha256,
+            valid: cached.valid
+        };
+    }
+
+    assertReviewArtifactCountBudget(snapshot);
+    try {
+        const beforeRead = fs.lstatSync(resolvedPath);
+        if (!beforeRead.isFile() || beforeRead.isSymbolicLink()) {
+            return cacheInvalidReviewArtifactRead(snapshot, cacheKey, true, resolvedPath);
+        }
+        const realPath = fs.realpathSync.native(resolvedPath);
+        if (!isPathInsideReviewArtifactSnapshot(realPath, snapshot.realRootPath)) {
+            return cacheInvalidReviewArtifactRead(snapshot, cacheKey, true, resolvedPath);
+        }
+        assertReviewArtifactByteBudget(snapshot, beforeRead.size);
+        const completeIdentity = completePathFileIdentitySync(resolvedPath, beforeRead);
+        const content = readReviewArtifactBytesBounded(resolvedPath, completeIdentity);
+        if (!content) {
+            return cacheInvalidReviewArtifactRead(snapshot, cacheKey, true, resolvedPath);
+        }
+        const afterRead = lstatFileIdentitySync(resolvedPath);
+        if (!sameReviewArtifactFileIdentity(completeIdentity, afterRead)) {
+            return cacheInvalidReviewArtifactRead(snapshot, cacheKey, true, resolvedPath);
+        }
+        const sha256 = readInvocationFileContent(resolvedPath)?.sha256
+            ?? createHash('sha256').update(content).digest('hex').toLowerCase();
+        snapshot.reads.set(cacheKey, {
+            content,
+            exists: true,
+            identity: afterRead,
+            sha256,
+            valid: true
+        });
+        snapshot.retainedBytes += content.length;
+        retainInvocationReviewArtifactRead(snapshot, snapshot.reads.get(cacheKey)!, cacheKey, resolvedPath);
+        return { active: true, content, exists: true, sha256, valid: true };
+    } catch (error: unknown) {
+        if (error instanceof ReviewArtifactReadBudgetError) {
+            throw error;
+        }
+        return cacheInvalidReviewArtifactRead(snapshot, cacheKey, reviewArtifactReadPathExists(error), resolvedPath);
+    }
+}
+
+export function readReviewArtifactFileSnapshot(filePath: string): ReviewArtifactFileReadSnapshot {
+    const snapshot = readReviewArtifactCanonicalSnapshot(filePath);
+    return {
+        ...snapshot,
+        content: snapshot.content ? Buffer.from(snapshot.content) : null
+    };
+}
+
+export function readReviewArtifactTextFile(filePath: string): string {
+    const snapshot = readReviewArtifactTextSnapshot(filePath);
+    if (snapshot.active) {
+        if (!snapshot.valid || snapshot.value === null) {
+            throw new Error(`Review artifact text snapshot is unavailable: ${path.resolve(filePath)}`);
+        }
+        return snapshot.value;
+    }
+    return fs.readFileSync(filePath, 'utf8');
+}
+
+export function readReviewArtifactTextSnapshot(filePath: string): ReviewArtifactTextReadSnapshot {
+    const fileSnapshot = readReviewArtifactCanonicalSnapshot(filePath);
+    return {
+        active: fileSnapshot.active,
+        sha256: fileSnapshot.sha256,
+        valid: fileSnapshot.valid && fileSnapshot.content !== null,
+        value: fileSnapshot.valid && fileSnapshot.content !== null
+            ? fileSnapshot.content.toString('utf8')
+            : null
+    };
+}
+
+export function readReviewArtifactFileSha256(filePath: string): string | null {
+    const snapshot = readReviewArtifactCanonicalSnapshot(filePath);
+    if (snapshot.active) {
+        return snapshot.valid ? snapshot.sha256 : null;
+    }
+    return fileSha256(filePath);
+}
+
+export function readReviewArtifactJsonSnapshot(filePath: string): ReviewArtifactJsonReadSnapshot {
+    const fileSnapshot = readReviewArtifactCanonicalSnapshot(filePath);
+    if (!fileSnapshot.active || !fileSnapshot.valid || !fileSnapshot.content) {
+        return {
+            active: fileSnapshot.active,
+            sha256: fileSnapshot.sha256,
+            valid: false,
+            value: null
+        };
+    }
+    let parsed = parsedReviewArtifactPayloads.get(fileSnapshot.content);
+    if (!parsed) {
+        countNextStepWork('artifact_json_parse:' + filePath);
+        try {
+            parsed = { valid: true, value: freezeReviewArtifactJson(JSON.parse(fileSnapshot.content.toString('utf8')) as unknown) };
+        } catch {
+            parsed = { valid: false, value: null };
+        }
+        parsedReviewArtifactPayloads.set(fileSnapshot.content, parsed);
+    }
+    return { active: true, sha256: fileSnapshot.sha256, valid: parsed.valid,
+        value: parsed.valid ? cloneFrozenReviewArtifactJson(parsed.value) : null };
+}
+
+export function readReviewArtifactJsonFile(filePath: string): unknown {
+    const snapshot = readReviewArtifactJsonSnapshot(filePath);
+    if (snapshot.active) {
+        if (!snapshot.valid) {
+            throw new Error(`Review artifact JSON snapshot is unavailable: ${path.resolve(filePath)}`);
+        }
+        return snapshot.value;
+    }
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+}
+
+function captureOptionalReviewArtifactIdentity(targetPath: string): fs.Stats | null {
+    try {
+        return lstatFileIdentitySync(targetPath);
+    } catch {
+        return null;
+    }
+}
+
+function captureReviewArtifactGeneration(reviewsDir: string): ReviewArtifactGenerationCapture {
+    const canonicalReviewsDir = resolveCanonicalReviewsDirectoryPath(reviewsDir);
+    return {
+        reviewsDirectoryIdentity: captureOptionalReviewArtifactIdentity(canonicalReviewsDir),
+        indexIdentity: captureOptionalReviewArtifactIdentity(resolveIndexPath(canonicalReviewsDir))
+    };
+}
+
+function reviewArtifactGenerationMatches(
+    capture: ReviewArtifactGenerationCapture,
+    current: ReviewArtifactGenerationCapture
+): boolean {
+    const directoryUnchanged = capture.reviewsDirectoryIdentity === null
+        ? current.reviewsDirectoryIdentity === null
+        : current.reviewsDirectoryIdentity !== null
+            && sameReviewArtifactFileIdentity(capture.reviewsDirectoryIdentity, current.reviewsDirectoryIdentity);
+    const indexUnchanged = capture.indexIdentity === null
+        ? current.indexIdentity === null
+        : current.indexIdentity !== null
+            && sameReviewArtifactFileIdentity(capture.indexIdentity, current.indexIdentity);
+    return directoryUnchanged && indexUnchanged;
+}
+
+function prepareActiveReviewArtifactReadBarrierMutation(
+    reviewsDir: string
+): ReviewArtifactReadBarrierState | null {
+    const barrier = findReviewArtifactReadBarrier(reviewsDir);
+    if (
+        barrier
+        && (barrier.invalidated
+            || !reviewArtifactGenerationMatches(barrier.expectedGeneration, captureReviewArtifactGeneration(reviewsDir)))
+    ) {
+        throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+    }
+    if (barrier) {
+        registerReviewArtifactReadBarrierKeys(barrier, reviewsDir);
+    }
+    return barrier;
+}
+
+function reviewArtifactReadBarrierKeys(reviewsDir: string): string[] {
+    return [...new Set([
+        normalizeReviewArtifactReadSnapshotKey(path.resolve(reviewsDir)),
+        normalizeReviewArtifactReadSnapshotKey(resolveCanonicalReviewsDirectoryPath(reviewsDir))
+    ])];
+}
+
+export function isReviewArtifactReadBarrierParticipant(filePath: string): boolean {
+    const authorities = reviewArtifactReadBarrierParticipantAuthorities.getStore();
+    if (!authorities) {
+        return false;
+    }
+    const candidateParentPaths = [...new Set([
+        normalizeReviewArtifactReadSnapshotKey(path.dirname(path.resolve(filePath))),
+        normalizeReviewArtifactReadSnapshotKey(path.dirname(resolveReviewArtifactCanonicalCandidatePath(filePath)))
+    ])];
+    const lexicalParentPath = normalizeReviewArtifactReadSnapshotKey(path.dirname(path.resolve(filePath)));
+    for (const authority of authorities) {
+        if (authority.active && authority.barrier.activeParticipants > 0) {
+            for (const rootPath of authority.roots) {
+                if (candidateParentPaths.includes(rootPath)) {
+                    return true;
+                }
+            }
+            for (const snapshot of inProcessReviewArtifactReadSnapshots.values()) {
+                const snapshotRootKey = normalizeReviewArtifactReadSnapshotKey(snapshot.realRootPath);
+                const route = snapshot.routes.get(lexicalParentPath);
+                if (
+                    authority.roots.has(snapshotRootKey)
+                    && route
+                    && authority.roots.has(route.canonicalRootKey)
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+function findReviewArtifactReadBarrier(reviewsDir: string): ReviewArtifactReadBarrierState | null {
+    for (const key of reviewArtifactReadBarrierKeys(reviewsDir)) {
+        const barrier = inProcessReviewArtifactReadBarriers.get(key);
+        if (barrier) {
+            return barrier;
+        }
+    }
+    return null;
+}
+
+function registerReviewArtifactReadBarrierKeys(
+    barrier: ReviewArtifactReadBarrierState,
+    reviewsDir: string
+): void {
+    const keys = reviewArtifactReadBarrierKeys(reviewsDir);
+    for (const key of keys) {
+        const existing = inProcessReviewArtifactReadBarriers.get(key);
+        if (existing && existing !== barrier) {
+            throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+        }
+    }
+    for (const key of keys) {
+        inProcessReviewArtifactReadBarriers.set(key, barrier);
+        barrier.registeredKeys.add(key);
+    }
+}
+
+function unregisterReviewArtifactReadBarrier(barrier: ReviewArtifactReadBarrierState): void {
+    for (const key of barrier.registeredKeys) {
+        if (inProcessReviewArtifactReadBarriers.get(key) === barrier) {
+            inProcessReviewArtifactReadBarriers.delete(key);
+        }
+    }
+}
+
+function releaseReviewArtifactReadBarrierParticipant(barrier: ReviewArtifactReadBarrierState): void {
+    barrier.activeParticipants -= 1;
+    if (barrier.activeParticipants <= 0) {
+        unregisterReviewArtifactReadBarrier(barrier);
+    }
+}
+
+function runReviewArtifactReadBarrierParticipant<T>(
+    reviewsDir: string,
+    callback: () => T,
+    barrier: ReviewArtifactReadBarrierState,
+    options: ReviewArtifactLockOptions
+): T {
+    registerInvocationDependency(barrier, () => {
+        if (barrier.invalidated) throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+        assertReviewArtifactGenerationUnchanged(reviewsDir, barrier.expectedGeneration, options);
+    });
+    barrier.activeParticipants += 1;
+    const authority: ReviewArtifactReadBarrierParticipantAuthority = {
+        active: true,
+        barrier,
+        roots: new Set(reviewArtifactReadBarrierKeys(reviewsDir))
+    };
+    const releaseParticipant = (): void => {
+        if (!authority.active) {
+            return;
+        }
+        authority.active = false;
+        releaseReviewArtifactReadBarrierParticipant(barrier);
+    };
+    const transactionContext = getCurrentReviewArtifactTransactionContext(reviewsDir);
+    let result: T;
+    try {
+        const authorities = new Set(reviewArtifactReadBarrierParticipantAuthorities.getStore() || []);
+        authorities.add(authority);
+        result = reviewArtifactReadBarrierParticipantAuthorities.run(
+            authorities,
+            () => withReviewArtifactReadSnapshot(reviewsDir, callback, options)
+        );
+    } catch (error: unknown) {
+        releaseParticipant();
+        throw error;
+    }
+    let promiseLike: boolean;
+    try {
+        promiseLike = isPromiseLike(result);
+    } catch (error: unknown) {
+        releaseParticipant();
+        throw error;
+    }
+    if (promiseLike) {
+        return Promise.resolve(result).then((value) => {
+            assertReviewArtifactReadBarrierParticipantGeneration(
+                reviewsDir,
+                barrier,
+                transactionContext,
+                options
+            );
+            return value;
+        }).finally(releaseParticipant) as T;
+    }
+    try {
+        assertReviewArtifactReadBarrierParticipantGeneration(
+            reviewsDir,
+            barrier,
+            transactionContext,
+            options
+        );
+        return result;
+    } finally {
+        releaseParticipant();
+    }
+}
+
+function getCurrentReviewArtifactTransactionContext(
+    reviewsDir: string
+): InProcessReviewArtifactTransactionContext | null {
+    const context = reviewArtifactTransactionContext.getStore() ?? null;
+    const lockKey = normalizeReviewArtifactReadSnapshotKey(resolveReviewTransactionLockPath(reviewsDir));
+    return context?.lockKey === lockKey ? context : null;
+}
+
+function assertReviewArtifactReadBarrierParticipantGeneration(
+    reviewsDir: string,
+    barrier: ReviewArtifactReadBarrierState,
+    transactionContext: InProcessReviewArtifactTransactionContext | null,
+    options: ReviewArtifactLockOptions
+): void {
+    if (barrier.invalidated) {
+        throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+    }
+    if (currentProcessOwnsReviewTransactionLock(reviewsDir)) {
+        if (transactionContext) {
+            return;
+        }
+        throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+    }
+    if (transactionContext && (!transactionContext.settled || !transactionContext.succeeded)) {
+        throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+    }
+    assertReviewArtifactGenerationUnchanged(reviewsDir, barrier.expectedGeneration, options);
+}
+
+function captureReviewArtifactGenerationUnderLock(
+    reviewsDir: string,
+    options: ReviewArtifactLockOptions
+): ReviewArtifactGenerationCapture {
+    const lockPath = resolveReviewTransactionLockPath(reviewsDir);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    const { handle } = acquireFilesystemLock(lockPath, {
+        timeoutMs: options.lockTimeoutMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_TIMEOUT_MS,
+        retryMs: options.lockRetryMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_RETRY_MS,
+        staleMs: options.lockStaleMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_STALE_MS,
+        allowForeignHostStaleRecovery: options.allowForeignHostStaleRecovery,
+        ownerLabel: 'review-artifact-read-generation'
+    });
+    try {
+        return captureReviewArtifactGeneration(reviewsDir);
+    } finally {
         releaseFilesystemLock(handle);
+    }
+}
+
+function assertReviewArtifactGenerationUnchanged(
+    reviewsDir: string,
+    capture: ReviewArtifactGenerationCapture,
+    options: ReviewArtifactLockOptions
+): void {
+    const current = captureReviewArtifactGenerationUnderLock(reviewsDir, options);
+    if (!reviewArtifactGenerationMatches(capture, current)) {
+        throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
     }
 }
 
@@ -493,23 +1553,37 @@ export function withReviewArtifactReadBarrier<T>(
     callback: () => T,
     options: ReviewArtifactLockOptions = {}
 ): T {
-    if (currentProcessOwnsReviewTransactionLock(reviewsDir)) {
-        return callback();
+    const snapshotKey = normalizeReviewArtifactReadSnapshotKey(
+        resolveCanonicalReviewsDirectoryPath(reviewsDir)
+    );
+    const ownsTransactionLock = currentProcessOwnsReviewTransactionLock(reviewsDir);
+    const transactionContext = getCurrentReviewArtifactTransactionContext(reviewsDir);
+    if (ownsTransactionLock && !transactionContext) {
+        throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
     }
-    const lockPath = resolveReviewTransactionLockPath(reviewsDir);
-    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-    const { handle } = acquireFilesystemLock(lockPath, {
-        timeoutMs: options.lockTimeoutMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_TIMEOUT_MS,
-        retryMs: options.lockRetryMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_RETRY_MS,
-        staleMs: options.lockStaleMs ?? DEFAULT_REVIEW_ARTIFACT_LOCK_STALE_MS,
-        allowForeignHostStaleRecovery: options.allowForeignHostStaleRecovery,
-        ownerLabel: 'review-artifact-read-barrier'
+    const activeBarrier = findReviewArtifactReadBarrier(reviewsDir);
+    if (activeBarrier) {
+        return runReviewArtifactReadBarrierParticipant(reviewsDir, callback, activeBarrier, options);
+    }
+    if (ownsTransactionLock) {
+        return withReviewArtifactReadSnapshot(reviewsDir, callback, options);
+    }
+    if (hasReviewArtifactReadSnapshotForRoot(snapshotKey)) {
+        return withReviewArtifactReadSnapshot(reviewsDir, callback, options);
+    }
+    const generationCapture = captureReviewArtifactGenerationUnderLock(reviewsDir, options);
+    const barrierState: ReviewArtifactReadBarrierState = {
+        expectedGeneration: generationCapture,
+        registeredKeys: new Set<string>(),
+        activeParticipants: 0,
+        invalidated: false
+    };
+    registerReviewArtifactReadBarrierKeys(barrierState, reviewsDir);
+    registerInvocationDependency(barrierState, () => {
+        if (barrierState.invalidated) throw new Error('Review artifact read snapshot was invalidated by a concurrent review publication.');
+        assertReviewArtifactGenerationUnchanged(reviewsDir, barrierState.expectedGeneration, options);
     });
-    try {
-        return callback();
-    } finally {
-        releaseFilesystemLock(handle);
-    }
+    return runReviewArtifactReadBarrierParticipant(reviewsDir, callback, barrierState, options);
 }
 
 async function withInProcessReviewLockQueue<T>(lockPath: string, callback: () => Promise<T>): Promise<T> {
@@ -541,18 +1615,40 @@ async function withReviewArtifactTransactionLockAsync<T>(
             allowForeignHostStaleRecovery: options.allowForeignHostStaleRecovery,
             ownerLabel: 'review-artifact-transaction'
         });
-        const releaseTransactionSnapshot = beginInProcessReviewTransactionSnapshot(reviewsDir);
+        let activeReadBarrier: ReviewArtifactReadBarrierState | null = null;
+        let mutationStarted = false;
+        let releaseTransactionSnapshot: (() => void) | null = null;
+        let transactionSucceeded = false;
+        const transactionKey = normalizeReviewArtifactReadSnapshotKey(lockPath);
+        const transactionContext: InProcessReviewArtifactTransactionContext = {
+            lockKey: transactionKey,
+            settled: false,
+            succeeded: false
+        };
         try {
-            return {
-                result: await callback(),
+            activeReadBarrier = prepareActiveReviewArtifactReadBarrierMutation(reviewsDir);
+            mutationStarted = true;
+            releaseTransactionSnapshot = beginInProcessReviewTransactionSnapshot(reviewsDir);
+            const result = {
+                result: await reviewArtifactTransactionContext.run(transactionContext, callback),
                 lock_path: lockPath,
                 telemetry
             };
+            transactionSucceeded = true;
+            return result;
         } finally {
             try {
-                releaseTransactionSnapshot();
+                if (mutationStarted && activeReadBarrier) {
+                    activeReadBarrier.expectedGeneration = captureReviewArtifactGeneration(reviewsDir);
+                }
             } finally {
-                releaseFilesystemLock(handle);
+                try {
+                    transactionContext.succeeded = transactionSucceeded;
+                    transactionContext.settled = true;
+                    releaseTransactionSnapshot?.();
+                } finally {
+                    releaseFilesystemLock(handle);
+                }
             }
         }
     });
@@ -657,12 +1753,12 @@ export function writeReviewArtifactText(
 export function writeReviewArtifactJson(
     artifactPath: string,
     payload: unknown,
-    options: ReviewArtifactLockOptions = {}
+    options: ReviewArtifactLockOptions & { compact?: boolean } = {}
 ): ReviewArtifactWriteResult {
     const { result } = withReviewArtifactTransactionLock(path.dirname(artifactPath), () => (
         writeReviewArtifactTextUnlocked(
             artifactPath,
-            serializeRedactedJson(payload),
+            serializeRedactedJson(payload, options.compact ? 0 : 2),
             options,
             true,
             true,

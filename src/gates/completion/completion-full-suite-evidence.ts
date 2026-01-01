@@ -1,4 +1,9 @@
 import * as path from 'node:path';
+import { getFullSuiteTestSelectionViolations } from '../full-suite/full-suite-test-selection';
+import { loadFullSuiteValidationConfig } from '../../core/full-suite-validation-config';
+import { inspectFullSuiteReports } from '../full-suite/full-suite-report-evidence';
+import { taskTestExecutionProofSatisfied } from '../full-suite/task-test-execution-proof';
+import { loadTaskFullSuiteConfig } from '../full-suite/task-full-suite-config';
 
 import { normalizePath } from '../shared/helpers';
 import {
@@ -73,6 +78,26 @@ export function collectFullSuiteValidationEvidence(input: {
     }
 
     const artifactStatus = String(fullSuiteArtifact.status || '').trim().toUpperCase();
+    if (['PASSED', 'WARNED'].includes(artifactStatus)) {
+        const selection = loadTaskFullSuiteConfig(input.repoRoot, input.taskId).selection;
+        if (!taskTestExecutionProofSatisfied(input.expectedCommand, selection.targets, fullSuiteArtifact.task_test_execution_proof)) {
+            const message = 'Maven target execution proof is missing or invalid. Rerun full-suite validation to capture fresh Surefire/Failsafe reports.';
+            input.errors.push(message); evidence.violations.push(message);
+        }
+        const preflight = readJsonArtifact(input.expectedPreflightPath, 'Full suite current preflight', input.errors);
+        if (preflight && Array.isArray(preflight.changed_files)) {
+            const mismatches = getFullSuiteTestSelectionViolations(input.repoRoot, input.expectedCommand, preflight.changed_files.map(String));
+            input.errors.push(...mismatches); evidence.violations.push(...mismatches);
+        }
+        try {
+            inspectFullSuiteReports({ repoRoot: input.repoRoot, taskId: input.taskId, reviewsRoot: input.reviewsRoot,
+                artifact: fullSuiteArtifact as unknown as Record<string, unknown>,
+                declarations: loadFullSuiteValidationConfig(input.repoRoot).report_files });
+        } catch (error) {
+            const message = `Full-suite report evidence rejected: ${String(error)}`;
+            input.errors.push(message); evidence.violations.push(message);
+        }
+    }
     evidence.status = artifactStatus || null;
     validateFullSuiteCycleBinding(fullSuiteArtifact, evidence, input);
 
@@ -90,7 +115,7 @@ export function collectFullSuiteValidationEvidence(input: {
     }
     if (String(fullSuiteArtifact.command || '').trim() !== input.expectedCommand) {
         const message =
-            `Full suite validation artifact '${normalizePath(fullSuiteValidationPath)}' command does not match current workflow config.`;
+            `Full suite validation artifact '${normalizePath(fullSuiteValidationPath)}' command does not match the current effective task command.`;
         input.errors.push(message);
         evidence.violations.push(message);
     }

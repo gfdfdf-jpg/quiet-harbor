@@ -1,6 +1,8 @@
 import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
     formatNodeFoundationTestMarker,
@@ -11,6 +13,16 @@ import {
     hasGreenNodeTestSummaryContent
 } from '../../src/core/node-foundation-test-shard-log-analysis';
 import { buildNodeFoundation, buildPublishRuntime, BuildResult } from './build';
+import { ShardOutputForwarder } from './shard-output-forwarding';
+import { beginValidationOutputRun, type ValidationOutputRun } from '../../src/core/validation-output-retention';
+import {
+    addDurationReporterOptions,
+    calibrateDurationWeights,
+    createShardDurationCapture,
+    FileDurationObservation,
+    formatDurationForecastAccuracy,
+    SHARD_DURATION_OUTPUT_ENV
+} from './test-duration-telemetry';
 
 const NODE_FOUNDATION_TEST_SHARDS_ENV = 'GARDA_NODE_FOUNDATION_TEST_SHARDS';
 const NODE_FOUNDATION_TEST_SHARD_LOG_DIR_ENV = 'GARDA_NODE_FOUNDATION_TEST_SHARD_LOG_DIR';
@@ -18,6 +30,7 @@ const NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS_ENV = 'GARDA_NODE_FOUNDATION_TEST_SH
 const NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS_ENV = 'GARDA_NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS';
 const NODE_FOUNDATION_TEST_SHARD_CONCURRENCY_ENV = 'GARDA_NODE_FOUNDATION_TEST_SHARD_CONCURRENCY';
 const NODE_FOUNDATION_TEST_DURATION_FILE_ENV = 'GARDA_NODE_FOUNDATION_TEST_DURATION_FILE';
+const DURATION_REPORTER_URL = pathToFileURL(path.join(__dirname, 'test-duration-reporter.js')).href;
 const NODE_FOUNDATION_TEST_DURATION_LOCK_TIMEOUT_MS = 30_000;
 const NODE_FOUNDATION_TEST_DURATION_LOCK_RETRY_MS = 25;
 const NODE_FOUNDATION_TEST_DURATION_LOCK_STALE_MS = 120_000;
@@ -28,21 +41,39 @@ const DEFAULT_NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS = 60 * 1000;
 const NODE_FOUNDATION_TEST_SHARD_CLEANUP_GRACE_MS = 1_000;
 const NODE_FOUNDATION_TEST_GREEN_EXIT_ISOLATION_MAX_FILES = 12;
 const NODE_FOUNDATION_TEST_GREEN_EXIT_ISOLATION_TIMEOUT_MS = 30_000;
-const DEFAULT_SHARDED_NODE_TEST_CONCURRENCY: number | null = null;
+const DEFAULT_NODE_FOUNDATION_TEST_SHARD_CONCURRENCY = 4;
+const DEFAULT_SHARDED_NODE_TEST_CONCURRENCY_MAX = 4;
+const NODE_FOUNDATION_AUTO_SHARD_MAX_FILES = 32;
 const GARDA_SHARDS_OPTION = '--garda-shards';
 const GARDA_SHARD_CONCURRENCY_OPTION = '--garda-shard-concurrency';
 const GARDA_SHARD_LOG_DIR_OPTION = '--garda-shard-log-dir';
 const GARDA_DURATION_FILE_OPTION = '--garda-duration-file';
+// A suite's own watchdog, for example the slow packaging suite; the environment override still wins.
+const GARDA_SHARD_TIMEOUT_MS_OPTION = '--garda-shard-timeout-ms';
 const NODE_FOUNDATION_BASELINE_SINGLE_FILE_SHARD_MIN_DURATION_MS = 60_000;
-const NODE_FOUNDATION_SINGLE_FILE_SHARD_MIN_DURATION_MS = 5 * 60_000;
+const NODE_FOUNDATION_SINGLE_FILE_SHARD_MIN_DURATION_MS = 4 * 60_000;
 const NODE_FOUNDATION_ISOLATED_TEST_PATHS = new Set<string>([
     'tests/node/cli/commands/gates/completion/gates-completion-rollback.test.ts',
+    'tests/node/cli/commands/gates/review-cycle/gates-review-cycle-restart.test.ts',
     'tests/node/cli/commands/gates/review-cycle/gates-review-cycle-remediation-ignored-changelog-guards.test.ts',
+    'tests/node/cli/commands/gates/review-reuse/gates-review-reuse-historical-rejections.test.ts',
+    'tests/node/cli/commands/gates/review-reuse/gates-review-reuse-upstream.test.ts',
+    'tests/node/cli/commands/task-events-human-format.test.ts',
     'tests/node/gates/diagnostics/shell-smoke-preflight.test.ts',
-    'tests/node/gates/compile/full-suite-validation-cli-transaction.test.ts'
+    'tests/node/gates/compile/full-suite-validation-cli-transaction.test.ts',
+    // Node reports files in order: behind another long file this ~10 minute Windows suite
+    // emits nothing until the end and trips the shard idle timeout.
+    'tests/node/repo/release-readiness.test.ts'
 ]);
 const NODE_FOUNDATION_SERIAL_TEST_PATHS = new Set<string>([
     'tests/node/bin/garda-delegation.test.ts',
+    // Both pack and install the full release tarball; in parallel they exceed the install budget on hosted Windows.
+    'tests/node/packaging/pack-smoke.test.ts',
+    'tests/node/packaging/review-catalog-release-smoke.test.ts',
+    // Real archived-runtime updates; under parallel shard load one case can exceed the idle timeout.
+    'tests/node/lifecycle/update-config-identity.test.ts',
+    'tests/node/core/subprocess.test.ts',
+    'tests/node/core/windows-native-environment.test.ts',
     'tests/node/cli/commands/gates/diagnostics/gates-command-timeout.test.ts',
     'tests/node/cli/commands/gates/preflight/gates-dirty-workspace.test.ts',
     'tests/node/cli/commands/gates/review-launch/gates-command-review-launch-prepared-1.test.ts',
@@ -53,7 +84,13 @@ const NODE_FOUNDATION_SERIAL_TEST_PATHS = new Set<string>([
     'tests/node/cli/commands/gates/task-mode/gates-workflow-config-policy.test.ts',
     'tests/node/cli/commands/profile.test.ts',
     'tests/node/gate-runtime/review-artifacts.test.ts',
+    'tests/node/gate-runtime/lifecycle-events.test.ts',
     'tests/node/gate-runtime/task-events-locks.test.ts',
+    'tests/node/gate-runtime/task-timeline-performance-acceptance.test.ts',
+    'tests/node/gate-runtime/windows-file-identity.test.ts',
+    'tests/node/gates/next-step/next-step-review-failure-routing.test.ts',
+    // Parallel shard contention can push these Git-heavy transactions past their 30 s budget.
+    'tests/node/reports/local-ui-workflow-setting-transaction.test.ts',
     'tests/node/reports/local-ui-server-network.test.ts'
 ]);
 
@@ -119,6 +156,7 @@ function splitForwardedTestArgs(forwardedArgs: string[]): {
     requestedShardConcurrency: number | null;
     requestedShardLogDir: string | null;
     requestedDurationFile: string | null;
+    requestedShardTimeoutMs: number | null;
 } {
     const optionArgs: string[] = [];
     const fileTargets: string[] = [];
@@ -126,6 +164,7 @@ function splitForwardedTestArgs(forwardedArgs: string[]): {
     let requestedShardConcurrency: number | null = null;
     let requestedShardLogDir: string | null = null;
     let requestedDurationFile: string | null = null;
+    let requestedShardTimeoutMs: number | null = null;
     let expectsOptionValue = false;
     let positionalOnly = false;
 
@@ -175,6 +214,15 @@ function splitForwardedTestArgs(forwardedArgs: string[]): {
             continue;
         }
 
+        if (arg === GARDA_SHARD_TIMEOUT_MS_OPTION || arg.startsWith(`${GARDA_SHARD_TIMEOUT_MS_OPTION}=`)) {
+            const { value, consumedNext } = readOptionValue(forwardedArgs, index, GARDA_SHARD_TIMEOUT_MS_OPTION);
+            requestedShardTimeoutMs = parsePositiveInteger(value, GARDA_SHARD_TIMEOUT_MS_OPTION);
+            if (consumedNext) {
+                index += 1;
+            }
+            continue;
+        }
+
         if (arg === GARDA_DURATION_FILE_OPTION || arg.startsWith(`${GARDA_DURATION_FILE_OPTION}=`)) {
             const { value, consumedNext } = readOptionValue(forwardedArgs, index, GARDA_DURATION_FILE_OPTION);
             requestedDurationFile = value;
@@ -210,7 +258,8 @@ function splitForwardedTestArgs(forwardedArgs: string[]): {
         requestedShardCount,
         requestedShardConcurrency,
         requestedShardLogDir,
-        requestedDurationFile
+        requestedDurationFile,
+        requestedShardTimeoutMs
     };
 }
 
@@ -348,7 +397,7 @@ function resolveCompiledTestTarget(
     return null;
 }
 
-function resolveSelectedTestFiles(buildResult: BuildResult, compiledTestFiles: string[], fileTargets: string[]): string[] {
+export function resolveSelectedTestFiles(buildResult: BuildResult, compiledTestFiles: string[], fileTargets: string[]): string[] {
     if (fileTargets.length === 0) {
         return compiledTestFiles;
     }
@@ -461,7 +510,11 @@ function assertNodeTestArgCharsWithinLimit(
     );
 }
 
-function resolveAutoShardCount(repoRoot: string, selectedTestFiles: string[], optionArgs: string[]): number {
+function resolveCommandLineSafeShardCount(
+    repoRoot: string,
+    selectedTestFiles: string[],
+    optionArgs: string[]
+): number {
     if (selectedTestFiles.length <= 1) {
         return 1;
     }
@@ -473,6 +526,17 @@ function resolveAutoShardCount(repoRoot: string, selectedTestFiles: string[], op
         selectedTestFiles.length,
         Math.ceil(estimatedArgChars / NODE_FOUNDATION_AUTO_SHARD_ARG_CHAR_LIMIT)
     ));
+}
+
+function resolveAutoShardCount(repoRoot: string, selectedTestFiles: string[], optionArgs: string[]): number {
+    const fileCountShardCount = Math.ceil(selectedTestFiles.length / NODE_FOUNDATION_AUTO_SHARD_MAX_FILES);
+    return Math.min(
+        selectedTestFiles.length,
+        Math.max(
+            fileCountShardCount,
+            resolveCommandLineSafeShardCount(repoRoot, selectedTestFiles, optionArgs)
+        )
+    );
 }
 
 function resolveNodeFoundationShardCount(
@@ -522,6 +586,7 @@ interface TestFileWeight {
     weight: number;
     durationMs: number | null;
     fallbackSize: number;
+    estimatedDurationMs: number | null;
 }
 
 interface NodeTestShardResult {
@@ -532,13 +597,13 @@ interface NodeTestShardResult {
     shardCount: number;
     logPath: string;
     timedOut?: boolean;
+    fileDurations?: FileDurationObservation[];
 }
 
 interface NodeTestShardRuntimeConfig {
     timeoutMs: number;
     heartbeatMs: number;
     concurrency: number;
-    concurrencyConfigured: boolean;
     defaultNodeTestConcurrency: number | null;
 }
 
@@ -560,30 +625,43 @@ interface NodeFoundationTestShardScheduleSummary {
     estimatedWallMs: number;
 }
 
+// Set once from --garda-shard-timeout-ms for the invocation; the environment override still wins.
+let suiteShardTimeoutMs: number | null = null;
+
 function resolveNodeTestShardRuntimeConfig(
-    requestedShardConcurrency: number | null = null,
-    defaultNodeTestConcurrency: number | null = null
+    requestedShardConcurrency: number | null = null
 ): NodeTestShardRuntimeConfig {
     const configuredTimeout = String(process.env[NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS_ENV] || '').trim();
     const configuredHeartbeat = String(process.env[NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS_ENV] || '').trim();
     const configuredConcurrency = String(process.env[NODE_FOUNDATION_TEST_SHARD_CONCURRENCY_ENV] || '').trim();
-    const concurrencyConfigured = requestedShardConcurrency !== null || Boolean(configuredConcurrency);
     const concurrency = requestedShardConcurrency !== null
         ? requestedShardConcurrency
         : configuredConcurrency
             ? parsePositiveInteger(configuredConcurrency, NODE_FOUNDATION_TEST_SHARD_CONCURRENCY_ENV)
-            : Number.POSITIVE_INFINITY;
+            : DEFAULT_NODE_FOUNDATION_TEST_SHARD_CONCURRENCY;
     return {
         timeoutMs: configuredTimeout
             ? parseNonNegativeInteger(configuredTimeout, NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS_ENV)
-            : DEFAULT_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS,
+            : suiteShardTimeoutMs ?? DEFAULT_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS,
         heartbeatMs: configuredHeartbeat
             ? parseNonNegativeInteger(configuredHeartbeat, NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS_ENV)
             : DEFAULT_NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS,
-        concurrency,
-        concurrencyConfigured,
-        defaultNodeTestConcurrency
+        concurrency: Math.min(concurrency, Math.max(1, os.availableParallelism())),
+        defaultNodeTestConcurrency: null
     };
+}
+
+function resolveDefaultShardedNodeTestConcurrency(
+    activeWorkerCount: number,
+    workerIndex = 0,
+    availableHostSlots = os.availableParallelism()
+): number {
+    const workers = Math.max(1, activeWorkerCount);
+    const totalSlots = Math.min(
+        Math.max(workers, availableHostSlots),
+        workers * DEFAULT_SHARDED_NODE_TEST_CONCURRENCY_MAX
+    );
+    return Math.floor(totalSlots / workers) + (workerIndex < totalSlots % workers ? 1 : 0);
 }
 
 function hasExplicitNodeTestOption(optionArgs: string[], optionName: string): boolean {
@@ -600,13 +678,20 @@ function buildNodeTestShardOptionArgs(optionArgs: string[], runtimeConfig: NodeT
     return [`--test-concurrency=${runtimeConfig.defaultNodeTestConcurrency}`, ...optionArgs];
 }
 
-function describeNodeTestConcurrency(optionArgs: string[], runtimeConfig: NodeTestShardRuntimeConfig): string {
+function describeNodeTestConcurrency(
+    optionArgs: string[],
+    runtimeConfig: NodeTestShardRuntimeConfig,
+    minimumDefault = runtimeConfig.defaultNodeTestConcurrency
+): string {
     if (hasExplicitNodeTestOption(optionArgs, '--test-concurrency')) {
         return 'explicit';
     }
-    return runtimeConfig.defaultNodeTestConcurrency === null
-        ? 'inherit'
-        : String(runtimeConfig.defaultNodeTestConcurrency);
+    if (runtimeConfig.defaultNodeTestConcurrency === null) {
+        return 'inherit';
+    }
+    return minimumDefault === runtimeConfig.defaultNodeTestConcurrency
+        ? String(runtimeConfig.defaultNodeTestConcurrency)
+        : `${minimumDefault}-${runtimeConfig.defaultNodeTestConcurrency}`;
 }
 
 function resolveNodeFoundationRuntimeDir(repoRoot: string): string {
@@ -807,18 +892,20 @@ function assignCommandLineSafeNodeFoundationTestShards(
     selectedTestFiles: string[],
     optionArgs: string[],
     requestedShardCount: number,
-    telemetry: TestDurationTelemetry
+    telemetry: TestDurationTelemetry,
+    maxFilesPerShard: number | null = null
 ): Array<{ files: string[]; totalWeight: number; }> {
     const fileWeights = buildTestFileWeights(buildResult, selectedTestFiles, telemetry);
     let shardCount = Math.min(
         selectedTestFiles.length,
         Math.max(
             requestedShardCount,
-            resolveAutoShardCount(buildResult.repoRoot, selectedTestFiles, optionArgs)
+            resolveCommandLineSafeShardCount(buildResult.repoRoot, selectedTestFiles, optionArgs),
+            maxFilesPerShard === null ? 1 : Math.ceil(selectedTestFiles.length / maxFilesPerShard)
         )
     );
     while (true) {
-        const shards = assignNodeFoundationTestShardWeights(fileWeights, shardCount);
+        const shards = assignNodeFoundationTestShardWeights(fileWeights, shardCount, maxFilesPerShard);
         if (
             shardCount >= selectedTestFiles.length
             || shards.every((shard) => (
@@ -842,7 +929,11 @@ function assertNodeFoundationShardCommandsWithinLimit(
     }
 }
 
-function assignNodeFoundationTestShardWeights(fileWeights: TestFileWeight[], shardCount: number): Array<{
+function assignNodeFoundationTestShardWeights(
+    fileWeights: TestFileWeight[],
+    shardCount: number,
+    maxFilesPerShard: number | null
+): Array<{
     files: string[];
     totalWeight: number;
 }> {
@@ -854,8 +945,11 @@ function assignNodeFoundationTestShardWeights(fileWeights: TestFileWeight[], sha
 
     for (const item of sortedFileWeights) {
         let minShardIndex = 0;
-        let minWeight = shards[0].totalWeight;
-        for (let i = 1; i < shardCount; i++) {
+        let minWeight = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < shardCount; i++) {
+            if (maxFilesPerShard !== null && shards[i].files.length >= maxFilesPerShard) {
+                continue;
+            }
             if (shards[i].totalWeight < minWeight) {
                 minWeight = shards[i].totalWeight;
                 minShardIndex = i;
@@ -915,7 +1009,7 @@ function buildTestFileWeights(
             );
         }
     }
-    return fallbackDescriptors.map((descriptor) => {
+    return calibrateDurationWeights(fallbackDescriptors.map((descriptor) => {
         const { file } = descriptor;
         const key = compiledTestFileToTelemetryKey(buildResult, file);
         const entry = telemetry.entries[key];
@@ -929,11 +1023,10 @@ function buildTestFileWeights(
         return {
             file,
             key,
-            weight: durationMs ?? fallbackSize,
             durationMs,
             fallbackSize
         };
-    });
+    }));
 }
 
 function printSlowestKnownTests(fileWeights: TestFileWeight[]): void {
@@ -958,7 +1051,8 @@ function buildNodeFoundationTestShards(
     selectedTestFiles: string[],
     shardCount: number,
     telemetry: TestDurationTelemetry,
-    optionArgs: string[]
+    optionArgs: string[],
+    maxFilesPerShard: number | null
 ): string[][] {
     const fileWeights = buildTestFileWeights(buildResult, selectedTestFiles, telemetry);
     const knownDurationCount = fileWeights.filter((item) => item.durationMs !== null).length;
@@ -967,14 +1061,15 @@ function buildNodeFoundationTestShards(
         selectedTestFiles,
         optionArgs,
         shardCount,
-        telemetry
+        telemetry,
+        maxFilesPerShard
     );
 
     const source = knownDurationCount === 0
         ? 'size_fallback'
         : knownDurationCount === fileWeights.length
             ? 'duration'
-            : 'duration_with_size_fallback';
+            : 'duration_with_calibrated_size_fallback';
     console.log(formatNodeFoundationTestMarker(
         NODE_FOUNDATION_TEST_MARKERS.SHARD_PLAN,
         `source=${source} duration_known=${knownDurationCount}/${fileWeights.length}`
@@ -990,57 +1085,38 @@ function getKnownTestDurationMs(buildResult: BuildResult, file: string, telemetr
     return Number.isFinite(durationMs) && durationMs > 0 ? Math.trunc(durationMs) : 0;
 }
 
-function sumKnownTestDurationMs(
-    buildResult: BuildResult,
-    files: string[],
-    telemetry: TestDurationTelemetry
-): number {
-    return files.reduce((sum, file) => sum + getKnownTestDurationMs(buildResult, file, telemetry), 0);
-}
-
-function getTestFileSchedulingPriority(
-    buildResult: BuildResult,
-    files: string[],
-    telemetry: TestDurationTelemetry
-): { knownDurationMs: number; fallbackWeight: number; } {
-    return buildTestFileWeights(buildResult, files, telemetry)
-        .reduce((priority, item) => ({
-            knownDurationMs: priority.knownDurationMs + (item.durationMs ?? 0),
-            fallbackWeight: priority.fallbackWeight + item.fallbackSize
-        }), {
-            knownDurationMs: 0,
-            fallbackWeight: 0
-        });
-}
-
 function sortNodeFoundationScheduledShards(
     buildResult: BuildResult,
     scheduledShards: string[][],
     telemetry: TestDurationTelemetry
 ): string[][] {
+    const weights = new Map(buildTestFileWeights(buildResult, scheduledShards.flat(), telemetry)
+        .map((item) => [item.file, item.weight]));
     return scheduledShards
         .map((files, index) => ({
             files,
             index,
-            ...getTestFileSchedulingPriority(buildResult, files, telemetry)
+            weight: files.reduce((sum, file) => sum + (weights.get(file) ?? 1), 0)
         }))
         .sort((a, b) => (
-            b.knownDurationMs - a.knownDurationMs
-            || b.fallbackWeight - a.fallbackWeight
+            b.weight - a.weight
             || a.index - b.index
         ))
         .map((item) => item.files);
 }
 
-function estimateKnownDurationWallMs(
+function estimateDurationWallMs(
     buildResult: BuildResult,
     scheduledShards: string[][],
     serialFiles: string[],
     workerCount: number,
     telemetry: TestDurationTelemetry
 ): number {
+    const estimates = new Map(buildTestFileWeights(buildResult, [...scheduledShards.flat(), ...serialFiles], telemetry)
+        .map((item) => [item.file, item.estimatedDurationMs ?? 0]));
+    const sumDurations = (files: string[]): number => files.reduce((sum, file) => sum + (estimates.get(file) ?? 0), 0);
     if (scheduledShards.length === 0) {
-        return sumKnownTestDurationMs(buildResult, serialFiles, telemetry);
+        return sumDurations(serialFiles);
     }
     const workerTotals = Array.from({ length: Math.max(1, workerCount) }, () => 0);
     for (const shardFiles of scheduledShards) {
@@ -1050,9 +1126,9 @@ function estimateKnownDurationWallMs(
                 minWorkerIndex = index;
             }
         }
-        workerTotals[minWorkerIndex] += sumKnownTestDurationMs(buildResult, shardFiles, telemetry);
+        workerTotals[minWorkerIndex] += sumDurations(shardFiles);
     }
-    return Math.max(...workerTotals) + sumKnownTestDurationMs(buildResult, serialFiles, telemetry);
+    return Math.ceil(Math.max(...workerTotals) + sumDurations(serialFiles));
 }
 
 function summarizeNodeFoundationShardSchedule(
@@ -1062,7 +1138,8 @@ function summarizeNodeFoundationShardSchedule(
     shardCount: number,
     requestedConcurrency: number,
     telemetry: TestDurationTelemetry,
-    thresholdMs: number
+    thresholdMs: number,
+    maxFilesPerShard: number | null
 ): NodeFoundationTestShardScheduleSummary {
     const executionPlan = splitNodeFoundationTestExecutionPlan(
         buildResult,
@@ -1078,7 +1155,8 @@ function summarizeNodeFoundationShardSchedule(
             executionPlan.parallelFiles,
             shardOptionArgs,
             shardCount,
-            telemetry
+            telemetry,
+            maxFilesPerShard
         ).map((shard) => shard.files);
     const isolatedShards = sortFilesByKnownDuration(buildResult, executionPlan.isolatedFiles, telemetry)
         .map((file) => [file]);
@@ -1103,7 +1181,7 @@ function summarizeNodeFoundationShardSchedule(
         maxWorkerProcesses,
         knownDurationFiles,
         totalFiles: selectedTestFiles.length,
-        estimatedWallMs: estimateKnownDurationWallMs(
+        estimatedWallMs: estimateDurationWallMs(
             buildResult,
             scheduledShards,
             executionPlan.serialFiles,
@@ -1116,7 +1194,8 @@ function summarizeNodeFoundationShardSchedule(
 function printShardScheduleComparison(
     current: NodeFoundationTestShardScheduleSummary,
     baseline: NodeFoundationTestShardScheduleSummary,
-    source: 'pre_run_telemetry' | 'post_run_telemetry'
+    source: 'pre_run_telemetry' | 'post_run_telemetry' | 'observed_run',
+    observedWallMs?: number
 ): void {
     console.log(formatNodeFoundationTestMarker(
         NODE_FOUNDATION_TEST_MARKERS.SHARD_COMPARISON,
@@ -1127,7 +1206,10 @@ function printShardScheduleComparison(
         + `current_scheduled_shards=${current.scheduledShardCount} baseline_scheduled_shards=${baseline.scheduledShardCount} `
         + `current_grouped_shards=${current.groupedShardCount} baseline_grouped_shards=${baseline.groupedShardCount} `
         + `max_worker_processes=${current.maxWorkerProcesses} baseline_max_worker_processes=${baseline.maxWorkerProcesses} `
-        + `serial_files=${current.serialFileCount} telemetry_known=${current.knownDurationFiles}/${current.totalFiles}`
+        + `serial_files=${current.serialFileCount} telemetry_known=${current.knownDurationFiles}/${current.totalFiles} `
+        + `forecast=${current.knownDurationFiles === 0 ? 'unavailable' : current.knownDurationFiles < current.totalFiles ? 'partial' : 'complete'} `
+        + `fallback=${current.knownDurationFiles === 0 ? 'uncalibrated_size' : current.knownDurationFiles < current.totalFiles ? 'calibrated_size' : 'none'}`
+        + (observedWallMs === undefined ? '' : ` ${formatDurationForecastAccuracy(current.estimatedWallMs, observedWallMs)}`)
     ));
 }
 
@@ -1136,7 +1218,9 @@ async function recordTestDurationTelemetry(
     buildResult: BuildResult,
     results: NodeTestShardResult[]
 ): Promise<TestDurationTelemetry | null> {
-    const measurableResults = results.filter((result) => result.exitCode === 0 && result.shardFiles.length === 1);
+    const measurableResults = results.filter((result) => result.exitCode === 0).flatMap((result) =>
+        result.fileDurations?.length ? result.fileDurations : result.shardFiles.length === 1
+            ? [{ file: result.shardFiles[0], durationMs: result.durationMs }] : []);
     if (measurableResults.length === 0) {
         return null;
     }
@@ -1147,7 +1231,7 @@ async function recordTestDurationTelemetry(
         const updatedAt = new Date().toISOString();
         const nextEntries = { ...latestTelemetry.entries };
         for (const result of measurableResults) {
-            const key = compiledTestFileToTelemetryKey(buildResult, result.shardFiles[0]);
+            const key = compiledTestFileToTelemetryKey(buildResult, result.file);
             const previous = nextEntries[key];
             const previousSamples = previous ? Math.max(1, Math.trunc(previous.samples)) : 0;
             const nextSamples = Math.min(previousSamples + 1, 20);
@@ -1208,7 +1292,8 @@ async function runSingleNodeTestProcess(
     requestedShardConcurrency: number | null,
     requestedShardLogDir: string | null,
     telemetryPath: string,
-    updateDurationTelemetry: boolean
+    updateDurationTelemetry: boolean,
+    validationRun?: ValidationOutputRun
 ): Promise<number> {
     const shardLogDir = resolveShardLogDir(repoRoot, buildRoot, requestedShardLogDir);
     const runtimeConfig = resolveNodeTestShardRuntimeConfig(requestedShardConcurrency);
@@ -1225,7 +1310,9 @@ async function runSingleNodeTestProcess(
         0,
         1,
         shardLogDir,
-        runtimeConfig
+        runtimeConfig,
+        updateDurationTelemetry,
+        validationRun
     );
     diagnoseGreenSummaryShardFailure(repoRoot, buildResult, optionArgs, result);
     diagnoseFailedShardSummary(result);
@@ -1263,31 +1350,6 @@ function resolveShardLogDir(repoRoot: string, buildRoot: string, requestedShardL
         return path.resolve(repoRoot, configuredLogDir);
     }
     return path.join(buildRoot, 'test-shard-logs', `run-${process.pid}`);
-}
-
-function writeShardOutput(
-    stream: NodeJS.ReadableStream | null | undefined,
-    logStream: fs.WriteStream,
-    consoleStream: NodeJS.WritableStream,
-    onData?: () => void
-): void {
-    if (!stream) {
-        return;
-    }
-    stream.on('data', (chunk: Buffer | string) => {
-        if (onData) {
-            onData();
-        }
-        logStream.write(chunk);
-        consoleStream.write(chunk);
-    });
-}
-
-function writeShardDiagnostic(logStream: fs.WriteStream, line: string, emitToConsole: boolean): void {
-    logStream.write(`${line}\n`);
-    if (emitToConsole) {
-        console.error(line);
-    }
 }
 
 function killShardChildTree(child: childProcess.ChildProcess): string {
@@ -1328,12 +1390,17 @@ function runNodeTestShard(
     shardIndex: number,
     shardCount: number,
     shardLogDir: string,
-    runtimeConfig: NodeTestShardRuntimeConfig
+    runtimeConfig: NodeTestShardRuntimeConfig,
+    collectFileDurations: boolean,
+    validationRun?: ValidationOutputRun
 ): Promise<NodeTestShardResult> {
-    const shardOptionArgs = buildNodeTestShardOptionArgs(optionArgs, runtimeConfig);
+    let shardOptionArgs = buildNodeTestShardOptionArgs(optionArgs, runtimeConfig);
+    const captureEnabled = collectFileDurations && shardFiles.length > 1;
+    if (captureEnabled) shardOptionArgs = addDurationReporterOptions(shardOptionArgs, DURATION_REPORTER_URL);
     assertNodeTestArgCharsWithinLimit(repoRoot, shardOptionArgs, shardFiles);
     return new Promise((resolve, reject) => {
         fs.mkdirSync(shardLogDir, { recursive: true });
+        const durationCapture = captureEnabled ? createShardDurationCapture(shardLogDir, shardFiles) : null;
         const logPath = path.join(shardLogDir, `shard-${String(shardIndex + 1).padStart(2, '0')}-of-${String(shardCount).padStart(2, '0')}.log`);
         const logStream = fs.createWriteStream(logPath, { flags: 'w' });
         const startedAt = Date.now();
@@ -1361,10 +1428,38 @@ function runNodeTestShard(
             cwd: repoRoot,
             detached: process.platform !== 'win32',
             stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, [SHARD_DURATION_OUTPUT_ENV]: durationCapture?.destination ?? '' },
             windowsHide: true
         });
+        try {
+            validationRun?.trackChild(child.pid);
+        } catch (error) {
+            killShardChildTree(child);
+            logStream.destroy();
+            reject(error);
+            return;
+        }
         let exitCode = 1;
         let exitSignal: NodeJS.Signals | null = null;
+        let finishing = false;
+        let outputFailed = false;
+        const output = new ShardOutputForwarder(logStream, process.stdout, process.stderr, (error) => {
+            if (settled) return;
+            outputFailed = true;
+            output.diagnostic(`Node test output forwarding failed: ${error.message}`, process.stderr);
+            if (exitCode === 0) exitCode = 1;
+            killShardChildTree(child);
+            scheduleCleanupGrace();
+            finishShard();
+        });
+        logStream.once('error', () => {
+            if (settled || outputFailed) return;
+            outputFailed = true;
+            if (exitCode === 0) exitCode = 1;
+            killShardChildTree(child);
+            scheduleCleanupGrace();
+            finishShard();
+        });
 
         function cleanupTimers(): void {
             if (timeoutHandle) {
@@ -1388,27 +1483,67 @@ function runNodeTestShard(
                 + `command=${JSON.stringify(childCommand)} argv=${JSON.stringify(childArgs)} log=${logPath}`;
         }
 
-        function finishShard(): void {
+        function settleShard(): void {
             if (settled) {
                 return;
             }
             settled = true;
             cleanupTimers();
+            output.cancel();
             const durationMs = Math.max(1, Date.now() - startedAt);
             console.log(formatNodeFoundationTestMarker(
                 NODE_FOUNDATION_TEST_MARKERS.SHARD_DONE,
                 `${shardIndex + 1}/${shardCount} exit=${exitCode} `
                 + `duration_ms=${durationMs} timed_out=${timedOut} signal=${exitSignal ?? 'none'} log=${logPath}`
             ));
-            logStream.end(() => resolve({
+            resolve({
                 exitCode,
                 durationMs,
                 shardFiles,
                 shardIndex,
                 shardCount,
                 logPath,
-                timedOut
-            }));
+                timedOut,
+                fileDurations: durationCapture?.finish()
+            });
+        }
+
+        function finishShard(force = false): void {
+            if (settled || (finishing && !force)) return;
+            finishing = true;
+            if (heartbeatHandle) { clearInterval(heartbeatHandle); heartbeatHandle = null; }
+            if (force) {
+                output.cancel();
+                if (logStream.destroyed) { settleShard(); return; }
+                if (!logStream.writableEnded) endShardLog();
+                cleanupGraceHandle = setTimeout(() => {
+                    logStream.destroy();
+                    settleShard();
+                }, NODE_FOUNDATION_TEST_SHARD_CLEANUP_GRACE_MS);
+                return;
+            }
+            void output.flush().then(() => {
+                if (settled) return;
+                output.cancel();
+                endShardLog();
+            }, () => {
+                if (settled) return;
+                if (exitCode === 0) exitCode = 1;
+                scheduleCleanupGrace();
+                if (logStream.destroyed) settleShard();
+                else endShardLog();
+            });
+        }
+
+        function endShardLog(): void {
+            logStream.end((error?: Error | null) => {
+                if (error) {
+                    outputFailed = true;
+                    if (exitCode === 0) exitCode = 1;
+                    output.diagnostic(`Node test log finalization failed: ${error.message}`, process.stderr);
+                }
+                settleShard();
+            });
         }
 
         function scheduleCleanupGrace(): void {
@@ -1419,15 +1554,14 @@ function runNodeTestShard(
                 if (settled) {
                     return;
                 }
-                writeShardDiagnostic(
-                    logStream,
+                output.diagnostic(
                     formatNodeFoundationTestMarker(
                         NODE_FOUNDATION_TEST_MARKERS.SHARD_CLEANUP_GRACE_EXPIRED,
                         `${shardIndex + 1}/${shardCount} ${buildProgressFields()}`
                     ),
-                    true
+                    process.stderr
                 );
-                finishShard();
+                finishShard(true);
             }, NODE_FOUNDATION_TEST_SHARD_CLEANUP_GRACE_MS);
         }
 
@@ -1450,13 +1584,12 @@ function runNodeTestShard(
                 timedOut = true;
                 exitCode = 1;
                 const cleanupMethod = killShardChildTree(child);
-                writeShardDiagnostic(
-                    logStream,
+                output.diagnostic(
                     formatNodeFoundationTestMarker(
                         NODE_FOUNDATION_TEST_MARKERS.SHARD_TIMEOUT,
                         `${shardIndex + 1}/${shardCount} ${buildProgressFields()} cleanup=${cleanupMethod}`
                     ),
-                    true
+                    process.stderr
                 );
                 scheduleCleanupGrace();
             }, runtimeConfig.timeoutMs);
@@ -1467,36 +1600,34 @@ function runNodeTestShard(
             scheduleIdleTimeout();
         }
 
-        writeShardOutput(child.stdout, logStream, process.stdout, () => {
-            recordProgress();
-        });
-        writeShardOutput(child.stderr, logStream, process.stderr, () => {
-            recordProgress();
-        });
+        output.forward(child.stdout, process.stdout, recordProgress);
+        output.forward(child.stderr, process.stderr, recordProgress);
         scheduleIdleTimeout();
         if (runtimeConfig.heartbeatMs > 0) {
             heartbeatHandle = setInterval(() => {
-                if (settled) {
+                if (settled || finishing) {
                     return;
                 }
-                writeShardDiagnostic(
-                    logStream,
+                output.diagnostic(
                     formatNodeFoundationTestMarker(
                         NODE_FOUNDATION_TEST_MARKERS.SHARD_HEARTBEAT,
                         `${shardIndex + 1}/${shardCount} ${buildProgressFields()}`
                     ),
-                    false
+                    null
                 );
             }, runtimeConfig.heartbeatMs);
         }
         child.once('error', (error) => {
+            if (settled) return;
             settled = true;
             cleanupTimers();
+            output.cancel();
             logStream.destroy();
+            durationCapture?.finish();
             reject(error);
         });
         child.once('exit', (code, signal) => {
-            if (!timedOut) {
+            if (!timedOut && !outputFailed) {
                 exitCode = code == null ? 1 : code;
             }
             exitSignal = signal;
@@ -1606,13 +1737,19 @@ async function runShardedNodeTestProcesses(
     requestedShardLogDir: string | null,
     telemetryPath: string,
     telemetry: TestDurationTelemetry,
-    updateDurationTelemetry: boolean
+    updateDurationTelemetry: boolean,
+    maxFilesPerShard: number | null,
+    validationRun?: ValidationOutputRun
 ): Promise<number> {
-    const runtimeConfig = resolveNodeTestShardRuntimeConfig(
-        requestedShardConcurrency,
-        DEFAULT_SHARDED_NODE_TEST_CONCURRENCY
-    );
-    const shardOptionArgs = buildNodeTestShardOptionArgs(optionArgs, runtimeConfig);
+    const baseRuntimeConfig = resolveNodeTestShardRuntimeConfig(requestedShardConcurrency);
+    const planningRuntimeConfig: NodeTestShardRuntimeConfig = {
+        ...baseRuntimeConfig,
+        defaultNodeTestConcurrency: 1
+    };
+    const baseShardOptionArgs = buildNodeTestShardOptionArgs(optionArgs, planningRuntimeConfig);
+    const shardOptionArgs = updateDurationTelemetry
+        ? addDurationReporterOptions(baseShardOptionArgs, DURATION_REPORTER_URL)
+        : baseShardOptionArgs;
     const executionPlan = splitNodeFoundationTestExecutionPlan(buildResult, selectedTestFiles, shardCount, telemetry);
     const parallelShards = executionPlan.parallelFiles.length === 0
         ? []
@@ -1621,7 +1758,8 @@ async function runShardedNodeTestProcesses(
             executionPlan.parallelFiles,
             shardCount,
             telemetry,
-            shardOptionArgs
+            shardOptionArgs,
+            maxFilesPerShard
         );
     const isolatedShards = sortFilesByKnownDuration(buildResult, executionPlan.isolatedFiles, telemetry)
         .map((file) => [file]);
@@ -1630,52 +1768,73 @@ async function runShardedNodeTestProcesses(
         [...parallelShards, ...isolatedShards],
         telemetry
     );
-    assertNodeFoundationShardCommandsWithinLimit(buildResult.repoRoot, shardOptionArgs, [
+    const availableHostSlots = Math.max(1, os.availableParallelism());
+    const shardConcurrency = Math.max(1, Math.min(
+        scheduledShards.length, baseRuntimeConfig.concurrency, availableHostSlots
+    ));
+    const runtimeConfig: NodeTestShardRuntimeConfig = {
+        ...baseRuntimeConfig,
+        defaultNodeTestConcurrency: resolveDefaultShardedNodeTestConcurrency(shardConcurrency, 0, availableHostSlots)
+    };
+    const serialRuntimeConfig: NodeTestShardRuntimeConfig = {
+        ...baseRuntimeConfig,
+        defaultNodeTestConcurrency: resolveDefaultShardedNodeTestConcurrency(1, 0, availableHostSlots)
+    };
+    const effectiveShardOptionArgs = updateDurationTelemetry
+        ? addDurationReporterOptions(buildNodeTestShardOptionArgs(optionArgs, runtimeConfig), DURATION_REPORTER_URL)
+        : buildNodeTestShardOptionArgs(optionArgs, runtimeConfig);
+    assertNodeFoundationShardCommandsWithinLimit(buildResult.repoRoot, effectiveShardOptionArgs, [
         ...scheduledShards,
         ...executionPlan.serialFiles.map((file) => [file])
     ]);
     const shardLogDir = resolveShardLogDir(repoRoot, buildRoot, requestedShardLogDir);
     console.log(formatNodeFoundationTestMarker(NODE_FOUNDATION_TEST_MARKERS.SHARD_LOG_DIR, shardLogDir));
     console.log(formatNodeFoundationTestMarker(NODE_FOUNDATION_TEST_MARKERS.DURATION_TELEMETRY, telemetryPath));
-    const requestedConcurrency = runtimeConfig.concurrencyConfigured
-        ? runtimeConfig.concurrency
-        : shardCount;
-    const shardConcurrency = Math.max(1, Math.min(scheduledShards.length, requestedConcurrency));
+    const requestedConcurrency = Math.min(runtimeConfig.concurrency, availableHostSlots);
     const totalShardCount = scheduledShards.length + executionPlan.serialFiles.length;
     console.log(formatNodeFoundationTestMarker(
         NODE_FOUNDATION_TEST_MARKERS.SHARD_RUNTIME,
         `timeout_ms=${runtimeConfig.timeoutMs} heartbeat_ms=${runtimeConfig.heartbeatMs} `
         + `concurrency=${scheduledShards.length === 0 ? 1 : shardConcurrency} `
-        + `node_test_concurrency=${describeNodeTestConcurrency(optionArgs, runtimeConfig)} `
-        + `grouped_shards=${parallelShards.length} max_shard_arg_chars=${NODE_FOUNDATION_AUTO_SHARD_ARG_CHAR_LIMIT} `
+        + `node_test_concurrency=${describeNodeTestConcurrency(
+            optionArgs, runtimeConfig,
+            resolveDefaultShardedNodeTestConcurrency(shardConcurrency, shardConcurrency - 1, availableHostSlots)
+        )} `
+        + `grouped_shards=${parallelShards.length} max_auto_shard_files=${NODE_FOUNDATION_AUTO_SHARD_MAX_FILES} `
+        + `max_shard_arg_chars=${NODE_FOUNDATION_AUTO_SHARD_ARG_CHAR_LIMIT} `
         + `isolated_files=${executionPlan.isolatedFiles.length} serial_files=${executionPlan.serialFiles.length}`
     ));
-    printShardScheduleComparison(
-        summarizeNodeFoundationShardSchedule(
-            buildResult,
-            selectedTestFiles,
-            shardOptionArgs,
-            shardCount,
-            requestedConcurrency,
-            telemetry,
-            NODE_FOUNDATION_SINGLE_FILE_SHARD_MIN_DURATION_MS
-        ),
-        summarizeNodeFoundationShardSchedule(
-            buildResult,
-            selectedTestFiles,
-            shardOptionArgs,
-            shardCount,
-            requestedConcurrency,
-            telemetry,
-            NODE_FOUNDATION_BASELINE_SINGLE_FILE_SHARD_MIN_DURATION_MS
-        ),
-        'pre_run_telemetry'
+    const preRunSchedule = summarizeNodeFoundationShardSchedule(
+        buildResult,
+        selectedTestFiles,
+        effectiveShardOptionArgs,
+        shardCount,
+        requestedConcurrency,
+        telemetry,
+        NODE_FOUNDATION_SINGLE_FILE_SHARD_MIN_DURATION_MS,
+        maxFilesPerShard
     );
+    const preRunBaseline = summarizeNodeFoundationShardSchedule(
+        buildResult,
+        selectedTestFiles,
+        effectiveShardOptionArgs,
+        shardCount,
+        requestedConcurrency,
+        telemetry,
+        NODE_FOUNDATION_BASELINE_SINGLE_FILE_SHARD_MIN_DURATION_MS,
+        maxFilesPerShard
+    );
+    printShardScheduleComparison(preRunSchedule, preRunBaseline, 'pre_run_telemetry');
+    const executionStartedAt = Date.now();
     const results: NodeTestShardResult[] = [];
     const scheduledResults: NodeTestShardResult[] = new Array(scheduledShards.length);
     let nextShardIndex = 0;
     const workerCount = scheduledShards.length === 0 ? 0 : shardConcurrency;
-    await Promise.all(Array.from({ length: workerCount }, async () => {
+    await Promise.all(Array.from({ length: workerCount }, async (_, workerIndex) => {
+        const workerRuntimeConfig: NodeTestShardRuntimeConfig = {
+            ...runtimeConfig,
+            defaultNodeTestConcurrency: resolveDefaultShardedNodeTestConcurrency(workerCount, workerIndex, availableHostSlots)
+        };
         while (true) {
             const shardIndex = nextShardIndex;
             nextShardIndex += 1;
@@ -1683,7 +1842,7 @@ async function runShardedNodeTestProcesses(
                 return;
             }
             const shardFiles = scheduledShards[shardIndex];
-            const result = await runNodeTestShard(repoRoot, optionArgs, shardFiles, shardIndex, totalShardCount, shardLogDir, runtimeConfig);
+            const result = await runNodeTestShard(repoRoot, optionArgs, shardFiles, shardIndex, totalShardCount, shardLogDir, workerRuntimeConfig, updateDurationTelemetry, validationRun);
             scheduledResults[shardIndex] = result;
             diagnoseGreenSummaryShardFailure(repoRoot, buildResult, optionArgs, result);
             diagnoseFailedShardSummary(result);
@@ -1702,12 +1861,15 @@ async function runShardedNodeTestProcesses(
             scheduledShards.length + index,
             totalShardCount,
             shardLogDir,
-            runtimeConfig
+            serialRuntimeConfig,
+            updateDurationTelemetry,
+            validationRun
         );
         results.push(result);
         diagnoseGreenSummaryShardFailure(repoRoot, buildResult, optionArgs, result);
         diagnoseFailedShardSummary(result);
     }
+    printShardScheduleComparison(preRunSchedule, preRunBaseline, 'observed_run', Math.max(1, Date.now() - executionStartedAt));
     const updatedTelemetry = updateDurationTelemetry
         ? await recordTestDurationTelemetry(telemetryPath, buildResult, results)
         : null;
@@ -1716,20 +1878,22 @@ async function runShardedNodeTestProcesses(
             summarizeNodeFoundationShardSchedule(
                 buildResult,
                 selectedTestFiles,
-                shardOptionArgs,
+                effectiveShardOptionArgs,
                 shardCount,
                 requestedConcurrency,
                 updatedTelemetry,
-                NODE_FOUNDATION_SINGLE_FILE_SHARD_MIN_DURATION_MS
+                NODE_FOUNDATION_SINGLE_FILE_SHARD_MIN_DURATION_MS,
+                maxFilesPerShard
             ),
             summarizeNodeFoundationShardSchedule(
                 buildResult,
                 selectedTestFiles,
-                shardOptionArgs,
+                effectiveShardOptionArgs,
                 shardCount,
                 requestedConcurrency,
                 updatedTelemetry,
-                NODE_FOUNDATION_BASELINE_SINGLE_FILE_SHARD_MIN_DURATION_MS
+                NODE_FOUNDATION_BASELINE_SINGLE_FILE_SHARD_MIN_DURATION_MS,
+                maxFilesPerShard
             ),
             'post_run_telemetry'
         );
@@ -1751,9 +1915,16 @@ export async function runNodeFoundationTests(): Promise<number> {
         requestedShardCount,
         requestedShardConcurrency,
         requestedShardLogDir,
-        requestedDurationFile
+        requestedDurationFile,
+        requestedShardTimeoutMs
     } = splitForwardedTestArgs(forwardedArgs);
+    suiteShardTimeoutMs = requestedShardTimeoutMs;
     const selectedTestFiles = resolveSelectedTestFiles(buildResult, compiledTestFiles, fileTargets);
+    // Explicit long walks have durable progress and may run for days. Keep the heartbeat,
+    // but impose no default idle deadline; the existing CLI/env overrides still win.
+    if (suiteShardTimeoutMs === null && selectedTestFiles.some(file => /synthetic-navigator-walk\.test\.js$/u.test(file))
+        && (process.env.GARDA_SYNTHETIC_WALK_LEVEL && process.env.GARDA_SYNTHETIC_WALK_LEVEL !== 'sample'
+            || process.env.GARDA_SYNTHETIC_WALK_ONLY || process.env.GARDA_SYNTHETIC_WALK_DISTURBANCE)) suiteShardTimeoutMs = 0;
     const telemetryPath = resolveDurationTelemetryPath(buildResult.repoRoot, requestedDurationFile);
     const telemetry = readTestDurationTelemetry(telemetryPath);
     const partialTestSelectionOption = findPartialTestSelectionOption(optionArgs);
@@ -1776,7 +1947,17 @@ export async function runNodeFoundationTests(): Promise<number> {
         fileTargets,
         requestedShardCount
     );
-    const exitCode = shardCount === 1
+    const maxFilesPerShard = requestedShardCount === null
+        && !String(process.env[NODE_FOUNDATION_TEST_SHARDS_ENV] || '').trim()
+        && !hasExplicitTestShardOption(optionArgs)
+        ? NODE_FOUNDATION_AUTO_SHARD_MAX_FILES
+        : null;
+    const customLogDir = requestedShardLogDir || String(process.env[NODE_FOUNDATION_TEST_SHARD_LOG_DIR_ENV] || '').trim();
+    const validationRun = customLogDir ? undefined : beginValidationOutputRun(repoRoot, 'node-tests');
+    const shardLogDir = validationRun?.scratchDir ?? requestedShardLogDir;
+    let exitCode = 1;
+    try {
+        exitCode = shardCount === 1
         ? await runSingleNodeTestProcess(
             repoRoot,
             buildResult,
@@ -1784,9 +1965,10 @@ export async function runNodeFoundationTests(): Promise<number> {
             optionArgs,
             selectedTestFiles,
             requestedShardConcurrency,
-            requestedShardLogDir,
+            shardLogDir,
             telemetryPath,
-            updateDurationTelemetry
+            updateDurationTelemetry,
+            validationRun
         )
         : await runShardedNodeTestProcesses(
             repoRoot,
@@ -1796,17 +1978,22 @@ export async function runNodeFoundationTests(): Promise<number> {
             selectedTestFiles,
             shardCount,
             requestedShardConcurrency,
-            requestedShardLogDir,
+            shardLogDir,
             telemetryPath,
             telemetry,
-            updateDurationTelemetry
+            updateDurationTelemetry,
+            maxFilesPerShard,
+            validationRun
         );
-
-    if (exitCode !== 0) {
+        if (exitCode === 0) console.log('NODE_FOUNDATION_TEST_OK');
         return exitCode;
+    } finally {
+        try {
+            validationRun?.finish(exitCode);
+        } catch (error) {
+            console.warn(`NODE_FOUNDATION_TEST_OUTPUT_CLEANUP_PENDING ${error instanceof Error ? error.message : 'storage unavailable'}`);
+        }
     }
-    console.log('NODE_FOUNDATION_TEST_OK');
-    return 0;
 }
 
 // CLI entry point when run directly

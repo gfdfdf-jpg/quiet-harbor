@@ -23,6 +23,7 @@ import { writeBalancedTestProfilesConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
 import { createNextStepResolutionContext } from '../../../../src/gates/next-step/next-step-resolution-context';
 import { resolveNextStepFromCliOptions } from '../../../../src/gates/next-step/next-step';
+import { readFailedTaskModePublicationRecoveryRoute } from '../../../../src/gates/next-step/next-step-startup-routing';
 
 const TASK_ID = 'T-NEXT-1';
 const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.';
@@ -200,7 +201,7 @@ function appendEvent(
         timestamp_utc: timestampUtc || new Date().toISOString(),
         details,
         integrity: {
-            schema_version: 1,
+            schema_version: previousIntegrity?.schema_version === 2 ? 2 : 1,
             task_sequence: taskSequence,
             prev_event_sha256: previousEventSha256,
             event_sha256: null
@@ -284,12 +285,16 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
 }
 
 function seedHandshake(repoRoot: string, taskId: string): void {
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
+    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), {
+        task_id: taskId, event_source: 'handshake-diagnostics', status: 'PASS'
+    });
     appendEvent(repoRoot, taskId, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
 }
 
 function seedShellSmoke(repoRoot: string, taskId: string): void {
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), { task_id: taskId, status: 'PASS' });
+    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), {
+        task_id: taskId, event_source: 'shell-smoke-preflight', status: 'PASS'
+    });
     appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
 }
 
@@ -479,6 +484,106 @@ afterEach(() => {
 });
 
 describe('gates/next-step startup routing', () => {
+    it('previews explicit reset after failed publication removes the frozen task-mode artifact', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', {
+            artifact_path: path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`)
+        });
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'EPERM: private authority publication denied' });
+        fs.unlinkSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`));
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'task-reset');
+        assert.match(result.reason, /missing frozen policy snapshot/);
+        assert.match(result.reason, /EPERM: private authority publication denied/);
+        assert.equal(result.commands[0].command,
+            `node bin/garda.js gate task-reset --task-id "${TASK_ID}" --reopen --dry-run --repo-root "."`);
+        assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`)), false);
+        assert.equal(fs.readFileSync(path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`), 'utf8').includes('TASK_MODE_ENTRY_FAILED'), true);
+    });
+
+    it('does not reset a missing task-mode artifact without a current publication failure', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        fs.unlinkSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`));
+
+        assert.notEqual(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'task-reset');
+    });
+
+    it('ignores an older failed publication after successful re-entry', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'old publication failure' });
+        seedStartedTask(repoRoot, TASK_ID);
+
+        assert.notEqual(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'task-reset');
+    });
+
+    it('does not revive a failed cycle after a newer entry loses its artifact', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'old failure' });
+        seedStartedTask(repoRoot, TASK_ID);
+        fs.unlinkSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`));
+
+        assert.notEqual(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'task-reset');
+    });
+
+    it('does not offer canonical reset for alternate event stores or altered failure history', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', { artifact_path: taskModePath });
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'current failure' });
+        fs.unlinkSync(taskModePath);
+        const alternateEvents = path.join(repoRoot, 'alternate-events');
+        fs.mkdirSync(alternateEvents);
+        const timelinePath = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
+        fs.copyFileSync(timelinePath, path.join(alternateEvents, `${TASK_ID}.jsonl`));
+
+        assert.equal(readFailedTaskModePublicationRecoveryRoute(repoRoot, alternateEvents, TASK_ID,
+            'node bin/garda.js', reviewsRoot(repoRoot), taskModePath), null);
+        fs.writeFileSync(timelinePath, fs.readFileSync(timelinePath, 'utf8').replace('current failure', 'altered failure'));
+        assert.equal(readFailedTaskModePublicationRecoveryRoute(repoRoot, eventsRoot(repoRoot), TASK_ID,
+            'node bin/garda.js', reviewsRoot(repoRoot), taskModePath), null);
+    });
+
+    it('does not offer canonical reset when alternate review storage selects the native task-mode path', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', { artifact_path: taskModePath });
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'current failure' });
+        fs.unlinkSync(taskModePath);
+        const alternateReviews = path.join(repoRoot, 'alternate-reviews');
+        fs.mkdirSync(alternateReviews);
+
+        assert.notEqual(resolveNextStep({ taskId: TASK_ID, repoRoot, reviewsRoot: alternateReviews }).next_gate, 'task-reset');
+    });
+
+    it('rejects unverified legacy failures while preserving integrity-bound recovery after a legacy prefix', () => {
+        const repoRoot = makeTempRepo();
+        const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        const timelinePath = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
+        const legacy = (event_type: string, outcome: string, details: Record<string, unknown>) => JSON.stringify({
+            task_id: TASK_ID, event_type, outcome, details, timestamp_utc: new Date().toISOString()
+        });
+        fs.writeFileSync(timelinePath, [
+            legacy('TASK_MODE_ENTERED', 'PASS', { artifact_path: taskModePath }),
+            legacy('TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'unverified failure' }), ''
+        ].join('\n'));
+        appendEvent(repoRoot, TASK_ID, 'DIAGNOSTIC_RECORDED', 'PASS');
+        assert.equal(readFailedTaskModePublicationRecoveryRoute(repoRoot, eventsRoot(repoRoot), TASK_ID,
+            'node bin/garda.js', reviewsRoot(repoRoot), taskModePath), null);
+
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', { artifact_path: taskModePath });
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', { reason: 'verified current failure' });
+        assert.match(readFailedTaskModePublicationRecoveryRoute(repoRoot, eventsRoot(repoRoot), TASK_ID,
+            'node bin/garda.js', reviewsRoot(repoRoot), taskModePath)?.command || '', /task-reset.*--dry-run/);
+    });
+
     it('loads resolution context before routing a fresh task at enter-task-mode', () => {
         const repoRoot = makeTempRepo();
         const context = createNextStepResolutionContext({ taskId: TASK_ID, repoRoot });
@@ -579,6 +684,36 @@ describe('gates/next-step startup routing', () => {
         assert.match(result.reason, /invalid TASK\.md required-review declaration/);
         assert.match(result.reason, /Required reviews: lane, lane\./);
         assert.equal(result.commands.length, 0);
+    });
+
+    it('does not suggest rewriting declarations to bypass an unavailable legacy review lane', () => {
+        const repoRoot = makeTempRepo();
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.',
+            'Reviews: security, api; Required reviews: code, security, test.'), 'utf8');
+        assert.match(fs.readFileSync(taskPath, 'utf8'), /Reviews: security, api/u);
+        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'review-capabilities.json'), {
+            code: true, security: true, test: true, api: false
+        });
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'task-metadata-validation');
+        assert.match(result.title, /unavailable required review capability/u);
+        assert.match(result.reason, /Do not remove or narrow/u);
+        assert.doesNotMatch(result.reason, /Correct the task notes/u);
+        assert.deepEqual(result.commands, []);
+    });
+
+    it('blocks a retained preflight which omitted legacy task requirements', () => {
+        const repoRoot = makeTempRepo();
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.',
+            'Reviews: api; Required reviews: code.'));
+        writePreflight(repoRoot, TASK_ID, { code: true, api: false }, { seedPostPreflight: false });
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'task-metadata-validation');
+        assert.match(result.reason, /preflight omits currently declared required reviews: api/u);
+        assert.match(result.reason, /native recovery/u);
+        assert.doesNotMatch(result.reason, /Correct the task notes/u);
     });
 
     it('uses task profile depth for fresh task-mode command defaults', () => {
@@ -793,6 +928,10 @@ describe('gates/next-step startup routing', () => {
         assert.equal(failedHandshake.next_gate, 'handshake-diagnostics');
         assert.match(failedHandshake.reason, /did not pass/u);
 
+        // Usable handshake evidence: a failed shell smoke is retried, not treated as lost startup evidence.
+        writeJson(path.join(reviewsRoot(repoRoot), `${TASK_ID}-handshake.json`), {
+            task_id: TASK_ID, event_source: 'handshake-diagnostics', status: 'PASS'
+        });
         appendEvent(repoRoot, TASK_ID, 'HANDSHAKE_DIAGNOSTICS_RECORDED', 'PASS', { passed: true });
         appendEvent(repoRoot, TASK_ID, 'SHELL_SMOKE_PREFLIGHT_RECORDED', 'FAIL', { passed: false });
 
@@ -1083,9 +1222,9 @@ describe('gates/next-step startup routing', () => {
             const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
             assert.equal(result.next_gate, 'classify-change', result.reason);
-            assert.equal(gitCommands.filter((args) => args.includes('status')).length, 1);
-            assert.equal(gitCommands.filter((args) => args.includes('config')).length, 1);
-            assert.equal(gitCommands.filter((args) => args.includes('--numstat')).length, 1);
+            assert.equal(gitCommands.filter((args) => args.includes('status')).length, 2, 'one shared observation plus the required A1 final freshness read');
+            assert.equal(gitCommands.filter((args) => args.includes('config')).length, 2, 'one shared observation plus the required A1 final freshness read');
+            assert.equal(gitCommands.filter((args) => args.includes('--numstat')).length, 2, 'one shared observation plus the required A1 final freshness read');
         } finally {
             childProcessModule.spawnSync = originalSpawnSync;
             childProcessModule.execFileSync = originalExecFileSync;
@@ -1116,7 +1255,7 @@ describe('gates/next-step startup routing', () => {
 
         seedShellSmoke(repoRoot, TASK_ID);
         const stalePreflight = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(stalePreflight.next_gate, 'classify-change');
+        assert.equal(stalePreflight.next_gate, 'classify-change', stalePreflight.reason);
         assert.match(stalePreflight.reason, /Preflight evidence is older than the latest TASK_MODE_ENTERED/);
         assert.ok(stalePreflight.commands[0].command.includes('--changed-file "src/app.ts"'));
     });

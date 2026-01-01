@@ -495,6 +495,16 @@ describe('migrateDepthToProfileRow', () => {
 });
 
 describe('buildCanonicalManagedBlock', () => {
+    it('renders the template CLI per install mode', () => {
+        const template = `${MANAGED_START}\n# canonical-rule-index.md\nrecord them via \`node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...\`.\n${MANAGED_END}`;
+        const deployed = buildCanonicalManagedBlock('AGENTS.md', template);
+        assert.ok(deployed.includes('`node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...`'));
+        assert.equal(/\{\{GARDA_CLI\}\}|node bin\/garda\.js/u.test(deployed), false);
+        const source = buildCanonicalManagedBlock('AGENTS.md', template, 'source');
+        assert.ok(source.includes('`node bin/garda.js gate load-rule-pack ...`'));
+        assert.equal(/\{\{GARDA_CLI\}\}|garda-agent-orchestrator\/bin\/garda\.js/u.test(source), false);
+    });
+
     it('replaces neutral template title with canonical file', () => {
         const neutralTemplateContent = `${MANAGED_START}\n# canonical-rule-index.md\nSome content\n${MANAGED_END}`;
         const result = buildCanonicalManagedBlock('AGENTS.md', neutralTemplateContent);
@@ -563,6 +573,16 @@ ${MANAGED_END}`;
 });
 
 describe('buildRedirectManagedBlock', () => {
+    it('names exactly one CLI per install mode', () => {
+        const deployed = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', ['.github/agents/orchestrator.md']);
+        assert.ok(deployed.includes('`node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...`'));
+        assert.ok(deployed.includes('`node garda-agent-orchestrator/bin/garda.js gate build-review-context ...`'));
+        assert.equal(/node bin\/garda\.js|self-hosted|source checkout|materialized\/deployed/iu.test(deployed), false);
+        const source = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', ['.github/agents/orchestrator.md'], 'source');
+        assert.ok(source.includes('`node bin/garda.js gate load-rule-pack ...`'));
+        assert.equal(source.includes('node garda-agent-orchestrator/bin/garda.js gate load-rule-pack'), false);
+    });
+
     it('generates redirect with provider bridge lines', () => {
         const result = buildRedirectManagedBlock(
             'AGENTS.md', 'CLAUDE.md',
@@ -651,7 +671,7 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result!.includes('`NextReview` remains legacy single-lane compatibility'));
         assert.ok(result!.includes('full-suite validation blocks `test` review'));
         assert.ok(result!.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-        assert.ok(result!.includes('build:node-foundation'));
+        assert.ok(result!.includes('a generator, build or compile step followed by a command that consumes its output'));
     });
 
     it('pins delegated-only review receipt contract in full provider bridges', () => {
@@ -668,7 +688,7 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result.includes(REVIEWER_FRESH_CONTEXT_LAUNCH_INSTRUCTION));
         assert.ok(result.includes(REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION));
         assert.ok(result.includes(REVIEWER_CLEANUP_AFTER_RECEIPT_INSTRUCTION));
-        assert.ok(result.includes('Codex (delegation-capable): launch clean-context reviewers via multi_agent_v1.spawn_agent with fork_context=false'));
+        assert.ok(result.includes('Codex (delegation-capable): use the current Codex client\'s declared subagent tool and schema'));
         assert.ok(result.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
         assert.ok(result.includes('not ReviewerLaunchArtifactPath control metadata'));
     });
@@ -729,21 +749,20 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result!.includes('BlockedReviewLanes'));
         assert.ok(result!.includes('`NextReview` remains legacy single-lane compatibility'));
         assert.ok(result!.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-        assert.ok(result!.includes('build:node-foundation'));
+        assert.ok(result!.includes('a generator, build or compile step followed by a command that consumes its output'));
     });
 
     it('includes exact copy-paste task-start snippets in full provider bridges', () => {
         const result = buildProviderOrchestratorAgentContent('GitHub Copilot', 'AGENTS.md', '.github/agents/orchestrator.md');
         assert.ok(result.includes('Copy-Paste Start Commands'));
-        assert.ok(result.includes('First/resume command (source checkout): `node bin/garda.js next-step "<task-id>" --repo-root "."`'));
-        assert.ok(result.includes('First/resume command (deployed workspace): `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."`'));
-        assert.ok(result.includes('node bin/garda.js profile current|list|use|create --target-root "."'));
+        assert.equal(result.includes('node bin/garda.js'), false);
+        assert.ok(result.includes('First/resume command: `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."`'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js profile current|list|use|create --target-root "."'));
-        assert.ok(result.includes('node bin/garda.js gate enter-task-mode --task-id "<task-id>"'));
+        assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>"'));
         assert.ok(result.includes('--provider "GitHub Copilot"'));
         assert.ok(result.includes('--routed-to ".github/agents/orchestrator.md"'));
         assert.ok(result.includes('Required runtime identity: use `--provider "GitHub Copilot"`'));
-        assert.ok(result.includes('node bin/garda.js gate load-rule-pack --task-id "<task-id>" --stage "TASK_ENTRY"'));
+        assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate load-rule-pack --task-id "<task-id>" --stage "TASK_ENTRY"'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>"'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>" --entry-mode "EXPLICIT_TASK_EXECUTION" --requested-depth "<1|2|3>" --task-summary "<task summary>" --provider "GitHub Copilot" --repo-root "."'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>" --entry-mode "EXPLICIT_TASK_EXECUTION" --requested-depth "<1|2|3>" --task-summary "<task summary>" --provider "GitHub Copilot" --routed-to ".github/agents/orchestrator.md" --repo-root "."'));
@@ -755,14 +774,13 @@ describe('buildProviderOrchestratorAgentContent', () => {
     it('includes exact copy-paste task-start snippets in compact provider bridges too', () => {
         const result = buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md');
         assert.ok(result.includes('Copy-Paste Start Commands'));
-        assert.ok(result.includes('First/resume command (source checkout): `node bin/garda.js next-step "<task-id>" --repo-root "."`'));
-        assert.ok(result.includes('First/resume command (deployed workspace): `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."`'));
-        assert.ok(result.includes('node bin/garda.js profile current|list|use|create --target-root "."'));
+        assert.equal(result.includes('node bin/garda.js'), false);
+        assert.ok(result.includes('First/resume command: `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."`'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js profile current|list|use|create --target-root "."'));
         assert.ok(result.includes('--provider "Antigravity"'));
         assert.ok(result.includes('--routed-to ".antigravity/agents/orchestrator.md"'));
         assert.ok(result.includes('Required runtime identity: use `--provider "Antigravity"`'));
-        assert.ok(result.includes('node bin/garda.js gate load-rule-pack --task-id "<task-id>" --stage "TASK_ENTRY"'));
+        assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate load-rule-pack --task-id "<task-id>" --stage "TASK_ENTRY"'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>" --entry-mode "EXPLICIT_TASK_EXECUTION" --requested-depth "<1|2|3>" --task-summary "<task summary>" --provider "Antigravity" --repo-root "."'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>" --entry-mode "EXPLICIT_TASK_EXECUTION" --requested-depth "<1|2|3>" --task-summary "<task summary>" --provider "Antigravity" --routed-to ".antigravity/agents/orchestrator.md" --repo-root "."'));
         for (const ruleFileSnippet of TASK_ENTRY_RULE_FILE_SNIPPETS) {
@@ -781,6 +799,7 @@ describe('buildSharedStartTaskWorkflowContent', () => {
     it('builds a compact checklist that routes every surface to canonical orchestration gates', () => {
         const result = buildSharedStartTaskWorkflowContent('AGENTS.md');
         assert.ok(result.includes('# Start Task'));
+        assert.equal(/node bin\/garda\.js|self-hosted|source checkout/iu.test(result), false);
         assert.ok(result.includes('next-step "<task-id>"'));
         assert.ok(result.includes('Static gate order below is policy context'));
         assert.ok(result.includes('gate enter-task-mode'));
@@ -795,7 +814,6 @@ describe('buildSharedStartTaskWorkflowContent', () => {
         assert.ok(result.includes('Execute task <task-id> from TASK.md strictly through the orchestrator.'));
         assert.ok(result.includes('Use `next-step` as the navigator'));
         assert.ok(result.includes('launch a sub-agent using your internal tools'));
-        assert.ok(result.includes('node bin/garda.js profile current|list|use|create --target-root "."'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js profile current|list|use|create --target-root "."'));
         assert.ok(result.includes('start marker'));
         assert.ok(result.includes('Garda captures my mind'));
@@ -817,7 +835,7 @@ describe('buildSharedStartTaskWorkflowContent', () => {
         assert.ok(result.includes('failed current reviews take remediation priority'));
         assert.ok(result.includes('full-suite validation blocks `test` review'));
         assert.ok(result.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-        assert.ok(result.includes('build:node-foundation'));
+        assert.ok(result.includes('a generator, build or compile step followed by a command that consumes its output'));
     });
 
     it('includes fresh reviewer launch and cleanup blockers in hard stops', () => {
@@ -830,17 +848,38 @@ describe('buildSharedStartTaskWorkflowContent', () => {
     it('includes exact copy-paste task-start snippets for provider and routed task entry', () => {
         const result = buildSharedStartTaskWorkflowContent('AGENTS.md');
         assert.ok(result.includes('Copy-Paste Start Commands'));
-        assert.ok(result.includes('node bin/garda.js gate enter-task-mode --task-id "<task-id>"'));
+        assert.equal(result.includes('node bin/garda.js'), false);
+        assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>"'));
         assert.ok(result.includes('--provider "<runtime-provider>"'));
         assert.ok(result.includes('--routed-to "<provider-bridge-or-entrypoint>"'));
         assert.ok(result.includes('Required runtime identity: use `--provider "<runtime-provider>"`'));
-        assert.ok(result.includes('node bin/garda.js gate load-rule-pack --task-id "<task-id>" --stage "TASK_ENTRY"'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate load-rule-pack --task-id "<task-id>" --stage "TASK_ENTRY"'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>" --entry-mode "EXPLICIT_TASK_EXECUTION" --requested-depth "<1|2|3>" --task-summary "<task summary>" --provider "<runtime-provider>" --repo-root "."'));
         assert.ok(result.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode --task-id "<task-id>" --entry-mode "EXPLICIT_TASK_EXECUTION" --requested-depth "<1|2|3>" --task-summary "<task summary>" --provider "<runtime-provider>" --routed-to "<provider-bridge-or-entrypoint>" --repo-root "."'));
         for (const ruleFileSnippet of TASK_ENTRY_RULE_FILE_SNIPPETS) {
             assert.ok(result.includes(ruleFileSnippet), ruleFileSnippet);
         }
+    });
+});
+
+describe('client-declared reviewer launch guidance', () => {
+    it('rejects stale universal Codex launch assumptions across generated surfaces', () => {
+        const surfaces = [
+            buildSharedStartTaskWorkflowContent('AGENTS.md'),
+            buildProviderOrchestratorAgentContent('GitHub Copilot', 'AGENTS.md', '.github/agents/orchestrator.md'),
+            buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md')
+        ];
+        assert.ok(surfaces.every(content => content.includes('current client\'s declared tool schema')));
+        assert.ok(surfaces.every(content => content.includes('when collaboration.spawn_agent is exposed, use fork_turns="none"')));
+        assert.ok(surfaces.every(content => content.includes('another isolation parameter only when that tool declares it')));
+        assert.ok(surfaces.every(content => !content.includes('multi_agent_v1.spawn_agent')));
+        assert.ok(surfaces.every(content => !/Codex should use[^.]*fork_context=false/.test(content)));
+        assert.ok(surfaces.every(content => content.includes('exact generated CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath')));
+        assert.ok(surfaces.every(content => content.includes('not ReviewerLaunchArtifactPath control metadata')));
+        assert.ok(surfaces.every(content => content.includes('do not create, reserve, hold, or complete a reviewer before launch input exists')));
+        assert.ok(surfaces.every(content => content.includes('do not reuse an existing reviewer session')));
+        assert.ok(surfaces.every(content => content.includes('If the current provider session cannot launch a fresh delegated reviewer, stop')));
+        assert.ok(surfaces.every(content => content.includes('After the review receipt is persisted, close or release the reviewer sub-agent session')));
     });
 });
 
@@ -1027,7 +1066,7 @@ describe('managed gitignore block sync', () => {
         assert.ok(result.content.includes('node_modules/'));
     });
 
-    it('deduplicates by trimmed string only and keeps /TASK.md distinct from TASK.md', () => {
+    it('preserves a root-anchored control path without adding its bare variant', () => {
         const content = [
             'node_modules/',
             '/TASK.md',
@@ -1053,10 +1092,42 @@ describe('managed gitignore block sync', () => {
             }
             managedEntries.push(line);
         }
-        assert.deepEqual(managedEntries, ['AGENTS.md', 'TASK.md']);
+        assert.deepEqual(managedEntries, ['AGENTS.md']);
         assert.ok(lines.includes('/TASK.md'));
+        assert.ok(!lines.includes('TASK.md'));
         assert.ok(lines.includes('garda-agent-orchestrator/'));
         assert.ok(lines.includes('.claude/'));
+    });
+
+    it('preserves root-anchored file and directory entries, comments and CRLF bytes idempotently', () => {
+        const entries = ['.agentignore', '.agents/workflows/start-task.md', '.qwen/',
+            'AGENTS.md', 'TASK.md', 'garda-agent-orchestrator/'];
+        const content = ['node_modules/', '# garda-agent-orchestrator managed ignores',
+            '# Root controls only', ...entries.map(entry => '/' + entry), ''].join('\r\n');
+        const result = syncManagedGitignoreBlockInContent(content, entries, false);
+        assert.equal(result.content, content);
+        assert.equal(result.changed, false);
+        assert.equal(result.addedEntries, 0);
+        assert.deepEqual(syncManagedGitignoreBlockInContent(result.content, entries, false), result);
+    });
+
+    it('rejects negated, commented, malformed or lookalike root control aliases', () => {
+        const patterns = ['!/TASK.md', '# /TASK.md', '/TASK.md/', '/nested/TASK.md',
+            '/TASK.md*', '/TASK?md', ' /TASK.md', '\\/TASK.md'];
+        const results = patterns.map(pattern =>
+            syncManagedGitignoreBlockInContent(pattern + '\n', ['TASK.md'], false));
+        assert.deepEqual(results.map(result => result.addedEntries), patterns.map(() => 1));
+        assert.deepEqual(results.map((result, index) => ({
+            required: result.content.split('\n').includes('TASK.md'),
+            original: result.content.split('\n').includes(patterns[index])
+        })), patterns.map(() => ({ required: true, original: true })));
+    });
+
+    it('rejects a root-scoped substitute for a required global glob', () => {
+        const result = syncManagedGitignoreBlockInContent('/*.log\n', ['*.log'], false);
+        assert.equal(result.addedEntries, 1);
+        assert.ok(result.content.split('\n').includes('*.log'));
+        assert.ok(result.content.split('\n').includes('/*.log'));
     });
 
     it('migrates legacy uninstall backup ignore entries outside managed block', () => {
@@ -1235,5 +1306,21 @@ describe('stripJsoncComments', () => {
         const parsed = JSON.parse(result);
         assert.equal(parsed.text, ',}', 'comma-bracket inside string must not be altered');
         assert.equal(parsed.n, 1);
+    });
+});
+
+describe('G1 provider bridge staging guidance', () => {
+    it('never grants a bundle staging exception in installed provider bridges', () => {
+        const bridges = ['.github/agents/orchestrator.md', '.windsurf/agents/orchestrator.md', '.junie/agents/orchestrator.md',
+            '.antigravity/agents/orchestrator.md'].map(bridgePath => buildProviderOrchestratorAgentContent('Provider', 'CLAUDE.md', bridgePath));
+        bridges.push(buildGitHubSkillBridgeAgentContent('Code Review Bridge', 'CLAUDE.md',
+            'garda-agent-orchestrator/live/skills/code-review/SKILL.md', 'required_reviews.code=true', 'always-on')!);
+        // Compact bridges without staging guidance defer to the canonical entrypoint rule.
+        const withStagingGuidance = bridges.filter(content => content.includes('git add -f'));
+        assert.ok(withStagingGuidance.length >= 2, String(withStagingGuidance.length));
+        for (const content of withStagingGuidance) {
+            assert.match(content, /never `git add -f` them in an installed project, even with operator approval/);
+        }
+        for (const content of bridges) assert.doesNotMatch(content, /unless the user explicitly (?:asks|requests)/);
     });
 });

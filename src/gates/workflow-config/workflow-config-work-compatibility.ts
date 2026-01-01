@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../core/constants';
+import { compactSettingsFromConfig } from '../../core/compact/setting-definitions';
 import {
     isExactLegacyProjectMemoryGeneratedDefault,
     normalizeFullSuiteValidationPlacement
@@ -14,6 +15,7 @@ import {
     COMPATIBILITY_FULL_SUITE_VALIDATION_KEYS,
     COMPATIBILITY_FULL_SUITE_VALIDATION_OPTIONAL_KEYS,
     COMPATIBILITY_FULL_SUITE_VALIDATION_REQUIRED_KEYS,
+    COMPATIBILITY_LOCAL_COMMIT_KEYS,
     COMPATIBILITY_OPTIONAL_QUALITY_CHECK_RULE_OPTIONAL_KEYS,
     COMPATIBILITY_OPTIONAL_QUALITY_CHECK_RULE_REQUIRED_KEYS,
     COMPATIBILITY_OPTIONAL_QUALITY_CHECKS_KEYS,
@@ -24,6 +26,7 @@ import {
     COMPATIBILITY_REVIEW_EXECUTION_POLICY_KEYS,
     COMPATIBILITY_SCOPE_BUDGET_GUARD_KEYS,
     COMPATIBILITY_TASK_RESET_KEYS,
+    COMPATIBILITY_TASK_TEST_SELECTION_KEYS,
     COMPATIBILITY_TOP_LEVEL_KEYS,
     SAFE_FULL_SUITE_COMPATIBILITY_COMMANDS,
     SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE,
@@ -95,6 +98,14 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
         || !COMPATIBILITY_ALLOWED_TOP_LEVEL_KEY_SETS.some((keySet) => hasExactOwnKeys(config, keySet))
     ) {
         return false;
+    }
+
+    if (hasOwnKey(config, 'compact')) {
+        try {
+            compactSettingsFromConfig(config.compact);
+        } catch {
+            return false;
+        }
     }
 
     const fullSuiteValidation = toPlainRecord(config.full_suite_validation);
@@ -284,6 +295,42 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
             || !hasExactOwnKeys(taskReset, COMPATIBILITY_TASK_RESET_KEYS)
             || taskReset.enabled !== false
         ) {
+            return false;
+        }
+    }
+
+    if (hasOwnKey(config, 'local_commit')) {
+        const localCommit = toPlainRecord(config.local_commit);
+        const defaultLocalCommit = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.local_commit as unknown as Record<string, unknown>;
+        if (
+            !localCommit
+            || !hasExactOwnKeys(defaultLocalCommit, COMPATIBILITY_LOCAL_COMMIT_KEYS)
+            || !hasExactOwnKeys(localCommit, COMPATIBILITY_LOCAL_COMMIT_KEYS)
+            || localCommit.enabled !== false
+        ) {
+            return false;
+        }
+    }
+
+    if (hasOwnKey(config, 'task_test_selection')) {
+        const taskTestSelection = toPlainRecord(config.task_test_selection);
+        const defaultTaskTestSelection = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.task_test_selection as unknown as Record<string, unknown>;
+        if (
+            !taskTestSelection
+            || !hasExactOwnKeys(defaultTaskTestSelection, COMPATIBILITY_TASK_TEST_SELECTION_KEYS)
+            || defaultTaskTestSelection.require_operator_confirmation !== false
+            || !hasRequiredOwnKeysAndOnlyOptionalKeys(taskTestSelection, [], COMPATIBILITY_TASK_TEST_SELECTION_KEYS)
+            || (hasOwnKey(taskTestSelection, 'require_operator_confirmation')
+                && typeof taskTestSelection.require_operator_confirmation !== 'boolean')
+        ) {
+            return false;
+        }
+    }
+
+    if (hasOwnKey(config, 'parent_audit')) {
+        const parentAudit = toPlainRecord(config.parent_audit);
+        if (!parentAudit || !hasExactOwnKeys(parentAudit, ['enabled'])
+            || typeof parentAudit.enabled !== 'boolean') {
             return false;
         }
     }

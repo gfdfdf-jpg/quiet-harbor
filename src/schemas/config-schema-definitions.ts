@@ -225,6 +225,7 @@ export const pathsSchema: Record<string, unknown> = Object.freeze({
     type: 'object',
     properties: {
         metrics_path:                { type: 'string', minLength: 1, description: 'Relative path for runtime metrics.' },
+        untracked_build_output_regexes: { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Regexes excluding only untracked build output from task scope; an empty array disables these exclusions.' },
         ordinary_doc_paths:          { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Relative file paths or globs for ordinary documents that may skip code/test review while still remaining auditable.' },
         runtime_roots:               { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Root directories for runtime code.' },
         fast_path_roots:             { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Root directories eligible for fast path.' },
@@ -237,6 +238,11 @@ export const pathsSchema: Record<string, unknown> = Object.freeze({
             description: 'Regex trigger patterns per review type.',
             additionalProperties: { type: 'array', items: { type: 'string', minLength: 1 } },
             minProperties: 1
+        },
+        trigger_name_tokens: {
+            type: 'object',
+            description: 'Whole file-name words per review type (for example security, db) that trigger the review for code files regardless of folder layout; names are split on camelCase, snake_case, kebab-case and dots.',
+            additionalProperties: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9]+$' } }
         },
         code_like_regexes: { type: 'array', items: { type: 'string', minLength: 1 }, description: 'Patterns matching code-like file extensions.' }
     },
@@ -637,6 +643,15 @@ export const workflowConfigSchema: Record<string, unknown> = Object.freeze({
                 'read_strategy',
                 'impact_artifact_retention_days'
             ],
+            additionalProperties: false
+        },
+        local_commit: {
+            type: 'object',
+            description: 'Workspace-bound local commit permission. False or omitted denies native commits; an explicit audited enablement is required for authority.',
+            properties: {
+                enabled: { type: 'boolean', description: 'Allow native local commits of completed and audited task scope.' }
+            },
+            required: ['enabled'],
             additionalProperties: false
         },
         task_reset: {

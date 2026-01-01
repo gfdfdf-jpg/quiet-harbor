@@ -180,6 +180,9 @@ async function seedCustomReviewCliFixture(
     capabilities[reviewType] = true;
     writeJsonObject(capabilitiesPath, capabilities);
     writeJsonObject(path.join(configRoot, 'review-catalog.json'), customCatalogDocument());
+    // Review-policy inputs are frozen at task-mode entry; later drift blocks fresh review preparation.
+    const pathsConfigPath = path.join(configRoot, 'paths.json');
+    writeJsonObject(pathsConfigPath, { triggers: { [reviewType]: ['^src/app\\.ts$'] } });
     initializeGitRepo(repoRoot);
     fs.writeFileSync(
         path.join(repoRoot, 'src', 'app.ts'),
@@ -252,8 +255,6 @@ async function seedCustomReviewCliFixture(
     writeCompilePassEvidence(repoRoot, taskId, preflightPath);
 
     const reviewsRoot = getReviewsRoot(repoRoot);
-    const pathsConfigPath = path.join(configRoot, 'paths.json');
-    writeJsonObject(pathsConfigPath, { triggers: { [reviewType]: ['^src/app\\.ts$'] } });
     const scopedDiffMetadataPath = path.join(reviewsRoot, `${taskId}-${reviewType}-scoped.json`);
     buildScopedDiff({
         reviewType,
@@ -380,6 +381,23 @@ describe('authenticated review lane contract', () => {
             }),
             /does not match the immutable effective review snapshot/u
         );
+    });
+
+    it('validates superseded custom launch hashes against their authenticated prepared evidence', () => {
+        const preflight = buildPreflight(true);
+        const contract = resolveAuthenticatedReviewLaneContract({ preflight,
+            reviewContext: buildLaneReviewContext(preflight, 'architecture-boundary'), reviewType: 'architecture-boundary' });
+        const historicalEvidence = Object.fromEntries(Object.keys(contract.artifactEvidence).map((field) => [field, 'a'.repeat(64)]));
+        assert.throws(() => assertArtifactReviewLaneEvidence(historicalEvidence, contract, 'Old launch'), /immutable custom/u);
+        assert.doesNotThrow(() => assertArtifactReviewLaneEvidence(historicalEvidence, contract, 'Old launch', historicalEvidence));
+        for (const field of Object.keys(historicalEvidence)) {
+            assert.throws(() => assertArtifactReviewLaneEvidence({ ...historicalEvidence, [field]: 'b'.repeat(64) },
+                contract, 'Tampered old launch', historicalEvidence), /immutable custom/u);
+            const missingEvidence = { ...historicalEvidence };
+            delete missingEvidence[field];
+            assert.throws(() => assertArtifactReviewLaneEvidence(missingEvidence, contract, 'Incomplete old launch', missingEvidence),
+                /immutable custom/u);
+        }
     });
 
     it('rejects missing or tampered custom lane hashes on downstream artifacts', () => {

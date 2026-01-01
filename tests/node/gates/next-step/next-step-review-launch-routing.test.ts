@@ -63,6 +63,42 @@ function assertNoDefaultReviewerReservationGuidance(text: string): void {
 
 let tempRoots: string[] = [];
 
+const LATENCY_PLANNED_FILES = Array.from({ length: 34 }, (_, index) => `src/planned-${index}.ts`);
+
+function resolveLaunchWithoutUnusedIgnoreReads(repoRoot: string): ReturnType<typeof resolveNextStep> {
+    const childProcess = require('node:child_process') as typeof import('node:child_process');
+    const originalSpawnSync = childProcess.spawnSync;
+    const originalExecFileSync = childProcess.execFileSync;
+    let ignoreCalls = 0;
+    let trackedWorkspaceReadCalls = 0;
+    let untrackedWorkspaceReadCalls = 0;
+    childProcess.spawnSync = ((file: string, args: string[], options: unknown) => {
+        if (file === 'git' && args.includes('check-ignore')) ignoreCalls++;
+        return originalSpawnSync(file, args, options as never);
+    }) as typeof originalSpawnSync;
+    childProcess.execFileSync = ((file: string, args: string[], options: unknown) => {
+        if (file === 'git' && args.includes('--name-only')) {
+            trackedWorkspaceReadCalls++;
+            return `${['src/app.ts', ...LATENCY_PLANNED_FILES].join('\n')}\n`;
+        }
+        if (file === 'git' && args.includes('--others')) {
+            untrackedWorkspaceReadCalls++;
+            return '';
+        }
+        return originalExecFileSync(file, args, options as never);
+    }) as typeof originalExecFileSync;
+    try {
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(ignoreCalls, 2, 'full route retains only the two required ignored-file queries');
+        assert.equal(trackedWorkspaceReadCalls, 2, 'one shared tracked workspace observation plus the required A1 final freshness read');
+        assert.equal(untrackedWorkspaceReadCalls, 2, 'one shared untracked workspace observation plus the required A1 final freshness read');
+        return result;
+    } finally {
+        childProcess.spawnSync = originalSpawnSync;
+        childProcess.execFileSync = originalExecFileSync;
+    }
+}
+
 
 function makeTempRepo(): string {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-next-step-'));
@@ -230,7 +266,7 @@ function appendEvent(
         timestamp_utc: timestampUtc || new Date().toISOString(),
         details,
         integrity: {
-            schema_version: 1,
+            schema_version: previousIntegrity?.schema_version === 2 ? 2 : 1,
             task_sequence: taskSequence,
             prev_event_sha256: previousEventSha256,
             event_sha256: null
@@ -273,7 +309,8 @@ function appendRestartBoundary(
 function seedStartedTask(
     repoRoot: string,
     taskId: string,
-    reviewPolicyMode: EffectiveReviewExecutionPolicyMode = 'code_first_optional'
+    reviewPolicyMode: EffectiveReviewExecutionPolicyMode = 'code_first_optional',
+    plannedChangedFiles: string[] = []
 ): void {
     const taskModePath = path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`);
     const profilePolicySnapshot = buildTaskProfilePolicySnapshot(
@@ -293,6 +330,7 @@ function seedStartedTask(
         requestedDepth: 2,
         effectiveDepth: 2,
         taskSummary: 'Seeded next-step task',
+        plannedChangedFiles,
         startBanner: 'Garda captures my mind',
         provider: 'Codex',
         canonicalSourceOfTruth: 'Codex',
@@ -1368,12 +1406,48 @@ describe('gates/next-step', () => {
         assert.ok(result.reason.includes('launch artifact=missing or stale'));
         assert.ok(result.reason.includes('invocation=blocked until launch artifact'));
         assert.ok(result.reason.includes('ProviderLaunchTarget:'));
-        assert.ok(result.reason.includes('launch clean-context reviewers'));
+        assert.ok(result.reason.includes('launch a new reviewer with fork_turns="none"'));
         assert.ok(result.reason.includes('launch one clean-context delegated reviewer with the exact CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath'));
         assertNoDefaultReviewerReservationGuidance(`${result.reason}\n${result.commands.map((entry) => entry.command).join('\n')}`);
         assert.equal(result.commands[0].label, 'Prepare delegated reviewer launch metadata');
         assert.equal(result.commands[0].command.includes('--reviewer-identity'), false);
         assert.ok(result.commands[0].command.includes('gate prepare-reviewer-launch'));
+    });
+
+    it('routes a recorded handoff-input refusal of the current context to a rebuild, not back to prepare-reviewer-launch', () => {
+        const repoRoot = makeTempRepo();
+        const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-9f44b440328b';
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedCompilePass(repoRoot, TASK_ID);
+        writeReviewContextOnly(repoRoot, TASK_ID, 'code', reviewerIdentity);
+        appendEvent(repoRoot, TASK_ID, 'REVIEWER_DELEGATION_ROUTED', 'INFO', {
+            review_type: 'code',
+            reviewer_execution_mode: 'delegated_subagent',
+            reviewer_session_id: reviewerIdentity
+        });
+        const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-review-context.json`);
+        const rejection = (reviewContextSha256: string) => appendEvent(repoRoot, TASK_ID, 'REVIEWER_HANDOFF_INPUTS_REJECTED', 'FAIL', {
+            task_id: TASK_ID,
+            review_type: 'code',
+            gate: 'prepare-reviewer-launch',
+            review_context_sha256: reviewContextSha256,
+            reason: 'recorded refusal'
+        });
+
+        // A refusal bound to another context never steers routing: the current context gets its launch.
+        rejection('0'.repeat(64));
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'prepare-reviewer-launch');
+
+        // Bound to the current context, the launch gate's own check decides; this context has no handoff binding.
+        rejection(fileSha256(contextPath));
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'build-review-context');
+        assert.match(result.reason, /prepare-reviewer-launch refused the current 'code' reviewer handoff inputs and would refuse again/u);
+        assert.match(result.reason, /requires review context rule_context/u);
+        assert.equal(result.commands.length, 1);
+        assert.ok(result.commands[0].command.includes('gate build-review-context --review-type "code"'));
+        assert.ok(!result.commands.some(entry => entry.command.includes('prepare-reviewer-launch')));
     });
 
     it('routes to record-reviewer-delegation-started after current launch metadata is prepared', () => {
@@ -1479,7 +1553,7 @@ describe('gates/next-step', () => {
         assert.ok(result.reason.includes('this is expected behavior in this repository'));
         assert.ok(result.reason.includes('record-reviewer-delegation-started'));
         assert.ok(result.reason.includes('ProviderLaunchTarget:'));
-        assert.ok(result.reason.includes('launch clean-context reviewers'));
+        assert.ok(result.reason.includes('launch a new reviewer with fork_turns="none"'));
         assert.ok(result.reason.includes('launch artifact=prepared'));
         assert.ok(result.reason.includes('invocation=blocked until launch completion'));
         assertNoDefaultReviewerReservationGuidance(`${result.reason}\n${result.commands.map((entry) => entry.command).join('\n')}`);
@@ -1722,8 +1796,10 @@ describe('gates/next-step', () => {
     it('routes provider-failed delegation-started launch to failed launch recovery', () => {
         const repoRoot = makeTempRepo();
         const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-9f44b440328b';
-        seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedStartedTask(repoRoot, TASK_ID, 'code_first_optional', LATENCY_PLANNED_FILES);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, {
+            changedFiles: ['src/app.ts', ...LATENCY_PLANNED_FILES]
+        });
         seedCompilePass(repoRoot, TASK_ID);
         writeReviewContextOnly(repoRoot, TASK_ID, 'code', reviewerIdentity);
         const reviewContextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-review-context.json`);
@@ -1812,11 +1888,15 @@ describe('gates/next-step', () => {
             fork_context: false
         });
 
-        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const result = resolveLaunchWithoutUnusedIgnoreReads(repoRoot);
 
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.commands[0].label, 'Restart/supersede failed delegated reviewer launch');
         assert.ok(result.commands[0].command.includes('gate restart-review-cycle'));
+        assert.ok(result.commands[0].command.includes(
+            '--task-intent "Exercise next-step reviewer launch routing"'
+        ));
+        assert.ok(!result.commands[0].command.includes('--task-intent "Seeded next-step task"'));
         assert.ok(result.commands[0].command.includes(`--preflight-path "garda-agent-orchestrator/runtime/reviews/${TASK_ID}-preflight.json"`));
         assert.ok(result.commands[0].command.includes('--review-type "code"'));
         assert.ok(result.commands[0].command.includes('--review-evidence-only'));
@@ -1833,8 +1913,10 @@ describe('gates/next-step', () => {
     it('routes resumed delegation-started launch with missing review output to orphaned launch recovery', () => {
         const repoRoot = makeTempRepo();
         const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-9f44b440328b';
-        seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedStartedTask(repoRoot, TASK_ID, 'code_first_optional', LATENCY_PLANNED_FILES);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, {
+            changedFiles: ['src/app.ts', ...LATENCY_PLANNED_FILES]
+        });
         seedCompilePass(repoRoot, TASK_ID);
         writeReviewContextOnly(repoRoot, TASK_ID, 'code', reviewerIdentity);
         const reviewContextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-review-context.json`);
@@ -1920,11 +2002,15 @@ describe('gates/next-step', () => {
             fork_context: false
         });
 
-        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const result = resolveLaunchWithoutUnusedIgnoreReads(repoRoot);
 
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.commands[0].label, 'Restart/supersede orphaned delegated reviewer launch');
         assert.ok(result.commands[0].command.includes('gate restart-review-cycle'));
+        assert.ok(result.commands[0].command.includes(
+            '--task-intent "Exercise next-step reviewer launch routing"'
+        ));
+        assert.ok(!result.commands[0].command.includes('--task-intent "Seeded next-step task"'));
         assert.ok(result.commands[0].command.includes(`--preflight-path "garda-agent-orchestrator/runtime/reviews/${TASK_ID}-preflight.json"`));
         assert.ok(result.commands[0].command.includes('--review-type "code"'));
         assert.ok(result.commands[0].command.includes('--review-evidence-only'));
@@ -2294,7 +2380,7 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands.some((entry) => entry.command.includes('gate restart-review-cycle')));
     });
 
-    it('does not recover a stale delegation-started launch as a completed orphan', () => {
+    it('closes a stale delegation-started attempt through an authenticated evidence-only restart', () => {
         const repoRoot = makeTempRepo();
         const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-stale-in-flight';
         seedStartedTask(repoRoot, TASK_ID);
@@ -2331,8 +2417,10 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.notEqual(result.next_gate, 'restart-review-cycle', result.reason);
-        assert.ok(!result.commands.some((entry) => entry.command.includes('gate restart-review-cycle')));
+        assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
+        assert.match(result.reason, /open reviewer launch attempt that never completed/u);
+        assert.ok(result.commands.some((entry) => entry.command.includes('gate restart-review-cycle')
+            && entry.command.includes('--review-evidence-only') && entry.command.includes('--review-type "code"')));
     });
 
     it('does not orphan a completed launch after an accepted result cleans the bound review output', () => {
@@ -2364,8 +2452,10 @@ describe('gates/next-step', () => {
         const repoRoot = makeTempRepo();
         const reviewType = 'refactor';
         const reviewerIdentity = 'agent:019dc191-3d81-7091-aca0-refactor';
-        seedStartedTask(repoRoot, TASK_ID);
-        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, refactor: true });
+        seedStartedTask(repoRoot, TASK_ID, 'code_first_optional', LATENCY_PLANNED_FILES);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, refactor: true }, {
+            changedFiles: ['src/app.ts', ...LATENCY_PLANNED_FILES]
+        });
         seedCompilePass(repoRoot, TASK_ID);
         writeReviewContextOnly(repoRoot, TASK_ID, reviewType, reviewerIdentity);
         const reviewContextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${reviewType}-review-context.json`);
@@ -2464,7 +2554,7 @@ describe('gates/next-step', () => {
             fork_context: false
         });
 
-        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const result = resolveLaunchWithoutUnusedIgnoreReads(repoRoot);
 
         assert.equal(result.next_gate, 'complete-reviewer-launch', result.reason);
         assert.equal(result.review.next_review_type, reviewType);
@@ -3381,7 +3471,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'build-review-context');
+        assert.equal(result.next_gate, 'build-review-context', result.reason);
         assert.ok(result.reason.includes('stale for the current preflight'));
         assert.ok(result.commands[0].command.includes('--review-type "code"'));
     });
@@ -3394,6 +3484,12 @@ describe('gates/next-step', () => {
         writeReviewEvidence(repoRoot, TASK_ID, 'code');
         const receiptPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-receipt.json`);
         const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+        writeJson(receiptPath, { ...receipt, unrelated_changed_field: 'changed after recording' });
+        const changedBytes = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(changedBytes.next_gate, 'restart-review-cycle', changedBytes.reason);
+        assert.ok(changedBytes.commands[0].command.includes('--review-evidence-only'));
+        assert.ok(changedBytes.commands[0].command.includes('--review-type "code"'));
+
         receipt.reviewer_provenance = {
             ...(receipt.reviewer_provenance as Record<string, unknown>),
             event_sha256: 'b'.repeat(64)
@@ -3402,6 +3498,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
+        assert.equal(result.status, 'BLOCKED');
         assert.equal(result.next_gate, 'record-review-result', result.reason);
         assert.equal(result.review.next_review_type, 'code');
         assert.ok(result.reason.includes('fresh delegated-review launch evidence is missing, stale, or spoof-like'));

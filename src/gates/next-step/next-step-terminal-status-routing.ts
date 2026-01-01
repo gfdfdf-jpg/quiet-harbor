@@ -31,14 +31,14 @@ function describeStatusSync(summary: TerminalStatusSyncSummary): string {
     return `${formatInlineValue(summary.outcome)}${summary.errorMessage ? ` (${summary.errorMessage})` : ''}`;
 }
 
-function splitRequiredWipGuidance(taskId: string): string {
-    return `Captured WIP, when present, is task-owned ignored evidence; inspect it with ${formatInlineValue(`node bin/garda.js gate list-split-required-wip --task-id "${taskId}" --repo-root "."`)} and restore only by explicit preview/apply commands in child scope.`;
+function splitRequiredWipGuidance(taskId: string, cliPrefix = 'node bin/garda.js'): string {
+    return `Captured WIP, when present, is task-owned ignored evidence; inspect it with ${formatInlineValue(`${cliPrefix} gate list-split-required-wip --task-id "${taskId}" --repo-root "."`)} and restore only by explicit preview/apply commands in child scope.`;
 }
 
 function decomposedChildFullSuiteScopeCheckpoint(): string {
-    return 'Before entering the selected child task, inspect workflow-config.full_suite_validation.command against that child scope. ' +
-        'If it still includes suspended sibling tests, use the existing workflow set --full-suite-command route with required operator confirmation before enter-task-mode; ' +
-        'keep current-child tests covered, exclude suspended siblings, leave an already-suitable command unchanged, and never retarget during an active child cycle.';
+    return 'Enter the selected child task and refresh its preflight, then use the task-scoped test-selection route for that child scope. ' +
+        'Keep current-child tests covered and exclude suspended sibling tests. Confirm an already-suitable command through the same task-scoped selection; ' +
+        'operator confirmation is required only when task_test_selection.require_operator_confirmation is enabled. Refresh the selection during the active child cycle when its scope changes.';
 }
 
 function formatChildChain(taskId: string, childRoute: TerminalChildRoute): string {
@@ -51,6 +51,7 @@ export function isSuccessfulTerminalStatusSync(summary: TerminalStatusSyncSummar
 
 export function resolvePermanentSplitRequiredLatchRoute(options: {
     taskId: string;
+    cliPrefix?: string;
     restoreResult: TerminalStatusSyncSummary;
     hasChildren: boolean;
     transitionResult: TerminalStatusSyncSummary | null;
@@ -67,7 +68,7 @@ export function resolvePermanentSplitRequiredLatchRoute(options: {
                 'but the gate could not restore TASK.md to SPLIT_REQUIRED after detecting later status/config/scope drift. ' +
                 `Status sync outcome: ${describeStatusSync(options.restoreResult)}. ` +
                 'Do not run classify, compile, review, full-suite, completion, or final closeout gates on the parent. ' +
-                splitRequiredWipGuidance(options.taskId),
+                splitRequiredWipGuidance(options.taskId, options.cliPrefix),
             commands: []
         };
     }
@@ -82,7 +83,7 @@ export function resolvePermanentSplitRequiredLatchRoute(options: {
                     'A valid split-required latch is permanent for this task attempt, but the gate could not transition the parent to DECOMPOSED after detecting linked child tasks. ' +
                     `Status sync outcome: ${describeStatusSync(options.transitionResult)}. ` +
                     'Do not run classify, compile, review, full-suite, completion, or final closeout gates on the parent. ' +
-                    splitRequiredWipGuidance(options.taskId),
+                    splitRequiredWipGuidance(options.taskId, options.cliPrefix),
                 commands: []
             };
         }
@@ -97,7 +98,7 @@ export function resolvePermanentSplitRequiredLatchRoute(options: {
                     `Parent tasks in this state are not executable lifecycle scopes. Continue through child chain ${chain}; ` +
                     `next unfinished child status is ${formatInlineValue(options.childRoute.status || 'unknown')}. ` +
                     `${decomposedChildFullSuiteScopeCheckpoint()} ` +
-                    splitRequiredWipGuidance(options.taskId),
+                    splitRequiredWipGuidance(options.taskId, options.cliPrefix),
                 commands: [options.continueChildCommand]
             };
         }
@@ -108,7 +109,7 @@ export function resolvePermanentSplitRequiredLatchRoute(options: {
             reason:
                 'A valid split-required latch stayed permanent after later status/config/scope drift. Linked child tasks were detected, so the gate restored the parent latch and transitioned the parent to DECOMPOSED. ' +
                 'No unfinished child task could be resolved from its notes. Do not run classify, compile, review, full-suite, completion, or final closeout gates on the parent. ' +
-                splitRequiredWipGuidance(options.taskId),
+                splitRequiredWipGuidance(options.taskId, options.cliPrefix),
             commands: []
         };
     }
@@ -122,13 +123,14 @@ export function resolvePermanentSplitRequiredLatchRoute(options: {
             'The latch is permanent for this task attempt, so later status/config/scope changes cannot make the parent executable again. ' +
             'Create and link at least two meaningful, independently scoped, non-terminal child tasks so the gate can transition the parent to DECOMPOSED. ' +
             'If the work is genuinely unsplittable, use an explicit operator remediation or terminal decision; task-reset/discard remains the only way to clear the latch. ' +
-            splitRequiredWipGuidance(options.taskId),
+            splitRequiredWipGuidance(options.taskId, options.cliPrefix),
         commands: []
     };
 }
 
 export function resolveSplitRequiredTaskQueueRoute(options: {
     taskId: string;
+    cliPrefix?: string;
     latchValid: boolean;
     latchInvalidReason: string;
     hasChildren: boolean;
@@ -144,7 +146,7 @@ export function resolveSplitRequiredTaskQueueRoute(options: {
             reason:
                 `TASK.md marks ${formatInlineValue(options.taskId)} as SPLIT_REQUIRED, but gate-owned latch evidence is invalid: ${options.latchInvalidReason}. ` +
                 'Do not clear the latch, route child tasks, or run parent classify, compile, review, full-suite, completion, or final closeout gates until an operator repairs or resets the task. ' +
-                splitRequiredWipGuidance(options.taskId),
+                splitRequiredWipGuidance(options.taskId, options.cliPrefix),
             commands: []
         };
     }
@@ -159,7 +161,7 @@ export function resolveSplitRequiredTaskQueueRoute(options: {
                     `TASK.md marks ${formatInlineValue(options.taskId)} as SPLIT_REQUIRED, but the gate could not transition the parent to DECOMPOSED after detecting linked child tasks. ` +
                     `Status sync outcome: ${describeStatusSync(options.transitionResult)}. ` +
                     'Do not run classify, compile, review, full-suite, completion, or final closeout gates on the parent. ' +
-                    splitRequiredWipGuidance(options.taskId),
+                    splitRequiredWipGuidance(options.taskId, options.cliPrefix),
                 commands: []
             };
         }
@@ -174,7 +176,7 @@ export function resolveSplitRequiredTaskQueueRoute(options: {
                     `Parent tasks in this state are not executable lifecycle scopes. Continue through child chain ${chain}; ` +
                     `next unfinished child status is ${formatInlineValue(options.childRoute.status || 'unknown')}. ` +
                     `${decomposedChildFullSuiteScopeCheckpoint()} ` +
-                    splitRequiredWipGuidance(options.taskId),
+                    splitRequiredWipGuidance(options.taskId, options.cliPrefix),
                 commands: [options.continueChildCommand]
             };
         }
@@ -185,7 +187,7 @@ export function resolveSplitRequiredTaskQueueRoute(options: {
             reason:
                 'Linked child tasks were detected, so the gate transitioned the parent from SPLIT_REQUIRED to DECOMPOSED. ' +
                 'No unfinished child task could be resolved from its notes. Do not run classify, compile, review, full-suite, completion, or final closeout gates on the parent. ' +
-                splitRequiredWipGuidance(options.taskId),
+                splitRequiredWipGuidance(options.taskId, options.cliPrefix),
             commands: []
         };
     }
@@ -199,7 +201,7 @@ export function resolveSplitRequiredTaskQueueRoute(options: {
             'This parent task was blocked by an auto-split guard and cannot continue through classify, compile, review, full-suite, completion, or final closeout gates. ' +
             'Create and link at least two meaningful, independently scoped, non-terminal child tasks so the gate can transition the parent to DECOMPOSED. ' +
             'If the work is genuinely unsplittable, use an explicit operator remediation or terminal decision; task-reset/discard remains the only way to clear the latch. ' +
-            splitRequiredWipGuidance(options.taskId),
+            splitRequiredWipGuidance(options.taskId, options.cliPrefix),
         commands: []
     };
 }
@@ -247,6 +249,7 @@ export function resolveDecomposedParentTerminalRoute(options: {
     hasLinkedChildren: boolean;
     missingChildTaskIds: readonly string[];
     complete: boolean;
+    auditCommand: TerminalRoutingCommand;
     statusSyncResult: TerminalStatusSyncSummary | null;
 }): TerminalStatusRoute {
     if (options.childRoute && options.continueChildCommand) {
@@ -292,14 +295,15 @@ export function resolveDecomposedParentTerminalRoute(options: {
         }
         const completedChain = (options.statusSyncResult?.taskIds || []).join(', ');
         return {
-            status: 'DONE',
-            nextGate: null,
-            title: 'Decomposed parent completed because all explicit children are DONE.',
+            status: 'DECOMPOSED',
+            nextGate: 'task-audit-summary',
+            title: 'Child tasks are complete; verify original parent acceptance.',
             reason:
                 `${options.decomposedReason} Every explicit child task, including nested decomposed children, is DONE. ` +
                 `The gate-owned status sync transitioned completed parent task(s) to DONE: ${completedChain}. ` +
-                'Do not run stale parent classify, compile, review, full-suite, or completion gates unless an operator explicitly reopens the task.',
-            commands: []
+                'This queue transition does not establish original parent acceptance. Run the native aggregate audit to verify child source provenance, original command composition, preserved WIP and memory obligations. ' +
+                'Do not run stale parent classify, compile, review, full-suite, or completion gates.',
+            commands: [options.auditCommand]
         };
     }
 
@@ -317,6 +321,7 @@ export function resolveDecomposedParentTerminalRoute(options: {
 
 export function resolveStrictDecompositionSplitTerminalRoute(options: {
     taskId: string;
+    childProfile?: string;
     transitionResult: TerminalStatusSyncSummary;
     childRoute: TerminalChildRoute | null;
     continueChildCommand: TerminalRoutingCommand | null;
@@ -327,7 +332,7 @@ export function resolveStrictDecompositionSplitTerminalRoute(options: {
             nextGate: 'strict-decomposition-split-routing',
             title: 'Strict decomposition child routing status sync failed.',
             reason:
-                'A current strict decomposition decision says split-required and linked strict child tasks were detected, but the gate could not transition the parent to DECOMPOSED. ' +
+                `A current strict decomposition decision says split-required and linked ${options.childProfile || 'strict'} child tasks were detected, but the gate could not transition the parent to DECOMPOSED. ` +
                 `Status sync outcome: ${describeStatusSync(options.transitionResult)}. ` +
                 'Do not run parent classify, compile, review, full-suite, completion, or final closeout gates until status sync succeeds.',
             commands: []
@@ -341,7 +346,7 @@ export function resolveStrictDecompositionSplitTerminalRoute(options: {
             nextGate: 'child-task',
             title: 'Strict decomposition split routed; continue with the next child.',
             reason:
-                'A current strict decomposition decision says split-required, and linked parent-derived strict child tasks match the decision artifact. ' +
+                `A current strict decomposition decision says split-required, and linked parent-derived ${options.childProfile || 'strict'} child tasks match the decision artifact. ` +
                 'The gate transitioned the parent to DECOMPOSED, so it is no longer an executable lifecycle scope. ' +
                 `Continue through child chain ${chain}; next unfinished child status is ${formatInlineValue(options.childRoute.status || 'unknown')}. ` +
                 decomposedChildFullSuiteScopeCheckpoint(),
@@ -354,7 +359,7 @@ export function resolveStrictDecompositionSplitTerminalRoute(options: {
         nextGate: null,
         title: 'Strict decomposition split routed; no unfinished child remains.',
         reason:
-            'A current strict decomposition decision says split-required, and linked parent-derived strict child tasks match the decision artifact. ' +
+            `A current strict decomposition decision says split-required, and linked parent-derived ${options.childProfile || 'strict'} child tasks match the decision artifact. ` +
             'The gate transitioned the parent to DECOMPOSED, but no unfinished child task could be resolved from its notes. ' +
             'Do not run classify, compile, review, full-suite, completion, or final closeout gates on the parent.',
         commands: []

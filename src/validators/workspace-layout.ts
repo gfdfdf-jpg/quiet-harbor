@@ -12,6 +12,7 @@ import {
 } from '../core/constants';
 import { pathExists, readTextFile } from '../core/filesystem';
 import { normalizeProviderId } from '../core/provider-registry';
+import { hasManagedGitignoreEntry } from '../materialization/content-builders';
 import { isSourceCheckoutRoot } from './workspace-layout/source-runtime';
 
 export {
@@ -82,6 +83,8 @@ export function getBaseRequiredPaths(): readonly string[] {
         `${bundleName}/live/skills/security-review/skill.json`,
         `${bundleName}/live/skills/refactor-review/SKILL.md`,
         `${bundleName}/live/skills/refactor-review/skill.json`,
+        `${bundleName}/live/skills/test-review/SKILL.md`,
+        `${bundleName}/live/skills/test-review/skill.json`,
         `${bundleName}/live/init-report.md`,
         `${bundleName}/live/project-discovery.md`,
         `${bundleName}/live/source-inventory.md`,
@@ -334,7 +337,9 @@ export function detectSourceBundleParity(targetRoot: string): SourceBundleParity
     if (pathExists(rootLauncherPath) && pathExists(bundleLauncherPath)) {
         const rootStat = fs.statSync(rootLauncherPath);
         const bundleStat = fs.statSync(bundleLauncherPath);
-        if (rootStat.mtimeMs > bundleStat.mtimeMs + 1000) {
+        // Reproducible package archives retain historical mtimes for identical launcher bytes.
+        if (rootStat.mtimeMs > bundleStat.mtimeMs + 1000
+            && !fs.readFileSync(rootLauncherPath).equals(fs.readFileSync(bundleLauncherPath))) {
             result.isStale = true;
             result.violations.push(
                 `Deployed bundle launcher '${resolveBundleName()}/${PRIMARY_CLI_ENTRYPOINT}' is older than source launcher '${PRIMARY_CLI_ENTRYPOINT}'. ` +
@@ -352,7 +357,7 @@ export function detectSourceBundleParity(targetRoot: string): SourceBundleParity
     }
 
     if (result.isStale) {
-        result.remediation = `Run 'npm run build' followed by '${getSourceCliCommand()} setup' or 'reinit' to update the deployed bundle.`;
+        result.remediation = `Run 'npm run build' followed by '${getSourceCliCommand()} setup --no-prompt' to update the deployed bundle.`;
     }
 
     return result;
@@ -522,16 +527,8 @@ export function detectGitignoreViolations(targetRoot: string, requiredEntries: r
         return [...requiredEntries];
     }
 
-    const existingLines = readTextFile(gitignorePath).split(/\r?\n/);
-    const missing: string[] = [];
-
-    for (const entry of requiredEntries) {
-        if (!existingLines.includes(entry)) {
-            missing.push(entry);
-        }
-    }
-
-    return missing;
+    const existingEntries = new Set(readTextFile(gitignorePath).split(/\r?\n/));
+    return requiredEntries.filter(entry => !hasManagedGitignoreEntry(existingEntries, entry));
 }
 
 export function detectManagedMarkers(filePath: string): { hasStart: boolean; hasEnd: boolean } {

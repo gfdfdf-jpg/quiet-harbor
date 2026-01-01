@@ -1,21 +1,33 @@
-import * as fs from 'node:fs';
+import { navigationQueryForEvents, navigationHasCoverageBinding } from '../../gate-runtime/timeline/task-navigation-query';
+import { countNextStepWork, countNextStepArrayCopy, measureNextStepPhase } from '../../core/next-step-measurement';
 import * as path from 'node:path';
-import { createHash } from 'node:crypto';
+import { getValidationTerminalViolations } from '../review/validation-terminal';
 import {
     buildReviewCoverageContract,
     getReviewCoverageContractViolations,
     getReviewCoverageValidationSummaryContractViolations
 } from '../review/review-coverage-ledger';
-import { buildAuthoritativeReviewCoverageContract } from '../review-context/review-context-coverage';
+import { buildAuthoritativeReviewCoverageContract, buildDeclaredReviewCoverageContract } from '../review-context/review-context-coverage';
+import { resolveCurrentNoOpPreflightPath } from '../task-mode/no-op';
+import { readTaskQueueEntries, type TaskQueueEntry } from '../../core/task-queue-read';
+import { readTaskQueueStatusToken } from '../../core/task-queue/task-queue-status';
 import { buildReviewContextPreflightDiffExpectations } from '../review-context/review-context-contract';
 import { getReviewReceiptExecutionEvidenceContractViolations } from '../review/review-evidence-contract';
 import { validateReviewFindingsValidationArtifactForReceipt } from '../review/review-findings-validation-artifact';
+import { reviewFindingsValidationArtifactHasActiveFindings } from '../review/review-findings-validation-artifact';
+import { validateReviewFindingsDispositionEvidence } from '../review/review-findings-disposition-evidence';
+import { resolveLockedReviewFindingPolicyFromPreflight,
+    resolveLockedReviewFindingPolicyFromReceiptDispositionEvidence } from '../review/review-finding-disposition';
 import { resolvePersistedRemediationReviewExecutionAuthority } from '../review-remediation/review-remediation-execution-authority';
 import {
     getReviewRemediationReviewContractViolations,
     type ReviewRemediationReviewContract,
     type ReviewRemediationReviewContractValidationAuthority
 } from '../review-remediation/review-remediation-review-contract';
+import {
+    safeReadJson,
+    safeReviewArtifactFileSha256
+} from './task-audit-summary-review-common';
 
 export interface ReviewCoverageAuditEntry {
     review_type: string;
@@ -34,6 +46,7 @@ export interface ReviewCoverageAuditEntry {
 }
 
 export interface ReviewCoverageAuditSummary {
+    validation_violations?: string[];
     status: 'COMPLETE' | 'INCOMPLETE' | 'NOT_REQUIRED';
     entries: ReviewCoverageAuditEntry[];
     omitted_obligation_ids: string[];
@@ -43,22 +56,6 @@ export interface ReviewCoverageAuditSummary {
         legacy_unknown_count: number;
     };
     visible_summary_line: string;
-}
-
-function readJson(filePath: string): Record<string, unknown> | null {
-    try {
-        return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-    } catch {
-        return null;
-    }
-}
-
-function sha256File(filePath: string): string | null {
-    try {
-        return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-    } catch {
-        return null;
-    }
 }
 
 function eventDetails(event: Record<string, unknown>): Record<string, unknown> {
@@ -101,29 +98,59 @@ function resolveReviewExecutionTelemetry(
     };
 }
 
+export function resolveAuditedReviewCoverageScope(options: {
+    fullChangedFiles: readonly string[];
+    reviewExecution: ReviewRemediationReviewContract | null;
+    executionAuthorityValid: boolean;
+}): string[] {
+    if (options.executionAuthorityValid && options.reviewExecution?.mode === 'DELTA') {
+        return [...(options.reviewExecution.delta?.required_delta_targets ?? [])];
+    }
+    return [...options.fullChangedFiles];
+}
+
 export function buildReviewCoverageAuditSummary(options: {
     reviewsRoot: string;
     taskId: string;
     requiredReviews: Record<string, boolean>;
     orderedEvents?: readonly Record<string, unknown>[];
+    taskQueueEntries?: ReadonlyMap<string, TaskQueueEntry>;
 }): ReviewCoverageAuditSummary {
+    return measureNextStepPhase('review_coverage', () => {
     const entries: ReviewCoverageAuditEntry[] = [];
+    const dispositionEvidence: Record<string, ReturnType<typeof validateReviewFindingsDispositionEvidence> | null> = {};
     const repoRoot = path.resolve(options.reviewsRoot, '..', '..', '..');
-    const preflightPath = path.join(options.reviewsRoot, `${options.taskId}-preflight.json`);
-    const preflight = readJson(preflightPath);
-    const preflightSha256 = sha256File(preflightPath);
+    let preflightPath = path.join(options.reviewsRoot, `${options.taskId}-preflight.json`);
+    let preflightResolutionError: unknown;
+    try { preflightPath = resolveCurrentNoOpPreflightPath(repoRoot, options.taskId); }
+    catch (error) { preflightResolutionError = error; }
+    const preflight = safeReadJson(preflightPath);
+    const preflightSha256 = safeReviewArtifactFileSha256(preflightPath);
+    const taskQueueEntries = preflight
+        ? options.taskQueueEntries ?? readTaskQueueEntries(repoRoot)
+        : null;
+    const taskQueueRows = taskQueueEntries
+        ? countNextStepArrayCopy('visit:task-audit-summary-review-coverage:copy:132', [...taskQueueEntries.values()]).map(({ taskId, notes }) => (countNextStepWork('visit:task-audit-summary-review-coverage:event:132'), ({ taskId, notes })))
+        : undefined;
+    const inspection = preflight
+        && readTaskQueueStatusToken(taskQueueEntries?.get(options.taskId)?.status ?? null) === 'DONE'
+        ? 'retained_completed' : 'active';
     for (const reviewType of Object.keys(options.requiredReviews).filter((key) => options.requiredReviews[key]).sort()) {
         const contextPath = path.join(options.reviewsRoot, `${options.taskId}-${reviewType}-review-context.json`);
         const receiptPath = path.join(options.reviewsRoot, `${options.taskId}-${reviewType}-receipt.json`);
-        const context = readJson(contextPath);
-        const receipt = readJson(receiptPath);
+        const context = safeReadJson(contextPath);
+        const receipt = safeReadJson(receiptPath);
         const reviewExecutionTelemetry = resolveReviewExecutionTelemetry(context, receipt);
         const contextSchemaVersion = Number(context?.schema_version);
         if (Number.isInteger(contextSchemaVersion) && contextSchemaVersion > 0 && contextSchemaVersion < 3) {
-            const contextSha256 = sha256File(contextPath);
+            const contextSha256 = safeReviewArtifactFileSha256(contextPath);
             const receiptContextSha256 = String(receipt?.review_context_sha256 || '').trim().toLowerCase();
             const receiptPreflightSha256 = String(receipt?.preflight_sha256 || '').trim().toLowerCase();
-            const recordedEventMatches = (options.orderedEvents || []).some((event) => {
+            const query = options.orderedEvents ? navigationQueryForEvents(options.orderedEvents) : null;
+            const recordedEventMatches = query?.ordered
+                ? navigationHasCoverageBinding(query, reviewType, contextSha256 || '', preflightSha256 || '')
+                : (options.orderedEvents || []).some((event) => {
+                countNextStepWork('visit:task-audit-summary-review-coverage:event:148');
                 if (String(event.event_type || '').trim() !== 'REVIEW_RECORDED') {
                     return false;
                 }
@@ -158,30 +185,24 @@ export function buildReviewCoverageAuditSummary(options: {
         const contract = context?.coverage_contract && typeof context.coverage_contract === 'object' && !Array.isArray(context.coverage_contract)
             ? context.coverage_contract as Record<string, unknown>
             : null;
-        const authoritativeCoverage = preflight
+        let authoritativeCoverage = preflight
             ? buildAuthoritativeReviewCoverageContract({ reviewType, preflight, repoRoot })
             : null;
-        const authoritativeCoverageChangedFiles = authoritativeCoverage?.changedFiles || [];
-        const authoritativeContract = authoritativeCoverage?.contract || buildReviewCoverageContract({
-            reviewType,
-            changedFiles: []
-        });
-        const coverage = receipt?.review_coverage && typeof receipt.review_coverage === 'object' && !Array.isArray(receipt.review_coverage)
-            ? receipt.review_coverage as Record<string, unknown>
-            : null;
-        const receiptHash = String(coverage?.contract_sha256 || '').trim().toLowerCase();
-        const obligationCount = authoritativeContract.obligation_count;
-        const contractObligationIds = authoritativeContract.obligations.map((entry) => entry.id);
-        const completedObligationCount = Number(coverage?.completed_obligation_count || 0);
-        const reportedOmittedObligationIds = stringArray(coverage?.omitted_obligation_ids);
-        const omissionAccountingValid = !authoritativeContract.required
-            || completedObligationCount + reportedOmittedObligationIds.length === obligationCount;
-        const omittedObligationIds = coverage && omissionAccountingValid
-            ? reportedOmittedObligationIds
-            : [...new Set([...reportedOmittedObligationIds, ...contractObligationIds])].sort();
-        const duplicateObligationIds = stringArray(coverage?.duplicate_obligation_ids);
-        const unknownObligationIds = stringArray(coverage?.unknown_obligation_ids);
         const violations: string[] = [];
+        let validationObligations: Parameters<typeof buildReviewCoverageContract>[0]['validationObligations'];
+        if (preflight) {
+            try {
+                const declared = buildDeclaredReviewCoverageContract({ reviewType, preflight, repoRoot, preflightPath,
+                    inspection });
+                if (declared.validationObligations && preflightResolutionError) throw preflightResolutionError;
+                authoritativeCoverage = declared;
+                validationObligations = declared.validationObligations;
+            } catch (error) {
+                violations.push(`Declared review coverage rejected: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+        const authoritativeCoverageChangedFiles = authoritativeCoverage?.changedFiles || [];
+        let authenticatedReviewExecution: ReviewRemediationReviewContract | null = null;
         if (context && preflight && preflightSha256 && contextSchemaVersion >= 4) {
             const reviewExecution = context.review_execution
                 && typeof context.review_execution === 'object'
@@ -213,17 +234,50 @@ export function buildReviewCoverageAuditSummary(options: {
                         taskId: options.taskId,
                         reviewType,
                         preflightSha256,
+                        preflightPath,
                         fullReviewScope,
-                        reviewExecution
+                        reviewExecution,
+                        reviewContextPath: contextPath,
+                        receiptPath
                     });
                 if (!authority) {
                     violations.push('review context remediation review_execution authority is unavailable');
                 } else {
-                    violations.push(...getReviewRemediationReviewContractViolations(reviewExecution, authority)
+                    const executionViolations = getReviewRemediationReviewContractViolations(reviewExecution, authority);
+                    violations.push(...executionViolations
                         .map((violation) => `review context execution authority: ${violation}`));
+                    if (executionViolations.length === 0) {
+                        authenticatedReviewExecution = reviewExecution;
+                    }
                 }
             }
         }
+        const coverageChangedFiles = resolveAuditedReviewCoverageScope({
+            fullChangedFiles: authoritativeCoverageChangedFiles,
+            reviewExecution: authenticatedReviewExecution,
+            executionAuthorityValid: authenticatedReviewExecution !== null
+        });
+        const authoritativeContract = buildReviewCoverageContract({
+            reviewType,
+            changedFiles: coverageChangedFiles,
+            categoryIds: authoritativeCoverage?.categoryIds,
+            validationObligations
+        });
+        const coverage = receipt?.review_coverage && typeof receipt.review_coverage === 'object' && !Array.isArray(receipt.review_coverage)
+            ? receipt.review_coverage as Record<string, unknown>
+            : null;
+        const receiptHash = String(coverage?.contract_sha256 || '').trim().toLowerCase();
+        const obligationCount = authoritativeContract.obligation_count;
+        const contractObligationIds = authoritativeContract.obligations.map((entry) => entry.id);
+        const completedObligationCount = Number(coverage?.completed_obligation_count || 0);
+        const reportedOmittedObligationIds = stringArray(coverage?.omitted_obligation_ids);
+        const omissionAccountingValid = !authoritativeContract.required
+            || completedObligationCount + reportedOmittedObligationIds.length === obligationCount;
+        const omittedObligationIds = coverage && omissionAccountingValid
+            ? reportedOmittedObligationIds
+            : [...new Set([...reportedOmittedObligationIds, ...contractObligationIds])].sort();
+        const duplicateObligationIds = stringArray(coverage?.duplicate_obligation_ids);
+        const unknownObligationIds = stringArray(coverage?.unknown_obligation_ids);
         violations.push(...getReviewReceiptExecutionEvidenceContractViolations({
             reviewContext: context,
             receipt
@@ -240,11 +294,11 @@ export function buildReviewCoverageAuditSummary(options: {
                 expectedTaskId: options.taskId,
                 expectedReviewType: reviewType,
                 expectedReviewOutputSha256: stringValue(receipt.review_output_sha256),
-                expectedReviewArtifactSha256: sha256File(reviewArtifactPath),
+                expectedReviewArtifactSha256: safeReviewArtifactFileSha256(reviewArtifactPath),
                 expectedReviewContextPath: reusedExistingReview ? null : contextPath,
                 expectedReviewContextSha256: reusedExistingReview
                     ? stringValue(receipt.reused_from_review_context_sha256)
-                    : sha256File(contextPath),
+                    : safeReviewArtifactFileSha256(contextPath),
                 expectedPreflightPath: reusedExistingReview ? null : preflightPath,
                 expectedPreflightSha256: reusedExistingReview ? null : preflightSha256,
                 expectedReviewTreeStateSha256: reusedExistingReview
@@ -258,14 +312,35 @@ export function buildReviewCoverageAuditSummary(options: {
                 preferSnapshot: true
             });
             violations.push(...validationArtifact.violations.map((violation) => `findings validation: ${violation}`));
+            if (validationArtifact.valid && validationArtifact.artifact && validationArtifact.reference
+                && validationArtifact.artifact_sha256 && reviewFindingsValidationArtifactHasActiveFindings(validationArtifact.artifact)) {
+                const findingsDisposition = validateReviewFindingsDispositionEvidence({
+                    repoRoot, receipt, receiptPath, reviewArtifactPath, expectedTaskId: options.taskId,
+                    expectedReviewType: reviewType, validationArtifact: validationArtifact.artifact,
+                    validationArtifactPath: validationArtifact.reference.artifact_path,
+                    validationArtifactSha256: validationArtifact.artifact_sha256,
+                    policyResolution: reusedExistingReview
+                        ? resolveLockedReviewFindingPolicyFromReceiptDispositionEvidence(receipt)
+                        : resolveLockedReviewFindingPolicyFromPreflight(preflight),
+                    expectedReceiptPath: reusedExistingReview ? stringValue(receipt.reused_from_receipt_path) : null,
+                    expectedReceiptSha256: reusedExistingReview ? stringValue(receipt.reused_from_receipt_sha256) : null,
+                    preferSnapshot: true,
+                    authenticatedPreflight: preflight || undefined,
+                    taskQueueRows
+                });
+                dispositionEvidence[reviewType] = findingsDisposition;
+                violations.push(...findingsDisposition.violations.map(violation => `findings disposition: ${violation}`));
+            }
         }
         if (!preflight) {
             violations.push('current preflight is missing or unreadable for authoritative coverage reconstruction');
         } else {
             violations.push(...getReviewCoverageContractViolations(contract, {
                 reviewType,
-                changedFiles: authoritativeCoverageChangedFiles,
-                categoryIds: authoritativeCoverage?.categoryIds
+                changedFiles: coverageChangedFiles,
+                categoryIds: authoritativeCoverage?.categoryIds,
+                acceptanceCriteria: authoritativeCoverage?.acceptanceCriteria,
+                validationObligations
             }));
         }
         if (!context || !Number.isInteger(contextSchemaVersion) || contextSchemaVersion < 3) {
@@ -294,18 +369,26 @@ export function buildReviewCoverageAuditSummary(options: {
             receipt_path: receiptPath
         });
     }
-    const incomplete = entries.filter((entry) => entry.status === 'INCOMPLETE');
+    const validationViolations = getValidationTerminalViolations({ repoRoot, taskId: options.taskId, preflight, preflightPath,
+        requiredReviews: options.requiredReviews,
+        inspection, dispositionEvidence,
+        artifacts: Object.fromEntries(Object.keys(options.requiredReviews).map(lane => [lane, {
+            content: JSON.stringify(safeReadJson(path.join(options.reviewsRoot, `${options.taskId}-${lane}.md`))),
+            receipt: safeReadJson(path.join(options.reviewsRoot, `${options.taskId}-${lane}-receipt.json`))
+        }])) });
+    const incomplete = entries.filter((entry) => (countNextStepWork('visit:task-audit-summary-review-coverage:event:373'), entry.status === 'INCOMPLETE'));
     const omitted = [...new Set(incomplete.flatMap((entry) =>
         entry.omitted_obligation_ids.map((id) => `${entry.review_type}:${id}`)
     ))].sort();
-    const status = entries.length === 0
+    const status = validationViolations.length > 0 ? 'INCOMPLETE' : entries.length === 0
         ? 'NOT_REQUIRED'
         : incomplete.length > 0 ? 'INCOMPLETE' : 'COMPLETE';
-    const totals = entries.reduce((acc, entry) => ({
+    const totals = entries.reduce((acc, entry) => (countNextStepWork('visit:task-audit-summary-review-coverage:event:380'), ({
         completed: acc.completed + entry.completed_obligation_count,
         required: acc.required + entry.obligation_count
-    }), { completed: 0, required: 0 });
+    })), { completed: 0, required: 0 });
     const executionModes = entries.reduce((acc, entry) => {
+        countNextStepWork('visit:task-audit-summary-review-coverage:event:384');
         if (entry.review_execution_mode === 'FULL') acc.full_count += 1;
         else if (entry.review_execution_mode === 'DELTA') acc.delta_count += 1;
         else acc.legacy_unknown_count += 1;
@@ -313,6 +396,7 @@ export function buildReviewCoverageAuditSummary(options: {
     }, { full_count: 0, delta_count: 0, legacy_unknown_count: 0 });
     return {
         status,
+        validation_violations: validationViolations,
         entries,
         omitted_obligation_ids: omitted,
         review_execution_modes: executionModes,
@@ -320,6 +404,8 @@ export function buildReviewCoverageAuditSummary(options: {
             `Review coverage: status=${status}; obligations=${totals.completed}/${totals.required}; ` +
             `modes=FULL:${executionModes.full_count},DELTA:${executionModes.delta_count},legacy_unknown:${executionModes.legacy_unknown_count}; ` +
             `incomplete_reviews=${incomplete.map((entry) => entry.review_type).join(',') || 'none'}; ` +
-            `omitted=${omitted.join(',') || 'none'}`
+            `omitted=${omitted.join(',') || 'none'}` + (validationViolations.length ? `; ${validationViolations.join(' | ')}` : '')
     };
+
+    });
 }

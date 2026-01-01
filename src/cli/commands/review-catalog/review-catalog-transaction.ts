@@ -2,11 +2,16 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { lstatFileIdentitySync } from '../../../core/file-stat';
 import { writeFileAtomically } from '../../../core/filesystem';
 import { validateFreshOperatorConfirmation } from '../../../core/operator-confirmation';
 import { resolveActiveTaskIds } from '../../../core/task-queue/active-task-state';
 import { writeProtectedControlPlaneManifest } from '../../../gates/protected-control-plane/protected-control-plane';
 import { sha256Text } from './review-catalog-state';
+import {
+    acquireReviewCatalogTransactionLock,
+    releaseReviewCatalogTransactionLock
+} from './review-catalog-transaction-lock';
 import type {
     ReviewCatalogManagedFileChange,
     ReviewCatalogManagementPlan,
@@ -76,16 +81,9 @@ function normalizeOutputPath(filePath: string): string {
 
 export function sameManagedReviewCatalogFileIdentity(
     left: Pick<fs.BigIntStats, 'dev' | 'ino'>,
-    right: Pick<fs.BigIntStats, 'dev' | 'ino'>,
-    platform: NodeJS.Platform = process.platform
+    right: Pick<fs.BigIntStats, 'dev' | 'ino'>
 ): boolean {
-    if (left.ino !== right.ino) return false;
-    if (left.dev === right.dev) return true;
-    // Node 22 on Windows can report dev=0 for path-based stats while fstat
-    // returns the volume id for the same file. Callers have already pinned the
-    // real parent directory inside the bundle, so an exact bigint inode match
-    // is sufficient only for that Windows compatibility case.
-    return platform === 'win32' && (left.dev === 0n || right.dev === 0n);
+    return left.ino === right.ino && left.dev === right.dev;
 }
 
 function ensureRealDirectoryInsideBundle(bundleRoot: string, directoryPath: string, label: string): void {
@@ -164,51 +162,15 @@ function assertManagedChanges(bundleRoot: string, changes: readonly ReviewCatalo
     }
 }
 
-function acquireTransactionLock(bundleRoot: string): { lockPath: string; lockFd: number } {
-    const runtimeDir = path.join(bundleRoot, 'runtime');
-    ensureRealDirectoryInsideBundle(bundleRoot, runtimeDir, 'Review catalog runtime directory');
-    const lockPath = path.join(runtimeDir, 'review-catalog-management.lock');
-    let lockFd: number | null = null;
-    try {
-        lockFd = fs.openSync(lockPath, 'wx', 0o600);
-        fs.writeFileSync(lockFd, `${JSON.stringify({ pid: process.pid, timestamp_utc: new Date().toISOString() })}\n`, 'utf8');
-        fs.fsyncSync(lockFd);
-        return { lockPath, lockFd };
-    } catch (error: unknown) {
-        if (lockFd !== null) {
-            try {
-                fs.closeSync(lockFd);
-            } finally {
-                if (fs.existsSync(lockPath)) {
-                    const identity = fs.lstatSync(lockPath);
-                    if (identity.isFile() && !identity.isSymbolicLink() && identity.nlink === 1) {
-                        fs.unlinkSync(lockPath);
-                    }
-                }
-            }
-        }
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-            throw new Error('Another review-catalog management transaction is active; concurrent mutation rejected.');
-        }
-        throw error;
-    }
-}
-
-function releaseTransactionLock(lockPath: string, lockFd: number): void {
-    fs.closeSync(lockFd);
-    const identity = fs.lstatSync(lockPath);
-    if (!identity.isFile() || identity.isSymbolicLink() || identity.nlink !== 1) {
-        throw new Error('Review catalog transaction lock changed before release.');
-    }
-    fs.unlinkSync(lockPath);
-}
-
 function runWithTransactionLock<T>(
     bundleRoot: string,
     combinedFailureMessage: string,
     operation: () => T
 ): T {
-    const { lockPath, lockFd } = acquireTransactionLock(bundleRoot);
+    const runtimeDir = path.join(bundleRoot, 'runtime');
+    ensureRealDirectoryInsideBundle(bundleRoot, runtimeDir, 'Review catalog runtime directory');
+    const lock = acquireReviewCatalogTransactionLock(bundleRoot,
+        path.join(runtimeDir, 'review-catalog-management.lock'));
     let outcome: { value: T } | null = null;
     let primaryError: unknown;
     let lockReleaseError: unknown;
@@ -221,14 +183,15 @@ function runWithTransactionLock<T>(
         hasPrimaryError = true;
     } finally {
         try {
-            releaseTransactionLock(lockPath, lockFd);
+            releaseReviewCatalogTransactionLock(lock);
         } catch (error: unknown) {
             lockReleaseError = error;
             hasLockReleaseError = true;
         }
     }
     if (hasPrimaryError && hasLockReleaseError) {
-        throw new AggregateError([primaryError, lockReleaseError], combinedFailureMessage);
+        const releaseDiagnostic = lockReleaseError instanceof Error ? ` ${lockReleaseError.message}` : '';
+        throw new AggregateError([primaryError, lockReleaseError], combinedFailureMessage + releaseDiagnostic);
     }
     if (hasPrimaryError) {
         throw primaryError;
@@ -262,7 +225,7 @@ function writeExclusiveReceipt(receiptPath: string, content: string): void {
         fs.writeFileSync(fd, content, 'utf8');
         fs.fsyncSync(fd);
         const openedIdentity = fs.fstatSync(fd, { bigint: true });
-        const pathIdentity = fs.lstatSync(receiptPath, { bigint: true });
+        const pathIdentity = lstatFileIdentitySync(receiptPath, { bigint: true });
         if (
             !openedIdentity.isFile()
             || !pathIdentity.isFile()
@@ -436,7 +399,7 @@ function appendAuditRecord(
     );
     try {
         const openedIdentity = fs.fstatSync(fd, { bigint: true });
-        const pathIdentity = fs.lstatSync(auditPath, { bigint: true });
+        const pathIdentity = lstatFileIdentitySync(auditPath, { bigint: true });
         if (
             !openedIdentity.isFile()
             || !pathIdentity.isFile()

@@ -10,7 +10,15 @@ Garda supports multiple AI coding agent provider surfaces through one canonical 
 
 `GARDA = Governed Agent Runtime, Deployment, and Audit.`
 
-**[Website](https://garda-workflow.netlify.app/)** · **[Quick Start](#quick-start)** · **[User Guide](HOW_TO.md)** · **[Providers](docs/providers.md)** · **[Architecture](docs/architecture.md)** · **[Work Example](docs/work-example.md)** · **[CLI Reference](docs/cli-reference.md)** · **[Configuration](docs/configuration.md)** · **[Changelog](CHANGELOG.md)**
+**[Website](https://garda-studio.com/products/cli)** · **[Quick Start](#quick-start)** · **[User Guide](HOW_TO.md)** · **[Providers](docs/providers.md)** · **[Architecture](docs/architecture.md)** · **[Work Example](docs/work-example.md)** · **[CLI Reference](docs/cli-reference.md)** · **[Configuration](docs/configuration.md)** · **[Changelog](CHANGELOG.md)**
+
+## Watch the 2-minute demo
+
+[![Watch the Garda Agent Orchestrator demo on YouTube](https://i.ytimg.com/vi/1J74BDu1sEI/hqdefault.jpg)](https://www.youtube.com/watch?v=1J74BDu1sEI)
+
+See how scoped reviews, focused fixes, tests, and completion evidence fit together. The video illustrates an Orders API workflow and includes evidence from an earlier recorded demo task.
+
+[Watch on YouTube (English captions)](https://www.youtube.com/watch?v=1J74BDu1sEI) · [Garda Studio product page](https://garda-studio.com/products/cli)
 
 ## Without Garda / With Garda
 
@@ -44,14 +52,24 @@ Garda adds a governance layer:
 - local Node/TypeScript CLI runtime
 - token-economy defaults for compact green-path execution
 
+## Is Garda a Good Fit?
+
+Garda fits repositories where several coding agents need a shared workflow, changes require independent review, or maintainers need reproducible validation and an audit trail. Budget for local Git, build/test tooling, and the review time required by your project.
+
+For a disposable prototype, a small script, or occasional edits already covered by a simple test-and-review process, Garda's setup and lifecycle overhead may be unnecessary. Start with the workflow your project needs and adopt Garda when explicit gates and traceable completion solve a recurring problem.
+
 ## Quick Start
+
+Install [Node.js](https://nodejs.org/) 24 LTS (recommended) or 22.13+ on the Node 22 line, and [Git](https://git-scm.com/). Open a terminal in the local Git repository you want Garda to manage; run `git init` first if it is a new project.
 
 ```shell
 npm install -g garda-agent-orchestrator
 garda setup
 ```
 
-Then give [AGENT_INIT_PROMPT.md](AGENT_INIT_PROMPT.md) to your coding agent. The agent reuses existing init answers, confirms active agent files, initializes or refreshes project memory from repository evidence, offers optional skill packs, and finishes with `garda agent-init`.
+Then give your coding agent the local `garda-agent-orchestrator/AGENT_INIT_PROMPT.md` file created in your project ([preview the prompt](AGENT_INIT_PROMPT.md)). The agent reuses existing init answers, confirms active agent files, initializes or refreshes project memory from repository evidence, offers optional skill packs, and finishes with `garda agent-init`.
+
+`Setup: PASSED` with `Verify: PENDING_AGENT_CONTEXT` means installation is complete but agent initialization is still required; the workspace is not ready for task execution yet.
 
 After `garda agent-init` passes, pick a task from `TASK.md` and tell the agent:
 
@@ -112,7 +130,7 @@ The provider list is maintained in [docs/providers.md](docs/providers.md). That 
 | `garda update git` | Apply or preview an update from a git repo or local clone |
 | `garda rollback` | Roll back to a specific version or restore from the latest rollback snapshot |
 | `garda cleanup` | Preview/apply tiered runtime retention and inspect review-artifact policy |
-| `garda repair` | Inspect or rebuild runtime indexes, protected manifests, and stale lock state |
+| `garda repair` | Inspect or repair runtime indexes, authenticated task timelines, protected manifests, and stale lock state |
 | `garda uninstall` | Remove orchestrator while preserving `TASK.md` by default; queue removal requires explicit `--keep-task-file no` |
 | `garda skills` | List, suggest, add, remove, and validate optional built-in skill packs |
 | `garda profile` | List, switch, create, delete, and validate workspace profiles |
@@ -123,6 +141,15 @@ Published command names: `garda`, `gao`, `garda-agent-orchestrator`
 Full reference: **[docs/cli-reference.md](docs/cli-reference.md)**
 
 ## Version
+
+Garda checks npm version metadata in the background at task entry and UI startup.
+The UI and task-completion notices share a daily local cache, including failed attempts.
+When a newer version is known, the terminal adds an English version notice and the existing
+`garda check-update --target-root "<workspace>" --apply` command after the canonical final report.
+The UI includes a fully localized **Check for updates** button for an immediate metadata refresh.
+CLI cache inspection is isolated from the calling thread and bounded; pending claims suppress duplicate background launches.
+No package is downloaded or installed automatically. Set `GARDA_UPDATE_CHECK=0` to disable automatic checks.
+See [Update availability](docs/configuration.md#update-availability) for cache and timeout behavior.
 
 - Package: `garda-agent-orchestrator`
 - Current version source of truth: `VERSION`
@@ -162,15 +189,22 @@ Full reference: **[docs/cli-reference.md](docs/cli-reference.md)**
 | Document | Description |
 |---|---|
 | **[HOW_TO.md](HOW_TO.md)** | Step-by-step user guide |
+| **[CONTRIBUTING.md](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/CONTRIBUTING.md)** | Contribution policy, required native fix evidence, and PR review |
+| **[docs/contributor-workflow.md](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/contributor-workflow.md)** | Fork, local setup, task lifecycle, scoped checks, and evidence handoff |
+| **[docs/run-methods.md](docs/run-methods.md)** | Choose between global install, one-off execution, and source checkout |
 | **[docs/cli-reference.md](docs/cli-reference.md)** | Complete CLI command reference |
 | **[docs/architecture.md](docs/architecture.md)** | Design, runtime model, deployed files |
 | **[docs/configuration.md](docs/configuration.md)** | Token economy, output filters, review capabilities, and review catalog management |
 | **[docs/findings-contracts.md](docs/findings-contracts.md)** | Findings-only review lifecycle, policy, recovery, and legacy migration |
-| **[docs/node-platform-foundation.md](docs/node-platform-foundation.md)** | Node foundation, execution model, validators, and build/test skeleton |
+| **[docs/node-platform-foundation.md](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/node-platform-foundation.md)** | Node foundation, execution model, validators, and build/test skeleton |
 | **[docs/database/sqlite-persistence.md](docs/database/sqlite-persistence.md)** | Workspace-local derived SQLite catalog, authority boundary, recovery, and maintenance contract |
-| **[docs/database/sqlite-query-adoption-evidence.md](docs/database/sqlite-query-adoption-evidence.md)** | Benchmark evidence for adopted and rejected SQLite query paths |
-| **[docs/release-readiness.md](docs/release-readiness.md)** | Versioned static release checklist and package handoff contract |
+| **[docs/database/sqlite-query-adoption-evidence.md](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/database/sqlite-query-adoption-evidence.md)** | Benchmark evidence for adopted and rejected SQLite query paths |
+| **[docs/release-readiness.md](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/release-readiness.md)** | Versioned static release checklist and package handoff contract |
 | **[docs/work-example.md](docs/work-example.md)** | Task lifecycle walkthrough |
+| **[docs/task-plan-workflow.md](docs/task-plan-workflow.md)** | Optional planning guide and worked plan example |
+| **[docs/threat-model.md](docs/threat-model.md)** | Trust boundaries and security assumptions |
+| **[docs/sbom.md](docs/sbom.md)** | Generate and inspect the dependency inventory |
+| **[docs/branch-protection.md](docs/branch-protection.md)** | CI check names and repository protection guidance |
 | **[AGENT_INIT_PROMPT.md](AGENT_INIT_PROMPT.md)** | Setup prompt for coding agents |
 | **[CHANGELOG.md](CHANGELOG.md)** | Full changelog |
 | **[MANIFEST.md](MANIFEST.md)** | Bundle file manifest |
@@ -178,15 +212,6 @@ Full reference: **[docs/cli-reference.md](docs/cli-reference.md)**
 ## Release Background
 
 Garda was not started from scratch in this repository. Earlier versions were developed privately as shell/Python prototypes before being rewritten and consolidated into the current Node/TypeScript implementation. This public repository intentionally starts from the first stable public release, `v1.0.0`, so the earlier internal incubation history is not reflected in the public commit log.
-
-## Recent Changes
-
-- A guarded review catalog now supports repository-specific review lanes, profile states, dependency order, CLI management, and matching local UI controls.
-- Active task cycles freeze their effective review catalog and policy, so later configuration changes cannot rewrite in-flight review requirements.
-- Authenticated review remediation can reuse valid evidence or run a bounded `DELTA` review; stale, ambiguous, protected, or oversized changes fall back to `FULL` review.
-- Review correction, recovery, follow-up, reuse, and closeout paths now retain stricter cycle, scope, launch, and evidence provenance.
-- Declarative lifecycle and workflow-settings manifests keep runtime routing, help, documentation, configuration, and UI behavior aligned.
-- `garda uninstall` preserves `TASK.md` by default; removing the task queue now requires the explicit `--keep-task-file no` override.
 
 See **[CHANGELOG.md](CHANGELOG.md)** for the complete release notes.
 

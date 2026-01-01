@@ -1,9 +1,10 @@
 import * as childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
+import { lstatFileIdentitySync, statFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 
-import { runGit } from '../../core/git-helpers';
+import { runWipGit as runGit, WIP_GIT_TIMEOUT_MS, WIP_GIT_MAX_BUFFER_BYTES } from '../shared/wip-git';
 import { isPlainRecord } from '../../core/records';
 import {
     joinOrchestratorPath,
@@ -65,7 +66,7 @@ export function validatePhysicalRepoContainment(repoRoot: string, absolutePath: 
         currentPath = path.join(currentPath, segment);
         let stat: fs.Stats;
         try {
-            stat = fs.lstatSync(currentPath);
+            stat = lstatFileIdentitySync(currentPath);
         } catch (error: unknown) {
             const code = error != null && typeof error === 'object' && 'code' in error
                 ? String((error as { code?: unknown }).code || '')
@@ -133,7 +134,7 @@ export function restoreContainedUntrackedFile(params: {
     if (artifactContainment.length > 0) {
         throw new Error(artifactContainment.join(' '));
     }
-    const artifactIdentityBeforeRead = fs.statSync(artifactPath);
+    const artifactIdentityBeforeRead = statFileIdentitySync(artifactPath);
     assertSingleLinkIdentity(artifactIdentityBeforeRead, `untracked artifact ${params.entry.path}`);
     const artifactMode = artifactIdentityBeforeRead.mode & 0o777;
     if (artifactMode !== params.entry.mode) {
@@ -142,7 +143,7 @@ export function restoreContainedUntrackedFile(params: {
         );
     }
     const artifactBytes = fs.readFileSync(artifactPath);
-    const artifactIdentityAfterRead = fs.statSync(artifactPath);
+    const artifactIdentityAfterRead = statFileIdentitySync(artifactPath);
     if (!sameFileIdentity(artifactIdentityBeforeRead, artifactIdentityAfterRead)) {
         throw new Error(`untracked artifact identity changed while reading: ${params.entry.path}`);
     }
@@ -177,7 +178,7 @@ export function restoreContainedUntrackedBytes(params: {
     const targetParentPath = path.dirname(targetPath);
     let targetParentIdentity: fs.Stats;
     try {
-        targetParentIdentity = fs.lstatSync(targetParentPath);
+        targetParentIdentity = lstatFileIdentitySync(targetParentPath);
     } catch (error: unknown) {
         const code = error != null && typeof error === 'object' && 'code' in error
             ? String((error as { code?: unknown }).code || '')
@@ -222,7 +223,7 @@ export function restoreContainedUntrackedBytes(params: {
         if (postOpenContainment.length > 0) {
             throw new Error(postOpenContainment.join(' '));
         }
-        const targetParentIdentityAfterOpen = fs.lstatSync(targetParentPath);
+        const targetParentIdentityAfterOpen = lstatFileIdentitySync(targetParentPath);
         if (!sameFileIdentity(targetParentIdentity, targetParentIdentityAfterOpen)) {
             throw new Error(`untracked restore target parent identity changed during creation: ${params.entry.path}`);
         }
@@ -231,7 +232,7 @@ export function restoreContainedUntrackedBytes(params: {
                 `untracked restore target parent changed to a non-directory or symbolic link: ${params.entry.path}`
             );
         }
-        const pathIdentity = fs.statSync(targetPath);
+        const pathIdentity = statFileIdentitySync(targetPath);
         if (!sameFileIdentity(openedIdentity, pathIdentity)) {
             throw new Error(`untracked restore target identity changed during creation: ${params.entry.path}`);
         }
@@ -242,7 +243,7 @@ export function restoreContainedUntrackedBytes(params: {
         fs.fchmodSync(targetFd, params.entry.mode);
         fs.fsyncSync(targetFd);
         const finalOpenedIdentity = fs.fstatSync(targetFd);
-        const finalPathIdentity = fs.statSync(targetPath);
+        const finalPathIdentity = statFileIdentitySync(targetPath);
         const finalContainment = validatePhysicalRepoContainment(
             params.repoRoot,
             targetPath,
@@ -279,7 +280,7 @@ export function restoreContainedUntrackedBytes(params: {
         }
         if (openedIdentity) {
             try {
-                const currentIdentity = fs.statSync(targetPath);
+                const currentIdentity = statFileIdentitySync(targetPath);
                 if (!sameFileIdentity(openedIdentity, currentIdentity)) {
                     cleanupViolation += `; cleanup refused because target identity changed: ${params.entry.path}`;
                 } else {
@@ -310,12 +311,15 @@ export function runGitStatus(repoRoot: string, args: string[], input?: Buffer): 
     const result = childProcess.spawnSync('git', ['-C', repoRoot, ...args], {
         encoding: 'utf8',
         input,
+        timeout: WIP_GIT_TIMEOUT_MS,
+        maxBuffer: WIP_GIT_MAX_BUFFER_BYTES,
+        windowsHide: true,
         stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe']
     });
     return {
-        status: result.status ?? -1,
+        status: result.error || result.signal ? -1 : result.status ?? -1,
         stdout: String(result.stdout || ''),
-        stderr: String(result.stderr || '')
+        stderr: [String(result.stderr || ''), result.error?.message, result.signal && `Git terminated by ${result.signal}`].filter(Boolean).join('\n')
     };
 }
 
@@ -500,8 +504,8 @@ export function parseRepairWipManifest(repoRoot: string, manifestPath: string, v
     const childTaskIds = Array.isArray(value.child_task_ids)
         ? value.child_task_ids
         : [];
-    if (childTaskIds.length < 2) {
-        violations.push('WIP manifest child_task_ids must contain at least two repair child task ids.');
+    if (childTaskIds.length < 1) {
+        violations.push('WIP manifest child_task_ids must contain at least one repair child task id.');
     }
     const normalizedChildTaskIds = childTaskIds.map((entry) => (
         typeof entry === 'string' ? entry.trim() : ''
@@ -517,7 +521,7 @@ export function parseRepairWipManifest(repoRoot: string, manifestPath: string, v
         violations.push('WIP manifest child_task_ids entries must be unique.');
     }
     if (Object.prototype.hasOwnProperty.call(value, 'child_task_id')) {
-        violations.push('WIP manifest child_task_id is not allowed; a repair split requires child_task_ids.');
+        violations.push('WIP manifest child_task_id is not allowed; a repair handoff requires child_task_ids.');
     }
     if (schemaVersion === WIP_MANIFEST_SCHEMA_VERSION) {
         const childScopes = parseRepairChildScopeEvidence(

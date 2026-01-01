@@ -1,9 +1,12 @@
+import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { resolveBundleRootForTarget } from '../../core/constants';
-import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { isPlainRecord } from '../../core/records';
+import { inspectTaskEventFile, readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
 import { evaluateProtectedControlPlaneManifest, normalizePath } from '../shared/helpers';
+import { getTaskModeEvidence, getTaskModeEvidenceViolations } from '../task-mode/task-mode-evidence';
 import type {
     NextStepCommand,
     NextStepStatus
@@ -30,22 +33,14 @@ function formatFailureReason(value: unknown): string {
     return String(value || 'unavailable').replace(/[\u0000-\u001f\u007f]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 1000) || 'unavailable';
 }
 
-function readJsonRecordFromText(value: string): Record<string, unknown> | null {
-    try {
-        const parsed = JSON.parse(value);
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-    } catch {
-        return null;
-    }
-}
-
-function latestEventDetails(repoRoot: string, taskId: string, eventType: string, outcome: string): Record<string, unknown> | null {
-    const timelinePath = path.join(resolveBundleRootForTarget(repoRoot), 'runtime', 'task-events', `${taskId}.jsonl`);
+function latestEventDetails(eventsRoot: string, taskId: string, eventType: string, outcome: string): Record<string, unknown> | null {
+    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     const inspection = inspectTaskEventFile(timelinePath, taskId);
     if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return null;
-    const lines = fs.readFileSync(timelinePath, 'utf8').split('\n').filter((line) => line.trim());
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-        const event = readJsonRecordFromText(lines[index]);
+    const entries = readTaskTimelineJsonlEntries(timelinePath);
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:next-step-startup-routing:event:39');
+        const event = entries[index].record;
         if (event?.event_type === eventType && event.outcome === outcome) {
             return event.details && typeof event.details === 'object' && !Array.isArray(event.details)
                 ? event.details as Record<string, unknown> : null;
@@ -54,12 +49,12 @@ function latestEventDetails(repoRoot: string, taskId: string, eventType: string,
     return null;
 }
 
-function recoveryEventDetails(repoRoot: string, taskId: string): Record<string, unknown> | null {
-    return latestEventDetails(repoRoot, taskId, 'TASK_MODE_PROTECTED_MANIFEST_RECOVERED', 'PASS');
+function recoveryEventDetails(eventsRoot: string, taskId: string): Record<string, unknown> | null {
+    return latestEventDetails(eventsRoot, taskId, 'TASK_MODE_PROTECTED_MANIFEST_RECOVERED', 'PASS');
 }
 
-function trustedFailureArtifact(repoRoot: string, taskId: string, failurePath: string, failure: Record<string, unknown>): boolean {
-    const details = latestEventDetails(repoRoot, taskId, 'TASK_MODE_ENTRY_FAILED', 'FAIL');
+function trustedFailureArtifact(eventsRoot: string, taskId: string, failurePath: string, failure: Record<string, unknown>): boolean {
+    const details = latestEventDetails(eventsRoot, taskId, 'TASK_MODE_ENTRY_FAILED', 'FAIL');
     const attemptPath = path.resolve(String(details?.artifact_path || ''));
     const reviewsRoot = path.dirname(failurePath);
     const expectedAttemptName = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-task-mode-entry-failure-[0-9a-f-]{36}\\.json$`, 'iu');
@@ -112,19 +107,24 @@ function buildValidatedFreshEntryCommand(cliPrefix: string, taskId: string, valu
     return parts.join(' ');
 }
 
-export function readTaskModeProtectedManifestRecoveryRoute(repoRoot: string, taskId: string, cliPrefix: string): {
+export function readTaskModeProtectedManifestRecoveryRoute(
+    repoRoot: string,
+    eventsRoot: string,
+    taskId: string,
+    cliPrefix: string
+): {
     recovered: boolean; reason: string; command: string;
 } | null {
     const reviewsRoot = path.join(resolveBundleRootForTarget(repoRoot), 'runtime', 'reviews');
     const failurePath = path.join(reviewsRoot, `${taskId}-task-mode-entry-failure.json`);
     const failure = readJsonRecord(failurePath);
     if (!failure) return null;
-    if (!trustedFailureArtifact(repoRoot, taskId, failurePath, failure)) return null;
+    if (!trustedFailureArtifact(eventsRoot, taskId, failurePath, failure)) return null;
     const taskMode = readJsonRecord(path.join(reviewsRoot, `${taskId}-task-mode.json`));
     if (taskMode && Date.parse(String(taskMode.timestamp_utc || '')) > Date.parse(String(failure.timestamp_utc || ''))) return null;
     const recoveryPath = path.join(reviewsRoot, `${taskId}-task-mode-entry-recovery.json`);
     const recovery = readJsonRecord(recoveryPath);
-    const eventDetails = recoveryEventDetails(repoRoot, taskId);
+    const eventDetails = recoveryEventDetails(eventsRoot, taskId);
     const requestedEntry = failure.requested_entry;
     const freshEntryCommand = buildValidatedFreshEntryCommand(cliPrefix, taskId, requestedEntry);
     const recoveryMatchesFailure = recovery
@@ -156,6 +156,117 @@ export function readTaskModeProtectedManifestRecoveryRoute(repoRoot: string, tas
     };
 }
 
+export function readFailedTaskModePublicationRecoveryRoute(
+    repoRoot: string, eventsRoot: string, taskId: string, cliPrefix: string, reviewsRoot: string, taskModePath: string
+): { reason: string; command: string } | null {
+    const runtimeRoot = path.join(resolveBundleRootForTarget(repoRoot), 'runtime');
+    const canonicalTaskModePath = path.join(runtimeRoot, 'reviews', `${taskId}-task-mode.json`);
+    if (path.resolve(eventsRoot) !== path.resolve(runtimeRoot, 'task-events')
+        || path.resolve(reviewsRoot) !== path.resolve(runtimeRoot, 'reviews')
+        || path.resolve(taskModePath) !== path.resolve(canonicalTaskModePath) || fs.existsSync(taskModePath)) return null;
+    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
+    const inspection = inspectTaskEventFile(timelinePath, taskId);
+    if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return null;
+    const events = countNextStepArrayCopy('visit:next-step-startup-routing:copy:167', readTaskTimelineJsonlEntries(timelinePath).map(entry => (countNextStepWork('visit:next-step-startup-routing:event:167'), entry.record)).reverse());
+    const entryIndex = events.findIndex(event => (countNextStepWork('visit:next-step-startup-routing:event:168'), event?.event_type === 'TASK_MODE_ENTERED' && event.outcome === 'PASS'));
+    const entryDetails = events[entryIndex]?.details;
+    if (entryIndex < 0 || !isPlainRecord(events[entryIndex]?.integrity) || !isPlainRecord(entryDetails)
+        || path.resolve(String(entryDetails.artifact_path || '')) !== path.resolve(taskModePath)) return null;
+    const failure = countNextStepArrayCopy('visit:next-step-startup-routing:copy:172', events.slice(0, entryIndex)).find(event => (countNextStepWork('visit:next-step-startup-routing:event:172'), event?.event_type === 'TASK_MODE_ENTRY_FAILED' && event.outcome === 'FAIL'));
+    if (!failure || !isPlainRecord(failure.integrity)) return null;
+    const failureDetails = isPlainRecord(failure.details) ? failure.details : null;
+    return {
+        reason: 'Task-mode publication failed after TASK_MODE_ENTERED and invalidated its artifact. '
+            + `Failure: ${formatFailureReason(failureDetails?.reason)}. `
+            + 'Startup gates and ordinary re-entry cannot recover the missing frozen policy snapshot. '
+            + 'Preserve the task evidence and source work, preview the explicit operator reset, then reopen and enter the task again.',
+        command: `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run --repo-root "."`
+    };
+}
+
+/**
+ * TASK_MODE_ENTERED pinned a profile policy snapshot, but its artifact is now missing, unreadable or no longer
+ * matches the recorded evidence. A frozen policy is never regenerated and enter-task-mode refuses to replace it,
+ * so recommending re-entry would recommend a command that refuses. The way out is an operator reset and re-entry.
+ */
+const UNPARSEABLE_TIMELINE_LINE = /^Task timeline contains invalid JSON at line (\d+)\.$/u;
+
+/**
+ * No gate appends to a timeline that fails integrity, so every later route (effects included) would repeat forever.
+ * Only the operator can repair task history, and Garda never edits or trusts it. When the only violations are
+ * unparseable lines, those bytes are no authenticated event and every authenticated event still verifies: removing
+ * exactly those lines keeps every passed review. Any other violation means authenticated history itself changed.
+ * Both routes name the side-effect-free reset preview as their executable command. Called only when the task audit
+ * already reports a failed integrity status, so a healthy timeline costs nothing; the inspection is the invocation's
+ * memoized read.
+ */
+export function readTaskTimelineIntegrityRoute(
+    timelinePath: string, taskId: string, cliPrefix: string
+): { status: 'BLOCKED'; nextGate: string; title: string; reason: string; commands: NextStepCommand[] } | null {
+    const inspection = inspectTaskEventFile(timelinePath, taskId);
+    // A read failure or a concurrent change is no evidence about content; its gate reports it on the next read.
+    if (inspection.status !== 'FAILED' || inspection.violations.length === 0
+        || inspection.violations.some(violation => /^Task timeline (?:read failed|snapshot changed)/u.test(violation))) return null;
+    const commands = [buildCommand('Preview task reset after preserving evidence',
+        `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run --repo-root "."`)];
+    const lines = inspection.violations.map(violation => UNPARSEABLE_TIMELINE_LINE.exec(violation)?.[1] ?? null);
+    if (inspection.parse_errors > 0 && lines.every(line => line !== null)) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'task-reset',
+            title: 'Ask the operator to remove unparseable task timeline lines.',
+            reason: `Task timeline ${normalizePath(timelinePath)} has ${lines.length} unparseable line(s): ${lines.join(', ')}. `
+                + 'They are no authenticated event and every authenticated event still verifies, but no gate can append to a timeline '
+                + 'that fails integrity, so the task cannot continue. Ask the operator to keep a copy of the timeline, remove exactly '
+                + `these lines, run ${cliPrefix} repair rebuild-indexes --confirm --repo-root ".", then run next-step: every passed `
+                + 'review is kept. Garda never edits task history itself. If the operator does not repair it, the alternative is an '
+                + 'audited task reset, which repeats the reviews; the command below only previews it.',
+            commands
+        };
+    }
+    return {
+        status: 'BLOCKED',
+        nextGate: 'task-reset',
+        title: 'Ask the operator to restore authentic task history.',
+        reason: `Task timeline ${normalizePath(timelinePath)} fails integrity: ${inspection.violations.slice(0, 3).join(' ')} `
+            + 'Authenticated task history changed, so no gate can append and Garda trusts none of it. Ask the operator to '
+            + 'restore the authentic timeline from a preserved copy, run '
+            + `${cliPrefix} repair rebuild-indexes --confirm --repo-root ".", then run next-step: reviews whose evidence `
+            + 'is intact are kept. Without an authentic copy, preserve the evidence and source work and reset the task, which '
+            + 'repeats the reviews; the command below only previews it.',
+        commands
+    };
+}
+
+export function readLostTaskModePolicyRecoveryRoute(
+    repoRoot: string, eventsRoot: string, taskId: string, cliPrefix: string, reviewsRoot: string, taskModePath: string
+): { reason: string; command: string } | null {
+    const runtimeRoot = path.join(resolveBundleRootForTarget(repoRoot), 'runtime');
+    if (path.resolve(eventsRoot) !== path.resolve(runtimeRoot, 'task-events')
+        || path.resolve(reviewsRoot) !== path.resolve(runtimeRoot, 'reviews')
+        || path.resolve(taskModePath) !== path.resolve(runtimeRoot, 'reviews', `${taskId}-task-mode.json`)) return null;
+    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
+    const inspection = inspectTaskEventFile(timelinePath, taskId);
+    if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return null;
+    const entry = readTaskTimelineJsonlEntries(timelinePath).map(item => item.record).reverse()
+        .find(event => event?.event_type === 'TASK_MODE_ENTERED' && event.outcome === 'PASS');
+    if (!entry || !isPlainRecord(entry.integrity) || !isPlainRecord(entry.details)
+        || path.resolve(String(entry.details.artifact_path || '')) !== path.resolve(taskModePath)) return null;
+    const evidence = getTaskModeEvidence(repoRoot, taskId, taskModePath);
+    if (!evidence.timeline_declares_profile_policy_snapshot
+        || evidence.evidence_status === 'PASS' && evidence.profile_policy_snapshot_status === 'PASS') return null;
+    const state = !fs.existsSync(taskModePath) ? 'missing'
+        : evidence.profile_policy_snapshot_status === 'PASS' ? 'no longer authentic' : 'unreadable or invalid';
+    const violations = [...new Set([...evidence.profile_policy_snapshot_violations, ...getTaskModeEvidenceViolations(evidence)])];
+    return {
+        reason: `The task-mode artifact that pins this task's profile policy is ${state}: ${normalizePath(taskModePath)}. `
+            + (violations.length ? `Evidence: ${violations.join(' ').slice(0, 600)} ` : '')
+            + 'Garda never regenerates a frozen task policy, and enter-task-mode refuses to replace it. '
+            + 'Ask the operator to preserve the task evidence and source work, reset the task, then enter it again.',
+        command: `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run --repo-root "."`
+    };
+}
+
 export interface NextStepStartupCycleReadiness {
     ready: boolean;
     nextGate: string | null;
@@ -173,6 +284,7 @@ export interface NextStepStartupRoute {
 
 export interface NextStepStartupRouteOptions {
     enterTaskModePassed: boolean;
+    unapprovedActiveTaskOwners?: string[];
     defaultExecutionProvider: string | null;
     enterTaskModeCommand: string;
     startupCycleReadiness: NextStepStartupCycleReadiness;
@@ -184,7 +296,21 @@ export interface NextStepStartupRouteOptions {
     handshakeDiagnosticsCommand: string;
     shellSmokePreflightPassed: boolean;
     shellSmokePreflightCommand: string;
+    /** Built only when lost startup evidence after preflight routes the coherent-cycle restart. */
+    coherentCycleRestartCommand?: () => string;
     protectedManifestRecovery?: { recovered: boolean; reason: string; command: string } | null;
+    failedPublicationRecovery?: { reason: string; command: string } | null;
+    /** Evaluated only where re-entry would otherwise be recommended, so ordinary routing does no extra work. */
+    lostTaskModePolicyRecovery?: () => { reason: string; command: string } | null;
+    /**
+     * A still-current POST_PREFLIGHT refusal for changed task profile policy, with what adopting it would change.
+     * Only reverting the change or operator-approved adoption (task-mode re-entry) resolves it.
+     */
+    profilePolicyAdoption?: { reason: string; laneChanges: string[]; unadoptableChanges: string[]; command: string } | null;
+    /** Side-effect-free preview of the operator reset an unadoptable policy change leaves as the Garda way out. */
+    taskResetPreviewCommand?: string;
+    /** Finish only an already-started review on the frozen policy before considering adoption. */
+    pendingPolicyReview?: () => NextStepStartupRoute | null;
 }
 
 function commandForStartupCycleGate(
@@ -196,6 +322,9 @@ function commandForStartupCycleGate(
     }
     if (readiness.nextGate === 'handshake-diagnostics') {
         return buildCommand('Run handshake diagnostics', options.handshakeDiagnosticsCommand);
+    }
+    if (readiness.nextGate === 'restart-coherent-cycle' && options.coherentCycleRestartCommand) {
+        return buildCommand('Restart coherent cycle', options.coherentCycleRestartCommand());
     }
     return buildCommand('Run shell smoke preflight', options.shellSmokePreflightCommand);
 }
@@ -217,6 +346,37 @@ export function resolveNextStepStartupRoute(
             )]
         };
     }
+    if (options.unapprovedActiveTaskOwners?.length) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'enter-task-mode',
+            title: 'Confirm work alongside unfinished tasks.',
+            reason: `Unfinished tasks in this worktree: ${options.unapprovedActiveTaskOwners.join(', ')}. `
+                + 'Ask the operator to confirm working in this workspace while preserving existing changes. '
+                + 'After confirmation, use the task-mode command below with an explicit planned file scope; '
+                + 'the approval is recorded for this task and reused by later gates.',
+            commands: [buildCommand('Enter task mode after operator confirmation', options.enterTaskModeCommand)]
+        };
+    }
+    if (options.failedPublicationRecovery) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'task-reset',
+            title: 'Preview recovery of failed task-mode publication.',
+            reason: options.failedPublicationRecovery.reason,
+            commands: [buildCommand('Preview task reset after preserving evidence', options.failedPublicationRecovery.command)]
+        };
+    }
+    const lostTaskModePolicy = options.enterTaskModePassed ? null : options.lostTaskModePolicyRecovery?.() ?? null;
+    if (lostTaskModePolicy) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'task-reset',
+            title: 'Ask the operator to reset the task: its pinned task-mode policy is lost.',
+            reason: lostTaskModePolicy.reason,
+            commands: [buildCommand('Preview task reset after preserving evidence', lostTaskModePolicy.command)]
+        };
+    }
     if (!options.enterTaskModePassed) {
         return {
             status: 'BLOCKED',
@@ -231,13 +391,44 @@ export function resolveNextStepStartupRoute(
         };
     }
 
+    const pendingPolicyReview = options.pendingPolicyReview?.();
+    if (pendingPolicyReview) return pendingPolicyReview;
+
+    const adoption = options.profilePolicyAdoption;
+    if (adoption && adoption.unadoptableChanges.length > 0) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'enter-task-mode',
+            title: 'Revert the review-policy change, or ask the operator to reset the task.',
+            reason: `${adoption.reason} The change also alters ${adoption.unadoptableChanges.join(', ')}, which a running task `
+                + 'cannot adopt. Reloading rules or refreshing preflight keeps refusing: revert the change to the profile '
+                + 'configuration and rerun the navigator, or ask the operator to reset the task.',
+            commands: options.taskResetPreviewCommand
+                ? [buildCommand('Preview task reset after preserving evidence', options.taskResetPreviewCommand)] : []
+        };
+    }
+    if (adoption) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'enter-task-mode',
+            title: 'Ask the operator to approve the changed review policy, or revert it.',
+            reason: `${adoption.reason} Review lanes would change: ${adoption.laneChanges.join('; ')}. `
+                + 'Reloading rules or refreshing preflight keeps refusing. Revert the change and rerun the navigator, '
+                + 'or show the operator these lane changes and, after a yes, run the command below with the time of that approval. '
+                + 'The command carries the digest of exactly these changes and is refused if the policy changes again; '
+                + 'the navigator then refreshes rules, preflight and reviews.',
+            commands: [buildCommand('Adopt the changed review lanes after operator confirmation', adoption.command)]
+        };
+    }
+
     if (!options.startupCycleReadiness.ready) {
         return {
             status: 'BLOCKED',
             nextGate: options.startupCycleReadiness.nextGate || 'startup-readiness',
             title: options.startupCycleReadiness.title,
             reason: options.startupCycleReadiness.reason,
-            commands: [commandForStartupCycleGate(options.startupCycleReadiness, options)]
+            commands: options.startupCycleReadiness.nextGate === 'startup-evidence-recovery'
+                ? [] : [commandForStartupCycleGate(options.startupCycleReadiness, options)]
         };
     }
 

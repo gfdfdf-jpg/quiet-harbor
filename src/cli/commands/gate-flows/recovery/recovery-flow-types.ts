@@ -1,4 +1,9 @@
+import type { ReviewRemediationScopeBoundary } from '../../../../gates/review-remediation/review-remediation-scope-boundary';
+export type { ReviewRemediationScopeBoundary } from '../../../../gates/review-remediation/review-remediation-scope-boundary';
+
 export interface RestartCoherentCycleCommandOptions {
+    allowPlanDrift?: unknown;
+    allowPlanDriftReason?: string;
     repoRoot?: string;
     taskId?: unknown;
     taskModePath?: string;
@@ -14,9 +19,14 @@ export interface RestartCoherentCycleCommandOptions {
     emitMetrics?: unknown;
     operatorConfirmed?: unknown;
     operatorConfirmedAtUtc?: unknown;
+    /** The user's approval of a new review cycle after a write past REVIEW_GATE_PASSED. Never forwarded to task-mode entry. */
+    reviewRestartApproved?: unknown;
+    reviewRestartApprovedAtUtc?: unknown;
 }
 
 export interface RestartReviewCycleCommandOptions {
+    allowPlanDrift?: unknown;
+    allowPlanDriftReason?: string;
     repoRoot?: string;
     taskId?: unknown;
     taskModePath?: string;
@@ -30,6 +40,9 @@ export interface RestartReviewCycleCommandOptions {
     impactAnalysisPath?: string;
     reviewType?: unknown;
     reviewEvidenceOnly?: unknown;
+    /** The user's approval of a new review cycle after a write past REVIEW_GATE_PASSED. */
+    reviewRestartApproved?: unknown;
+    reviewRestartApprovedAtUtc?: unknown;
     commandsPath?: string;
     outputFiltersPath?: string;
     failTailLines?: unknown;
@@ -42,15 +55,6 @@ export interface ResolvedReplayScope {
     useStaged?: boolean;
     includeUntracked?: boolean;
     detectionSource: string;
-}
-
-export interface ReviewRemediationScopeBoundary {
-    status: 'OK' | 'BLOCKED';
-    previousChangedFiles: string[];
-    currentChangedFiles: string[];
-    expandedFiles: string[];
-    expandedNonTestFiles: string[];
-    allowedTestOnlyExpansionFiles: string[];
 }
 
 export interface ReviewRemediationImpactAnalysis {

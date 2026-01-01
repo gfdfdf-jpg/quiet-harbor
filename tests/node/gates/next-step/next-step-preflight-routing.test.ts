@@ -269,7 +269,7 @@ function appendEvent(
         timestamp_utc: timestampUtc || new Date().toISOString(),
         details: eventDetails,
         integrity: {
-            schema_version: 1,
+            schema_version: 2,
             task_sequence: taskSequence,
             prev_event_sha256: previousEventSha256,
             event_sha256: null
@@ -723,7 +723,7 @@ afterEach(() => {
 });
 
 describe('gates/next-step preflight routing', () => {
-    it('routes to classify-change before preflight and POST_PREFLIGHT rules after preflight', () => {
+    it('prevents stale task-mode intent from replacing the current TASK title during classification', () => {
         const repoRoot = makeTempRepo();
         seedTaskModeOnly(repoRoot, TASK_ID);
         seedRulePack(repoRoot, TASK_ID, 'TASK_ENTRY');
@@ -732,6 +732,10 @@ describe('gates/next-step preflight routing', () => {
 
         const missingPreflight = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.equal(missingPreflight.next_gate, 'classify-change');
+        assert.ok(missingPreflight.commands[0].command.includes(
+            '--task-intent "Make next-step output executable in tests"'
+        ));
+        assert.ok(!missingPreflight.commands[0].command.includes('--task-intent "Seeded next-step task"'));
 
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, { seedPostPreflight: false });
         const missingPostPreflight = resolveNextStep({ taskId: TASK_ID, repoRoot });
@@ -886,6 +890,16 @@ describe('gates/next-step preflight routing', () => {
         const preflightPath = writeBaselineOnlyPreflight(repoRoot, TASK_ID);
         seedGitAutoCompilePass(repoRoot, TASK_ID);
         writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        const noOpPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-no-op.json`);
+        const noOp = JSON.parse(fs.readFileSync(noOpPath, 'utf8')) as Record<string, unknown>;
+        appendEvent(repoRoot, TASK_ID, 'NO_OP_RECORDED', 'INFO', {
+            artifact_path: normalizeForTimeline(noOpPath),
+            artifact_sha256: fileSha256(noOpPath),
+            classification: noOp.classification,
+            reason: noOp.reason,
+            preflight_path: normalizeForTimeline(preflightPath),
+            preflight_sha256: noOp.preflight_sha256
+        });
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.notEqual(result.next_gate, 'implementation', result.reason);
@@ -1113,7 +1127,9 @@ describe('gates/next-step preflight routing', () => {
                 plan_summary: 'Create ignored generated file'
             }
         }));
-        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED');
+        appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', {
+            plan_guided: true, plan_path: planRelativePath, plan_sha256: planSha256
+        });
         seedRulePack(repoRoot, TASK_ID, 'TASK_ENTRY');
         seedHandshake(repoRoot, TASK_ID);
         seedShellSmoke(repoRoot, TASK_ID);
@@ -1133,21 +1149,24 @@ describe('gates/next-step preflight routing', () => {
                 planTaskId: 'T-NEXT-OTHER',
                 status: 'approved',
                 taskModeSha256: 'computed',
-                expectedDiagnostic: /Attached task plan ignored: plan task_id 'T-NEXT-OTHER' does not match active task 'T-NEXT-1'\./u
+                expectedGate: 'task-plan-integrity',
+                expectedDiagnostic: /frozen attached JSON task plan is attachment_invalid/u
             },
             {
                 name: 'draft plan',
                 planTaskId: TASK_ID,
                 status: 'draft',
                 taskModeSha256: 'computed',
-                expectedDiagnostic: /Attached task plan ignored: plan status is 'draft', not approved\./u
+                expectedGate: 'task-plan-integrity',
+                expectedDiagnostic: /frozen attached JSON task plan is attachment_invalid/u
             },
             {
                 name: 'missing task-mode sha',
                 planTaskId: TASK_ID,
                 status: 'approved',
                 taskModeSha256: '',
-                expectedDiagnostic: /Attached task plan ignored: task-mode plan_sha256 is missing\./u
+                expectedGate: 'load-rule-pack',
+                expectedDiagnostic: /task-mode evidence is missing or invalid for the same task/u
             }
         ] as const;
         for (const testCase of cases) {
@@ -1190,7 +1209,9 @@ describe('gates/next-step preflight routing', () => {
                 taskModeArtifact.plan.plan_sha256 = testCase.taskModeSha256;
             }
             writeJson(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), taskModeArtifact);
-            appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED');
+            appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', {
+                plan_guided: true, plan_path: planRelativePath, plan_sha256: taskModeArtifact.plan?.plan_sha256
+            });
             seedRulePack(repoRoot, TASK_ID, 'TASK_ENTRY');
             seedHandshake(repoRoot, TASK_ID);
             seedShellSmoke(repoRoot, TASK_ID);
@@ -1198,9 +1219,11 @@ describe('gates/next-step preflight routing', () => {
 
             const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-            assert.equal(result.next_gate, 'implementation', testCase.name);
-            assert.equal(result.commands.length, 0);
-            assert.match(result.reason, /No authorized structured planned files are available/u);
+            assert.equal(result.status, 'BLOCKED', testCase.name);
+            assert.equal(result.next_gate, testCase.expectedGate, testCase.name);
+            if (testCase.expectedGate === 'task-plan-integrity') {
+                assert.equal(result.commands.length, 0);
+            }
             assert.match(result.reason, testCase.expectedDiagnostic);
             assert.doesNotMatch(result.reason, /Structured planned files: "ignored-plan\/generated\.ts"/u);
         }
@@ -1426,7 +1449,8 @@ describe('gates/next-step preflight routing', () => {
         const command = result.commands[0].command;
 
         assert.equal(result.next_gate, 'classify-change');
-        assert.ok(command.includes('--task-intent "Polish next-step planned scope"'));
+        assert.ok(command.includes('--task-intent "Make next-step output executable in tests"'));
+        assert.ok(!command.includes('--task-intent "Polish next-step planned scope"'));
         assert.ok(command.includes('--changed-file "docs/cli-reference.md"'));
         assert.ok(command.includes('--changed-file "src/gates/next-step.ts"'));
         assert.ok(!command.includes('<path>'));
@@ -1869,6 +1893,8 @@ describe('gates/next-step preflight routing', () => {
 
         assert.equal(result.next_gate, 'classify-change');
         assert.ok(command.includes('--use-staged'));
+        assert.ok(command.includes('--task-intent "First split child"'), command);
+        assert.ok(!command.includes('--task-intent "First split child staged implementation"'), command);
         assert.ok(!command.includes('src/sibling-drift.ts'));
     });
 
@@ -1969,12 +1995,13 @@ describe('gates/next-step preflight routing', () => {
         const command = result.commands[0].command;
 
         assert.equal(result.next_gate, 'classify-change');
-        assert.ok(command.includes('--task-intent "Classify custom task-mode scope"'));
+        assert.ok(command.includes('--task-intent "Make next-step output executable in tests"'));
+        assert.ok(!command.includes('--task-intent "Classify custom task-mode scope"'));
         assert.ok(command.includes('--changed-file "src/app.ts"'));
         assert.ok(command.includes(`--task-mode-path "${normalizeForTimeline(path.relative(repoRoot, customTaskModePath))}"`));
     });
 
-    it('preserves planned changed files when refreshing a stale scoped preflight', () => {
+    it('prevents stale task-mode intent when refreshing a scoped preflight', () => {
         const repoRoot = makeTempRepo();
         writeJson(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), buildTaskModeArtifact({
             taskId: TASK_ID,
@@ -2005,6 +2032,9 @@ describe('gates/next-step preflight routing', () => {
         assert.equal(result.next_gate, 'classify-change');
         assert.ok(command.includes('--changed-file "docs/cli-reference.md"'));
         assert.ok(command.includes('--changed-file "src/app.ts"'));
+        assert.ok(command.includes('--task-intent "Exercise next-step preflight routing"'));
+        assert.ok(!command.includes('--task-intent "Make next-step output executable in tests"'));
+        assert.ok(!command.includes('--task-intent "Refresh a scoped next-step preflight"'));
         assert.ok(!command.includes('<path>'));
     });
 
@@ -2270,6 +2300,71 @@ describe('gates/next-step preflight routing', () => {
         assert.ok(command.includes('--changed-file "src/extra/unplanned.ts"'));
     });
 
+    it('ignores review index and transaction lock churn when checking current preflight scope', () => {
+        for (const lockState of ['created', 'removed'] as const) {
+            const repoRoot = makeTempRepo();
+            const lockRelativePaths = [
+                'garda-agent-orchestrator/runtime/.reviews-index.lock/owner.json',
+                'garda-agent-orchestrator/runtime/.reviews-transaction.lock/owner.json'
+            ];
+            if (lockState === 'removed') {
+                for (const lockRelativePath of lockRelativePaths) {
+                    const lockPath = path.join(repoRoot, lockRelativePath);
+                    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+                    fs.writeFileSync(lockPath, '{"lock_id":"baseline"}\n', 'utf8');
+                }
+            }
+            initGitRepo(repoRoot, { gitignoreContent: null });
+            seedStartedTask(repoRoot, TASK_ID);
+            fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const plannedLockScope = true;\n', 'utf8');
+            writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, { changedFiles: ['src/app.ts'] });
+
+            if (lockState === 'created') {
+                for (const lockRelativePath of lockRelativePaths) {
+                    const lockPath = path.join(repoRoot, lockRelativePath);
+                    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+                    fs.writeFileSync(lockPath, '{"lock_id":"current"}\n', 'utf8');
+                }
+            } else {
+                for (const lockRelativePath of lockRelativePaths) {
+                    fs.rmSync(path.dirname(path.join(repoRoot, lockRelativePath)), { recursive: true, force: true });
+                }
+            }
+
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+            assert.equal(result.next_gate, 'compile-gate', `${lockState}: ${result.reason}`);
+            assert.ok(result.commands[0].command.includes('gate compile-gate'));
+            assert.ok(!result.commands[0].command.includes('gate classify-change'));
+        }
+    });
+
+    it('keeps unrelated lock-like and user-owned files in stale preflight scope', () => {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot, { gitignoreContent: null });
+        seedStartedTask(repoRoot, TASK_ID);
+        fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const plannedLockScope = true;\n', 'utf8');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, { changedFiles: ['src/app.ts'] });
+        const reviewableRelativePaths = [
+            'garda-agent-orchestrator/runtime/.reviews-external.lock/owner.json',
+            'src/runtime/.reviews-index.lock/owner.json'
+        ];
+        for (const reviewableRelativePath of reviewableRelativePaths) {
+            const reviewablePath = path.join(repoRoot, reviewableRelativePath);
+            fs.mkdirSync(path.dirname(reviewablePath), { recursive: true });
+            fs.writeFileSync(reviewablePath, '{"foreign":true}\n', 'utf8');
+        }
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const command = result.commands[0].command;
+
+        assert.equal(result.next_gate, 'classify-change', result.reason);
+        for (const reviewableRelativePath of reviewableRelativePaths) {
+            assert.ok(result.reason.includes(reviewableRelativePath), result.reason);
+            assert.ok(command.includes(`--changed-file "${reviewableRelativePath}"`), command);
+        }
+    });
+
     it('keeps ignored task-owned TASK.md metadata in stale preflight refresh commands', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot, {
@@ -2343,6 +2438,9 @@ describe('gates/next-step preflight routing', () => {
 
         assert.equal(result.next_gate, 'classify-change', result.reason);
         assert.match(result.reason, /Preflight evidence is older than the latest TASK_MODE_ENTERED/);
+        assert.ok(command.includes('--task-intent "Exercise next-step preflight routing"'), command);
+        assert.ok(!command.includes('--task-intent "Child checkpoint"'), command);
+        assert.ok(!command.includes('--task-intent "Seeded next-step task"'), command);
         assert.ok(command.includes(`--detection-source "${checkpoint.detectionSource}"`), command);
         assert.ok(command.includes('--changed-file "src/app.ts"'), command);
         assert.ok(!command.includes('--changed-file "<path>"'), command);
@@ -2687,14 +2785,18 @@ describe('gates/next-step preflight routing', () => {
         assert.ok(!command.includes(`--changed-file "${absoluteDirectory}"`));
     });
 
-    it('rejects symlink directory placeholders that resolve outside the repo root', { skip: process.platform === 'win32' }, () => {
+    it('rejects linked directory placeholders that resolve outside the repo root', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, { changedFiles: [] });
         const outsideDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-next-step-outside-'));
         tempRoots.push(outsideDirectory);
         fs.writeFileSync(path.join(outsideDirectory, 'hidden.ts'), 'export const hidden = true;\n', 'utf8');
-        fs.symlinkSync(outsideDirectory, path.join(repoRoot, 'src', 'linked-generated'), 'dir');
+        fs.symlinkSync(
+            outsideDirectory,
+            path.join(repoRoot, 'src', 'linked-generated'),
+            process.platform === 'win32' ? 'junction' : 'dir'
+        );
         const dirtyWorkspaceBaseline = {
             detection_source: 'git_auto',
             include_untracked: true,

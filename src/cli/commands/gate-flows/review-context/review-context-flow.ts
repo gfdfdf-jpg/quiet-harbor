@@ -1,4 +1,7 @@
 import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { joinOrchestratorPath } from '../../../../core/orchestrator-paths';
+import { assertFreshReviewPolicyInputs } from '../../../../gates/required-reviews/required-reviews-check-contracts';
 
 import { sha256RedactedJsonPayload } from '../../../../core/redaction';
 import { isPlainRecord } from '../../../../core/records';
@@ -15,18 +18,26 @@ import {
     computeReviewContextReuseHash
 } from '../../../../gates/review-reuse/review-reuse';
 import {
+    EVIDENCE_ONLY_CARRIED_LANE_REASON_CODE,
     getAuthoritativeReviewRemediationDecisionViolations,
+    resolvePersistedReviewRemediationLaneDecision,
+    type ReviewRemediationLaneDecision,
     type AuthoritativeReviewRemediationDecision,
     type ReviewRemediationDecisionClassification
 } from '../../../../gates/review-remediation/review-remediation-recovery-routing';
+import { resolveEvidenceOnlyCarriedLaneOrigin } from '../../../../gates/review-remediation/review-remediation-execution-authority';
 import {
     buildReviewRemediationReviewContract,
     getReviewRemediationReviewContractViolations,
+    resolveFixPreservedTreeStateSha256s,
     type ReviewRemediationAuthoritativeDecisionBinding,
     type ReviewRemediationReviewContract,
     type ReviewRemediationReviewContractValidationAuthority
 } from '../../../../gates/review-remediation/review-remediation-review-contract';
 import { inspectTaskEventFile } from '../../../../gate-runtime/task-events';
+import { readRestartReviewClassification } from '../../../../gates/review-remediation/review-remediation-classification-evidence';
+import { collectUnpassedRestartInvalidatedReviewTypes } from '../../../../gates/review-remediation/review-evidence-only-restart-scope';
+import { validateReviewRemediationBaselineArtifact } from '../../../../gates/review-remediation/review-remediation-baseline';
 import {
     buildAcceptedCurrentPassReviewContextCommandResult,
     buildGeneratedReviewContextCommandResult,
@@ -58,29 +69,29 @@ function taskEventSequence(event: Record<string, unknown>): number {
         : 0;
 }
 
-function hasFreshPassingReviewAfterBoundary(options: {
-    events: Record<string, unknown>[];
+export interface AuthenticatedFreshPassReviewEvidence {
+    reviewRecordedSequence: number;
+    remediationMode: string | null;
+    authoritativeDecisionSha256: string | null;
+    classificationSha256: string | null;
+}
+
+function hasAuthenticatedFreshPassAfterBoundary(options: {
+    evidence: AuthenticatedFreshPassReviewEvidence | null;
     boundarySequence: number;
-    taskId: string;
-    reviewType: string;
-    preflightSha256: string;
+    authoritativeDecision?: AuthoritativeReviewRemediationDecision | null;
+    laneMode?: unknown;
 }): boolean {
-    return options.events.some((event) => {
-        const details = isPlainRecord(event.details) ? event.details : {};
-        const disposition = isPlainRecord(details.review_findings_disposition)
-            ? details.review_findings_disposition
-            : {};
-        return taskEventSequence(event) > options.boundarySequence
-            && String(event.event_type || '').trim() === 'REVIEW_RECORDED'
-            && String(details.task_id || '').trim() === options.taskId
-            && String(details.review_type || '').trim().toLowerCase() === options.reviewType
-            && String(details.preflight_sha256 || '').trim().toLowerCase() === options.preflightSha256
-            && details.reused_existing_review === false
-            && (
-                String(disposition.verdict || '').trim() === 'pass_no_findings'
-                || String(disposition.verdict || '').trim() === 'pass_with_follow_up_or_ignored_findings'
-            );
-    });
+    const evidence = options.evidence;
+    if (!evidence || evidence.reviewRecordedSequence <= options.boundarySequence) {
+        return false;
+    }
+    if (!options.authoritativeDecision) {
+        return true;
+    }
+    return evidence.remediationMode === String(options.laneMode || '').trim().toUpperCase()
+        && evidence.authoritativeDecisionSha256 === options.authoritativeDecision.decision_sha256
+        && evidence.classificationSha256 === options.authoritativeDecision.classification_sha256;
 }
 
 export interface PersistedRemediationReusePolicy {
@@ -88,7 +99,9 @@ export interface PersistedRemediationReusePolicy {
     preservedScopeMismatchReason: string;
     reviewExecutionContract?: ReviewRemediationReviewContract | null;
     reviewExecutionValidationAuthority?: ReviewRemediationReviewContractValidationAuthority | null;
+    remediationFixBaseTreeStateSha256s?: readonly string[];
     persistedRemediationReuseRequired?: boolean;
+    acceptsPreservedCurrentPassContract?: boolean;
     failClosed?: boolean;
 }
 
@@ -173,6 +186,53 @@ export function buildAuthenticatedRemediationReviewExecution(options: {
     return { contract, validationAuthority };
 }
 
+/**
+ * A failed baseline review always repeats, so its lane is executable. A passed baseline review (authenticated
+ * baseline without fix-now items) is kept when the change does not reach its scope; it then authorizes the kept
+ * lanes without an execution contract of its own.
+ */
+function isKeptPassedRemediationOrigin(
+    classification: ReviewRemediationDecisionClassification,
+    lane: ReviewRemediationLaneDecision
+): boolean {
+    if (lane.mode !== 'REUSE' || lane.invalidated || classification.source !== 'delta') return false;
+    const validation = validateReviewRemediationBaselineArtifact({
+        artifactPath: classification.delta.baseline.artifact_path,
+        expectedArtifactSha256: classification.delta.baseline.artifact_sha256,
+        expectedTaskId: classification.delta.task_id,
+        expectedReviewType: classification.delta.review_type,
+        expectedReviewTreeStateSha256: classification.delta.baseline.review_tree_state_sha256
+    });
+    return validation.valid && validation.artifact?.fix_now_items.length === 0;
+}
+
+function buildKeptPassedOriginAuthority(options: {
+    taskId: string;
+    reviewType: string;
+    preflightSha256: string;
+    fullReviewScope: readonly string[];
+    authoritativeDecision: AuthoritativeReviewRemediationDecision;
+    authoritativeClassification: ReviewRemediationDecisionClassification;
+}): ReviewRemediationReviewContractValidationAuthority {
+    const authoritativeDecision = bindAuthoritativeRemediationDecisionToPreflight(
+        options.authoritativeDecision,
+        options.preflightSha256
+    );
+    return {
+        taskId: options.taskId,
+        reviewType: options.reviewType,
+        preflightSha256: options.preflightSha256,
+        // The kept origin is not reviewed again; this authority only names the decision that kept the other lanes.
+        mode: 'FULL',
+        fullReviewScope: options.fullReviewScope,
+        persistedDecisionSha256: options.authoritativeDecision.decision_sha256,
+        authoritativeDecisionSha256: options.authoritativeDecision.decision_sha256,
+        authoritativeClassificationSha256: options.authoritativeDecision.classification_sha256,
+        authoritativeDecision,
+        authoritativeClassification: options.authoritativeClassification
+    };
+}
+
 export function resolvePersistedRemediationReusePolicy(options: {
     events: Record<string, unknown>[];
     taskId: string;
@@ -180,6 +240,7 @@ export function resolvePersistedRemediationReusePolicy(options: {
     preflightPath: string;
     timelinePath: string;
     preflightPayload?: Record<string, unknown> | null;
+    authenticatedFreshPassReviewEvidence?: AuthenticatedFreshPassReviewEvidence | null;
 }): PersistedRemediationReusePolicy {
     const resolvedPreflightSha256 = fileSha256(options.preflightPath);
     if (!resolvedPreflightSha256) {
@@ -246,7 +307,20 @@ export function resolvePersistedRemediationReusePolicy(options: {
                     failClosed: true
                 });
             }
-            const authoritativeClassification = details.authoritative_review_classification;
+            let authoritativeClassification: unknown;
+            try {
+                authoritativeClassification = readRestartReviewClassification({
+                    reviewsRoot: path.resolve(path.dirname(options.timelinePath), '..', 'reviews'),
+                    taskId: options.taskId, details
+                });
+            } catch (error) {
+                return emptyPersistedRemediationReusePolicy({
+                    blockedReason: 'review reuse blocked because the persisted classification evidence is invalid: '
+                        + (error instanceof Error ? error.message : String(error)),
+                    failClosed: true
+                });
+            }
+            let authenticatedAuthority: ReviewRemediationReviewContractValidationAuthority | null = null;
             if (authoritativeClassification !== undefined) {
                 if (!isPlainRecord(authoritativeClassification) || !preflightPayload) {
                     return emptyPersistedRemediationReusePolicy({
@@ -255,12 +329,53 @@ export function resolvePersistedRemediationReusePolicy(options: {
                         failClosed: true
                     });
                 }
+            }
+            const recordedLaneDecision = Array.isArray(authoritativeDecision.lane_decisions)
+                ? authoritativeDecision.lane_decisions.find((entry) => (
+                    isPlainRecord(entry)
+                    && String(entry.review_type || '').trim().toLowerCase() === options.reviewType
+                ))
+                : undefined;
+            if (!isPlainRecord(recordedLaneDecision)) {
+                return emptyPersistedRemediationReusePolicy({
+                    blockedReason:
+                        `review reuse blocked because the persisted authoritative remediation decision `
+                        + `does not contain required lane '${options.reviewType}'`,
+                    failClosed: true
+                });
+            }
+            const laneDecision = resolvePersistedReviewRemediationLaneDecision(
+                authoritativeClassification as ReviewRemediationDecisionClassification | undefined,
+                recordedLaneDecision as unknown as ReviewRemediationLaneDecision);
+            // A lane an evidence-only restart carried forward repeats in the mode of the restart that invalidated it.
+            const carriedOrigin = laneDecision.reason_code === EVIDENCE_ONLY_CARRIED_LANE_REASON_CODE
+                ? resolveEvidenceOnlyCarriedLaneOrigin({
+                    events: options.events, restartIndex: index, taskId: options.taskId, reviewType: options.reviewType,
+                    preflightSha256, reviewsRoot: path.resolve(path.dirname(options.timelinePath), '..', 'reviews')
+                })
+                : null;
+            if (
+                laneDecision.reuse_eligible !== true
+                && hasAuthenticatedFreshPassAfterBoundary({
+                    evidence: options.authenticatedFreshPassReviewEvidence || null,
+                    boundarySequence: taskEventSequence(event),
+                    authoritativeDecision: (carriedOrigin?.decision ?? authoritativeDecision) as unknown as
+                        AuthoritativeReviewRemediationDecision,
+                    laneMode: carriedOrigin?.lane.mode ?? laneDecision.mode
+                })
+            ) {
+                return emptyPersistedRemediationReusePolicy();
+            }
+            if (authoritativeClassification !== undefined) {
                 const typedDecision = authoritativeDecision as unknown as AuthoritativeReviewRemediationDecision;
                 const typedClassification = authoritativeClassification as unknown as ReviewRemediationDecisionClassification;
-                const authorityLane = typedDecision.lane_decisions.find((entry) => (
+                const recordedAuthorityLane = typedDecision.lane_decisions.find((entry) => (
                     entry.review_type === typedDecision.current_review_type
                 ));
-                if (!authorityLane || authorityLane.mode === 'REUSE') {
+                const authorityLane = recordedAuthorityLane
+                    ? resolvePersistedReviewRemediationLaneDecision(typedClassification, recordedAuthorityLane) : null;
+                const keptPassedOrigin = Boolean(authorityLane && isKeptPassedRemediationOrigin(typedClassification, authorityLane));
+                if (!authorityLane || (authorityLane.mode === 'REUSE' && !keptPassedOrigin)) {
                     return emptyPersistedRemediationReusePolicy({
                         blockedReason:
                             'review reuse blocked because the persisted remediation authority has no executable FULL/DELTA origin lane',
@@ -268,7 +383,14 @@ export function resolvePersistedRemediationReusePolicy(options: {
                     });
                 }
                 try {
-                    buildAuthenticatedRemediationReviewExecution({
+                    authenticatedAuthority = keptPassedOrigin ? buildKeptPassedOriginAuthority({
+                        taskId: options.taskId,
+                        reviewType: authorityLane.review_type,
+                        preflightSha256,
+                        fullReviewScope,
+                        authoritativeDecision: typedDecision,
+                        authoritativeClassification: typedClassification
+                    }) : buildAuthenticatedRemediationReviewExecution({
                         taskId: options.taskId,
                         reviewType: authorityLane.review_type,
                         preflightSha256,
@@ -276,7 +398,7 @@ export function resolvePersistedRemediationReusePolicy(options: {
                         authoritativeDecision: typedDecision,
                         authoritativeClassification: typedClassification,
                         persistedDecisionSha256: typedDecision.decision_sha256
-                    });
+                    }).validationAuthority;
                 } catch (error: unknown) {
                     return emptyPersistedRemediationReusePolicy({
                             blockedReason:
@@ -286,45 +408,23 @@ export function resolvePersistedRemediationReusePolicy(options: {
                     });
                 }
             }
-            const laneDecision = Array.isArray(authoritativeDecision.lane_decisions)
-                ? authoritativeDecision.lane_decisions.find((entry) => (
-                    isPlainRecord(entry)
-                    && String(entry.review_type || '').trim().toLowerCase() === options.reviewType
-                ))
-                : undefined;
-            if (!isPlainRecord(laneDecision)) {
-                return emptyPersistedRemediationReusePolicy({
-                    blockedReason:
-                        `review reuse blocked because the persisted authoritative remediation decision `
-                        + `does not contain required lane '${options.reviewType}'`,
-                    failClosed: true
-                });
-            }
             if (laneDecision.reuse_eligible !== true) {
-                if (hasFreshPassingReviewAfterBoundary({
-                    events: options.events,
-                    boundarySequence: taskEventSequence(event),
-                    taskId: options.taskId,
-                    reviewType: options.reviewType,
-                    preflightSha256
-                })) {
-                    return emptyPersistedRemediationReusePolicy();
-                }
                 let execution = {
                     contract: null as ReviewRemediationReviewContract | null,
                     validationAuthority: null as ReviewRemediationReviewContractValidationAuthority | null
                 };
                 if (authoritativeClassification !== undefined && laneDecision.mode !== 'REUSE') {
                     try {
+                        const executionDecision = carriedOrigin?.decision ?? authoritativeDecision;
                         execution = buildAuthenticatedRemediationReviewExecution({
                             taskId: options.taskId,
                             reviewType: options.reviewType,
                             preflightSha256,
                             fullReviewScope,
-                            authoritativeDecision: authoritativeDecision as unknown as AuthoritativeReviewRemediationDecision,
-                            authoritativeClassification:
-                                authoritativeClassification as unknown as ReviewRemediationDecisionClassification,
-                            persistedDecisionSha256: String(authoritativeDecision.decision_sha256 || '')
+                            authoritativeDecision: executionDecision as unknown as AuthoritativeReviewRemediationDecision,
+                            authoritativeClassification: carriedOrigin?.classification
+                                ?? authoritativeClassification as unknown as ReviewRemediationDecisionClassification,
+                            persistedDecisionSha256: String(executionDecision.decision_sha256 || '')
                         });
                     } catch (error: unknown) {
                         return emptyPersistedRemediationReusePolicy({
@@ -345,6 +445,8 @@ export function resolvePersistedRemediationReusePolicy(options: {
             if (authoritativeClassification !== undefined && laneDecision.mode === 'REUSE') {
                 return emptyPersistedRemediationReusePolicy({
                     preservedScopeMismatchReason: String(laneDecision.reason || '').trim(),
+                    remediationFixBaseTreeStateSha256s: resolveFixPreservedTreeStateSha256s(authenticatedAuthority
+                        ? { ...authenticatedAuthority, reviewType: options.reviewType } : null),
                     persistedRemediationReuseRequired: true
                 });
             }
@@ -373,9 +475,25 @@ export function resolvePersistedRemediationReusePolicy(options: {
                     });
                 }
             }
+            // A restart recorded before lanes were carried forward can still name such a lane as preserved.
+            const releasedUnpassedLane = authoritativeClassification !== undefined
+                && collectUnpassedRestartInvalidatedReviewTypes({
+                    reviewsRoot: path.resolve(path.dirname(options.timelinePath), '..', 'reviews'),
+                    taskId: options.taskId,
+                    requiredReviewTypes: [options.reviewType]
+                }).length > 0;
             return emptyPersistedRemediationReusePolicy({
-                blockedReason: '',
+                blockedReason: releasedUnpassedLane
+                    ? `review reuse blocked because an earlier restart invalidated '${options.reviewType}' and it has not passed since`
+                    : '',
                 preservedScopeMismatchReason: String(laneDecision.reason || '').trim(),
+                acceptsPreservedCurrentPassContract: !releasedUnpassedLane
+                    && authoritativeClassification !== undefined
+                    && laneDecision.mode === 'FULL'
+                    && laneDecision.reuse_eligible === true
+                    && laneDecision.invalidated === false
+                    && laneDecision.satisfied === false
+                    && laneDecision.reason_code === 'authoritative_reuse_pending',
                 reviewExecutionContract: execution.contract,
                 reviewExecutionValidationAuthority: execution.validationAuthority
             });
@@ -389,12 +507,9 @@ export function resolvePersistedRemediationReusePolicy(options: {
                 : []
         );
         if (invalidatedReviewTypes.has(options.reviewType)) {
-            if (hasFreshPassingReviewAfterBoundary({
-                events: options.events,
+            if (hasAuthenticatedFreshPassAfterBoundary({
+                evidence: options.authenticatedFreshPassReviewEvidence || null,
                 boundarySequence: taskEventSequence(event),
-                taskId: options.taskId,
-                reviewType: options.reviewType,
-                preflightSha256
             })) {
                     return emptyPersistedRemediationReusePolicy();
                 }
@@ -464,6 +579,8 @@ export async function runBuildReviewContextCommand(
         reviewExecutionValidationAuthority,
         persistedRemediationReuseRequired
     } = resolveBuildReviewContextCommandInputs(options);
+    if (taskModeEvidence?.profile_policy_snapshot)
+        assertFreshReviewPolicyInputs(joinOrchestratorPath(repoRoot, ''), taskModeEvidence.profile_policy_snapshot);
     if ((reviewExecutionContract === null) !== (reviewExecutionValidationAuthority === null)) {
         throw new Error('Review execution contract and validation authority must be supplied together.');
     }
@@ -479,9 +596,22 @@ export async function runBuildReviewContextCommand(
             + explicitReviewExecutionViolations.join(' ')
         );
     }
-    const explicitLaneDecision = reviewExecutionValidationAuthority?.authoritativeDecision?.lane_decisions
+    const reuseAuthority = options.reviewReuseAuthority;
+    if (reuseAuthority) {
+        const violations = getReviewRemediationReviewContractViolations(reuseAuthority.contract, reuseAuthority.validationAuthority);
+        const canonicalScope = (values: readonly unknown[]): string => JSON.stringify(values.map(value => String(value).replace(/\\/gu, '/')).sort());
+        if (violations.length > 0 || reuseAuthority.validationAuthority.taskId !== taskId
+            || reuseAuthority.validationAuthority.reviewType !== reviewType
+            || reuseAuthority.validationAuthority.preflightSha256 !== fileSha256(preflightPath)
+            || canonicalScope(reuseAuthority.validationAuthority.fullReviewScope)
+                !== canonicalScope(Array.isArray(preflightPayload.changed_files) ? preflightPayload.changed_files : [])) {
+            throw new Error('Explicit review reuse authority is invalid: ' + violations.join(' '));
+        }
+    }
+    const explicitLaneDecision = (reuseAuthority?.validationAuthority || reviewExecutionValidationAuthority)?.authoritativeDecision?.lane_decisions
         .find((entry) => entry.review_type === reviewType) || null;
     let persistedRemediationReusePolicy = emptyPersistedRemediationReusePolicy();
+    let currentPassReviewEvidence = null as ReturnType<typeof tryAcceptCurrentPassReviewEvidence> | null;
     if (taskId) {
         assertReviewLifecycleGuardFromEntries(
             String(timelinePath),
@@ -490,16 +620,6 @@ export async function runBuildReviewContextCommand(
             'build-review-context',
             'review_phase'
         );
-        if (timelineSummary) {
-            persistedRemediationReusePolicy = resolvePersistedRemediationReusePolicy({
-                events: timelineSummary.events as unknown as Record<string, unknown>[],
-                taskId,
-                reviewType,
-                preflightPath,
-                timelinePath: String(timelinePath),
-                preflightPayload
-            });
-        }
         assertRequiredUpstreamReviewDependencies({
             taskId,
             preflightPath,
@@ -509,6 +629,37 @@ export async function runBuildReviewContextCommand(
             taskModePath,
             runtimeReviewerIdentity
         });
+        currentPassReviewEvidence = tryAcceptCurrentPassReviewEvidence({
+            repoRoot,
+            taskId,
+            reviewType,
+            preflightPath,
+            preflightPayload,
+            reviewContextPath: outputPath,
+            timelineEventsSummary: timelineSummary
+        });
+        if (timelineSummary) {
+            const authenticatedFreshPassReviewEvidence = currentPassReviewEvidence.accepted
+                && currentPassReviewEvidence.reusedExistingReview === false
+                && currentPassReviewEvidence.reviewRecordedSequence !== null
+                ? {
+                    reviewRecordedSequence: currentPassReviewEvidence.reviewRecordedSequence,
+                    remediationMode: currentPassReviewEvidence.remediationMode,
+                    authoritativeDecisionSha256:
+                        currentPassReviewEvidence.remediationAuthoritativeDecisionSha256,
+                    classificationSha256: currentPassReviewEvidence.remediationClassificationSha256
+                }
+                : null;
+            persistedRemediationReusePolicy = resolvePersistedRemediationReusePolicy({
+                events: timelineSummary.events as unknown as Record<string, unknown>[],
+                taskId,
+                reviewType,
+                preflightPath,
+                timelinePath: String(timelinePath),
+                preflightPayload,
+                authenticatedFreshPassReviewEvidence
+            });
+        }
     }
     const effectiveReviewExecutionContract = reviewExecutionContract
         || persistedRemediationReusePolicy.reviewExecutionContract;
@@ -530,32 +681,27 @@ export async function runBuildReviewContextCommand(
     const effectivePersistedRemediationReuseRequired = persistedRemediationReuseRequired
         || persistedRemediationReusePolicy.persistedRemediationReuseRequired;
     let previousReviewContextReuseSha256: string | null = null;
+    let previousReviewContextText: string | null = null;
     if (fs.existsSync(outputPath) && fs.statSync(outputPath).isFile()) {
         try {
+            previousReviewContextText = fs.readFileSync(outputPath, 'utf8');
             previousReviewContextReuseSha256 = computeReviewContextReuseHash(
-                JSON.parse(fs.readFileSync(outputPath, 'utf8')) as Record<string, unknown>
+                JSON.parse(previousReviewContextText) as Record<string, unknown>
             );
         } catch {
+            previousReviewContextText = null;
             previousReviewContextReuseSha256 = null;
         }
     }
-    const currentPassReviewEvidence = taskId
-        ? tryAcceptCurrentPassReviewEvidence({
-            repoRoot,
-            taskId,
-            reviewType,
-            preflightPath,
-            preflightPayload,
-            reviewContextPath: outputPath,
-            timelineEventsSummary: timelineSummary
-        })
-        : null;
     const currentPassReviewEvidenceAccepted = shouldAcceptCurrentPassReviewEvidence(
         currentPassReviewEvidence,
         effectiveReviewReuseBlockedReason
     ) && reviewContextMatchesExecutionContract(
         currentPassReviewEvidence?.reviewContextPath || outputPath,
-        effectiveReviewExecutionContract
+        reviewExecutionContract
+            || (persistedRemediationReusePolicy.acceptsPreservedCurrentPassContract
+                ? undefined
+                : effectiveReviewExecutionContract)
     );
     if (currentPassReviewEvidenceAccepted && currentPassReviewEvidence) {
         await emitCurrentPassReviewContextReuseAccepted({
@@ -570,7 +716,7 @@ export async function runBuildReviewContextCommand(
             telemetryLockTimeoutMs: options.telemetryLockTimeoutMs,
             telemetryLockRetryMs: options.telemetryLockRetryMs
         });
-        return buildAcceptedCurrentPassReviewContextCommandResult({
+        const persistedQualityCommandResult = buildAcceptedCurrentPassReviewContextCommandResult({
             reviewType,
             reviewContextPath: currentPassReviewEvidence.reviewContextPath,
             ruleContextArtifactPath: currentPassReviewEvidence.ruleContextArtifactPath,
@@ -581,6 +727,7 @@ export async function runBuildReviewContextCommand(
             reviewerIdentity: currentPassReviewEvidence.reviewerIdentity,
             reason: currentPassReviewEvidence.reason
         });
+        return persistedQualityCommandResult;
     }
     const result = buildReviewContext({
         reviewType,
@@ -623,6 +770,7 @@ export async function runBuildReviewContextCommand(
             telemetryLockRetryMs: options.telemetryLockRetryMs
         });
 
+        const preservationAuthority = reuseAuthority?.validationAuthority || effectiveReviewExecutionValidationAuthority;
         try {
             reviewReuseResult = effectiveReviewReuseBlockedReason
                 ? {
@@ -640,9 +788,13 @@ export async function runBuildReviewContextCommand(
                     preflightPayload,
                     reviewContextPath: outputPath,
                     previousReviewContextReuseSha256,
+                    previousReviewContextText,
                     timelineEventsSummary: timelineSummary,
                     remediationPreservedScopeMismatchReason:
-                        effectiveRemediationPreservedScopeMismatchReason || null
+                        effectiveRemediationPreservedScopeMismatchReason || null,
+                    remediationFixBaseTreeStateSha256s: preservationAuthority
+                        ? resolveFixPreservedTreeStateSha256s(preservationAuthority)
+                        : persistedRemediationReusePolicy.remediationFixBaseTreeStateSha256s ?? []
                 });
         } catch (error: unknown) {
             reviewReuseResult = {
@@ -663,7 +815,7 @@ export async function runBuildReviewContextCommand(
         );
     }
 
-    return buildGeneratedReviewContextCommandResult({
+    const persistedQualityCommandResult = buildGeneratedReviewContextCommandResult({
         reviewType,
         outputPath: result.output_path,
         ruleContextArtifactPath: result.rule_context.artifact_path,
@@ -675,4 +827,5 @@ export async function runBuildReviewContextCommand(
             || currentPassReviewEvidence?.reason
             || 'current PASS reuse check not run'
     });
+    return persistedQualityCommandResult;
 }

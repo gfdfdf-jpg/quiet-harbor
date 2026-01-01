@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import { getRepoRoot } from '../../../scripts/node-foundation/build';
 
 import {
     TASK_PLAN_SCHEMA_VERSION,
@@ -167,6 +171,85 @@ test('validateTaskPlan rejects unknown depends_on reference', () => {
         { id: 'a', title: 'Step A', depends_on: ['nonexistent'] }
     ];
     assert.throws(() => validateTaskPlan(input), /depends on unknown step/);
+});
+
+test('validateTaskPlan rejects a self-dependency with its cycle path', () => {
+    const input = minimalValidPlan();
+    input.steps = [{ id: 'a', title: 'Step A', depends_on: ['a'] }];
+    assert.throws(() => validateTaskPlan(input), {
+        message: 'Step dependency cycle: a -> a.'
+    });
+});
+
+test('validateTaskPlan rejects two-step and longer dependency cycles', () => {
+    for (const ids of [['a', 'b'], ['a', 'b', 'c', 'd']]) {
+        const input = minimalValidPlan();
+        input.steps = ids.map((id, index) => ({
+            id,
+            title: id,
+            depends_on: [ids[(index + 1) % ids.length]]
+        }));
+        assert.throws(() => validateTaskPlan(input), {
+            message: `Step dependency cycle: ${[...ids, ids[0]].join(' -> ')}.`
+        });
+    }
+});
+
+test('validateTaskPlan reports the first cycle in step and dependency order', () => {
+    const input = minimalValidPlan();
+    input.steps = [
+        { id: 'root', title: 'Root', depends_on: ['leaf', 'b', 'a'] },
+        { id: 'a', title: 'A', depends_on: ['a'] },
+        { id: 'b', title: 'B', depends_on: ['c'] },
+        { id: 'c', title: 'C', depends_on: ['b'] },
+        { id: 'leaf', title: 'Leaf' }
+    ];
+    assert.throws(() => validateTaskPlan(input), {
+        message: 'Step dependency cycle: b -> c -> b.'
+    });
+});
+
+test('validateTaskPlan accepts independent steps and a branching DAG with forward references', () => {
+    const input = minimalValidPlan();
+    input.steps = [
+        { id: 'root', title: 'Root', depends_on: ['a', 'b'] },
+        { id: 'independent', title: 'Independent' },
+        { id: 'a', title: 'A', depends_on: ['leaf'] },
+        { id: 'b', title: 'B', depends_on: ['leaf'] },
+        { id: 'leaf', title: 'Leaf' }
+    ];
+    assert.deepEqual(validateTaskPlan(input).steps, input.steps);
+});
+
+test('validateTaskPlan retains duplicate and unknown-reference error precedence over cycles', () => {
+    const input = minimalValidPlan();
+    input.steps = [
+        { id: 'a', title: 'A', depends_on: ['a'] },
+        { id: 'b', title: 'B', depends_on: ['missing'] }
+    ];
+    assert.throws(() => validateTaskPlan(input), {
+        message: "Step 'b' depends on unknown step 'missing'."
+    });
+    input.steps = [
+        { id: 'a', title: 'A', depends_on: ['a'] },
+        { id: 'a', title: 'Duplicate A' }
+    ];
+    assert.throws(() => validateTaskPlan(input), { message: "Duplicate step id 'a'." });
+});
+
+test('validateTaskPlan handles deep acyclic plans and deep cycles without recursive stack overflow', () => {
+    const input = minimalValidPlan();
+    const steps = Array.from({ length: 15000 }, (_, index) => ({
+        id: `step-${index}`,
+        title: `Step ${index}`,
+        depends_on: index === 14999 ? [] : [`step-${index + 1}`]
+    }));
+    input.steps = steps;
+    assert.equal(validateTaskPlan(input).steps.length, steps.length);
+    steps[14999].depends_on = ['step-14998'];
+    assert.throws(() => validateTaskPlan(input), {
+        message: 'Step dependency cycle: step-14998 -> step-14999 -> step-14998.'
+    });
 });
 
 test('validateTaskPlan rejects unsupported schema_version', () => {
@@ -399,6 +482,22 @@ test('detectPlanDrift returns REPLAN_REQUIRED when override reason is missing', 
     assert.ok(result.violations[0].includes('>= 12 chars'));
 });
 
+test('detectPlanDrift rejects unreplaced plan-drift reason placeholders', () => {
+    for (const reason of [
+        '<why these files belong to this task>',
+        'Required supporting files: <task-specific justification>'
+    ]) {
+        const result = detectPlanDrift({
+            plan: approvedPlan(['src/a.ts']),
+            actualFiles: ['src/a.ts', 'src/extra.ts'],
+            allowPlanDrift: true,
+            allowPlanDriftReason: reason
+        });
+        assert.equal(result.status, 'REPLAN_REQUIRED', reason);
+        assert.match(result.violations[0], /no <\.\.\.> placeholders/u);
+    }
+});
+
 test('detectPlanDrift normalizes backslashes in paths', () => {
     const plan = approvedPlan(['src/a.ts']);
     const result = detectPlanDrift({ plan, actualFiles: ['src\\a.ts'] });
@@ -472,4 +571,24 @@ test('detectPlanDrift collapses duplicate slashes', () => {
     const result = detectPlanDrift({ plan, actualFiles: ['src/a.ts'] });
     assert.equal(result.status, 'NO_DRIFT');
     assert.deepEqual(result.matched_files, ['src/a.ts']);
+});
+
+test('validateTaskPlan accepts required_reviews and normalizes lane ids', () => {
+    const plan = validateTaskPlan({ ...minimalValidPlan(), required_reviews: ['Code', 'api'] });
+    assert.deepEqual(plan.required_reviews, ['code', 'api']);
+    assert.equal(validateTaskPlan(minimalValidPlan()).required_reviews, undefined);
+});
+
+test('validateTaskPlan rejects empty, duplicate or malformed required_reviews', () => {
+    assert.throws(() => validateTaskPlan({ ...minimalValidPlan(), required_reviews: [] }), /at least one review lane/);
+    assert.throws(() => validateTaskPlan({ ...minimalValidPlan(), required_reviews: ['api', 'API'] }), /more than once/);
+    assert.throws(() => validateTaskPlan({ ...minimalValidPlan(), required_reviews: ['api lane'] }), /review lane id/);
+});
+
+test('the shipped task-plan template is a valid plan that shows required_reviews', () => {
+    const template = JSON.parse(fs.readFileSync(path.join(getRepoRoot(), 'template', 'templates', 'task-plan.json'), 'utf8'));
+    const plan = validateTaskPlan(template);
+    assert.ok(Array.isArray(plan.required_reviews) && plan.required_reviews.length > 0);
+    const result = validateAgainstSchema(template, taskPlanSchema);
+    assert.ok(result.valid, `Errors: ${result.errors.map((e) => e.message).join('; ')}`);
 });

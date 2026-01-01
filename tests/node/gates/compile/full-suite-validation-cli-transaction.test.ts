@@ -1,8 +1,13 @@
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { isolateTestRunnerEnvironment } from '../../process-environment-fixtures';
+import { withCurrentTaskTestSelectionFixture } from './task-test-selection-fixture';
+
+beforeEach((context) => (context as TestContext).after(isolateTestRunnerEnvironment()));
+beforeEach(withCurrentTaskTestSelectionFixture);
 
 import { EXIT_GATE_FAILURE } from '../../../../src/cli/exit-codes';
 import { UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND } from '../../../../src/core/constants';
@@ -67,6 +72,61 @@ describe('gates/full-suite-validation', () => {
     describe('CLI integration', { concurrency: false, timeout: 15 * 60_000 }, () => {
         afterEach(() => {
             process.exitCode = undefined;
+        });
+
+        it('rejects a previous-task test selector before executing or accepting a suite', async context => {
+            const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-selection-'));
+            context.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+            const configDir = path.join(tempDir, 'garda-agent-orchestrator/live/config');
+            const reviewsDir = path.join(tempDir, 'garda-agent-orchestrator/runtime/reviews');
+            fs.mkdirSync(configDir, { recursive: true }); fs.mkdirSync(reviewsDir, { recursive: true });
+            fs.writeFileSync(path.join(configDir, 'workflow-config.json'), JSON.stringify({ full_suite_validation: {
+                enabled: true, command: 'backend/mvnw.cmd -f backend/pom.xml -pl partners-module -am test -Dtest=PartnerWebConfigTest'
+            } }));
+            for (const file of ['backend/partners-module/src/test/java/PartnerCustomerCrmServiceTest.java', 'backend/application/src/test/java/PartnerCustomerCrmPostgresIntegrationTest.java']) {
+                fs.mkdirSync(path.dirname(path.join(tempDir, file)), { recursive: true }); fs.writeFileSync(path.join(tempDir, file), '// test');
+            }
+            const taskId = 'T-SELECTION'; const preflightPath = path.join(reviewsDir, taskId + '-preflight.json');
+            writeFullSuitePreflight(tempDir, preflightPath, { task_id: taskId,
+                changed_files: ['backend/partners-module/src/test/java/PartnerCustomerCrmServiceTest.java',
+                    'backend/application/src/test/java/PartnerCustomerCrmPostgresIntegrationTest.java'] });
+            const result = await runCliWithCapturedOutput(['gate', 'full-suite-validation', '--task-id', taskId,
+                '--preflight-path', preflightPath, '--repo-root', tempDir], { cwd: path.resolve(process.cwd()) });
+            assert.notEqual(result.exitCode, 0);
+            const artifact = JSON.parse(fs.readFileSync(path.join(reviewsDir, taskId + '-full-suite-validation.json'), 'utf8'));
+            assert.equal(artifact.status, 'FAILED'); assert.equal(artifact.exit_code, null);
+            assert.match(artifact.violations.join(' '), /explicitly excludes.*PartnerCustomerCrmServiceTest.*PartnerCustomerCrmPostgresIntegrationTest/);
+        });
+
+        it('rejects invalid configuration before emitting disabled full-suite evidence', async (context) => {
+            const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-invalid-'));
+            context.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+            const configDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config');
+            const reviewsDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'reviews');
+            const eventsDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime', 'task-events');
+            fs.mkdirSync(configDir, { recursive: true });
+            fs.mkdirSync(reviewsDir, { recursive: true });
+            fs.mkdirSync(eventsDir, { recursive: true });
+            const configPath = path.join(configDir, 'workflow-config.json');
+            fs.writeFileSync(configPath, JSON.stringify({ full_suite_validation: { enabled: true, command: 'npm test' } }));
+            const taskId = 'T-INVALID-CONFIG';
+            const preflightPath = path.join(reviewsDir, `${taskId}-preflight.json`);
+            writeFullSuitePreflight(tempDir, preflightPath, { task_id: taskId, changed_files: ['src/changed.ts'] }, { seedCompileEvidence: false });
+
+            for (const bytes of ['{"full_suite_validation":{"enabled":true},', '{"full_suite_validation":[]}', '{"full_suite_validation":{"enabled":"invalid"}}']) {
+                fs.writeFileSync(configPath, bytes);
+                const result = await runCliWithCapturedOutput([
+                    'gate', 'full-suite-validation', '--task-id', taskId,
+                    '--preflight-path', preflightPath, '--repo-root', tempDir
+                ], { cwd: path.resolve(process.cwd()) });
+                assert.notEqual(result.exitCode, 0, [...result.logs, ...result.errors].join('\n'));
+                assert.match(result.errors.join('\n'), /workflow-config/);
+                assert.equal(fs.existsSync(path.join(reviewsDir, `${taskId}-full-suite-validation.json`)), false);
+                const timelinePath = path.join(eventsDir, `${taskId}.jsonl`);
+                if (fs.existsSync(timelinePath)) {
+                    assert.doesNotMatch(fs.readFileSync(timelinePath, 'utf8'), /FULL_SUITE_VALIDATION_SKIPPED|FULL_SUITE_VALIDATION_PASSED/);
+                }
+            }
         });
 
         it('gate full-suite-validation prints SKIPPED and writes JSON artifact when disabled', async () => {
@@ -349,11 +409,14 @@ describe('gates/full-suite-validation', () => {
             assert.equal(artifact.status, 'PASSED');
             assert.deepEqual(artifact.command_provenance, {
                 schema_version: 1,
-                source: 'workflow_config.full_suite_validation.command',
+                source: 'task_scoped_test_selection',
                 execution_mode: 'DIRECT_ARGV',
                 validation_status: 'PASSED',
                 rejection_reason: null,
-                detected_syntax: null
+                detected_syntax: null,
+                command_descriptor: { schema_version: 1, purpose: 'test', invocations: [{
+                    executable: process.execPath.replace(/\\/g, '/'), argv: [helperScript.replace(/\\/g, '/')]
+                }] }
             });
             assert.equal(typeof artifact.duration_ms, 'number');
             assert.equal(artifact.timeout_forecast.recommendation_source, 'history');
@@ -952,13 +1015,13 @@ describe('gates/full-suite-validation', () => {
             assert.equal(artifact.exit_code, null);
             assert.deepEqual(artifact.command_provenance, {
                 schema_version: 1,
-                source: 'workflow_config.full_suite_validation.command',
+                source: 'task_scoped_test_selection',
                 execution_mode: 'DIRECT_ARGV',
                 validation_status: 'REJECTED',
                 rejection_reason: 'SHELL_CONTROL_OPERATOR',
                 detected_syntax: '&&'
             });
-            assert.ok(artifact.violations.some((line: string) => line.includes('npm run <wrapper-script>')));
+            assert.ok(artifact.violations.some((line: string) => line.includes('source-file runner or trusted wrapper script')));
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
 
@@ -1344,6 +1407,8 @@ describe('gates/full-suite-validation', () => {
                 [
                     'if (process.env.GARDA_NODE_FOUNDATION_TEST_PREBUILT !== "1") process.exit(41);',
                     'if (process.env.GARDA_NODE_FOUNDATION_REUSE_PUBLISH_RUNTIME !== "1") process.exit(42);',
+                    'if (process.env.GARDA_VALIDATION_TASK_ID !== "T-SHARD-ENV") process.exit(43);',
+                    'if (process.env.GARDA_VALIDATION_REPO_ROOT !== require("node:path").resolve(process.cwd())) process.exit(44);',
                     'process.stdout.write("node-foundation env ok\\n");'
                 ].join('\n'),
                 'utf8'
@@ -1575,11 +1640,37 @@ describe('gates/full-suite-validation', () => {
         it('fails loudly and removes the canonical artifact when lifecycle event emission fails', async () => {
             const repoRoot = path.resolve(process.cwd());
             const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-emit-fail-'));
+            const configDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config');
             const runtimeDir = path.join(tempDir, 'garda-agent-orchestrator', 'runtime');
             const reviewsDir = path.join(runtimeDir, 'reviews');
             const blockedEventsPath = path.join(runtimeDir, 'task-events');
+            fs.mkdirSync(configDir, { recursive: true });
             fs.mkdirSync(reviewsDir, { recursive: true });
-            fs.writeFileSync(blockedEventsPath, 'blocked', 'utf8');
+
+            const helperScript = path.join(tempDir, 'pass-before-emit-failure.js');
+            const commandRanPath = path.join(tempDir, 'emit-failure-command-ran');
+            fs.writeFileSync(
+                helperScript,
+                [
+                    "const fs = require('node:fs');",
+                    `fs.writeFileSync(${JSON.stringify(commandRanPath)}, 'ran', 'utf8');`,
+                    `fs.rmSync(${JSON.stringify(blockedEventsPath)}, { recursive: true, force: true });`,
+                    `fs.writeFileSync(${JSON.stringify(blockedEventsPath)}, 'blocked', 'utf8');`,
+                    'process.stdout.write("emit failure setup passed\\n");'
+                ].join('\n'),
+                'utf8'
+            );
+            fs.writeFileSync(path.join(configDir, 'workflow-config.json'), JSON.stringify({
+                full_suite_validation: {
+                    enabled: true,
+                    command: `"${process.execPath.replace(/\\/g, '/')}" "${helperScript.replace(/\\/g, '/')}"`,
+                    timeout_ms: 30000,
+                    green_summary_max_lines: 5,
+                    red_failure_chunk_lines: 10,
+                    out_of_scope_failure_policy: 'AUDIT_AND_BLOCK',
+                    placement: 'after_compile_before_reviews'
+                }
+            }), 'utf8');
 
             const preflightPath = path.join(reviewsDir, 'T-EMIT-FAIL-preflight.json');
             writeFullSuitePreflight(tempDir, preflightPath, {
@@ -1596,12 +1687,17 @@ describe('gates/full-suite-validation', () => {
 
             assert.notEqual(result.exitCode, 0, `stdout=${result.logs.join('\n')}\nstderr=${result.errors.join('\n')}`);
             assert.ok(result.errors.some((line) => line.includes('Mandatory lifecycle event')));
+            assert.equal(fs.existsSync(commandRanPath), true);
             const artifactPath = path.join(reviewsDir, 'T-EMIT-FAIL-full-suite-validation.json');
             const pendingArtifactPath = `${artifactPath}.pending`;
             const pendingMetaPath = `${artifactPath}.pending.meta.json`;
             assert.equal(fs.existsSync(artifactPath), false);
             assert.equal(fs.existsSync(pendingArtifactPath), false);
             assert.equal(fs.existsSync(pendingMetaPath), false);
+            assert.equal(
+                fs.existsSync(resolveFullSuiteValidationRunMarkerPath(tempDir, 'T-EMIT-FAIL')),
+                false
+            );
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
 

@@ -8,7 +8,7 @@ import { EXIT_VALIDATION_FAILURE } from '../exit-codes';
 import {
     buildParityBlockedCommandText,
     buildParityWarningCommandText
-} from './cli-format-output';
+} from './cli-help-output';
 import { isFailedValidationResult } from './shared-command-utils';
 import { PackageJsonLike, printHelp } from './cli-helpers';
 import {
@@ -118,6 +118,11 @@ export async function dispatchCliCommand(options: DispatchCliCommandOptions): Pr
         case 'preprompt': {
             const { handlePreprompt } = await import('./preprompt-command');
             handlePreprompt(commandArgv, packageJson);
+            return;
+        }
+        case 'compact': {
+            const { handleCompact } = await import('./compact-command');
+            await handleCompact(commandArgv);
             return;
         }
         case 'next-step': {

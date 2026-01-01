@@ -1,5 +1,8 @@
-import * as fs from 'node:fs';
+import { readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
+import { routeExactEvent } from '../../gate-runtime/timeline/task-route-query';
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as path from 'node:path';
+import { readTaskTimelineJsonlEntries } from '../../gate-runtime/timeline/task-events-helpers';
 
 import {
     REVIEW_EVIDENCE_REQUIRED_EXECUTION_MODE,
@@ -12,7 +15,8 @@ import {
 import {
     fileExists,
     getLatestTaskSequenceForEventTypes,
-    isPlainRecord
+    isPlainRecord,
+    withNextStepReviewEvidenceSnapshot
 } from './next-step-review-timeline-evidence';
 import type {
     ReviewArtifactState
@@ -40,31 +44,34 @@ function normalizeOptionalSha256(value: unknown): string | null {
     return normalized || null;
 }
 
-function readTimelineEvents(eventsRoot: string, taskId: string): Record<string, unknown>[] {
+function readTimelineEvents(eventsRoot: string, taskId: string): ReadonlyArray<Readonly<Record<string, unknown>>> | null {
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     if (!fileExists(timelinePath)) {
         return [];
     }
-    return fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .flatMap((line) => {
-            try {
-                return [JSON.parse(line) as Record<string, unknown>];
-            } catch {
-                // Ignore malformed lines; timeline integrity is reported by task-audit-summary.
-                return [];
-            }
-        });
+    const events: Array<Readonly<Record<string, unknown>>> = [];
+    for (const entry of readTaskTimelineJsonlEntries(timelinePath)) {
+        countNextStepWork('visit:next-step-review-invocation-evidence:50');
+        if (!entry.record) {
+            return null;
+        }
+        events.push(entry.record);
+    }
+    return events;
 }
 
-export function timelineHasMatchingDelegatedReviewInvocationAttestation(
+function timelineHasMatchingDelegatedReviewInvocationAttestationFromSnapshot(
     eventsRoot: string,
     expectation: DelegatedReviewInvocationExpectation
 ): boolean {
-    const events = readTimelineEvents(eventsRoot, expectation.taskId);
+    const route = readTaskTimelineRouteQuery(path.join(eventsRoot, `${expectation.taskId}.jsonl`), expectation.taskId);
+    const candidate = route ? routeExactEvent(route, expectation.taskSequence, expectation.eventSha256) : null;
+    const events = route ? (candidate ? [candidate] : []) : readTimelineEvents(eventsRoot, expectation.taskId);
+    if (!events) {
+        return false;
+    }
     for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:next-step-review-invocation-evidence:67');
         const event = events[index];
         if (String(event.event_type || '').trim() !== REVIEW_EVIDENCE_REQUIRED_PROVENANCE_EVENT_TYPE) {
             continue;
@@ -110,6 +117,15 @@ export function timelineHasMatchingDelegatedReviewInvocationAttestation(
         return true;
     }
     return false;
+}
+
+export function timelineHasMatchingDelegatedReviewInvocationAttestation(
+    eventsRoot: string,
+    expectation: DelegatedReviewInvocationExpectation
+): boolean {
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, expectation.taskId, () => (
+        timelineHasMatchingDelegatedReviewInvocationAttestationFromSnapshot(eventsRoot, expectation)
+    ));
 }
 
 function buildDelegatedReviewInvocationExpectation(
@@ -164,31 +180,33 @@ export function timelineHasDelegatedReviewInvocationAttestation(
     taskId: string,
     state: ReviewArtifactState
 ): boolean {
-    const reviewerLaunchArtifactEvidence = getCurrentReviewerLaunchArtifactEvidenceForInvocation(
-        repoRoot,
-        eventsRoot,
-        taskId,
-        state
-    );
-    if (reviewerLaunchArtifactEvidence.state !== 'launched' || !reviewerLaunchArtifactEvidence.sha256) {
-        return false;
-    }
-    const latestCompileSequence = getLatestTaskSequenceForEventTypes(eventsRoot, taskId, ['COMPILE_GATE_PASSED']);
-    if (
-        latestCompileSequence == null
-        || !state.reviewerProvenance?.task_sequence
-        || state.reviewerProvenance.task_sequence <= latestCompileSequence
-    ) {
-        return false;
-    }
-    const expectation = buildDelegatedReviewInvocationExpectation(taskId, state, {
-        requireReviewContextSha256: false,
-        launchArtifactSha256: reviewerLaunchArtifactEvidence.sha256
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => {
+        const reviewerLaunchArtifactEvidence = getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+            repoRoot,
+            eventsRoot,
+            taskId,
+            state
+        );
+        if (reviewerLaunchArtifactEvidence.state !== 'launched' || !reviewerLaunchArtifactEvidence.sha256) {
+            return false;
+        }
+        const latestCompileSequence = getLatestTaskSequenceForEventTypes(eventsRoot, taskId, ['COMPILE_GATE_PASSED']);
+        if (
+            latestCompileSequence == null
+            || !state.reviewerProvenance?.task_sequence
+            || state.reviewerProvenance.task_sequence <= latestCompileSequence
+        ) {
+            return false;
+        }
+        const expectation = buildDelegatedReviewInvocationExpectation(taskId, state, {
+            requireReviewContextSha256: false,
+            launchArtifactSha256: reviewerLaunchArtifactEvidence.sha256
+        });
+        if (!expectation) {
+            return false;
+        }
+        return timelineHasMatchingDelegatedReviewInvocationAttestationFromSnapshot(eventsRoot, expectation);
     });
-    if (!expectation) {
-        return false;
-    }
-    return timelineHasMatchingDelegatedReviewInvocationAttestation(eventsRoot, expectation);
 }
 
 export function timelineHasHistoricalDelegatedReviewInvocationAttestation(
@@ -196,11 +214,13 @@ export function timelineHasHistoricalDelegatedReviewInvocationAttestation(
     taskId: string,
     state: ReviewArtifactState
 ): boolean {
-    const expectation = buildDelegatedReviewInvocationExpectation(taskId, state, {
-        requireReviewContextSha256: true
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => {
+        const expectation = buildDelegatedReviewInvocationExpectation(taskId, state, {
+            requireReviewContextSha256: true
+        });
+        if (!expectation) {
+            return false;
+        }
+        return timelineHasMatchingDelegatedReviewInvocationAttestationFromSnapshot(eventsRoot, expectation);
     });
-    if (!expectation) {
-        return false;
-    }
-    return timelineHasMatchingDelegatedReviewInvocationAttestation(eventsRoot, expectation);
 }

@@ -1,15 +1,20 @@
-import test, { describe } from 'node:test';
+import test, { describe, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { writeBudgetOutputFilters } from '../../gate-test-helpers';
 
 import { handleCompletionGate } from '../../../../../../src/cli/commands/gate-task-handlers';
+import * as taskQueueSync from '../../../../../../src/cli/commands/gate-flows/task/task-queue-sync';
 import {
     runCompileGateCommand,
     runDocImpactGateCommand
 } from '../../../../../../src/cli/commands/gates';
 import { runCliMain } from '../../../../../../src/cli/main';
+import { beginValidationOutputRun, VALIDATION_REPO_ROOT_ENV, VALIDATION_TASK_ID_ENV } from '../../../../../../src/core/validation-output-retention';
+import { runTaskAuditSummaryCommand } from '../../../../../../src/cli/commands/gate-flows/task/task-summary-flow';
+import { registerParentCompletionContract } from '../../../../../../src/gates/parent-audit/parent-audit-contract';
+import { inspectParentCompletion } from '../../../../../../src/gates/parent-audit/parent-audit-state';
 
 import {
     captureExpectedAsyncError,
@@ -23,6 +28,7 @@ import {
     runEnterTaskMode,
     runHandshakeForTask,
     runShellSmokeForTask,
+    runGit,
     seedInitAnswers,
     seedTaskQueue,
     writeCleanReviewArtifact,
@@ -35,6 +41,24 @@ function writeTaskQueueRows(repoRoot: string, rows: string[]): void {
         '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
         ...rows
     ].join('\n'), 'utf8');
+}
+
+function createFailedValidationRun(repoRoot: string, taskId: string): ReturnType<typeof beginValidationOutputRun> {
+    const previousRoot = process.env[VALIDATION_REPO_ROOT_ENV];
+    const previousTask = process.env[VALIDATION_TASK_ID_ENV];
+    try {
+        process.env[VALIDATION_REPO_ROOT_ENV] = repoRoot;
+        process.env[VALIDATION_TASK_ID_ENV] = taskId;
+        const run = beginValidationOutputRun(repoRoot, 'node-tests');
+        fs.writeFileSync(path.join(run.scratchDir, 'failed-attempt.log'), 'previous failed attempt');
+        run.finish(1);
+        return run;
+    } finally {
+        if (previousRoot === undefined) delete process.env[VALIDATION_REPO_ROOT_ENV];
+        else process.env[VALIDATION_REPO_ROOT_ENV] = previousRoot;
+        if (previousTask === undefined) delete process.env[VALIDATION_TASK_ID_ENV];
+        else process.env[VALIDATION_TASK_ID_ENV] = previousTask;
+    }
 }
 
 async function prepareCompletionReadyTask(repoRoot: string, taskId: string, taskSummary: string): Promise<string> {
@@ -161,6 +185,10 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(docImpactResult.exitCode, 0);
 
+        const validationRun = createFailedValidationRun(repoRoot, taskId);
+        const validationResultPath = path.join(validationRun.reportsDir, 'result.json');
+        const validationResultBefore = fs.readFileSync(validationResultPath, 'utf8');
+
         const previousExitCode = process.exitCode;
         const previousCwd = process.cwd();
         process.exitCode = 0;
@@ -187,6 +215,14 @@ describe('cli/commands/gates', () => {
         assert.equal(fs.existsSync(path.join(reviewsRoot, `${taskId}-final-closeout.json`)), true);
         assert.equal(fs.existsSync(path.join(reviewsRoot, `${taskId}-final-closeout.md`)), true);
         assert.equal(fs.existsSync(path.join(reviewsRoot, `${taskId}-final-user-report.md`)), true);
+        assert.equal(fs.existsSync(validationRun.scratchDir), false, 'canonical completion must clean earlier failed test scratch');
+        assert.equal(fs.readFileSync(validationResultPath, 'utf8'), validationResultBefore);
+        const stage = runGit(repoRoot, ['add', '--', 'src/app.ts', 'TASK.md']);
+        assert.equal(stage.status, 0, `${stage.stdout}\n${stage.stderr}`);
+        const commit = runGit(repoRoot, ['commit', '-m', 'Close the validation retention fixture task']);
+        assert.equal(commit.status, 0, `${commit.stdout}\n${commit.stderr}`);
+        const audit = runTaskAuditSummaryCommand({ repoRoot, taskId, asJson: true });
+        assert.equal(audit.exitCode, 0, audit.rendered);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -227,6 +263,26 @@ describe('cli/commands/gates', () => {
         );
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    test('completion-gate preserves child completion while its registered parent awaits SOURCE acceptance', async () => {
+        const repoRoot = createTempRepo();
+        const parentTaskId = 'T-903-native-pending-parent', taskId = `${parentTaskId}-1`, sibling = `${parentTaskId}-2`;
+        try {
+            writeTaskQueueRows(repoRoot, [
+                `| ${parentTaskId} | DECOMPOSED | P1 | workflow | Parent | local | 2026-10-22 | default | Decomposition source: manual-operator; child tasks: ${taskId}, ${sibling}; |`,
+                `| ${taskId} | TODO | P1 | workflow | Child | local | 2026-10-22 | default | Complete the child. |`,
+                `| ${sibling} | DONE | P1 | workflow | Sibling | local | 2026-10-22 | default | Prior child. |`
+            ]);
+            const preflightPath = await prepareCompletionReadyTask(repoRoot, taskId, 'Keep parent SOURCE acceptance separate from child completion');
+            registerParentCompletionContract(repoRoot, parentTaskId);
+            await handleCompletionGate(['--preflight-path', preflightPath, '--task-id', taskId, '--repo-root', repoRoot]);
+            assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, taskId), 'DONE');
+            assert.equal(readTaskTimelineEvents(repoRoot, taskId).some(event => event.event_type === 'COMPLETION_GATE_PASSED'), true);
+            assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, parentTaskId), 'DECOMPOSED');
+            assert.equal(inspectParentCompletion(repoRoot, parentTaskId)?.ready, false);
+            assert.equal(readOptionalTaskTimelineEvents(repoRoot, parentTaskId).some(event => event.event_type === 'DECOMPOSED_PARENT_COMPLETED'), false);
+        } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
     });
 
     test('completion-gate leaves a linked decomposed parent open when another explicit child is not DONE', async () => {
@@ -312,6 +368,10 @@ describe('cli/commands/gates', () => {
             taskId,
             'Rollback child completion when parent auto-close evidence fails'
         );
+        const validationRun = createFailedValidationRun(repoRoot, taskId);
+        const parentValidationRun = createFailedValidationRun(repoRoot, parentTaskId);
+        const validationResultPath = path.join(validationRun.reportsDir, 'result.json');
+        const validationResultBefore = fs.readFileSync(validationResultPath, 'utf8');
         const parentTimelinePath = path.join(
             repoRoot,
             'garda-agent-orchestrator',
@@ -320,13 +380,16 @@ describe('cli/commands/gates', () => {
             `${parentTaskId}.jsonl`
         );
         const mutableFs = require('node:fs') as typeof fs;
-        const originalAppendFileSync = mutableFs.appendFileSync;
-        mutableFs.appendFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: unknown): void => {
-            if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(parentTimelinePath)) {
+        const originalOpenSync = mutableFs.openSync;
+        mutableFs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+            const opensForAppend = typeof flags === 'number'
+                ? (flags & fs.constants.O_APPEND) !== 0
+                : String(flags).includes('a');
+            if (opensForAppend && typeof filePath === 'string' && path.resolve(filePath) === path.resolve(parentTimelinePath)) {
                 throw new Error('Injected decomposed parent event append failure');
             }
-            return (originalAppendFileSync as unknown as (...args: unknown[]) => void)(filePath, data, options);
-        }) as typeof fs.appendFileSync;
+            return originalOpenSync(filePath, flags, mode);
+        }) as typeof fs.openSync;
 
         try {
             const error = await captureExpectedAsyncError(async () => {
@@ -338,11 +401,13 @@ describe('cli/commands/gates', () => {
             });
             assert.match(error.message, /mandatory decomposed parent auto-close failed/i);
         } finally {
-            mutableFs.appendFileSync = originalAppendFileSync;
+            mutableFs.openSync = originalOpenSync;
         }
 
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, taskId), 'IN_REVIEW');
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, parentTaskId), 'DECOMPOSED');
+        assert.equal(fs.existsSync(validationRun.scratchDir), true, 'rollback must preserve failed validation scratch');
+        assert.equal(fs.existsSync(parentValidationRun.scratchDir), true);
         const failedAttemptEvents = readTaskTimelineEvents(repoRoot, taskId);
         assert.equal(
             failedAttemptEvents.some((event) => event.event_type === 'COMPLETION_GATE_PASSED'),
@@ -357,6 +422,9 @@ describe('cli/commands/gates', () => {
 
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, taskId), 'DONE');
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, parentTaskId), 'DONE');
+        assert.equal(fs.existsSync(validationRun.scratchDir), false);
+        assert.equal(fs.existsSync(parentValidationRun.scratchDir), false);
+        assert.equal(fs.readFileSync(validationResultPath, 'utf8'), validationResultBefore);
         assert.equal(
             readTaskTimelineEvents(repoRoot, parentTaskId)
                 .some((event) => event.event_type === 'DECOMPOSED_PARENT_COMPLETED'),
@@ -389,13 +457,16 @@ describe('cli/commands/gates', () => {
             `${rootParentTaskId}.jsonl`
         );
         const mutableFs = require('node:fs') as typeof fs;
-        const originalAppendFileSync = mutableFs.appendFileSync;
-        mutableFs.appendFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: unknown): void => {
-            if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(rootParentTimelinePath)) {
+        const originalOpenSync = mutableFs.openSync;
+        mutableFs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+            const opensForAppend = typeof flags === 'number'
+                ? (flags & fs.constants.O_APPEND) !== 0
+                : String(flags).includes('a');
+            if (opensForAppend && typeof filePath === 'string' && path.resolve(filePath) === path.resolve(rootParentTimelinePath)) {
                 throw new Error('Injected root parent event append failure');
             }
-            return (originalAppendFileSync as unknown as (...args: unknown[]) => void)(filePath, data, options);
-        }) as typeof fs.appendFileSync;
+            return originalOpenSync(filePath, flags, mode);
+        }) as typeof fs.openSync;
 
         try {
             const error = await captureExpectedAsyncError(async () => {
@@ -407,7 +478,7 @@ describe('cli/commands/gates', () => {
             });
             assert.match(error.message, /mandatory decomposed parent auto-close failed/i);
         } finally {
-            mutableFs.appendFileSync = originalAppendFileSync;
+            mutableFs.openSync = originalOpenSync;
         }
 
         assert.equal(readTaskQueueStatusFromTaskFile(repoRoot, taskId), 'IN_REVIEW');
@@ -616,20 +687,33 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(docImpactResult.exitCode, 0);
 
-        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
-            '| ID | Status | Priority | Area | Title | Assignee | Updated | Profile | Notes |',
-            '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
-        ].join('\n'), 'utf8');
-
-        const error = await captureExpectedAsyncError(async () => {
-            await handleCompletionGate([
-                '--preflight-path', preflightPath,
-                '--task-id', taskId,
-                '--repo-root', repoRoot
-            ]);
+        // Simulate the row disappearing after criteria validation but before finalization sync.
+        const originalSync = taskQueueSync.syncTaskQueueStatusDetailed;
+        let removedRow = false;
+        mock.method(taskQueueSync, 'syncTaskQueueStatusDetailed', (...args: Parameters<typeof originalSync>) => {
+            if (!removedRow && path.resolve(args[0]) === path.resolve(repoRoot)) {
+                removedRow = true;
+                fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+                    '| ID | Status | Priority | Area | Title | Assignee | Updated | Profile | Notes |',
+                    '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+                ].join('\n'), 'utf8');
+            }
+            return originalSync(...args);
         });
-        assert.match(error.message, /TASK\.md queue state could not be reconciled to DONE/i);
-        assert.match(error.message, /gate completion-gate/i);
+        try {
+            const error = await captureExpectedAsyncError(async () => {
+                await handleCompletionGate([
+                    '--preflight-path', preflightPath,
+                    '--task-id', taskId,
+                    '--repo-root', repoRoot
+                ]);
+            });
+            assert.match(error.message, /TASK\.md queue state could not be reconciled to DONE/i);
+            assert.match(error.message, /gate completion-gate/i);
+        } finally {
+            mock.restoreAll();
+        }
+        assert.equal(removedRow, true);
 
         const failedAttemptEvents = readTaskTimelineEvents(repoRoot, taskId);
         assert.equal(
@@ -733,22 +817,21 @@ describe('cli/commands/gates', () => {
         const taskPath = path.join(repoRoot, 'TASK.md');
         const baselineTaskContent = fs.readFileSync(taskPath, 'utf8');
         const fsModule = require('node:fs') as {
-            writeFileSync: typeof fs.writeFileSync;
+            renameSync: typeof fs.renameSync;
         };
-        const originalWriteFileSync = fsModule.writeFileSync;
+        const originalRenameSync = fsModule.renameSync;
         let injectedWriteFailureConsumed = false;
-        fsModule.writeFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+        fsModule.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
             if (
                 !injectedWriteFailureConsumed
-                && typeof filePath === 'string'
-                && path.resolve(filePath) === path.resolve(taskPath)
+                && path.resolve(String(newPath)) === path.resolve(taskPath)
             ) {
                 injectedWriteFailureConsumed = true;
-                originalWriteFileSync(filePath, '| corrupted |\n', options);
+                originalRenameSync(oldPath, newPath);
                 throw new Error('Injected TASK.md write failure');
             }
-            return originalWriteFileSync(filePath, data as never, options);
-        }) as typeof fs.writeFileSync;
+            return originalRenameSync(oldPath, newPath);
+        }) as typeof fsModule.renameSync;
 
         try {
             const error = await captureExpectedAsyncError(async () => {
@@ -760,7 +843,7 @@ describe('cli/commands/gates', () => {
             });
             assert.match(error.message, /TASK\.md queue state could not be reconciled to DONE/i);
         } finally {
-            fsModule.writeFileSync = originalWriteFileSync;
+            fsModule.renameSync = originalRenameSync;
         }
 
         assert.equal(

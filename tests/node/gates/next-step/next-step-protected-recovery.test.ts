@@ -1,3 +1,4 @@
+import { captureDirtyWorkspaceBaseline } from '../../../../src/gates/workspace/dirty-worktree-protection';
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -134,8 +135,13 @@ function writeJson(filePath: string, payload: unknown): void {
     fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
-function writeRecoveryEvent(repoRoot: string, details: Record<string, unknown>, timestampUtc: string): void {
-    const timelinePath = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
+function writeRecoveryEvent(
+    repoRoot: string,
+    details: Record<string, unknown>,
+    timestampUtc: string,
+    targetEventsRoot = eventsRoot(repoRoot)
+): void {
+    const timelinePath = path.join(targetEventsRoot, `${TASK_ID}.jsonl`);
     const existingLines = fs.existsSync(timelinePath)
         ? fs.readFileSync(timelinePath, 'utf8').split('\n').filter((line) => line.trim()) : [];
     const previous = existingLines.length > 0 ? JSON.parse(existingLines[existingLines.length - 1]) as Record<string, unknown> : null;
@@ -153,7 +159,11 @@ function writeRecoveryEvent(repoRoot: string, details: Record<string, unknown>, 
     fs.appendFileSync(timelinePath, `${JSON.stringify(event)}\n`, 'utf8');
 }
 
-function writeTrustedFailure(repoRoot: string, overrides: Record<string, unknown> = {}): {
+function writeTrustedFailure(
+    repoRoot: string,
+    overrides: Record<string, unknown> = {},
+    targetEventsRoot = eventsRoot(repoRoot)
+): {
     failurePath: string; failure: Record<string, unknown>;
 } {
     const attemptId = '11111111-1111-4111-8111-111111111111';
@@ -185,7 +195,8 @@ function writeTrustedFailure(repoRoot: string, overrides: Record<string, unknown
         public_metadata: {}, integrity: { schema_version: 1, task_sequence: 1, prev_event_sha256: null }
     };
     (event.integrity as Record<string, unknown>).event_sha256 = buildEventIntegrityHash(event);
-    fs.writeFileSync(path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`), `${JSON.stringify(event)}\n`, 'utf8');
+    fs.mkdirSync(targetEventsRoot, { recursive: true });
+    fs.writeFileSync(path.join(targetEventsRoot, `${TASK_ID}.jsonl`), `${JSON.stringify(event)}\n`, 'utf8');
     return { failurePath, failure };
 }
 
@@ -249,7 +260,7 @@ function appendEvent(
         timestamp_utc: timestampUtc || new Date().toISOString(),
         details,
         integrity: {
-            schema_version: 1,
+            schema_version: previousIntegrity?.schema_version === 2 ? 2 : 1,
             task_sequence: taskSequence,
             prev_event_sha256: previousEventSha256,
             event_sha256: null
@@ -266,7 +277,7 @@ function appendEvent(
     };
 }
 
-function seedStartedTask(repoRoot: string, taskId: string): void {
+function seedStartedTask(repoRoot: string, taskId: string, overrides: Partial<Parameters<typeof buildTaskModeArtifact>[0]> = {}): void {
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`), buildTaskModeArtifact({
         taskId,
         entryMode: 'EXPLICIT_TASK_EXECUTION',
@@ -277,7 +288,8 @@ function seedStartedTask(repoRoot: string, taskId: string): void {
         provider: 'Codex',
         canonicalSourceOfTruth: 'Codex',
         executionProviderSource: 'explicit_provider',
-        runtimeIdentityStatus: 'resolved'
+        runtimeIdentityStatus: 'resolved',
+        ...overrides
     }));
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), { task_id: taskId, status: 'PASS' });
@@ -484,6 +496,21 @@ describe('gates/next-step protected recovery', () => {
         assert.ok(result.commands[0].command.includes('--operator-confirmed-at-utc "<ISO-8601 timestamp>"'));
     });
 
+    it('uses an overridden events root for protected-manifest recovery evidence', () => {
+        const repoRoot = makeTempRepo();
+        const customEventsRoot = path.join(repoRoot, 'custom-runtime', 'task-events');
+        writeTrustedFailure(repoRoot, {
+            manifest_status: 'INVALID',
+            affected_protected_paths: ['src/gates/next-step/next-step.ts'],
+            reason: 'Trusted protected manifest is invalid.'
+        }, customEventsRoot);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot, eventsRoot: customEventsRoot });
+
+        assert.equal(result.next_gate, 'recover-task-mode-protected-manifest');
+        assert.match(result.reason, /status is INVALID/);
+    });
+
     it('persisted task-mode manifest failure rejects forged, replaced, foreign, or mismatched evidence', () => {
         for (const scenario of ['missing-event', 'replaced-current', 'foreign-task', 'mismatched-event'] as const) {
             const repoRoot = makeTempRepo();
@@ -517,39 +544,48 @@ describe('gates/next-step protected recovery', () => {
         }
     });
 
-    it('routes confirmed manifest recovery to the original fresh task-mode entry', () => {
-        const repoRoot = makeTempRepo();
-        writeProtectedControlPlaneManifest(repoRoot);
-        const requestedEntry = {
-            taskId: TASK_ID, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2',
-            taskSummary: 'Recover entry', provider: 'Codex'
-        };
-        const { failurePath } = writeTrustedFailure(repoRoot, {
-            manifest_status: 'DRIFT', affected_protected_paths: ['src/gates/next-step/next-step.ts'], requested_entry: requestedEntry
-        });
-        const recoveryPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode-entry-recovery.json`);
-        const failureHash = createHash('sha256').update(fs.readFileSync(failurePath)).digest('hex');
-        writeJson(recoveryPath, {
-            schema_version: 1, timestamp_utc: '2026-07-11T00:01:00.000Z', task_id: TASK_ID, status: 'RECOVERED', status_after: 'MATCH',
-            failure_artifact_path: failurePath.replace(/\\/g, '/'),
-            failure_artifact_sha256: failureHash, inspected_protected_snapshot_sha256: 'a'.repeat(64),
-            operator_confirmed_at_utc: '2026-07-11T00:00:30.000Z', requested_entry: requestedEntry,
-            fresh_entry_command: 'attacker-controlled command is ignored'
-        });
-        writeRecoveryEvent(repoRoot, {
-            artifact_path: recoveryPath.replace(/\\/g, '/'),
-            artifact_sha256: createHash('sha256').update(fs.readFileSync(recoveryPath)).digest('hex'),
-            failure_artifact_sha256: failureHash, inspected_protected_snapshot_sha256: 'a'.repeat(64),
-            operator_confirmed_at_utc: '2026-07-11T00:00:30.000Z', requested_entry: requestedEntry
-        }, '2026-07-11T00:01:00.000Z');
+    it('routes confirmed manifest recovery from default and overridden events roots', () => {
+        for (const useOverriddenEventsRoot of [false, true]) {
+            const repoRoot = makeTempRepo();
+            const selectedEventsRoot = useOverriddenEventsRoot
+                ? path.join(repoRoot, 'custom-runtime', 'task-events')
+                : eventsRoot(repoRoot);
+            writeProtectedControlPlaneManifest(repoRoot);
+            const requestedEntry = {
+                taskId: TASK_ID, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2',
+                taskSummary: 'Recover entry', provider: 'Codex'
+            };
+            const { failurePath } = writeTrustedFailure(repoRoot, {
+                manifest_status: 'DRIFT', affected_protected_paths: ['src/gates/next-step/next-step.ts'], requested_entry: requestedEntry
+            }, selectedEventsRoot);
+            const recoveryPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode-entry-recovery.json`);
+            const failureHash = createHash('sha256').update(fs.readFileSync(failurePath)).digest('hex');
+            writeJson(recoveryPath, {
+                schema_version: 1, timestamp_utc: '2026-07-11T00:01:00.000Z', task_id: TASK_ID, status: 'RECOVERED', status_after: 'MATCH',
+                failure_artifact_path: failurePath.replace(/\\/g, '/'),
+                failure_artifact_sha256: failureHash, inspected_protected_snapshot_sha256: 'a'.repeat(64),
+                operator_confirmed_at_utc: '2026-07-11T00:00:30.000Z', requested_entry: requestedEntry,
+                fresh_entry_command: 'attacker-controlled command is ignored'
+            });
+            writeRecoveryEvent(repoRoot, {
+                artifact_path: recoveryPath.replace(/\\/g, '/'),
+                artifact_sha256: createHash('sha256').update(fs.readFileSync(recoveryPath)).digest('hex'),
+                failure_artifact_sha256: failureHash, inspected_protected_snapshot_sha256: 'a'.repeat(64),
+                operator_confirmed_at_utc: '2026-07-11T00:00:30.000Z', requested_entry: requestedEntry
+            }, '2026-07-11T00:01:00.000Z', selectedEventsRoot);
 
-        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            const result = resolveNextStep({
+                taskId: TASK_ID,
+                repoRoot,
+                ...(useOverriddenEventsRoot ? { eventsRoot: selectedEventsRoot } : {})
+            });
 
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.match(result.reason, /Confirmed protected-manifest recovery/);
-        assert.match(result.commands[0].command, /gate enter-task-mode/);
-        assert.match(result.commands[0].command, /--task-summary "Recover entry"/);
-        assert.doesNotMatch(result.commands[0].command, /attacker-controlled/);
+            assert.equal(result.next_gate, 'enter-task-mode');
+            assert.match(result.reason, /Confirmed protected-manifest recovery/);
+            assert.match(result.commands[0].command, /gate enter-task-mode/);
+            assert.match(result.commands[0].command, /--task-summary "Recover entry"/);
+            assert.doesNotMatch(result.commands[0].command, /attacker-controlled/);
+        }
     });
 
     it('confirmed manifest recovery does not reuse a receipt bound to an older task-mode entry failure', () => {
@@ -774,8 +810,9 @@ describe('gates/next-step protected recovery', () => {
         assert.equal(result.next_gate, 'operator-maintenance');
         assert.match(result.reason, /Garda self-guard is on/);
         assert.ok(!result.commands[0].command.includes('--orchestrator-work'));
-        assert.ok(result.commands[0].command.includes('workflow set'));
-        assert.ok(result.commands[0].command.includes('--garda-self-guard off'));
+        assert.ok(result.commands[0].command.includes('doctor --target-root'));
+        assert.ok(!result.commands[0].command.includes('workflow set'));
+        assert.ok(!result.commands[0].command.includes('--garda-self-guard off'));
     });
 
     it('prefers protected-manifest classify recovery command over a stale classify rerun', () => {
@@ -1733,8 +1770,9 @@ describe('gates/next-step protected recovery', () => {
         assert.match(result.reason, /before classify-change/);
         assert.match(result.reason, /Garda self-guard is on/);
         assert.ok(!result.commands[0].command.includes('--orchestrator-work'));
-        assert.ok(result.commands[0].command.includes('workflow set'));
-        assert.ok(result.commands[0].command.includes('--garda-self-guard off'));
+        assert.ok(result.commands[0].command.includes('doctor --target-root'));
+        assert.ok(!result.commands[0].command.includes('workflow set'));
+        assert.ok(!result.commands[0].command.includes('--garda-self-guard off'));
         assert.ok(!result.commands[0].command.includes('gate classify-change'));
     });
 
@@ -1751,8 +1789,9 @@ describe('gates/next-step protected recovery', () => {
         assert.match(result.reason, /protected workflow-config recovery signal/);
         assert.match(result.reason, /Garda self-guard is on/);
         assert.ok(!result.commands[0].command.includes('--orchestrator-work'));
-        assert.ok(result.commands[0].command.includes('workflow set'));
-        assert.ok(result.commands[0].command.includes('--garda-self-guard off'));
+        assert.ok(result.commands[0].command.includes('doctor --target-root'));
+        assert.ok(!result.commands[0].command.includes('workflow set'));
+        assert.ok(!result.commands[0].command.includes('--garda-self-guard off'));
     });
 
     it('ignores stale workflow-config preflight failures after later successful preflight', () => {
@@ -1787,7 +1826,7 @@ describe('gates/next-step protected recovery', () => {
         assert.doesNotMatch(result.reason, /protected workflow-config recovery signal/);
     });
 
-    it('prefers current workspace scope over stale planned files in protected recovery command', () => {
+    it('G3 preserves planned files together with current workspace scope in protected recovery command', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot, { gitignoreContent: 'node_modules/\n' });
         writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
@@ -1830,7 +1869,7 @@ describe('gates/next-step protected recovery', () => {
         assert.ok(command.includes('--operator-confirmed-at-utc "<ISO-8601 timestamp>"'));
         assert.ok(command.includes('--planned-changed-file "src/app.ts"'));
         assert.ok(!command.includes(`--planned-changed-file "${runtimeReviewRelativePath}"`));
-        assert.ok(!command.includes('--planned-changed-file "src/stale-planned.ts"'));
+        assert.ok(command.includes('--planned-changed-file "src/stale-planned.ts"'));
         assert.ok(!command.includes('T-EVIL'));
         assert.ok(!command.includes('gate classify-change'));
     });
@@ -1945,7 +1984,7 @@ describe('gates/next-step protected recovery', () => {
         assert.ok(!command.includes('gate classify-change'));
     });
 
-    it('does not use protected recovery hints when startup rule-pack evidence is not current', () => {
+    it('requires task entry before interpreting protected recovery hints without a task-mode artifact', () => {
         const repoRoot = makeTempRepo();
         appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED');
         seedRulePack(repoRoot, TASK_ID, 'TASK_ENTRY');
@@ -1959,8 +1998,9 @@ describe('gates/next-step protected recovery', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'load-rule-pack');
-        assert.ok(result.commands[0].command.includes('gate load-rule-pack'));
+        assert.equal(result.next_gate, 'enter-task-mode');
+        assert.ok(result.commands[0].command.includes('gate enter-task-mode'));
+        assert.ok(!result.commands[0].command.includes('--orchestrator-work'));
         assert.ok(!result.commands[0].command.includes('T-EVIL'));
     });
 
@@ -2022,5 +2062,51 @@ describe('gates/next-step protected recovery', () => {
         assert.ok(result.commands[0].command.includes('gate load-rule-pack'));
         assert.ok(!result.commands[0].command.includes('T-EVIL'));
         assert.ok(!result.commands[0].command.includes('injected.js'));
+    });
+});
+
+
+describe('G3 current rebind scope', () => {
+    it('resolveNextStep carries all four task changes with two planned files and preserves unrelated baseline', () => {
+        const repoRoot = makeTempRepo();
+        writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
+        const files = ['src/gates/one.ts', 'src/gates/two.ts', 'src/three.ts', 'src/four.ts'];
+        for (const file of [...files, 'unrelated.md']) {
+            const target = path.join(repoRoot, file); fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, 'baseline\n');
+        }
+        initGitRepo(repoRoot);
+        fs.writeFileSync(path.join(repoRoot, 'unrelated.md'), 'operator work\n');
+        seedStartedTask(repoRoot, TASK_ID, { plannedChangedFiles: files.slice(0, 2), orchestratorWork: true,
+            dirtyWorkspaceBaseline: captureDirtyWorkspaceBaseline(repoRoot, files.slice(0, 2)) });
+        for (const file of files) fs.writeFileSync(path.join(repoRoot, file), 'task change\n');
+        appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL', {
+            error: 'Protected pre-existing workspace edits changed outside task scope. Restart task mode.'
+        });
+        const result = resolveNextStep({ repoRoot, taskId: TASK_ID });
+        assert.equal(result.next_gate, 'enter-task-mode', result.reason);
+        const command = result.commands[0].command;
+        for (const file of files) assert.ok(command.includes(`--planned-changed-file "${file}"`), command);
+        assert.ok(!command.includes('unrelated.md'), command);
+    });
+});
+
+
+describe('G4 installed update maintenance remains fail-closed', () => {
+    it('resolveNextStep explains update drift and provides inspection without disabling self-guard', () => {
+        const repoRoot = makeTempRepo();
+        const file = path.join(repoRoot, 'garda-agent-orchestrator/dist/formatter.js');
+        fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'before update\n');
+        initGitRepo(repoRoot); seedStartedTask(repoRoot, TASK_ID);
+        fs.writeFileSync(file, 'after update\n');
+        const result = resolveNextStep({ repoRoot, taskId: TASK_ID });
+        assert.equal(result.next_gate, 'operator-maintenance', result.reason);
+        assert.match(result.reason, /operator garda update/);
+        assert.match(result.reason, /Untracking alone does not refresh retained baseline hashes/);
+        assert.match(result.reason, /git rm -r --cached/);
+        assert.match(result.reason, /rollback --target-root "\." restores the latest update snapshot; it may clear the drift, but it also restores pre-update copies of TASK\.md/);
+        assert.doesNotMatch(result.reason, /\b1\.4\.4\b/);
+        assert.match(result.commands[0].command, /doctor --target-root/);
+        assert.doesNotMatch(result.commands[0].command, /self-guard off|task-reset|repair-protected/);
     });
 });

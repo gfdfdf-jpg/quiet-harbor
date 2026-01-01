@@ -8,12 +8,14 @@ import {
     normalizeCompatibilityReviewerExecutionMode,
     type ReviewReceipt
 } from '../../gate-runtime/review-context';
+import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
 import {
     getReviewArtifactFindingsEvidence,
     getReviewFindingsEvidenceFromValidationArtifact,
     isTrivialReview
 } from '../completion';
-import { fileSha256, normalizePath, toPlainRecord } from '../shared/helpers';
+import { joinOrchestratorPath, normalizePath, toPlainRecord } from '../shared/helpers';
+import { rememberReviewTimelineSource } from '../review/review-artifact-recovery';
 import {
     buildReviewContextPreflightDiffExpectations,
     getReviewContextContractViolations
@@ -88,6 +90,7 @@ export interface ReviewArtifactGateEligibilityResult {
     reviewerRoutingPolicy: Record<string, unknown> | null;
     trivialReview: boolean;
     findingsEvidence: ReturnType<typeof getReviewArtifactFindingsEvidence> | null;
+    findingsDisposition: ReturnType<typeof validateReviewFindingsDispositionEvidence> | null;
     violations: string[];
 }
 
@@ -134,6 +137,10 @@ export function validateReviewArtifactGateEligibility(options: {
         : '';
     const canonicalSourceOfTruth = normalizeSourceOfTruthValue(options.canonicalSourceOfTruth);
     const repoRoot = options.repoRoot || null;
+    if (repoRoot && resolvedTaskId && options.timelineEvents) {
+        rememberReviewTimelineSource(options.timelineEvents,
+            joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${resolvedTaskId}.jsonl`)));
+    }
     const currentExecutionProvider = normalizeSourceOfTruthValue(options.executionProvider);
     const resolvedRoutingIdentity = resolveReviewContextRoutingIdentity({
         reviewerRouting: routingMetadata,
@@ -177,11 +184,11 @@ export function validateReviewArtifactGateEligibility(options: {
     let trustLevel: string | null = null;
     let receiptReviewContextSha256: string | null = null;
     let validatedReceipt: ReviewReceipt | null = null;
-    let currentArtifactSha256: string | null = null;
     let reusedExistingReview = false;
     let reusedFromReviewTreeStateSha256: string | null = null;
     let trivialReview = false;
     let findingsEvidence: ReturnType<typeof getReviewArtifactFindingsEvidence> | null = null;
+    let findingsDisposition: ReturnType<typeof validateReviewFindingsDispositionEvidence> | null = null;
     let laneDomainPreflightBindingAllowed = false;
     const requiresFindingsOnlyArtifact = reviewContextRequiresFindingsOnlyArtifact(reviewContext);
     const preflightPayload = resolvePreflightPayloadForReviewValidation({
@@ -228,8 +235,11 @@ export function validateReviewArtifactGateEligibility(options: {
                     taskId: resolvedTaskId,
                     reviewType: reviewKey,
                     preflightSha256: options.preflightSha256,
+                    preflightPath: options.preflightPath || undefined,
                     fullReviewScope: diffExpectations.expectedChangedFiles,
-                    reviewExecution
+                    reviewExecution,
+                    reviewContextPath,
+                    receiptPath: artifactPath.replace(/\.md$/, '-receipt.json')
                 })
                 : null;
             errors.push(...getReviewContextContractViolations({
@@ -371,8 +381,8 @@ export function validateReviewArtifactGateEligibility(options: {
                             errors.push(error instanceof Error ? error.message : String(error));
                         }
                     }
-                    const currentArtifactHash = receiptSnapshot.artifactSha256 ?? fileSha256(artifactPath);
-                    currentArtifactSha256 = currentArtifactHash;
+                    const currentArtifactHash = receiptSnapshot.artifactSha256
+                        ?? readReviewArtifactFileSha256(artifactPath);
                     const executionEvidenceViolations = getReviewReceiptExecutionEvidenceContractViolations({
                         reviewContext: reviewContext || null,
                         receipt: receipt as unknown as Record<string, unknown>
@@ -517,6 +527,7 @@ export function validateReviewArtifactGateEligibility(options: {
                                     validationArtifactPath: validationArtifact.reference.artifact_path,
                                     validationArtifactSha256: validationArtifact.artifact_sha256,
                                     policyResolution,
+                                    authenticatedPreflight: preflightPayload || undefined,
                                     expectedReceiptPath: reusedExistingReview
                                         ? typeof receipt.reused_from_receipt_path === 'string' ? receipt.reused_from_receipt_path : null
                                         : null,
@@ -526,6 +537,7 @@ export function validateReviewArtifactGateEligibility(options: {
                                     preferSnapshot: reusedExistingReview
                                 });
                                 errors.push(...dispositionEvidence.violations);
+                                findingsDisposition = dispositionEvidence;
                             }
                         }
                     }
@@ -670,7 +682,7 @@ export function validateReviewArtifactGateEligibility(options: {
                             reviewTreeStateSha256: validatedReceipt?.review_tree_state_sha256 || null,
                             reviewScopeSha256: validatedReceipt?.review_scope_sha256,
                             codeScopeSha256: validatedReceipt?.code_scope_sha256,
-                            reviewArtifactSha256: currentArtifactSha256 ?? reviewArtifact.artifactSha256 ?? fileSha256(artifactPath),
+                            reviewArtifactSha256: readReviewArtifactFileSha256(artifactPath),
                             reusedFromReceiptPath: typeof validatedReceipt?.reused_from_receipt_path === 'string'
                                 ? validatedReceipt.reused_from_receipt_path
                                 : null,
@@ -858,6 +870,7 @@ export function validateReviewArtifactGateEligibility(options: {
         reviewerRoutingPolicy: routingPolicySummary,
         trivialReview,
         findingsEvidence,
+        findingsDisposition,
         violations: errors
     };
 }

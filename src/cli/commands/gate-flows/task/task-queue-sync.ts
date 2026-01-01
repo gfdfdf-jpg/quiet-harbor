@@ -1,4 +1,5 @@
 import { TASK_QUEUE_FILENAME } from '../../../../core/orchestration-constants';
+import { withTaskQueueTransaction, writeTaskQueueFile } from '../../../../core/task-queue/task-queue-repository';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { formatTaskQueueStatusCell, normalizeTaskQueueStatusCell, readTaskQueueStatusToken } from '../../../../core/active-task-state';
@@ -102,34 +103,27 @@ export interface TaskQueueStatusSyncResult {
     previous_status: string | null;
     next_status: string;
     error_message: string | null;
+    error_code?: string;
     status_contract: TaskQueueStatusContract;
+}
+
+const taskQueueStatusSyncErrors = new WeakMap<TaskQueueStatusSyncResult, unknown>();
+
+export function getTaskQueueStatusSyncError(result: TaskQueueStatusSyncResult): unknown {
+    return taskQueueStatusSyncErrors.get(result);
+}
+
+function retainTaskQueueStatusSyncError(result: TaskQueueStatusSyncResult, error: unknown): TaskQueueStatusSyncResult {
+    taskQueueStatusSyncErrors.set(result, error);
+    return result;
 }
 
 export function withTaskQueueStatusSyncLock<T>(
     taskPath: string,
-    onLockFailure: (message: string) => T,
+    onLockFailure: (message: string, error?: unknown) => T,
     operation: () => T
 ): T {
-    const lockPath = `${taskPath}.garda-status-sync.lock`;
-    let lockFd: number | null = null;
-    try {
-        lockFd = fs.openSync(lockPath, 'wx');
-    } catch (error: unknown) {
-        return onLockFailure(`Could not acquire TASK.md status-sync lock: ${getErrorMessage(error)}`);
-    }
-
-    try {
-        return operation();
-    } finally {
-        if (lockFd !== null) {
-            fs.closeSync(lockFd);
-        }
-        try {
-            fs.unlinkSync(lockPath);
-        } catch {
-            // Best-effort cleanup only; a failed unlink keeps later sync attempts fail-closed.
-        }
-    }
+    return withTaskQueueTransaction(taskPath, onLockFailure, operation);
 }
 
 export function syncTaskQueueStatusDetailed(repoRoot: string, taskId: string, nextStatus: string): TaskQueueStatusSyncResult {
@@ -150,20 +144,27 @@ export function syncTaskQueueStatusDetailed(repoRoot: string, taskId: string, ne
 
     return withTaskQueueStatusSyncLock(
         taskPath,
-        (message) => ({
+        (message, error) => retainTaskQueueStatusSyncError({
             outcome: 'write_failed',
             task_path: gateHelpers.normalizePath(taskPath),
             task_id: taskId,
             previous_status: null,
             next_status: normalizedNextStatus,
             error_message: message,
+            ...(error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+                ? { error_code: error.code } : {}),
             status_contract: statusContract
-        }),
+        }, error),
         () => {
             const originalContent = fs.readFileSync(taskPath, 'utf8');
             const newline = originalContent.includes('\r\n') ? '\r\n' : '\n';
             const lines = originalContent.split(/\r?\n/);
             const queueRows = readTaskQueueStatusRows(originalContent);
+            const targetRows = queueRows.filter((row) => row.taskId === taskId);
+            if (targetRows.length > 1) {
+                throw new Error(`TASK.md has ${targetRows.length} rows for ${taskId} (lines `
+                    + `${targetRows.map((row) => row.lineIndex + 1).join(', ')}); remove the duplicate before changing its status.`);
+            }
             let changed = false;
             let taskFound = false;
             let previousStatus: string | null = null;
@@ -215,17 +216,19 @@ export function syncTaskQueueStatusDetailed(repoRoot: string, taskId: string, ne
             }
 
             try {
-                fs.writeFileSync(taskPath, nextContent, 'utf8');
+                writeTaskQueueFile(taskPath, nextContent);
             } catch (error: unknown) {
-                return {
+                return retainTaskQueueStatusSyncError({
                     outcome: 'write_failed',
                     task_path: gateHelpers.normalizePath(taskPath),
                     task_id: taskId,
                     previous_status: previousStatus,
                     next_status: normalizedNextStatus,
                     error_message: getErrorMessage(error),
+                    ...(error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+                        ? { error_code: error.code } : {}),
                     status_contract: statusContract
-                };
+                }, error);
             }
 
             return {

@@ -1,6 +1,8 @@
+import { filterBuildOutputScopePaths, filterUntrackedBuildOutputPaths } from '../../core/build-output-paths';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
+import { splitNulRecords } from '../../core/git-path-output';
 import { stringSha256 } from '../../gate-runtime/hash';
 import { writeArtifactFileAtomically } from '../../gate-runtime/review-artifacts';
 import { fileSha256, normalizePath } from '../shared/helpers';
@@ -13,7 +15,8 @@ export const REVIEW_CONTEXT_DIFF_MAX_CHARS = 60000;
 export const REVIEW_CONTEXT_NON_CODE_PROMPT_DIFF_MAX_CHARS = 20000;
 const REVIEW_CONTEXT_DIFF_COLLECTION_MAX_CHARS = 160000;
 
-const GIT_NO_COLOR_GLOBAL_ARGS = ['-c', 'color.ui=false'];
+// core.quotePath=false keeps non-ASCII paths readable in reviewer diff headers and stats.
+const GIT_NO_COLOR_GLOBAL_ARGS = ['-c', 'color.ui=false', '-c', 'core.quotePath=false'];
 const GIT_DIFF_HARDENING_ARGS = ['--no-ext-diff', '--no-textconv', '--no-color'];
 
 export interface GitDiffSummary {
@@ -220,12 +223,11 @@ function readTrackedGitFileSet(repoRoot: string, changedFiles: string[]): Set<st
     if (changedFiles.length === 0) {
         return new Set();
     }
-    const result = runGitTextCommand(repoRoot, ['ls-files', '--', ...toLiteralGitPathspecs(changedFiles)], 120000);
+    const result = runGitTextCommand(repoRoot, ['ls-files', '-z', '--', ...toLiteralGitPathspecs(changedFiles)], 120000);
     if (result.error || !result.text) {
         return new Set();
     }
-    return new Set(result.text
-        .split(/\r?\n/)
+    return new Set(splitNulRecords(result.text)
         .map((entry) => normalizePath(entry))
         .filter(Boolean));
 }
@@ -250,9 +252,8 @@ function buildUntrackedFileDiff(
     options: { includeExplicitIgnored?: boolean } = {}
 ): { text: string | null; charCount: number; truncated: boolean } {
     const literalPathspecs = toLiteralGitPathspecs(changedFiles);
-    const untrackedResult = runGitTextCommand(repoRoot, ['ls-files', '--others', '--exclude-standard', '--', ...literalPathspecs], maxChars);
-    const visibleUntrackedFiles = String(untrackedResult.text || '')
-        .split('\n')
+    const untrackedResult = runGitTextCommand(repoRoot, ['ls-files', '-z', '--others', '--exclude-standard', '--', ...literalPathspecs], maxChars);
+    const visibleUntrackedFiles = splitNulRecords(untrackedResult.text || '')
         .map((entry) => normalizePath(entry))
         .filter((entry) => entry.length > 0);
     const visibleUntrackedFileSet = new Set(visibleUntrackedFiles);
@@ -266,7 +267,8 @@ function buildUntrackedFileDiff(
             .filter((entry) => !visibleUntrackedFileSet.has(entry))
             .filter((entry) => isReviewableExplicitWorktreeFile(repoRoot, entry, trackedFiles))
         : [];
-    const untrackedFiles = [...new Set([...visibleUntrackedFiles, ...explicitIgnoredFiles])].sort();
+    const untrackedFiles = filterUntrackedBuildOutputPaths(repoRoot,
+        [...new Set([...visibleUntrackedFiles, ...explicitIgnoredFiles])]).sort();
     if (untrackedFiles.length === 0) {
         return { text: null, charCount: 0, truncated: false };
     }
@@ -362,12 +364,12 @@ function getStagedChangedFileFingerprintEntries(repoRoot: string, changedFiles: 
     if (changedFiles.length === 0) {
         return stagedEntries;
     }
-    const result = runGitTextCommand(repoRoot, ['ls-files', '-s', '--', ...toLiteralGitPathspecs(changedFiles)], 120000);
+    const result = runGitTextCommand(repoRoot, ['ls-files', '-s', '-z', '--', ...toLiteralGitPathspecs(changedFiles)], 120000);
     if (result.error || !result.text) {
         return stagedEntries;
     }
-    for (const line of result.text.split(/\r?\n/)) {
-        const match = /^(\d+)\s+([0-9a-f]{40,64})\s+\d+\t(.+)$/.exec(line);
+    for (const line of splitNulRecords(result.text)) {
+        const match = /^(\d+)\s+([0-9a-f]{40,64})\s+\d+\t([\s\S]+)$/.exec(line);
         if (!match) {
             continue;
         }
@@ -534,6 +536,19 @@ export function buildGitDiffSummary(
     preflight: Record<string, unknown>,
     preflightPath: string
 ): GitDiffSummary {
+    const detectionSource = String(preflight.detection_source || '').trim().toLowerCase();
+    const requestedSplitCheckpointRange = parseSplitCheckpointDetectionSource(detectionSource);
+    const splitCheckpointScope = requestedSplitCheckpointRange
+        ? resolveAuthenticatedSplitCheckpointPreflightScope(
+            repoRoot,
+            preflight.task_id,
+            detectionSource,
+            changedFiles
+        )
+        : null;
+    changedFiles = splitCheckpointScope
+        ? splitCheckpointScope.changed_files
+        : filterBuildOutputScopePaths(repoRoot, changedFiles);
     const cachePath = resolveSharedScopedDiffSummaryPath(preflightPath);
     if (changedFiles.length === 0) {
         return {
@@ -549,16 +564,6 @@ export function buildGitDiffSummary(
         };
     }
 
-    const detectionSource = String(preflight.detection_source || '').trim().toLowerCase();
-    const requestedSplitCheckpointRange = parseSplitCheckpointDetectionSource(detectionSource);
-    const splitCheckpointScope = requestedSplitCheckpointRange
-        ? resolveAuthenticatedSplitCheckpointPreflightScope(
-            repoRoot,
-            preflight.task_id,
-            detectionSource,
-            changedFiles
-        )
-        : null;
     const splitCheckpointRange = splitCheckpointScope
         ? {
             base_commit: splitCheckpointScope.base_commit,

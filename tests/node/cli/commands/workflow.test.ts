@@ -17,15 +17,15 @@ import {
 import { OPERATOR_CONFIRMATION_MAX_AGE_MS } from '../../../../src/core/operator-confirmation';
 import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../../../src/core/constants';
 import { resolveTaskResetAvailability } from '../../../../src/core/task-reset-availability';
+import { buildOperatorConfirmationArgs } from './operator-confirmation-test-helpers';
+import { appendMandatoryTaskEvent, inspectTaskEventFile, readTaskTimelineJsonlEntries } from '../../../../src/gate-runtime/task-events';
+import { stringSha256 } from '../../../../src/gate-runtime/hash';
+import { runLogTaskEventCommand } from '../../../../src/cli/commands/gate-flows/completion/completion-flow';
 
 const PACKAGE_JSON = { name: 'garda-agent-orchestrator', version: '1.0.0' };
 
 function stripAnsi(value: string): string {
     return value.replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '');
-}
-
-function buildOperatorConfirmationArgs(): string[] {
-    return ['--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString()];
 }
 
 function createBundleRoot(
@@ -89,6 +89,90 @@ function defaultOptionalQualityCheckRuleIds(): string {
     return DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => rule.id).join(', ');
 }
 
+test('workflow show defaults task selection to autonomous and set preserves an explicit confirmed choice', () => {
+    const bundleRoot = createBundleRoot();
+    try {
+        const shown = captureConsole(() => handleWorkflow(['show', '--bundle-root', bundleRoot], PACKAGE_JSON));
+        assert.ok(shown.result && shown.result.action === 'show');
+        assert.equal(shown.result.task_test_selection.require_operator_confirmation, false);
+        assert.match(shown.output, /Task-scoped test selection: autonomous audited selection/u);
+        assert.throws(() => handleWorkflow(['set', '--bundle-root', bundleRoot,
+            '--task-test-selection-require-operator-confirmation', 'true'], PACKAGE_JSON), /operator/i);
+        const confirmed = captureConsole(() => handleWorkflow(['set', '--bundle-root', bundleRoot,
+            '--task-test-selection-require-operator-confirmation', 'true', ...buildOperatorConfirmationArgs()], PACKAGE_JSON));
+        assert.ok(confirmed.result && confirmed.result.action === 'set');
+        assert.equal(confirmed.result.task_test_selection.require_operator_confirmation, true);
+        assert.deepEqual(confirmed.result.changed_fields, ['task_test_selection.require_operator_confirmation']);
+        const after = captureConsole(() => handleWorkflow(['show', '--bundle-root', bundleRoot], PACKAGE_JSON));
+        assert.match(after.output, /Task-scoped test selection: operator confirmation required/u);
+        const numericAlias = captureConsole(() => handleWorkflow(['set', '--bundle-root', bundleRoot,
+            '--task-test-selection-require-operator-confirmation', '1', ...buildOperatorConfirmationArgs()], PACKAGE_JSON));
+        assert.ok(numericAlias.result && numericAlias.result.action === 'set');
+        assert.equal(numericAlias.result.task_test_selection.require_operator_confirmation, true);
+        assert.throws(() => handleWorkflow(['set', '--bundle-root', bundleRoot,
+            '--task-test-selection-require-operator-confirmation', 'maybe', ...buildOperatorConfirmationArgs()], PACKAGE_JSON), /true|false/i);
+    } finally { fs.rmSync(bundleRoot, { recursive: true, force: true }); }
+});
+
+test('workflow set binds exact committed audit records to distinct native task entries', () => {
+    const bundleRoot = createBundleRoot();
+    const taskId = 'T-WORKFLOW-AUDIT-1';
+    const timeline = path.join(bundleRoot, 'runtime/task-events', `${taskId}.jsonl`);
+    try {
+        for (const command of ['node --test tests/first.test.js', 'node --test tests/second.test.js']) {
+            appendMandatoryTaskEvent(bundleRoot, taskId, 'TASK_MODE_ENTERED', 'PASS', 'Start task cycle.', {}, { actor: 'gate' });
+            const entry = readTaskTimelineJsonlEntries(timeline).at(-1);
+            assert.ok(entry);
+            const { result } = captureConsole(() => handleWorkflow([
+                'set', '--bundle-root', bundleRoot, '--full-suite-command', command,
+                ...buildOperatorConfirmationArgs()
+            ], PACKAGE_JSON));
+            assert.ok(result && result.action === 'set' && result.audit_path);
+            const auditLine = fs.readFileSync(result.audit_path, 'utf8').trim().split(/\r?\n/u).at(-1);
+            assert.ok(auditLine);
+            const stages = readTaskTimelineJsonlEntries(timeline).slice(-2).map(({ record }) => record);
+            const [prepared, binding] = stages;
+            assert.equal(prepared?.event_type, 'WORKFLOW_CONFIG_MUTATION_PREPARED');
+            assert.equal(prepared?.actor, 'workflow-config-set');
+            assert.equal(prepared?.outcome, 'INFO');
+            assert.equal(binding?.event_type, 'WORKFLOW_CONFIG_MUTATION_AUDITED');
+            assert.equal(binding?.actor, 'workflow-config-set');
+            assert.equal(binding?.outcome, 'PASS');
+            const details = binding?.details as Record<string, unknown>;
+            assert.deepEqual(prepared?.details, details);
+            assert.equal(details.task_mode_entry_sha256, stringSha256(entry.rawLine.trim()));
+            assert.equal(details.audit_record_sha256, stringSha256(auditLine));
+            assert.equal(JSON.parse(auditLine).command_only_change, true);
+        }
+        assert.equal(inspectTaskEventFile(timeline, taskId).status, 'PASS');
+        for (const eventType of ['WORKFLOW_CONFIG_MUTATION_AUDITED', 'workflow_config_mutation_prepared']) {
+            assert.throws(() => runLogTaskEventCommand({
+                repoRoot: bundleRoot, eventsRoot: path.dirname(timeline), taskId,
+                eventType, outcome: 'PASS', actor: 'workflow-config-set'
+            }), /reserved and cannot be emitted/u);
+        }
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
+test('workflow set persists compact settings through the audited transaction', () => {
+    const bundleRoot = createBundleRoot();
+    try {
+        const { result } = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--compact-enabled', 'false', '--compact-preview-lines', '8',
+            ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        assert.ok(result && result.action === 'set');
+        assert.equal(result.status, 'CHANGED');
+        assert.ok(result.changed_fields?.includes('compact.enabled'));
+        const config = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live/config/workflow-config.json'), 'utf8'));
+        assert.equal(config.compact.enabled, false);
+        assert.equal(config.compact.preview_lines, 8);
+        assert.ok(result.audit_path);
+    } finally { fs.rmSync(bundleRoot, { recursive: true, force: true }); }
+});
+
 test('workflow show prints repo-local full-suite settings', () => {
     const bundleRoot = createBundleRoot();
 
@@ -103,6 +187,11 @@ test('workflow show prints repo-local full-suite settings', () => {
         assert.ok(output.includes('CompileGateCommandSource: unconfigured-fail-closed'));
         assert.ok(output.includes('CompileGateFallback: disabled'));
         assert.ok(output.includes('CompileGateRemediation: Set workflow-config compile_gate.command with workflow set --compile-gate-command "<compile/build/type-check command>"'));
+        const mutationHints = output.split('\n').filter((line) => line.startsWith('Tip: run "workflow set') && !line.includes('--garda-self-guard'));
+        assert.ok(mutationHints.length > 0);
+        for (const hint of mutationHints) {
+            assert.ok(hint.includes('--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"'), hint);
+        }
         assert.ok(output.includes('Mandatory full-suite: false'));
         assert.ok(output.includes('Review execution policy: code_first_optional'));
         assert.ok(output.includes('FullSuiteCommand: npm test'));
@@ -218,6 +307,7 @@ test('workflow set updates compile-gate command and validates full-suite separat
             'set',
             '--bundle-root', bundleRoot,
             '--compile-gate-command', 'npm run typecheck',
+            '--full-suite-command', 'npm test',
             ...buildOperatorConfirmationArgs()
         ], PACKAGE_JSON));
         assert.ok(result && result.action === 'set');
@@ -253,6 +343,11 @@ test('workflow set updates compile-gate command and validates full-suite separat
             ], PACKAGE_JSON),
             /matches the configured full-suite validation command/i
         );
+        const neutral = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--compile-gate-command', 'gradle build',
+            ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        assert.equal(neutral.result?.compile_gate.command, 'gradle build');
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
@@ -1206,7 +1301,7 @@ test('workflow set rejects changed config without fresh operator confirmation ti
 
 test('workflow set rejects stale operator confirmation timestamps', () => {
     const bundleRoot = createBundleRoot();
-    const staleConfirmation = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    const staleConfirmation = new Date(Date.now() - OPERATOR_CONFIRMATION_MAX_AGE_MS - 60_000).toISOString();
 
     try {
         assert.throws(
@@ -1327,7 +1422,7 @@ test('workflow help describes project-memory update as the default policy', () =
     assert.ok(helpText.includes('workflow set --optional-checks-review-failure-cadence-interval 3'));
     assert.ok(helpText.includes('workflow set --optional-skill-selection-mode mandatory'));
     assert.ok(helpText.includes('workflow set --garda-self-guard on'));
-    assert.ok(helpText.includes('workflow set writes require --operator-confirmed yes and --operator-confirmed-at-utc'));
+    assert.ok(helpText.includes('workflow set changes require --operator-confirmed yes and --operator-confirmed-at-utc'));
     assert.ok(helpText.includes('Task reset mutations are disabled by default'));
     assert.ok(helpText.includes('Optional quality checks are advisory, default-enabled'));
     assert.ok(helpText.includes('Full-suite timeout blocker controls whether repeated timeout evidence blocks task progress'));
@@ -1523,6 +1618,25 @@ test('workflow set reports NO_CHANGE when the requested value already matches', 
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
+});
+
+test('workflow set reports unchanged quality-rule requests without writing config or audit', () => {
+    const bundleRoot = createBundleRoot();
+    const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+    const before = fs.readFileSync(configPath);
+    try {
+        const { result } = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot,
+            '--optional-check-rule-id', 'code_simplification', '--optional-check-rule-enabled', 'true'
+        ], PACKAGE_JSON));
+        assert.ok(result && result.action === 'set');
+        assert.equal(result.status, 'NO_CHANGE');
+        assert.deepEqual(result.requested_fields, ['optional_quality_checks.rules']);
+        assert.deepEqual(result.changed_fields, []);
+        assert.deepEqual(result.noop_fields, ['optional_quality_checks.rules']);
+        assert.equal(result.audit_path, null);
+        assert.deepEqual(fs.readFileSync(configPath), before);
+    } finally { fs.rmSync(bundleRoot, { recursive: true, force: true }); }
 });
 
 test('workflow show keeps legacy compatibility mode when review_execution_policy is omitted', () => {

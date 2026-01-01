@@ -1,4 +1,6 @@
+import { readInvocationTextFile } from './invocation-file-observation';
 import * as fs from 'node:fs';
+import { assertWorkflowTransactionReadable } from './workflow-transaction-state';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -236,6 +238,7 @@ function buildRemediationCommand(): string {
 
 export function resolveTaskResetAvailability(repoRoot: string): TaskResetAvailability {
     const configPath = joinOrchestratorPath(repoRoot, path.join('live', 'config', 'workflow-config.json'));
+    assertWorkflowTransactionReadable(path.dirname(path.dirname(path.dirname(configPath))));
     const remediationCommand = buildRemediationCommand();
     if (!fileExists(configPath)) {
         return {
@@ -249,7 +252,7 @@ export function resolveTaskResetAvailability(repoRoot: string): TaskResetAvailab
     }
 
     try {
-        const configText = fs.readFileSync(configPath, 'utf8');
+        const configText = readInvocationTextFile(configPath);
         const parsed = JSON.parse(configText) as unknown;
         const validated = validateWorkflowConfig(parsed);
         const defaultTaskReset = buildDefaultWorkflowConfig().task_reset as unknown as Record<string, unknown>;

@@ -1,8 +1,9 @@
+import { countNextStepArrayCopy, countNextStepWork } from '../../core/next-step-measurement';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 
 import { sha256RedactedJsonPayload } from '../../core/redaction';
-import { fileSha256 } from '../../gate-runtime/hash';
+import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
 import type { ReviewFindingDispositionAction } from '../../policy/profile-resolver';
 import type { TaskQueueEntry } from '../../core/task-queue-read';
 import type { ReviewReuseTelemetryEventLike } from '../review-reuse/review-reuse-telemetry';
@@ -19,6 +20,7 @@ import {
     getReviewOutputCorrectionArtifactPath,
     isProviderOwnedReviewOutputCorrectionSessionAttestationSource,
     readReviewOutputCorrectionArtifact,
+    resolveLegacyReviewOutputCorrectionTransport,
     resolveReviewOutputCorrectionTransport,
     requiresReviewOutputCorrectionFailClosedAvailabilityEvidence,
     REVIEW_OUTPUT_CORRECTION_FAIL_CLOSED_ATTESTATION_SOURCE,
@@ -31,9 +33,12 @@ import {
 } from '../review/review-findings-validation-artifact';
 import { normalizePath } from '../shared/helpers';
 import type { ReviewAttemptSummary } from './task-audit-summary-review-attempts';
+import type { FinalCloseoutReviewIntegrityAttestation } from './task-audit-summary-review-integrity';
+import { normalizeTaskCycleScopeBinding, type TaskCycleBindingSnapshot } from '../task-events-summary/task-events-summary-cycle-binding';
 import {
     collectKnownRequiredReviewTypes,
     isPlainRecord,
+    isSafeCanonicalArtifactPath,
     safeReadJson
 } from './task-audit-summary-review-common';
 
@@ -88,6 +93,12 @@ export interface ReviewFindingsRemediationCycleAudit {
 }
 
 export interface ReviewOutputCorrectionTransportAudit {
+    task_id?: string | null;
+    task_sequence?: number | null;
+    event_sha256?: string | null;
+    audit_scope?: 'CURRENT' | 'SUPERSEDED_CYCLE';
+    superseded_by_compile_event_sha256?: string | null;
+    superseded_by_restart_event_sha256?: string | null;
     timestamp_utc: string | null;
     event_type: string;
     review_type: string;
@@ -108,6 +119,129 @@ export interface ReviewOutputCorrectionTransportAudit {
     violations: string[];
 }
 
+function correctionAuditEventBinding(event: ReviewReuseTelemetryEventLike): {
+    task_id: string | null;
+    task_sequence: number | null;
+    event_sha256: string | null;
+} {
+    const details = isPlainRecord(event.details) ? event.details : {};
+    const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
+    return {
+        task_id: stringValue(details.task_id),
+        task_sequence: typeof integrity.task_sequence === 'number'
+            && Number.isInteger(integrity.task_sequence) && integrity.task_sequence > 0
+            ? integrity.task_sequence : null,
+        event_sha256: stringValue(integrity.event_sha256)
+    };
+}
+
+function scopeCorrectionTransports(options: {
+    repoRoot: string;
+    reviewsRoot: string;
+    taskId: string;
+    transports: ReviewOutputCorrectionTransportAudit[];
+    timelineEvents: readonly ReviewReuseTelemetryEventLike[];
+    currentCycle?: TaskCycleBindingSnapshot | null;
+    reviewIntegrityAttestation?: FinalCloseoutReviewIntegrityAttestation | null;
+    timelineIntegrityStatus?: string;
+    currentPreflightSha256?: string | null;
+    requiredReviewTypes: readonly string[];
+}): ReviewOutputCorrectionTransportAudit[] {
+    const attestation = options.reviewIntegrityAttestation;
+    const trustedCurrentReviews = attestation?.status === 'INDEPENDENT_REVIEW_ATTESTED'
+        && attestation.completion_review_attested && attestation.completion_allowed
+        && attestation.observed_issues.length === 0
+        && options.timelineIntegrityStatus === 'PASS'
+        && isSha256(options.currentPreflightSha256 || null)
+        && options.currentCycle?.preflight_sha256 === options.currentPreflightSha256;
+    const compileEvents = trustedCurrentReviews && options.currentCycle?.compile_gate_timestamp
+        ? options.timelineEvents.filter((event) => (countNextStepWork('visit:task-audit-summary-review-findings:event:157'), isPlainRecord(event)
+            && event.event_type === 'COMPILE_GATE_PASSED'
+            && event.timestamp_utc === options.currentCycle?.compile_gate_timestamp
+            && (event.task_id === options.taskId
+                || (isPlainRecord(event.details) && event.details.task_id === options.taskId))))
+        : [];
+    const compile = compileEvents.length === 1 ? compileEvents[0] : null;
+    const compileIntegrity = isPlainRecord(compile?.integrity) ? compile.integrity : {};
+    const compileSequence = compileIntegrity.task_sequence;
+    const compileSha256 = stringValue(compileIntegrity.event_sha256);
+    const hasBoundCompile = typeof compileSequence === 'number'
+        && Number.isInteger(compileSequence) && compileSequence > 0 && isSha256(compileSha256);
+    const eventHashCounts = new Map<string, number>();
+    for (const event of options.timelineEvents) {
+        countNextStepWork('visit:findings_event');
+        const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
+        const hash = stringValue(integrity.event_sha256);
+        if (hash) eventHashCounts.set(hash, (eventHashCounts.get(hash) || 0) + 1);
+    }
+    const restartedLanes = new Map<string, { sequence: number; sha256: string }>();
+    const restartPath = path.join(options.reviewsRoot, `${options.taskId}-review-cycle-restart.json`);
+    const compilePath = path.join(options.reviewsRoot, `${options.taskId}-compile-gate.json`);
+    if (hasBoundCompile && eventHashCounts.get(compileSha256 || '') === 1
+        && isSafeCanonicalArtifactPath(restartPath, options.reviewsRoot)
+        && isSafeCanonicalArtifactPath(compilePath, options.reviewsRoot)) {
+        const restart = safeReadJson(restartPath);
+        const compileArtifact = safeReadJson(compilePath);
+        const restartHash = readReviewArtifactFileSha256(restartPath);
+        const compileHash = readReviewArtifactFileSha256(compilePath);
+        if (isPlainRecord(restart) && isPlainRecord(compileArtifact) && isSha256(restartHash)
+            && isSha256(compileHash) && restart.task_id === options.taskId
+            && restart.status === 'PASSED' && restart.restart_event_schema_version === 1
+            && restart.detection_source === 'review_evidence_only'
+            && restart.restart_reason === 'failed_delegated_reviewer_evidence_only'
+            && restart.affected_files_count === 0 && restart.detected_changed_files_count === 0
+            && restart.preflight_sha256 === options.currentPreflightSha256
+            && restart.compile_evidence_sha256 === compileHash
+            && compileArtifact.status === 'PASSED'
+            && JSON.stringify(normalizeTaskCycleScopeBinding(compileArtifact))
+                === JSON.stringify(options.currentCycle?.scope_binding ?? null)
+            && compileArtifact.preflight_hash_sha256 === options.currentPreflightSha256
+            && normalizePath(path.resolve(options.repoRoot, String(restart.compile_evidence_path || '')))
+                === normalizePath(path.resolve(compilePath))) {
+            for (const event of options.timelineEvents) {
+                countNextStepWork('visit:findings_event');
+                const binding = correctionAuditEventBinding(event);
+                const details = isPlainRecord(event.details) ? event.details : {};
+                if (!isPlainRecord(event) || event.event_type !== 'REVIEW_CYCLE_RESTARTED' || event.task_id !== options.taskId
+                    || binding.task_id !== options.taskId || typeof binding.task_sequence !== 'number'
+                    || binding.task_sequence <= compileSequence || !isSha256(binding.event_sha256)
+                    || eventHashCounts.get(binding.event_sha256) !== 1
+                    || details.restart_artifact_sha256 !== restartHash
+                    || normalizePath(path.resolve(options.repoRoot, String(details.restart_artifact_path || '')))
+                        !== normalizePath(path.resolve(restartPath))
+                    || ['status', 'detection_source', 'restart_reason', 'preflight_sha256',
+                        'compile_evidence_sha256', 'affected_files_count', 'detected_changed_files_count',
+                        'invalidated_review_types'].some(key => JSON.stringify(details[key]) !== JSON.stringify(restart[key]))) continue;
+                for (const lane of options.requiredReviewTypes) {
+                    if (!Array.isArray(restart.invalidated_review_types) || !restart.invalidated_review_types.includes(lane)) continue;
+                    const receiptPath = path.join(options.reviewsRoot, `${options.taskId}-${lane}-receipt.json`);
+                    const receipt = isSafeCanonicalArtifactPath(receiptPath, options.reviewsRoot) ? safeReadJson(receiptPath) : null;
+                    const provenance = isPlainRecord(receipt?.reviewer_provenance) ? receipt.reviewer_provenance : {};
+                    if (typeof provenance.task_sequence === 'number' && provenance.task_sequence > binding.task_sequence) {
+                        restartedLanes.set(lane, { sequence: binding.task_sequence, sha256: binding.event_sha256 });
+                    }
+                }
+            }
+        }
+    }
+    return options.transports.map((entry) => {
+        countNextStepWork('visit:task-audit-summary-review-findings:event:226');
+        const restart = restartedLanes.get(entry.review_type);
+        const superseded = hasBoundCompile && eventHashCounts.get(compileSha256 || '') === 1
+            && entry.task_id === options.taskId && typeof entry.task_sequence === 'number'
+            && entry.task_sequence < (restart?.sequence ?? compileSequence)
+            && isSha256(entry.event_sha256 || null) && eventHashCounts.get(entry.event_sha256 || '') === 1
+            && attestation?.required_review_types.includes(entry.review_type)
+            && options.requiredReviewTypes.includes(entry.review_type);
+        return {
+            ...entry,
+            audit_scope: superseded ? 'SUPERSEDED_CYCLE' : 'CURRENT',
+            superseded_by_compile_event_sha256: superseded ? compileSha256 : null,
+            superseded_by_restart_event_sha256: superseded && restart ? restart.sha256 : null
+        };
+    });
+}
+
 export interface ReviewFindingsAuditSummary {
     status: 'CLEAR' | 'BLOCKED' | 'INCOMPLETE';
     lanes: ReviewFindingsAuditLane[];
@@ -122,6 +256,7 @@ export interface ReviewFindingsAuditSummary {
     validation_failures: ReviewFindingsValidationFailureAudit[];
     remediation_cycles: ReviewFindingsRemediationCycleAudit[];
     correction_transports?: ReviewOutputCorrectionTransportAudit[];
+    superseded_invalid_transport_count?: number;
     fresh_review_count: number;
     reused_review_count: number;
     review_follow_up_task_closure_policy?: {
@@ -316,11 +451,12 @@ function buildCurrentFindingsLane(options: {
             validationArtifactPath: validation.reference.artifact_path,
             validationArtifactSha256: validation.artifact_sha256,
             policyResolution,
+            authenticatedPreflight: options.currentPreflight || undefined,
             expectedReceiptPath: reused ? stringValue(receipt.reused_from_receipt_path) : null,
             expectedReceiptSha256: reused ? stringValue(receipt.reused_from_receipt_sha256) : null,
             preferSnapshot: reused,
             taskQueueRows: options.taskQueueEntries
-                ? [...options.taskQueueEntries.values()]
+                ? countNextStepArrayCopy('visit:task-audit-summary-review-findings:copy:457', [...options.taskQueueEntries.values()])
                 : undefined
         })
         : null;
@@ -379,6 +515,7 @@ function buildCurrentFindingsLane(options: {
 
 function collectValidationFailures(events: readonly ReviewReuseTelemetryEventLike[]): ReviewFindingsValidationFailureAudit[] {
     return events.flatMap((event) => {
+        countNextStepWork('visit:task-audit-summary-review-findings:event:515');
         if (String(event.event_type || '').trim().toUpperCase() !== 'REVIEWER_LAUNCH_FAILED') {
             return [];
         }
@@ -399,6 +536,7 @@ function collectValidationFailures(events: readonly ReviewReuseTelemetryEventLik
 
 function collectRemediationCycles(events: readonly ReviewReuseTelemetryEventLike[]): ReviewFindingsRemediationCycleAudit[] {
     return events.flatMap((event) => {
+        countNextStepWork('visit:task-audit-summary-review-findings:event:535');
         if (String(event.event_type || '').trim().toUpperCase() !== 'REVIEW_CYCLE_RESTARTED') {
             return [];
         }
@@ -427,6 +565,7 @@ interface IndexedCorrectionEvent {
     eventIndex: number;
     timestampUtc: string | null;
     details: Record<string, unknown>;
+    nativeInvocationBindingValid?: boolean;
 }
 
 type CorrectionTransportSelection = Exclude<
@@ -520,6 +659,7 @@ function filterCorrectionEvents(
 ): IndexedCorrectionEvent[] {
     const matches: IndexedCorrectionEvent[] = [];
     for (const event of events) {
+        countNextStepWork('visit:findings_event');
         workMetrics.evidence_candidates_examined += 1;
         if (predicate(event)) {
             matches.push(event);
@@ -534,6 +674,7 @@ function findCorrectionEvent(
     predicate: (event: IndexedCorrectionEvent) => boolean
 ): IndexedCorrectionEvent | undefined {
     for (const event of events) {
+        countNextStepWork('visit:findings_event');
         workMetrics.evidence_candidates_examined += 1;
         if (predicate(event)) {
             return event;
@@ -548,12 +689,72 @@ function hasCorrectionSelection(
     predicate: (event: IndexedCorrectionEvent) => boolean
 ): boolean {
     for (const event of events) {
+        countNextStepWork('visit:findings_event');
         workMetrics.selection_candidates_examined += 1;
         if (predicate(event)) {
             return true;
         }
     }
     return false;
+}
+
+function isNativeCorrectionLaunchBound(
+    launch: IndexedCorrectionEvent,
+    details: Record<string, unknown>,
+    selected: Record<string, unknown>
+): boolean {
+    const input = launch.details;
+    return input.task_id === selected.task_id && input.review_type === selected.review_type
+        && input.reviewer_execution_mode === 'delegated_subagent'
+        && input.invocation_role === 'review_output_correction'
+        && input.reviewer_identity === details.correction_producer_identity
+        && input.provider_invocation_id === details.provider_invocation_id
+        && input.reviewer_launch_attempt_id === details.provider_invocation_id
+        && input.launch_input_mode === 'review_output_correction_artifact'
+        && input.launch_input_sha256 === selected.correction_package_sha256
+        && input.correction_artifact_sha256 === selected.correction_package_sha256
+        && input.original_reviewer_invocation_event_sha256 === selected.reviewer_invocation_event_sha256
+        && isSha256(stringValue(input.reviewer_launch_artifact_sha256))
+        && input.correction_launch_artifact_sha256 === input.reviewer_launch_artifact_sha256
+        && input.reviewer_launch_attestation_source === details.attestation_source
+        && isProviderOwnedReviewOutputCorrectionSessionAttestationSource(stringValue(details.attestation_source) || '');
+}
+
+function bindNativeCorrectionInvocation(options: {
+    event: IndexedCorrectionEvent;
+    eventSha256: string | null;
+    selection: IndexedCorrectionTransportEvent | undefined;
+    reviewerInvocations: ReadonlyMap<string, readonly IndexedCorrectionEvent[]>;
+}): Record<string, unknown> | null {
+    const { event, eventSha256, selection, reviewerInvocations } = options;
+    const details = event.details, selected = selection?.details;
+    const launchHash = stringValue(details.provider_invocation_event_sha256);
+    const launches = launchHash ? reviewerInvocations.get(launchHash) || [] : [];
+    const launch = launches.length === 1 ? launches[0] : null;
+    if (!selection || !selected || !launch || !isSha256(eventSha256)
+        || selection.transport !== 'correction_only_invocation'
+        || launch.eventIndex <= selection.eventIndex || launch.eventIndex >= event.eventIndex
+        || details.task_id !== selected.task_id || details.review_type !== selected.review_type
+        || details.original_reviewer_identity !== selected.reviewer_identity
+        || details.reviewer_identity !== details.correction_producer_identity
+        || details.reviewer_attempt_id !== selected.reviewer_attempt_id
+        || details.correction_attempt !== selected.correction_attempt
+        || details.launch_input_mode !== 'review_output_correction_artifact_path'
+        || details.launch_input_sha256 !== selected.correction_package_sha256
+        || details.correction_package_sha256 !== selected.correction_package_sha256
+        || details.correction_artifact_sha256 !== selected.correction_artifact_sha256
+        || details.availability_evidence_type !== 'provider_native_response_receipt'
+        || details.availability_attestation_source !== details.attestation_source
+        || !isSha256(stringValue(details.availability_provider_response_sha256))
+        || !isNativeCorrectionLaunchBound(launch, details, selected)) return null;
+    const derived = {
+        reviewer_invocation_event_sha256: selected.reviewer_invocation_event_sha256,
+        corrected_output_sha256: details.availability_provider_response_sha256,
+        provider_response_event_sha256: eventSha256
+    };
+    if (Object.entries(derived).some(([key, value]) =>
+        (countNextStepWork('visit:task-audit-summary-review-findings:event:751'), Object.prototype.hasOwnProperty.call(details, key) && details[key] !== value))) return null;
+    return { ...details, ...derived };
 }
 
 function collectCorrectionTransportEvents(
@@ -575,6 +776,7 @@ function collectCorrectionTransportEvents(
     const latestSelectionIndexByReviewType = new Map<string, number>();
 
     for (const [eventIndex, event] of events.entries()) {
+        countNextStepWork('visit:findings_event');
         options.workMetrics.timeline_events_indexed += 1;
         const eventType = String(event.event_type || '').trim().toUpperCase();
         const details = isPlainRecord(event.details) ? event.details : {};
@@ -617,9 +819,18 @@ function collectCorrectionTransportEvents(
                 options.workMetrics.evidence_events_windowed += 1;
             }
         } else if (eventType === 'REVIEW_OUTPUT_CORRECTION_INVOCATION_ATTESTED') {
-            correctionInvocationAttestations.push(indexedEvent);
+            const nativeDetails = details.state === eventType
+                ? bindNativeCorrectionInvocation({ event: indexedEvent,
+                    eventSha256: reviewerInvocationEventSha256,
+                    selection: activeSelectionIndex === undefined ? undefined : selectionEventsByIndex.get(activeSelectionIndex),
+                    reviewerInvocations: reviewerInvocationsBySha256 })
+                : null;
+            const attestationEvent = details.state === eventType
+                ? { ...indexedEvent, details: nativeDetails || details, nativeInvocationBindingValid: nativeDetails !== null }
+                : indexedEvent;
+            correctionInvocationAttestations.push(attestationEvent);
             if (activeEvidenceWindow) {
-                activeEvidenceWindow.invocationAttestations.push(indexedEvent);
+                activeEvidenceWindow.invocationAttestations.push(attestationEvent);
                 options.workMetrics.evidence_events_windowed += 1;
             }
         } else if (eventType === 'REVIEW_OUTPUT_CORRECTION_REQUIRED') {
@@ -705,12 +916,15 @@ function hasTrustedOriginalReviewerInvocation(options: {
         ?? details.reviewer_launch_tool
         ?? details.launch_tool
     );
+    const originalAttemptId = Object.prototype.hasOwnProperty.call(details, 'reviewer_launch_attempt_id')
+        ? stringValue(details.reviewer_launch_attempt_id)
+        : stringValue(details.provider_invocation_id);
     return candidate.eventIndex < options.eventIndex
         && stringValue(details.task_id) === options.taskId
         && stringValue(details.review_type) === options.reviewType
         && stringValue(details.reviewer_execution_mode) === 'delegated_subagent'
         && stringValue(details.reviewer_identity) === options.reviewerIdentity
-        && stringValue(details.reviewer_launch_attempt_id) === options.reviewerAttemptId
+        && originalAttemptId === options.reviewerAttemptId
         && originalProviderId === options.providerId
         && stringValue(details.provider_invocation_id) === options.providerInvocationId
         && isSha256(stringValue(details.reviewer_launch_artifact_sha256))
@@ -741,7 +955,7 @@ function readCachedCorrectionArtifactSha256(
     const cached = cache.entries.get(artifactPath) || {};
     if (cached.fileSha256 === undefined) {
         cache.workMetrics.artifact_hash_reads += 1;
-        cached.fileSha256 = fileSha256(artifactPath);
+        cached.fileSha256 = readReviewArtifactFileSha256(artifactPath);
         cache.entries.set(artifactPath, cached);
     } else {
         cache.workMetrics.artifact_hash_cache_hits += 1;
@@ -853,18 +1067,20 @@ function validateTerminalCorrectionRejectionArtifact(options: {
 
 function correctionArtifactDerivesFromPredecessorPackage(options: {
     artifact: ReviewOutputCorrectionArtifact;
+    correctionArtifactPath: string;
     predecessorPackageSha256: string | null;
 }): boolean {
     const artifact = options.artifact;
     const binding = artifact.transport_binding;
     if (
         !binding
-        || !artifact.binding.findings_semantic_fingerprint
+        || (!artifact.binding.findings_semantic_fingerprint
+            && !['live_reviewer_continuation', 'api_conversation_continuation'].includes(artifact.recovery.selected_transport))
         || !isSha256(options.predecessorPackageSha256)
     ) {
         return false;
     }
-    const initialRecovery = resolveReviewOutputCorrectionTransport({
+    const recoveryOptions = {
         diagnostics: artifact.diagnostics,
         capabilities: {
             gate_normalization: false,
@@ -872,44 +1088,57 @@ function correctionArtifactDerivesFromPredecessorPackage(options: {
         },
         correctionAttempt: artifact.recovery.correction_attempt,
         maxCorrectionAttempts: artifact.recovery.max_correction_attempts,
-        sessionAvailability: 'pending'
-    });
+        findingsSemanticFingerprint: artifact.binding.findings_semantic_fingerprint,
+        sessionAvailability: 'pending' as const
+    };
     const {
         artifact_sha256: _artifactSha256,
         producer_response_attestation: _producerResponseAttestation,
         ...artifactWithoutDerivedFields
     } = artifact;
-    const predecessorWithoutHash: Omit<ReviewOutputCorrectionArtifact, 'artifact_sha256'> = {
-        ...artifactWithoutDerivedFields,
-        state: initialRecovery.transport === 'full_reviewer_relaunch'
-            ? 'FULL_REVIEW_REQUIRED'
-            : 'REVIEW_OUTPUT_CORRECTION_REQUIRED',
-        updated_at_utc: artifact.created_at_utc,
-        transport_binding: {
-            ...binding,
-            session_availability: 'pending',
-            availability_attestation: null
-        },
-        recovery: {
-            correction_attempt: artifact.recovery.correction_attempt,
-            max_correction_attempts: artifact.recovery.max_correction_attempts,
-            selected_transport: initialRecovery.transport,
-            available_transports: initialRecovery.available,
-            reason: initialRecovery.reason,
-            handoff: buildReviewOutputCorrectionHandoff({
-                transport: initialRecovery.transport,
-                reviewerIdentity: artifact.binding.reviewer_identity
-            })
-        }
-    };
-    const predecessor = {
-        ...predecessorWithoutHash,
-        artifact_sha256: sha256RedactedJsonPayload(predecessorWithoutHash)
-    };
-    const predecessorFileSha256 = createHash('sha256')
-        .update(`${JSON.stringify(predecessor, null, 2)}\n`)
-        .digest('hex');
-    return predecessorFileSha256 === options.predecessorPackageSha256;
+    // Packages persisted before provider-agnostic correction recorded the capability-gated choice and its
+    // instruction text. Either derivation must still reproduce the exact predecessor bytes.
+    const derivations = [
+        { initialRecovery: resolveReviewOutputCorrectionTransport(recoveryOptions), legacyInstructions: false },
+        { initialRecovery: resolveLegacyReviewOutputCorrectionTransport(recoveryOptions), legacyInstructions: true }
+    ].flatMap((derivation) => [options.correctionArtifactPath, null]
+        .map((correctionArtifactPath) => ({ ...derivation, correctionArtifactPath })));
+    return derivations.some(({ initialRecovery, legacyInstructions, correctionArtifactPath }) => {
+        const predecessorWithoutHash: Omit<ReviewOutputCorrectionArtifact, 'artifact_sha256'> = {
+            ...artifactWithoutDerivedFields,
+            state: initialRecovery.transport === 'full_reviewer_relaunch'
+                ? 'FULL_REVIEW_REQUIRED'
+                : 'REVIEW_OUTPUT_CORRECTION_REQUIRED',
+            updated_at_utc: artifact.created_at_utc,
+            transport_binding: {
+                ...binding,
+                session_availability: 'pending',
+                availability_attestation: null
+            },
+            recovery: {
+                correction_attempt: artifact.recovery.correction_attempt,
+                max_correction_attempts: artifact.recovery.max_correction_attempts,
+                selected_transport: initialRecovery.transport,
+                available_transports: initialRecovery.available,
+                reason: initialRecovery.reason,
+                handoff: buildReviewOutputCorrectionHandoff({
+                    transport: initialRecovery.transport,
+                    reviewerIdentity: artifact.binding.reviewer_identity,
+                    correctionArtifactPath,
+                    correctionAttempt: artifact.recovery.correction_attempt,
+                    legacyInstructions
+                })
+            }
+        };
+        const predecessor = {
+            ...predecessorWithoutHash,
+            artifact_sha256: sha256RedactedJsonPayload(predecessorWithoutHash)
+        };
+        const predecessorFileSha256 = createHash('sha256')
+            .update(`${JSON.stringify(predecessor, null, 2)}\n`)
+            .digest('hex');
+        return predecessorFileSha256 === options.predecessorPackageSha256;
+    });
 }
 
 function selectionArtifactSnapshotMatches(options: {
@@ -980,6 +1209,7 @@ interface CorrectionArtifactChainValidationOptions {
     correctionPackageSha256: string | null;
     details: Record<string, unknown>;
     artifactCache: CorrectionArtifactCache;
+    nativeSelection?: boolean;
 }
 
 interface CorrectionArtifactChainValidationResult {
@@ -1035,8 +1265,12 @@ function validateHistoricalCorrectionArtifactChain(
         `${options.taskId}-${options.reviewType}-output-correction-attempt-${options.correctionAttempt}`
             + `-${options.correctionPackageSha256}.json`
     );
-    const snapshotPath = stringValue(options.details.correction_artifact_snapshot_path);
-    const snapshotSha256 = stringValue(options.details.correction_artifact_snapshot_sha256);
+    const snapshotPath = options.nativeSelection
+        && !Object.prototype.hasOwnProperty.call(options.details, 'correction_artifact_snapshot_path')
+        ? expectedSnapshotPath : stringValue(options.details.correction_artifact_snapshot_path);
+    const snapshotSha256 = options.nativeSelection
+        && !Object.prototype.hasOwnProperty.call(options.details, 'correction_artifact_snapshot_sha256')
+        ? options.correctionPackageSha256 : stringValue(options.details.correction_artifact_snapshot_sha256);
     const resolvedSnapshotPath = snapshotPath ? path.resolve(options.repoRoot, snapshotPath) : null;
     if (
         !resolvedSnapshotPath
@@ -1085,6 +1319,7 @@ function validateHistoricalCorrectionArtifactChain(
         options.transport !== 'full_reviewer_relaunch'
         && !correctionArtifactDerivesFromPredecessorPackage({
             artifact: snapshot,
+            correctionArtifactPath: expectedArtifactPath,
             predecessorPackageSha256: stringValue(
                 options.details.previous_correction_package_sha256
             )
@@ -1101,7 +1336,11 @@ function validateHistoricalCorrectionArtifactChain(
 function validateHistoricalCorrectionTransport(
     options: HistoricalCorrectionTransportValidationOptions
 ): string[] {
-    const artifactValidation = validateHistoricalCorrectionArtifactChain(options);
+    const artifactValidation = validateHistoricalCorrectionArtifactChain({
+        ...options,
+        nativeSelection: options.invocationAttestations.length === 1
+            && options.invocationAttestations[0].nativeInvocationBindingValid === true
+    });
     const violations = artifactValidation.violations;
     const snapshot = artifactValidation.artifact;
     const eventArtifactPath = artifactValidation.eventArtifactPath;
@@ -1168,8 +1407,8 @@ function validateHistoricalCorrectionTransport(
         && stringValue(invocation.reviewer_invocation_event_sha256)
             === stringValue(options.details.reviewer_invocation_event_sha256)
         && !!stringValue(invocation.correction_producer_identity)
-        && stringValue(invocation.provider_invocation_id)
-            === stringValue(options.details.provider_invocation_id)
+        && (invocationAttestation.nativeInvocationBindingValid === true
+            || stringValue(invocation.provider_invocation_id) === stringValue(options.details.provider_invocation_id))
         && isProviderOwnedReviewOutputCorrectionSessionAttestationSource(
             stringValue(invocation.attestation_source) || ''
         )
@@ -1185,7 +1424,7 @@ function validateHistoricalCorrectionTransport(
         && typeof invocation.correction_attempt === 'number'
         && invocation.correction_attempt === options.correctionAttempt
     );
-    if (!invocationMatches) {
+    if (invocationAttestation.nativeInvocationBindingValid === false || !invocationMatches) {
         violations.push('Historical correction transport is not bound to its provider invocation attestation.');
         return violations;
     }
@@ -1225,7 +1464,10 @@ function validateHistoricalCorrectionTransport(
         && stringValue(accepted.correction_artifact_sha256) === snapshot.artifact_sha256
         && stringValue(accepted.correction_package_sha256) === options.correctionPackageSha256
         && isSha256(stringValue(accepted.original_output_sha256))
-        && isSha256(stringValue(accepted.findings_semantic_fingerprint))
+        && (isSha256(stringValue(accepted.findings_semantic_fingerprint))
+            || (snapshot.binding.findings_semantic_fingerprint === null
+                && accepted.findings_semantic_fingerprint === null
+                && ['live_reviewer_continuation', 'api_conversation_continuation'].includes(options.transport)))
         && stringValue(accepted.provider_id) === stringValue(options.details.provider_id)
         && stringValue(accepted.provider_capabilities_sha256)
             === stringValue(options.details.provider_capabilities_sha256)
@@ -1285,6 +1527,7 @@ function validateCurrentCorrectionArtifactChain(
         options.transport !== 'full_reviewer_relaunch'
         && !correctionArtifactDerivesFromPredecessorPackage({
             artifact: persisted,
+            correctionArtifactPath: expectedArtifactPath,
             predecessorPackageSha256: stringValue(
                 options.details.previous_correction_package_sha256
             )
@@ -1357,6 +1600,12 @@ function validatePersistedCorrectionTransport(
         persisted.state === 'CORRECTION_ACCEPTED'
         && options.transport !== 'full_reviewer_relaunch'
     ) {
+        if (!isSha256(stringValue(persisted.binding.findings_semantic_fingerprint))
+            && !(persisted.binding.findings_semantic_fingerprint === null
+                && ['live_reviewer_continuation', 'api_conversation_continuation'].includes(options.transport))) {
+            violations.push('Correction acceptance has no authenticated findings fingerprint.');
+            return violations;
+        }
         const responseAttestation = options.transport === 'correction_only_invocation'
             ? persisted.producer_response_attestation
             : attestation;
@@ -1396,8 +1645,9 @@ function validatePersistedCorrectionTransport(
             ? filterCorrectionEvents(
                 options.invocationAttestations,
                 options.artifactCache.workMetrics,
-                ({ details: invocation }) => (
-                    stringValue(invocation.task_id) === options.taskId
+                ({ details: invocation, nativeInvocationBindingValid }) => (
+                    nativeInvocationBindingValid !== false
+                    && stringValue(invocation.task_id) === options.taskId
                     && stringValue(invocation.review_type) === options.reviewType
                     && stringValue(invocation.original_reviewer_identity)
                         === persisted.binding.reviewer_identity
@@ -1542,6 +1792,7 @@ function collectCorrectionTransports(
         transport,
         details
     } of transportEvents) {
+        countNextStepWork('visit:task-audit-summary-review-findings:event:1765');
         const correctionPackageSha256 = stringValue(details.correction_package_sha256);
         const previousPackageSha256 = stringValue(details.previous_correction_package_sha256);
         const providerCapabilitiesSha256 = stringValue(details.provider_capabilities_sha256);
@@ -1860,6 +2111,7 @@ function collectCorrectionTransports(
             }
         }
         results.push({
+            ...correctionAuditEventBinding(events[selectedEventIndex]),
             timestamp_utc: timestampUtc,
             event_type: eventType,
             review_type: reviewType,
@@ -1878,6 +2130,7 @@ function collectCorrectionTransports(
         const evidenceValid = consumedInvocationAttestationIndexes.has(invocationAttestation.eventIndex)
             && stringValue(details.task_id) === options.taskId;
         results.push({
+            ...correctionAuditEventBinding(events[invocationAttestation.eventIndex]),
             timestamp_utc: invocationAttestation.timestampUtc,
             event_type: 'REVIEW_OUTPUT_CORRECTION_INVOCATION_ATTESTED',
             review_type: stringValue(details.review_type) || 'unknown',
@@ -1903,6 +2156,7 @@ function collectCorrectionTransports(
         const evidenceValid = consumedAcceptedResponseIndexes.has(acceptedResponse.eventIndex)
             && stringValue(details.task_id) === options.taskId;
         results.push({
+            ...correctionAuditEventBinding(events[acceptedResponse.eventIndex]),
             timestamp_utc: acceptedResponse.timestampUtc,
             event_type: 'REVIEW_OUTPUT_CORRECTION_ACCEPTED',
             review_type: stringValue(details.review_type) || 'unknown',
@@ -1936,6 +2190,10 @@ export function buildReviewFindingsAuditSummary(options: {
     currentPreflight: Record<string, unknown> | null;
     timelineEvents: readonly ReviewReuseTelemetryEventLike[];
     reviewAttemptSummary: ReviewAttemptSummary | null;
+    currentCycle?: TaskCycleBindingSnapshot | null;
+    reviewIntegrityAttestation?: FinalCloseoutReviewIntegrityAttestation | null;
+    timelineIntegrityStatus?: string;
+    currentPreflightSha256?: string | null;
     taskQueueEntries?: ReadonlyMap<string, TaskQueueEntry>;
     _testHooks?: {
         onCorrectionTransportWorkMetrics?: (
@@ -1953,12 +2211,16 @@ export function buildReviewFindingsAuditSummary(options: {
         options.requiredReviews,
         options.currentPreflight
     );
-    const correctionTransports = collectCorrectionTransports(options.timelineEvents, {
+    const correctionTransports = scopeCorrectionTransports({
         ...options,
-        authorizedReviewTypes: new Set(
-            options.authorizedCorrectionReviewTypes || requiredReviewTypes
-        ),
-        onWorkMetrics: options._testHooks?.onCorrectionTransportWorkMetrics
+        requiredReviewTypes,
+        transports: collectCorrectionTransports(options.timelineEvents, {
+            ...options,
+            authorizedReviewTypes: new Set(
+                options.authorizedCorrectionReviewTypes || requiredReviewTypes
+            ),
+            onWorkMetrics: options._testHooks?.onCorrectionTransportWorkMetrics
+        })
     });
     const lanes = requiredReviewTypes
         .map((reviewType) => buildCurrentFindingsLane({ ...options, reviewType }))
@@ -1984,9 +2246,14 @@ export function buildReviewFindingsAuditSummary(options: {
         + lane.remaining_blocker_ids.length
         + (lane.validation_violations.length > 0 ? 1 : 0)
         + (lane.remaining_blocker_ids.length === 0 && lane.disposition_violations.length > 0 ? 1 : 0)
-    ), 0) + correctionTransports.filter((entry) => !entry.evidence_valid).length;
+    ), 0) + correctionTransports.filter((entry) => (countNextStepWork('visit:task-audit-summary-review-findings:event:2225'), (
+        !entry.evidence_valid && entry.audit_scope !== 'SUPERSEDED_CYCLE'
+    ))).length;
+    const supersededInvalidTransportCount = correctionTransports.filter((entry) => (countNextStepWork('visit:task-audit-summary-review-findings:event:2228'), (
+        !entry.evidence_valid && entry.audit_scope === 'SUPERSEDED_CYCLE'
+    ))).length;
     const reusedReviewCount = Object.values(options.reviewAttemptSummary?.fresh_reused_by_review_type || {})
-        .reduce((count, entry) => count + entry.reused, 0);
+        .reduce((count, entry) => (countNextStepWork('visit:task-audit-summary-review-findings:event:2231'), count + entry.reused), 0);
     const freshReviewCount = options.reviewAttemptSummary?.total_attempts || 0;
     const hasIncompleteLane = lanes.some((lane) => (
         lane.validation_status === 'MISSING_OR_INVALID'
@@ -2047,6 +2314,7 @@ export function buildReviewFindingsAuditSummary(options: {
         validation_failures: validationFailures,
         remediation_cycles: remediationCycles,
         correction_transports: correctionTransports,
+        superseded_invalid_transport_count: supersededInvalidTransportCount,
         fresh_review_count: freshReviewCount,
         reused_review_count: reusedReviewCount,
         review_follow_up_task_closure_policy: closurePolicySummary,
@@ -2056,5 +2324,7 @@ export function buildReviewFindingsAuditSummary(options: {
             `fix_now=${dispositionCounts.fix_now}; follow_up=${dispositionCounts.create_follow_up}; ignored=${dispositionCounts.ignore}; ` +
             `remaining_blockers=${remainingBlockerCount}; validation_failures=${validationFailures.length}; ` +
             `remediation_cycles=${remediationCycles.length}; fresh_reviews=${freshReviewCount}; reused_reviews=${reusedReviewCount}`
+            + (supersededInvalidTransportCount > 0
+                ? `; superseded_invalid_transports=${supersededInvalidTransportCount}` : '')
     };
 }

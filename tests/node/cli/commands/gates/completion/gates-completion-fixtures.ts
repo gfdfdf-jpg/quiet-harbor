@@ -57,10 +57,10 @@ import {
     writeReceiptBackedReviewArtifact as writeCanonicalReceiptBackedReviewArtifact
 } from '../../gate-test-helpers';
 import { createManagedTestTempDirectory } from '../../gate-test-temp-manager';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
 
 const GIT_INIT_RETRY_DELAYS_MS = [0, 25, 100];
 const RETRYABLE_GIT_INIT_PATTERNS = /\b(?:EACCES|EBUSY|ENOTEMPTY|EPERM|Permission denied)\b/i;
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
 const TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH =
     'tests/node/gates/review-context/review-context-trust-boundary-fixture.test.ts';
 
@@ -208,6 +208,7 @@ function createTempRepo(): string {
     fs.mkdirSync(path.join(root, 'garda-agent-orchestrator', 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.mkdirSync(path.join(root, 'garda-agent-orchestrator', 'runtime'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'app.ts'), 'const a = 1;\nconst b = 2;\nconsole.log(a + b);\n', 'utf8');
+    writeTestCompileFixture(root);
     seedRuleFiles(root);
     seedProjectMemoryOffWorkflowConfig(root);
     writeBalancedProfilesConfig(root);
@@ -741,6 +742,14 @@ function synchronizePreflightWithMaterializedScope(repoRoot: string, preflightPa
         return;
     }
     prepareCanonicalReviewDiffFixture(repoRoot, preflightPath);
+    // A preflight the real classify gate wrote is bound by its PREFLIGHT_CLASSIFIED hash: rewriting it here
+    // would make the navigator treat it as a replaced preflight.
+    const taskId = path.basename(preflightPath).replace(/-preflight\.json$/u, '');
+    const currentSha256 = createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex');
+    if (readTaskTimelineEvents(repoRoot, taskId).some((event) => event.event_type === 'PREFLIGHT_CLASSIFIED'
+        && (event.details as Record<string, unknown> | undefined)?.output_sha256 === currentSha256)) {
+        return;
+    }
     const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
     const changedFiles = Array.isArray(preflight.changed_files)
         ? preflight.changed_files.map((entry) => String(entry || '').trim()).filter(Boolean)
@@ -1224,9 +1233,10 @@ function loadPostPreflightRulePack(
     preflightPath: string,
     ensurePreflightClassified = true,
     artifactPath = '',
-    taskModePath = ''
+    taskModePath = '',
+    options: { synchronizeScope?: boolean } = {}
 ) {
-    synchronizePreflightWithMaterializedScope(repoRoot, preflightPath);
+    if (options.synchronizeScope !== false) synchronizePreflightWithMaterializedScope(repoRoot, preflightPath);
     if (ensurePreflightClassified) {
         appendPreflightClassifiedEvent(repoRoot, taskId, preflightPath);
     }

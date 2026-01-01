@@ -1,3 +1,6 @@
+import { recordedOutOfScopeNotice } from '../full-suite/recorded-out-of-scope-failures';
+import { recordedOutOfScopeFollowUpViolations } from '../full-suite/recorded-out-of-scope-follow-ups';
+import { resolveRestartTaskIntentFromPreflightPath } from '../review-context/review-context-task-criteria-binding';
 import * as path from 'node:path';
 import {
     computeProtectedSnapshotDigest,
@@ -27,6 +30,7 @@ import {
     getShellSmokeEvidence,
     getShellSmokeEvidenceViolations
 } from '../diagnostics';
+import { readStartupEvidenceRecovery } from '../diagnostics/startup-evidence-recovery';
 import { getRulePackEvidence, getRulePackEvidenceViolations } from '../rule-pack';
 import {
     resolveRuntimeReviewerIdentity,
@@ -53,8 +57,8 @@ import {
     buildCoherentCycleRestartCommand,
     buildReviewCycleRestartCommand
 } from './completion-reporting';
+import { loadTaskFullSuiteConfig, MISSING_TASK_TEST_SELECTION, STALE_TASK_TEST_SELECTION } from '../full-suite/task-full-suite-config';
 import {
-    loadFullSuiteValidationConfig,
     isFullSuiteNotRequiredForDocsOnlyScope,
     isFullSuiteNotRequiredForZeroDiffNoReviewableScope
 } from '../full-suite';
@@ -202,8 +206,9 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         frozenReviewDependencyGraph,
         frozenGraphContractRequired
     );
+    const taskFullSuite = loadTaskFullSuiteConfig(repoRoot, resolvedTaskId);
     const fullSuiteValidationConfig = bindFullSuiteValidationBarrier(
-        loadFullSuiteValidationConfig(repoRoot),
+        taskFullSuite.config,
         reviewDependencyGraph
     );
     const noOpEvidence = getNoOpEvidence(repoRoot, resolvedTaskId, options.noOpArtifactPath || '', preflightPath);
@@ -219,6 +224,10 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
 
     const fullSuiteNotRequiredForDocsOnly = isFullSuiteNotRequiredForDocsOnlyScope(preflight);
     const fullSuiteNotRequiredForZeroDiffNoReviewableScope = isFullSuiteNotRequiredForZeroDiffNoReviewableScope(preflight);
+    const compileGateRequired = !(
+        fullSuiteNotRequiredForZeroDiffNoReviewableScope
+        && noOpEvidence.evidence_status === 'PASS'
+    );
     const fullSuiteValidationRequired = fullSuiteValidationConfig.enabled
         && !fullSuiteNotRequiredForDocsOnly
         && !fullSuiteNotRequiredForZeroDiffNoReviewableScope;
@@ -232,7 +241,9 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     const preflightProtectedSnapshotDigest = String(preflightTriggers.protected_control_plane_snapshot_sha256 || '').trim().toLowerCase();
     const hasProtectedSnapshotDigest = /^[a-f0-9]{64}$/.test(preflightProtectedSnapshotDigest);
     const orchestratorWork = !!taskModeEvidence.orchestrator_work;
-    const compileEvidence = readJsonArtifact(compileEvidencePath, 'Compile gate', errors);
+    const compileEvidence = compileGateRequired
+        ? readJsonArtifact(compileEvidencePath, 'Compile gate', errors)
+        : null;
     const hasCompileGeneratedProtectedArtifactEvidence = !!toPlainRecord(
         compileEvidence?.compile_generated_protected_artifacts
     );
@@ -363,12 +374,25 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     const compileCommandsPath = readOptionalArtifactStringField(compileEvidence, 'commands_path');
     const compileOutputFiltersPath = readOptionalArtifactStringField(compileEvidence, 'output_filters_path');
 
-    ensurePassedArtifactStatus(compileEvidence, 'Compile gate', errors);
+    if (compileGateRequired) {
+        ensurePassedArtifactStatus(compileEvidence, 'Compile gate', errors);
+    }
     ensurePassedArtifactStatus(docImpactEvidence, 'Doc impact gate', errors);
     errors.push(...getTaskModeEvidenceViolations(taskModeEvidence));
     errors.push(...getRulePackEvidenceViolations(rulePackEvidence));
-    errors.push(...getHandshakeEvidenceViolations(handshakeEvidence));
-    errors.push(...getShellSmokeEvidenceViolations(shellSmokeEvidence));
+    const startupEvidenceViolations = [
+        ...getHandshakeEvidenceViolations(handshakeEvidence),
+        ...getShellSmokeEvidenceViolations(shellSmokeEvidence)
+    ];
+    errors.push(...startupEvidenceViolations);
+    // Lost or corrupt startup evidence binds no review: name Garda's rebuild (or the operator handoff) explicitly.
+    const startupEvidenceRecovery = startupEvidenceViolations.length > 0 && resolvedTaskId && timelinePath
+        ? readStartupEvidenceRecovery({
+            repoRoot, taskId: resolvedTaskId, taskModePath: options.taskModePath || '', timelinePath,
+            handshakeEvidence, shellSmokeEvidence
+        })
+        : null;
+    if (startupEvidenceRecovery) errors.push(startupEvidenceRecovery.guidance);
     errors.push(...dirtyWorkspaceProtectionEvidence.violations);
 
     // Post-task isolation mode enforcement complements the protected drift check above.
@@ -432,7 +456,7 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     if (!timelineEventTypes.has('SHELL_SMOKE_PREFLIGHT_RECORDED')) {
         errors.push(`Task timeline '${normalizePath(timelinePath)}' is missing SHELL_SMOKE_PREFLIGHT_RECORDED. Run shell-smoke-preflight before preflight.`);
     }
-    if (!timelineEventTypes.has('COMPILE_GATE_PASSED')) {
+    if (compileGateRequired && !timelineEventTypes.has('COMPILE_GATE_PASSED')) {
         errors.push(`Task timeline '${normalizePath(timelinePath)}' is missing COMPILE_GATE_PASSED.`);
     }
     if (reviewRecordedRequired && !timelineEventTypes.has('REVIEW_PHASE_STARTED')) {
@@ -453,7 +477,13 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
     );
     errors.push(...zeroDiffEvidence.violations);
 
-    const stageSequence = validateStageSequence(orderedEvents, codeChanged, timelinePath, reviewRecordedRequired);
+    const stageSequence = validateStageSequence(
+        orderedEvents,
+        codeChanged,
+        timelinePath,
+        reviewRecordedRequired,
+        compileGateRequired
+    );
     errors.push(...stageSequence.violations);
 
     const requiredReviews = validatedPreflight.preflight && typeof validatedPreflight.preflight.required_reviews === 'object'
@@ -583,6 +613,7 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         }))
     });
     errors.push(...deferredFollowupEvidence.violations);
+    errors.push(...recordedOutOfScopeFollowUpViolations(repoRoot, resolvedTaskId || ''));
 
     // Plan metadata from task-mode evidence (informational, never blocks)
     const planEvidence = {
@@ -607,6 +638,11 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         fullSuiteNotRequiredForDocsOnly,
         errors
     });
+    if (fullSuiteValidationRequired && taskFullSuite.selection.status !== 'current') {
+        const violation = taskFullSuite.selection.status === 'stale' ? STALE_TASK_TEST_SELECTION : MISSING_TASK_TEST_SELECTION;
+        errors.push(violation);
+        fullSuiteValidationEvidence.violations.push(violation);
+    }
 
     const projectMemoryImpactEvidence = getProjectMemoryImpactLifecycleEvidence({
         repoRoot,
@@ -623,7 +659,13 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
 
     const status = errors.length > 0 ? 'FAILED' : 'PASSED';
     const outcome = errors.length > 0 ? 'FAIL' : 'PASS';
-    const coherentCycleRestartCommand = stageSequence.violations.length > 0 && resolvedTaskId
+    // The intent next-step classifies the task with: a restart then keeps the passed reviews' criteria binding.
+    const currentTaskIntent = resolvedTaskId
+        ? resolveRestartTaskIntentFromPreflightPath(repoRoot, resolvedTaskId, preflightPath, taskModeEvidence)
+            || taskModeEvidence.task_summary
+        : taskModeEvidence.task_summary;
+    const coherentCycleRestartCommand = (stageSequence.violations.length > 0
+        || startupEvidenceRecovery?.nextGate === 'restart-coherent-cycle') && resolvedTaskId
         ? buildCoherentCycleRestartCommand(
             repoRoot,
             resolvedTaskId,
@@ -634,7 +676,8 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
             {
                 requiresOperatorConfirmation:
                     taskModeEvidence.orchestrator_work === true
-                    || taskModeEvidence.workflow_config_work === true
+                    || taskModeEvidence.workflow_config_work === true,
+                taskIntent: currentTaskIntent
             }
         )
         : null;
@@ -665,7 +708,8 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
             normalizePath(preflightPath),
             taskModeEvidence.evidence_path,
             compileCommandsPath,
-            compileOutputFiltersPath
+            compileOutputFiltersPath,
+            currentTaskIntent
         )
         : null;
 
@@ -691,6 +735,7 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         review_trust_summary: reviewTrustSummary,
         deferred_followup_evidence: deferredFollowupEvidence,
         full_suite_validation_evidence: fullSuiteValidationEvidence,
+        recorded_out_of_scope_failures_notice: recordedOutOfScopeNotice(repoRoot, resolvedTaskId || ''),
         project_memory_impact_evidence: projectMemoryImpactEvidence,
         zero_diff_evidence: zeroDiffEvidence,
         dirty_workspace_protection_evidence: dirtyWorkspaceProtectionEvidence,

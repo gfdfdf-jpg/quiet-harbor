@@ -5,6 +5,7 @@ import {
     createTempRepo,
     describe,
     fileSha256ForTest,
+    getOrchestratorRoot,
     fs,
     it as nodeIt,
     launchArtifactInputArgsForTest,
@@ -474,7 +475,7 @@ describe('cli/commands/gates review launch completion', () => {
         assert.ok(!command.includes('--reviewer-identity "'));
     });
 
-    it('complete-reviewer-launch rejects stale reviewer prompt artifacts after preparation', async () => {
+    it('complete-reviewer-launch never restores a prompt the launched reviewer may have read, even with an exact copy', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-265-stale-prompt-complete';
         const fixture = await seedPromptBoundReviewFixture({ repoRoot, taskId });
@@ -485,7 +486,13 @@ describe('cli/commands/gates review launch completion', () => {
             launchArtifactPath: fixture.launchArtifactPath
         });
 
-        fs.writeFileSync(fixture.reviewerPromptPath, 'stale reviewer prompt payload before completion\n', 'utf8');
+        const originalPrompt = fs.readFileSync(fixture.reviewerPromptPath);
+        const originalLaunch = fs.readFileSync(fixture.launchArtifactPath);
+        const damagedPrompt = 'stale reviewer prompt payload before completion\n';
+        const copyPath = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'tmp', '.reviewer-input-cache', taskId,
+            fileSha256ForTest(fixture.reviewerPromptPath));
+        assert.deepEqual(fs.readFileSync(copyPath), originalPrompt, 'prepare keeps an exact per-task copy');
+        fs.writeFileSync(fixture.reviewerPromptPath, damagedPrompt, 'utf8');
         const complete = await runCliWithCapturedOutput([
             'gate',
             'complete-reviewer-launch',
@@ -507,6 +514,10 @@ describe('cli/commands/gates review launch completion', () => {
         );
         const launchArtifact = JSON.parse(fs.readFileSync(fixture.launchArtifactPath, 'utf8')) as Record<string, unknown>;
         assert.equal(launchArtifact.attestation_state, 'prepared');
+        // No recorded result proved the prompt intact after the run: the damaged file stays, only this review repeats.
+        assert.equal(fs.readFileSync(fixture.reviewerPromptPath, 'utf8'), damagedPrompt);
+        assert.deepEqual(fs.readFileSync(copyPath), originalPrompt);
+        assert.deepEqual(fs.readFileSync(fixture.launchArtifactPath), originalLaunch);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1848,13 +1859,13 @@ describe('cli/commands/gates review launch completion', () => {
         const recordResultCommand = complete.logs.find((line) => line.startsWith('RecordReviewResultCommand: ')) || '';
         const reviewOutputPath = String(completedArtifact.review_output_path);
         assert.ok(recordResultCommand.includes('node garda-agent-orchestrator/bin/garda.js gate record-review-result'));
-        assert.ok(recordResultCommand.includes(`--task-id '${taskId}'`));
-        assert.ok(recordResultCommand.includes("--review-type 'code'"));
-        assert.ok(recordResultCommand.includes(`--preflight-path '${path.relative(repoRoot, fixture.preflightPath).replace(/\\/g, '/')}'`));
-        assert.ok(recordResultCommand.includes(`--review-context-path '${path.relative(repoRoot, fixture.reviewContextPath).replace(/\\/g, '/')}'`));
-        assert.ok(recordResultCommand.includes(`--review-output-path '${path.relative(repoRoot, reviewOutputPath).replace(/\\/g, '/')}'`));
-        assert.ok(recordResultCommand.includes("--reviewer-execution-mode 'delegated_subagent'"));
-        assert.ok(recordResultCommand.includes(`--reviewer-identity '${fixture.reviewerIdentity}'`));
+        assert.ok(recordResultCommand.includes(`--task-id "${taskId}"`));
+        assert.ok(recordResultCommand.includes('--review-type "code"'));
+        assert.ok(recordResultCommand.includes(`--preflight-path "${path.relative(repoRoot, fixture.preflightPath).replace(/\\/g, '/')}"`));
+        assert.ok(recordResultCommand.includes(`--review-context-path "${path.relative(repoRoot, fixture.reviewContextPath).replace(/\\/g, '/')}"`));
+        assert.ok(recordResultCommand.includes(`--review-output-path "${path.relative(repoRoot, reviewOutputPath).replace(/\\/g, '/')}"`));
+        assert.ok(recordResultCommand.includes('--reviewer-execution-mode "delegated_subagent"'));
+        assert.ok(recordResultCommand.includes(`--reviewer-identity "${fixture.reviewerIdentity}"`));
         const events = readTaskTimelineEvents(repoRoot, taskId);
         assert.equal(events.filter((event) => event.event_type === 'REVIEWER_INVOCATION_ATTESTED').length, 1);
 
@@ -1904,7 +1915,7 @@ describe('cli/commands/gates review launch completion', () => {
 
         assert.equal(complete.exitCode, 0, complete.errors.join('\n'));
         const recordResultCommand = complete.logs.find((line) => line.startsWith('RecordReviewResultCommand: ')) || '';
-        assert.ok(recordResultCommand.includes("--review-output-path '<ReviewOutputPath>'"), recordResultCommand);
+        assert.ok(recordResultCommand.includes('--review-output-path "<ReviewOutputPath>"'), recordResultCommand);
         assert.ok(!recordResultCommand.includes('--review-output-stdin'));
 
         fs.rmSync(repoRoot, { recursive: true, force: true });

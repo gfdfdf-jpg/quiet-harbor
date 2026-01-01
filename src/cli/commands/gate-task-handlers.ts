@@ -1,10 +1,26 @@
 import * as path from 'node:path';
+import { TaskModePolicyEvidenceError } from './gate-flows/task-mode/task-mode-flow';
+import { isRetryableCompletionFinalizationError } from '../../gates/completion/completion-finalization-retry';
+import { cleanupCompactAtTaskBoundary } from '../../core/compact/lifecycle';
 import {
     emitMandatoryCompletionGateEventAsync
 } from '../../gate-runtime/lifecycle-events';
 import * as gateHelpers from '../../gates/shared/helpers';
 import { formatCompletionGateResult, runCompletionGate } from '../../gates/completion/completion';
-import { formatNextStepText, resolveNextStepFromCliOptions } from '../../gates/next-step/next-step';
+import {
+    buildOutOfOrderCompletionRefusal,
+    formatPrematureCompletionRefusal,
+    readPrematureCompletionRefusal,
+    type PrematureCompletionRefusal
+} from '../../gates/completion/completion-premature-refusal';
+import {
+    formatOutOfOrderRefusal,
+    INTACT_CYCLE_FORWARD_GATES,
+    readNavigatorRoute,
+    routesIntactCycleElsewhere
+} from './gate-flows/support/out-of-order-gate-guard';
+import { buildCloseoutRecoveryFinalizationVerifier, captureCloseoutRecoverySnapshot, getCloseoutLinkageRecoveryProof, readCloseoutLinkageRecovery } from '../../gates/completion/completion-linkage-recovery';
+import { appendTaskEventAsync } from '../../gate-runtime/task-events';
 import { withCompletionGateFinalizationLockAsync } from '../../gates/locks/finalization-lock';
 import {
     runBindRulePackToPreflightCommand,
@@ -35,7 +51,8 @@ import {
 import {
     normalizePathValue,
     ensureDirectoryExists,
-    parseRequiredText
+    parseRequiredText,
+    tryParseBooleanText
 } from './cli-helpers';
 import type { ParsedOptionsRecord } from './shared-command-utils';
 import { runGateCliHandler } from './gate-cli-handler';
@@ -49,9 +66,11 @@ import {
 import { runTaskEventsSummaryCommand, runTaskAuditSummaryCommand } from './gate-flows/task/task-summary-flow';
 import { runTaskResetCommand } from './gate-flows/task/task-reset-flow';
 import { buildTaskResetMissingTaskIdMessage } from './task-reset-alias';
+import { buildTaskIdSyntaxRemediationMessage } from './gate-command-help';
 import { colorizeTaskAuditSummaryText } from './task-audit-human-format';
 import { colorizeTaskEventsSummaryText } from './task-events-human-format';
-import { EXIT_GATE_FAILURE } from '../exit-codes';
+import { classifyErrorExitCode, EXIT_GATE_FAILURE } from '../exit-codes';
+import { scheduleUpdateAvailabilityCheck } from '../../lifecycle/update-availability/update-availability-worker';
 
 export async function handleEnterTaskMode(gateArgv: string[]): Promise<void> {
     const defs = {
@@ -63,9 +82,11 @@ export async function handleEnterTaskMode(gateArgv: string[]): Promise<void> {
         '--start-banner': { key: 'startBanner', type: 'string' },
         '--planned-changed-file': { key: 'plannedChangedFiles', type: 'string[]' },
         '--planned-changed-files': { key: 'plannedChangedFiles', type: 'string[]' },
+        '--allow-active-task': { key: 'allowedActiveTasks', type: 'string[]' },
         '--orchestrator-work': { key: 'orchestratorWork', type: 'boolean' },
         '--workflow-config-work': { key: 'workflowConfigWork', type: 'boolean' },
         '--upgrade-existing-task-mode': { key: 'upgradeExistingTaskMode', type: 'boolean' },
+        '--adopt-changed-review-policy': { key: 'adoptChangedReviewPolicy', type: 'string' },
         '--operator-confirmed': { key: 'operatorConfirmed', type: 'string' },
         '--operator-confirmed-at-utc': { key: 'operatorConfirmedAtUtc', type: 'string' },
         '--provider': { key: 'provider', type: 'string' },
@@ -77,7 +98,21 @@ export async function handleEnterTaskMode(gateArgv: string[]): Promise<void> {
         '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
-    return runGateCliHandler(gateArgv, defs, runEnterTaskModeCommand, {
+    return runGateCliHandler(gateArgv, defs, async (options: Parameters<typeof runEnterTaskModeCommand>[0]) => {
+        let result: ReturnType<typeof runEnterTaskModeCommand>;
+        try {
+            result = runEnterTaskModeCommand(options);
+        } catch (error: unknown) {
+            if (!(error instanceof TaskModePolicyEvidenceError)) throw error;
+            return { exitCode: EXIT_GATE_FAILURE, outputLines: ['TASK_MODE_ENTRY_REFUSED', error.message] };
+        }
+        if (result.exitCode === 0) {
+            const notes = await cleanupCompactAtTaskBoundary(path.resolve(String(options.repoRoot || '.')));
+            result.outputLines.push(...notes.filter(note => note.startsWith('Compact housekeeping pending:')));
+            await scheduleUpdateAvailabilityCheck(path.resolve(String(options.repoRoot || '.')));
+        }
+        return result;
+    }, {
         onCommandError: (error, { options }) => recordTaskModeProtectedManifestFailure(options, error)
     });
 }
@@ -138,11 +173,17 @@ export async function handleRestartCoherentCycle(gateArgv: string[]): Promise<vo
         '--output-filters-path': { key: 'outputFiltersPath', type: 'string' },
         '--fail-tail-lines': { key: 'failTailLines', type: 'string' },
         '--operator-confirmed': { key: 'operatorConfirmed', type: 'string' },
+        '--allow-plan-drift': { key: 'allowPlanDrift', type: 'boolean' },
+        '--allow-plan-drift-reason': { key: 'allowPlanDriftReason', type: 'string' },
         '--operator-confirmed-at-utc': { key: 'operatorConfirmedAtUtc', type: 'string' },
+        '--review-restart-approved': { key: 'reviewRestartApproved', type: 'string' },
+        '--review-restart-approved-at-utc': { key: 'reviewRestartApprovedAtUtc', type: 'string' },
         '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
-    return runGateCliHandler(gateArgv, defs, runRestartCoherentCycleCommand);
+    return runGateCliHandler(gateArgv, defs, runRestartCoherentCycleCommand, {
+        parseConfig: { defaultPreflightForTask: true }
+    });
 }
 
 export async function handleRestartReviewCycle(gateArgv: string[]): Promise<void> {
@@ -160,13 +201,19 @@ export async function handleRestartReviewCycle(gateArgv: string[]): Promise<void
         '--impact-analysis-path': { key: 'impactAnalysisPath', type: 'string' },
         '--review-type': { key: 'reviewType', type: 'string' },
         '--review-evidence-only': { key: 'reviewEvidenceOnly', type: 'boolean' },
+        '--review-restart-approved': { key: 'reviewRestartApproved', type: 'string' },
+        '--review-restart-approved-at-utc': { key: 'reviewRestartApprovedAtUtc', type: 'string' },
+        '--allow-plan-drift': { key: 'allowPlanDrift', type: 'boolean' },
+        '--allow-plan-drift-reason': { key: 'allowPlanDriftReason', type: 'string' },
         '--commands-path': { key: 'commandsPath', type: 'string' },
         '--output-filters-path': { key: 'outputFiltersPath', type: 'string' },
         '--fail-tail-lines': { key: 'failTailLines', type: 'string' },
         '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
-    return runGateCliHandler(gateArgv, defs, runRestartReviewCycleCommand);
+    return runGateCliHandler(gateArgv, defs, runRestartReviewCycleCommand, {
+        parseConfig: { defaultPreflightForTask: true }
+    });
 }
 
 export async function handleRecordNoOp(gateArgv: string[]): Promise<void> {
@@ -344,14 +391,19 @@ export async function handleQualityChecklist(gateArgv: string[]): Promise<void> 
         '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
-    return runGateCliHandler(gateArgv, defs, runQualityChecklistCommand);
+    return runGateCliHandler(gateArgv, defs, runQualityChecklistCommand, {
+        parseConfig: { defaultPreflightForTask: true }
+    });
 }
 
 export async function handleRunIntermediateCommand(gateArgv: string[]): Promise<void> {
     const defs = {
         '--task-id': { key: 'taskId', type: 'string' },
+        '--recipe-id': { key: 'recipeId', type: 'string' },
         '--command': { key: 'command', type: 'string' },
         '--command-source': { key: 'commandSource', type: 'string' },
+        '--selected-case': { key: 'selectedCases', type: 'string[]' },
+        '--report-file': { key: 'reportFiles', type: 'string[]' },
         '--artifact-path': { key: 'artifactPath', type: 'string' },
         '--output-path': { key: 'outputPath', type: 'string' },
         '--timeout-ms': { key: 'timeoutMs', type: 'string' },
@@ -436,6 +488,7 @@ export async function handleTaskAuditSummary(gateArgv: string[]): Promise<void> 
         '--as-json': { key: 'asJson', type: 'boolean' }
     };
     return runGateCliHandler(gateArgv, defs, runTaskAuditSummaryCommand, {
+        parseConfig: { allowResetPreflight: true },
         formatOutput: (result, { options }) => (
             options.asJson !== true && !options.outputPath
                 ? colorizeTaskAuditSummaryText(result.rendered)
@@ -445,27 +498,7 @@ export async function handleTaskAuditSummary(gateArgv: string[]): Promise<void> 
     });
 }
 
-export async function handleNextStep(gateArgv: string[]): Promise<void> {
-    const defs = {
-        '--task-id': { key: 'taskId', type: 'string' },
-        '--preflight-path': { key: 'preflightPath', type: 'string' },
-        '--repo-root': { key: 'repoRoot', type: 'string' },
-        '--target-root': { key: 'repoRoot', type: 'string' },
-        '--events-root': { key: 'eventsRoot', type: 'string' },
-        '--reviews-root': { key: 'reviewsRoot', type: 'string' },
-        '--as-json': { key: 'asJson', type: 'boolean' }
-    };
-    return runGateCliHandler(gateArgv, defs, resolveNextStepFromCliOptions, {
-        parseConfig: { allowPositionals: true, maxPositionals: 1 },
-        mapOptions: ({ options, positionals }) => ({ ...options, positionals: [...positionals] }),
-        formatOutput: (result, { options }) => (
-            options.asJson === true
-                ? `${JSON.stringify(result, null, 2)}\n`
-                : formatNextStepText(result)
-        ),
-        resolveExitCode: () => 0
-    });
-}
+export { handleNextStep } from './gate-next-step-handler';
 
 export async function handleFullSuiteValidation(gateArgv: string[]): Promise<void> {
     const defs = {
@@ -537,10 +570,25 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
         const completionTaskId = parseRequiredText(options.taskId, 'TaskId');
         const reviewsRoot = gateHelpers.resolvePathInsideRepo(String(options.reviewsRoot || ''), repoRoot, { allowMissing: true })
             || gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+        const completionPreflightPath = parseRequiredText(options.preflightPath, 'PreflightPath');
+        const premature = readPrematureCompletionRefusal(completionTaskId,
+            gateHelpers.resolvePathInsideRepo(String(options.timelinePath || ''), repoRoot, { allowMissing: true })
+            || gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${completionTaskId}.jsonl`)));
+        if (premature) {
+            return premature;
+        }
+        // Past the review gate, completion is still premature while next-step routes the intact cycle to an
+        // earlier gate (for example a pending full-suite run): it could only fail and force a new cycle.
+        const route = readNavigatorRoute(path.resolve(repoRoot), completionTaskId);
+        if (routesIntactCycleElsewhere(route, 'completion-gate',
+            INTACT_CYCLE_FORWARD_GATES.filter((gate) => gate !== 'completion-gate'))) {
+            return buildOutOfOrderCompletionRefusal(completionTaskId, formatOutOfOrderRefusal('completion-gate', completionTaskId, route,
+                'Completion needs that step first and could only fail, which would force a new task cycle.'));
+        }
         const { result } = await withCompletionGateFinalizationLockAsync(reviewsRoot, completionTaskId, async () => {
             const completionResult = runCompletionGate({
                 repoRoot,
-                preflightPath: parseRequiredText(options.preflightPath, 'PreflightPath'),
+                preflightPath: completionPreflightPath,
                 taskId: completionTaskId,
                 taskModePath: String(options.taskModePath || ''),
                 rulePackPath: String(options.rulePackPath || ''),
@@ -558,9 +606,24 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
             if (resolvedCompletionTaskId) {
                 const orchestratorRoot = gateHelpers.joinOrchestratorPath(repoRoot, '');
                 if (completionResult.outcome === 'PASS') {
+                    const recovery = readCloseoutLinkageRecovery(repoRoot, resolvedCompletionTaskId,
+                        String(completionResult.preflight_path), String(completionResult.timeline_path));
+                    if (recovery) {
+                        await appendTaskEventAsync(orchestratorRoot, resolvedCompletionTaskId, 'CLOSEOUT_METADATA_RETRY_STARTED',
+                            'INFO', 'Retrying unchanged validated scope after canonical follow-up linkage correction.', {
+                                preflight_path: recovery.preflight_path, state_sha256: recovery.state_sha256
+                            });
+                    }
+                    const recoverySnapshot = captureCloseoutRecoverySnapshot(repoRoot, resolvedCompletionTaskId,
+                        String(completionResult.preflight_path), true);
                     try {
+                        if (recovery && !readCloseoutLinkageRecovery(repoRoot, resolvedCompletionTaskId,
+                            String(completionResult.preflight_path), String(completionResult.timeline_path))) {
+                            throw new Error('Closeout metadata recovery bindings changed before finalization; rerun next-step.');
+                        }
                         await reconcileSuccessfulCompletionFinalizationAsync({
                             repoRoot,
+                            assertRecoveryBindings: recovery ? buildCloseoutRecoveryFinalizationVerifier(repoRoot, recovery) : undefined,
                             taskId: resolvedCompletionTaskId,
                             preflightPath: String(completionResult.preflight_path || ''),
                             previousStatusHint: 'IN_REVIEW',
@@ -580,7 +643,9 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
                                 preflight_path: completionResult.preflight_path,
                                 timeline_path: completionResult.timeline_path,
                                 violations: completionResult.violations,
-                                finalization_error: error instanceof Error ? error.message : String(error)
+                                finalization_error: error instanceof Error ? error.message : String(error),
+                                finalization_retryable: isRetryableCompletionFinalizationError(error),
+                                closeout_linkage_recovery: getCloseoutLinkageRecoveryProof(error, recoverySnapshot, repoRoot)
                             });
                         } catch (eventError: unknown) {
                             throw new Error(
@@ -615,7 +680,9 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
         });
         return result;
     }, {
-        formatOutput: (result) => `${formatCompletionGateResult(result)}\n`,
+        formatOutput: (result) => `${result.outcome === 'REFUSED'
+            ? formatPrematureCompletionRefusal(result as unknown as PrematureCompletionRefusal)
+            : formatCompletionGateResult(result as Record<string, unknown>)}\n`,
         resolveExitCode: (result) => result.outcome === 'PASS' ? 0 : EXIT_GATE_FAILURE
     });
 }
@@ -639,15 +706,53 @@ export async function handleTaskReset(gateArgv: string[]): Promise<void> {
         '--to-status': { key: 'toStatus', type: 'string' },
         '--reopen': { key: 'reopen', type: 'boolean' },
         '--discard': { key: 'discard', type: 'boolean' },
+        '--prepare-one-action': { key: 'prepareOneAction', type: 'boolean' },
+        '--one-action': { key: 'oneAction', type: 'boolean' },
+        '--one-action-authority': { key: 'oneActionAuthority', type: 'string' },
+        '--operator-confirmed': { key: 'operatorConfirmed', type: 'string' },
+        '--operator-confirmed-at-utc': { key: 'operatorConfirmedAtUtc', type: 'string' },
         '--events-root': { key: 'eventsRoot', type: 'string' },
         '--reviews-root': { key: 'reviewsRoot', type: 'string' },
         '--as-json': { key: 'asJson', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
-    return runGateCliHandler(gateArgv, defs, (options: ParsedOptionsRecord) => {
-        if (!options.taskId) {
-            throw new Error(buildTaskResetMissingTaskIdMessage());
+    try {
+        const taskIdRemediationMessage = buildTaskIdSyntaxRemediationMessage('task-reset', gateArgv);
+        if (taskIdRemediationMessage) {
+            throw new Error(taskIdRemediationMessage);
         }
-        return runTaskResetCommand(options);
-    });
+        await runGateCliHandler(gateArgv, defs, (options: ParsedOptionsRecord) => {
+            if (!options.taskId) {
+                throw new Error(buildTaskResetMissingTaskIdMessage());
+            }
+            const result = runTaskResetCommand(options);
+            if (options.asJson !== true) return result;
+            // --as-json: one machine-readable object; the human lines stay available in the object.
+            const { exitCode, ...payload } = result;
+            return { ...result, outputLines: [JSON.stringify({ ...payload, exit_code: exitCode }, null, 2)] };
+        });
+    } catch (error: unknown) {
+        if (!taskResetUsesJsonOutput(gateArgv)) {
+            throw error;
+        }
+        const exitCode = classifyErrorExitCode(error);
+        process.stdout.write(`${JSON.stringify({
+            outcome: 'ERROR',
+            error: error instanceof Error ? error.message : String(error),
+            exit_code: exitCode
+        }, null, 2)}\n`);
+        process.exitCode = exitCode;
+    }
+}
+
+function taskResetUsesJsonOutput(gateArgv: readonly string[]): boolean {
+    let asJson = false;
+    for (const [index, argument] of gateArgv.entries()) {
+        if (argument === '--as-json') {
+            asJson = tryParseBooleanText(gateArgv[index + 1], true);
+        } else if (argument.startsWith('--as-json=')) {
+            asJson = tryParseBooleanText(argument.slice('--as-json='.length), true);
+        }
+    }
+    return asJson;
 }

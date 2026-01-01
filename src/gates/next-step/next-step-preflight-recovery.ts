@@ -1,9 +1,10 @@
+import { readRouteOrderedWitnesses } from './next-step-route-query-readers';
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { formatInstalledBundleMaintenanceGuidance } from '../protected-control-plane/installed-bundle-guard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import {
-    buildGardaSelfGuardPolicyChangeCommand,
-    formatGardaSelfGuardProtectedControlPlaneGuidance,
     isGardaSelfGuardDenyAgentEntryForBundle
 } from '../../core/workflow-config';
 import {
@@ -22,7 +23,7 @@ import {
     buildCoherentCycleRestartCommand
 } from '../completion/completion-reporting';
 import {
-    collectOrderedTimelineEvents
+    type TimelineEventEntry
 } from '../completion/completion-evidence';
 import {
     getPostPreflightRulePackRebindDecision,
@@ -58,6 +59,7 @@ import {
     getTimelineEventDetailString
 } from './next-step-timeline-readers';
 import { isPlainRecord } from '../../core/records';
+import { isTaskEntryRulePackLoadedEvent } from '../preflight/pre-preflight-cycle-anchor';
 import {
     filterProtectedRestartScopeGeneratedRuntimeArtifacts,
     readCurrentProtectedScopeBeforePreflight
@@ -85,6 +87,11 @@ export interface CoherentCycleReadiness {
     ready: boolean;
     reason: string;
     command: string | null;
+    /**
+     * Set on a ready result when the latest preflight was refreshed in the original task entry after the only
+     * compile pass. That pass cannot anchor the refreshed preflight, so the compile route must run compile-gate again.
+     */
+    compilePassBeforePreflight?: { compileSequence: number; preflightSequence: number };
 }
 
 const COHERENT_CYCLE_BOUNDARY_EVENTS = new Set([
@@ -571,7 +578,7 @@ export function readFailedGateRecovery(
 
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     const timelineErrors: string[] = [];
-    const events = collectOrderedTimelineEvents(timelinePath, timelineErrors);
+    const events = readOrderedRouteEvents(timelinePath, timelineErrors);
     if (timelineErrors.length > 0 || events.length === 0) {
         return null;
     }
@@ -625,9 +632,9 @@ export function readFailedGateRecovery(
                 title: 'Garda self-guard blocks agent-owned protected baseline recovery.',
                 reason:
                     `Latest PREFLIGHT_FAILED event (seq ${latestPreflightFailure.sequence}) reports protected pre-existing baseline drift. ` +
-                    formatGardaSelfGuardProtectedControlPlaneGuidance(),
-                label: 'Operator policy change',
-                command: buildGardaSelfGuardPolicyChangeCommand(cliPrefix)
+                    formatInstalledBundleMaintenanceGuidance(cliPrefix, taskId),
+                label: 'Inspect Garda installation',
+                command: `${cliPrefix} doctor --target-root "."`
             };
         }
         const workflowConfigRecovery = taskMode?.workflow_config_work === true;
@@ -670,9 +677,9 @@ export function readFailedGateRecovery(
                     reason:
                         `Latest PREFLIGHT_FAILED event (seq ${latestPreflightFailure.sequence}) reports dirty pre-task files, ` +
                         `but current protected control-plane scope is present: ${formatPathList(currentProtectedScope.protectedFiles)}. ` +
-                        formatGardaSelfGuardProtectedControlPlaneGuidance(),
-                    label: 'Operator policy change',
-                    command: buildGardaSelfGuardPolicyChangeCommand(cliPrefix)
+                        formatInstalledBundleMaintenanceGuidance(cliPrefix, taskId),
+                    label: 'Inspect Garda installation',
+                    command: `${cliPrefix} doctor --target-root "."`
                 };
             }
             return {
@@ -714,9 +721,9 @@ export function readFailedGateRecovery(
             title: 'Garda self-guard blocks agent-owned protected control-plane recovery.',
             reason:
                 `Latest PREFLIGHT_FAILED event (seq ${latestPreflightFailure.sequence}) contains a protected ${hasWorkflowConfigRecoverySignal ? 'workflow-config' : 'control-plane'} recovery signal. ` +
-                formatGardaSelfGuardProtectedControlPlaneGuidance(),
-            label: 'Operator policy change',
-            command: buildGardaSelfGuardPolicyChangeCommand(cliPrefix)
+                formatInstalledBundleMaintenanceGuidance(cliPrefix, taskId),
+            label: 'Inspect Garda installation',
+            command: `${cliPrefix} doctor --target-root "."`
         };
     }
     if (hasWorkflowConfigRecoverySignal && !taskMetadataAllowsWorkflowConfigWork(taskEntry)) {
@@ -814,17 +821,82 @@ function getDefaultOutputFiltersPath(repoRoot: string): string {
     return path.resolve(repoRoot, buildBundleRelativePath(repoRoot, 'live/config/output-filters.json'));
 }
 
+function isOriginalEntryImplementationRefresh(events: TimelineEventEntry[], preflightSequence: number): boolean {
+    const latestTaskMode = findLatestTimelineEvent(
+        events,
+        (entry) => entry.event_type === 'TASK_MODE_ENTERED' && entry.sequence < preflightSequence
+    );
+    if (!latestTaskMode) {
+        return false;
+    }
+    const earlierBoundaries = events.filter(
+        (entry) => (countNextStepWork('visit:next-step-preflight-recovery:event:826'), entry.sequence < preflightSequence && COHERENT_CYCLE_BOUNDARY_EVENTS.has(entry.event_type))
+    );
+    // Re-entry and review/completion recovery still require their native durable receipt.
+    return earlierBoundaries.length > 0 && earlierBoundaries.every(
+        (entry) => entry.event_type === 'IMPLEMENTATION_STARTED' && entry.sequence > latestTaskMode.sequence
+    );
+}
+
+export function readPendingPreflightRefresh(eventsRoot: string, taskId: string): {
+    nextGate: 'load-rule-pack' | 'handshake-diagnostics' | 'shell-smoke-preflight' | 'classify-change' | 'restart-coherent-cycle';
+    reason: string;
+    /** The latest coherent-cycle boundary; REVIEW_PHASE_STARTED means reviews of this cycle are under way. */
+    boundaryEventType?: string;
+} | null {
+    const errors: string[] = [];
+    const events = readOrderedRouteEvents(path.join(eventsRoot, `${taskId}.jsonl`), errors);
+    if (errors.length > 0 || events.length === 0) return null;
+    const boundary = findLatestTimelineEvent(events, entry => COHERENT_CYCLE_BOUNDARY_EVENTS.has(entry.event_type));
+    if (!boundary) return null;
+    if (!isOriginalEntryImplementationRefresh(events, events[events.length - 1].sequence + 1)) {
+        return {
+            boundaryEventType: boundary.event_type,
+            nextGate: 'restart-coherent-cycle',
+            reason: 'The pending workspace refresh follows a review, completion or re-entry boundary. Rebuild its diagnostic prefix and durable restart evidence together before reclassification.'
+        };
+    }
+    const taskEntryRules = findLatestTimelineEvent(events, isTaskEntryRulePackLoadedEvent);
+    if (!taskEntryRules || taskEntryRules.sequence <= boundary.sequence) {
+        return {
+            nextGate: 'load-rule-pack',
+            reason: 'Refresh TASK_ENTRY rules after IMPLEMENTATION_STARTED so the new diagnostic prefix can supersede the previous shell-smoke evidence without resetting task mode.'
+        };
+    }
+    const handshake = findLatestTimelineEvent(events, entry =>
+        entry.event_type === 'HANDSHAKE_DIAGNOSTICS_RECORDED' && entry.sequence > boundary.sequence);
+    if (!handshake || handshake.outcome !== 'PASS') {
+        return {
+            nextGate: 'handshake-diagnostics',
+            reason: 'Refresh handshake after IMPLEMENTATION_STARTED before classifying the changed workspace in the original task entry.'
+        };
+    }
+    const shellSmoke = findLatestTimelineEvent(events, entry =>
+        entry.event_type === 'SHELL_SMOKE_PREFLIGHT_RECORDED' && entry.sequence > handshake.sequence);
+    if (!shellSmoke || shellSmoke.outcome !== 'PASS') {
+        return {
+            nextGate: 'shell-smoke-preflight',
+            reason: 'Refresh shell smoke after the current implementation handshake before reclassifying workspace scope.'
+        };
+    }
+    return {
+        nextGate: 'classify-change',
+        reason: 'Current implementation handshake and shell smoke cover the pending preflight refresh; retain the original task entry.'
+    };
+}
+
 export function readCoherentCycleReadiness(
     repoRoot: string,
     eventsRoot: string,
     reviewsRoot: string,
     taskId: string,
     preflightPath: string,
-    taskModePath: string | null
+    taskModePath: string | null,
+    taskIntent: string | null = null
 ): CoherentCycleReadiness {
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     const timelineErrors: string[] = [];
-    const events = collectOrderedTimelineEvents(timelinePath, timelineErrors);
+    const events = readOrderedRouteEvents(timelinePath, timelineErrors);
     if (timelineErrors.length > 0 || events.length === 0) {
         return {
             ready: true,
@@ -883,7 +955,47 @@ export function readCoherentCycleReadiness(
             events,
             (entry) => entry.event_type === 'COMPILE_GATE_PASSED' && entry.sequence > latestPreflight.sequence
         );
-        if (latestBoundary && latestCompilePass) {
+        if (latestBoundary?.event_type === 'IMPLEMENTATION_STARTED' && !latestCompilePass) {
+            if (!isOriginalEntryImplementationRefresh(events, latestPreflight.sequence)) {
+                // Re-entry still owes its durable restart receipt after the next compile, so compiling first would
+                // only be repeated by the restart. Recover through the real restart flow right away.
+                const compileEvidence = safeReadJson(path.join(reviewsRoot, `${taskId}-compile-gate.json`));
+                const taskModePayload = taskModePath ? safeReadJson(taskModePath) : null;
+                return {
+                    ready: false,
+                    reason: `Latest PREFLIGHT_CLASSIFIED (seq ${latestPreflight.sequence}) follows IMPLEMENTATION_STARTED ` +
+                        `(seq ${latestBoundary.sequence}), but no compile pass belongs to the refreshed preflight cycle. ` +
+                        'Run restart-coherent-cycle to rebuild ordered implementation and compile evidence before reviews or completion.',
+                    command: buildCoherentCycleRestartCommand(repoRoot, taskId, normalizePath(preflightPath), taskModePath,
+                        typeof compileEvidence?.commands_path === 'string' && compileEvidence.commands_path.trim()
+                            ? compileEvidence.commands_path.trim() : getDefaultCommandsPath(repoRoot),
+                        typeof compileEvidence?.output_filters_path === 'string' && compileEvidence.output_filters_path.trim()
+                            ? compileEvidence.output_filters_path.trim() : getDefaultOutputFiltersPath(repoRoot),
+                        { requiresOperatorConfirmation: isPlainRecord(taskModePayload)
+                            && (taskModePayload.orchestrator_work === true || taskModePayload.workflow_config_work === true), taskIntent })
+                };
+            }
+            // The original task entry refreshed its preflight (for example after a failed compile or an edit
+            // before any review). No restart is owed: compile-gate runs again after the new preflight and
+            // records a fresh, correctly ordered pass. A compile artifact that still binds the same preflight
+            // bytes is the one thing that could hide this, so report the older pass for the compile route.
+            const compilePassBeforePreflight = findLatestTimelineEvent(
+                events,
+                (entry) => entry.event_type === 'COMPILE_GATE_PASSED'
+            );
+            if (compilePassBeforePreflight) {
+                return {
+                    ready: true,
+                    reason: 'Latest preflight has current-cycle handshake and shell-smoke evidence; compile must run again after it.',
+                    command: null,
+                    compilePassBeforePreflight: {
+                        compileSequence: compilePassBeforePreflight.sequence,
+                        preflightSequence: latestPreflight.sequence
+                    }
+                };
+            }
+        }
+        if (latestBoundary && latestCompilePass && !isOriginalEntryImplementationRefresh(events, latestPreflight.sequence)) {
             const restartCompletedEvent = findLatestTimelineEvent(
                 events,
                 (entry) => RESTART_COMPLETED_EVENT_TYPES.has(entry.event_type) && entry.sequence > latestCompilePass.sequence
@@ -913,7 +1025,7 @@ export function readCoherentCycleReadiness(
                         taskModePath,
                         commandsPath,
                         outputFiltersPath,
-                        { requiresOperatorConfirmation }
+                        { requiresOperatorConfirmation, taskIntent }
                     )
                 };
             }
@@ -947,7 +1059,7 @@ export function readCoherentCycleReadiness(
                         taskModePath,
                         commandsPath,
                         outputFiltersPath,
-                        { requiresOperatorConfirmation }
+                        { requiresOperatorConfirmation, taskIntent }
                     )
                 };
             }
@@ -1004,7 +1116,7 @@ export function readCoherentCycleReadiness(
                 taskModePath,
                 commandsPath,
                 outputFiltersPath,
-                { requiresOperatorConfirmation }
+                { requiresOperatorConfirmation, taskIntent }
             )
         };
     }
@@ -1061,7 +1173,7 @@ export function readCoherentCycleReadiness(
             taskModePath,
             commandsPath,
             outputFiltersPath,
-            { requiresOperatorConfirmation }
+            { requiresOperatorConfirmation, taskIntent }
         )
     };
 }
@@ -1075,7 +1187,7 @@ export function resolveActiveTaskModeArtifactPath(
     const defaultTaskModePath = path.join(reviewsRoot, `${taskId}-task-mode.json`);
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     const timelineErrors: string[] = [];
-    const events = collectOrderedTimelineEvents(timelinePath, timelineErrors);
+    const events = readOrderedRouteEvents(timelinePath, timelineErrors);
     if (timelineErrors.length > 0 || events.length === 0) {
         return defaultTaskModePath;
     }
@@ -1095,9 +1207,10 @@ export function resolveActiveTaskModeArtifactPath(
 function getLatestTimelineSequence(eventsRoot: string, taskId: string, eventType: string): number | null {
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
     const errors: string[] = [];
-    const events = collectOrderedTimelineEvents(timelinePath, errors);
+    const events = readOrderedRouteEvents(timelinePath, errors);
     let latestSequence: number | null = null;
     for (const event of events) {
+        countNextStepWork('visit:next-step-preflight-recovery:event:1163');
         if (event.event_type !== eventType) {
             continue;
         }
@@ -1117,4 +1230,8 @@ export function isLatestCompletionCurrent(eventsRoot: string, taskId: string): b
     }
     const latestTaskModeSequence = getLatestTimelineSequence(eventsRoot, taskId, 'TASK_MODE_ENTERED');
     return latestTaskModeSequence == null || latestCompletionSequence >= latestTaskModeSequence;
+}
+
+function readOrderedRouteEvents(timelinePath: string, errors: string[]): TimelineEventEntry[] {
+    return readRouteOrderedWitnesses(timelinePath, errors, 'preflight');
 }

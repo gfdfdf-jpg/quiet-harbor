@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { redactHostname as redactHostnameValue, redactPath } from '../../core/redaction';
 import { resolveBundleName } from '../../core/constants';
 import { removeLockPathWithRetry, renameLockPathWithRetry } from '../../gate-runtime/task-events-locking';
+import { updateLockHeartbeatInPlace } from '../../gate-runtime/timeline/task-events-locking-metadata';
+import { preserveDisputedLockDirectory } from '../../gate-runtime/timeline/lock-recovery-preservation';
 
 type JsonObject = Record<string, unknown>;
 
@@ -174,7 +176,14 @@ function isForeignHostLifecycleStaleRecoveryEnabled(options: LifecycleLockOption
 function readLifecycleOperationLockMetadata(lockPath: string): LifecycleOperationLockMetadata {
     const ownerPath = path.join(lockPath, LIFECYCLE_OPERATION_LOCK_OWNER_FILE_NAME);
     try {
-        const raw = fs.readFileSync(ownerPath, 'utf8');
+        return parseLifecycleOperationLockMetadata(fs.readFileSync(ownerPath, 'utf8'));
+    } catch {
+        return parseLifecycleOperationLockMetadata('');
+    }
+}
+
+function parseLifecycleOperationLockMetadata(raw: string): LifecycleOperationLockMetadata {
+    try {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
         return {
             lock_id: typeof parsed.lock_id === 'string' && parsed.lock_id.trim() ? parsed.lock_id.trim() : null,
@@ -326,16 +335,16 @@ function writeLifecycleOperationLockMetadata(lockPath: string, targetRoot: strin
 }
 
 function writeLifecycleOperationLockHeartbeat(lockPath: string, lockId: string): void {
-    const metadata = readLifecycleOperationLockMetadata(lockPath);
-    if (!lifecycleLockMetadataMatchesLockId(metadata, lockId)) {
-        return;
-    }
     const ownerPath = path.join(lockPath, LIFECYCLE_OPERATION_LOCK_OWNER_FILE_NAME);
-    const payload: LifecycleOperationLockMetadata = {
-        ...metadata,
-        heartbeat_at_utc: new Date().toISOString()
-    };
-    fs.writeFileSync(ownerPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    updateLockHeartbeatInPlace(ownerPath, (rawContent) => {
+        const metadata = parseLifecycleOperationLockMetadata(rawContent);
+        if (!lifecycleLockMetadataMatchesLockId(metadata, lockId)) return null;
+        const payload: LifecycleOperationLockMetadata = {
+            ...metadata,
+            heartbeat_at_utc: new Date().toISOString()
+        };
+        return JSON.stringify(payload, null, 2) + '\n';
+    });
 }
 
 function startLifecycleLockHeartbeat(
@@ -564,15 +573,15 @@ function lifecycleLockMetadataMatchesCandidate(
         && before.target_root === after.target_root;
 }
 
-function restoreMismatchedLifecycleLockClaim(claimedPath: string, originalPath: string, normalizedTarget: string): void {
+function restoreMismatchedLifecycleLockClaim(claimedPath: string, originalPath: string, normalizedTarget: string): never {
     try {
-        if (!fs.existsSync(originalPath)) {
-            fs.renameSync(claimedPath, originalPath);
-        }
+        const preserved = preserveDisputedLockDirectory(normalizedTarget, claimedPath);
+        throw new Error(`Verified disputed copy retained at ${redactPath(preserved.capturePath, normalizedTarget)}; canonical publication refused`);
     } catch (error: unknown) {
         process.stderr.write(
-            `WARNING: LIFECYCLE_LOCK_RESTORE_FAILED: lock=${redactPath(originalPath, normalizedTarget)}; claimed=${redactPath(claimedPath, normalizedTarget)}; message=${error instanceof Error ? error.message : String(error)}\n`
+            `WARNING: LIFECYCLE_LOCK_CONFLICT: lock=${redactPath(originalPath, normalizedTarget)}; claimed=${redactPath(claimedPath, normalizedTarget)}; message=${error instanceof Error ? error.message : String(error)}\n`
         );
+        throw new Error(`Disputed lifecycle lock ownership conflict; canonical publication refused: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
 
@@ -593,7 +602,6 @@ function reclaimStaleLifecycleOperationLock(
         || !claimedInspection.staleReason
         || !lifecycleLockMetadataMatchesCandidate(inspection.metadata, claimedInspection.metadata)) {
         restoreMismatchedLifecycleLockClaim(tempPath, lockPath, normalizedTarget);
-        return false;
     }
 
     removeLockPathWithRetry(tempPath, 'lifecycle_lock_stale_cleanup');
@@ -617,7 +625,6 @@ function claimLifecycleLockForRelease(lockPath: string, lockId: string, normaliz
     }
 
     restoreMismatchedLifecycleLockClaim(releasingPath, lockPath, normalizedTarget);
-    return null;
 }
 
 function releaseLifecycleOperationLockPath(lockPath: string, lockId: string, normalizedTarget: string): void {
@@ -757,9 +764,10 @@ export async function withLifecycleOperationLockAsync<T>(
         lastLifecycleLockTelemetry = { ...lockResult.telemetry, queueWaitMs };
         return await runWithinLifecycleAsyncContext(normalizedTarget, callback);
     } finally {
-        if (release) {
-            release();
+        try {
+            if (release) release();
+        } finally {
+            removeLifecycleAsyncQueueEntry(normalizedTarget, queueState, queueEntry);
         }
-        removeLifecycleAsyncQueueEntry(normalizedTarget, queueState, queueEntry);
     }
 }

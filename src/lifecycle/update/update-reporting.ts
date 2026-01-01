@@ -1,5 +1,6 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+import { ruleRefreshReportLines } from '../../materialization/rule-refresh-files';
+import { trackedInstalledBundleWarnings } from '../../gates/protected-control-plane/installed-bundle-guard';
+import { writeContainedFile } from '../../core/contained-filesystem';
 import { withLifecycleRuntimeMutationGenerationForPath } from '../runtime-mutation-generation';
 import type { UpdatePipelineStageResult } from './update-execution';
 import type { ResolvedUpdateSources } from './update-source';
@@ -46,6 +47,7 @@ export function buildUpdateReportLines(data: UpdateReportData): string[] {
 
     const lines = [
         '# Update Report',
+        ...trackedInstalledBundleWarnings(data.normalizedTarget).map(warning => `Warning: ${warning}`),
         '',
         `GeneratedAt: ${new Date().toISOString()}`,
         `TargetRoot: ${data.normalizedTarget}`,
@@ -112,6 +114,8 @@ export function buildUpdateReportLines(data: UpdateReportData): string[] {
             : 'AppliedFiles: none'
     ];
 
+    lines.push('', ...ruleRefreshReportLines(stageResult.ruleRefresh || []));
+
     if (announcements.updateMessages.length > 0) {
         lines.push('', '## UpdateMessages');
         for (const entry of announcements.updateMessages) {
@@ -147,9 +151,8 @@ export function writeUpdateReport(updateReportPath: string, data: UpdateReportDa
         updateReportPath,
         'lifecycle-update-report-write',
         () => {
-            fs.mkdirSync(path.dirname(updateReportPath), { recursive: true });
             const reportLines = buildUpdateReportLines(data);
-            fs.writeFileSync(updateReportPath, reportLines.join('\r\n'), 'utf8');
+            writeContainedFile(data.normalizedTarget, updateReportPath, reportLines.join('\r\n'));
         }
     );
 }
@@ -210,6 +213,7 @@ export function buildUpdateResult(input: UpdateResultInput) {
         projectMemoryRefreshHandoffPrompt: stageResult.projectMemoryRefreshHandoffPrompt || null,
         projectMemoryDiagnostics: stageResult.projectMemoryDiagnostics || null,
         contractMigrationStatus: stageResult.contractMigrationStatus,
+        ruleRefresh: stageResult.ruleRefresh || [],
         contractMigrationCount: stageResult.contractMigrationCount,
         contractMigrationFiles: stageResult.contractMigrationFiles,
         verifyStatus: stageResult.verifyStatus,
@@ -217,6 +221,6 @@ export function buildUpdateResult(input: UpdateResultInput) {
         updateReportPath: input.dryRun ? 'not-generated-in-dry-run' : input.updateReportRelativePath,
         updateMessages: announcements.updateMessages,
         releaseNotes: announcements.releaseNotes,
-        updateAnnouncementWarnings: announcements.warnings
+        updateAnnouncementWarnings: [...announcements.warnings, ...trackedInstalledBundleWarnings(input.normalizedTarget)]
     };
 }

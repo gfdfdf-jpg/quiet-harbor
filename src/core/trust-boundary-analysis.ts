@@ -1,11 +1,20 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { maskTestEvidenceRegexLiterals } from './test-evidence-lexing';
+import type { ValidationFileIdentity, ValidationTarget } from './project-validation-contract';
+import {
+    MAX_BOUNDARY_SOURCE_REFERENCES as MAX_DECLARED_BOUNDARY_REFERENCES,
+    MAX_BOUNDARY_SOURCE_BYTES as MAX_DECLARED_BOUNDARY_SOURCE_BYTES,
+    readBoundarySourceEvidence
+} from './trust-boundary-source-evidence';
 
 export const TRUST_BOUNDARY_ANALYSIS_RULE_ID = 'trust_boundary_adversarial_analysis';
 export const TRUST_BOUNDARY_ANALYSIS_RULE_TITLE = 'Trust-boundary and adversarial-path analysis';
-export const TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT =
+export const LEGACY_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT =
     'For security, authorization, protected-control-plane, recovery, evidence, or artifact-trust changes, provide a compact trust_boundary_matrix. Name every trust boundary and record its authority source, mutable inputs, immutable or integrity-bound evidence, canonical reconstruction, TOCTOU or replay behavior, and targeted negative paths with test evidence. Every negative-path evidence_files entry must use path#exact test name, scenario must equal that declared test name, and the named test callback must contain a direct assertion statement outside conditional control flow or a nested callback. Happy-path evidence alone is not sufficient.';
+export const TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT =
+    'For security, authorization, protected-control-plane, recovery, evidence, or artifact-trust changes, provide a compact trust_boundary_matrix. Name every trust boundary and record its authority source, mutable inputs, immutable or integrity-bound evidence, canonical reconstruction, TOCTOU or replay behavior, and targeted negative paths with test evidence. Cite each negative-path source as path#case selector (or path#target-id for a declared command). Selectors are opaque project identities; scenarios and expected behavior may use the project language. Bind the actual contained source, current native execution and output to independent per-case semantic review. A source reference or successful process exit alone does not prove an assertion exists or ran. Happy-path evidence alone is not sufficient.';
 
 export const TRUST_BOUNDARY_NEGATIVE_PATH_KINDS = Object.freeze([
     'forged',
@@ -51,6 +60,16 @@ export interface TrustBoundaryMatrixAssessment {
     matrix: TrustBoundaryMatrixEntry[];
     matrix_sha256: string;
     violations: string[];
+    structural_status?: 'BOUND' | 'INVALID';
+    semantic_status?: 'PENDING_INDEPENDENT_REVIEW';
+    source_evidence?: TrustBoundarySourceEvidence[];
+}
+
+export interface TrustBoundarySourceEvidence {
+    source_identity: ValidationFileIdentity;
+    case_id: string;
+    selector: string;
+    syntax_status: 'UNRESOLVED' | 'REJECTED' | 'ASSERTIVE_DECLARATION';
 }
 
 export interface TrustBoundaryAnalysisApplicability {
@@ -60,6 +79,9 @@ export interface TrustBoundaryAnalysisApplicability {
 
 export interface TrustBoundaryMatrixAssessmentOptions {
     repoRoot?: string | null;
+    recipeTargets?: readonly ValidationTarget[];
+    sourceIdentities?: readonly ValidationFileIdentity[];
+    syntaxAdapter?: 'javascript-test';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -103,7 +125,9 @@ function parseTestEvidenceReference(value: string): { evidenceFile: string; test
     };
 }
 
-function declaresAssertiveNamedTestCase(source: string, testName: string): boolean {
+function declaresAssertiveNamedTestCase(sourceText: string, testName: string, evidenceFile: string): boolean {
+    const source = maskTestEvidenceRegexLiterals(sourceText, evidenceFile);
+    if (source === null) return false;
     type LexicalMode = 'code' | 'line_comment' | 'block_comment' | 'single_quote' | 'double_quote' | 'template';
     let mode: LexicalMode = 'code';
     let escaped = false;
@@ -607,7 +631,8 @@ function normalizeNegativePath(
     value: unknown,
     boundaryIndex: number,
     pathIndex: number,
-    violations: string[]
+    violations: string[],
+    structuralOnly = false
 ): TrustBoundaryNegativePath | null {
     const label = `trust_boundary_matrix[${boundaryIndex}].negative_paths[${pathIndex}]`;
     if (!isRecord(value)) {
@@ -624,12 +649,12 @@ function normalizeNegativePath(
     }
     if (!scenario) {
         violations.push(`${label}.scenario must name the targeted adversarial path.`);
-    } else if (kind === 'other' && !ADVERSARIAL_SCENARIO_PATTERN.test(scenario)) {
+    } else if (!structuralOnly && kind === 'other' && !ADVERSARIAL_SCENARIO_PATTERN.test(scenario)) {
         violations.push(`${label}.scenario for kind 'other' must identify a concrete adversarial or failure path.`);
     }
     if (!expectedBehavior) {
         violations.push(`${label}.expected_behavior must state the fail-closed or recovery behavior.`);
-    } else if (!FAIL_CLOSED_BEHAVIOR_PATTERN.test(expectedBehavior)) {
+    } else if (!structuralOnly && !FAIL_CLOSED_BEHAVIOR_PATTERN.test(expectedBehavior)) {
         violations.push(`${label}.expected_behavior must state the fail-closed or recovery action.`);
     }
     if (evidenceFiles.length === 0) {
@@ -642,10 +667,10 @@ function normalizeNegativePath(
             violations.push(`${evidenceLabel} must use path#exact test name.`);
             continue;
         }
-        if (parsed.testName !== scenario) {
+        if (!structuralOnly && parsed.testName !== scenario) {
             violations.push(`${evidenceLabel} test name must exactly equal ${label}.scenario.`);
         }
-        if (kind !== 'other' && !parsed.testName.toLowerCase().includes(kind)) {
+        if (!structuralOnly && kind !== 'other' && !parsed.testName.toLowerCase().includes(kind)) {
             violations.push(`${evidenceLabel} test name must identify the '${kind}' adversarial path.`);
         }
     }
@@ -660,7 +685,8 @@ function normalizeNegativePath(
 function normalizeBoundaryEntry(
     value: unknown,
     index: number,
-    violations: string[]
+    violations: string[],
+    structuralOnly = false
 ): TrustBoundaryMatrixEntry | null {
     const label = `trust_boundary_matrix[${index}]`;
     if (!isRecord(value)) {
@@ -682,7 +708,7 @@ function normalizeBoundaryEntry(
         ? value.negative_paths ?? value.negativePaths
         : [];
     const negativePaths = (rawNegativePaths as unknown[])
-        .map((entry, pathIndex) => normalizeNegativePath(entry, index, pathIndex, violations))
+        .map((entry, pathIndex) => normalizeNegativePath(entry, index, pathIndex, violations, structuralOnly))
         .filter((entry): entry is TrustBoundaryNegativePath => entry !== null);
 
     if (!boundaryId) violations.push(`${label}.boundary_id is required.`);
@@ -757,7 +783,7 @@ function validateTrustBoundaryEvidenceFiles(
                         continue;
                     }
                     const source = fs.readFileSync(evidenceRealPath, 'utf8');
-                    if (!declaresAssertiveNamedTestCase(source, testName)) {
+                    if (!declaresAssertiveNamedTestCase(source, testName, evidenceFile)) {
                         violations.push(
                             `${label} must reference an exact declared it/test case name with a direct assertion statement outside conditional control flow or a nested callback.`
                         );
@@ -770,17 +796,54 @@ function validateTrustBoundaryEvidenceFiles(
     }
 }
 
-export function assessTrustBoundaryMatrix(
-    value: unknown,
-    options: TrustBoundaryMatrixAssessmentOptions = {}
-): TrustBoundaryMatrixAssessment {
+function readDeclaredBoundarySources(matrix: readonly TrustBoundaryMatrixEntry[],
+    options: TrustBoundaryMatrixAssessmentOptions, violations: string[], syntaxViolations: string[]): TrustBoundarySourceEvidence[] {
+    const facts: TrustBoundarySourceEvidence[] = [];
+    if (!options.repoRoot || !Array.isArray(options.recipeTargets) || !Array.isArray(options.sourceIdentities)
+        || options.recipeTargets.length > MAX_DECLARED_BOUNDARY_REFERENCES
+        || options.sourceIdentities.length > MAX_DECLARED_BOUNDARY_REFERENCES) {
+        violations.push('Declared boundary evidence requires a repository root and bounded target/source identities.');
+        return facts;
+    }
+    if (options.syntaxAdapter !== undefined && options.syntaxAdapter !== 'javascript-test') {
+        violations.push('Unsupported optional boundary syntax adapter.'); return facts;
+    }
+    const references = [...new Set(matrix.flatMap(boundary => boundary.negative_paths.flatMap(negative => negative.evidence_files)))];
+    if (references.length > MAX_DECLARED_BOUNDARY_REFERENCES) { violations.push('Declared boundary evidence exceeds the reference bound.'); return facts; }
+    let remainingBytes = MAX_DECLARED_BOUNDARY_SOURCE_BYTES;
+    for (const reference of references) {
+        try {
+            const parsed = parseTestEvidenceReference(reference);
+            if (!parsed) throw new Error('Declared evidence requires source#opaque-case-id');
+            const targets = options.recipeTargets.filter(target => target.source === parsed.evidenceFile && target.id === parsed.testName);
+            const identities = options.sourceIdentities.filter(identity => identity.path === parsed.evidenceFile);
+            if (targets.length !== 1 || identities.length !== 1 || !normalizeText(targets[0].selector))
+                throw new Error('Declared evidence requires one exact target and bound source identity');
+            // Legacy detached syntax inspection does not require recipe identity infrastructure.
+            const { readValidationFile } = require('./project-validation-identity') as typeof import('./project-validation-identity');
+            const file = readValidationFile(options.repoRoot, parsed.evidenceFile, remainingBytes), expected = identities[0];
+            remainingBytes -= file.identity.size;
+            if (expected.sha256 !== file.identity.sha256 || expected.size !== file.identity.size || expected.identity !== file.identity.identity)
+                throw new Error('Declared boundary source identity changed');
+            const syntaxStatus = options.syntaxAdapter === 'javascript-test'
+                ? (declaresAssertiveNamedTestCase(file.bytes.toString('utf8'), targets[0].selector, parsed.evidenceFile)
+                    ? 'ASSERTIVE_DECLARATION' : 'REJECTED') : 'UNRESOLVED';
+            facts.push({ source_identity: file.identity, case_id: parsed.testName, selector: targets[0].selector,
+                syntax_status: syntaxStatus });
+            if (syntaxStatus === 'REJECTED') syntaxViolations.push(`Optional JS syntax rejects a disabled, inert or undeclared assertive case: ${reference}`);
+        } catch (error) { violations.push(`Declared boundary source rejected (${reference}): ${String(error)}`); }
+    }
+    return facts;
+}
+
+function normalizeTrustBoundaryMatrix(value: unknown, structuralOnly: boolean) {
     const violations: string[] = [];
     const source = Array.isArray(value) ? value : [];
     if (!Array.isArray(value) || source.length === 0) {
         violations.push('trust_boundary_matrix must contain at least one named trust boundary.');
     }
     const matrix = source
-        .map((entry, index) => normalizeBoundaryEntry(entry, index, violations))
+        .map((entry, index) => normalizeBoundaryEntry(entry, index, violations, structuralOnly))
         .filter((entry): entry is TrustBoundaryMatrixEntry => entry !== null);
     const seenIds = new Set<string>();
     const seenNames = new Set<string>();
@@ -796,14 +859,52 @@ export function assessTrustBoundaryMatrix(
         seenIds.add(normalizedId);
         seenNames.add(normalizedName);
     }
-    if (options.repoRoot) {
-        validateTrustBoundaryEvidenceFiles(matrix, options.repoRoot, violations);
-    }
     const canonicalMatrix = JSON.stringify(matrix);
     return {
         matrix,
         matrix_sha256: createHash('sha256').update(canonicalMatrix, 'utf8').digest('hex'),
-        violations: [...new Set(violations)]
+        violations
+    };
+}
+
+export function assessTrustBoundaryMatrix(
+    value: unknown,
+    options: TrustBoundaryMatrixAssessmentOptions = {}
+): TrustBoundaryMatrixAssessment {
+    const syntaxViolations: string[] = [];
+    const structuralOnly = options.recipeTargets !== undefined || options.sourceIdentities !== undefined || options.syntaxAdapter !== undefined;
+    const assessment = normalizeTrustBoundaryMatrix(value, structuralOnly);
+    const { matrix, violations } = assessment;
+    const sourceEvidence = structuralOnly ? readDeclaredBoundarySources(matrix, options, violations, syntaxViolations) : undefined;
+    if (!structuralOnly && options.repoRoot) {
+        validateTrustBoundaryEvidenceFiles(matrix, options.repoRoot, violations);
+    }
+    return {
+        ...assessment,
+        violations: [...new Set([...violations, ...syntaxViolations])],
+        ...(structuralOnly ? { structural_status: violations.length ? 'INVALID' as const : 'BOUND' as const,
+            semantic_status: 'PENDING_INDEPENDENT_REVIEW' as const, source_evidence: sourceEvidence } : {})
+    };
+}
+
+export function assessBoundTrustBoundaryMatrix(value: unknown, options: {
+    repoRoot: string; expectedSources?: readonly ValidationFileIdentity[];
+}): TrustBoundaryMatrixAssessment & { source_bindings_sha256: string } {
+    const assessment = normalizeTrustBoundaryMatrix(value, true);
+    const references = [...new Set(assessment.matrix.flatMap(entry => entry.negative_paths
+        .flatMap(negative => negative.evidence_files)))].flatMap(reference => {
+        const parsed = parseTestEvidenceReference(reference);
+        return parsed ? [{ filePath: parsed.evidenceFile, caseId: parsed.testName }] : [];
+    });
+    const { sourceEvidence, violations } = readBoundarySourceEvidence({ ...options, references });
+    const allViolations = [...new Set([...assessment.violations, ...violations])];
+    return {
+        ...assessment, violations: allViolations,
+        structural_status: allViolations.length ? 'INVALID' : 'BOUND',
+        semantic_status: 'PENDING_INDEPENDENT_REVIEW', source_evidence: sourceEvidence,
+        source_bindings_sha256: createHash('sha256').update(JSON.stringify({
+            matrix_sha256: assessment.matrix_sha256, source_evidence: sourceEvidence
+        })).digest('hex')
     };
 }
 
@@ -850,4 +951,9 @@ export function buildTrustBoundaryMatrixScaffold(): TrustBoundaryMatrixEntry[] {
             evidence_files: []
         }]
     }];
+}
+
+/** Stabilize the legacy declared-source reader's fixed lazy code edge before capture. */
+export function prepareDeclaredBoundarySourceModules(): void {
+    require('./project-validation-identity');
 }

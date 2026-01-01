@@ -1,11 +1,15 @@
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { withInvocationGitReadObservation } from '../../../../src/core/invocation-git-observation';
 import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
 import * as gitChangeClassification from '../../../../src/core/git-change-classification';
+import * as compileGate from '../../../../src/gates/compile/compile-gate';
 import {
     createWorkspaceSnapshotGitGeneration,
     getWorkspaceSnapshot
@@ -55,6 +59,45 @@ function cleanupTestRepo(tempDir: string): void {
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
+function canonicalJsonForForgery(value: unknown): string {
+    if (value === null) return 'null';
+    if (typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') {
+        return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+        return `[${value.map((entry) => canonicalJsonForForgery(entry === undefined ? null : entry)).join(',')}]`;
+    }
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+        .filter((key) => record[key] !== undefined)
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${canonicalJsonForForgery(record[key])}`)
+        .join(',')}}`;
+}
+
+function hashCanonicalForgery(value: unknown): string {
+    return createHash('sha256').update(canonicalJsonForForgery(value), 'utf8').digest('hex');
+}
+
+function recomputeAttackerControlledHashes(entry: WorkspaceSnapshotCacheEntry): void {
+    entry.integrity.snapshot_sha256 = hashCanonicalForgery(entry.snapshot);
+    entry.integrity.params_sha256 = hashCanonicalForgery(entry.params);
+    entry.integrity.workspace_identity_sha256 = hashCanonicalForgery({
+        repo_root: process.platform === 'win32' ? entry.params.repo_root.toLowerCase() : entry.params.repo_root,
+        fingerprint: entry.fingerprint
+    });
+    entry.integrity.entry_sha256 = hashCanonicalForgery({
+        cache_version: entry.cache_version,
+        fingerprint: entry.fingerprint,
+        timestamp_utc: entry.timestamp_utc,
+        params: entry.params,
+        git_state: entry.git_state,
+        snapshot_sha256: entry.integrity.snapshot_sha256,
+        params_sha256: entry.integrity.params_sha256,
+        workspace_identity_sha256: entry.integrity.workspace_identity_sha256
+    });
+}
+
 describe('gates/workspace-snapshot-cache', () => {
     let tempDir: string;
     let repoRoot: string;
@@ -68,7 +111,103 @@ describe('gates/workspace-snapshot-cache', () => {
         cleanupTestRepo(tempDir);
     });
 
+    it('fails closed when authenticated numstat collection fails', () => {
+        fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+        const generation = createWorkspaceSnapshotGitGeneration(repoRoot);
+        generation.readClassification([]);
+        fs.renameSync(path.join(repoRoot, '.git'), path.join(repoRoot, '.git-unavailable'));
+
+        assert.throws(
+            () => getWorkspaceSnapshot(
+                repoRoot,
+                'explicit_changed_files',
+                false,
+                ['file.ts'],
+                generation
+            ),
+            /Failed to collect changed files snapshot/u
+        );
+    });
+
+    it('shares staged scope observations and detects unstaged task files without another Git command', () => {
+        fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n');
+        execFileSync('git', ['-C', repoRoot, 'add', 'file.ts']);
+        fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 3;\n');
+        withInvocationReadObservation(() => {
+            const request = createWorkspaceSnapshotRequest(repoRoot);
+            request.read('git_staged_only', false, []);
+            assert.strictEqual(createWorkspaceSnapshotRequest(repoRoot), request);
+            const native = require('node:child_process') as typeof import('node:child_process');
+            const exec = mock.method(native, 'execFileSync', () => { throw new Error('Unexpected extra Git command'); });
+            const spawn = mock.method(native, 'spawnSync', () => { throw new Error('Unexpected extra Git command'); });
+            try {
+                assert.equal(request.hasUnstagedChanges(['file.ts']), true);
+                assert.equal(request.hasUnstagedChanges(['other.ts']), false);
+                assert.equal(exec.mock.callCount(), 0);
+                assert.equal(spawn.mock.callCount(), 0);
+            } finally { exec.mock.restore(); spawn.mock.restore(); }
+        });
+    });
+
+    it('reuses fingerprint Git status for clean HEAD scopes without another subprocess', () => {
+        const native = require('node:child_process') as typeof import('node:child_process');
+        const spawn = mock.method(native, 'spawnSync');
+        try {
+            withInvocationGitReadObservation(() => withInvocationReadObservation(() => {
+                computeSnapshotFingerprint(repoRoot, 'git_auto', false, []);
+                const calls = spawn.mock.callCount();
+                assert.ok(calls > 0);
+                assert.equal(createWorkspaceSnapshotRequest(repoRoot).hasHeadChanges(['file.ts']), false);
+                assert.equal(createWorkspaceSnapshotRequest(repoRoot).hasHeadChanges([]), false);
+                assert.equal(spawn.mock.callCount(), calls);
+            }));
+        } finally { spawn.mock.restore(); }
+    });
+
+    it('HEAD scope checks preserve staged, unstaged, rename and cancelling-layer semantics and fail closed', () => {
+        const original = fs.readFileSync(path.join(repoRoot, 'file.ts'));
+        const changed = 'export const a = 2;\n';
+        const check = (expected: boolean, paths = ['file.ts']) =>
+            assert.equal(createWorkspaceSnapshotRequest(repoRoot).hasHeadChanges(paths), expected);
+        fs.writeFileSync(path.join(repoRoot, 'file.ts'), changed);
+        check(true);
+        check(false, ['other.ts']);
+        execFileSync('git', ['-C', repoRoot, 'add', 'file.ts']);
+        check(true);
+        fs.writeFileSync(path.join(repoRoot, 'file.ts'), original);
+        check(false);
+        fs.writeFileSync(path.join(repoRoot, 'file.ts'), changed);
+        execFileSync('git', ['-C', repoRoot, 'mv', 'file.ts', 'renamed.ts']);
+        check(true);
+        check(true, ['renamed.ts']);
+        const native = require('node:child_process') as typeof import('node:child_process');
+        const spawn = native.spawnSync;
+        const failed = mock.method(native, 'spawnSync', (...args: Parameters<typeof spawn>) =>
+            args[1]?.includes('--quiet') ? { status: null, error: new Error('probe failed') } : spawn(...args));
+        try { check(true); } finally { failed.mock.restore(); }
+        fs.renameSync(path.join(repoRoot, '.git'), path.join(repoRoot, '.git-unavailable'));
+        assert.throws(() => check(true), /git|fingerprint/iu);
+    });
+
     describe('readHeadSha', () => {
+        it('shares HEAD file evidence and detects a detached HEAD changing during an invocation', () => {
+            const expected = readHeadSha(repoRoot);
+            withInvocationReadObservation(() => {
+                assert.equal(readHeadSha(repoRoot), expected);
+                assert.equal(readHeadSha(repoRoot), expected);
+            });
+            assert.throws(() => withInvocationReadObservation(() => {
+                assert.equal(readHeadSha(repoRoot), expected);
+                fs.writeFileSync(path.join(repoRoot, '.git', 'HEAD'), '1'.repeat(40) + '\n');
+                readHeadSha(repoRoot);
+            }), /changed|identity|observation/i);
+        });
+        it('reads packed branch refs through authenticated invocation observations', () => {
+            const expected = readHeadSha(repoRoot);
+            execFileSync('git', ['pack-refs', '--all'], { cwd: repoRoot });
+            assert.equal(withInvocationReadObservation(() => readHeadSha(repoRoot)), expected);
+        });
+
         it('returns HEAD sha for a valid repo', () => {
             const sha = readHeadSha(repoRoot);
             assert.ok(sha, 'HEAD sha should be non-null');
@@ -136,6 +275,210 @@ describe('gates/workspace-snapshot-cache', () => {
             assert.notEqual(fp1.fingerprint, fp2.fingerprint);
         });
 
+        it('streams complete large binary fingerprints through cache hits with bounded reads', () => {
+            const largeFilePath = path.join(repoRoot, 'large.bin');
+            const largeContent = Buffer.alloc((2 * 1024 * 1024) + 19, 0x5a);
+            largeContent[largeContent.length - 1] = 0x7f;
+            fs.writeFileSync(largeFilePath, largeContent);
+
+            const fsModule = require('node:fs') as typeof import('node:fs');
+            const originalOpenSync = fsModule.openSync;
+            const originalCloseSync = fsModule.closeSync;
+            const originalReadSync = fsModule.readSync;
+            const originalReadFileSync = fsModule.readFileSync;
+            const targetDescriptors = new Set<number>();
+            const targetReadLengths: number[] = [];
+
+            fsModule.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+                const descriptor = originalOpenSync(filePath, flags, mode);
+                if (path.resolve(String(filePath)) === path.resolve(largeFilePath)) {
+                    targetDescriptors.add(descriptor);
+                }
+                return descriptor;
+            }) as typeof originalOpenSync;
+            fsModule.closeSync = ((descriptor: number) => {
+                targetDescriptors.delete(descriptor);
+                return originalCloseSync(descriptor);
+            }) as typeof originalCloseSync;
+            fsModule.readSync = ((
+                descriptor: number,
+                buffer: NodeJS.ArrayBufferView,
+                offset: number,
+                length: number,
+                position: number | bigint | null
+            ) => {
+                if (targetDescriptors.has(descriptor)) targetReadLengths.push(length);
+                return originalReadSync(descriptor, buffer, offset, length, position);
+            }) as typeof originalReadSync;
+            fsModule.readFileSync = ((filePath: fs.PathOrFileDescriptor, options?: unknown) => {
+                if (typeof filePath !== 'number' && path.resolve(String(filePath)) === path.resolve(largeFilePath)) {
+                    throw new Error('large fingerprint file must not be buffered by readFileSync');
+                }
+                return originalReadFileSync(filePath as never, options as never);
+            }) as typeof originalReadFileSync;
+
+            try {
+                const first = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+                const second = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+                assert.equal(first.cache_hit, false);
+                assert.equal(second.cache_hit, true);
+                assert.ok(second.changed_files.includes('large.bin'));
+                assert.ok(targetReadLengths.length > 2);
+                assert.ok(Math.max(...targetReadLengths) <= 64 * 1024);
+
+                const descriptor = fs.openSync(largeFilePath, 'r+');
+                try {
+                    fs.writeSync(descriptor, Buffer.from([0x01]), 0, 1, largeContent.length - 1);
+                } finally {
+                    fs.closeSync(descriptor);
+                }
+                const afterTailMutation = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+                assert.equal(afterTailMutation.cache_hit, false);
+                assert.notEqual(afterTailMutation.scope_content_sha256, second.scope_content_sha256);
+            } finally {
+                fsModule.openSync = originalOpenSync;
+                fsModule.closeSync = originalCloseSync;
+                fsModule.readSync = originalReadSync;
+                fsModule.readFileSync = originalReadFileSync;
+            }
+        });
+
+        it('fails closed when an untracked file changes between streamed chunks', () => {
+            const changingFilePath = path.join(repoRoot, 'changing.bin');
+            fs.writeFileSync(changingFilePath, Buffer.alloc((256 * 1024) + 7, 0x31));
+
+            const fsModule = require('node:fs') as typeof import('node:fs');
+            const originalOpenSync = fsModule.openSync;
+            const originalCloseSync = fsModule.closeSync;
+            const originalReadSync = fsModule.readSync;
+            const targetDescriptors = new Set<number>();
+            let mutationInjected = false;
+
+            fsModule.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+                const descriptor = originalOpenSync(filePath, flags, mode);
+                if (path.resolve(String(filePath)) === path.resolve(changingFilePath)) {
+                    targetDescriptors.add(descriptor);
+                }
+                return descriptor;
+            }) as typeof originalOpenSync;
+            fsModule.closeSync = ((descriptor: number) => {
+                targetDescriptors.delete(descriptor);
+                return originalCloseSync(descriptor);
+            }) as typeof originalCloseSync;
+            fsModule.readSync = ((
+                descriptor: number,
+                buffer: NodeJS.ArrayBufferView,
+                offset: number,
+                length: number,
+                position: number | bigint | null
+            ) => {
+                const bytesRead = originalReadSync(descriptor, buffer, offset, length, position);
+                if (targetDescriptors.has(descriptor) && bytesRead > 0 && !mutationInjected) {
+                    mutationInjected = true;
+                    fs.appendFileSync(changingFilePath, Buffer.from([0x32]));
+                }
+                return bytesRead;
+            }) as typeof originalReadSync;
+
+            try {
+                assert.throws(
+                    () => computeSnapshotFingerprint(repoRoot, 'git_auto', true, []),
+                    /changed while hashing/u
+                );
+                assert.equal(mutationInjected, true);
+            } finally {
+                fsModule.openSync = originalOpenSync;
+                fsModule.closeSync = originalCloseSync;
+                fsModule.readSync = originalReadSync;
+            }
+        });
+
+        it('fails closed when a symlink is replaced after target hashing', () => {
+            const linkPath = path.join(repoRoot, 'link.ts');
+            const targetPath = path.join(repoRoot, 'target-a.ts');
+            fs.writeFileSync(linkPath, 'placeholder\n', 'utf8');
+            fs.writeFileSync(targetPath, 'export const target = "a";\n', 'utf8');
+
+            const fsModule = require('node:fs') as typeof import('node:fs');
+            const originalLstatSync = fsModule.lstatSync;
+            const originalReadlinkSync = fsModule.readlinkSync;
+            const originalRealpathSync = fsModule.realpathSync;
+            const originalStatSync = fsModule.statSync;
+            const originalLinkStat = originalLstatSync(linkPath);
+            const simulatedLinkStat = {
+                ...originalLinkStat,
+                isSymbolicLink: () => true
+            } as fs.Stats;
+            let linkTargetReads = 0;
+
+            Reflect.set(fsModule, 'lstatSync', ((filePath: fs.PathLike, options?: unknown) => (
+                path.resolve(String(filePath)) === path.resolve(linkPath)
+                    ? simulatedLinkStat
+                    : originalLstatSync(filePath, options as never)
+            )) as typeof originalLstatSync);
+            fsModule.readlinkSync = ((filePath: fs.PathLike, options?: unknown) => {
+                if (path.resolve(String(filePath)) !== path.resolve(linkPath)) {
+                    return originalReadlinkSync(filePath, options as never);
+                }
+                linkTargetReads += 1;
+                return linkTargetReads === 1 ? 'target-a.ts' : 'target-b.ts';
+            }) as typeof originalReadlinkSync;
+            const mockedRealpathSync = ((filePath: fs.PathLike, options?: unknown) => (
+                path.resolve(String(filePath)) === path.resolve(linkPath)
+                    ? targetPath
+                    : originalRealpathSync(filePath, options as never)
+            )) as typeof originalRealpathSync;
+            Object.defineProperty(mockedRealpathSync, 'native', {
+                ...Object.getOwnPropertyDescriptor(originalRealpathSync, 'native'),
+                value: ((filePath: fs.PathLike, options?: unknown) => originalRealpathSync.native(
+                    path.resolve(String(filePath)) === path.resolve(linkPath) ? targetPath : filePath,
+                    options as never
+                )) as typeof originalRealpathSync.native
+            });
+            fsModule.realpathSync = mockedRealpathSync;
+            Reflect.set(fsModule, 'statSync', ((filePath: fs.PathLike, options?: unknown) => (
+                path.resolve(String(filePath)) === path.resolve(linkPath)
+                    ? originalStatSync(targetPath, options as never)
+                    : originalStatSync(filePath, options as never)
+            )) as typeof originalStatSync);
+
+            try {
+                assert.throws(
+                    () => computeSnapshotFingerprint(repoRoot, 'explicit_changed_files', true, ['link.ts']),
+                    /changed while hashing/u
+                );
+                assert.ok(linkTargetReads >= 2);
+            } finally {
+                Reflect.set(fsModule, 'lstatSync', originalLstatSync);
+                fsModule.readlinkSync = originalReadlinkSync;
+                fsModule.realpathSync = originalRealpathSync;
+                Reflect.set(fsModule, 'statSync', originalStatSync);
+            }
+        });
+
+        it('fails closed when a symlink target cannot be inspected', () => {
+            const pathStateModule = require(
+                '../../../../src/gates/workspace/worktree-path-state'
+            ) as typeof import('../../../../src/gates/workspace/worktree-path-state');
+            const originalGetSafeWorktreePathState = pathStateModule.getSafeWorktreePathState;
+            Reflect.set(pathStateModule, 'getSafeWorktreePathState', () => ({
+                status: 'symbolic_link',
+                size: 12,
+                link_sha256: 'link-digest',
+                link_target: 'blocked-target.ts',
+                target_status: 'unreviewable'
+            }));
+
+            try {
+                assert.throws(
+                    () => computeSnapshotFingerprint(repoRoot, 'explicit_changed_files', true, ['link.ts']),
+                    /changed while hashing/u
+                );
+            } finally {
+                Reflect.set(pathStateModule, 'getSafeWorktreePathState', originalGetSafeWorktreePathState);
+            }
+        });
+
         it('fingerprint changes when parameters differ', () => {
             const fp1 = computeSnapshotFingerprint(repoRoot, 'git_auto', true, []);
             const fp2 = computeSnapshotFingerprint(repoRoot, 'git_auto', false, []);
@@ -179,6 +522,129 @@ describe('gates/workspace-snapshot-cache', () => {
     });
 
     describe('performance characterization', () => {
+        it('evicts the oldest in-process snapshot when aggregate bytes exceed the budget', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            const originalGetWorkspaceSnapshot = compileGate.getWorkspaceSnapshot;
+            const padding = 'x'.repeat(6 * 1024 * 1024);
+            let snapshotBuilds = 0;
+            mock.method(compileGate, 'getWorkspaceSnapshot', ((
+                ...args: Parameters<typeof originalGetWorkspaceSnapshot>
+            ): ReturnType<typeof originalGetWorkspaceSnapshot> => {
+                snapshotBuilds += 1;
+                return {
+                    ...originalGetWorkspaceSnapshot(...args),
+                    cache_test_padding: padding
+                } as unknown as ReturnType<typeof originalGetWorkspaceSnapshot>;
+            }) as typeof originalGetWorkspaceSnapshot);
+
+            try {
+                for (const variant of ['one', 'two', 'three']) {
+                    const snapshot = getWorkspaceSnapshotCached(
+                        repoRoot,
+                        'git_auto',
+                        true,
+                        [`cache-budget-${variant}.ts`],
+                        { readOnly: true }
+                    );
+                    assert.equal(snapshot.cache_hit, false);
+                }
+                assert.equal(snapshotBuilds, 3);
+
+                const oldestVariant = getWorkspaceSnapshotCached(
+                    repoRoot,
+                    'git_auto',
+                    true,
+                    ['cache-budget-one.ts'],
+                    { readOnly: true }
+                );
+                assert.equal(oldestVariant.cache_hit, false);
+                assert.equal(snapshotBuilds, 4, 'oldest entry should be rebuilt after byte-budget eviction');
+            } finally {
+                invalidateSnapshotCache(repoRoot);
+                mock.restoreAll();
+            }
+        });
+
+        it('keeps persisted-hit allocation steps and HMAC input bounded for a large snapshot payload', () => {
+            for (let index = 0; index < 256; index += 1) {
+                fs.writeFileSync(
+                    path.join(repoRoot, `large-snapshot-${String(index).padStart(3, '0')}.ts`),
+                    `export const value${index} = ${index};\n`,
+                    'utf8'
+                );
+            }
+            const cryptoModule = require('node:crypto') as typeof import('node:crypto');
+            const originalCreateHmac = cryptoModule.createHmac;
+            const originalStructuredClone = globalThis.structuredClone;
+            const originalStringify = JSON.stringify;
+            const hmacUpdateBytes: number[] = [];
+            let snapshotCloneCount = 0;
+            let fullSnapshotSerializationCount = 0;
+            const isWorkspaceSnapshot = (value: unknown): boolean => Boolean(
+                value
+                && typeof value === 'object'
+                && Array.isArray((value as { changed_files?: unknown }).changed_files)
+                && (value as { changed_file_stats?: unknown }).changed_file_stats
+            );
+            mock.method(cryptoModule, 'createHmac', ((...args: Parameters<typeof originalCreateHmac>) => {
+                const hmac = originalCreateHmac(...args);
+                const originalUpdate = hmac.update.bind(hmac);
+                (hmac as unknown as {
+                    update(data: string | NodeJS.ArrayBufferView, inputEncoding?: BufferEncoding): typeof hmac;
+                }).update = (data, inputEncoding) => {
+                    hmacUpdateBytes.push(
+                        typeof data === 'string'
+                            ? Buffer.byteLength(data, inputEncoding)
+                            : data.byteLength
+                    );
+                    return originalUpdate(data as never, inputEncoding as never);
+                };
+                return hmac;
+            }) as typeof cryptoModule.createHmac);
+            mock.method(globalThis, 'structuredClone', ((value: unknown, options?: StructuredSerializeOptions) => {
+                if (isWorkspaceSnapshot(value)) snapshotCloneCount += 1;
+                return originalStructuredClone(value, options);
+            }) as typeof structuredClone);
+            mock.method(JSON, 'stringify', ((value: unknown, ...args: unknown[]) => {
+                if (isWorkspaceSnapshot(value)) fullSnapshotSerializationCount += 1;
+                return originalStringify(value, ...(args as []));
+            }) as typeof JSON.stringify);
+            try {
+                const first = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+                assert.equal(first.cache_hit, false);
+                const cachePath = resolveSnapshotCachePath(repoRoot);
+                const persisted = readSnapshotCache(cachePath);
+                assert.ok(persisted);
+                const persistedBytes = fs.statSync(cachePath).size;
+                assert.ok(persistedBytes > 32 * 1024, `expected a large cache fixture, received ${persistedBytes} bytes`);
+
+                assert.equal(invalidateSnapshotCache(repoRoot), true);
+                writeSnapshotCache(cachePath, persisted);
+                hmacUpdateBytes.length = 0;
+                snapshotCloneCount = 0;
+                fullSnapshotSerializationCount = 0;
+                const cached = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+
+                assert.equal(cached.cache_hit, true);
+                assert.ok(
+                    snapshotCloneCount > 0 && snapshotCloneCount <= 2,
+                    `persisted hit should use at most two snapshot clones, received ${snapshotCloneCount}`
+                );
+                assert.equal(fullSnapshotSerializationCount, 0, 'persisted hit must not stringify the full snapshot');
+                assert.ok(hmacUpdateBytes.length > 0);
+                assert.ok(
+                    Math.max(...hmacUpdateBytes) <= 160,
+                    `expected compact HMAC input, received ${Math.max(...hmacUpdateBytes)} bytes`
+                );
+                assert.ok(
+                    persistedBytes > Math.max(...hmacUpdateBytes) * 200,
+                    'large persisted payload must not be replayed through HMAC authentication'
+                );
+            } finally {
+                mock.restoreAll();
+            }
+        });
+
         it('rejects mixed workspace generations across shared audit and report consumers', () => {
             const childProcessModule = require('node:child_process') as typeof import('node:child_process');
             const originalSpawnSync = childProcessModule.spawnSync;
@@ -264,11 +730,43 @@ describe('gates/workspace-snapshot-cache', () => {
             }
         });
 
+        it('keeps distinct request-local snapshots for explicit ignored generated runtime files', () => {
+            const generatedRelativePath = 'runtime/.reviews-index.lock/owner.json';
+            const generatedPath = path.join(repoRoot, ...generatedRelativePath.split('/'));
+            fs.mkdirSync(path.dirname(generatedPath), { recursive: true });
+            fs.writeFileSync(generatedPath, '{"generated":true}\n', 'utf8');
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+
+            const request = createWorkspaceSnapshotRequest(repoRoot);
+            const withoutGenerated = request.read('explicit_changed_files', false, ['file.ts']);
+            const withGenerated = request.read(
+                'explicit_changed_files',
+                false,
+                ['file.ts', generatedRelativePath]
+            );
+
+            assert.notStrictEqual(withGenerated, withoutGenerated);
+            assert.deepEqual(withoutGenerated.changed_files, ['file.ts']);
+            assert.deepEqual(withoutGenerated.ignored_generated_runtime_files, []);
+            assert.deepEqual(withGenerated.changed_files, ['file.ts']);
+            assert.deepEqual(withGenerated.ignored_generated_runtime_files, [generatedRelativePath]);
+            assert.strictEqual(
+                request.read('explicit_changed_files', false, ['file.ts']),
+                withoutGenerated
+            );
+            assert.strictEqual(
+                request.read('explicit_changed_files', false, ['file.ts', generatedRelativePath]),
+                withGenerated
+            );
+        });
+
         it('rejects foreign and forged workspace snapshot requests', () => {
             const request = createWorkspaceSnapshotRequest(repoRoot);
             assert.strictEqual(resolveWorkspaceSnapshotRequest(repoRoot, request), request);
             const forgedRequest = {
                 repo_root: repoRoot,
+                hasHeadChanges: request.hasHeadChanges,
+                hasUnstagedChanges: request.hasUnstagedChanges,
                 read: request.read
             };
             const rejectsForgedRequest = /not factory-authenticated for the requested repository root/u;
@@ -352,9 +850,14 @@ describe('gates/workspace-snapshot-cache', () => {
             fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
             execFileSync('git', ['-C', repoRoot, 'add', 'file.ts'], { stdio: 'ignore' });
             const stagedSnapshot = getWorkspaceSnapshot(repoRoot, 'git_staged_only', false, []);
+            const worktreeSnapshot = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, stagedSnapshot.changed_files);
             const closeoutPath = path.join(tempDir, 'closeout.json');
             fs.writeFileSync(closeoutPath, JSON.stringify({
                 implementation_summary: {
+                    changed_files: stagedSnapshot.changed_files,
+                    changed_files_sha256: stagedSnapshot.changed_files_sha256,
+                    scope_content_sha256: stagedSnapshot.scope_content_sha256,
+                    worktree_scope_content_sha256: worktreeSnapshot.scope_content_sha256,
                     audited_scope_provenance: {
                         use_staged: true,
                         detection_source: 'git_staged_only',
@@ -424,12 +927,14 @@ describe('gates/workspace-snapshot-cache', () => {
             const fsModule = require('node:fs') as typeof import('node:fs');
             const originalRealpathSync = fsModule.realpathSync;
             let repoRealpathCalls = 0;
-            fsModule.realpathSync = ((targetPath: fs.PathLike, options?: BufferEncoding | null) => {
+            const countedRealpathSync = ((targetPath: fs.PathLike, options?: BufferEncoding | null) => {
                 if (path.resolve(String(targetPath)) === path.resolve(repoRoot)) {
                     repoRealpathCalls += 1;
                 }
                 return originalRealpathSync(targetPath, options as never);
             }) as typeof fsModule.realpathSync;
+            Object.defineProperty(countedRealpathSync, 'native', Object.getOwnPropertyDescriptor(originalRealpathSync, 'native')!);
+            fsModule.realpathSync = countedRealpathSync;
             try {
                 computeSnapshotFingerprint(repoRoot, 'explicit_changed_files', true, ['file.ts', 'extra.ts']);
 
@@ -444,27 +949,18 @@ describe('gates/workspace-snapshot-cache', () => {
         it('round-trips a valid cache entry', () => {
             const cachePath = path.join(tempDir, 'cache.json');
             fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
-            const entry: WorkspaceSnapshotCacheEntry = {
-                cache_version: 4,
-                fingerprint: 'abc123',
-                snapshot: getWorkspaceSnapshot(repoRoot, 'git_auto', true, []),
-                timestamp_utc: new Date().toISOString(),
-                params: {
-                    repo_root: '/repo',
-                    detection_source: 'git_auto',
-                    include_untracked: true,
-                    explicit_changed_files_hash: null
-                },
-                git_state: {
-                    head_sha: 'abc',
-                    index_mtime_ms: 12345,
-                    index_size: 678
-                }
-            };
+            getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+            const entry = readSnapshotCache(resolveSnapshotCachePath(repoRoot));
+            assert.ok(entry);
             writeSnapshotCache(cachePath, entry);
             const read = readSnapshotCache(cachePath);
             assert.ok(read);
-            assert.equal(read.fingerprint, 'abc123');
+            assert.match(read.fingerprint, /^[0-9a-f]{64}$/u);
+            assert.match(read.integrity.snapshot_sha256, /^[0-9a-f]{64}$/u);
+            assert.match(read.integrity.params_sha256, /^[0-9a-f]{64}$/u);
+            assert.match(read.integrity.workspace_identity_sha256, /^[0-9a-f]{64}$/u);
+            assert.match(read.integrity.entry_sha256, /^[0-9a-f]{64}$/u);
+            assert.match(read.integrity.entry_hmac_sha256, /^[0-9a-f]{64}$/u);
             assert.deepEqual(read.snapshot.changed_files, ['file.ts']);
         });
 
@@ -479,6 +975,38 @@ describe('gates/workspace-snapshot-cache', () => {
             assert.equal(readSnapshotCache(cachePath), null);
         });
 
+        it('rejects oversized persisted cache files before parsing or materialization', () => {
+            const cachePath = path.join(tempDir, 'oversized.json');
+            fs.writeFileSync(cachePath, Buffer.alloc((8 * 1024 * 1024) + 1, 0x7b));
+
+            assert.equal(readSnapshotCache(cachePath), null);
+        });
+
+        it('refuses to write cache entries above the persisted byte budget', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+            const entry = readSnapshotCache(resolveSnapshotCachePath(repoRoot));
+            assert.ok(entry);
+            const oversized = structuredClone(entry) as WorkspaceSnapshotCacheEntry;
+            oversized.snapshot.changed_files = ['x'.repeat((8 * 1024 * 1024) + 1)];
+            const originalStringify = JSON.stringify;
+            let fullEntrySerializationAttempted = false;
+            mock.method(JSON, 'stringify', ((value: unknown, ...args: unknown[]) => {
+                if (value === oversized) fullEntrySerializationAttempted = true;
+                return originalStringify(value, ...(args as []));
+            }) as typeof JSON.stringify);
+
+            try {
+                assert.throws(
+                    () => writeSnapshotCache(path.join(tempDir, 'oversized-write.json'), oversized),
+                    /exceeds 8388608 bytes/u
+                );
+                assert.equal(fullEntrySerializationAttempted, false);
+            } finally {
+                mock.restoreAll();
+            }
+        });
+
         it('returns null for wrong cache version', () => {
             const cachePath = path.join(tempDir, 'old.json');
             fs.writeFileSync(cachePath, JSON.stringify({ cache_version: 1, fingerprint: 'x', snapshot: {} }), 'utf8');
@@ -486,37 +1014,14 @@ describe('gates/workspace-snapshot-cache', () => {
         });
 
         it('returns null for current-version snapshots without changed file stats', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
+            const entry = readSnapshotCache(resolveSnapshotCachePath(repoRoot));
+            assert.ok(entry, 'the native producer must create a valid current-version entry');
+            const withoutStats = structuredClone(entry);
+            delete (withoutStats.snapshot as Partial<typeof withoutStats.snapshot>).changed_file_stats;
             const cachePath = path.join(tempDir, 'missing-stats.json');
-            fs.writeFileSync(cachePath, JSON.stringify({
-                cache_version: 4,
-                fingerprint: 'abc123',
-                snapshot: {
-                    detection_source: 'git_auto',
-                    use_staged: false,
-                    include_untracked: true,
-                    changed_files: ['file.ts'],
-                    changed_files_count: 1,
-                    ignored_generated_runtime_files: [],
-                    ignored_generated_runtime_files_count: 0,
-                    additions_total: 1,
-                    deletions_total: 0,
-                    changed_lines_total: 1,
-                    changed_files_sha256: 'deadbeef',
-                    scope_content_sha256: 'feedface',
-                    scope_sha256: 'cafebabe'
-                },
-                params: {
-                    repo_root: '/repo',
-                    detection_source: 'git_auto',
-                    include_untracked: true,
-                    explicit_changed_files_hash: null
-                },
-                git_state: {
-                    head_sha: 'abc',
-                    index_mtime_ms: 12345,
-                    index_size: 678
-                }
-            }), 'utf8');
+            fs.writeFileSync(cachePath, JSON.stringify(withoutStats), 'utf8');
             assert.equal(readSnapshotCache(cachePath), null);
         });
     });
@@ -541,6 +1046,146 @@ describe('gates/workspace-snapshot-cache', () => {
             assert.deepEqual(second.changed_files, first.changed_files);
             assert.equal(second.changed_lines_total, first.changed_lines_total);
             assert.equal(second.scope_sha256, first.scope_sha256);
+        });
+
+        it('accepts an authenticated persisted entry after process-local cache eviction', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            const first = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            const cachePath = resolveSnapshotCachePath(repoRoot);
+            const persisted = readSnapshotCache(cachePath);
+            assert.ok(persisted);
+
+            assert.equal(invalidateSnapshotCache(repoRoot), true);
+            writeSnapshotCache(cachePath, persisted);
+
+            const fromPersistedCache = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            assert.equal(fromPersistedCache.cache_hit, true);
+            assert.deepEqual(fromPersistedCache.changed_files, first.changed_files);
+            assert.equal(fromPersistedCache.scope_content_sha256, first.scope_content_sha256);
+            assert.equal(fromPersistedCache.scope_sha256, first.scope_sha256);
+        });
+
+        it('treats malformed persisted cache parameters as a cache miss', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            const expected = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            const cachePath = resolveSnapshotCachePath(repoRoot);
+            const persisted = readSnapshotCache(cachePath);
+            assert.ok(persisted);
+            invalidateSnapshotCache(repoRoot);
+
+            const malformed = structuredClone(persisted) as WorkspaceSnapshotCacheEntry;
+            malformed.params = {} as WorkspaceSnapshotCacheEntry['params'];
+            malformed.integrity.params_sha256 = hashCanonicalForgery(malformed.params);
+            writeSnapshotCache(cachePath, malformed);
+
+            const resolved = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            assert.equal(resolved.cache_hit, false);
+            assert.equal(resolved.scope_sha256, expected.scope_sha256);
+        });
+
+        it('rejects a forged persisted snapshot payload and recomputes canonical scope', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            const expected = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            const cachePath = resolveSnapshotCachePath(repoRoot);
+            const persisted = readSnapshotCache(cachePath);
+            assert.ok(persisted);
+            invalidateSnapshotCache(repoRoot);
+
+            const forged = structuredClone(persisted) as WorkspaceSnapshotCacheEntry;
+            forged.snapshot.changed_file_stats['file.ts'].additions += 10;
+            forged.snapshot.changed_file_stats['file.ts'].changed_lines += 10;
+            forged.snapshot.additions_total += 10;
+            forged.snapshot.changed_lines_total += 10;
+            forged.snapshot.scope_content_sha256 = 'f'.repeat(64);
+            forged.snapshot.scope_sha256 = createHash('sha256').update([
+                forged.snapshot.detection_source,
+                forged.snapshot.use_staged,
+                forged.snapshot.include_untracked,
+                forged.snapshot.changed_files_count,
+                forged.snapshot.changed_lines_total,
+                forged.snapshot.changed_files_sha256,
+                forged.snapshot.scope_content_sha256
+            ].join('|')).digest('hex');
+            recomputeAttackerControlledHashes(forged);
+            writeSnapshotCache(cachePath, forged);
+
+            const resolved = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            assert.equal(resolved.cache_hit, false);
+            assert.deepEqual(resolved.changed_file_stats, expected.changed_file_stats);
+            assert.equal(resolved.scope_sha256, expected.scope_sha256);
+        });
+
+        it('rejects persisted cache entries with mismatched request parameters or scope bindings', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            const cachePath = resolveSnapshotCachePath(repoRoot);
+            const persisted = readSnapshotCache(cachePath);
+            assert.ok(persisted);
+            invalidateSnapshotCache(repoRoot);
+
+            const mismatchedParams = structuredClone(persisted) as WorkspaceSnapshotCacheEntry;
+            mismatchedParams.params.detection_source = 'explicit_changed_files';
+            writeSnapshotCache(cachePath, mismatchedParams);
+            const afterParamsMismatch = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            assert.equal(afterParamsMismatch.cache_hit, false);
+
+            const refreshed = readSnapshotCache(cachePath);
+            assert.ok(refreshed);
+            invalidateSnapshotCache(repoRoot);
+            const mismatchedScope = structuredClone(refreshed) as WorkspaceSnapshotCacheEntry;
+            mismatchedScope.snapshot.scope_sha256 = '0'.repeat(64);
+            writeSnapshotCache(cachePath, mismatchedScope);
+            const afterScopeMismatch = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            assert.equal(afterScopeMismatch.cache_hit, false);
+            assert.notEqual(afterScopeMismatch.scope_sha256, '0'.repeat(64));
+        });
+
+        it('rejects a stale persisted workspace generation without TTL authority', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            const stale = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            const cachePath = resolveSnapshotCachePath(repoRoot);
+            const persisted = readSnapshotCache(cachePath);
+            assert.ok(persisted);
+            invalidateSnapshotCache(repoRoot);
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 3;\n', 'utf8');
+            writeSnapshotCache(cachePath, persisted);
+
+            const current = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
+            assert.equal(current.cache_hit, false);
+            assert.notEqual(current.scope_content_sha256, stale.scope_content_sha256);
+        });
+
+        it('rejects workspace mutation between fingerprint and snapshot generation', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            const childProcessModule = require('node:child_process') as typeof import('node:child_process');
+            const originalSpawnSync = childProcessModule.spawnSync;
+            const originalExecFileSync = childProcessModule.execFileSync;
+            let mutationInjected = false;
+            const injectMutationBeforeGitConfig = (command: string, args: readonly string[]): void => {
+                if (command === 'git' && args.includes('config') && !mutationInjected) {
+                    mutationInjected = true;
+                    fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 3;\n', 'utf8');
+                }
+            };
+            childProcessModule.spawnSync = ((command: string, args: string[], options: unknown) => {
+                injectMutationBeforeGitConfig(command, args);
+                return originalSpawnSync(command, args, options as never);
+            }) as typeof originalSpawnSync;
+            childProcessModule.execFileSync = ((command: string, args: string[], options: unknown) => {
+                injectMutationBeforeGitConfig(command, args);
+                return originalExecFileSync(command, args, options as never);
+            }) as typeof originalExecFileSync;
+            try {
+                assert.throws(
+                    () => getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []),
+                    /generation changed during authenticated snapshot resolution/u
+                );
+                assert.equal(mutationInjected, true);
+                assert.equal(readSnapshotCache(resolveSnapshotCachePath(repoRoot)), null);
+            } finally {
+                childProcessModule.spawnSync = originalSpawnSync;
+                childProcessModule.execFileSync = originalExecFileSync;
+            }
         });
 
         it('invalidates cache when file is staged', () => {
@@ -648,12 +1293,14 @@ describe('gates/workspace-snapshot-cache', () => {
 
         it('ignores generated runtime artifacts from git-auto untracked scope', () => {
             const generatedRelativePaths = [
-                'mnt/wsl/projects/missing/runtime/task-events/T-504.jsonl',
+                'garda-agent-orchestrator/runtime/task-events/T-504.jsonl',
                 'runtime/.runtime-mutation-generation.anchor.json',
                 'runtime/.runtime-mutation-generation/head.json',
                 'runtime/.runtime-mutation-generation/state-a.json',
                 'runtime/.runtime-mutation-generation/state-b.json',
-                'runtime/.runtime-mutation-generation.lock/owner.json'
+                'runtime/.runtime-mutation-generation.lock/owner.json',
+                'runtime/.reviews-index.lock/owner.json',
+                'runtime/.reviews-transaction.lock/owner.json'
             ];
             for (const generatedRelativePath of generatedRelativePaths) {
                 const generatedPath = path.join(repoRoot, generatedRelativePath);
@@ -670,16 +1317,25 @@ describe('gates/workspace-snapshot-cache', () => {
             assert.equal(result.ignored_generated_runtime_files_count, generatedRelativePaths.length);
         });
 
-        it('prevents generated runtime filtering from hiding user-owned lookalikes', () => {
-            const userOwnedRelativePath = 'src/runtime/.runtime-mutation-generation/state-a.json';
-            const userOwnedPath = path.join(repoRoot, userOwnedRelativePath);
-            fs.mkdirSync(path.dirname(userOwnedPath), { recursive: true });
-            fs.writeFileSync(userOwnedPath, '{"userOwned":true}\n', 'utf8');
+        it('prevents generated runtime filtering from hiding unrelated lock names and user-owned lookalikes', () => {
+            const reviewableRelativePaths = [
+                'mnt/wsl/projects/missing/runtime/task-events/T-504.jsonl',
+                'runtime/.reviews-external.lock/owner.json',
+                'src/runtime/.reviews-index.lock/owner.json',
+                'src/runtime/.runtime-mutation-generation/state-a.json'
+            ];
+            for (const reviewableRelativePath of reviewableRelativePaths) {
+                const reviewablePath = path.join(repoRoot, reviewableRelativePath);
+                fs.mkdirSync(path.dirname(reviewablePath), { recursive: true });
+                fs.writeFileSync(reviewablePath, '{"userOwned":true}\n', 'utf8');
+            }
 
             const result = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
 
-            assert.ok(result.changed_files.includes(userOwnedRelativePath));
-            assert.ok(!result.ignored_generated_runtime_files.includes(userOwnedRelativePath));
+            assert.deepEqual(result.changed_files, reviewableRelativePaths.sort());
+            for (const reviewableRelativePath of reviewableRelativePaths) {
+                assert.ok(!result.ignored_generated_runtime_files.includes(reviewableRelativePath));
+            }
         });
 
         it('invalidates cache when untracked file content changes and includeUntracked=true', () => {

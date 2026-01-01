@@ -1,11 +1,22 @@
-import * as fs from 'node:fs';
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { readTaskTimelineValidationQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import * as path from 'node:path';
+import { cloneFrozenJson, cloneJson } from '../../core/immutable-json';
+import { readInvocationPathObservation } from '../../core/invocation-file-observation';
+import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead } from '../../core/invocation-read-observation';
+import { readTaskModeInvocationText, resolveTaskModeInvocationPath, taskModeInvocationRepoKey } from './task-mode-invocation-observation';
 
 import {
     normalizeOrchestratorStartBanner,
     ORCHESTRATOR_START_BANNER_EXAMPLES_INLINE
 } from '../../core/orchestrator-start-banner';
-import { assertValidTaskId } from '../../gate-runtime/task-events';
+import {
+    assertValidTaskId,
+    readTaskTimelineJsonlEntries,
+    taskTimelineAwareFileExists,
+    withTaskTimelineReadSnapshot
+} from '../../gate-runtime/task-events';
+import { withTaskTimelineFileReadSnapshot } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
 import { fileSha256, joinOrchestratorPath, normalizePath } from '../shared/helpers';
 import { normalizeDirtyWorkspaceBaseline } from '../workspace/dirty-worktree-protection';
 import { normalizeWorkflowConfigFileHashes } from '../workflow-config/workflow-config-work';
@@ -21,88 +32,167 @@ import { normalizeTaskModePathList, resolveTaskModeArtifactPath } from './task-m
 import { applyLegacyTaskModeIdentityBackfill, resolveLegacyRouteIdentity } from './task-mode-legacy-identity';
 
 function getTaskTimelinePath(repoRoot: string, taskId: string): string {
-    return joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${taskId}.jsonl`));
+    return resolveTaskModeInvocationPath(JSON.stringify(['timeline', taskModeInvocationRepoKey(repoRoot), taskId]),
+        () => joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${taskId}.jsonl`)));
 }
 
-function getLatestTaskModeTimelineMetadata(repoRoot: string, taskId: string): {
+function isTrustedTaskModeArtifact(filePath: string): boolean {
+    try {
+        return taskTimelineAwareFileExists(filePath);
+    } catch {
+        return false;
+    }
+}
+
+interface TaskModeTimelineMetadata {
     artifact_path: string | null;
     declares_runtime_identity_metadata: boolean;
     declares_start_banner: boolean;
     start_banner: string | null;
     declares_profile_policy_snapshot: boolean;
     profile_policy_snapshot_hash: string | null;
-} {
+    plan_binding: { guided: unknown; path: unknown; sha256: unknown } | null;
+    cycle_key: string;
+}
+
+
+function projectTaskModeTimelineMetadata(parsed: Readonly<Record<string, unknown>>, index: number): TaskModeTimelineMetadata | null {
+    try {
+                if (String(parsed.event_type || '').trim().toUpperCase() !== 'TASK_MODE_ENTERED') {
+                    return null;
+                }
+                const details = parsed.details && typeof parsed.details === 'object' && !Array.isArray(parsed.details)
+                    ? parsed.details as Record<string, unknown>
+                    : null;
+                const artifactPath = String(details?.artifact_path || details?.artifactPath || '').trim();
+                const declaresRuntimeIdentityMetadata = [
+                    'canonical_source_of_truth',
+                    'execution_provider_source',
+                    'reviewer_capability_level',
+                    'reviewer_expected_execution_mode',
+                    'reviewer_fallback_allowed',
+                    'reviewer_fallback_reason_required',
+                    'reviewer_subagent_launch_status',
+                    'reviewer_subagent_launch_route',
+                    'reviewer_subagent_launch_reason',
+                    'reviewer_subagent_launch_remediation',
+                    'runtime_identity_status',
+                    'runtime_identity_violations'
+                ].some((key) => Object.prototype.hasOwnProperty.call(details || {}, key));
+                const declaresStartBanner = Object.prototype.hasOwnProperty.call(details || {}, 'start_banner');
+                const profilePolicySnapshotHash = String(details?.profile_policy_snapshot_hash || '').trim().toLowerCase();
+                const validProfilePolicySnapshotHash = /^[a-f0-9]{64}$/u.test(profilePolicySnapshotHash)
+                    ? profilePolicySnapshotHash
+                    : null;
+                return {
+                    artifact_path: artifactPath ? normalizePath(artifactPath) : null,
+                    cycle_key: JSON.stringify([index, parsed.integrity]),
+                    declares_runtime_identity_metadata: declaresRuntimeIdentityMetadata,
+                    declares_start_banner: declaresStartBanner,
+                    start_banner: normalizeOrchestratorStartBanner(details?.start_banner),
+                    declares_profile_policy_snapshot: details?.profile_policy_snapshot_required === true
+                        || validProfilePolicySnapshotHash !== null,
+                    profile_policy_snapshot_hash: validProfilePolicySnapshotHash,
+                    plan_binding: ['plan_guided', 'plan_path', 'plan_sha256'].some(key => (
+                        Object.prototype.hasOwnProperty.call(details || {}, key)
+                    )) ? { guided: details?.plan_guided, path: details?.plan_path, sha256: details?.plan_sha256 } : null
+                };
+            } catch {
+                return null;
+            }
+}
+
+const TASK_MODE_TIMELINE_METADATA = createInvocationReadMemoKey<TaskModeTimelineMetadata>('task-mode-timeline-metadata');
+const TASK_MODE_EVIDENCE = createInvocationReadMemoKey<TaskModeEvidenceResult>('task-mode-evidence');
+
+function getLatestTaskModeTimelineMetadata(repoRoot: string, taskId: string): TaskModeTimelineMetadata {
+    return memoizeInvocationRead(TASK_MODE_TIMELINE_METADATA, JSON.stringify([taskModeInvocationRepoKey(repoRoot), taskId]),
+        () => {
+            const metadata = captureLatestTaskModeTimelineMetadata(repoRoot, taskId);
+            return isInvocationReadObservationActive() ? cloneFrozenJson(metadata) : metadata;
+        }).value;
+}
+
+function captureLatestTaskModeTimelineMetadata(repoRoot: string, taskId: string): TaskModeTimelineMetadata {
     const timelinePath = getTaskTimelinePath(repoRoot, taskId);
-    if (!fs.existsSync(timelinePath) || !fs.statSync(timelinePath).isFile()) {
+    return withTaskTimelineReadSnapshot(path.dirname(timelinePath), taskId, () => {
+        if (!taskTimelineAwareFileExists(timelinePath)) {
+            return {
+                artifact_path: null,
+                cycle_key: 'missing',
+                declares_runtime_identity_metadata: false,
+                declares_start_banner: false,
+                start_banner: null,
+                declares_profile_policy_snapshot: false,
+                profile_policy_snapshot_hash: null,
+                plan_binding: null
+            };
+        }
+
+        // Standalone task-mode keeps its original permissive legacy reader.
+        // Only the A1 navigator can reuse this already-authenticated projection.
+        const projection = isInvocationReadObservationActive() ? readTaskTimelineValidationQuery(timelinePath, taskId) : null;
+        if (projection && !projection.query.taskModeNormalizationFailed && projection.query.latestTaskMode) {
+            const latest = projection.query.latestTaskMode;
+            const metadata = projectTaskModeTimelineMetadata(latest.event, latest.ordinal);
+            if (metadata) return metadata;
+        }
+        const entries = readTaskTimelineJsonlEntries(timelinePath);
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+            countNextStepWork('visit:task_mode_timeline_event');
+            const parsed = entries[index].record;
+            if (!parsed) {
+                continue;
+            }
+            const metadata = projectTaskModeTimelineMetadata(parsed, index);
+            if (metadata) return metadata;
+        }
+
         return {
             artifact_path: null,
+            cycle_key: 'missing',
             declares_runtime_identity_metadata: false,
             declares_start_banner: false,
             start_banner: null,
             declares_profile_policy_snapshot: false,
-            profile_policy_snapshot_hash: null
+            profile_policy_snapshot_hash: null,
+            plan_binding: null
         };
-    }
+    });
+}
 
-    const lines = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .filter(function (line) {
-            return line.trim().length > 0;
-        });
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-        try {
-            const parsed = JSON.parse(lines[index]) as Record<string, unknown>;
-            if (String(parsed.event_type || '').trim().toUpperCase() !== 'TASK_MODE_ENTERED') {
-                continue;
-            }
-            const details = parsed.details && typeof parsed.details === 'object' && !Array.isArray(parsed.details)
-                ? parsed.details as Record<string, unknown>
-                : null;
-            const artifactPath = String(details?.artifact_path || details?.artifactPath || '').trim();
-            const declaresRuntimeIdentityMetadata = [
-                'canonical_source_of_truth',
-                'execution_provider_source',
-                'reviewer_capability_level',
-                'reviewer_expected_execution_mode',
-                'reviewer_fallback_allowed',
-                'reviewer_fallback_reason_required',
-                'reviewer_subagent_launch_status',
-                'reviewer_subagent_launch_route',
-                'reviewer_subagent_launch_reason',
-                'reviewer_subagent_launch_remediation',
-                'runtime_identity_status',
-                'runtime_identity_violations'
-            ].some((key) => Object.prototype.hasOwnProperty.call(details || {}, key));
-            const declaresStartBanner = Object.prototype.hasOwnProperty.call(details || {}, 'start_banner');
-            const profilePolicySnapshotHash = String(details?.profile_policy_snapshot_hash || '').trim().toLowerCase();
-            const validProfilePolicySnapshotHash = /^[a-f0-9]{64}$/u.test(profilePolicySnapshotHash)
-                ? profilePolicySnapshotHash
-                : null;
-            return {
-                artifact_path: artifactPath ? normalizePath(artifactPath) : null,
-                declares_runtime_identity_metadata: declaresRuntimeIdentityMetadata,
-                declares_start_banner: declaresStartBanner,
-                start_banner: normalizeOrchestratorStartBanner(details?.start_banner),
-                declares_profile_policy_snapshot: details?.profile_policy_snapshot_required === true
-                    || validProfilePolicySnapshotHash !== null,
-                profile_policy_snapshot_hash: validProfilePolicySnapshotHash
-            };
-        } catch {
-            continue;
-        }
-    }
-
-    return {
-        artifact_path: null,
-        declares_runtime_identity_metadata: false,
-        declares_start_banner: false,
-        start_banner: null,
-        declares_profile_policy_snapshot: false,
-        profile_policy_snapshot_hash: null
-    };
+interface CapturedTaskModeEvidence {
+    readonly evidence: TaskModeEvidenceResult;
+    readonly resolvedTaskId: string | null;
+    readonly validate: boolean;
 }
 
 export function getTaskModeEvidence(repoRoot: string, taskId: string | null, artifactPath = ''): TaskModeEvidenceResult {
+    const active = isInvocationReadObservationActive();
+    const build = (prepared?: { resolvedPath: string; timelineMetadata: TaskModeTimelineMetadata }): TaskModeEvidenceResult => {
+        const captured = captureTaskModeEvidence(repoRoot, taskId, artifactPath, prepared);
+        if (!active) return deriveTaskModeEvidence(captured);
+        return Object.freeze(deriveTaskModeEvidence(cloneFrozenJson(captured)));
+    };
+    if (!active) return build();
+    if (!taskId) return cloneJson(build());
+    const resolvedTaskId = assertValidTaskId(taskId);
+    const repoKey = taskModeInvocationRepoKey(repoRoot);
+    const resolvedPath = resolveTaskModeInvocationPath(
+        JSON.stringify(['artifact', repoKey, resolvedTaskId, artifactPath]),
+        () => resolveTaskModeArtifactPath(repoRoot, resolvedTaskId, artifactPath));
+    readInvocationPathObservation(resolvedPath);
+    const timelineMetadata = getLatestTaskModeTimelineMetadata(repoRoot, resolvedTaskId);
+    const retained = memoizeInvocationRead(TASK_MODE_EVIDENCE,
+        JSON.stringify([repoKey, resolvedTaskId, resolvedPath, timelineMetadata.cycle_key]),
+        () => build({ resolvedPath, timelineMetadata })).value;
+    return cloneJson(retained);
+}
+
+function captureTaskModeEvidence(
+    repoRoot: string, taskId: string | null, artifactPath: string,
+    prepared?: { resolvedPath: string; timelineMetadata: TaskModeTimelineMetadata }
+): CapturedTaskModeEvidence {
     const result: TaskModeEvidenceResult = {
         task_id: taskId,
         evidence_path: null,
@@ -164,13 +254,13 @@ export function getTaskModeEvidence(repoRoot: string, taskId: string | null, art
 
     if (!taskId) {
         result.evidence_status = 'TASK_ID_MISSING';
-        return result;
+        return { evidence: result, resolvedTaskId: taskId, validate: false };
     }
 
     const resolvedTaskId = assertValidTaskId(taskId);
-    const resolvedPath = resolveTaskModeArtifactPath(repoRoot, resolvedTaskId, artifactPath);
+    const resolvedPath = prepared?.resolvedPath ?? resolveTaskModeArtifactPath(repoRoot, resolvedTaskId, artifactPath);
     result.evidence_path = normalizePath(resolvedPath);
-    const timelineMetadata = getLatestTaskModeTimelineMetadata(repoRoot, resolvedTaskId);
+    const timelineMetadata = prepared?.timelineMetadata ?? getLatestTaskModeTimelineMetadata(repoRoot, resolvedTaskId);
     result.timeline_artifact_path = timelineMetadata.artifact_path;
     result.timeline_declares_runtime_identity_metadata = timelineMetadata.declares_runtime_identity_metadata;
     result.timeline_declares_start_banner = timelineMetadata.declares_start_banner;
@@ -178,17 +268,17 @@ export function getTaskModeEvidence(repoRoot: string, taskId: string | null, art
     result.timeline_declares_profile_policy_snapshot = timelineMetadata.declares_profile_policy_snapshot;
     result.timeline_profile_policy_snapshot_hash = timelineMetadata.profile_policy_snapshot_hash;
 
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+    if (!isTrustedTaskModeArtifact(resolvedPath)) {
         result.evidence_status = 'EVIDENCE_FILE_MISSING';
-        return result;
+        return { evidence: result, resolvedTaskId: taskId, validate: false };
     }
 
     let artifactObject: Record<string, unknown>;
     try {
-        artifactObject = JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) as Record<string, unknown>;
+        artifactObject = JSON.parse(readTaskModeInvocationText(resolvedPath)) as Record<string, unknown>;
     } catch {
         result.evidence_status = 'EVIDENCE_INVALID_JSON';
-        return result;
+        return { evidence: result, resolvedTaskId: taskId, validate: false };
     }
 
     result.evidence_hash = fileSha256(resolvedPath);
@@ -245,6 +335,28 @@ export function getTaskModeEvidence(repoRoot: string, taskId: string | null, art
         const planSummary = String(planObj.plan_summary || '').trim();
         if (planPath && planSha256 && planSummary) {
             result.plan = { plan_path: planPath, plan_sha256: planSha256, plan_summary: planSummary };
+        }
+    }
+    if (rawPlan != null && !result.plan) {
+        result.evidence_status = 'EVIDENCE_PLAN_METADATA_INVALID';
+        return { evidence: result, resolvedTaskId: taskId, validate: false };
+    }
+    const planBinding = timelineMetadata.plan_binding;
+    if (!planBinding && result.plan) {
+        result.evidence_status = 'EVIDENCE_PLAN_BINDING_MISSING';
+        return { evidence: result, resolvedTaskId: taskId, validate: false };
+    }
+    if (planBinding) {
+        const bindingMatches = planBinding.guided === true
+            ? !!result.plan && typeof planBinding.path === 'string' && typeof planBinding.sha256 === 'string'
+                && /^[a-f0-9]{64}$/u.test(planBinding.sha256)
+                && normalizePath(result.plan.plan_path) === normalizePath(planBinding.path)
+                && result.plan.plan_sha256 === planBinding.sha256
+            : planBinding.guided === false && rawPlan == null
+                && planBinding.path == null && planBinding.sha256 == null;
+        if (!bindingMatches) {
+            result.evidence_status = 'EVIDENCE_PLAN_BINDING_MISMATCH';
+            return { evidence: result, resolvedTaskId: taskId, validate: false };
         }
     }
     const rawMarkdownWorkingPlan = artifactObject.markdown_working_plan;
@@ -309,6 +421,15 @@ export function getTaskModeEvidence(repoRoot: string, taskId: string | null, art
         result.effective_depth_source = effectiveDepthSource;
     }
 
+    return { evidence: result, resolvedTaskId, validate: true };
+}
+
+/** All filesystem-dependent evidence is captured before this pure status derivation. */
+function deriveTaskModeEvidence(captured: CapturedTaskModeEvidence): TaskModeEvidenceResult {
+    countNextStepWork('derive:task_mode_evidence');
+    const result = { ...captured.evidence };
+    if (!captured.validate) return result;
+    const resolvedTaskId = captured.resolvedTaskId;
     if (result.evidence_task_id !== resolvedTaskId) {
         result.evidence_status = 'EVIDENCE_TASK_MISMATCH';
         return result;
@@ -413,6 +534,10 @@ export function getTaskModeEvidence(repoRoot: string, taskId: string | null, art
 
 export function getTaskModeEvidenceViolations(result: TaskModeEvidenceResult): string[] {
     const evidencePath = result.evidence_path || '<missing>';
+    const recovery = result.timeline_declares_profile_policy_snapshot
+        ? 'Preserve the remaining evidence and ask the operator to reset the task, then enter task mode again. '
+            + 'Do not regenerate the pinned policy or rerun enter-task-mode before the reset.'
+        : 'Run enter-task-mode before preflight/compile/review/completion gates.';
     switch (result.evidence_status) {
         case 'PASS':
             return [];
@@ -421,10 +546,16 @@ export function getTaskModeEvidenceViolations(result: TaskModeEvidenceResult): s
         case 'EVIDENCE_FILE_MISSING':
             return [
                 `Task-mode entry evidence missing: file not found at '${evidencePath}'. ` +
-                'Run enter-task-mode before preflight/compile/review/completion gates.'
+                recovery
             ];
         case 'EVIDENCE_INVALID_JSON':
-            return [`Task-mode entry evidence is invalid JSON at '${evidencePath}'. Re-run enter-task-mode.`];
+            return [`Task-mode entry evidence is invalid JSON at '${evidencePath}'. ${recovery}`];
+        case 'EVIDENCE_PLAN_METADATA_INVALID':
+            return ['Task-mode plan attachment metadata is malformed; original attachment cannot be verified.'];
+        case 'EVIDENCE_PLAN_BINDING_MISSING':
+            return ['Task-mode plan attachment is not bound to TASK_MODE_ENTERED timeline evidence.'];
+        case 'EVIDENCE_PLAN_BINDING_MISMATCH':
+            return ['Task-mode plan attachment does not match the original TASK_MODE_ENTERED timeline binding.'];
         case 'EVIDENCE_TASK_MISMATCH':
             return [
                 `Task-mode entry evidence task mismatch. Expected '${result.task_id}', got '${result.evidence_task_id}'.`
@@ -455,7 +586,7 @@ export function getTaskModeEvidenceViolations(result: TaskModeEvidenceResult): s
                 `TASK_MODE_ENTERED timeline banner '${result.timeline_start_banner || 'missing'}'.`
             ];
         case 'EVIDENCE_CANONICAL_SOURCE_OF_TRUTH_INVALID':
-            return ['Task-mode entry evidence is missing canonical_source_of_truth. Re-run enter-task-mode.'];
+            return ['Task-mode entry evidence is missing canonical_source_of_truth. ' + recovery];
         case 'EVIDENCE_EXECUTION_PROVIDER_SOURCE_INVALID':
             return [
                 `Task-mode entry evidence must record an explicit execution_provider_source (` +
@@ -469,7 +600,7 @@ export function getTaskModeEvidenceViolations(result: TaskModeEvidenceResult): s
         case 'EVIDENCE_RUNTIME_IDENTITY_NOT_RESOLVED':
             return [
                 `Task-mode entry evidence must record runtime_identity_status='resolved', got '${result.runtime_identity_status}'. ` +
-                'Re-run enter-task-mode with explicit runtime identity; legacy fallback and contradictory runtime identity are invalid.'
+                'Legacy fallback and contradictory runtime identity are invalid. ' + recovery
             ];
         case 'EVIDENCE_RUNTIME_IDENTITY_VIOLATIONS_PRESENT':
             return [
@@ -488,56 +619,59 @@ export function getTaskModeEvidenceViolations(result: TaskModeEvidenceResult): s
         case 'EVIDENCE_PROFILE_POLICY_SNAPSHOT_MISSING':
             return [
                 'Task-mode entry evidence is missing the required profile policy snapshot. ' +
-                'Re-run enter-task-mode so the effective review policy is locked before preflight.'
+                recovery
             ];
         case 'EVIDENCE_PROFILE_POLICY_SNAPSHOT_INVALID':
             return [
                 'Task-mode entry evidence has an invalid profile policy snapshot: ' +
-                (result.profile_policy_snapshot_violations.join(' ') || 'snapshot validation failed.')
+                (result.profile_policy_snapshot_violations.join(' ') || 'snapshot validation failed.') + ' ' + recovery
             ];
         case 'EVIDENCE_PROFILE_POLICY_SNAPSHOT_TIMELINE_HASH_MISSING':
             return [
                 'Task-mode entry evidence profile policy snapshot is not bound to the latest TASK_MODE_ENTERED timeline: ' +
-                'profile_policy_snapshot_hash is missing from the timeline event. Re-run enter-task-mode so the frozen policy snapshot is recorded in immutable task history.'
+                'profile_policy_snapshot_hash is missing from the timeline event. ' + recovery
             ];
         case 'EVIDENCE_PROFILE_POLICY_SNAPSHOT_STALE':
             return [
                 `Task-mode entry evidence profile policy snapshot hash '${result.profile_policy_snapshot_hash || 'missing'}' ` +
                 `does not match the latest TASK_MODE_ENTERED timeline hash '${result.timeline_profile_policy_snapshot_hash || 'missing'}'. ` +
-                'Re-run downstream gates with the current task-mode artifact.'
+                recovery
             ];
         case 'EVIDENCE_NOT_PASS':
             return [
                 `Task-mode entry evidence must be PASSED/PASS, got status='${result.evidence_status}', outcome='${result.evidence_outcome}'.`
             ];
         default:
-            return ['Task-mode entry evidence is missing or invalid. Re-run enter-task-mode.'];
+            return ['Task-mode entry evidence is missing or invalid. ' + recovery];
     }
 }
 
 export function collectTaskTimelineEventTypes(timelinePath: string, errors: string[]): Set<string> {
     const eventTypes = new Set<string>();
     const resolvedPath = path.resolve(String(timelinePath || ''));
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-        errors.push(`Task timeline not found: ${normalizePath(resolvedPath)}`);
-        return eventTypes;
-    }
-
-    const lines = fs.readFileSync(resolvedPath, 'utf8').split('\n').filter(function (line: string) {
-        return line.trim().length > 0;
-    });
-    for (const line of lines) {
-        try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
-            const eventType = String(parsed.event_type || '').trim().toUpperCase();
-            if (eventType) {
-                eventTypes.add(eventType);
-            }
-        } catch {
-            errors.push(`Task timeline contains invalid JSON line: ${normalizePath(resolvedPath)}`);
-            break;
+    return withTaskTimelineFileReadSnapshot(resolvedPath, () => {
+        if (!taskTimelineAwareFileExists(resolvedPath)) {
+            errors.push(`Task timeline not found: ${normalizePath(resolvedPath)}`);
+            return eventTypes;
         }
-    }
 
-    return eventTypes;
+        for (const timelineEntry of readTaskTimelineJsonlEntries(resolvedPath)) {
+            const parsed = timelineEntry.record;
+            if (!parsed) {
+                errors.push(`Task timeline contains invalid JSON line: ${normalizePath(resolvedPath)}`);
+                break;
+            }
+            try {
+                const eventType = String(parsed.event_type || '').trim().toUpperCase();
+                if (eventType) {
+                    eventTypes.add(eventType);
+                }
+            } catch {
+                errors.push(`Task timeline contains invalid JSON line: ${normalizePath(resolvedPath)}`);
+                break;
+            }
+        }
+
+        return eventTypes;
+    });
 }

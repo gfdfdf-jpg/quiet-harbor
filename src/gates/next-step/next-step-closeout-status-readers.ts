@@ -1,3 +1,5 @@
+import { readNavigationAuditCycle } from '../task-audit/task-audit-summary-navigation';
+import { readMaterializedTerminalProjection } from '../task-audit/task-audit-materialized-terminal';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
@@ -13,7 +15,10 @@ import {
 import {
     safeReadJson
 } from '../task-audit/task-audit-summary-collectors';
+import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../task-mode/no-op';
+import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../full-suite/full-suite-validation-results';
 import {
+    joinOrchestratorPath,
     normalizePath
 } from '../shared/helpers';
 import {
@@ -36,6 +41,7 @@ import {
     readPostDoneAuditedScopeFingerprint
 } from '../task-audit/task-audit-summary-drift';
 import { isPlainRecord } from '../../core/records';
+import { canonicalPathList } from '../shared/canonical-path-list';
 
 export interface NextStepFinalReportSummary {
     closeout_json_path: string;
@@ -68,7 +74,7 @@ function normalizeSha256(value: unknown): string | null {
 
 function getPreflightChangedFiles(preflight: Record<string, unknown> | null): string[] {
     return Array.isArray(preflight?.changed_files)
-        ? [...new Set(preflight.changed_files.map((entry) => normalizePath(entry)).filter(Boolean))].sort()
+        ? canonicalPathList(preflight.changed_files.map((entry) => normalizePath(entry)).filter(Boolean))
         : [];
 }
 
@@ -76,12 +82,10 @@ function getPostDoneAuditedChangedFiles(
     preflight: Record<string, unknown> | null,
     docImpactPath: string
 ): string[] {
-    return [
-        ...new Set([
-            ...getPreflightChangedFiles(preflight),
-            ...getDocImpactDeclaredDocsUpdated(docImpactPath).map((entry) => normalizePath(entry)).filter(Boolean)
-        ])
-    ].sort();
+    return canonicalPathList([
+        ...getPreflightChangedFiles(preflight),
+        ...getDocImpactDeclaredDocsUpdated(docImpactPath).map((entry) => normalizePath(entry)).filter(Boolean)
+    ]);
 }
 
 function isFinalReportCommitCommandSuggestion(value: string): boolean {
@@ -101,14 +105,17 @@ export function buildFinalReportOrder(summary: TaskAuditSummaryResult): string[]
     const reportOrder = contractOrder
         .map((entry) => entry === 'implementation summary' ? 'short agent-authored summary of what changed' : entry)
         .filter((entry) => !isFinalReportCommitCommandSuggestion(entry))
-        .filter((entry) => entry !== 'Do you want me to commit now? (yes/no)' && entry !== 'No commit confirmation required.')
+        .filter((entry) => entry !== 'No commit confirmation required.')
+        .filter((entry) => entry !== 'Do you want me to commit now? (yes/no)' || entry === summary.final_report_contract.commit_question)
         .filter((entry) => String(entry || '').trim().length > 0);
     if (
-        isFinalReportCommitCommandSuggestion(summary.final_report_contract.commit_command_suggestion || '') &&
-        summary.final_report_contract.commit_question === 'Do you want me to commit now? (yes/no)'
+        isFinalReportCommitCommandSuggestion(summary.final_report_contract.commit_command_suggestion || '')
     ) {
-        reportOrder.push(summary.final_report_contract.commit_command_suggestion);
-        reportOrder.push(summary.final_report_contract.commit_question);
+        const question = summary.final_report_contract.commit_question;
+        const questionIndex = question ? reportOrder.indexOf(question) : -1;
+        if (questionIndex >= 0) reportOrder.splice(questionIndex, 0, summary.final_report_contract.commit_command_suggestion);
+        else reportOrder.push(summary.final_report_contract.commit_command_suggestion);
+        if (question && questionIndex < 0) reportOrder.push(question);
     }
     return reportOrder;
 }
@@ -116,10 +123,46 @@ export function buildFinalReportOrder(summary: TaskAuditSummaryResult): string[]
 function finalCloseoutMatchesCurrentCycle(
     expected: TaskAuditSummaryResult['final_closeout']['cycle_binding'] | null | undefined,
     actualPayload: Record<string, unknown>,
-    repoRoot: string
+    repoRoot: string,
+    reviewsRoot: string,
+    taskId: string,
+    eventsRoot: string
 ): boolean {
     const expectedBinding = expected || null;
     const actualBinding = getCycleBindingSnapshotFromPayload(actualPayload, repoRoot);
+    if (expectedBinding?.no_op_sha256 || (actualBinding && !actualBinding.compile_gate_timestamp)) {
+        const preflightPath = path.join(reviewsRoot, `${taskId}-preflight.json`);
+        const preflight = safeReadJson(preflightPath);
+        const noOpEvidence = getNoOpEvidence(
+            repoRoot,
+            taskId,
+            path.join(reviewsRoot, `${taskId}-no-op.json`),
+            preflightPath
+        );
+        const currentNoOpEventSha256 = getCurrentNoOpEventSha256(repoRoot, taskId, noOpEvidence, eventsRoot);
+        const actualNoOpSha256 = isPlainRecord(actualPayload.cycle_binding)
+            ? normalizeSha256(actualPayload.cycle_binding.no_op_sha256)
+            : null;
+        const actualNoOpEventSha256 = isPlainRecord(actualPayload.cycle_binding)
+            ? normalizeSha256(actualPayload.cycle_binding.no_op_event_sha256)
+            : null;
+        return !!preflight
+            && isFullSuiteNotRequiredForZeroDiffNoReviewableScope(preflight)
+            && Array.isArray(preflight.changed_files)
+            && preflight.changed_files.length === 0
+            && noOpEvidence.evidence_status === 'PASS'
+            && expectedBinding?.compile_gate_timestamp == null
+            && actualBinding?.compile_gate_timestamp == null
+            && !!expectedBinding?.no_op_sha256
+            && expectedBinding.no_op_sha256 === actualNoOpSha256
+            && actualNoOpSha256 === noOpEvidence.evidence_hash
+            && !!currentNoOpEventSha256
+            && expectedBinding.no_op_event_sha256 === actualNoOpEventSha256
+            && actualNoOpEventSha256 === currentNoOpEventSha256
+            && expectedBinding.preflight_path === actualBinding?.preflight_path
+            && expectedBinding.preflight_sha256 === actualBinding?.preflight_sha256
+            && expectedBinding.preflight_sha256 === noOpEvidence.preflight_sha256;
+    }
     if (!expectedBinding?.compile_gate_timestamp || !actualBinding?.compile_gate_timestamp) {
         return false;
     }
@@ -183,13 +226,30 @@ export function readReadyFinalReportSummary(
     repoRoot: string,
     reviewsRoot: string,
     taskId: string,
-    summary: TaskAuditSummaryResult
+    summary: TaskAuditSummaryResult,
+    eventsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events'))
 ): NextStepFinalReportSummary | null {
     const closeoutJsonPath = path.join(reviewsRoot, `${taskId}-final-closeout.json`);
     const closeoutMarkdownPath = path.join(reviewsRoot, `${taskId}-final-closeout.md`);
     const finalUserReportPath = path.join(reviewsRoot, `${taskId}-final-user-report.md`);
     if (!fileExists(closeoutJsonPath) || !fileExists(closeoutMarkdownPath) || !fileExists(finalUserReportPath)) {
         return null;
+    }
+
+    const materialized = readMaterializedTerminalProjection(repoRoot, closeoutJsonPath, taskId);
+    const expectedCycle = readNavigationAuditCycle(summary);
+    if (materialized && finalCloseoutMatchesCurrentCycle(expectedCycle,
+        { cycle_binding: materialized.projection.cycle_binding }, repoRoot, reviewsRoot, taskId, eventsRoot)) {
+        return {
+            closeout_json_path: toRepoDisplayPath(repoRoot, closeoutJsonPath),
+            closeout_markdown_path: toRepoDisplayPath(repoRoot, closeoutMarkdownPath),
+            final_user_report_path: toRepoDisplayPath(repoRoot, finalUserReportPath),
+            final_user_report_body: materialized.reportBody,
+            final_user_report_sha256: materialized.projection.artifacts.report_sha256,
+            required_order: buildFinalReportOrder(summary),
+            commit_command_suggestion: summary.final_report_contract.commit_command_suggestion,
+            commit_question: summary.final_report_contract.commit_question
+        };
     }
 
     const closeout = safeReadJson(closeoutJsonPath);
@@ -202,31 +262,26 @@ export function readReadyFinalReportSummary(
     if (String(closeout.status || '').trim().toUpperCase() !== 'READY') {
         return null;
     }
-    if (!finalCloseoutMatchesCurrentCycle(summary.final_closeout.cycle_binding, closeout, repoRoot)) {
+    if (!finalCloseoutMatchesCurrentCycle(expectedCycle, closeout, repoRoot, reviewsRoot, taskId, eventsRoot)) {
         return null;
     }
-    const generatedUtc = typeof closeout.generated_utc === 'string' ? closeout.generated_utc : '';
-    const expectedCloseout = { ...summary.final_closeout, generated_utc: generatedUtc, artifact_state: 'MATERIALIZED' as const };
-    const expectedAttestation = expectedCloseout.review_integrity_attestation;
-    const expectedJson = `${JSON.stringify(expectedCloseout, null, 2)}\n`;
-    const exactCurrentSummaryMatch = !!generatedUtc
-        && !!expectedAttestation
-        && expectedAttestation.completion_allowed === true
-        && fs.readFileSync(closeoutJsonPath, 'utf8') === expectedJson;
-    const materializedLedgerMatch = !exactCurrentSummaryMatch
-        && finalCloseoutMatchesMaterializedLedger(
-            reviewsRoot,
-            taskId,
-            closeout,
-            closeoutJsonPath,
-            closeoutMarkdownPath
-        );
-    if (!exactCurrentSummaryMatch && !materializedLedgerMatch) {
-        return null;
+    // Old materialized closeouts remain on their existing authenticated ledger path.
+    // This path parses/checks stored report bytes but never rebuilds review history.
+    const materializedLedgerMatch = finalCloseoutMatchesMaterializedLedger(
+        reviewsRoot, taskId, closeout, closeoutJsonPath, closeoutMarkdownPath);
+    let canonicalCloseout: TaskAuditSummaryResult['final_closeout'];
+    if (materializedLedgerMatch) {
+        canonicalCloseout = closeout as unknown as TaskAuditSummaryResult['final_closeout'];
+    } else {
+        // Preserve exact-summary alternative for materialized records without a valid ledger.
+        // It consumes the full current comparison by contract, not an A6 waiver.
+        const generatedUtc = typeof closeout.generated_utc === 'string' ? closeout.generated_utc : '';
+        const expectedCloseout = { ...summary.final_closeout, generated_utc: generatedUtc, artifact_state: 'MATERIALIZED' as const };
+        const expectedAttestation = expectedCloseout.review_integrity_attestation;
+        if (!generatedUtc || !expectedAttestation || expectedAttestation.completion_allowed !== true
+            || fs.readFileSync(closeoutJsonPath, 'utf8') !== `${JSON.stringify(expectedCloseout, null, 2)}\n`) return null;
+        canonicalCloseout = expectedCloseout;
     }
-    const canonicalCloseout = exactCurrentSummaryMatch
-        ? expectedCloseout
-        : closeout as unknown as TaskAuditSummaryResult['final_closeout'];
     const expectedMarkdown = `${formatFinalCloseoutMarkdown(canonicalCloseout)}\n`;
     if (fs.readFileSync(closeoutMarkdownPath, 'utf8') !== expectedMarkdown) {
         return null;
@@ -313,15 +368,17 @@ export function readPostDoneWorkspaceDriftDecision(
         auditedFiles: auditedChangedFiles,
         currentChangedFiles,
         finalCloseoutJsonPath,
+        preflight,
         workspaceSnapshotRequest: authenticatedWorkspaceSnapshotRequest
     });
     if (stagedScopeDecision) {
-        return stagedScopeDecision.blocked
-            ? { blocked: true, reason: stagedScopeDecision.reason }
-            : { blocked: false, reason: stagedScopeDecision.reason };
+        return { blocked: stagedScopeDecision.blocked, reason: stagedScopeDecision.reason };
     }
-    const closeout = safeReadJson(finalCloseoutJsonPath);
-    const implementationSummary = isPlainRecord(closeout?.implementation_summary) ? closeout.implementation_summary : null;
+    const terminal = readMaterializedTerminalProjection(repoRoot, finalCloseoutJsonPath,
+        path.basename(finalCloseoutJsonPath).replace(/-final-closeout\.json$/u, ''));
+    const closeout = terminal ? null : safeReadJson(finalCloseoutJsonPath);
+    const implementationSummary = terminal?.projection.implementation_summary
+        ?? (isPlainRecord(closeout?.implementation_summary) ? closeout.implementation_summary : null);
     const expectedAuditedScopeContentSha256 = normalizeSha256(implementationSummary?.scope_content_sha256);
     const expectedAuditedChangedFilesSha256 = normalizeSha256(implementationSummary?.changed_files_sha256);
     if (auditedChangedFiles.length > 0 && (!expectedAuditedScopeContentSha256 || !expectedAuditedChangedFilesSha256)) {

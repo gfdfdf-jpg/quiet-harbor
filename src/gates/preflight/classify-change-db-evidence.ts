@@ -1,15 +1,21 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
 import { normalizePath } from '../shared/helpers';
+import { DEFAULT_DB_AMBIENT_SIGNAL_REGEX, DEFAULT_DB_WEAK_SIGNAL_REGEX } from '../../policy/default-path-regexes';
 
+// Signals are recognized by exact configured pattern; keep the legacy managed
+// spellings so projects that still carry them retain weak/ambient semantics.
 const WEAK_DB_SIGNAL_REGEXES = Object.freeze([
-    '(Repository|Dao|Specification|Query|Migration)[^/]*\\.(java|kt|ts|js|py|go|cs|rb|php)$'
+    '(Repository|Dao|Specification|Query|Migration)[^/]*\\.(java|kt|ts|js|py|go|cs|rb|php)$',
+    DEFAULT_DB_WEAK_SIGNAL_REGEX
 ]);
 
 const AMBIENT_DB_SIGNAL_REGEXES = Object.freeze([
-    '(typeorm|prisma|flyway|liquibase|alembic|knex|sequelize)'
+    '(typeorm|prisma|flyway|liquibase|alembic|knex|sequelize)',
+    DEFAULT_DB_AMBIENT_SIGNAL_REGEX
 ]);
 
 const DB_CONFIG_CHANGED_SCOPE_REGEXES = Object.freeze([
@@ -116,7 +122,7 @@ function readPackageJsonDatabaseEvidence(repoRoot: string): string[] {
     }
 
     try {
-        const raw = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as Record<string, unknown>;
+        const raw = JSON.parse(readInvocationTextFile(packageJsonPath)) as Record<string, unknown>;
         const dependencySections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
         const packageNames = new Set<string>();
         for (const sectionName of dependencySections) {

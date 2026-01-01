@@ -715,6 +715,23 @@ test('correction-only recovery records the result with its attested producer eve
     assert.doesNotMatch(resultCommand, /<paste exact delegated reviewer output here>/u);
 });
 
+test('unbound original reviewer correction provides an affected-review restart', () => {
+    const restart = { label: 'Restart review cycle', command: 'restart-review-cycle --review-evidence-only' };
+    const route = resolveFailedReviewRemediationRoute({
+        taskId: 'T-review', reviewType: 'code', verdictToken: '',
+        failureKind: 'review-correction-wait-original-reviewer', failureReason: 'Session availability is unconfirmed.',
+        currentReviewRecordedEvidenceCurrent: false, focusedIntermediateEvidence: { available: false, reason: null },
+        currentReviewContextPrepared: true, scopedDiffReadiness: { ready: true, reason: '' },
+        reviewerReadinessChain: 'Reviewer chain.', reviewContextChain: 'Context chain.', downstreamReviewTypes: ['test'],
+        reviewerResultRecoveryIdentity: null, launchArtifactState: 'launched',
+        commands: { restartReviewCycle: restart, rerunNavigator: restart, compileGate: restart,
+            buildScopedDiff: restart, buildReviewContext: restart, recordResult: restart }
+    });
+    assert.equal(route?.nextGate, 'restart-review-cycle');
+    assert.match(route?.reason || '', /fresh FULL reviewer/iu);
+    assert.equal(route?.commands[0]?.command, 'restart-review-cycle --review-evidence-only');
+});
+
 test('exhausted output correction restarts only the affected lane with a fresh full reviewer', () => {
     const command = { label: 'Restart review cycle', command: 'restart-review-cycle' };
     const resolved = resolveFailedReviewRemediationRoute({

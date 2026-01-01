@@ -9,10 +9,15 @@ import type { ReviewCapabilitiesConfigMap } from '../../../../src/core/review-ca
 import { buildEffectiveReviewSnapshot } from '../../../../src/policy/effective-review-snapshot';
 import { resolveProfileReviewCatalogPolicy } from '../../../../src/policy/profile-review-catalog-policy';
 import {
+    buildReviewLaneArtifactEvidence,
     isCustomReviewLaneInSnapshot,
     resolveReviewContextLaneBinding,
     resolveReviewCoverageCategoryIdsFromPreflight
 } from '../../../../src/gates/review-context/review-context-lane';
+import { buildReviewContextHandoffArtifacts } from '../../../../src/gates/review-context/review-context-artifacts';
+import { matchesReviewPolicyLaneReuse } from '../../../../src/gates/review-reuse/review-reuse-policy-lane';
+import { computeReviewContextReuseHash, computeReviewRuleContextReuseHash } from '../../../../src/gates/review-reuse';
+import { stringSha256 } from '../../../../src/gate-runtime/hash';
 import {
     buildReviewContextPreflightDiffExpectations,
     getReviewContextContractViolations
@@ -47,7 +52,8 @@ import {
     writeTaskModeArtifactFixture
 } from './build-review-context-fixtures';
 
-function buildCustomPreflight(profileState: boolean | 'auto' = true): Record<string, unknown> {
+function buildCustomPreflight(profileState: boolean | 'auto' = true, snapshotHash = 'a'.repeat(64),
+    codePolicy?: boolean | 'auto'): Record<string, unknown> {
     const catalog = normalizeReviewCatalog({
         version: 1,
         custom_review_types: [{
@@ -68,14 +74,14 @@ function buildCustomPreflight(profileState: boolean | 'auto' = true): Record<str
     ) as ReviewCapabilitiesConfigMap;
     const profilePolicy = resolveProfileReviewCatalogPolicy(
         'balanced',
-        { 'architecture-boundary': profileState },
+        { 'architecture-boundary': profileState, ...(codePolicy === undefined ? {} : { code: codePolicy }) },
         capabilities,
         catalog
     );
     const snapshot = buildEffectiveReviewSnapshot({
         catalog,
         profilePolicy,
-        profileSnapshotSha256: 'a'.repeat(64),
+        profileSnapshotSha256: snapshotHash,
         legacyRequiredReviews: {},
         scopeCategory: 'code',
         taskIntent: 'Inspect an architecture boundary',
@@ -95,6 +101,79 @@ function buildCustomPreflight(profileState: boolean | 'auto' = true): Record<str
 }
 
 describe('catalog-backed review context lane binding', () => {
+    it('reuses an authenticated custom lane across policy provenance only, without changing legacy hashes', () => {
+        const oldLane = resolveReviewContextLaneBinding(buildCustomPreflight(true, 'a'.repeat(64), true), 'architecture-boundary');
+        const newLane = resolveReviewContextLaneBinding(buildCustomPreflight(true, 'b'.repeat(64), 'auto'), 'architecture-boundary');
+        const coverage = buildReviewCoverageContract({ reviewType: 'architecture-boundary',
+            changedFiles: ['src/architecture.ts'], categoryIds: oldLane.coverage_category_ids });
+        const paths = { ruleContextArtifactPath: 'review-context.md', rolePromptArtifactPath: 'role.md',
+            promptTemplateArtifactPath: 'prompt.md', outputTemplateArtifactPath: 'output.md',
+            evidenceManifestArtifactPath: 'manifest.json' };
+        const selectedSkill = { skill_id: 'architecture-review', skill_path: 'skills/architecture/SKILL.md',
+            skill_sha256: '1'.repeat(64), skill_directory_path: 'skills/architecture',
+            skill_entrypoint_exists: true, candidate_skill_ids: ['architecture-review'] };
+        const contextFor = (lane: typeof oldLane) => {
+            const handoff = buildReviewContextHandoffArtifacts({ reviewType: lane.review_type, selectedSkill, paths,
+                ruleContextSections: { source_file_count: 1, summary: null, source_files: [{ path: 'rules.md', sha256: '2'.repeat(64) }] },
+                promptArtifactText: 'rules', stripExamplesApplied: false, stripCodeBlocksApplied: false,
+                coverageContract: coverage, reviewLaneBinding: lane });
+            return { schema_version: 4, review_type: lane.review_type, depth: 2, required_review: true,
+                review_lane: lane, rule_context: handoff.ruleContextArtifact, reviewer_handoff: handoff.reviewerHandoff,
+                coverage_contract: coverage, review_execution: { mode: 'FULL' } };
+        };
+        const previous = contextFor(oldLane), current = contextFor(newLane);
+        const previousContextText = JSON.stringify(previous);
+        const receipt = { ...buildReviewLaneArtifactEvidence(oldLane), review_context_sha256: stringSha256(previousContextText),
+            review_context_reuse_sha256: computeReviewContextReuseHash(previous),
+            review_rule_context_sha256: computeReviewRuleContextReuseHash(previous) };
+        assert.notEqual(oldLane.binding_sha256, newLane.binding_sha256);
+        assert.notEqual(computeReviewContextReuseHash(previous), computeReviewContextReuseHash(current));
+        assert.equal(matchesReviewPolicyLaneReuse({ previousContextText, currentContext: current, receipt }), true);
+        assert.equal(matchesReviewPolicyLaneReuse({ previousContextText: previousContextText + ' ', currentContext: current, receipt }), false);
+        assert.equal(matchesReviewPolicyLaneReuse({ previousContextText, currentContext: current,
+            receipt: { ...receipt, review_rule_context_sha256: '0'.repeat(64) } }), false);
+        assert.equal(matchesReviewPolicyLaneReuse({ previousContextText, currentContext: { ...current, depth: 3 }, receipt }), false);
+        assert.equal(matchesReviewPolicyLaneReuse({ previousContextText, currentContext: { ...current,
+            coverage_contract: { ...coverage, contract_sha256: '0'.repeat(64) } }, receipt }), false);
+        const changedRole = { ...newLane, reviewer_role: { ...newLane.reviewer_role, role_id: 'different-reviewer' } };
+        const { binding_sha256: _hash, ...changedBody } = changedRole;
+        changedRole.binding_sha256 = stringSha256(JSON.stringify(changedBody)) || '';
+        assert.equal(matchesReviewPolicyLaneReuse({ previousContextText, currentContext: contextFor(changedRole), receipt }), false);
+    });
+
+    it('binds a capability-enabled task-required API lane while preserving disabled profile defaults', () => {
+        const catalog = normalizeReviewCatalog({ version: 1, custom_review_types: [] });
+        const capabilities = Object.fromEntries(
+            catalog.review_types.map(definition => [definition.id, true])
+        ) as ReviewCapabilitiesConfigMap;
+        const profilePolicy = resolveProfileReviewCatalogPolicy('fast', { api: false }, capabilities, catalog);
+        const options = {
+            catalog, profilePolicy, profileSnapshotSha256: 'a'.repeat(64),
+            legacyRequiredReviews: { api: true }, taskRequiredReviewIds: ['api'],
+            scopeCategory: 'code', taskIntent: 'Inspect diagnostics', changedFiles: ['src/diagnostics.ts'], taskTriggers: {}
+        };
+        const snapshot = buildEffectiveReviewSnapshot(options);
+        const preflight = { required_reviews: snapshot.required_reviews, effective_review_snapshot: snapshot };
+        const binding = resolveReviewContextLaneBinding(preflight, 'api');
+        assert.equal(binding.selection, 'required');
+        assert.equal(binding.built_in, true);
+        assert.equal(binding.effective_review_snapshot_sha256, snapshot.snapshot_sha256);
+        assert.deepEqual(binding.skill_ids, ['api-review', 'api-contract-review']);
+        assert.equal(snapshot.lanes.find(lane => lane.id === 'api')?.profile.active, false);
+        const undeclared = buildEffectiveReviewSnapshot({ ...options, taskRequiredReviewIds: [] });
+        assert.throws(() => resolveReviewContextLaneBinding({
+            required_reviews: { ...undeclared.required_reviews, api: true }, effective_review_snapshot: undeclared
+        }, 'api'), /inactive in the immutable effective review snapshot/);
+        assert.throws(() => resolveReviewContextLaneBinding({
+            required_reviews: { ...snapshot.required_reviews, api: false }, effective_review_snapshot: snapshot
+        }, 'api'), /does not match immutable lane selection/);
+        const forged = JSON.parse(JSON.stringify(snapshot));
+        forged.lanes.find((lane: { id: string }) => lane.id === 'api').profile.capability_enabled = false;
+        assert.throws(() => resolveReviewContextLaneBinding({
+            required_reviews: snapshot.required_reviews, effective_review_snapshot: forged
+        }, 'api'), /capability-disabled/);
+    });
+
     it('binds a selected custom lane to snapshot hashes, role, canonical verdict, coverage, and scoped diff', () => {
         const preflight = buildCustomPreflight(true);
         const binding = resolveReviewContextLaneBinding(preflight, 'architecture-boundary');
@@ -152,6 +231,7 @@ describe('catalog-backed review context lane binding', () => {
             preflight: optionalPreflight,
             repoRoot: process.cwd()
         }), {
+            acceptanceCriteria: [],
             changedFiles: ['src/architecture.ts'],
             categoryIds: ['maintainability']
         });
@@ -646,4 +726,26 @@ describe('catalog-backed review context lane binding', () => {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
     });
+});
+
+
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
+
+it('Q3 lane consumers share snapshot validation and keep mutable isolated bindings', () => {
+    const preflight = structuredClone(buildCustomPreflight());
+    let measurement!: NextStepMeasurement;
+    withNextStepMeasurement(() => withInvocationReadObservation(() => {
+        const first = resolveReviewContextLaneBinding(preflight, 'architecture-boundary');
+        const expected = structuredClone(first);
+        first.skill_ids.push('caller-mutation');
+        (first.reviewer_role.focus_tags as string[]).length = 0;
+        assert.deepEqual(resolveReviewContextLaneBinding(preflight, 'architecture-boundary'), expected);
+        // Same snapshot, another lane contract: snapshot checks are shared even on rejection.
+        assert.throws(() => resolveReviewContextLaneBinding(preflight, 'unknown-lane'), /unknown/);
+        preflight.required_reviews = { ...(preflight.required_reviews as Record<string, boolean>), 'architecture-boundary': false };
+        assert.throws(() => resolveReviewContextLaneBinding(preflight, 'architecture-boundary'), /required_reviews/);
+    }), value => { measurement = value; });
+    assert.equal(measurement.work['derive:effective_review_snapshot_validation'], 1);
+    assert.equal(measurement.work['derive:review_context_lane_binding'], 3);
 });

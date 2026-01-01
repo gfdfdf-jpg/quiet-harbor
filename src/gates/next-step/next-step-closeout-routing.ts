@@ -38,6 +38,7 @@ export interface FullSuiteCloseoutOptions {
     placement: string;
     configPath: string;
     commandText: string;
+    testSelectionRoute?: CloseoutRoutingRoute | null;
     timeoutForecastLine: string | null;
     command: CloseoutRoutingCommand;
 }
@@ -79,6 +80,7 @@ export interface PostReviewCloseoutRouteState {
     fullSuitePlacement: string;
     fullSuiteConfigPath: string;
     fullSuiteCommandText: string;
+    fullSuiteTestSelectionRoute?: CloseoutRoutingRoute | null;
     fullSuiteTimeoutForecastLine: string | null;
     fullSuiteCommand: string;
     projectMemoryRequired: boolean;
@@ -136,6 +138,7 @@ export function resolvePostReviewCloseoutRouteFromState(
             placement: state.fullSuitePlacement,
             configPath: state.fullSuiteConfigPath,
             commandText: state.fullSuiteCommandText,
+            testSelectionRoute: state.fullSuiteTestSelectionRoute,
             timeoutForecastLine: state.fullSuiteTimeoutForecastLine,
             command: closeoutCommand(
                 state.fullSuiteNotRequiredForDocsOnly ? 'Record full-suite not required' : 'Run full-suite validation',
@@ -181,10 +184,10 @@ export function resolvePostReviewCloseoutRoute(
                     commands: [options.requiredReviews.command]
                 },
             'full-suite-validation': () => {
-                if (
-                    options.fullSuite.gatePassed
-                    || options.fullSuite.timeoutBlockerResolvedByRepairTask === true
-                ) {
+                if (!options.fullSuite.notRequiredForDocsOnly && options.fullSuite.testSelectionRoute) {
+                    return options.fullSuite.testSelectionRoute;
+                }
+                if (options.fullSuite.gatePassed) {
                     return null;
                 }
                 if (options.fullSuite.notRequiredForDocsOnly) {
@@ -206,7 +209,7 @@ export function resolvePostReviewCloseoutRoute(
                         : 'Run full-suite validation.',
                     reason:
                         `Effective workflow config enables full-suite validation at ${options.fullSuite.configPath} with placement '${options.fullSuite.placement}'. ` +
-                        `Command: ${options.fullSuite.commandText}. ${options.fullSuite.timeoutForecastLine || ''}`.trim(),
+                        `Selected task test command: ${options.fullSuite.commandText}. ${options.fullSuite.timeoutForecastLine || ''}`.trim(),
                     commands: [options.fullSuite.command]
                 };
             },
@@ -319,7 +322,8 @@ export function resolveCompletedCloseoutRoute(
             title: 'Final report integrity attestation is not ready.',
             reason:
                 `${options.finalReportContractBlocker || 'Final report contract is not ready.'} ` +
-                'Do not deliver a task-complete final report until review integrity is independently attested or the scope requires no review.',
+                'Do not deliver a task-complete final report or reconstruct lost review bindings from unauthenticated artifacts. ' +
+                'Ask the operator to preserve the task evidence and source work, reset the task (garda gate task-reset), then enter it again for fresh ordered reviews.',
             commands: [],
             finalReport: null
         };

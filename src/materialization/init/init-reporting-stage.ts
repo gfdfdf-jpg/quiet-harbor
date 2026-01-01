@@ -1,6 +1,6 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathExists, readTextFile } from '../../core/filesystem';
+import { bindContainedDestination, writeContainedFile } from '../../core/contained-filesystem';
 import {
     PROJECT_MEMORY_REFRESH_HANDOFF_PROMPT
 } from '../../core/project-memory-rollout';
@@ -12,7 +12,10 @@ import {
 import { resolveBundleName } from '../../core/constants';
 import { buildSetupStartBannerSentence } from '../../core/orchestrator-start-banner';
 import { writeProtectedControlPlaneManifest } from '../../gates/shared';
-import { syncReviewCapabilities, writeSkillsIndex } from '../../runtime/skills';
+import { computeReviewCapabilities, syncReviewCapabilities, writeSkillsIndex } from '../../runtime/skills';
+import { getReviewCapabilitiesConfigPath } from '../../runtime/skill-activation';
+import { readReviewCapabilitiesConfigFile } from '../../core/review-capabilities';
+import { isDeepStrictEqual } from 'node:util';
 import {
     buildGitignoreEntries,
     syncManagedAgentignoreActiveBlockInContent,
@@ -32,6 +35,7 @@ import {
 } from '../command-constants';
 import { buildMigrationReportLines, type ProjectMemoryMigrationResult } from '../project-memory/project-memory-migration';
 import type { ProjectMemoryBootstrapReport } from '../project-memory/project-memory-builder';
+import { ruleRefreshReportLines } from '../rule-refresh-files';
 import { RULE_FILES } from '../rule-materialization';
 import type {
     InitProjectDiscovery,
@@ -43,7 +47,7 @@ import {
     buildSourceInventoryLines,
     collectSourceInventory
 } from './init-filesystem';
-import { getFullSuiteEnabledDiagnostic } from './init-config-stage';
+import { getFullSuiteEnabledDiagnostic, hasAnyActiveTask } from './init-config-stage';
 
 interface BuildInitReportOptions {
     timestampIso: string;
@@ -230,9 +234,10 @@ function buildInitReportLines(opts: BuildInitReportOptions): string[] {
         lines.push(`| ${item.ruleFile} | ${tick}${item.source}${tick} | ${item.origin} | ${tick}${item.destination}${tick} |`);
     }
 
+    lines.push('', ...ruleRefreshReportLines(ruleSourceMap));
     lines.push('', '## Context Fill Policy');
-    lines.push('- Project-context rules (`10/20/30/40/50/60`) prefer legacy `docs/agent-rules/*`, then existing `live` content, then template defaults.');
-    lines.push('- All other rules prefer existing `live` content, then template defaults, then legacy docs fallback.');
+    lines.push('- Project-owned rules (`10/20/30`) prefer legacy docs, then live content, then template defaults.');
+    lines.push('- Garda-owned rules (`00/35/70/80/90`) always use current templates. Mixed rules (`40/50/60`) refresh marked Garda sections and retain project bytes; unrecognized structures are preserved with warnings. Prior replaced live copies are saved under runtime/update-reports.');
     lines.push(`- Selected source-of-truth entrypoint (${tick}${trimmedSoT}${tick}) is provided by installer and points to ${tick}${resolveBundleName()}/live/docs/agent-rules/*${tick}.`);
 
     if (legacyStyleGuidanceActive) {
@@ -318,6 +323,23 @@ function buildUsageLines(opts: BuildUsageOptions): string[] {
     ];
 }
 
+// Review capabilities are frozen into each task's review policy; an update with an active task keeps
+// the current file so the task continues, and reports the change a later init will apply.
+function syncReviewCapabilitiesUnlessTaskActive(targetRoot: string, bundleRoot: string): ReviewCapabilitiesSyncResult {
+    const configPath = getReviewCapabilitiesConfigPath(bundleRoot);
+    if (!pathExists(configPath) || !hasAnyActiveTask(targetRoot, bundleRoot)) {
+        return syncReviewCapabilities(bundleRoot);
+    }
+    const current = readReviewCapabilitiesConfigFile(configPath);
+    const computed = computeReviewCapabilities(bundleRoot);
+    if (!isDeepStrictEqual({ ...current }, { ...computed })) {
+        process.stderr.write('NOTICE: Review capabilities were left unchanged because a task is active. After active '
+            + 'tasks finish, run "garda init --target-root . --init-answers-path garda-agent-orchestrator/runtime/init-answers.json" '
+            + 'to apply them.\n');
+    }
+    return { configPath, capabilities: current };
+}
+
 export function runInitReportingStage(
     options: RunInitReportingStageOptions
 ): InitReportingStageResult {
@@ -331,7 +353,7 @@ export function runInitReportingStage(
     const sourceInventory = collectSourceInventory(options.targetRoot);
     const reviewCapabilitiesSync = options.dryRun
         ? null
-        : syncReviewCapabilities(options.bundleRoot);
+        : syncReviewCapabilitiesUnlessTaskActive(options.targetRoot, options.bundleRoot);
     const gitignoreEntries = buildGitignoreEntries(
         options.resolvedActiveEntryFiles,
         options.providerOrchestratorProfiles,
@@ -342,6 +364,7 @@ export function runInitReportingStage(
     let gitignoreEntriesAdded = 0;
     let agentignoreUpdated = false;
 
+    bindContainedDestination(options.normalizedTarget, gitignorePath);
     const existingGitignoreContent = pathExists(gitignorePath)
         ? readTextFile(gitignorePath)
         : '';
@@ -352,9 +375,10 @@ export function runInitReportingStage(
     );
     gitignoreEntriesAdded = gitignoreSync.addedEntries;
     if (!options.dryRun && gitignoreSync.changed) {
-        fs.writeFileSync(gitignorePath, gitignoreSync.content, 'utf8');
+        writeContainedFile(options.normalizedTarget, gitignorePath, gitignoreSync.content);
     }
 
+    bindContainedDestination(options.normalizedTarget, agentignorePath);
     const existingAgentignoreContent = pathExists(agentignorePath)
         ? readTextFile(agentignorePath)
         : '';
@@ -364,7 +388,7 @@ export function runInitReportingStage(
     );
     agentignoreUpdated = agentignoreSync.changed;
     if (!options.dryRun && agentignoreSync.changed) {
-        fs.writeFileSync(agentignorePath, agentignoreSync.content, 'utf8');
+        writeContainedFile(options.normalizedTarget, agentignorePath, agentignoreSync.content);
     }
 
     if (!options.dryRun) {
@@ -372,7 +396,7 @@ export function runInitReportingStage(
             sourceInventory,
             options.timestampIso
         );
-        fs.writeFileSync(sourceInventoryPath, inventoryLines.join('\r\n'), 'utf8');
+        writeContainedFile(options.normalizedTarget, sourceInventoryPath, inventoryLines.join('\r\n'));
 
         const initReportLines = buildInitReportLines({
             timestampIso: options.timestampIso,
@@ -397,13 +421,13 @@ export function runInitReportingStage(
             legacyStyleGuidanceActive: options.legacyStyleGuidanceActive
         });
         initReportLines.push(...buildMigrationReportLines(options.migrationResult));
-        fs.writeFileSync(initReportPath, initReportLines.join('\r\n'), 'utf8');
+        writeContainedFile(options.normalizedTarget, initReportPath, initReportLines.join('\r\n'));
 
         const discoveryLines = buildProjectDiscoveryLines(
             options.discovery,
             options.timestampIso
         );
-        fs.writeFileSync(projectDiscoveryPath, discoveryLines.join('\r\n'), 'utf8');
+        writeContainedFile(options.normalizedTarget, projectDiscoveryPath, discoveryLines.join('\r\n'));
 
         if (!pathExists(usagePath)) {
             const usageLines = buildUsageLines({
@@ -415,7 +439,7 @@ export function runInitReportingStage(
                     getFullSuiteEnabledDiagnostic(options.materializedWorkflowConfig) === 'true'
                 )
             });
-            fs.writeFileSync(usagePath, usageLines.join('\r\n'), 'utf8');
+            writeContainedFile(options.normalizedTarget, usagePath, usageLines.join('\r\n'));
         }
 
         writeSkillsIndex(options.bundleRoot);

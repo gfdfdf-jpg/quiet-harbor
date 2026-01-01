@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { findLostReviewGateEvidence } from '../../../../gates/review/review-artifact-recovery';
 
 import { matchAnyRegex } from '../../../../gate-runtime/text-utils';
 import type { ResolvedClassificationConfig } from '../../../../gates/preflight/classify-change';
@@ -32,6 +33,7 @@ import {
 import {
     serializeReviewContextTelemetry
 } from './review-context-telemetry';
+import { DEFAULT_REFACTOR_PATH_REGEXES } from '../../../../policy/default-path-regexes';
 import {
     findLatestTimelineSequence,
     readCompileEvidenceSummary,
@@ -89,9 +91,7 @@ function findSensitiveTestDeltaFiles(
         ...classificationConfig.infra_trigger_regexes,
         ...classificationConfig.performance_trigger_regexes,
         ...classificationConfig.fast_path_sensitive_regexes,
-        '(Config|Settings|Options|Schema|Contract|Dto|DTO)[^/]*\\.(java|kt|ts|tsx|js|jsx|py|go|cs|rb|php|json|ya?ml|toml|xml)$',
-        '(^|/)(config|configs?|schemas?|contracts?)(/|$)',
-        '(^|/)[^/]*(config|settings|paths)[^/]*\\.(json|ya?ml|toml|xml)$'
+        ...DEFAULT_REFACTOR_PATH_REGEXES
     ];
     return testDeltaFiles.filter((filePath) => (
         gateHelpers.testPathPrefix(filePath, classificationConfig.protected_control_plane_roots)
@@ -253,8 +253,10 @@ export async function tryReuseReviewEvidence(options: {
     preflightPayload: Record<string, unknown>;
     reviewContextPath: string;
     previousReviewContextReuseSha256?: string | null;
+    previousReviewContextText?: string | null;
     timelineEventsSummary?: TimelineEventsSummaryResult | null;
     remediationPreservedScopeMismatchReason?: string | null;
+    remediationFixBaseTreeStateSha256s?: readonly string[] | null;
 }): Promise<ReviewReuseResult> {
     const reject = (reason: string): ReviewReuseResult => ({
         reused: false,
@@ -263,6 +265,9 @@ export async function tryReuseReviewEvidence(options: {
         reviewerIdentity: null,
         reason
     });
+    if (!options.previousReviewContextReuseSha256) {
+        return reject('prior authenticated review context is missing or corrupt; fresh ordered review is required, not reconstruction of historical bindings');
+    }
     const nonTestReviewScope = isNonTestReviewScope(options.reviewType);
     const classificationConfig = resolveReviewReuseClassificationConfig(
         options.preflightPayload,
@@ -302,6 +307,23 @@ export async function tryReuseReviewEvidence(options: {
 
     const timelinePath = gateHelpers.joinOrchestratorPath(options.repoRoot, path.join('runtime', 'task-events', `${options.taskId}.jsonl`));
     const timelineEvents = options.timelineEventsSummary?.events || readTimelineEventsSummary(timelinePath).events;
+    const latestLostEvidenceSequence = findLatestTimelineSequence(timelineEvents, entry => (
+        entry.event_type === 'REVIEW_GATE_FAILED'
+        && Array.isArray(entry.details?.violations)
+        && findLostReviewGateEvidence(entry.details.violations.filter((value): value is string => typeof value === 'string')) !== null
+    ) || (
+        // A coherent restart names the reviews whose recorded receipt or report it found lost.
+        entry.event_type === 'COHERENT_CYCLE_RESTARTED'
+        && Array.isArray(entry.details?.lost_review_evidence_types)
+        && entry.details.lost_review_evidence_types.some((value: unknown) => normalizeLowerText(value) === options.reviewType)
+    ));
+    if (latestLostEvidenceSequence != null && !timelineEvents.some(entry =>
+        entry.sequence > latestLostEvidenceSequence
+        && entry.event_type === 'REVIEW_RECORDED'
+        && normalizeLowerText(entry.details?.review_type ?? entry.details?.reviewType) === options.reviewType
+        && entry.details?.reused_existing_review !== true)) {
+        return reject('receipt-bound review evidence was lost; this lane requires a fresh ordered review before historical reuse');
+    }
     const latestCompilePassSequence = findLatestTimelineSequence(
         timelineEvents,
         (entry) => entry.event_type === 'COMPILE_GATE_PASSED'
@@ -393,6 +415,8 @@ export async function tryReuseReviewEvidence(options: {
             reviewType: options.reviewType,
             preflightPayload: options.preflightPayload,
             previousReviewContextReuseSha256: options.previousReviewContextReuseSha256,
+            previousReviewContextText: options.previousReviewContextText,
+            currentReviewContext,
             timelineEvents,
             latestCompilePassSequence,
             nonTestReviewScope,
@@ -406,7 +430,8 @@ export async function tryReuseReviewEvidence(options: {
             currentSchema3ContextReuseSha256,
             currentReviewContextContractBindings,
             allowTestOnlyDeltaContextMismatch: testOnlyDeltaReuseEligibility.allowed,
-            remediationPreservedScopeMismatchReason: options.remediationPreservedScopeMismatchReason || null
+            remediationPreservedScopeMismatchReason: options.remediationPreservedScopeMismatchReason || null,
+            remediationFixBaseTreeStateSha256s: options.remediationFixBaseTreeStateSha256s || null
         });
         if (!validation.accepted) {
             candidateRejections.push(`${candidate.sourceDescription}: ${validation.reason}`);
@@ -443,6 +468,7 @@ export async function tryReuseReviewEvidence(options: {
                 expectedContextReuseSha256: evidence.expectedContextReuseSha256,
                 historicalSchema3ContextReuseHashMatches:
                     evidence.historicalSchema3ContextReuseHashMatches,
+                authenticatedHistoricalGroupedWindow: evidence.authenticatedHistoricalGroupedWindow,
                 expectedReviewTreeStateSha256: evidence.expectedReviewTreeStateSha256,
                 expectedReviewScopeSha256: evidence.expectedReviewScopeSha256,
                 expectedCodeScopeSha256: evidence.expectedCodeScopeSha256,

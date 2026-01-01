@@ -8,14 +8,23 @@ import {
 } from '../../gate-runtime/review-context';
 import { reviewerIdentityMatchesDelegatedLaunchCycle } from '../../gate-runtime/review/reviewer-identity-contract';
 import {
+    readReviewArtifactFileSha256,
+    readReviewArtifactTextFile
+} from '../../gate-runtime/review-artifacts';
+import {
     DEFAULT_REVIEW_EXECUTION_POLICY_MODE,
     type EffectiveReviewExecutionPolicyMode
 } from '../../core/review-execution-policy';
-import type { CompiledReviewDependencyGraph } from '../../core/review-dependency-graph';
+import {
+    isDownstreamReviewPhaseOrderValid,
+    type CompiledReviewDependencyGraph
+} from '../../core/review-dependency-graph';
+import { isMatchingVerifiedTaskTimeline } from '../../gate-runtime/timeline/task-timeline-integrity-match';
 import { getReviewSkillCandidates } from '../../core/review-capabilities';
 import { REVIEW_TRIVIAL_OUTPUT_THRESHOLD_MESSAGE } from '../../core/orchestration-constants';
-import { fileSha256, normalizePath } from '../shared';
+import { normalizePath } from '../shared';
 import {
+    collectOrderedTimelineEvents,
     normalizeTimelineDetailString,
     getTimelineSkillId,
     getTimelineReferencePath,
@@ -70,19 +79,6 @@ function getReviewContextTreeStateSha256(reviewContext: Record<string, unknown> 
 function resolveTaskIdFromTimelinePath(timelinePath: string): string | null {
     const basename = path.basename(timelinePath, path.extname(timelinePath));
     return basename.trim() || null;
-}
-
-function hasEarlierRecordedReview(
-    events: TimelineEventEntry[],
-    reviewKey: string,
-    beforeSequence: number
-): boolean {
-    const normalizedReviewKey = reviewKey.toLowerCase();
-    return events.some((entry) => (
-        entry.sequence < beforeSequence
-        && entry.event_type === 'REVIEW_RECORDED'
-        && normalizeTimelineDetailString(entry.details?.review_type ?? entry.details?.reviewType) === normalizedReviewKey
-    ));
 }
 
 /**
@@ -291,6 +287,7 @@ export function validateReviewSkillEvidence(
     }
 
     const normalizedRequiredReviewRecord = normalizeRequiredReviewRecord(requiredReviews);
+    let verifiedPreservationTimeline: boolean | undefined;
     const upstreamRequiredReviewsByKey = new Map<string, string[]>();
     for (const key of requiredKeys) {
         upstreamRequiredReviewsByKey.set(
@@ -326,13 +323,20 @@ export function validateReviewSkillEvidence(
                 );
                 continue;
             }
-            if (
-                upstreamRecordedEvent.sequence > downstreamPhaseSequence
-                && !(
-                    upstreamRecordedEvent.details?.reused_existing_review === true
-                    && hasEarlierRecordedReview(events, upstreamKey, downstreamPhaseSequence)
-                )
-            ) {
+            // The same rule required-reviews-check applies (core/review-dependency-graph.ts).
+            if (!isDownstreamReviewPhaseOrderValid({
+                events, downstreamReviewId: key, upstreamReviewId: upstreamKey, downstreamPhaseSequence,
+                dependencyGraph: reviewDependencyGraph,
+                isVerifiedTimeline: () => {
+                    if (verifiedPreservationTimeline === undefined) {
+                        verifiedPreservationTimeline = isMatchingVerifiedTaskTimeline({
+                            timelinePath, taskId: timelineTaskId || '', expectedEvents: events,
+                            readEvents: () => collectOrderedTimelineEvents(timelinePath, [])
+                        });
+                    }
+                    return verifiedPreservationTimeline;
+                }
+            })) {
                 result.violations.push(
                     `Required review '${key}' started before upstream review '${upstreamKey}' completed in '${normalizedTimelinePath}'. ` +
                     `Downstream '${key}' review must wait for current-cycle '${upstreamKey}' evidence.`
@@ -503,8 +507,8 @@ export function validateReviewSkillEvidence(
                         taskId: timelineTaskId || '',
                         reviewType: key,
                         receipt: receipt as unknown as Record<string, unknown>,
-                        artifactSha256: fileSha256(artifact.path),
-                        contextSha256: fileSha256(expectedReviewContextPath),
+                        artifactSha256: readReviewArtifactFileSha256(artifact.path),
+                        contextSha256: readReviewArtifactFileSha256(expectedReviewContextPath),
                         contextReviewTreeStateSha256,
                         contextExecutionMode: actualExecutionMode,
                         contextReviewerIdentity: reviewerSessionId,
@@ -688,9 +692,9 @@ export function validateReviewSkillEvidence(
                     }
                     if (reusedExistingReview) {
                         const expectedReceiptPath = normalizePath(artifact.path.replace(/\.md$/, '-receipt.json'));
-                        const currentReviewArtifactSha256 = fileSha256(artifact.path);
+                        const currentReviewArtifactSha256 = readReviewArtifactFileSha256(artifact.path);
                         const currentReviewContextSha256 = repoRoot
-                            ? fileSha256(expectedReviewContextPath)
+                            ? readReviewArtifactFileSha256(expectedReviewContextPath)
                             : null;
                         if (!currentReviewArtifactSha256) {
                             result.violations.push(
@@ -919,7 +923,7 @@ export function validateReviewSkillEvidence(
                 artifactPath = path.join(path.dirname(timelinePath.replace('task-events', 'reviews')), `${path.basename(timelinePath, '.jsonl')}-${key}.md`);
             }
             if (artifactPath && fs.existsSync(artifactPath)) {
-                const content = (artifact as any).content || fs.readFileSync(artifactPath, 'utf8');
+                const content = (artifact as any).content || readReviewArtifactTextFile(artifactPath);
                 if (isTrivialReview(content)) {
                     result.violations.push(
                         `Review artifact '${normalizePath(artifactPath)}' is trivial or obviously synthetic. ` +

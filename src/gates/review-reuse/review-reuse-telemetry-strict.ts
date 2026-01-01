@@ -1,10 +1,15 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { selectVerifiedEvents, verifiedIndexForEvents } from '../../gate-runtime/timeline/task-verified-event-index';
 // Extracted from review-reuse-telemetry.ts; keep behavior changes covered by facade tests.
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
     buildReviewVerdictTokenSet,
     extractReviewVerdictSectionTokenMatch
 } from '../../gate-runtime/review-context';
+import {
+    readReviewArtifactFileSha256,
+    readReviewArtifactTextFile
+} from '../../gate-runtime/review-artifacts';
 import {
     normalizeReviewFindingsValidationReceiptReference,
     validateReviewFindingsValidationArtifactForReceipt
@@ -13,7 +18,7 @@ import {
     resolveLockedReviewFindingPolicyFromReceiptDisposition,
     reviewFindingsValidationArtifactHasBlockingFindings
 } from '../review/review-finding-disposition';
-import { fileSha256, joinOrchestratorPath, normalizePath } from '../shared/helpers';
+import { joinOrchestratorPath, normalizePath } from '../shared/helpers';
 import {
     type ReviewReuseTelemetryMatchResult,
     type StrictEventEvidence,
@@ -184,7 +189,7 @@ function resolveStrictCurrentReceiptSha256(
     if (!pathValidation.valid) {
         return { valid: false, reason: pathValidation.message };
     }
-    const actualSha256 = normalizeLowerString(fileSha256(pathValidation.resolvedPath));
+    const actualSha256 = normalizeLowerString(readReviewArtifactFileSha256(pathValidation.resolvedPath));
     if (!isSha256(actualSha256)) {
         return { valid: false, reason: 'current reused review receipt hash is unavailable' };
     }
@@ -216,7 +221,7 @@ function resolveStrictCurrentReviewArtifactSha256(
     if (!pathValidation.valid) {
         return { valid: false, reason: pathValidation.message };
     }
-    const actualSha256 = normalizeLowerString(fileSha256(pathValidation.resolvedPath));
+    const actualSha256 = normalizeLowerString(readReviewArtifactFileSha256(pathValidation.resolvedPath));
     if (!isSha256(actualSha256)) {
         return { valid: false, reason: 'current reused review artifact hash is unavailable' };
     }
@@ -230,10 +235,27 @@ function resolveStrictCurrentReviewArtifactSha256(
     return { valid: true, sha256: actualSha256 };
 }
 
+function strictReviewEventsOfType(input: StrictReusedReviewEvidenceValidationInput, eventType: string) {
+    const indexed = verifiedIndexForEvents(input.events);
+    // The same index also owns timestamp-sorted views; preserve arbitrary callers' order.
+    return indexed?.events === input.events
+        ? selectVerifiedEvents(indexed, [eventType], { normalized: true })
+        : input.events;
+}
+
 function findStrictCurrentReuseRecordedEvent(input: StrictReusedReviewEvidenceValidationInput): StrictEventEvidence {
     let lastReason: string | null = null;
-    for (let index = input.events.length - 1; index >= 0; index -= 1) {
-        const event = input.events[index];
+    const events = strictReviewEventsOfType(input, 'REVIEW_RECORDED');
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:review-reuse-telemetry-strict:event:238');
+        const event = events[index];
+        if (
+            normalizeEventType(event.event_type) === 'REVIEW_RECORDED'
+            && normalizeLowerString(event.outcome) !== 'pass'
+        ) {
+            lastReason = 'non_pass_outcome';
+            continue;
+        }
         const match = validateReviewReuseRecordedEventMatch({
             event,
             reviewType: input.reviewType,
@@ -304,9 +326,15 @@ function findStrictHistoricalReviewRecordedSourceEvent(
     input: StrictReusedReviewEvidenceValidationInput
 ): StrictEventEvidence & ({ valid: true; details: Record<string, unknown> } | { valid: false }) {
     let lastReason: string | null = null;
-    for (let index = input.events.length - 1; index >= 0; index -= 1) {
-        const event = input.events[index];
+    const events = strictReviewEventsOfType(input, 'REVIEW_RECORDED');
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:review-reuse-telemetry-strict:event:317');
+        const event = events[index];
         if (normalizeEventType(event.event_type) !== 'REVIEW_RECORDED') {
+            continue;
+        }
+        if (normalizeLowerString(event.outcome) !== 'pass') {
+            lastReason = 'non_pass_outcome';
             continue;
         }
         const details = isPlainRecord(event.details) ? event.details : {};
@@ -425,8 +453,10 @@ function findStrictHistoricalReviewerInvocationEvent(input: StrictReusedReviewEv
     const expectedEventSha256 = normalizeLowerString(provenance.event_sha256);
     const expectedPrevEventSha256 = normalizeLowerString(provenance.prev_event_sha256) || null;
     const expectedInvocationContextSha256 = normalizeLowerString(provenance.review_context_sha256);
-    for (let index = input.events.length - 1; index >= 0; index -= 1) {
-        const event = input.events[index];
+    const events = strictReviewEventsOfType(input, 'REVIEWER_INVOCATION_ATTESTED');
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:review-reuse-telemetry-strict:event:442');
+        const event = events[index];
         if (normalizeEventType(event.event_type) !== 'REVIEWER_INVOCATION_ATTESTED') {
             continue;
         }
@@ -675,7 +705,7 @@ function validateReviewRecordedPassVerdict(
         }
         return null;
     }
-    const artifactText = fs.readFileSync(artifactValidation.resolvedPath, 'utf8');
+    const artifactText = readReviewArtifactTextFile(artifactValidation.resolvedPath);
     const verdict = extractReviewVerdictSectionTokenMatch(
         artifactText,
         buildReviewVerdictTokenSet(input.reviewType, getReviewPassVerdict(input.reviewType))

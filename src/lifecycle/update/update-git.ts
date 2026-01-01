@@ -3,29 +3,36 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { resolveBundleName } from '../../core/constants';
 import {
+    bindContainedDestination,
+    removeBoundContainedPath,
+    type ContainedDestination
+} from '../../core/contained-filesystem';
+import {
     DEFAULT_GIT_CLONE_TIMEOUT_MS,
     DEFAULT_GIT_TIMEOUT_MS,
-    DEFAULT_NPM_TIMEOUT_MS,
-    DEFAULT_COMPILE_TIMEOUT_MS,
     spawnStreamed,
     spawnSyncWithTimeout
 } from '../../core/subprocess';
-import { removePathRecursive } from '../common';
 import { type CheckUpdateRunnerOptions, runCheckUpdate } from '../check-update';
 import { validateGitSourceTrust } from './update-trust';
 import {
     classifyGitDiagnostic,
-    classifyNpmDiagnostic,
     createLifecycleDiagnosticError
 } from './update-diagnostics';
 import { registerTempRoot } from '../../cli/signal-handler';
-import { pathExists } from '../../core/filesystem';
 import { assertUpdateApplyAllowedInSwitchMode } from './update-off-mode';
+import {
+    assertGitUpdateTransport,
+    createIsolatedGitEnvironment,
+    isExplicitLocalGitPath,
+    verifyGitUpdateSource
+} from './update-git-source-verification';
 
-export const DEFAULT_GIT_UPDATE_REPO_URL = 'https://github.com/Shubchynskyi/garda-agent-orchestrator.git';
+export const DEFAULT_GIT_UPDATE_REPO_URL = 'https://github.com/Garda-Studio/garda-agent-orchestrator.git';
 
 interface GitCloneHandle {
     clonePath: string;
+    env: NodeJS.ProcessEnv;
     cleanup: () => void;
 }
 
@@ -44,151 +51,26 @@ interface RunUpdateFromGitOptions {
     updateRunner?: ((options: CheckUpdateRunnerOptions) => unknown) | null;
 }
 
-interface NpmInvocation {
-    command: string;
-    prefixArgs: string[];
+function rethrowAfterCleanup(error: unknown, cleanup: () => void): never {
+    try {
+        cleanup();
+    } catch (cleanupError) {
+        const originalMessage = error instanceof Error ? error.message : String(error);
+        throw new AggregateError([error, cleanupError], `${originalMessage}
+Git staging cleanup also failed.`, { cause: error });
+    }
+    throw error;
 }
 
 export function buildGitCloneArgs(repoUrl: string, branch: string | null | undefined, destinationPath: string): string[] {
-    const args = ['clone', '--depth', '1'];
+    const args = isExplicitLocalGitPath(repoUrl)
+        ? ['clone', '--local', '--no-hardlinks']
+        : ['clone', '--depth', '1'];
     if (branch) {
         args.push('--branch', String(branch).trim(), '--single-branch');
     }
     args.push(String(repoUrl).trim(), destinationPath);
     return args;
-}
-
-let resolvedNpmInvocation: NpmInvocation | null = null;
-
-function resolveNpmInvocation(): NpmInvocation {
-    if (resolvedNpmInvocation) {
-        return resolvedNpmInvocation;
-    }
-
-    const npmExecPath = String(process.env.npm_execpath || '').trim();
-    if (npmExecPath && pathExists(npmExecPath)) {
-        resolvedNpmInvocation = {
-            command: process.execPath,
-            prefixArgs: [npmExecPath]
-        };
-        return resolvedNpmInvocation;
-    }
-
-    const bundledCandidates = [
-        path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        path.join(path.dirname(process.execPath), '..', 'node_modules', 'npm', 'bin', 'npm-cli.js')
-    ];
-
-    for (const candidate of bundledCandidates) {
-        const resolvedCandidate = path.resolve(candidate);
-        if (pathExists(resolvedCandidate)) {
-            resolvedNpmInvocation = {
-                command: process.execPath,
-                prefixArgs: [resolvedCandidate]
-            };
-            return resolvedNpmInvocation;
-        }
-    }
-
-    resolvedNpmInvocation = {
-        command: 'npm',
-        prefixArgs: []
-    };
-    return resolvedNpmInvocation;
-}
-
-function hasCompiledRuntime(sourceRoot: string): boolean {
-    return pathExists(path.join(sourceRoot, 'dist', 'src', 'index.js'));
-}
-
-async function runNpmInSource(
-    sourceRoot: string,
-    args: string[],
-    timeoutMs: number
-) {
-    const invocation = resolveNpmInvocation();
-    return spawnStreamed(invocation.command, [...invocation.prefixArgs, ...args], {
-        cwd: sourceRoot,
-        timeoutMs
-    });
-}
-
-async function prepareGitUpdateSource(sourceRoot: string, diagnosticSource: string): Promise<void> {
-    if (hasCompiledRuntime(sourceRoot)) {
-        return;
-    }
-
-    const packageJsonPath = path.join(sourceRoot, 'package.json');
-    if (!pathExists(packageJsonPath)) {
-        throw createLifecycleDiagnosticError({
-            message: `Git update source '${diagnosticSource}' is missing package.json and cannot be materialized into a runnable bundle.`,
-            tool: 'npm',
-            code: 'UPDATE_SOURCE_BUILD_FAILED',
-            sourceReference: diagnosticSource,
-            detailText: packageJsonPath
-        });
-    }
-
-    const installArgs = pathExists(path.join(sourceRoot, 'package-lock.json'))
-        ? ['ci', '--ignore-scripts', '--no-fund', '--no-audit', '--prefer-offline']
-        : ['install', '--ignore-scripts', '--no-fund', '--no-audit', '--prefer-offline'];
-
-    const installResult = await runNpmInSource(sourceRoot, installArgs, DEFAULT_NPM_TIMEOUT_MS);
-    const installText = `${String(installResult.stderr || '')}\n${String(installResult.stdout || '')}`;
-    if (installResult.timedOut) {
-        throw createLifecycleDiagnosticError({
-            message: `Timed out preparing npm dependencies for git update source '${diagnosticSource}'.`,
-            tool: 'npm',
-            code: 'UPDATE_SOURCE_DEP_INSTALL_TIMEOUT',
-            sourceReference: diagnosticSource,
-            stderr: installResult.stderr,
-            stdout: installResult.stdout
-        });
-    }
-    if (installResult.exitCode !== 0) {
-        const classified = classifyNpmDiagnostic(installText);
-        throw createLifecycleDiagnosticError({
-            message: `Failed to prepare npm dependencies for git update source '${diagnosticSource}'.`,
-            tool: 'npm',
-            code: classified === 'NPM_UNKNOWN' ? 'UPDATE_SOURCE_DEP_INSTALL_FAILED' : classified,
-            sourceReference: diagnosticSource,
-            stderr: installResult.stderr,
-            stdout: installResult.stdout
-        });
-    }
-
-    const buildResult = await runNpmInSource(sourceRoot, ['run', 'build'], DEFAULT_COMPILE_TIMEOUT_MS);
-
-    if (buildResult.timedOut) {
-        throw createLifecycleDiagnosticError({
-            message: `Timed out building git update source '${diagnosticSource}'.`,
-            tool: 'npm',
-            code: 'UPDATE_SOURCE_BUILD_TIMEOUT',
-            sourceReference: diagnosticSource,
-            stderr: buildResult.stderr,
-            stdout: buildResult.stdout
-        });
-    }
-    if (buildResult.exitCode !== 0) {
-        throw createLifecycleDiagnosticError({
-            message: `Failed to build git update source '${diagnosticSource}' into a runnable bundle.`,
-            tool: 'npm',
-            code: 'UPDATE_SOURCE_BUILD_FAILED',
-            sourceReference: diagnosticSource,
-            stderr: buildResult.stderr,
-            stdout: buildResult.stdout
-        });
-    }
-
-    if (!hasCompiledRuntime(sourceRoot)) {
-        throw createLifecycleDiagnosticError({
-            message: `Git update source '${diagnosticSource}' finished build without producing dist/src/index.js.`,
-            tool: 'npm',
-            code: 'UPDATE_SOURCE_BUILD_FAILED',
-            sourceReference: diagnosticSource,
-            detailText: path.join(sourceRoot, 'dist', 'src', 'index.js')
-        });
-    }
 }
 
 function ensureGitAvailable() {
@@ -210,64 +92,90 @@ function ensureGitAvailable() {
     }
 }
 
-function readGitCommitSha(repoRoot: string): string | null {
-    const result = spawnSyncWithTimeout('git', ['rev-parse', 'HEAD'], {
-        cwd: repoRoot,
-        stdio: 'pipe',
-        encoding: 'utf8',
-        timeoutMs: DEFAULT_GIT_TIMEOUT_MS
-    });
-    if (result.error || result.status !== 0) {
-        return null;
-    }
-    const sha = String(result.stdout || '').trim();
-    return /^[0-9a-f]{40}$/iu.test(sha) ? sha : null;
-}
-
 export async function cloneGitUpdateSource(repoUrl: string, branch: string | null): Promise<GitCloneHandle> {
     ensureGitAvailable();
 
     const tempClonePath = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-update-git-'));
-    const disposeSignalCleanup = registerTempRoot(tempClonePath);
+    const cloneBinding = bindContainedDestination(path.dirname(tempClonePath), tempClonePath);
+    let templateRoot: string | null = null;
+    let templateBinding: ContainedDestination | null = null;
+    let disposeCloneCleanup: (() => void) | null = null;
+    let disposeTemplateCleanup: (() => void) | null = null;
+    let cloneRemoved = false;
+    let templateRemoved = false;
+    const cleanup = () => {
+        disposeCloneCleanup?.();
+        disposeTemplateCleanup?.();
+        const failures: unknown[] = [];
+        try {
+            if (!cloneRemoved) {
+                removeBoundContainedPath(cloneBinding, true);
+                cloneRemoved = true;
+            }
+        } catch (error) {
+            failures.push(error);
+        }
+        try {
+            if (templateRoot && !templateBinding) {
+                throw new Error(`Cannot authenticate isolated Git template cleanup owner: ${templateRoot}`);
+            }
+            if (templateBinding && !templateRemoved) {
+                removeBoundContainedPath(templateBinding, true);
+                templateRemoved = true;
+            }
+        } catch (error) {
+            failures.push(error);
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1) throw new AggregateError(failures, 'Failed to clean up both Git update staging roots.');
+    };
+    let env: NodeJS.ProcessEnv;
+    try {
+        disposeCloneCleanup = registerTempRoot(tempClonePath, cloneBinding);
+        templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-update-template-'));
+        templateBinding = bindContainedDestination(path.dirname(templateRoot), templateRoot);
+        disposeTemplateCleanup = registerTempRoot(templateRoot, templateBinding);
+        env = createIsolatedGitEnvironment(templateRoot);
+    } catch (error) {
+        rethrowAfterCleanup(error, cleanup);
+    }
     const diagnosticSource = branch ? `${repoUrl}#${branch}` : repoUrl;
     const cloneResult = await spawnStreamed('git', buildGitCloneArgs(repoUrl, branch, tempClonePath), {
         timeoutMs: DEFAULT_GIT_CLONE_TIMEOUT_MS,
+        env,
+        envMode: 'replace',
         onStderr(chunk) { process.stderr.write(chunk); }
+    }).catch((error: unknown) => {
+        rethrowAfterCleanup(error, cleanup);
     });
 
     if (cloneResult.timedOut) {
-        disposeSignalCleanup();
-        removePathRecursive(tempClonePath);
-        throw createLifecycleDiagnosticError({
+        rethrowAfterCleanup(createLifecycleDiagnosticError({
             message: `git clone timed out after ${DEFAULT_GIT_CLONE_TIMEOUT_MS} ms for '${repoUrl}'.`,
             tool: 'git',
             code: 'GIT_TIMEOUT',
             sourceReference: diagnosticSource,
             stderr: cloneResult.stderr,
             stdout: cloneResult.stdout
-        });
+        }), cleanup);
     }
 
     if (cloneResult.exitCode !== 0) {
-        disposeSignalCleanup();
-        removePathRecursive(tempClonePath);
         const diagnosticText = `${String(cloneResult.stderr || '')}\n${String(cloneResult.stdout || '')}`;
-        throw createLifecycleDiagnosticError({
+        rethrowAfterCleanup(createLifecycleDiagnosticError({
             message: `Failed to clone git update source '${repoUrl}'.`,
             tool: 'git',
             code: classifyGitDiagnostic(diagnosticText),
             sourceReference: diagnosticSource,
             stderr: cloneResult.stderr,
             stdout: cloneResult.stdout
-        });
+        }), cleanup);
     }
 
     return {
         clonePath: tempClonePath,
-        cleanup() {
-            disposeSignalCleanup();
-            removePathRecursive(tempClonePath);
-        }
+        env,
+        cleanup
     };
 }
 
@@ -291,6 +199,10 @@ export async function runUpdateFromGit(options: RunUpdateFromGitOptions) {
     const normalizedBranch = branch ? String(branch).trim() : null;
     const diagnosticSource = normalizedBranch ? `${normalizedRepoUrl}#${normalizedBranch}` : normalizedRepoUrl;
 
+    assertGitUpdateTransport(normalizedRepoUrl, diagnosticSource);
+    const cloneRepoUrl = isExplicitLocalGitPath(normalizedRepoUrl)
+        ? path.resolve(normalizedRepoUrl)
+        : normalizedRepoUrl;
     const trustResult = validateGitSourceTrust(normalizedRepoUrl, { trustOverride });
     assertUpdateApplyAllowedInSwitchMode({
         targetRoot,
@@ -300,19 +212,20 @@ export async function runUpdateFromGit(options: RunUpdateFromGitOptions) {
         commandName: 'update git'
     });
 
-    const gitSource = await cloneGitUpdateSource(normalizedRepoUrl, normalizedBranch);
-
+    const gitSource = await cloneGitUpdateSource(cloneRepoUrl, normalizedBranch);
+    let gitCommitSha: string;
+    let result: Awaited<ReturnType<typeof runCheckUpdate>>;
     try {
-        const gitCommitSha = readGitCommitSha(gitSource.clonePath);
+        gitCommitSha = verifyGitUpdateSource({
+            sourceRoot: gitSource.clonePath,
+            repoUrl: cloneRepoUrl,
+            branch: normalizedBranch,
+            sourceReference: diagnosticSource,
+            env: gitSource.env,
+            requireBundle: !checkOnly && !dryRun
+        });
 
-        if (!checkOnly && !dryRun) {
-            await prepareGitUpdateSource(
-                gitSource.clonePath,
-                diagnosticSource
-            );
-        }
-
-        const result = await runCheckUpdate({
+        result = await runCheckUpdate({
             targetRoot,
             bundleRoot,
             initAnswersPath,
@@ -336,17 +249,18 @@ export async function runUpdateFromGit(options: RunUpdateFromGitOptions) {
                 : null
         });
 
-        return {
-            ...result,
-            sourceType: 'git',
-            sourceReference: diagnosticSource,
-            sourcePath: null,
-            repoUrl: normalizedRepoUrl,
-            branch: normalizedBranch,
-            gitCommitSha,
-            trustPolicy: trustResult.policy
-        };
-    } finally {
-        gitSource.cleanup();
+    } catch (error) {
+        rethrowAfterCleanup(error, gitSource.cleanup);
     }
+    gitSource.cleanup();
+    return {
+        ...result,
+        sourceType: 'git',
+        sourceReference: diagnosticSource,
+        sourcePath: null,
+        repoUrl: normalizedRepoUrl,
+        branch: normalizedBranch,
+        gitCommitSha,
+        trustPolicy: trustResult.policy
+    };
 }

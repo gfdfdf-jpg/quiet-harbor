@@ -1,6 +1,10 @@
 import { TASK_QUEUE_FILENAME } from '../../../../core/orchestration-constants';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { cleanupCompactAtTaskBoundary } from '../../../../core/compact/lifecycle';
+import { cleanupTaskValidationOutput } from '../../../../core/validation-output-retention';
+import { removeTaskReviewerInputCopies } from '../../../../gates/review/review-prompt-artifact';
+import { removeTaskReviewCopies } from '../../../../gates/review/review-copy-cleanup';
 
 import { writeFileAtomically } from '../../../../core/filesystem';
 import { isTaskQueueDoneStatus } from '../../../../core/active-task-state';
@@ -19,12 +23,15 @@ import {
 } from '../../../../gate-runtime/lifecycle-events';
 import { resolveTaskHistoryLedgerPath } from '../../../../gate-runtime/task-history-ledger';
 import { collectOrderedTimelineEvents } from '../../../../gates/completion/completion-evidence';
+import { inspectParentCompletion } from '../../../../gates/parent-audit/parent-audit-state';
+import { isCompletedReviewFollowUpBridge, requiresParentCompletionContract } from '../../../../gates/parent-audit/parent-audit-contract';
 import {
     extractExplicitLinkedChildTaskIds,
     isDecomposedParentTask,
     resolveDecomposedParentCompletionState
 } from '../../../../gates/next-step/next-step-task-queue';
 import {
+    getDecomposedParentTransitionError,
     transitionDecomposedParentsToDone,
     type DecomposedParentBatchStatusSyncResult
 } from '../../../../gates/next-step/next-step-task-queue-transitions';
@@ -36,14 +43,17 @@ import {
     buildTaskAuditSummary,
     synchronizeFinalCloseoutArtifacts
 } from '../../../../gates/task-audit/task-audit-summary';
+import { runFinalCloseoutMaintenance } from '../../../../gates/task-audit/task-audit-summary-closeout-sync';
 import { withFilesystemLock } from '../../../../gate-runtime/task-events-locking';
 import { reconcileTimelineSummaryForTask } from '../../../../gate-runtime/timeline-summary';
 import {
+    getTaskQueueStatusSyncError,
     readTaskQueueStatus,
     syncTaskQueueStatusDetailed,
     type TaskQueueStatusSyncResult
 } from '../task/task-queue-sync';
 import type { TimelineEventEntry } from '../../../../gates/completion/completion-evidence';
+import { buildCloseoutFailure, CloseoutLinkageFailure, type CloseoutRecoveryEventSignature } from '../../../../gates/completion/completion-linkage-recovery';
 
 interface CompletionEventDetails {
     status: unknown;
@@ -54,6 +64,7 @@ interface CompletionEventDetails {
 }
 
 type CompletionFinalizationStep =
+    | 'COMPACT_CLEANUP'
     | 'STATUS_CHANGED'
     | 'COMPLETION_GATE_PASSED'
     | 'FINAL_CLOSEOUT'
@@ -91,10 +102,7 @@ interface FileSnapshot {
     content: string | null;
 }
 
-interface RollbackEventSignature {
-    event_type: string;
-    detail_subset: Record<string, string>;
-}
+type RollbackEventSignature = CloseoutRecoveryEventSignature;
 
 interface RollbackEventIdentity {
     task_id: string;
@@ -118,6 +126,7 @@ export interface ReconcileSuccessfulCompletionFinalizationOptions {
     preflightPath: string;
     completionEventDetails: CompletionEventDetails;
     previousStatusHint?: string;
+    assertRecoveryBindings?: (expectedEvents: readonly CloseoutRecoveryEventSignature[]) => void;
 }
 
 function quotePowerShellCliValue(value: string): string {
@@ -368,7 +377,8 @@ function assertSuccessfulDecomposedParentAutoCloseOutcome(syncResult: Decomposed
     }
     throw new Error(
         `decomposed parent auto-close failed for ${syncResult.root_task_id}: `
-        + `${syncResult.error_message || syncResult.outcome}`
+        + `${syncResult.error_message || syncResult.outcome}`,
+        { cause: getDecomposedParentTransitionError(syncResult) }
     );
 }
 
@@ -416,6 +426,13 @@ function closeEligibleDecomposedParentsLinkedToCompletedTask(params: {
                     continue;
                 }
                 const syncTaskIds = [...new Set([...completionState.completedDecomposedTaskIds, parentTaskId])];
+                const parentAcceptancePending = syncTaskIds.some(id => {
+                    const entry = taskEntries.get(id);
+                    if (isCompletedReviewFollowUpBridge(params.repoRoot, entry, taskEntries)) return false;
+                    const inspection = inspectParentCompletion(params.repoRoot, id);
+                    return inspection ? !inspection.ready : requiresParentCompletionContract(params.repoRoot, id, entry?.notes ?? null);
+                });
+                if (parentAcceptancePending) continue;
                 captureDecomposedParentAutoCloseTimelineSnapshots({
                     eventsRoot: params.eventsRoot,
                     rollbackState,
@@ -461,7 +478,8 @@ function closeEligibleDecomposedParentsLinkedToCompletedTask(params: {
         if (rollbackErrors.length > 0) {
             throw new Error(
                 `${error instanceof Error ? error.message : String(error)} `
-                + `Parent auto-close rollback failed: ${rollbackErrors.join(' | ')}`
+                + `Parent auto-close rollback failed: ${rollbackErrors.join(' | ')}`,
+                { cause: error }
             );
         }
         throw error;
@@ -780,6 +798,7 @@ function resolveAllowedRollbackEventSequences(
     if (
         pendingFinalizationStep === 'FINAL_CLOSEOUT'
         || pendingFinalizationStep === 'DECOMPOSED_PARENT_AUTO_CLOSE'
+        || pendingFinalizationStep === 'COMPACT_CLEANUP'
     ) {
         const sequence: RollbackEventSignature[] = [];
         if (statusEventRecorded) {
@@ -798,6 +817,7 @@ function materializeFinalCloseoutArtifactsForCompletionGate(options: {
     taskId: string;
     eventsRoot: string;
     reviewsRoot: string;
+    assertRecoveryBindings?: () => void;
 }): void {
     const summary = buildTaskAuditSummary({
         taskId: options.taskId,
@@ -806,7 +826,8 @@ function materializeFinalCloseoutArtifactsForCompletionGate(options: {
         reviewsRoot: options.reviewsRoot,
         ignoreActiveCompletionFinalizationLock: true
     });
-    synchronizeFinalCloseoutArtifacts(summary);
+    options.assertRecoveryBindings?.();
+    synchronizeFinalCloseoutArtifacts(summary, { deferTerminalCleanup: true });
     const finalCloseout = summary.final_closeout;
     const requiredArtifactPaths = [
         finalCloseout.artifact_paths.json,
@@ -822,11 +843,12 @@ function materializeFinalCloseoutArtifactsForCompletionGate(options: {
         || finalCloseout.artifact_state !== 'MATERIALIZED'
         || missingArtifacts.length > 0
     ) {
-        throw new Error(
+        throw buildCloseoutFailure(
             `final closeout materialization did not produce a READY report: `
             + `audit_status=${summary.status}, closeout_status=${finalCloseout.status}, `
             + `artifact_state=${finalCloseout.artifact_state}, `
-            + `missing_artifacts=${missingArtifacts.map((entry) => path.basename(entry)).join(', ') || '<none>'}`
+            + `missing_artifacts=${missingArtifacts.map((entry) => path.basename(entry)).join(', ') || '<none>'}`,
+            summary
         );
     }
 }
@@ -886,6 +908,7 @@ function rollbackTaskEventArtifacts(options: TaskEventRollbackOptions): TaskEven
             const transactionEventIdentities = getTransactionOwnedRollbackEventIdentities(appendedRawLines);
             restoreFileSnapshot(options.timelineSnapshot);
             rollbackResult.timeline_restored = true;
+            // Global lock order: nested completion rollback always acquires task before aggregate.
             withFilesystemLock(aggregateLockPath, {}, () => {
                 rollbackAggregateTaskEntriesUnsafe({
                     taskId: options.taskId,
@@ -980,7 +1003,7 @@ export async function reconcileSuccessfulCompletionFinalizationAsync(
                 ...syncResult,
                 error_message: rollbackErrors.join(' | ')
             };
-        throw new Error(
+        throw Object.assign(new Error(
             buildFinalizationRepairMessage(
                 repoRoot,
                 taskId,
@@ -991,8 +1014,9 @@ export async function reconcileSuccessfulCompletionFinalizationAsync(
                 restoredCompletionPassRecorded,
                 restoredStatusDoneRecorded,
                 effectiveSyncResult
-            )
-        );
+            ),
+            { cause: getTaskQueueStatusSyncError(syncResult) }
+        ), { code: syncResult.error_code });
     }
 
     let statusEventRecorded = false;
@@ -1011,13 +1035,28 @@ export async function reconcileSuccessfulCompletionFinalizationAsync(
             await emitMandatoryCompletionGateEventAsync(orchestratorRoot, taskId, true, options.completionEventDetails);
             completionEventRecorded = true;
         }
+        // Recovery must check after the last await, before closeout removes review scratch.
+        if (options.assertRecoveryBindings) {
+            pendingFinalizationStep = 'COMPACT_CLEANUP';
+            await cleanupCompactAtTaskBoundary(repoRoot, taskId, { validationOutput: false });
+        }
         pendingFinalizationStep = 'FINAL_CLOSEOUT';
         materializeFinalCloseoutArtifactsForCompletionGate({
             repoRoot,
             taskId,
             eventsRoot: taskEventsRoot,
-            reviewsRoot
+            reviewsRoot,
+            assertRecoveryBindings: options.assertRecoveryBindings ? () => options.assertRecoveryBindings?.(
+                resolveAllowedRollbackEventSequences('FINAL_CLOSEOUT', statusDoneRecorded, completionPassRecorded,
+                    statusEventRecorded, completionEventRecorded, previousStatusForDoneTransition, options.completionEventDetails)[0]
+            ) : undefined
         });
+        // Ephemeral output is not gate evidence. Delete before parent auto-close,
+        // whose transaction owns its own rollback and must remain the last step.
+        if (!options.assertRecoveryBindings) {
+            pendingFinalizationStep = 'COMPACT_CLEANUP';
+            await cleanupCompactAtTaskBoundary(repoRoot, taskId, { validationOutput: false });
+        }
         pendingFinalizationStep = 'DECOMPOSED_PARENT_AUTO_CLOSE';
         decomposedParentStatusSync = closeEligibleDecomposedParentsLinkedToCompletedTask({
             repoRoot,
@@ -1064,12 +1103,13 @@ export async function reconcileSuccessfulCompletionFinalizationAsync(
                 error_message: rollbackErrors.join(' | ')
             };
 
-        throw new Error(
-            buildFinalizationRepairMessage(
+        const repairMessage = buildFinalizationRepairMessage(
                 repoRoot,
                 taskId,
                 options.preflightPath,
-                `${pendingFinalizationStep === 'FINAL_CLOSEOUT'
+                `${pendingFinalizationStep === 'COMPACT_CLEANUP'
+                    ? `mandatory compact cache deletion failed. ${error instanceof Error ? error.message : String(error)}`
+                    : pendingFinalizationStep === 'FINAL_CLOSEOUT'
                     ? `mandatory final closeout materialization failed. ${error instanceof Error ? error.message : String(error)}`
                     : pendingFinalizationStep === 'DECOMPOSED_PARENT_AUTO_CLOSE'
                     ? `mandatory decomposed parent auto-close failed. ${error instanceof Error ? error.message : String(error)}`
@@ -1081,9 +1121,29 @@ export async function reconcileSuccessfulCompletionFinalizationAsync(
                 restoredCompletionPassRecorded,
                 restoredStatusDoneRecorded,
                 effectiveSyncResult
-            )
-        );
+            );
+        throw pendingFinalizationStep === 'FINAL_CLOSEOUT' && rollbackErrors.length === 0 && error instanceof CloseoutLinkageFailure
+            ? new CloseoutLinkageFailure(repairMessage, error.defects)
+            : new Error(repairMessage, { cause: error });
     }
+
+    // Review launch evidence and validation scratch survive any mandatory rollback. Only after
+    // the child and parent transactions succeed may earlier failed attempts be removed.
+    try {
+        runFinalCloseoutMaintenance({ repoRoot, bundleRoot: orchestratorRoot, taskId });
+    } catch (error: unknown) {
+        console.warn(`Final closeout cleanup pending: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+        // The task is closed: its disposable reviewer-input copies are no longer needed. Other tasks keep theirs.
+        removeTaskReviewerInputCopies({ repoRoot, taskId });
+        removeTaskReviewCopies({ repoRoot, taskId });
+    } catch (error: unknown) {
+        console.warn(`Reviewer input copy cleanup pending: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    for (const note of cleanupTaskValidationOutput(repoRoot, new Set([
+        taskId, ...decomposedParentStatusSync.updated_task_ids
+    ]))) console.warn(note);
 
     return {
         completion_event_recorded: completionEventRecorded,

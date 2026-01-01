@@ -11,6 +11,7 @@ import type {
 } from './next-step-split-required-latch';
 import {
     buildCommand,
+    quoteCommandValue,
     formatNextStepInlineList,
     formatNextStepInlineValue
 } from './next-step-command-formatters';
@@ -21,13 +22,43 @@ import {
     getActiveTaskLifecycleGateIds,
     resolveFirstActiveTaskLifecycleGate
 } from '../../runtime/task-lifecycle-phase-runtime';
+import type { NextStepQualityChecklistReadiness } from './next-step-quality-checklist-readiness';
 
 type ValidationRoute = NextStepDecisionRoutePayload;
+
+export function resolveDeclaredValidationDecisionRoute(options: {
+    readiness: NextStepQualityChecklistReadiness | null; cliPrefix: string; taskId: string;
+}): ValidationRoute | null {
+    const readiness = options.readiness;
+    if (readiness?.validationRejection) return { status: 'BLOCKED', nextGate: 'project-validation-evidence',
+        title: 'Resolve rejected declared validation evidence.', reason: readiness.validationRejection, commands: [] };
+    const phases = readiness?.ready && readiness.evidenceStatus === 'current' ? readiness.validationPhases : null;
+    if (!phases || phases.execution === 'OBSERVED') return null;
+    const pending = phases.executions.find(execution => execution.execution === 'PENDING' && execution.attempt_id)
+        ?? phases.executions.find(execution => execution.execution === 'PENDING');
+    if (!pending) return { status: 'BLOCKED', nextGate: 'project-validation-evidence',
+        title: 'Resolve declared validation evidence.', reason: 'No current pending execution can be selected.', commands: [] };
+    if (phases.execution_kind === 'task-command') return {
+        status: 'BLOCKED', nextGate: 'run-intermediate-command', title: 'Execute the current project check.',
+        reason: 'Structural source/case references are bound. Run the explicit project check through gate run-intermediate-command '
+            + 'with --command-source targeted-test and the actual focused --command; retain its current output. '
+            + 'No runner or command is inferred from the source language. Independent per-case resolution remains required.',
+        commands: []
+    };
+    if (pending.attempt_id) return { status: 'BLOCKED', nextGate: 'await-project-validation',
+        title: 'Collect the existing declared validation attempt.',
+        reason: `Await and collect the existing attempt ${formatNextStepInlineValue(pending.attempt_id)} for recipe ${formatNextStepInlineValue(pending.recipe_id)} through its executing owner, then evaluate its retained result. Do not launch a duplicate execution.`,
+        commands: [] };
+    return { status: 'BLOCKED', nextGate: 'run-intermediate-command', title: 'Execute the admitted declared recipe.',
+        reason: `Structural evidence is bound; recipe ${formatNextStepInlineValue(pending.recipe_id)} still requires a genuine current execution. Independent semantic obligations remain pending.`,
+        commands: [buildCommand('Execute declared recipe', `${options.cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(options.taskId)} --recipe-id ${quoteCommandValue(pending.recipe_id)} --repo-root "."`)] };
+}
 
 interface BaselineOnlyRoute {
     nextGate: string;
     title: string;
     reason: string;
+    commands?: NextStepDecisionRoutePayload['commands'];
 }
 
 interface TestFirstExpectedFailureRoute {
@@ -120,6 +151,8 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
     formatArtifactPath: (artifactPath: string) => string;
     presentArtifacts: NextStepDecisionRoutePayload['presentArtifacts'];
     defaultMissingArtifacts: NextStepDecisionRoutePayload['missingArtifacts'];
+    /** Side-effect-free preview of the operator reset that is the executable way out of damaged review history. */
+    taskResetPreviewCommand?: string;
 }): NextStepGuardDecision {
     const evaluation = options.evaluation;
     if (!evaluation) {
@@ -138,6 +171,28 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
             ]
             : [];
         return { route: null, warnings };
+    }
+
+    if (evaluation.violations.some(violation => violation.metric === 'timeline_integrity')) {
+        const reviewCycleBlock = options.buildOperatorBlock();
+        return {
+            warnings: [],
+            route: {
+                status: 'BLOCKED',
+                nextGate: 'review-cycle-attempt-guard',
+                title: 'Ask the operator to repair authenticated review history.',
+                reason: evaluation.summary_line,
+                commands: options.taskResetPreviewCommand
+                    ? [buildCommand('Preview task reset after preserving evidence', options.taskResetPreviewCommand)] : [],
+                reviewCycleBlock: { ...reviewCycleBlock, reason: evaluation.summary_line, auto_split_enabled: false,
+                    operator_decision_required: true, wait_for_operator: true,
+                    choices: ['restore_authenticated_history', 'task_reset'],
+                    operator_choice_guidance: [evaluation.summary_line] },
+                missingArtifacts: options.defaultMissingArtifacts,
+                presentArtifacts: options.presentArtifacts,
+                finalReport: null
+            }
+        };
     }
 
     const continuationEvidence = options.assessContinuation(
@@ -180,6 +235,9 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
     let splitRequiredLatch: SplitRequiredLatchResult | null = null;
     if (autoSplitEnabled) {
         splitRequiredLatch = options.materializeLatch();
+        // Complete the inspected effect plan even if status publication failed. The native callback
+        // records the second effect as a no-op in that case; it must not publish a split prompt.
+        const autoSplitPrompt = options.materializeAutoSplitPrompt(splitRequiredLatch);
         if (
             splitRequiredLatch.status_sync.outcome !== 'updated'
             && splitRequiredLatch.status_sync.outcome !== 'already_synced'
@@ -202,7 +260,7 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
                 }
             };
         }
-        reviewCycleBlock.auto_split_prompt = options.materializeAutoSplitPrompt(splitRequiredLatch);
+        reviewCycleBlock.auto_split_prompt = autoSplitPrompt;
     }
 
     return {
@@ -245,6 +303,7 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
 
 export function resolveValidationDecisionRoute(options: {
     lifecycleGateIds?: readonly string[];
+    resolveDeclaredValidationRoute?: () => ValidationRoute | null;
     resolveQualityChecklistRoute: () => ValidationRoute | null;
     resolveBaselineOnlyPreImplementationRoute: () => BaselineOnlyRoute | null;
     resolveTestFirstExpectedFailureRoute?: () => TestFirstExpectedFailureRoute | null;
@@ -274,7 +333,7 @@ export function resolveValidationDecisionRoute(options: {
                 nextGate: route.nextGate,
                 title: route.title,
                 reason: route.reason,
-                commands: []
+                commands: route.commands ?? []
             }
             : null;
     };
@@ -307,6 +366,8 @@ export function resolveValidationDecisionRoute(options: {
             commands: [buildCommand('Record audited no-op evidence', state.command)]
         };
     };
+    const declaredRoute = options.resolveDeclaredValidationRoute?.();
+    if (declaredRoute) return resolveBaselineRoute() ?? resolveTestFirstRoute() ?? declaredRoute;
     const route = resolveFirstActiveTaskLifecycleGate(gateIds, {
         'optional-quality-checklist': options.resolveQualityChecklistRoute,
         'compile-gate': () => (

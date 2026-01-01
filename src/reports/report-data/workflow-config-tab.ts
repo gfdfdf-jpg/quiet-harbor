@@ -1,7 +1,10 @@
+import { WORKFLOW_SET_CONFIRMATION_EXAMPLE } from '../../core/workflow-command-guidance';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { compactCacheUsage } from '../../core/compact/store-paths';
 import { buildDefaultWorkflowConfig, type WorkflowConfigData } from '../../core/workflow-config';
 import { resolveTaskResetAvailability } from '../../core/task-reset-availability';
+import { resolveLocalCommitAvailability } from '../../core/auth/local-commit-availability';
 import { joinOrchestratorPath, toPosix } from '../../gates/shared/helpers';
 import { validateManagedConfigByName, validateWorkflowConfig } from '../../schemas/config-artifacts';
 import {
@@ -248,8 +251,7 @@ function buildWorkflowCommand(
         flag,
         valueHint,
         '--target-root "."',
-        '--operator-confirmed yes',
-        '--operator-confirmed-at-utc "<ISO-8601 timestamp>"'
+        WORKFLOW_SET_CONFIRMATION_EXAMPLE
     ].join(' ');
 }
 
@@ -312,6 +314,12 @@ function buildWorkflowSetting(
             remediation_action_id: 'task-reset-enable-audited'
         };
     }
+    if (key === 'local_commit.enabled') {
+        const readiness = resolveLocalCommitAvailability(path.resolve(repoRoot));
+        setting.readiness = { ready: readiness.enabled, configured_enabled: readiness.configuredEnabled,
+            audited_enablement: readiness.auditedEnablement, disabled_reason: readiness.disabledReason,
+            remediation_command: readiness.remediationCommand, remediation_action_id: null };
+    }
     return setting;
 }
 
@@ -331,6 +339,7 @@ function buildWorkflowSettings(
 }
 
 export function buildWorkflowConfigTab(repoRoot: string): ReportWorkflowConfigTab {
+    const compact_cache = compactCacheUsage(repoRoot);
     const configPath = joinOrchestratorPath(path.resolve(repoRoot), path.join('live', 'config', 'workflow-config.json'));
     const optionalSkillSelectionPolicy = buildOptionalSkillSelectionPolicyReportState(repoRoot);
     const unavailable: ReportDataUnavailableEntry[] = [];
@@ -341,6 +350,7 @@ export function buildWorkflowConfigTab(repoRoot: string): ReportWorkflowConfigTa
             config_exists: false,
             status: 'missing',
             settings: buildWorkflowSettings(repoRoot, config, config, optionalSkillSelectionPolicy),
+            compact_cache,
             optional_quality_checks: config.optional_quality_checks,
             optional_skill_selection_policy: optionalSkillSelectionPolicy,
             unavailable: [
@@ -364,6 +374,7 @@ export function buildWorkflowConfigTab(repoRoot: string): ReportWorkflowConfigTa
             config_exists: true,
             status: 'present',
             settings: buildWorkflowSettings(repoRoot, config, parsed, optionalSkillSelectionPolicy),
+            compact_cache,
             optional_quality_checks: config.optional_quality_checks,
             optional_skill_selection_policy: optionalSkillSelectionPolicy,
             unavailable: [...unavailable, ...optionalSkillSelectionPolicy.unavailable]
@@ -375,6 +386,7 @@ export function buildWorkflowConfigTab(repoRoot: string): ReportWorkflowConfigTa
             config_exists: true,
             status: 'invalid',
             settings: buildWorkflowSettings(repoRoot, config, config, optionalSkillSelectionPolicy),
+            compact_cache,
             optional_quality_checks: config.optional_quality_checks,
             optional_skill_selection_policy: optionalSkillSelectionPolicy,
             unavailable: [{

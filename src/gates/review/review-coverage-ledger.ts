@@ -3,25 +3,33 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import { stringSha256 } from '../../gate-runtime/hash';
+import { redactSensitiveData } from '../../core/redaction';
 import {
     extractMarkdownSectionLines,
     getFindingsBySeverity
 } from '../completion/completion-verdict-markdown';
 import { normalizePath } from '../shared/helpers';
+import type { QualityValidationObligation } from '../quality-checklist/quality-checklist-validation-phases';
+import { getNativeCaseResolutionViolations } from './native-case-semantics';
 import { parseSplitCheckpointDetectionSource } from '../split-required/split-checkpoint-scope';
 import {
     formatReviewEvidenceDomainViolation,
     normalizeReviewEvidenceDomainPaths
 } from './review-evidence-domain';
 
-export type ReviewCoverageObligationKind = 'file' | 'boundary' | 'category';
+export type ReviewCoverageObligationKind = 'file' | 'boundary' | 'category' | 'validation' | 'criterion';
 
 export interface ReviewCoverageObligation {
     id: string;
     kind: ReviewCoverageObligationKind;
     target: string;
+    source?: string;
+    validation_binding?: QualityValidationObligation;
     expected_finding_ids?: string[];
+    task_criterion?: TaskAcceptanceCriterion;
 }
+
+export interface TaskAcceptanceCriterion { text: string; source: string; section_sha256: string; }
 
 export interface ReviewCoverageContract {
     schema_version: 1;
@@ -61,6 +69,7 @@ interface ReviewCoverageLedgerEntry {
     evidence: ReviewCoverageEvidenceEntry[];
     result: 'finding' | 'no-finding' | null;
     finding_ids: string[];
+    case_resolution?: unknown;
 }
 
 const FINDING_ID_PATTERN = /^F-\d{3}$/u;
@@ -150,6 +159,8 @@ export function buildReviewCoverageContract(options: {
     reviewType: string;
     changedFiles: readonly string[];
     categoryIds?: readonly string[];
+    validationObligations?: readonly QualityValidationObligation[];
+    acceptanceCriteria?: readonly TaskAcceptanceCriterion[];
 }): ReviewCoverageContract {
     const reviewType = String(options.reviewType || '').trim().toLowerCase();
     const changedFiles = normalizeChangedFiles(options.changedFiles);
@@ -168,15 +179,37 @@ export function buildReviewCoverageContract(options: {
     const categoryIds = [...new Set((options.categoryIds || REVIEW_CATEGORY_IDS[reviewType] || ['assigned-review-contract'])
         .map((entry) => String(entry || '').trim().toLowerCase())
         .filter(Boolean))].sort();
-    const categoryObligations = categoryIds.map((category): ReviewCoverageObligation => ({
+    const categoryObligations = (changedFiles.length > 0 ? categoryIds : []).map((category): ReviewCoverageObligation => ({
         id: `CATEGORY-${normalizeIdentifier(category)}`,
         kind: 'category',
         target: category
     }));
-    const obligations = [...fileObligations, ...boundaryObligations, ...categoryObligations];
+    const validationObligations = [...(options.validationObligations || [])]
+        .sort((left, right) => left.id.localeCompare(right.id))
+        .map((binding): ReviewCoverageObligation => ({
+            id: `VALIDATION-${binding.id.toUpperCase()}`,
+            kind: 'validation',
+            target: `${binding.recipe_id}/${binding.target_id}: ${binding.selector}`,
+            source: binding.source_identity.path,
+            validation_binding: {
+                id: binding.id, recipe_id: binding.recipe_id, target_id: binding.target_id,
+                selector: binding.selector,
+                source_identity: { path: binding.source_identity.path, sha256: binding.source_identity.sha256,
+                    size: binding.source_identity.size, identity: binding.source_identity.identity },
+                snapshot_sha256: binding.snapshot_sha256, execution: binding.execution,
+                attempt_id: binding.attempt_id, result_status: binding.result_status,
+                result_sha256: binding.result_sha256,
+                ...(binding.case_execution ? { case_execution: { ...binding.case_execution } } : {})
+            }
+        }));
+    const criteria = (options.acceptanceCriteria || []).map((criterion, index): ReviewCoverageObligation => ({
+        id: 'ACCEPTANCE-' + String(index + 1).padStart(3, '0'), kind: 'criterion',
+        target: criterion.text, source: criterion.source, task_criterion: { ...criterion }
+    }));
+    const obligations = [...fileObligations, ...boundaryObligations, ...categoryObligations, ...validationObligations, ...criteria];
     const payload = contractPayload({
         reviewType,
-        required: changedFiles.length > 0,
+        required: changedFiles.length > 0 || validationObligations.length > 0 || criteria.length > 0,
         obligations
     });
     return {
@@ -191,6 +224,8 @@ export function getReviewCoverageContractViolations(
         reviewType: string;
         changedFiles: readonly string[];
         categoryIds?: readonly string[];
+        validationObligations?: readonly QualityValidationObligation[];
+        acceptanceCriteria?: readonly TaskAcceptanceCriterion[];
     }
 ): string[] {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -198,14 +233,64 @@ export function getReviewCoverageContractViolations(
     }
     const actual = value as ReviewCoverageContract;
     const deterministic = buildReviewCoverageContract(expected);
-    if (JSON.stringify(actual) === JSON.stringify(deterministic)) {
+    const actualJson = JSON.stringify(actual);
+    if (actualJson === JSON.stringify(deterministic)) {
+        return [];
+    }
+    // Durable artifacts are written through secret redaction, so a selector such as
+    // `neverFollowsTokenRedirects` is stored as <redacted> while its hash stays exact.
+    const redactedDeterministic = redactSensitiveData(deterministic) as ReviewCoverageContract;
+    if (actual.contract_sha256 === deterministic.contract_sha256 && actualJson === JSON.stringify(redactedDeterministic)) {
         return [];
     }
     return [
         `Review coverage contract does not match the deterministic current-scope contract for ` +
         `'${deterministic.review_type}'. Expected sha256=${deterministic.contract_sha256}; ` +
-        `actual sha256=${String(actual.contract_sha256 || 'missing')}.`
+        `actual sha256=${String(actual.contract_sha256 || 'missing')}. ` +
+        `First difference: ${describeFirstCoverageContractDifference(actual, deterministic, redactedDeterministic)}.`
     ];
+}
+
+function describeFirstCoverageContractDifference(
+    actual: ReviewCoverageContract, expected: ReviewCoverageContract, redactedExpected: ReviewCoverageContract
+): string {
+    const matchesEither = (value: unknown, plain: unknown, redacted: unknown): boolean =>
+        JSON.stringify(value) === JSON.stringify(plain) || JSON.stringify(value) === JSON.stringify(redacted);
+    for (const field of ['schema_version', 'required', 'review_type', 'obligation_count'] as const) {
+        if (!matchesEither(actual[field], expected[field], redactedExpected[field])) {
+            return `${field} is ${JSON.stringify(actual[field])}, expected ${JSON.stringify(expected[field])}`;
+        }
+    }
+    const actualObligations = Array.isArray(actual.obligations) ? actual.obligations : [];
+    const count = Math.max(actualObligations.length, expected.obligations.length);
+    for (let index = 0; index < count; index += 1) {
+        const left = actualObligations[index];
+        const right = expected.obligations[index];
+        const redactedRight = redactedExpected.obligations[index];
+        if (!matchesEither(left, right, redactedRight)) {
+            const id = String(right?.id || left?.id || `#${index + 1}`);
+            if (!left || !right) return `obligation ${id} is ${left ? 'unexpected' : 'missing'}`;
+            const key = [...new Set([...Object.keys(left), ...Object.keys(right)])]
+                .find(name => !matchesEither((left as unknown as Record<string, unknown>)[name],
+                    (right as unknown as Record<string, unknown>)[name],
+                    (redactedRight as unknown as Record<string, unknown> | undefined)?.[name]));
+            return `obligation ${id} field ${key || 'order'} differs`;
+        }
+    }
+    if (actual.contract_sha256 !== expected.contract_sha256) return 'contract_sha256 differs';
+    return 'object key order or extra fields differ';
+}
+
+export function isEmptyReviewCoverageContract(contract: ReviewCoverageContract | null | undefined): boolean {
+    return !!contract
+        && contract.required === false
+        && contract.obligation_count === 0
+        && Array.isArray(contract.obligations)
+        && contract.obligations.length === 0
+        && getReviewCoverageContractViolations(contract, {
+            reviewType: contract.review_type,
+            changedFiles: []
+        }).length === 0;
 }
 
 function coverageSummaryStringArray(value: unknown): string[] | null {
@@ -408,7 +493,8 @@ function parseJsonCoverageLedgerEntries(reviewContent: string): {
             id: entryId,
             evidence,
             result: findingIds.length > 0 ? 'finding' : 'no-finding',
-            finding_ids: findingIds
+            finding_ids: findingIds,
+            ...(record.case_resolution !== undefined ? { case_resolution: record.case_resolution } : {})
         });
     });
     return { entries, violations };
@@ -498,9 +584,9 @@ export function formatReviewEvidenceLineCountSource(source: ReviewEvidenceLineCo
 }
 
 const REVIEW_STATUS_PREFIX_PATTERNS = Object.freeze([
-    /^(?:reviewed|checked|validated|inspected)\s+(?:the\s+)?(?:whole\s+)?(?:file|scope|code)\b/u,
-    /^(?:(?:after|following|during)\s+(?:the\s+)?(?:review|inspection|validation|check),?\s+)?(?:(?:the|all)\s+)?(?:(?:changed|entire|whole)\s+)?(?:files?|scope|code|implementation|changes?)\s+(?:was|were|is|are|has\s+been|have\s+been)\s+(?:(?:carefully|fully|thoroughly|completely)\s+)*(?:reviewed|checked|validated|inspected)\b/u,
-    /^(?:we|i)\s+(?:(?:carefully|fully|thoroughly|completely)\s+)*(?:reviewed|checked|validated|inspected)\s+(?:the\s+)?(?:changed\s+)?(?:file|scope|code|implementation|changes?)\b/u
+    /^(?:reviewed|checked|validated|inspected)\s+(?:(?:the\s+)?(?:full|whole|entire|all(?:\s+of)?|every|each)\s+)?(?:the\s+)?(?:files?|scope|code|diff|patch|changes?)\b/u,
+    /^(?:(?:after|following|during)\s+(?:the\s+)?(?:review|inspection|validation|check),?\s+)?(?:(?:the|all)\s+)?(?:(?:changed|entire|whole)\s+)?(?:files?|scope|code|implementation|changes?|diff|patch)\s+(?:was|were|is|are|has\s+been|have\s+been)\s+(?:(?:carefully|fully|thoroughly|completely)\s+)*(?:reviewed|checked|validated|inspected)\b/u,
+    /^(?:we|i)\s+(?:(?:carefully|fully|thoroughly|completely)\s+)*(?:reviewed|checked|validated|inspected)\s+(?:the\s+)?(?:changed\s+)?(?:file|scope|code|implementation|changes?|diff|patch)\b/u
 ]);
 const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'a',
@@ -508,6 +594,7 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'all',
     'and',
     'as',
+    'at',
     'api',
     'been',
     'behavior',
@@ -526,8 +613,13 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'correct',
     'correctly',
     'correctness',
+    'defect',
+    'defects',
     'coverage',
+    'diff',
     'during',
+    'each',
+    'every',
     'entire',
     'everything',
     'expected',
@@ -536,24 +628,33 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'files',
     'fine',
     'following',
+    'found',
+    'full',
     'fully',
     'good',
     'has',
     'have',
     'i',
     'implementation',
+    'in',
     'inspection',
     'inspected',
     'is',
+    'issue',
+    'issues',
     'it',
     'looks',
+    'lgtm',
     'manually',
     'maintainability',
+    'me',
     'no',
     'none',
+    'of',
     'ok',
     'okay',
     'overall',
+    'patch',
     'passed',
     'passes',
     'performance',
@@ -566,6 +667,7 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'reviewer',
     'robustness',
     'scope',
+    'ship',
     'security',
     'safety',
     'style',
@@ -575,6 +677,7 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'these',
     'this',
     'those',
+    'to',
     'thoroughly',
     'test',
     'testing',
@@ -584,6 +687,8 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
     'we',
     'were',
     'whole',
+    'nothing',
+    'suspicious',
     'without',
     'work',
     'worked',
@@ -592,13 +697,13 @@ const GENERIC_REVIEW_STATUS_WORDS = new Set([
 const GENERIC_NO_DEFECT_SUFFIX_PATTERN =
     /^(?:(?:(?:and|with)\s+)?no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)(?:\s+(?:were\s+)?(?:detected|found|identified))?|(?:and\s+)?(?:detected|found|identified)\s+no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)|(?:and\s+)?there\s+(?:was|were)\s+no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)(?:\s+(?:detected|found|identified))?|without(?:\s+any)?(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?))$/u;
 const GENERIC_NO_DEFECT_DECLARATION_PATTERN =
-    /^(?:no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)(?:\s+(?:were\s+)?(?:detected|found|identified))?|(?:we|i)\s+(?:detected|found|identified)\s+no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)|there\s+(?:was|were)\s+no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)(?:\s+(?:detected|found|identified))?)(?:\s+(?:(?:after|following)\s+(?:(?:the\s+)?(?:review|inspection|validation|check)|(?:reviewing|checking|inspecting|validating)(?:\s+(?:the\s+)?(?:file|scope|code|implementation|changes?))?)|during\s+(?:the\s+)?(?:review|inspection|validation|check)))?$/u;
+    /^(?:no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)(?:\s+(?:were\s+)?(?:detected|found|identified))?|(?:we|i)\s+(?:detected|found|identified)\s+no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)|there\s+(?:was|were)\s+no(?:\s+[a-z0-9_-]+){0,4}\s+(?:defects?|findings?|issues?|problems?)(?:\s+(?:detected|found|identified))?)(?:\s+(?:(?:after|following)\s+(?:(?:the\s+)?(?:review|inspection|validation|check)|(?:reviewing|checking|inspecting|validating)(?:\s+(?:the\s+)?(?:file|scope|code|implementation|changes?|diff|patch))?)|during\s+(?:the\s+)?(?:review|inspection|validation|check)))?$/u;
 
 function extractReviewStatusWords(value: string): string[] {
     return value
         .replace(/^[\s,;:—–-]+|[.!?]+$/gu, '')
         .split(/[^a-z0-9_-]+/u)
-        .filter(Boolean);
+        .filter(word => /[a-z0-9]/u.test(word));
 }
 
 function usesOnlyGenericReviewStatusVocabulary(normalized: string): boolean {
@@ -630,12 +735,134 @@ function isGenericReviewStatusDeclaration(normalized: string): boolean {
         || GENERIC_NO_DEFECT_SUFFIX_PATTERN.test(normalizedSuffix);
 }
 
-function isGenericObservation(observation: string): boolean {
-    const normalized = String(observation || '').trim().toLowerCase();
-    return normalized.length < 24
-        || normalized.split(/\s+/u).length < 4
-        || isGenericReviewStatusDeclaration(normalized)
-        || /\b(?:no issues|looks good|full scope|all files|everything)\b/u.test(normalized);
+// 'full scope' and 'all files' are also technical terms (Keycloak client scopes, glob matchers);
+// a review-status sentence built only from them is still rejected through GENERIC_REVIEW_STATUS_WORDS.
+const GENERIC_OBSERVATION_PHRASE_PATTERN = /\b(?:no issues|looks good|everything)\b/u;
+const QUOTED_OBSERVATION_SEGMENT_PATTERN = /`[^`]*`|"[^"]*"|(?<![\p{L}\p{N}_])'[^']*'(?![\p{L}\p{N}_])/gu;
+
+function getReviewCodePatterns(): { operand: string; compoundOperand: string; operator: string } {
+    const identifier = String.raw`[a-zA-Z_$][\w$]*`;
+    const literal = String.raw`(?:\d+(?:\.\d+)?|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`;
+    const scalar = `(?:${identifier}|${literal})`;
+    const operator = String.raw`(?:={1,3}|!={1,2}|[<>]=?|&&|\|\||\?\?|[-+*/%]=?)`;
+    const property = `\\s*\\.\\s*${identifier}`;
+    const simpleOperand = `${scalar}(?:${property}|\\s*\\[\\s*${scalar}\\s*\\])*`;
+    const simpleExpression = `${simpleOperand}(?:\\s*${operator}\\s*${simpleOperand})*`;
+    const accessOrCall = `(?:\\s*\\[\\s*${simpleExpression}\\s*\\]`
+        + `|\\s*\\(\\s*(?:${simpleExpression}(?:\\s*,\\s*${simpleExpression})*)?\\s*\\))`;
+    const suffix = `(?:${property}|${accessOrCall})`;
+    return {
+        operand: `${scalar}(?:${suffix})*`,
+        compoundOperand: `${identifier}(?:${property})*${accessOrCall}(?:${suffix})*`,
+        operator
+    };
+}
+
+function isQuotedCodeExpression(value: string): boolean {
+    const { operand, compoundOperand, operator } = getReviewCodePatterns();
+    const expression = value.trim().replace(/^\((.*)\)$/u, '$1');
+    return new RegExp(`^\\s*(?:${operand}\\s*${operator}\\s*${operand}|${compoundOperand})\\s*;?\\s*$`, 'u')
+        .test(expression);
+}
+
+function wouldSplitGenericApproval(value: string, offset: number, length: number): boolean {
+    const end = offset + length;
+    return [...value.matchAll(/\b(?:looks good|no issues)\b/giu)].some(match => {
+        const phraseEnd = match.index + match[0].length;
+        return offset < phraseEnd && end > match.index
+            && !(offset <= match.index && end >= phraseEnd);
+    });
+}
+
+function removeQuotedCodeTokens(value: string): string {
+    if (isQuotedCodeExpression(value)) return ' ';
+    const { compoundOperand } = getReviewCodePatterns();
+    const prose = value.replace(new RegExp(`\\b${compoundOperand}`, 'gu'), (token, offset: number) => (
+        wouldSplitGenericApproval(value, offset, token.length) ? token : ' '
+    ));
+    return prose.replace(/[a-zA-Z_$][\w$]*(?:(?:[./\\]|::)[\w$-]+)*/gu, (token, offset: number) => {
+        const uppercaseIdentifier = /^[A-Z][A-Z0-9_]*$/u.test(token)
+            && (prose.trim() === token || !GENERIC_REVIEW_STATUS_WORDS.has(token.toLowerCase())
+                || /["']/u.test(prose[offset - 1] || ''));
+        const codeToken = /[./\\_]|[a-z][A-Z]/u.test(token) || uppercaseIdentifier
+            || prose[offset + token.length] === '('
+            || (prose[offset - 1] === '(' && prose[offset + token.length] === ')');
+        return codeToken && !wouldSplitGenericApproval(prose, offset, token.length) ? ' ' : token;
+    });
+}
+
+function isConcreteQuotedTestName(value: string): boolean {
+    const condition = value.match(/^(?:returns?|rejects?|throws?|accepts?|handles?|preserves?|allows?|no issues)\b.+?\b(?:when|unless|if)\s+(.+)$/iu);
+    if (!condition) return false;
+    const conditionValue = removeReviewReferenceLocations(condition[1]);
+    if (isQuotedCodeExpression(conditionValue)) return true;
+    const prose = removeQuotedCodeTokens(conditionValue).toLowerCase();
+    return !/\b(?:looks good|no issues)\b/u.test(prose) && extractReviewStatusWords(prose).length > 0
+        && !usesOnlyGenericReviewStatusVocabulary(prose);
+}
+
+function removeReviewReferenceLocations(value: string): string {
+    return value.replace(/\b([a-zA-Z_$][\w$]*(?:[./\\][\w$-]+)+)(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?|\(\s*(\d+)\s*,\s*\d+\s*\))/giu,
+        (location, reference: string, tupleLine: string | undefined) => (
+            tupleLine !== undefined && !/\.[cm]?[jt]sx?$/iu.test(reference) ? location : reference
+        ));
+}
+
+function removeReviewStatusReferences(value: string): string {
+    const text = removeReviewReferenceLocations(value.replace(
+        QUOTED_OBSERVATION_SEGMENT_PATTERN, segment => segment.slice(1, -1)
+    ));
+    const operand = String.raw`(?:[a-zA-Z_$][\w.$]*|\d+(?:\.\d+)?|"[^"]*"|'[^']*')`;
+    const operator = String.raw`(?:={1,3}|!={1,2}|[<>]=?|&&|\|\||\?\?|[-+*/%]=?)`;
+    const expressions = [...text.matchAll(new RegExp(`\\b${operand}\\s*${operator}\\s*${operand}`, 'gu'))]
+        .filter(match => {
+            const suffix = text.slice(match.index + match[0].length);
+            return !/^\s+[a-zA-Z_$]/u.test(suffix)
+                || /^\s+(?:for|before|after|when|while|with)\b/u.test(suffix);
+        });
+    const callArguments = new RegExp(`^\\(\\s*(?:${operand}(?:\\s*,\\s*${operand})*)?\\s*\\)`, 'u');
+    return text.replace(/[a-zA-Z_$][\w$]*(?:(?:[./\\]|::)[\w$-]+)*/gu, (token, offset: number) => {
+        const expressionToken = expressions.some(match => offset >= match.index && offset < match.index + match[0].length)
+            || callArguments.test(text.slice(offset + token.length));
+        const reference = /[./\\_]|[a-z][A-Z]|^[A-Z][A-Z0-9_]*$/u.test(token);
+        return reference && !expressionToken ? ' ' : token;
+    });
+}
+
+function describeGenericObservation(observation: string): string | null {
+    const original = String(observation || '').trim();
+    const normalized = original.toLowerCase();
+    if (normalized.length < 24) return 'it is shorter than 24 characters';
+    if (normalized.split(/\s+/u).length < 4) return 'it has fewer than 4 words';
+    const unquoted = normalized.replace(QUOTED_OBSERVATION_SEGMENT_PATTERN, segment => segment.slice(1, -1));
+    const statusWithoutReferences = removeReviewStatusReferences(original).toLowerCase();
+    if (isGenericReviewStatusDeclaration(unquoted)
+        || (/\blgtm\b/u.test(unquoted) && isGenericReviewStatusDeclaration(statusWithoutReferences))) {
+        return 'it only declares review status without naming a concrete symbol, behavior or check';
+    }
+
+    const phraseText = original.replace(QUOTED_OBSERVATION_SEGMENT_PATTERN, (segment: string, offset: number) => {
+        const token = segment.slice(1, -1).trim();
+        // Explicit literal/output context identifies a quoted value, not the reviewer's conclusion.
+        const quoteContext = original.slice(0, offset).toLowerCase();
+        const valueContext = quoteContext.match(/\b(literal|prints|emits|outputs)\s*:?\s*$/u)?.[1];
+        const afterQuote = original.slice(offset + segment.length).toLowerCase();
+        const returnedOrAssignedLiteral = /\b(?:returns?|assigns?|stores?|sets?)\s+(?:the\s+)?literal\s*:?\s*$/u.test(quoteContext)
+            || /^\s+(?:is\s+)?(?:returned|assigned|stored|set)\b/u.test(afterQuote);
+        const quotedValue = valueContext !== undefined && (valueContext !== 'literal'
+            || returnedOrAssignedLiteral
+            || /^\s+(?:is\s+)?(?:asserted|compared|matched|checked)\b/u.test(afterQuote));
+        const namedTest = /\b(?:test|case|spec)(?:\s+(?:named|called))?\s*:?\s*$/u.test(quoteContext)
+            || /^\s+(?:test|case|spec)\b/u.test(original.slice(offset + segment.length).toLowerCase());
+        const prose = removeQuotedCodeTokens(token);
+        const genericProse = GENERIC_OBSERVATION_PHRASE_PATTERN.test(prose.toLowerCase());
+        const concreteTestName = namedTest && isConcreteQuotedTestName(token);
+        return quotedValue || concreteTestName || !genericProse ? ' ' : prose;
+    }).toLowerCase();
+    const phrase = phraseText.match(GENERIC_OBSERVATION_PHRASE_PATTERN)?.[0];
+    return phrase
+        ? `it uses the generic phrase '${phrase}' outside quotes or as a quoted review conclusion`
+        : null;
 }
 
 function collectFindingIds(reviewContent: string): { ids: string[]; violations: string[] } {
@@ -748,6 +975,11 @@ export function validateReviewCoverageLedger(
     const parsed = parseCoverageLedgerEntries(reviewContent);
     const findingEvidence = collectFindingIds(reviewContent);
     const violations = [...parsed.violations, ...findingEvidence.violations];
+    violations.push(...getNativeCaseResolutionViolations({
+        obligations: contract.obligations.flatMap(item => item.validation_binding ? [item.validation_binding] : []),
+        entries: parsed.entries.map(item => ({ obligation_id: item.id, case_resolution: item.case_resolution })),
+        repoRoot: options.repoRoot
+    }));
     const expectedById = new Map(contract.obligations.map((entry) => [entry.id, entry]));
     const counts = new Map<string, number>();
     for (const entry of parsed.entries) {
@@ -779,20 +1011,25 @@ export function validateReviewCoverageLedger(
         if (entry.evidence.length === 0) {
             violations.push(`Coverage obligation '${entry.id}' has no concrete evidence.`);
         }
-        let hasTargetFileEvidence = obligation.kind !== 'file';
+        const targetSource = obligation.kind === 'file' ? obligation.target
+            : obligation.kind === 'validation' ? obligation.source : undefined;
+        const admissiblePaths = normalizeReviewEvidenceDomainPaths([
+            ...changedFiles, ...(obligation.kind === 'validation' && targetSource ? [targetSource] : [])
+        ]);
+        let hasTargetFileEvidence = !targetSource;
         for (const evidence of entry.evidence) {
             const location = parseReviewEvidenceLocation(evidence.location);
-            if (!location || !changedFiles.includes(location.filePath)) {
+            if (!location || !admissiblePaths.includes(location.filePath)) {
                 violations.push(formatReviewEvidenceDomainViolation({
                     subject: `Coverage obligation '${entry.id}' evidence`,
                     location: evidence.location,
                     reviewType: contract.review_type,
-                    admissiblePaths: changedFiles
+                    admissiblePaths
                 }));
-            } else if (obligation.kind === 'file' && location.filePath === obligation.target) {
+            } else if (targetSource && location.filePath === normalizePath(targetSource)) {
                 hasTargetFileEvidence = true;
             }
-            if (location && changedFiles.includes(location.filePath) && options.repoRoot) {
+            if (location && admissiblePaths.includes(location.filePath) && options.repoRoot) {
                 const lineEvidence = getChangedFileLineCount(location.filePath);
                 if (lineEvidence == null) {
                     violations.push(
@@ -805,14 +1042,17 @@ export function validateReviewCoverageLedger(
                     );
                 }
             }
-            if (isGenericObservation(evidence.observation)) {
-                violations.push(`Coverage obligation '${entry.id}' contains generic evidence: '${evidence.observation}'.`);
+            const genericReason = describeGenericObservation(evidence.observation);
+            if (genericReason) {
+                violations.push(
+                    `Coverage obligation '${entry.id}' contains generic evidence because ${genericReason}: '${evidence.observation}'.`
+                );
             }
         }
         if (!hasTargetFileEvidence) {
             violations.push(
-                `File coverage obligation '${entry.id}' must cite its own target '${obligation.target}:line'; `
-                + 'a different admissible review-domain path cannot satisfy a FILE-* obligation.'
+                `${obligation.kind === 'file' ? 'File' : 'Validation'} coverage obligation '${entry.id}' must cite its own target '${targetSource}:line'; `
+                + 'a different admissible review-domain path cannot satisfy this target obligation.'
             );
         }
         const invalidFindingIds = entry.finding_ids.filter((id) => !FINDING_ID_PATTERN.test(id));
@@ -862,7 +1102,8 @@ export function buildReviewCoverageLedgerTemplateLines(contract: ReviewCoverageC
     return contract.obligations.map((obligation) => `- ${JSON.stringify({
         id: obligation.id,
         evidence: [{
-            location: `${obligation.kind === 'file' ? obligation.target : defaultLocation}:<line>`,
+            location: `${obligation.kind === 'file' ? obligation.target
+                : obligation.kind === 'validation' ? obligation.source : defaultLocation}:<line>`,
             observation: `<concrete observation for ${obligation.kind} ${obligation.target}>`
         }],
         result: '<finding|no-finding>',

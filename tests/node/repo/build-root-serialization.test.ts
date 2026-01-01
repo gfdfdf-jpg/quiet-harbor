@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -8,6 +9,7 @@ import { spawn } from 'node:child_process';
 import {
     buildNodeFoundationInputFingerprint,
     buildPublishRuntimeInputFingerprint,
+    buildPublishRuntime,
     checkReusableBuildRoot,
     getRepoRoot,
     printReuseDiagnostic,
@@ -16,7 +18,7 @@ import {
 } from '../../../scripts/node-foundation/build';
 import { removeTempRepoWithRetry } from '../cli/commands/gate-test-repo-bootstrap';
 
-const WINDOWS_TEMP_CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 200, 400, 800, 1200] as const;
+const WINDOWS_TEMP_CLEANUP_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000, 4000, 8000] as const;
 const DEFAULT_TEMP_CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
 const {
     acquireBuildRootLock,
@@ -184,18 +186,22 @@ function runWorker(command: string, args: string[], options: {
             windowsHide: true
         });
 
+        let stdout = '';
         let stderr = '';
+        child.stdout.on('data', (chunk) => {
+            stdout += String(chunk);
+        });
         child.stderr.on('data', (chunk) => {
             stderr += String(chunk);
         });
 
         child.on('error', reject);
-        child.on('exit', (code) => {
+        child.on('close', (code) => {
             if (code === 0) {
                 resolve();
                 return;
             }
-            reject(new Error(stderr || `${path.basename(command)} exited with code ${code}`));
+            reject(new Error([`${path.basename(command)} exited with code ${code}`, stdout, stderr].filter(Boolean).join('\n')));
         });
     });
 }
@@ -207,9 +213,7 @@ function createBuildScriptsFixture(repoRoot: string): string {
         'package.json',
         'VERSION',
         'tsconfig.scripts.json',
-        'src/bin',
-        'src/core/node-foundation-test-shard-markers.ts',
-        'src/core/node-foundation-test-shard-log-analysis.ts',
+        'src',
         'scripts/node-foundation'
     ];
 
@@ -656,6 +660,37 @@ test('build-scripts wrapper reuses current compiled wrapper build by fingerprint
     }
 });
 
+for (const dependency of ['file-stat.ts', 'validation-output-retention.ts', 'command-line.ts', 'process/subprocess.ts']) {
+test(`build-scripts cache invalidates when script dependency ${dependency} changes`, () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-scripts-dependency-'));
+    const buildRoot = path.join(tempRoot, '.scripts-build');
+    const compiledEntryPath = path.join(buildRoot, 'scripts', 'node-foundation', 'test.js');
+    const dependencyPath = path.join(tempRoot, 'src', 'core', dependency);
+
+    try {
+        writeTextFile(dependencyPath, 'export const identity = 1;\n');
+        writeTextFile(compiledEntryPath, 'void 0;\n');
+        writeTextFile(path.join(buildRoot, 'src', 'bin', 'garda.js'), 'void 0;\n');
+        writeTextFile(path.join(buildRoot, 'scripts', 'node-foundation', 'build-root-lock.cjs'), 'module.exports = {};\n');
+        writeTextFile(path.join(buildRoot, 'scripts', 'node-foundation', 'package-root-lock.cjs'), 'module.exports = {};\n');
+        const before = buildScriptsWrapper.buildScriptsInputFingerprint(tempRoot);
+        writeTextFile(path.join(buildRoot, 'scripts-build-fingerprint.json'), JSON.stringify(before));
+        assert.equal(buildScriptsWrapper.getScriptsBuildReuseStatus(
+            tempRoot, buildRoot, compiledEntryPath, before
+        ).accepted, true);
+
+        writeTextFile(dependencyPath, 'export const identity = 2;\n');
+        const after = buildScriptsWrapper.buildScriptsInputFingerprint(tempRoot);
+        assert.notEqual(after.sha256, before.sha256);
+        assert.deepEqual(buildScriptsWrapper.getScriptsBuildReuseStatus(
+            tempRoot, buildRoot, compiledEntryPath, after
+        ), { accepted: false, reason: 'input_fingerprint_mismatch' });
+    } finally {
+        removeTempTree(tempRoot);
+    }
+});
+}
+
 test('build-scripts prebuilt test entry still requires a current fingerprint', () => {
     const repoRoot = getRepoRoot();
     const tempRoot = createBuildScriptsFixture(repoRoot);
@@ -742,6 +777,7 @@ function createReusableBuildFixture(kind: BuildInputFingerprint['kind']): {
     writeTextFile(runtimeJsonPath, '{}\n');
     writeTextFile(supportPath, 'module.exports = {};\n');
     writeTextFile(buildScriptsSupportPath, 'module.exports = {};\n');
+    writeTextFile(path.join(buildRoot, 'scripts', 'node-foundation', 'package-root-lock.cjs'), 'module.exports = {};\n');
 
     const fingerprint = kind === 'node-foundation'
         ? buildNodeFoundationInputFingerprint(repoRoot)
@@ -840,6 +876,77 @@ test('node-foundation reuse rejects incomplete manifests that omit discovered te
     }
 });
 
+test('published runtime manifest excludes host-specific build-cache fingerprints', () => {
+    const repoRoot = getRepoRoot();
+    const manifestPath = path.join(repoRoot, 'dist', 'publish-runtime-manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(manifest).sort(), ['files', 'nodeEngineRange', 'sourceRoots']);
+    assert.deepEqual(manifest.sourceRoots, ['src']);
+    assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0);
+    const cachePath = path.join(repoRoot, '.scripts-build', 'publish-runtime-build-cache.json');
+    const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
+        inputFingerprint: BuildInputFingerprint;
+        publishedManifestSha256: string;
+    };
+    assert.equal(cache.inputFingerprint.nodeVersion, process.version);
+    assert.equal(cache.inputFingerprint.platform, process.platform);
+    assert.equal(cache.publishedManifestSha256,
+        crypto.createHash('sha256').update(fs.readFileSync(manifestPath)).digest('hex'));
+    const manifestMtime = fs.statSync(manifestPath).mtimeMs;
+    assert.equal(buildPublishRuntime().manifestPath, manifestPath);
+    assert.equal(fs.statSync(manifestPath).mtimeMs, manifestMtime, 'current inputs must reuse the published runtime');
+});
+
+test('publish-runtime cache rejects changed or missing manifests and keeps input and asset guards', () => {
+    const fixture = createReusableBuildFixture('publish-runtime');
+    const cachePath = path.join(fixture.repoRoot, '.scripts-build', 'publish-runtime-build-cache.json');
+    const originalForceRebuild = process.env.GARDA_PUBLISH_RUNTIME_FORCE_REBUILD;
+    try {
+        delete process.env.GARDA_PUBLISH_RUNTIME_FORCE_REBUILD;
+        const manifest = JSON.parse(fs.readFileSync(fixture.manifestPath, 'utf8')) as Record<string, unknown>;
+        delete manifest.inputFingerprint;
+        const publishedContent = JSON.stringify(manifest, null, 2) + '\n';
+        writeTextFile(fixture.manifestPath, publishedContent);
+        const cache = {
+            ...manifest,
+            inputFingerprint: fixture.fingerprint,
+            publishedManifestSha256: crypto.createHash('sha256').update(publishedContent).digest('hex')
+        };
+        writeTextFile(cachePath, JSON.stringify(cache));
+        const inspect = (fingerprint = fixture.fingerprint) => checkReusableBuildRoot(
+            fixture.buildRoot, cachePath, fingerprint, 'GARDA_PUBLISH_RUNTIME_FORCE_REBUILD', false,
+            fixture.manifestPath
+        );
+        assert.equal(inspect().accepted, true);
+        assert.equal(inspect({ ...fixture.fingerprint, sha256: 'changed-inputs' }).reason, 'input_fingerprint_mismatch');
+        process.env.GARDA_PUBLISH_RUNTIME_FORCE_REBUILD = '1';
+        assert.equal(inspect().reason, 'GARDA_PUBLISH_RUNTIME_FORCE_REBUILD=1');
+        delete process.env.GARDA_PUBLISH_RUNTIME_FORCE_REBUILD;
+        writeTextFile(fixture.manifestPath, publishedContent + ' ');
+        assert.equal(inspect().reason, 'published_manifest_mismatch');
+        fs.unlinkSync(fixture.manifestPath);
+        assert.equal(inspect().reason, 'published_manifest_mismatch');
+        writeTextFile(fixture.manifestPath, publishedContent);
+        assert.equal(inspect().accepted, true);
+        writeTextFile(cachePath, JSON.stringify({ ...cache, publishedManifestSha256: undefined }));
+        assert.equal(inspect().reason, 'published_manifest_mismatch');
+        writeTextFile(cachePath, '{');
+        assert.equal(inspect().reason, 'manifest_missing_or_unreadable');
+        fs.unlinkSync(cachePath);
+        assert.equal(inspect().reason, 'manifest_missing_or_unreadable');
+        writeTextFile(cachePath, JSON.stringify(cache));
+        fs.unlinkSync(path.join(fixture.buildRoot, 'src', 'reports', 'ui', 'lang-packs', 'garda-ui-en.json'));
+        assert.equal(inspect().reason, 'compiled_files_missing');
+    } finally {
+        if (originalForceRebuild === undefined) {
+            delete process.env.GARDA_PUBLISH_RUNTIME_FORCE_REBUILD;
+        } else {
+            process.env.GARDA_PUBLISH_RUNTIME_FORCE_REBUILD = originalForceRebuild;
+        }
+        fixture.cleanup();
+    }
+});
+
 test('publish-runtime reuse rejects missing copied assets and prints rejected diagnostics', () => {
     const fixture = createReusableBuildFixture('publish-runtime');
     const originalWrite = process.stdout.write;
@@ -912,6 +1019,7 @@ test('build-scripts wrapper fails hung child processes with timeout diagnostics'
 
 test('build-scripts wrapper leaves test entrypoints unlimited without changing other entrypoints', () => {
     assert.equal(buildScriptsWrapper.resolveEntryProcessTimeoutMs('test.js'), 0);
+    assert.equal(buildScriptsWrapper.resolveEntryProcessTimeoutMs('coverage.js'), 0);
     assert.equal(buildScriptsWrapper.resolveEntryProcessTimeoutMs('build.js'), undefined);
     assert.equal(buildScriptsWrapper.resolveEntryProcessTimeoutMs('release-validation.js'), undefined);
 });

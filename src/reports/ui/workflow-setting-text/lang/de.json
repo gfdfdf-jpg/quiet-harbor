@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Lokale Commit-Berechtigung",
+    "description": "Explizites, protokolliertes EIN erlaubt diesem Workspace dauerhaft Commits abgeschlossener und geprüfter Aufgaben. AUS widerruft dies. Tests, Reviews und nachträgliches Audit bleiben Pflicht; keine Push- oder CI-Freigabe.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Native Commits abgeschlossener und geprüfter Aufgaben erlauben."
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Lokale Commits sperren und frühere Freigaben widerrufen."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Kompakte Ausgabe",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Ein"
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Aus"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git über compact",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Ein"
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Aus"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Dateien über compact",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Ein"
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Aus"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Suche über compact",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Ein"
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert. Aus"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Vorschauzeilen",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-preview-chars": {
+    "label": "Vorschauzeichen",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-exact-bytes": {
+    "label": "Bytes des ausgewählten Bereichs",
+    "description": "Bytes des ausgewählten Bereichs. Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-read-bytes": {
+    "label": "Bytes pro Leseseite",
+    "description": "Bytes pro Leseseite. Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-search-context": {
+    "label": "Suchkontextzeilen",
+    "description": "Suchkontextzeilen. Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-run-bytes": {
+    "label": "Byte-Limit je Erfassung",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-task-bytes": {
+    "label": "Byte-Limit des Aufgabencaches",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-workspace-bytes": {
+    "label": "Byte-Limit des Projektcaches",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
+  "compact-max-runs": {
+    "label": "Maximale Erfassungsanzahl",
+    "description": "Einstellung für compact. Änderungen benötigen eine Bestätigung; Geheimnisse werden nicht maskiert."
+  },
   "compile-gate-command": {
     "label": "Compile-gate-Befehl",
     "description": "Befehl, den compile-gate für Compile-, Build- und Type-Check-Validierung ausführt. Wenn in workflow-config nicht gesetzt, schlägt compile-gate fehl (fail-closed), bis ein projektspezifischer Befehl konfiguriert ist."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Aus",
         "description": "Das Volltest-Gate wird übersprungen, sofern kein anderer Workflow-Pfad es erfordert."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Testauswahl der Aufgabe bestätigen",
+    "description": "Verlangt eine Bestätigung für die Testauswahl der aktiven Aufgabe. Standardmäßig aus. Eine Änderung dieser Einstellung erfordert weiterhin eine Bestätigung; Pflichtprüfungen und Reviews bleiben unverändert.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Vor jeder aufgabenbezogenen Testauswahl nach Bestätigung fragen."
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Begründete und protokollierte Testauswahl für die aktive Aufgabe ohne weitere Rückfrage erlauben."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "Scope-Budget: Review-Tokens - BLOCK-Blockade",
     "description": "BLOCK-Blockade: Review-Tokens above threshold; next-step führt zu split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Vollständige Prüfung der Elternaufgabe",
+    "description": "Bei während der Arbeit aufgeteilten Aufgaben folgt nach Annahme aller Kinder eine gemeinsame Prüfung. Befunde werden in einer F-Aufgabe gebündelt; deren Annahme schließt die Elternaufgabe. Manuell angelegte Gruppen schließen automatisch. Gilt für künftige Aufteilungen.",
+    "options": {
+      "true": {
+        "label": "Ein",
+        "description": "Gemeinsames Ergebnis einmal unabhängig prüfen."
+      },
+      "false": {
+        "label": "Aus",
+        "description": "Nach Annahme aller Kinder automatisch abschließen."
+      }
+    }
   }
 }

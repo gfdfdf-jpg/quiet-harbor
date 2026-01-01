@@ -1,5 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { resolveParentAuditNavigation } from '../parent-audit/parent-audit-navigation';
+import { hasRestoredParentAcceptanceEvidence } from '../parent-audit/parent-audit-restored-completion';
 
 import {
     isTaskQueueActiveStatus,
@@ -7,10 +9,13 @@ import {
     isTaskQueueDoneStatus,
     isTaskQueueSplitRequiredStatus
 } from '../../core/active-task-state';
+import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { withTaskQueueTransaction } from '../../core/task-queue/task-queue-repository';
 import {
     describeDecomposedTaskProvenance,
     extractExplicitLinkedChildTaskIds,
     hasLinkedChildTasks,
+    hasExplicitLinkedChildTasks,
     isDecomposedParentTask,
     resolveDecomposedParentCompletionState,
     resolveNextUnfinishedChildRoute,
@@ -37,9 +42,12 @@ import {
     assessReviewCycleContinuationSplitLatchClearance,
     hasCompletedDecomposedParentAfterSplitRequiredClear,
     hasGateOwnedDecomposedParentCompletionEvidence,
+    hasFullSuiteRepairRestoreClearedEvidence,
     hasReviewCycleContinuationClearedEvidence,
     hasSplitRequiredClearedEvidence,
-    readSplitRequiredLatchEvidence
+    readSplitRequiredLatchEvidence,
+    suspendSplitRequiredWipBeforeDecomposition,
+    type SplitRequiredLatchEvidence
 } from './next-step-split-required-latch';
 import type {
     ReviewCycleContinuationAssessment
@@ -70,6 +78,10 @@ import {
 import {
     suspendStrictDecompositionWipIfRequired
 } from './next-step-strict-decomposition-wip';
+import {
+    createNextStepEffectPlanner,
+    type NextStepEffectController
+} from './next-step-effects';
 import {
     resolveCompletedCloseoutRouteFromState
 } from './next-step-closeout-routing';
@@ -390,6 +402,34 @@ function isSuccessfulStatusSync(summary: { outcome: string }): boolean {
     return summary.outcome === 'updated' || summary.outcome === 'already_synced';
 }
 
+function transitionSplitRequiredParentAfterWipSuspension(options: {
+    repoRoot: string;
+    reviewsRoot: string;
+    eventsRoot: string;
+    taskId: string;
+    latchEvidence: SplitRequiredLatchEvidence;
+}): { outcome: string; error_message: string | null } {
+    const lockFailure = withTaskQueueTransaction<string | null>(
+        path.join(options.repoRoot, TASK_QUEUE_FILENAME), (message) => message, () => null
+    );
+    if (lockFailure) {
+        return {
+            outcome: 'write_failed',
+            error_message: lockFailure
+        };
+    }
+    const wipSuspension = suspendSplitRequiredWipBeforeDecomposition(options);
+    if (wipSuspension.status === 'BLOCKED') {
+        return {
+            outcome: 'write_failed',
+            error_message:
+                'Parent WIP could not be captured and suspended before child routing: ' +
+                (wipSuspension.violations.join('; ') || 'unknown capture violation')
+        };
+    }
+    return transitionSplitRequiredParentToDecomposed(options);
+}
+
 function resolveCompletedFullSuiteRepairWipRestoreRoute(options: {
     repoRoot: string;
     reviewsRoot: string;
@@ -465,6 +505,7 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
     taskEntry: TaskQueueEntry | null;
     completionGatePassed: boolean;
     latestCompletionCurrent: boolean;
+    allowAuditedNoOpRecovery?: boolean;
     finalReportContractReady: boolean;
     finalReportContractBlocker: string | null;
     summaryBlockers: readonly string[];
@@ -472,7 +513,9 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
     corePresentArtifacts: NextStepArtifactState[];
     fullSuiteArtifactPath?: string;
     reviewCycleContinuationAssessment?: ReviewCycleContinuationAssessment | null;
+    effects?: NextStepEffectController;
 }): NextStepDecisionRoutePayload | null {
+    const effects = options.effects ?? createNextStepEffectPlanner();
     const taskQueueStatus = options.taskEntry?.status || null;
     const splitRequiredStatusInTaskQueue = isTaskQueueSplitRequiredStatus(taskQueueStatus);
     const permanentSplitRequiredLatchEvidence = splitRequiredStatusInTaskQueue
@@ -510,9 +553,6 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             reviewsRoot: options.reviewsRoot,
             taskId: options.taskId
         });
-    const doneStatusHasAuthorizedTerminalEvidence = doneStatusHasCompletedClearedLatchEvidence
-        || doneStatusHasGateOwnedDecomposedParentCompletionEvidence
-        || doneStatusHasTerminalDiscardEvidence;
     const activeStatusHasClearedReviewCycleLatchEvidence =
         isTaskQueueActiveStatus(taskQueueStatus)
         && permanentSplitRequiredLatchEvidence?.valid === true
@@ -523,18 +563,45 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             latchEvidence: permanentSplitRequiredLatchEvidence
         });
 
+    const resumedFullSuiteRepairLatch =
+        (isTaskQueueActiveStatus(taskQueueStatus) || isTaskQueueDoneStatus(taskQueueStatus))
+        && permanentSplitRequiredLatchEvidence?.valid === true
+        && hasFullSuiteRepairRestoreClearedEvidence({
+            eventsRoot: options.eventsRoot, taskId: options.taskId, latchEvidence: permanentSplitRequiredLatchEvidence
+        });
+    const doneStatusHasAuthorizedTerminalEvidence = doneStatusHasCompletedClearedLatchEvidence
+        || doneStatusHasGateOwnedDecomposedParentCompletionEvidence
+        || doneStatusHasTerminalDiscardEvidence
+        || (isTaskQueueDoneStatus(taskQueueStatus) && resumedFullSuiteRepairLatch
+            && hasRestoredParentAcceptanceEvidence(options.repoRoot, options.taskId));
+
     if (
         !splitRequiredStatusInTaskQueue
         && !decomposedStatusHasClearedLatchEvidence
         && !doneStatusHasAuthorizedTerminalEvidence
         && !activeStatusHasClearedReviewCycleLatchEvidence
+        && !resumedFullSuiteRepairLatch
         && permanentSplitRequiredLatchEvidence?.valid
     ) {
-        const restoreResult = restoreSplitRequiredParentFromPermanentLatch({
-            repoRoot: options.repoRoot,
-            eventsRoot: options.eventsRoot,
-            taskId: options.taskId,
-            latchEvidence: permanentSplitRequiredLatchEvidence
+        const restoreResult = effects.run({
+            kind: 'restore-split-required-parent',
+            summary: `Restore ${options.taskId} to SPLIT_REQUIRED from its authenticated permanent latch`,
+            input: {
+                task_id: options.taskId,
+                current_status: taskQueueStatus,
+                latch_artifact_sha256: permanentSplitRequiredLatchEvidence.artifact_sha256,
+                latch_guard_kind: permanentSplitRequiredLatchEvidence.guard_kind
+            },
+            preview: () => ({
+                outcome: 'updated',
+                error_message: null
+            } as ReturnType<typeof restoreSplitRequiredParentFromPermanentLatch>),
+            execute: () => restoreSplitRequiredParentFromPermanentLatch({
+                repoRoot: options.repoRoot,
+                eventsRoot: options.eventsRoot,
+                taskId: options.taskId,
+                latchEvidence: permanentSplitRequiredLatchEvidence
+            })
         });
 
         const childRoute = resolveNextUnfinishedChildRoute(
@@ -544,17 +611,31 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             extractExplicitLinkedChildTaskIds
         );
         const hasChildren = hasLinkedChildTasks(options.taskEntries, options.taskId);
-        let syncResult: ReturnType<typeof transitionSplitRequiredParentToDecomposed> | null = null;
+        let syncResult: ReturnType<typeof transitionSplitRequiredParentAfterWipSuspension> | null = null;
         if (hasChildren && isSuccessfulStatusSync(restoreResult)) {
-            syncResult = transitionSplitRequiredParentToDecomposed({
-                repoRoot: options.repoRoot,
-                eventsRoot: options.eventsRoot,
-                taskId: options.taskId
+            syncResult = effects.run({
+                kind: 'transition-split-required-parent-to-decomposed',
+                summary: `Suspend ${options.taskId} parent WIP and transition its queue status to DECOMPOSED`,
+                input: {
+                    task_id: options.taskId,
+                    current_status: taskQueueStatus,
+                    latch_artifact_sha256: permanentSplitRequiredLatchEvidence.artifact_sha256,
+                    linked_child_ids: childRoute ? [childRoute.taskId] : []
+                },
+                preview: () => ({ outcome: 'updated', error_message: null }),
+                execute: () => transitionSplitRequiredParentAfterWipSuspension({
+                    repoRoot: options.repoRoot,
+                    reviewsRoot: options.reviewsRoot,
+                    eventsRoot: options.eventsRoot,
+                    taskId: options.taskId,
+                    latchEvidence: permanentSplitRequiredLatchEvidence
+                })
             });
         }
 
         const latchRoute = resolvePermanentSplitRequiredLatchRoute({
             taskId: options.taskId,
+            cliPrefix: options.cliPrefix,
             restoreResult: {
                 outcome: restoreResult.outcome,
                 errorMessage: restoreResult.error_message
@@ -581,6 +662,9 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
         };
     }
 
+    const parentAuditRoute = resolveParentAuditNavigation(options);
+    if (parentAuditRoute) return { ...parentAuditRoute, presentArtifacts: options.corePresentArtifacts };
+
     if (splitRequiredStatusInTaskQueue) {
         const latchEvidence = readSplitRequiredLatchEvidence({
             reviewsRoot: options.reviewsRoot,
@@ -594,6 +678,31 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             extractExplicitLinkedChildTaskIds
         );
         const hasChildren = hasLinkedChildTasks(options.taskEntries, options.taskId);
+        // A single authenticated repair child is executable without claiming a
+        // two-child decomposition transition. Keep the repair latch until restore.
+        if (options.fullSuiteArtifactPath) {
+            const repair = resolveFullSuiteRepairDecompositionState(options.repoRoot, options.taskId,
+                { allowCompletedChildren: true, requireChildScopes: true });
+            const repairChildTaskId = repair.child_task_ids[0];
+            const repairChild = options.taskEntries.get(repairChildTaskId);
+            if (repair.ready && repair.child_task_ids.length === 1 && repairChild && !isTaskQueueDoneStatus(repairChild.status)) {
+                const evidence = readFullSuiteRepairTaskMaterializationEvidence({
+                    repoRoot: options.repoRoot, reviewsRoot: options.reviewsRoot, taskId: options.taskId,
+                    fullSuiteArtifactPath: options.fullSuiteArtifactPath, childTaskId: null, childTaskIds: repair.child_task_ids
+                });
+                if (latchEvidence.valid && evidence.materialized) {
+                    return {
+                        status: 'BLOCKED', nextGate: 'child-task',
+                        title: 'Continue the linked full-suite repair task.',
+                        reason: `The authenticated full-suite repair handoff contains one independent child (${repairChildTaskId}). `
+                            + 'Parent WIP remains suspended and the repair latch remains active until the child is DONE and parent WIP is restored. '
+                            + 'Continue the child, then return to the parent navigator; passing validation is still required before DONE.',
+                        commands: [buildContinueChildCommand(options.cliPrefix, { taskId: repairChildTaskId })!],
+                        missingArtifacts: [], presentArtifacts: options.corePresentArtifacts, finalReport: null
+                    };
+                }
+            }
+        }
         if (!hasChildren) {
             const continuationClearance = assessReviewCycleContinuationSplitLatchClearance({
                 eventsRoot: options.eventsRoot,
@@ -602,13 +711,29 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
                 continuationAssessment: options.reviewCycleContinuationAssessment || null
             });
             if (continuationClearance.valid && continuationClearance.resume_status) {
-                const continuationTransition = transitionSplitRequiredParentToReviewCycleContinuation({
-                    repoRoot: options.repoRoot,
-                    eventsRoot: options.eventsRoot,
-                    taskId: options.taskId,
-                    resumeStatus: continuationClearance.resume_status,
-                    latchEvidence,
-                    continuationAssessment: options.reviewCycleContinuationAssessment!
+                const continuationTransition = effects.run({
+                    kind: 'clear-review-cycle-split-latch',
+                    summary: `Clear ${options.taskId} review-cycle latch through its authenticated continuation`,
+                    input: {
+                        task_id: options.taskId,
+                        current_status: taskQueueStatus,
+                        resume_status: continuationClearance.resume_status,
+                        latch_artifact_sha256: latchEvidence.artifact_sha256,
+                        continuation_artifact_sha256:
+                            options.reviewCycleContinuationAssessment?.artifact_sha256 || null
+                    },
+                    preview: () => ({
+                        outcome: 'updated',
+                        error_message: null
+                    } as ReturnType<typeof transitionSplitRequiredParentToReviewCycleContinuation>),
+                    execute: () => transitionSplitRequiredParentToReviewCycleContinuation({
+                        repoRoot: options.repoRoot,
+                        eventsRoot: options.eventsRoot,
+                        taskId: options.taskId,
+                        resumeStatus: continuationClearance.resume_status!,
+                        latchEvidence,
+                        continuationAssessment: options.reviewCycleContinuationAssessment!
+                    })
                 });
                 if (
                     continuationTransition.outcome === 'updated'
@@ -648,14 +773,28 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             }
         }
         const syncResult = latchEvidence.valid && hasChildren
-            ? transitionSplitRequiredParentToDecomposed({
-                repoRoot: options.repoRoot,
-                eventsRoot: options.eventsRoot,
-                taskId: options.taskId
+            ? effects.run({
+                kind: 'transition-split-required-parent-to-decomposed',
+                summary: `Suspend ${options.taskId} parent WIP and transition its queue status to DECOMPOSED`,
+                input: {
+                    task_id: options.taskId,
+                    current_status: taskQueueStatus,
+                    latch_artifact_sha256: latchEvidence.artifact_sha256,
+                    linked_child_ids: childRoute ? [childRoute.taskId] : []
+                },
+                preview: () => ({ outcome: 'updated', error_message: null }),
+                execute: () => transitionSplitRequiredParentAfterWipSuspension({
+                    repoRoot: options.repoRoot,
+                    reviewsRoot: options.reviewsRoot,
+                    eventsRoot: options.eventsRoot,
+                    taskId: options.taskId,
+                    latchEvidence
+                })
             })
             : null;
         const splitRoute = resolveSplitRequiredTaskQueueRoute({
             taskId: options.taskId,
+            cliPrefix: options.cliPrefix,
             latchValid: latchEvidence.valid,
             latchInvalidReason: latchEvidence.reason,
             hasChildren,
@@ -680,11 +819,32 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
         };
     }
 
+    if ((doneStatusHasCompletedClearedLatchEvidence || doneStatusHasGateOwnedDecomposedParentCompletionEvidence)
+        && !doneStatusHasTerminalDiscardEvidence
+        && (options.summaryBlockers.length > 0 || !options.finalReportContractReady)) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'decomposed-parent-obligations',
+            title: 'Decomposed parent still requires aggregate acceptance.',
+            reason: 'Child completion synchronized the parent queue status, but its native aggregate audit is not accepted: '
+                + (options.summaryBlockers.join('; ') || options.finalReportContractBlocker || 'canonical final closeout is not ready')
+                + ' Preserve the child history and resolve these original parent obligations; do not restart the parent leaf lifecycle or manufacture source evidence.',
+            commands: [],
+            missingArtifacts: options.filteredMissingArtifacts,
+            presentArtifacts: options.corePresentArtifacts,
+            finalReport: null
+        };
+    }
+
     if (
         isTaskQueueDoneStatus(taskQueueStatus)
         && options.completionGatePassed
         && options.latestCompletionCurrent
     ) {
+        return null;
+    }
+
+    if (isTaskQueueDoneStatus(taskQueueStatus) && options.allowAuditedNoOpRecovery === true) {
         return null;
     }
 
@@ -722,9 +882,29 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
     }
 
     if (!options.completionGatePassed && isDecomposedParentTask(options.taskEntry)) {
-        const strictDecompositionWip = suspendStrictDecompositionWipIfRequired({
-            repoRoot: options.repoRoot,
-            taskId: options.taskId
+        const parentHasLinkedChildren = hasExplicitLinkedChildTasks(options.taskEntries, options.taskId);
+        const strictDecompositionWip = parentHasLinkedChildren ? {
+            status: 'NOT_REQUIRED', manifest_path: null, manifest_sha256: null,
+            tracked_files: [], untracked_files: [], violations: []
+        } as ReturnType<typeof suspendStrictDecompositionWipIfRequired> : effects.run({
+            kind: 'suspend-strict-decomposition-wip',
+            summary: `Capture and suspend ${options.taskId} strict-decomposition parent WIP`,
+            input: {
+                task_id: options.taskId,
+                current_status: taskQueueStatus
+            },
+            preview: () => ({
+                status: 'CAPTURED',
+                manifest_path: '<planned>',
+                manifest_sha256: null,
+                tracked_files: [],
+                untracked_files: [],
+                violations: []
+            } as ReturnType<typeof suspendStrictDecompositionWipIfRequired>),
+            execute: () => suspendStrictDecompositionWipIfRequired({
+                repoRoot: options.repoRoot,
+                taskId: options.taskId
+            })
         });
         if (strictDecompositionWip.status === 'BLOCKED') {
             return {
@@ -782,11 +962,24 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             }
         }
         const syncResult = tasksToComplete.length > 0
-            ? transitionDecomposedParentsToDone({
-                repoRoot: options.repoRoot,
-                eventsRoot: options.eventsRoot,
-                rootTaskId: options.taskId,
-                taskIds: tasksToComplete
+            ? effects.run({
+                kind: 'complete-decomposed-parents',
+                summary: `Mark completed decomposed task chain for ${options.taskId} as DONE`,
+                input: {
+                    root_task_id: options.taskId,
+                    task_ids: tasksToComplete
+                },
+                preview: () => ({
+                    outcome: 'updated',
+                    error_message: null,
+                    task_ids: tasksToComplete
+                } as ReturnType<typeof transitionDecomposedParentsToDone>),
+                execute: () => transitionDecomposedParentsToDone({
+                    repoRoot: options.repoRoot,
+                    eventsRoot: options.eventsRoot,
+                    rootTaskId: options.taskId,
+                    taskIds: tasksToComplete
+                })
             })
             : null;
         const decomposedRoute = resolveDecomposedParentTerminalRoute({
@@ -797,6 +990,10 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
             hasLinkedChildren: completionState?.hasLinkedChildren || false,
             missingChildTaskIds: completionState?.missingChildTaskIds || [],
             complete: completionState?.complete || false,
+            auditCommand: buildCommand(
+                'Inspect native aggregate acceptance',
+                `${options.cliPrefix} gate task-audit-summary --task-id "${options.taskId}" --as-json --repo-root "."`
+            ),
             statusSyncResult: syncResult
                 ? {
                     outcome: syncResult.outcome,

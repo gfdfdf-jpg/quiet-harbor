@@ -1,5 +1,6 @@
 import { cloneJsonValue, isPlainObject } from './config-merge';
 import {
+    LEGACY_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT,
     TRUST_BOUNDARY_ANALYSIS_RULE_ID,
     TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT,
     TRUST_BOUNDARY_ANALYSIS_RULE_TITLE,
@@ -46,7 +47,7 @@ export interface OptionalQualityChecksRuleSetDiagnostics {
     suggestedCustomRuleIds: string[];
 }
 
-export const OPTIONAL_QUALITY_CHECKS_ENABLED_NOTICE = 'режим опциональных проверок включен, проверь в garda ui перед стартом';
+export const OPTIONAL_QUALITY_CHECKS_ENABLED_NOTICE = 'Optional quality checks are enabled. Review their settings in the Garda UI before starting.';
 export const OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION = '2026-07-21.t969';
 export const DEFAULT_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL = 3;
 export const MAX_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL = 100;
@@ -540,7 +541,8 @@ function mergeOptionalQualityCheckRulesWithBaseline(
         if (baselineRule) {
             if (!mergedRuleIds.has(existingRule.id)) {
                 const canonicalRule = cloneJsonValue(baselineRule) as OptionalQualityCheckRule;
-                const preservedRule = staleBaselineVersion
+                const preserveTrustRule = existingRule.id === TRUST_BOUNDARY_ANALYSIS_RULE_ID;
+                const preservedRule = staleBaselineVersion && !preserveTrustRule
                     ? {
                         ...canonicalRule,
                         enabled: existingRule.enabled !== false
@@ -550,7 +552,8 @@ function mergeOptionalQualityCheckRulesWithBaseline(
                         ...cloneJsonValue(existingRule),
                         id: existingRule.id,
                         title: existingRule.title,
-                        prompt: existingRule.prompt,
+                        prompt: preserveTrustRule && existingRule.prompt === LEGACY_TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT
+                            ? TRUST_BOUNDARY_ANALYSIS_RULE_PROMPT : existingRule.prompt,
                         enabled: existingRule.enabled !== false
                     };
                 mergedRules.push(applyRuleScopeFilters(preservedRule, existingRule));

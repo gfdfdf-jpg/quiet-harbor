@@ -1,3 +1,4 @@
+import { runGit } from '../../../src/core/git-helpers';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -6,8 +7,10 @@ import * as os from 'node:os';
 
 import { runUpdate } from '../../../src/lifecycle/update';
 import { runContractMigrations } from '../../../src/lifecycle/contract-migrations';
+import { migrateLegacyOutputCompactionGuidance } from '../../../src/materialization/rule-materialization';
 import { removePathRecursive } from '../../../src/lifecycle/common';
 import { formatManifestResult, formatVerifyResult, runVerify, validateManifest } from '../../../src/validators';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../cli/commands/gate-test-repo-bootstrap';
 import {
     DEFAULT_OPTIONAL_QUALITY_CHECK_RULES,
     LEGACY_OPTIONAL_QUALITY_CHECK_RULES,
@@ -20,8 +23,6 @@ type CapturedMaterializationOptions = {
     providerMinimalism?: boolean;
     activeAgentFilesSeed?: string | null;
 };
-
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
 
 function findRepoRoot() {
     let dir = __dirname;
@@ -73,6 +74,7 @@ function seedExecutableBundleSurface(repoRoot: string, bundleRoot: string) {
 }
 
 function seedWorkflowConfigCompileGateCommand(bundleRoot: string, command: string = TEST_COMPILE_GATE_COMMAND) {
+    writeTestCompileFixture(path.dirname(bundleRoot));
     const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify({
@@ -94,6 +96,16 @@ function readTemplateOptionalQualityCheckRuleIds(repoRoot: string): string[] {
     const templateConfigPath = path.join(repoRoot, 'template', 'config', 'workflow-config.json');
     const templateConfig = JSON.parse(fs.readFileSync(templateConfigPath, 'utf8'));
     return templateConfig.optional_quality_checks.rules.map((rule: { id: string }) => rule.id);
+}
+
+
+function seedHistoricalCommands(repoRoot: string, liveRuleDir: string, compileCommand?: string): void {
+    let content = fs.readFileSync(path.join(repoRoot, 'tests/node/fixtures/online-store-installed-rules/40-commands.md'), 'utf8');
+    if (compileCommand) content = content.replace(
+        /(^### Compile Gate \(Mandatory\)[\s\S]*?\x60\x60\x60[^\r\n]*\r?\n)[\s\S]*?(\r?\n\x60\x60\x60)/mu,
+        (_raw, head: string, tail: string) => head + compileCommand + tail
+    );
+    fs.writeFileSync(path.join(liveRuleDir, '40-commands.md'), content);
 }
 
 function setupUpdateWorkspace(repoRoot: string) {
@@ -190,13 +202,28 @@ function setupSyncedUpdateWorkspace(repoRoot: string) {
 
 describe('runUpdate', () => {
     const repoRoot = findRepoRoot();
-    it('rematerializes live/ content during update', () => {
+    const legacyReportingLine = '- At `depth=1` and `depth=2`, the implementation summary must include an output-compaction line; at `depth=3` it is optional. Use chars as the primary unit, keep approximate percentage when baseline is known, keep spaced breakdown formatting, and include token estimate only as a secondary note when available: `Suppressed output: ~3528 chars (~67%) (code review context ~3296 chars + DB review context ~100 chars + compile gate output ~132 chars). Token estimate: ~882.`';
+    it('rematerializes stale live/ content during update', () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
             // Seed stale live/ content to simulate a previous version
             const liveRuleDir = path.join(bundleRoot, 'live', 'docs', 'agent-rules');
             fs.mkdirSync(liveRuleDir, { recursive: true });
             fs.writeFileSync(path.join(liveRuleDir, '00-core.md'), 'STALE_CORE_RULE');
+            const workflowTemplate = fs.readFileSync(
+                path.join(bundleRoot, 'template', 'docs', 'agent-rules', '80-task-workflow.md'), 'utf8'
+            );
+            const reportingLine = workflowTemplate.split(/\r?\n/).find((line) => (
+                line.startsWith('- Do not add an agent-authored output-compaction line ')
+            ));
+            assert.ok(reportingLine);
+            const userRule = '- User-owned completion note: retain the local release checklist.';
+            const legacyPermissionLine = '- `garda workflow set` is a guarded workflow-config mutation surface and requires separate explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`; agents must not approve workflow-config mutations for themselves.';
+            const permissionLines = workflowTemplate.split(/\r?\n/u).filter(line => line.startsWith('- Ordinary `garda workflow set` mutations ') || line.startsWith('- `task_test_selection.require_operator_confirmation` defaults '));
+            assert.equal(permissionLines.length, 2);
+            fs.writeFileSync(path.join(liveRuleDir, '80-task-workflow.md'), workflowTemplate.replace(permissionLines.join('\n'), legacyPermissionLine).replace(
+                reportingLine, `${legacyReportingLine}\n${userRule}`
+            ));
 
             const liveConfigDir = path.join(bundleRoot, 'live', 'config');
             fs.mkdirSync(liveConfigDir, { recursive: true });
@@ -206,6 +233,15 @@ describe('runUpdate', () => {
             const liveSkillsDir = path.join(bundleRoot, 'live', 'skills');
             fs.mkdirSync(liveSkillsDir, { recursive: true });
             fs.writeFileSync(path.join(liveSkillsDir, 'stale-marker.txt'), 'STALE');
+            for (const skill of ['orchestration', 'orchestration-depth1']) {
+                const skillDir = path.join(liveSkillsDir, skill);
+                fs.mkdirSync(skillDir, { recursive: true });
+                fs.writeFileSync(path.join(skillDir, 'SKILL.md'), 'The final summary must include Suppressed output:');
+            }
+            const memoryPath = path.join(bundleRoot, 'live', 'docs', 'project-memory', 'commands.md');
+            const userMemory = '# Commands\n\nUser-owned validation command: npm run user-check.\n';
+            fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+            fs.writeFileSync(memoryPath, userMemory);
 
             const result = runUpdate({
                 targetRoot: projectRoot,
@@ -222,6 +258,23 @@ describe('runUpdate', () => {
             const coreRuleContent = fs.readFileSync(path.join(liveRuleDir, '00-core.md'), 'utf8');
             assert.ok(coreRuleContent !== 'STALE_CORE_RULE', 'Core rule should be refreshed from template');
             assert.ok(coreRuleContent.length > 10, 'Core rule should have real content');
+
+            for (const relativePath of [
+                'docs/agent-rules/80-task-workflow.md',
+                'skills/orchestration/SKILL.md',
+                'skills/orchestration-depth1/SKILL.md'
+            ]) {
+                const content = fs.readFileSync(path.join(bundleRoot, 'live', relativePath), 'utf8');
+                assert.ok(content.includes('Do not add an agent-authored output-compaction line'), relativePath);
+                assert.ok(content.includes('diagnostic/statistics telemetry remain active'), relativePath);
+                assert.ok(!content.includes('Suppressed output:'), relativePath);
+                assert.ok(!content.includes('savings are reported in the implementation summary'), relativePath);
+            }
+            assert.equal(fs.readFileSync(memoryPath, 'utf8'), userMemory, 'User-owned memory must survive update');
+            assert.equal(fs.readFileSync(path.join(liveRuleDir, '80-task-workflow.md'), 'utf8'), workflowTemplate);
+            const priorWorkflow = result.ruleRefresh.find(entry => entry.ruleFile === '80-task-workflow.md');
+            assert.ok(priorWorkflow?.backupPath);
+            assert.ok(fs.readFileSync(path.join(projectRoot, priorWorkflow.backupPath), 'utf8').includes(userRule));
 
             // skills-index.json should be regenerated, not stale
             const skillsIndex = JSON.parse(fs.readFileSync(path.join(liveConfigDir, 'skills-index.json'), 'utf8'));
@@ -241,6 +294,17 @@ describe('runUpdate', () => {
         } finally {
             removePathRecursive(projectRoot);
         }
+    });
+
+    it('preserves CRLF and custom legacy-like text during final-report migration', () => {
+        const reportingLine = '- Do not add an agent-authored output-compaction line at any depth. Keep $& literal.';
+        const input = `User heading\r\n${legacyReportingLine}\r\n${legacyReportingLine} custom\r\nQuote: ${legacyReportingLine}\r\n`;
+        const expected = `User heading\r\n${reportingLine}\r\n${legacyReportingLine} custom\r\nQuote: ${legacyReportingLine}\r\n`;
+        const migrated = migrateLegacyOutputCompactionGuidance(input, reportingLine);
+        assert.equal(migrated, expected, 'Only the exact shipped line changes, with literal replacement text');
+        assert.equal(migrateLegacyOutputCompactionGuidance(migrated, reportingLine), migrated, 'Migration is idempotent');
+        assert.equal(migrateLegacyOutputCompactionGuidance(input, 'Unrecognized template guidance'), input,
+            'Missing replacement guidance must preserve the original content');
     });
 
     it('rematerializes config files from template during update', () => {
@@ -1441,14 +1505,7 @@ describe('runUpdate', () => {
         try {
             const liveRuleDir = path.join(bundleRoot, 'live', 'docs', 'agent-rules');
             fs.mkdirSync(liveRuleDir, { recursive: true });
-            fs.writeFileSync(path.join(liveRuleDir, '40-commands.md'), [
-                '# Commands',
-                '',
-                '## Agent Gates',
-                '```bash',
-                'node garda-agent-orchestrator/bin/garda.js gate classify-change --changed-file "src/example.ts"',
-                '```'
-            ].join('\n'), 'utf8');
+            seedHistoricalCommands(repoRoot, liveRuleDir);
             fs.writeFileSync(path.join(liveRuleDir, '80-task-workflow.md'), [
                 '# Task Workflow',
                 '',
@@ -1517,12 +1574,11 @@ describe('runUpdate', () => {
             assert.equal(result.contractMigrationStatus, 'PASS');
             assert.equal(result.verifyStatus, 'PASS');
             assert.equal(result.manifestValidationStatus, 'PASS');
-            assert.equal(result.contractMigrationCount, 3);
-            assert.deepEqual(result.contractMigrationFiles, [
-                'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md',
-                'garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md',
-                'garda-agent-orchestrator/live/docs/agent-rules/90-skill-catalog.md'
-            ]);
+            assert.equal(result.contractMigrationCount, 0);
+            assert.deepEqual(result.contractMigrationFiles, []);
+            for (const file of ['40-commands.md', '80-task-workflow.md', '90-skill-catalog.md']) {
+                assert.ok(result.ruleRefresh.some(entry => entry.ruleFile === file && entry.backupPath), file);
+            }
 
             const commandsContent = fs.readFileSync(path.join(liveRuleDir, '40-commands.md'), 'utf8');
             const taskWorkflowContent = fs.readFileSync(path.join(liveRuleDir, '80-task-workflow.md'), 'utf8');
@@ -1569,22 +1625,7 @@ describe('runUpdate', () => {
 
             const liveRuleDir = path.join(bundleRoot, 'live', 'docs', 'agent-rules');
             fs.mkdirSync(liveRuleDir, { recursive: true });
-            fs.writeFileSync(path.join(liveRuleDir, '40-commands.md'), [
-                '# Commands',
-                '',
-                '## Agent Gates',
-                '```bash',
-                'node garda-agent-orchestrator/bin/garda.js gate classify-change --changed-file "src/example.ts"',
-                '```',
-                '',
-                '### Compile Gate (Mandatory)',
-                '```bash',
-                '.\\gradlew.bat clean testClasses --console=plain',
-                '```',
-                '',
-                'Rules:',
-                '- First non-empty non-comment line from this block is the compile gate command.'
-            ].join('\n'), 'utf8');
+            seedHistoricalCommands(repoRoot, liveRuleDir, ".\\gradlew.bat clean testClasses --console=plain");
             seedWorkflowConfigCompileGateCommand(bundleRoot, '__COMPILE_GATE_COMMAND_UNCONFIGURED__');
 
             const result = runUpdate({
@@ -1599,9 +1640,8 @@ describe('runUpdate', () => {
             assert.equal(result.installStatus, 'PASS');
             assert.equal(result.materializationStatus, 'PASS');
             assert.equal(result.contractMigrationStatus, 'PASS');
-            assert.deepEqual(result.contractMigrationFiles, [
-                'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md'
-            ]);
+            assert.deepEqual(result.contractMigrationFiles, []);
+            assert.ok(result.ruleRefresh.some(entry => entry.ruleFile === '40-commands.md' && entry.backupPath));
 
             const commandsContent = fs.readFileSync(path.join(liveRuleDir, '40-commands.md'), 'utf8');
             const compileSection = extractMarkdownSection(commandsContent, '### Compile Gate (Mandatory)');
@@ -1628,22 +1668,7 @@ describe('runUpdate', () => {
 
             const liveRuleDir = path.join(bundleRoot, 'live', 'docs', 'agent-rules');
             fs.mkdirSync(liveRuleDir, { recursive: true });
-            fs.writeFileSync(path.join(liveRuleDir, '40-commands.md'), [
-                '# Commands',
-                '',
-                '## Agent Gates',
-                '```bash',
-                'node garda-agent-orchestrator/bin/garda.js gate classify-change --changed-file "src/example.ts"',
-                '```',
-                '',
-                '### Compile Gate (Mandatory)',
-                '```bash',
-                'npm run build',
-                '```',
-                '',
-                'Rules:',
-                '- First non-empty non-comment line from this block is the compile gate command.'
-            ].join('\n'), 'utf8');
+            seedHistoricalCommands(repoRoot, liveRuleDir, "npm run build");
             seedWorkflowConfigCompileGateCommand(bundleRoot, '__COMPILE_GATE_COMMAND_UNCONFIGURED__');
 
             const result = runUpdate({
@@ -1934,5 +1959,20 @@ describe('runUpdate', () => {
         } finally {
             removePathRecursive(projectRoot);
         }
+    });
+});
+
+
+describe('G1 tracked installed bundle warning', () => {
+    it('runUpdate reports the exact untrack command without changing project Git', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(findRepoRoot());
+        try {
+            runGit(projectRoot, ['init']); runGit(projectRoot, ['add', '-f', 'garda-agent-orchestrator/VERSION']);
+            const before = runGit(projectRoot, ['ls-files', '-z']);
+            const result = runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                skipVerify: true, skipManifestValidation: true, dryRun: true });
+            assert.match(result.updateAnnouncementWarnings.join('\n'), /git rm -r --cached -- ":\(top,icase\)garda-agent-orchestrator"/);
+            assert.equal(runGit(projectRoot, ['ls-files', '-z']), before);
+        } finally { fs.rmSync(projectRoot, { recursive: true, force: true }); }
     });
 });

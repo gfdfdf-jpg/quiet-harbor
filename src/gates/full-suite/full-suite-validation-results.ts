@@ -6,6 +6,10 @@ import {
     type FullSuiteValidationResult
 } from './full-suite-validation-types';
 import { isPlainRecord } from '../../core/records';
+import * as path from 'node:path';
+import { resolveNodeFoundationFailureSource } from '../../core/validation/node-foundation-source-attribution';
+import { MAX_BOUNDARY_SOURCE_REFERENCES } from '../../core/trust-boundary-source-evidence';
+import { runGit } from '../../core/git-helpers';
 
 function hasTrueFlag(record: Record<string, unknown>, key: string): boolean {
     return record[key] === true;
@@ -365,7 +369,8 @@ export function buildValidationResult(
     outputLines: string[],
     outputArtifactPath: string | null,
     taskChangedFiles: string[],
-    cycleBinding?: FullSuiteValidationCycleBinding
+    cycleBinding?: FullSuiteValidationCycleBinding,
+    repoRoot?: string
 ): FullSuiteValidationResult {
     const passed = exitCode === 0 && !timedOut;
     const violations: string[] = [];
@@ -392,8 +397,9 @@ export function buildValidationResult(
     }
 
     const failureChunks = compactRedFailureChunks(outputLines, config.red_failure_chunk_lines);
-    const outOfScopeDetected = detectOutOfScopeFailures(outputLines, taskChangedFiles);
-    const harnessFailure = detectHarnessTimeoutFailure(outputLines, taskChangedFiles, timedOut);
+    const failureScope = inspectFailureScope(outputLines, taskChangedFiles, repoRoot);
+    const outOfScopeDetected = failureScope.outside;
+    const harnessFailure = detectHarnessTimeoutFailure(outputLines, taskChangedFiles, timedOut, failureScope);
     let auditVerdict: 'BLOCKED' | 'WARNED' | 'NOT_APPLICABLE' = 'NOT_APPLICABLE';
     if (outOfScopeDetected) {
         auditVerdict = harnessFailure.detected || config.out_of_scope_failure_policy === 'AUDIT_AND_WARN'
@@ -407,6 +413,7 @@ export function buildValidationResult(
             : harnessFailure.detected
             ? 'WARNED'
             : outOfScopeDetected
+            && !failureScope.inside && !failureScope.unresolved
             && config.out_of_scope_failure_policy === 'AUDIT_AND_WARN'
             && !timedOut
                 ? 'WARNED'
@@ -420,7 +427,7 @@ export function buildValidationResult(
         }
         if (outOfScopeDetected && auditVerdict === 'BLOCKED') {
             violations.push(
-                'Out-of-scope test failures detected. Policy AUDIT_AND_BLOCK requires resolution before DONE. ' +
+                'Out-of-scope test failures detected. Policy AUDIT_AND_BLOCK requires passing task validation before DONE. Narrow the task test selection and record outside failures in the grouped follow-up, or use the linked repair handoff or operator-approved scope widening. ' +
                 'Review the full output artifact for details.'
             );
         }
@@ -460,6 +467,7 @@ export function buildValidationResult(
         failure_chunks: failureChunks,
         out_of_scope_failure_policy: config.out_of_scope_failure_policy,
         out_of_scope_failure_detected: outOfScopeDetected,
+        out_of_scope_failure_refs: failureScope.outsideRefs,
         out_of_scope_audit_verdict: auditVerdict,
         harness_failure_detected: harnessFailure.detected,
         harness_failure_audit_verdict: harnessFailure.detected ? 'WARNED' : 'NOT_APPLICABLE',
@@ -470,57 +478,120 @@ export function buildValidationResult(
     };
 }
 
-export function detectOutOfScopeFailures(outputLines: string[], taskChangedFiles: string[]): boolean {
-    if (taskChangedFiles.length === 0) {
-        return false;
-    }
+function failurePathKey(file: string): string {
+    const normalized = normalizePath(file).replace(/^\.\//u, '');
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
 
-    const changedSet = new Set(taskChangedFiles.map((filePath) => normalizePath(filePath)));
-    const failureFileRefs = collectFailureFileRefs(outputLines);
-
-    if (failureFileRefs.length === 0) {
-        return false;
-    }
-
-    for (const ref of failureFileRefs) {
-        const isInScope = [...changedSet].some((changed) => ref.includes(changed) || changed.includes(ref));
-        if (!isInScope) {
-            return true;
+function inspectFailureScope(outputLines: string[], taskChangedFiles: string[], repoRoot?: string) {
+    const result = { outside: false, inside: false, unresolved: false, outsideRefs: [] as string[] };
+    if (!taskChangedFiles.length) return result;
+    const changed = new Set(taskChangedFiles.map(failurePathKey));
+    const mavenClasses = collectMavenFailedTestClasses(outputLines);
+    let references: string[];
+    if (mavenClasses) {
+        // Maven names failed tests by class. Only classes that each resolve to one repository test file are evidence;
+        // otherwise nothing is attributed, so narrowing can never drop an unidentified (possibly in-scope) failure.
+        const resolved = resolveJavaTestClassFiles(mavenClasses, repoRoot);
+        if (!mavenClasses.length || resolved === null) {
+            result.unresolved = true;
+            return result;
         }
+        references = resolved;
+    } else {
+        references = collectFailureFileRefs(outputLines);
     }
+    result.unresolved = references.length > MAX_BOUNDARY_SOURCE_REFERENCES;
+    for (const ref of references.slice(0, MAX_BOUNDARY_SOURCE_REFERENCES)) {
+        let source = ref;
+        if (repoRoot) {
+            source = normalizePath(path.relative(path.resolve(repoRoot), path.resolve(repoRoot, ref)));
+            if (source.startsWith('.node-build/')) {
+                const mapped = resolveNodeFoundationFailureSource(repoRoot, source);
+                if (!mapped) { result.unresolved = true; continue; }
+                source = mapped;
+            }
+        }
+        if (changed.has(failurePathKey(source))) result.inside = true;
+        else { result.outside = true; result.outsideRefs.push(source); }
+    }
+    return result;
+}
 
-    return false;
+export function detectOutOfScopeFailures(outputLines: string[], taskChangedFiles: string[], repoRoot?: string): boolean {
+    return inspectFailureScope(outputLines, taskChangedFiles, repoRoot).outside;
+}
+
+const MAVEN_OUTPUT = /^\[(?:INFO|ERROR|WARNING)\]\s+(?:Tests run:|T E S T S|BUILD (?:SUCCESS|FAILURE)|Building\s)/u;
+const MAVEN_FAILED_METHOD = /^\[ERROR\]\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)\.[\w$]+\s+--\s+Time elapsed:.*<<<\s+(?:FAILURE|ERROR)!/u;
+const MAVEN_FAILED_CLASS = /<<<\s+(?:FAILURE|ERROR)!\s+--\s+in\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)\s*$/u;
+const SOURCE_EXTENSION = /^[A-Za-z_][\w.-]*\.(?:[cm]?[jt]sx?|py|java|kt|kts|groovy|scala|go|rs|rb|cs|php|swift|c|cc|cpp|h|hpp|vue|svelte)$/iu;
+
+/** Failed surefire/failsafe test classes, or null when the output is not Maven test output. */
+function collectMavenFailedTestClasses(outputLines: string[]): string[] | null {
+    if (!outputLines.some(line => MAVEN_OUTPUT.test(line))) return null;
+    const classes = new Set<string>();
+    for (const line of outputLines) {
+        const match = MAVEN_FAILED_METHOD.exec(line) ?? MAVEN_FAILED_CLASS.exec(line);
+        if (match) classes.add(match[1].replace(/\$.*$/u, ''));
+    }
+    return [...classes].sort();
+}
+
+/** The single repository file of each fully qualified test class, or null when any class is missing or ambiguous. */
+function resolveJavaTestClassFiles(classes: readonly string[], repoRoot?: string): string[] | null {
+    if (!repoRoot || classes.length > MAX_BOUNDARY_SOURCE_REFERENCES) return null;
+    const suffixes = classes.map(name => '/' + name.replace(/\./gu, '/') + '.java');
+    let listed: string[];
+    try {
+        listed = runGit(path.resolve(repoRoot), ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
+            ...suffixes.map(suffix => ':(glob)**' + suffix)]).split('\0').filter(Boolean).map(normalizePath);
+    } catch { return null; }
+    const files: string[] = [];
+    for (const suffix of suffixes) {
+        const matches = [...new Set(listed.filter(file => ('/' + file).endsWith(suffix)))];
+        if (matches.length !== 1) return null;
+        files.push(matches[0]);
+    }
+    return files;
+}
+
+function isPathLikeFailureRef(value: string): boolean {
+    return /[\\/]/u.test(value) || SOURCE_EXTENSION.test(value);
 }
 
 function collectFailureFileRefs(outputLines: string[]): string[] {
     const failureFileRefs: string[] = [];
+    let failedTapTest = false;
 
     for (const line of outputLines) {
+        if (/^\s*(?:not )?ok\s+\d+\b/u.test(line)) failedTapTest = /^\s*not ok\b/u.test(line);
+        const tapLocation = failedTapTest ? /^\s*location:\s*['"](.+?):\d+(?::\d+)?['"]\s*$/u.exec(line) : null;
+        if (tapLocation) { failureFileRefs.push(normalizePath(tapLocation[1])); continue; }
+        if (/^\s*\.\.\.\s*$/u.test(line)) failedTapTest = false;
+        // A launcher reports the failed invocation, not the source owning an assertion.
+        if (/\bCommand failed:/iu.test(line)) continue;
+        const testLocation = /^\s*test at (.+?):\d+(?::\d+)?\s*$/u.exec(line);
+        if (testLocation) { failureFileRefs.push(normalizePath(testLocation[1])); continue; }
         if (!/\bfail(ed|ure|ing)?\b/i.test(line) && !/\berror\b/i.test(line) && !/\bnot ok\b/i.test(line)) {
             continue;
         }
-        const fileRefMatch = line.match(/(?:at\s+|in\s+|file\s+)?([a-zA-Z0-9_\-./\\]+\.[a-zA-Z]{1,4})[\s:(\]]/);
-        if (fileRefMatch) {
+        const fileRefMatch = line.match(/\b(?:at|in|file)\s+(.+?):\d+(?::\d+)?(?:\s|$)/u)
+            ?? line.match(/(?:at\s+|in\s+|file\s+)?([^\s:()[\]]+\.[^\s:()[\]]+)[\s:(\]]/u);
+        // A log timestamp, version or dotted identifier is no file: require a path separator or a source extension.
+        if (fileRefMatch && isPathLikeFailureRef(fileRefMatch[1])) {
             failureFileRefs.push(normalizePath(fileRefMatch[1]));
         }
     }
 
-    return failureFileRefs;
-}
-
-function failureRefMatchesChangedFile(ref: string, changedFiles: Set<string>): boolean {
-    for (const changed of changedFiles) {
-        if (ref.includes(changed) || changed.includes(ref)) {
-            return true;
-        }
-    }
-    return false;
+    return [...new Set(failureFileRefs)];
 }
 
 function detectHarnessTimeoutFailure(
     outputLines: string[],
     taskChangedFiles: string[],
-    timedOut: boolean
+    timedOut: boolean,
+    scope: ReturnType<typeof inspectFailureScope>
 ): { detected: boolean; reason: string | null; } {
     if (!timedOut || taskChangedFiles.length === 0) {
         return { detected: false, reason: null };
@@ -544,9 +615,7 @@ function detectHarnessTimeoutFailure(
         return { detected: false, reason: null };
     }
 
-    const changedSet = new Set(taskChangedFiles.map((filePath) => normalizePath(filePath)));
-    const hasInScopeFailure = failureFileRefs.some((ref) => failureRefMatchesChangedFile(ref, changedSet));
-    if (hasInScopeFailure) {
+    if (scope.inside || scope.unresolved || !scope.outside) {
         return { detected: false, reason: null };
     }
 

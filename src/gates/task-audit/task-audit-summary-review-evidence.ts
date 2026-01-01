@@ -1,13 +1,17 @@
+import { navigationQueryForEvents, navigationLatestEvent, navigationLatestReview } from '../../gate-runtime/timeline/task-navigation-query';
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withReviewArtifactReadBarrier } from '../../gate-runtime/review-artifacts';
 import { resolveTaskHistoryLedgerPath } from '../../gate-runtime/task-history-ledger';
+import { readTaskTimelineFileMetadataSnapshot } from '../../gate-runtime/task-events';
 import { fileSha256, toPosix } from '../shared/helpers';
 import { parseTimestamp, type TaskCycleBindingSnapshot } from '../task-events-summary/task-events-summary';
 import { type ProjectMemoryImpactLifecycleEvidence } from '../project-memory-impact';
 import {
     collectKnownRequiredReviewTypes,
     safeReadJson,
+    safeReviewArtifactFileSha256,
     type BlockerEntry,
     type EvidenceArtifact
 } from './task-audit-summary-collectors';
@@ -91,7 +95,7 @@ function buildRequiredReviewBlocker(reviewType: string, taskId: string, reviewsR
         };
     }
     if (typeof receipt.review_artifact_sha256 === 'string' && receipt.review_artifact_sha256) {
-        const actualHash = fileSha256(reviewPath);
+        const actualHash = safeReviewArtifactFileSha256(reviewPath);
         if (actualHash && receipt.review_artifact_sha256 !== actualHash) {
             return {
                 gate,
@@ -113,7 +117,21 @@ function shouldValidateRequiredReviewArtifactForCurrentCycle(
     }
 
     const compileGateTime = parseTimestamp(currentCycle.compile_gate_timestamp).getTime();
+    const query = navigationQueryForEvents(events);
+    if (query?.ordered) {
+        const current = (event: Readonly<Record<string, unknown>> | null) => {
+            if (!event) return false;
+            const time = parseTimestamp(event.timestamp_utc).getTime();
+            return !(time > 0 && compileGateTime > 0 && time < compileGateTime);
+        };
+        if (current(navigationLatestReview(query, reviewType))) return true;
+        for (const type of ['REVIEW_GATE_PASSED', 'REVIEW_GATE_PASSED_WITH_OVERRIDE', 'REVIEW_GATE_FAILED', 'COMPLETION_GATE_PASSED', 'COMPLETION_GATE_FAILED']) {
+            if (current(navigationLatestEvent(query, type, true))) return true;
+        }
+        return false;
+    }
     for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:task-audit-summary-review-evidence:event:118');
         const event = events[index];
         const eventTime = parseTimestamp(event.timestamp_utc).getTime();
         if (eventTime > 0 && compileGateTime > 0 && eventTime < compileGateTime) {
@@ -186,7 +204,7 @@ export function collectEvidenceArtifacts(
                 kind,
                 path: toPosix(artifactPath),
                 exists,
-                sha256: exists ? fileSha256(artifactPath) : null
+                sha256: exists ? safeReviewArtifactFileSha256(artifactPath) : null
             };
         })
     ));
@@ -202,16 +220,22 @@ export function collectEvidenceArtifacts(
                 kind,
                 path: toPosix(resolvedPath),
                 exists,
-                sha256: exists ? fileSha256(resolvedPath) : null
+                sha256: exists ? safeReviewArtifactFileSha256(resolvedPath) : null
             });
         }
     }
 
+    const taskTimelineSnapshot = readTaskTimelineFileMetadataSnapshot(taskEventFile);
+    const taskTimelineExists = taskTimelineSnapshot.active
+        ? taskTimelineSnapshot.valid && taskTimelineSnapshot.exists
+        : fs.existsSync(taskEventFile);
     evidence.push({
         kind: 'task-events',
         path: toPosix(taskEventFile),
-        exists: fs.existsSync(taskEventFile),
-        sha256: fs.existsSync(taskEventFile) ? fileSha256(taskEventFile) : null
+        exists: taskTimelineExists,
+        sha256: taskTimelineSnapshot.active
+            ? taskTimelineSnapshot.sha256
+            : taskTimelineExists ? fileSha256(taskEventFile) : null
     });
     evidence.push({
         kind: 'task-ledger',

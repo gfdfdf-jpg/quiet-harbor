@@ -9,9 +9,11 @@ import {
     it,
     loadPostPreflightRulePack,
     loadTaskEntryRulePack,
+    markAsSourceCheckout,
     path,
     readTaskTimelineEvents,
     runBuildReviewContextCommand,
+    prepareCurrentReviewCycleValidation,
     runCompileGateCommand,
     runCompletionGate,
     runEnterTaskMode,
@@ -31,6 +33,7 @@ import { resolveNextStep } from '../../../../../../src/gates/next-step/next-step
 describe('cli/commands/gates – review-cycle recovery suite', () => {
     it('restart-review-cycle refuses to rebuild from a fresh task-mode cycle that never restored TASK_ENTRY rule-pack evidence', { concurrency: false }, async () => {
         const repoRoot = createTempRepo();
+        markAsSourceCheckout(repoRoot);
         const taskId = 'T-903b-restart-review-cycle-missing-task-entry';
         seedRemediationRepoBase(repoRoot);
         initializeGitRepo(repoRoot);
@@ -125,6 +128,7 @@ describe('cli/commands/gates – review-cycle recovery suite', () => {
             'Surface a narrow review-cycle recovery command from completion diagnostics',
             ['src/app.ts']
         );
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
         const compileResult = await runCompileGateCommand({
@@ -192,6 +196,7 @@ describe('cli/commands/gates – review-cycle recovery suite', () => {
             'Keep restart-review-cycle usable after completion diagnostics surface it as the recovery command',
             ['src/app.ts', 'tests/app.test.ts']
         );
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
         const compileResult = await runCompileGateCommand({
@@ -310,6 +315,7 @@ describe('cli/commands/gates – review-cycle recovery suite', () => {
             'Reject restart-review-cycle when a fresh task-mode cycle did not reload task-entry rules',
             ['src/app.ts', 'tests/app.test.ts']
         );
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
         const compileResult = await runCompileGateCommand({
@@ -390,6 +396,7 @@ describe('cli/commands/gates – review-cycle recovery suite', () => {
             'Keep restart-review-cycle usable when a fresh task-mode cycle reloads task-entry rules',
             ['src/app.ts', 'tests/app.test.ts']
         );
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
         const compileResult = await runCompileGateCommand({

@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Behörighet för lokala commits",
+    "description": "Uttrycklig och granskad aktivering ger denna arbetsyta varaktig behörighet för avslutade och granskade uppgifter. Avaktivering återkallar den. Tester, granskningar och kontroll efter commit krävs fortfarande; ingen behörighet för push eller CI.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Tillåt inbyggda commits för avslutade och granskade uppgifter."
+      },
+      "false": {
+        "label": "Av",
+        "description": "Blockera lokala commits och återkalla tidigare behörigheter."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Kompakt utdata",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. På"
+      },
+      "false": {
+        "label": "Av",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. Av"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git via compact",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. På"
+      },
+      "false": {
+        "label": "Av",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. Av"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Filer via compact",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. På"
+      },
+      "false": {
+        "label": "Av",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. Av"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Sökning via compact",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. På"
+      },
+      "false": {
+        "label": "Av",
+        "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte. Av"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Förhandsvisningsrader",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-preview-chars": {
+    "label": "Förhandsvisningstecken",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-exact-bytes": {
+    "label": "Byte i valt intervall",
+    "description": "Byte i valt intervall. Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-read-bytes": {
+    "label": "Byte per lässida",
+    "description": "Byte per lässida. Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-search-context": {
+    "label": "Sökningens kontextrader",
+    "description": "Sökningens kontextrader. Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-run-bytes": {
+    "label": "Bytegräns per insamling",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-task-bytes": {
+    "label": "Bytegräns för uppgiftscache",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-workspace-bytes": {
+    "label": "Bytegräns för projektcache",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
+  "compact-max-runs": {
+    "label": "Högsta antal insamlingar",
+    "description": "Inställning för compact. Ändringar kräver bekräftelse; hemligheter maskeras inte."
+  },
   "compile-gate-command": {
     "label": "Compile-gate-kommando",
     "description": "Kommando som compile-gate kör för validering av kompilering, build och typkontroll. Utan konfiguration misslyckas compile-gate med stängt läge tills ett projektspecifikt kommando konfigureras."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Av",
         "description": "Full testsvit-gate hoppas över om inte en annan workflow-väg kräver den."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Bekräfta uppgiftens testval",
+    "description": "Kräver bekräftelse för testval i den aktiva uppgiften. Av som standard. Ändring av inställningen kräver fortfarande bekräftelse; obligatoriska tester och granskningar är oförändrade.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Begär bekräftelse före varje testval för uppgiften."
+      },
+      "false": {
+        "label": "Av",
+        "description": "Tillåt motiverat och loggat testval för den aktiva uppgiften utan en ny fråga."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "scope-budget: review-tokens - BLOCK-blockering",
     "description": "BLOCK-blockering: review-tokens above threshold; next-step går till split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Fullständig granskning av huvuduppgiften",
+    "description": "För uppgifter som delas under arbetet görs en gemensam granskning efter att alla deluppgifter godkänts. Anmärkningar samlas i en F-uppgift; dess godkännande avslutar huvuduppgiften. Manuellt skapade grupper avslutas automatiskt. Gäller framtida uppdelningar.",
+    "options": {
+      "true": {
+        "label": "På",
+        "description": "Granska det samlade resultatet oberoende en gång."
+      },
+      "false": {
+        "label": "Av",
+        "description": "Avsluta automatiskt när alla deluppgifter godkänts."
+      }
+    }
   }
 }

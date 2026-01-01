@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Permesso di commit locale",
+    "description": "L'attivazione esplicita e verificata concede a questo spazio un permesso duraturo per le attività completate e verificate. La disattivazione lo revoca. Test, revisioni e verifica dopo il commit restano obbligatori; nessun permesso per push o CI.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "Consentire commit nativi di attività completate e verificate."
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Bloccare i commit locali e revocare i permessi precedenti."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Output compatto",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Attivo"
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Disattivo"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git tramite compact",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Attivo"
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Disattivo"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "File tramite compact",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Attivo"
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Disattivo"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Ricerca tramite compact",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Attivo"
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati. Disattivo"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Righe di anteprima",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-preview-chars": {
+    "label": "Caratteri di anteprima",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-exact-bytes": {
+    "label": "Byte dell’intervallo selezionato",
+    "description": "Byte dell’intervallo selezionato. Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-read-bytes": {
+    "label": "Byte per pagina di lettura",
+    "description": "Byte per pagina di lettura. Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-search-context": {
+    "label": "Righe di contesto della ricerca",
+    "description": "Righe di contesto della ricerca. Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-run-bytes": {
+    "label": "Limite byte per acquisizione",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-task-bytes": {
+    "label": "Limite byte cache attività",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-workspace-bytes": {
+    "label": "Limite byte cache progetto",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
+  "compact-max-runs": {
+    "label": "Numero massimo di acquisizioni",
+    "description": "Impostazione compact. Le modifiche richiedono conferma; i segreti non vengono mascherati."
+  },
   "compile-gate-command": {
     "label": "Comando compile-gate",
     "description": "Comando eseguito da compile-gate per la validazione di compilazione, build e type-check. Se non è impostato in workflow-config, compile-gate fallisce in modalità fail-closed finché non viene configurato un comando specifico del progetto."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Disattivo",
         "description": "Il gate della suite completa viene saltato salvo che un altro percorso del workflow lo richieda."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Conferma la scelta dei test",
+    "description": "Richiede conferma per scegliere i test del compito attivo. Disattivato per impostazione predefinita. Modificare questa impostazione richiede comunque conferma; test e revisioni obbligatori restano invariati.",
+    "options": {
+      "true": {
+        "label": "Attivato",
+        "description": "Chiedi conferma prima di ogni scelta dei test del compito."
+      },
+      "false": {
+        "label": "Disattivato",
+        "description": "Consenti una scelta motivata e registrata per il compito attivo senza altre domande."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "budget di scope: token review - blocco BLOCK",
     "description": "blocco BLOCK: token review above threshold; next-step passa a split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Verifica e revisione della fase principale",
+    "description": "Per le attività suddivise durante il lavoro: una verifica complessiva dopo l’accettazione delle sottoattività. Tutti i problemi confluiscono in un’attività F, la cui accettazione chiude la principale. I gruppi manuali creati all’inizio si chiudono automaticamente. Vale per le suddivisioni future.",
+    "options": {
+      "true": {
+        "label": "Attivo",
+        "description": "Verificare il risultato complessivo una sola volta."
+      },
+      "false": {
+        "label": "Disattivo",
+        "description": "Chiudere automaticamente dopo l’accettazione delle sottoattività."
+      }
+    }
   }
 }

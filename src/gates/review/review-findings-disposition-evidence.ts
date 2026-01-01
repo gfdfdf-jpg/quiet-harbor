@@ -1,3 +1,4 @@
+import { hasAuthenticatedIntermediateGroupedReceiptSource } from './review-grouped-receipt-source';
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -5,9 +6,12 @@ import * as path from 'node:path';
 
 import { sha256RedactedJsonPayload } from '../../core/redaction';
 import { parseCanonicalActiveTaskQueue } from '../../core/task-md-table';
-import { withReviewArtifactReadBarrier } from '../../gate-runtime/review-artifacts';
 import {
-    fileSha256,
+    readReviewArtifactFileSha256,
+    readReviewArtifactJsonFile,
+    withReviewArtifactReadBarrier
+} from '../../gate-runtime/review-artifacts';
+import {
     isPathRealpathInsideRoot,
     normalizePath,
     toPlainRecord
@@ -63,6 +67,14 @@ export interface ReviewFindingsDispositionEvidenceCheckOptions {
     expectedReceiptPath?: string | null;
     expectedReceiptSha256?: string | null;
     preferSnapshot?: boolean;
+    /**
+     * Reuse inside an unfinished task. Grouped follow-ups are materialized only after every
+     * required lane passes, so a not-yet-created grouped artifact is not a violation here.
+     * An existing artifact is still verified; closeout, completion and audit never set this.
+     */
+    allowPendingGroupedFollowUp?: boolean;
+    /** The current preflight payload already authenticated by the calling gate or reuse flow. */
+    authenticatedPreflight?: Record<string, unknown>;
     taskQueueRows?: readonly {
         taskId: string;
         notes?: string | null;
@@ -95,6 +107,11 @@ function normalizeHash(value: unknown): string | null {
 function normalizeNonEmptyPath(value: unknown): string | null {
     const normalized = normalizePath(value);
     return normalized || null;
+}
+
+function receiptPathKey(value: unknown): string | null {
+    const normalized = normalizeNonEmptyPath(value);
+    return process.platform === 'win32' ? normalized?.toLowerCase() || null : normalized;
 }
 
 function normalizeNonNegativeInteger(value: unknown): number | null {
@@ -156,7 +173,7 @@ function readJsonRecord(filePath: string, subject: string, violations: string[])
         return null;
     }
     try {
-        return toPlainRecord(JSON.parse(fs.readFileSync(filePath, 'utf8')));
+        return toPlainRecord(readReviewArtifactJsonFile(filePath));
     } catch {
         violations.push(`${subject} '${normalizePath(filePath)}' is not valid JSON.`);
         return null;
@@ -211,9 +228,18 @@ function isParentFollowUpTaskId(parentTaskId: string, taskId: string): boolean {
     return taskId.startsWith(prefix) && /^[1-9][0-9]*$/u.test(taskId.slice(prefix.length));
 }
 
+function readFollowUpMaterializationMode(preflight: Record<string, unknown> | undefined): 'grouped_by_parent' | 'per_finding' {
+    const snapshot = toPlainRecord(preflight?.profile_policy_snapshot);
+    const policy = toPlainRecord(snapshot?.review_follow_up_policy);
+    return policy?.schema_version === 1 && policy.materialization_mode === 'grouped_by_parent'
+        ? 'grouped_by_parent' : 'per_finding';
+}
+
 function validateFollowUpSatisfaction(options: {
     repoRoot: string;
     receiptPath: string;
+    receipt: Record<string, unknown>;
+    reusedExistingReview: boolean;
     dispositionArtifactPath: string;
     dispositionArtifactSha256: string;
     dispositionArtifact: ReviewFindingsDispositionArtifact;
@@ -228,6 +254,8 @@ function validateFollowUpSatisfaction(options: {
         taskId: string;
         notes?: string | null;
     }[];
+    allowPendingGroupedFollowUp?: boolean;
+    authenticatedPreflight?: Record<string, unknown>;
 }): { artifactPath: string | null; violations: string[] } {
     const followUpCount = options.dispositionArtifact.summary.follow_up_pending_count;
     if (followUpCount === 0) {
@@ -241,6 +269,11 @@ function validateFollowUpSatisfaction(options: {
             `${normalizePath(artifactPath)}.`
         );
         return { artifactPath, violations };
+    }
+    if (options.allowPendingGroupedFollowUp
+        && readFollowUpMaterializationMode(options.authenticatedPreflight) === 'grouped_by_parent'
+        && !fs.lstatSync(artifactPath, { throwIfNoEntry: false })) {
+        return { artifactPath: null, violations: [] };
     }
     const artifact = readJsonRecord(artifactPath, 'Review findings follow-up artifact', violations);
     if (!artifact) {
@@ -272,10 +305,33 @@ function validateFollowUpSatisfaction(options: {
     assertEqual(violations, 'Review findings follow-up source validation status', sourceValidation?.status, 'accepted');
     assertEqual(violations, 'Review findings follow-up source validation accepted', sourceValidation?.accepted, true);
     const sourceReceipt = toPlainRecord(artifact.source_receipt);
-    const expectedReceiptPath = normalizePath(options.expectedReceiptPath || options.receiptPath);
-    const expectedReceiptSha256 = normalizeHash(options.expectedReceiptSha256) || fileSha256(options.receiptPath);
-    assertEqual(violations, 'Review findings follow-up source receipt path', normalizeNonEmptyPath(sourceReceipt?.receipt_path), expectedReceiptPath);
-    assertEqual(violations, 'Review findings follow-up source receipt sha256', normalizeHash(sourceReceipt?.receipt_sha256), expectedReceiptSha256);
+    const expectedReceiptPath = receiptPathKey(options.expectedReceiptPath || options.receiptPath);
+    const expectedReceiptSha256 = normalizeHash(options.expectedReceiptSha256)
+        || readReviewArtifactFileSha256(options.receiptPath);
+    const materializationPolicy = toPlainRecord(artifact.materialization_policy);
+    const materializationMode = materializationPolicy?.mode;
+    const expectedMaterializationMode = readFollowUpMaterializationMode(options.authenticatedPreflight);
+    assertEqual(violations, 'Review findings follow-up materialization mode', materializationMode, expectedMaterializationMode);
+    const authenticatedGroupedMode = expectedMaterializationMode === 'grouped_by_parent'
+        && materializationMode === expectedMaterializationMode;
+    const currentReusedReceiptMatches = authenticatedGroupedMode
+        && options.reusedExistingReview
+        && !!normalizeHash(sourceReceipt?.receipt_sha256)
+        && receiptPathKey(sourceReceipt?.receipt_path) === receiptPathKey(options.receiptPath)
+        && normalizeHash(sourceReceipt?.receipt_sha256) === readReviewArtifactFileSha256(options.receiptPath);
+    const intermediateReceiptMatches = authenticatedGroupedMode
+        && hasAuthenticatedIntermediateGroupedReceiptSource({
+            repoRoot: options.repoRoot, taskId: options.taskId, reviewType: options.reviewType,
+            receipt: options.receipt, receiptPath: options.receiptPath,
+            receiptSha256: options.receipt.reused_existing_review === true
+                ? readReviewArtifactFileSha256(options.receiptPath)
+                : normalizeHash(options.expectedReceiptSha256) || readReviewArtifactFileSha256(options.receiptPath),
+            sourceReceiptPath: String(sourceReceipt?.receipt_path || ''), sourceReceiptSha256: normalizeHash(sourceReceipt?.receipt_sha256)
+        });
+    if (!currentReusedReceiptMatches && !intermediateReceiptMatches) {
+        assertEqual(violations, 'Review findings follow-up source receipt path', receiptPathKey(sourceReceipt?.receipt_path), expectedReceiptPath);
+        assertEqual(violations, 'Review findings follow-up source receipt sha256', normalizeHash(sourceReceipt?.receipt_sha256), expectedReceiptSha256);
+    }
     const summary = toPlainRecord(artifact.summary);
     assertEqual(violations, 'Review findings follow-up obligation count', normalizeNonNegativeInteger(summary?.follow_up_obligation_count), followUpCount);
     assertEqual(violations, 'Review findings follow-up blocked task count', normalizeNonNegativeInteger(summary?.blocked_task_count), 0);
@@ -330,8 +386,6 @@ function validateFollowUpSatisfaction(options: {
     }
     const taskRows = resolveReviewFindingsTaskQueueRows(options);
     const taskRowsById = new Map(taskRows.map((row) => [row.taskId, row]));
-    const materializationPolicy = toPlainRecord(artifact.materialization_policy);
-    const materializationMode = materializationPolicy?.mode;
     const groupFingerprint = normalizeHash(materializationPolicy?.group_fingerprint);
     const groupedLaneBindingPrefix = materializationMode === 'grouped_by_parent'
         ? `review_follow_up_lane_binding=${options.reviewType}:${expectedFingerprints.length}:` +
@@ -408,7 +462,7 @@ function validateReviewFindingsDispositionEvidenceUnlocked(
     const artifactRecord = violations.length === 0
         ? readJsonRecord(artifactPathToRead, 'Review findings disposition artifact', violations)
         : null;
-    const artifactSha256 = artifactRecord ? fileSha256(artifactPathToRead) : null;
+    const artifactSha256 = artifactRecord ? readReviewArtifactFileSha256(artifactPathToRead) : null;
     if (artifactSha256 && artifactSha256 !== artifactSha256ToRead) {
         violations.push(
             `Review findings disposition artifact '${artifactPathToRead}' sha256 mismatch: ` +
@@ -435,7 +489,7 @@ function validateReviewFindingsDispositionEvidenceUnlocked(
             'Review findings disposition snapshot',
             violations
         );
-        const snapshotSha256 = snapshotRecord ? fileSha256(reference.snapshot_path) : null;
+        const snapshotSha256 = snapshotRecord ? readReviewArtifactFileSha256(reference.snapshot_path) : null;
         if (snapshotSha256 && snapshotSha256 !== reference.snapshot_sha256) {
             violations.push(
                 `Review findings disposition snapshot '${reference.snapshot_path}' sha256 mismatch: ` +
@@ -518,6 +572,8 @@ function validateReviewFindingsDispositionEvidenceUnlocked(
     const followUp = validateFollowUpSatisfaction({
         repoRoot: options.repoRoot,
         receiptPath: options.receiptPath,
+        receipt: options.receipt,
+        reusedExistingReview: options.receipt.reused_existing_review === true,
         dispositionArtifactPath: reference.artifact_path,
         dispositionArtifactSha256: expectedArtifactSha256,
         dispositionArtifact: expectedArtifact,
@@ -528,7 +584,9 @@ function validateReviewFindingsDispositionEvidenceUnlocked(
         reviewType: options.expectedReviewType,
         expectedReceiptPath: options.expectedReceiptPath,
         expectedReceiptSha256: options.expectedReceiptSha256,
-        taskQueueRows: options.taskQueueRows
+        taskQueueRows: options.taskQueueRows,
+        allowPendingGroupedFollowUp: options.allowPendingGroupedFollowUp,
+        authenticatedPreflight: options.authenticatedPreflight
     });
     violations.push(...followUp.violations);
     return {

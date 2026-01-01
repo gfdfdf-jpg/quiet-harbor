@@ -1,3 +1,5 @@
+import { PUBLIC_BUNDLE_ASSETS } from '../../../src/core/public-bundle-assets';
+
 export const CLEAN_WORKTREE_DIRTY_PATH_LIMIT = 40;
 
 export const SECURITY_RELEASE_DOC_ITEMS = Object.freeze([
@@ -20,10 +22,12 @@ export const PUBLIC_PACKAGE_DOC_ITEMS = Object.freeze([
     'docs/database/sqlite-persistence.md',
     'docs/database/sqlite-query-adoption-evidence.md',
     'docs/findings-contracts.md',
+    'docs/manual-ci.md',
     'docs/node-platform-foundation.md',
     'docs/node-runtime-contract.md',
     'docs/operator-consistency-runbook.md',
     'docs/orchestrator-work-and-isolation.md',
+    'docs/provider-client-evidence.md',
     'docs/providers.md',
     'docs/release-readiness.md',
     'docs/secret-scanning.md',
@@ -73,27 +77,7 @@ export const EMBEDDED_BUNDLE_PARITY_ITEMS = Object.freeze([
     'AGENT_INIT_PROMPT.md',
     'CHANGELOG.md',
     'LICENSE',
-    'NOTICE',
-    'SECURITY.md',
-    'docs/assets/garda-github-social-preview.png',
-    'docs/architecture.md',
-    'docs/branch-protection.md',
-    'docs/cli-reference.md',
-    'docs/compatibility-matrix.md',
-    'docs/configuration.md',
-    'docs/node-platform-foundation.md',
-    'docs/node-runtime-contract.md',
-    'docs/threat-model.md',
-    'docs/sbom.md',
-    'docs/control-plane-isolation.md',
-    'docs/database/sqlite-persistence.md',
-    'docs/database/sqlite-query-adoption-evidence.md',
-    'docs/orchestrator-work-and-isolation.md',
-    'docs/providers.md',
-    'docs/secret-scanning.md',
-    'TRADEMARKS.md',
-    'docs/operator-consistency-runbook.md',
-    'docs/work-example.md',
+    ...PUBLIC_BUNDLE_ASSETS,
     'VERSION'
 ]);
 
@@ -133,12 +117,19 @@ export interface EmbeddedBundleParityItemResult {
     bundleHash: string | null;
 }
 
+export interface EmbeddedBundleParityOptions {
+    required?: boolean;
+}
+
 export interface EmbeddedBundleParityResult {
     repoRoot: string;
     bundleRoot: string;
     bundlePresent: boolean;
     bundleIgnoredByGit: boolean;
     checkedItems: string[];
+    required: boolean;
+    status: 'PASSED' | 'FAILED' | 'SKIPPED';
+    skippedReason: string | null;
     passed: boolean;
     violations: string[];
     items: EmbeddedBundleParityItemResult[];
@@ -152,6 +143,7 @@ export interface ReleaseReadinessCheck {
 }
 
 export interface ReleaseReadinessResult {
+    candidate?: import('./candidate-readiness').CandidateReadinessResult;
     repoRoot: string;
     version: string | null;
     passed: boolean;

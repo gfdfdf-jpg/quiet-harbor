@@ -18,6 +18,7 @@ import {
     resolvePathInsideRepo
 } from '../shared/helpers';
 import { getCanonicalReviewContextPath } from './review-context-paths';
+import { preserveReviewContextCopy } from '../review/review-artifact-recovery';
 import {
     buildGitDiffSummary,
     readReviewContextChangedFiles,
@@ -37,6 +38,9 @@ import {
     resolveAuthenticatedSplitCheckpointPreflightScope
 } from '../split-required/split-checkpoint-scope';
 import { buildDomainScopeFingerprints } from '../scope/domain-scope-fingerprints';
+import { writeReviewedTreeDeltaBase } from '../review-remediation/reviewed-tree-delta-base';
+import { getClassificationConfig } from '../preflight/classify-change';
+import { validateReviewTriggerPolicy } from '../../policy/review-trigger-policy';
 import { resolveRuntimeReviewerIdentity, type RuntimeReviewerIdentity } from '../review/reviewer-routing';
 import { getTaskModeEvidence } from '../task-mode/task-mode';
 import {
@@ -46,7 +50,9 @@ import {
     writeReviewContextArtifactFiles
 } from './review-context-artifacts';
 import { resolveCatalogReviewSkillBinding } from './review-context-skill-binding';
+import { resolveTaskAcceptanceCriteria } from './review-context-coverage';
 import { buildTaskCriteria } from './review-context-task-criteria';
+import { computeTaskCriteriaBinding } from './review-context-task-criteria-binding';
 import { buildTaskScopeMarkdown } from './review-context-task-scope-markdown';
 import {
     buildFullSuiteValidationEvidence,
@@ -63,6 +69,7 @@ import {
     readReviewContextTrustBoundaryAnalysis
 } from './review-context-trust-boundary-analysis';
 import { buildReviewCoverageContract } from '../review/review-coverage-ledger';
+import { resolveAuthoritativeReviewValidationObligations } from './review-context-coverage';
 import { buildReviewerTerminalContractLines } from '../review/reviewer-execution-contract';
 import { resolveReviewCoverageChangedFiles } from './review-coverage-scope';
 import {
@@ -275,6 +282,7 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
         preflight,
         taskModeEvidence
     });
+    const taskCriteriaBinding = computeTaskCriteriaBinding({ repoRoot, taskId: taskId || '', preflight });
     const planMetadata = {
         plan_guided: taskCriteria.plan.plan_guided,
         plan_path: taskCriteria.plan.plan_path,
@@ -330,7 +338,10 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
     const coverageContract = buildReviewCoverageContract({
         reviewType,
         changedFiles: coverageChangedFiles,
-        categoryIds: customReviewLaneBinding?.coverage_category_ids
+        acceptanceCriteria: resolveTaskAcceptanceCriteria(repoRoot, taskId || ''),
+        categoryIds: customReviewLaneBinding?.coverage_category_ids,
+        validationObligations: resolveAuthoritativeReviewValidationObligations({ reviewType, preflight, repoRoot, preflightPath,
+            taskModePath: options.taskModePath || taskModeEvidence?.evidence_path || undefined })
     });
     if (parseSplitCheckpointDetectionSource(preflight.detection_source)) {
         resolveAuthenticatedSplitCheckpointPreflightScope(
@@ -355,12 +366,17 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
     const requiredReviewTypes = summarizeBooleanRecord(preflight.required_reviews);
     const activeTriggers = summarizeBooleanRecord(preflight.triggers);
     const preflightMetrics = asPlainRecord(preflight.metrics);
+    const frozenTriggerPolicy = asPlainRecord(preflight.profile_policy_snapshot)?.review_trigger_policy;
+    const reviewTriggerPolicy = frozenTriggerPolicy === undefined
+        ? undefined
+        : validateReviewTriggerPolicy(frozenTriggerPolicy);
     const treeState = buildReviewTreeState({
         repoRoot,
         detectionSource: preflight.detection_source,
         includeUntracked: shouldIncludeUntrackedForReviewTreeState(preflight),
         changedFiles,
-        metrics: preflightMetrics
+        metrics: preflightMetrics,
+        reviewTriggerPolicy
     });
     const treeStateViolations = getReviewTreeStateBlockingViolations(treeState);
     if (treeStateViolations.length > 0) {
@@ -611,7 +627,8 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
                 repoRoot,
                 detectionSource: String(preflight.detection_source || 'git_auto'),
                 includeUntracked: preflight.include_untracked !== false,
-                changedFiles
+                changedFiles,
+                classificationConfig: reviewTriggerPolicy ? getClassificationConfig(repoRoot, { reviewTriggerPolicy }) : undefined
             }),
             required_reviews: requiredReviewTypes,
             active_triggers: activeTriggers,
@@ -633,6 +650,7 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
         },
         tree_state: treeState,
         task_criteria: taskCriteria,
+        task_criteria_binding: taskCriteriaBinding,
         scoped_diff: {
             expected: !!scopedDiffExpected,
             metadata_path: normalizePath(scopedDiffMetadataPath),
@@ -715,7 +733,18 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
             outputPath,
             reviewContextPayload: result
         });
+        if (taskId) preserveReviewContextCopy({ repoRoot, taskId, reviewType, contextPath: outputPath },
+            fs.readFileSync(outputPath, 'utf8'));
     });
+    if (taskId) {
+        writeReviewedTreeDeltaBase({
+            repoRoot,
+            taskId,
+            reviewType,
+            changedFiles: Array.isArray(preflight.changed_files) ? preflight.changed_files : [],
+            reviewContext: result as unknown as Record<string, unknown>
+        });
+    }
 
     return result;
 }

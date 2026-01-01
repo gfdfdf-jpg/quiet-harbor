@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { runGit } from '../../core/git-helpers';
+import { runWipGit as runGit, WIP_GIT_TIMEOUT_MS, WIP_GIT_MAX_BUFFER_BYTES } from '../shared/wip-git';
 import { isPlainRecord } from '../../core/records';
 import {
     fileSha256,
@@ -11,6 +11,7 @@ import {
     normalizePath
 } from '../shared/helpers';
 import { safeReadJson } from '../task-audit/task-audit-summary-collectors';
+import { resolveGardaCliPrefix } from '../../core/garda-cli-prefix';
 
 export const SPLIT_REQUIRED_WIP_SCHEMA_VERSION = 1;
 
@@ -155,9 +156,12 @@ export function fileBytes(filePath: string): number {
 export function canCaptureSplitRequiredWip(repoRoot: string): boolean {
     const result = childProcess.spawnSync('git', ['-C', path.resolve(repoRoot || '.'), 'rev-parse', '--is-inside-work-tree'], {
         encoding: 'utf8',
+        timeout: WIP_GIT_TIMEOUT_MS,
+        maxBuffer: WIP_GIT_MAX_BUFFER_BYTES,
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe']
     });
-    return result.status === 0 && String(result.stdout || '').trim() === 'true';
+    return !result.error && !result.signal && result.status === 0 && String(result.stdout || '').trim() === 'true';
 }
 
 export function normalizeGitPath(value: string): string {
@@ -193,15 +197,19 @@ export function getHeadCommit(repoRoot: string): string {
     return runGit(repoRoot, ['rev-parse', 'HEAD']).trim();
 }
 
-export function buildRestoreCommands(taskId: string, manifestPath: string): SplitRequiredWipManifest['restore_commands'] {
+export function buildRestoreCommands(
+    taskId: string,
+    manifestPath: string,
+    cliPrefix = 'node bin/garda.js'
+): SplitRequiredWipManifest['restore_commands'] {
     const displayManifestPath = normalizePath(manifestPath);
     return {
-        list: `node bin/garda.js gate list-split-required-wip --task-id "${taskId}" --repo-root "."`,
-        preview_full: `node bin/garda.js gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --dry-run --repo-root "."`,
-        restore_full: `node bin/garda.js gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --repo-root "."`,
-        preview_partial_template: `node bin/garda.js gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --include-path "<repo/path>" --dry-run --repo-root "."`,
-        restore_partial_template: `node bin/garda.js gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --include-path "<repo/path>" --repo-root "."`,
-        retire: `node bin/garda.js gate retire-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --reason "<why this WIP is no longer needed>" --repo-root "."`
+        list: `${cliPrefix} gate list-split-required-wip --task-id "${taskId}" --repo-root "."`,
+        preview_full: `${cliPrefix} gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --dry-run --repo-root "."`,
+        restore_full: `${cliPrefix} gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --repo-root "."`,
+        preview_partial_template: `${cliPrefix} gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --include-path "<repo/path>" --dry-run --repo-root "."`,
+        restore_partial_template: `${cliPrefix} gate restore-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --include-path "<repo/path>" --repo-root "."`,
+        retire: `${cliPrefix} gate retire-split-required-wip --task-id "${taskId}" --manifest-path "${displayManifestPath}" --reason "<why this WIP is no longer needed>" --repo-root "."`
     };
 }
 
@@ -294,6 +302,6 @@ export function buildSplitRequiredWipManifest(
         untracked_files: params.untrackedFiles,
         unrelated_untracked_files: params.unrelatedVisibleUntrackedFiles,
         ignored_runtime_artifacts: params.ignoredRuntimeArtifacts,
-        restore_commands: buildRestoreCommands(params.taskId, params.manifestPath)
+        restore_commands: buildRestoreCommands(params.taskId, params.manifestPath, resolveGardaCliPrefix(params.repoRoot))
     };
 }

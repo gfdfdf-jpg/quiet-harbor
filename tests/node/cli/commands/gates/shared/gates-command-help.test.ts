@@ -11,6 +11,7 @@ import {
     buildTaskIdSyntaxRemediationMessage
 } from '../../../../../../src/cli/commands/gate-command-help';
 import { getAllShimmedGateNames } from '../../../../../../src/compat/shim-registry';
+import { REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE } from '../../../../../../src/gates/review-remediation/review-remediation-impact-template';
 import { splitCommandLine } from '../../../../../../src/cli/commands/gates';
 
 import {
@@ -130,6 +131,7 @@ describe('cli/commands/gates command help and syntax remediation', () => {
                 expectedSnippets: [
                     'gate record-review-result',
                     'close or release the delegated reviewer after the receipt persists',
+                    'With --check-only, validate the draft against the current launch and findings contract',
                     '--reviewer-execution-mode "delegated_subagent"'
                 ]
             },
@@ -154,6 +156,14 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         }
     });
 
+    it('documents a single full-suite repair child and the authorized materialization command', () => {
+        const help = buildGateHelpText('materialize-full-suite-repair-task');
+        assert.match(help, /one or more meaningful linked children/u);
+        assert.match(help, /independent Repair scope paths.*more only for independent repairs/u);
+        assert.match(help, /without asking the operator.*run the printed command/u);
+        assert.doesNotMatch(help, /two-or-more|multi-child|at least two/u);
+    });
+
     it('prints help successfully for every public gate subcommand', async () => {
         const sourceCheckoutNestedCwd = getSourceCheckoutNestedCwd();
         for (const gateName of getAllShimmedGateNames()) {
@@ -166,6 +176,24 @@ describe('cli/commands/gates command help and syntax remediation', () => {
             assert.ok(!combinedOutput.includes('TaskId must not be empty'), gateName);
             assert.ok(!combinedOutput.includes('ReviewType must not be empty'), gateName);
         }
+    });
+
+    it('documents every public gate in the CLI reference inventory', () => {
+        const reference = fs.readFileSync(path.resolve('docs/cli-reference.md'), 'utf8');
+        const inventory = reference.match(
+            /### Dispatched gate inventory\n([\s\S]*?)\n### Gate invocation examples\n/
+        );
+        assert.ok(inventory, 'CLI reference must separate the complete inventory from selected examples');
+
+        const documentedGates = [...inventory[1].matchAll(/^\| `([a-z][a-z-]+)` \|/gm)]
+            .map(match => match[1]);
+        assert.deepEqual(
+            documentedGates.sort(),
+            getAllShimmedGateNames().sort(),
+            'the reference inventory must contain every dispatched gate exactly once and no unknown gates'
+        );
+        assert.ok(inventory[1].includes('`garda gate --help`'));
+        assert.ok(inventory[1].includes('`garda gate <gate-name> --help`'));
     });
 
     it('prints canonical --task-id remediation for common task-start flag mistakes', async () => {
@@ -345,6 +373,12 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         assertNoDefaultReviewerReservationGuidance(helpOutput);
     });
 
+    it('shows every impact analysis field in the restart help and the CLI reference', () => {
+        const helpOutput = stripAnsi(buildGateHelpText('restart-review-cycle', path.resolve('.')));
+        assert.ok(helpOutput.includes(REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE));
+        assert.ok(fs.readFileSync('docs/cli-reference.md', 'utf8').includes(REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE));
+    });
+
     it('explains one-shot reviewer launch as the default in prepare launch help', () => {
         const helpOutput = stripAnsi(buildGateHelpText('prepare-reviewer-launch', path.resolve('.')));
 
@@ -462,6 +496,24 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         assert.ok(combinedOutput.includes('Test-first: expected-red'));
         assert.ok(combinedOutput.includes('unexpected pass'));
         assert.ok(combinedOutput.includes('test-only preflight'));
+    });
+
+    it('advertises recipe execution without raw command or budget overrides', async () => {
+        const result = await runCliWithCapturedOutput(
+            ['gate', 'run-intermediate-command', '--help'],
+            { cwd: getSourceCheckoutNestedCwd() }
+        );
+        assert.equal(result.exitCode, 0);
+        const output = stripAnsi(result.logs.join('\n'));
+        const recipeExample = output.split('\n').find(line => line.includes('--recipe-id'));
+        assert.ok(recipeExample, 'help must expose the admitted recipe route');
+        const tokens = splitCommandLine(recipeExample.trim());
+        assert.ok(tokens.includes('<admitted-recipe-id>'));
+        assert.ok(tokens.includes('--task-id'));
+        assert.ok(tokens.includes('--repo-root'));
+        for (const forbidden of ['--command', '--command-source', '--timeout-ms', '--preflight-path']) {
+            assert.equal(tokens.includes(forbidden), false);
+        }
     });
 
     it('quality-checklist help does not advertise a partial default-rule answer set', async () => {

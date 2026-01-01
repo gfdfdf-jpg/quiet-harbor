@@ -14,10 +14,17 @@ import {
     collectKnownReviewSkillIds,
     deriveReviewPackageHints,
     getEffectiveReviewSnapshotViolations,
-    resolveEffectiveReviewTaskIntent
+    resolveEffectiveReviewTaskIntent,
+    resolveValidationSemanticReviewLanes
 } from '../../../src/policy/effective-review-snapshot';
 import { resolveProfileReviewCatalogPolicy } from '../../../src/policy/profile-review-catalog-policy';
 import { buildTaskProfilePolicySnapshot } from '../../../src/policy/task-profile-policy-snapshot';
+import {
+    getReviewExecutionDependencies,
+    getReviewExecutionPreparationOrder,
+    LEGACY_REVIEW_EXECUTION_POLICY_MODE,
+    REVIEW_EXECUTION_POLICY_MODES
+} from '../../../src/core/review-execution-policy';
 import {
     resolveEffectiveReviewLaneSet,
     resolveEffectiveReviewLaneSetOrLegacy
@@ -34,12 +41,15 @@ import {
 import {
     REVIEW_CONTRACTS,
     readConfiguredReviewContracts,
+    readReviewPolicyAdoption,
+    readTaskProfilePolicyDrift,
     resolveExpectedReviewVerdicts,
     validatePreflightForReview
 } from '../../../src/gates/required-reviews/required-reviews-check-contracts';
 import { collectEffectiveReviewTypeIds } from '../../../src/gates/task-audit/task-audit-summary-review-common';
 import { collectEvidenceArtifacts } from '../../../src/gates/task-audit/task-audit-summary-review-evidence';
 import { buildReviewIntegrityAttestation } from '../../../src/gates/task-audit/task-audit-summary-review-integrity';
+import { getReviewArtifactTransactionLockPath } from '../../../src/gate-runtime/review/review-artifacts';
 import { readReviewTrustSummaryFromReviewGate } from '../../../src/gates/task-audit/task-audit-summary-review-trust';
 import type { ProjectMemoryImpactLifecycleEvidence } from '../../../src/gates/project-memory-impact';
 
@@ -224,6 +234,168 @@ function buildSnapshot(
         ...input
     });
 }
+
+test('rejects disabled frozen security lanes for explicit security intent', () => {
+    const input = { taskTriggers: { security_intent: true }, legacyRequiredReviews: { code: true, security: true } };
+    assert.throws(() => buildSnapshot(false, input, { profileOverrides: { security: false } }), /security-review intent/);
+    const snapshot = buildSnapshot(false, input);
+    assert.equal(snapshot.required_reviews.security, true);
+    assert.deepEqual(getEffectiveReviewSnapshotViolations(snapshot), []);
+    const ordinary = buildSnapshot(false, { taskTriggers: {}, legacyRequiredReviews: { security: true } },
+        { profileOverrides: { security: false } });
+    assert.equal(ordinary.required_reviews.security, false);
+});
+
+test('rejects rehashed security-intent snapshots that remove required review', () => {
+    const snapshot = JSON.parse(JSON.stringify(buildSnapshot(false, {
+        taskTriggers: { security_intent: true }, legacyRequiredReviews: { code: true, security: true },
+        reviewExecutionPolicyMode: 'strict_sequential'
+    }))) as Record<string, unknown>;
+    const lanes = snapshot.lanes as Record<string, unknown>[];
+    const security = lanes.find(lane => lane.id === 'security')!;
+    Object.assign(security, { selection: 'inactive', trigger_reasons: [], inactive_reasons: ['profile_disabled'] });
+    Object.assign(security.profile as Record<string, unknown>, {
+        state: 'disabled', active: false, inactive_reason: 'profile_disabled'
+    });
+    snapshot.required_review_ids = (snapshot.required_review_ids as string[]).filter(id => id !== 'security');
+    (snapshot.required_reviews as Record<string, boolean>).security = false;
+    (snapshot.optional_reviews as Record<string, boolean>).security = false;
+    suppressReviewInDependencyGraph(snapshot, 'security');
+    rehashSnapshot(snapshot);
+    assert.ok(getEffectiveReviewSnapshotViolations(snapshot).some(violation =>
+        violation.includes("required profile lane 'security'")));
+});
+
+function buildProfileActivityFixture(
+    reviewId: string,
+    profileState: boolean | 'auto',
+    capabilityEnabled: boolean
+) {
+    const catalog = buildCatalog();
+    const capabilities = Object.fromEntries(catalog.review_types.map(definition => [
+        definition.id, definition.id === reviewId ? capabilityEnabled : true
+    ])) as ReviewCapabilitiesConfigMap;
+    const profilePolicy = resolveProfileReviewCatalogPolicy(
+        'balanced', { 'architecture-boundary': false, [reviewId]: profileState }, capabilities, catalog
+    );
+    const options = {
+        catalog, profilePolicy, profileSnapshotSha256: PROFILE_HASH,
+        legacyRequiredReviews: { [reviewId]: true },
+        scopeCategory: 'code', taskIntent: 'Validate profile activity',
+        changedFiles: ['src/handler.ts'], taskTriggers: {}
+    };
+    return { catalog, capabilities, profilePolicy, options, snapshot: buildEffectiveReviewSnapshot(options) };
+}
+
+test('declared validation rejects missing or incapable mandatory semantic review lanes', () => {
+    const resolve = resolveValidationSemanticReviewLanes;
+    assert.deepEqual(resolve(buildSnapshot(false, { legacyRequiredReviews: { code: true, test: true } })), ['code', 'test']);
+    assert.deepEqual(resolve(buildProfileActivityFixture('test', true, true).snapshot), ['test']);
+    assert.throws(() => resolve(buildProfileActivityFixture('test', true, false).snapshot), /capable.*mandatory/u);
+    assert.throws(() => resolve(buildSnapshot(false, { legacyRequiredReviews: {} })), /capable.*mandatory/u);
+    assert.throws(() => resolve(buildSnapshot(false, { legacyRequiredReviews: {} })),
+        /Task\/validation contract conflict:.*docs-only.*Ask the operator to resolve the task scope or validation contract.*reset the task.*Changing the profile alone/u);
+    const explicit = buildProfileActivityFixture('test', false, true);
+    assert.deepEqual(resolve(buildEffectiveReviewSnapshot({ ...explicit.options, taskRequiredReviewIds: ['test'] })), ['test']);
+    const forged = JSON.parse(JSON.stringify(explicit.snapshot));
+    forged.required_reviews.test = true;
+    assert.throws(() => resolve(forged), /snapshot/u);
+});
+
+test('validates required built-in lanes with disabled capabilities through frozen reconstruction', () => {
+    const builtInIds = buildCatalog().review_types.filter(definition => definition.built_in)
+        .map(definition => definition.id);
+    for (const id of ['test', ...builtInIds.filter(id => id !== 'test')]) {
+        const fixture = buildProfileActivityFixture(id, true, false);
+        const lane = fixture.snapshot.lanes.find(lane => lane.id === id);
+        assert.ok(lane);
+        assert.equal(lane.profile.active, true, id);
+        assert.equal(lane.profile.capability_enabled, false, id);
+        assert.equal(lane.selection, 'required', id);
+        assert.deepEqual(fixture.snapshot.required_review_ids, [id]);
+        assert.deepEqual(getEffectiveReviewSnapshotViolations(fixture.snapshot), [], id);
+        assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(
+            fixture.snapshot, fixture.catalog, PROFILE_HASH, fixture.profilePolicy
+        ), id);
+
+        const zeroDiff = buildEffectiveReviewSnapshot({ ...fixture.options, zeroDiffBaselineOnly: true });
+        assert.equal(zeroDiff.lanes.find(lane => lane.id === id)?.profile.active, true, id);
+        assert.equal(zeroDiff.lanes.find(lane => lane.id === id)?.selection, 'inactive', id);
+        assert.deepEqual(zeroDiff.required_review_ids, []);
+        assert.deepEqual(getEffectiveReviewSnapshotViolations(zeroDiff), [], id);
+        assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(
+            zeroDiff, fixture.catalog, PROFILE_HASH, fixture.profilePolicy
+        ), id);
+
+        assert.throws(() => buildEffectiveReviewSnapshot({
+            ...fixture.options, taskRequiredReviewIds: [id]
+        }), /capability-disabled/u, id);
+    }
+});
+
+test('preserves inactive built-in capability controls and rejects rehashed activity forgery', () => {
+    for (const definition of buildCatalog().review_types.filter(definition => definition.built_in)) {
+        for (const state of [false, 'auto'] as const) {
+            for (const capability of [false, true]) {
+                const fixture = buildProfileActivityFixture(definition.id, state, capability);
+                const lane = fixture.snapshot.lanes.find(lane => lane.id === definition.id);
+                assert.ok(lane);
+                const active = state === 'auto' && capability;
+                assert.equal(lane.profile.active, active);
+                assert.equal(lane.selection, active ? 'required' : 'inactive');
+                assert.deepEqual(getEffectiveReviewSnapshotViolations(fixture.snapshot), []);
+                assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(
+                    fixture.snapshot, fixture.catalog, PROFILE_HASH, fixture.profilePolicy
+                ));
+                if (active) continue;
+
+                const forged = JSON.parse(JSON.stringify(fixture.snapshot)) as Record<string, unknown>;
+                const forgedLane = (forged.lanes as Array<Record<string, unknown>>)
+                    .find(lane => lane.id === definition.id);
+                assert.ok(forgedLane);
+                (forgedLane.profile as Record<string, unknown>).active = true;
+                rehashSnapshot(forged);
+                assert.ok(getEffectiveReviewSnapshotViolations(forged).some(violation => (
+                    violation.includes(`lane '${definition.id}' profile activity is inconsistent`)
+                )));
+            }
+        }
+    }
+});
+
+test('rejects disabled custom requirements and forged built-in compatibility bindings', () => {
+    assert.throws(() => buildProfileActivityFixture('architecture-boundary', true, false),
+        /architecture-boundary.*required.*capability.*disabled/u);
+    const custom = buildProfileActivityFixture('architecture-boundary', true, true);
+    const forgedCustom = JSON.parse(JSON.stringify(custom.snapshot)) as Record<string, unknown>;
+    const customLane = (forgedCustom.lanes as Array<Record<string, unknown>>)
+        .find(lane => lane.id === 'architecture-boundary');
+    assert.ok(customLane);
+    (customLane.profile as Record<string, unknown>).capability_enabled = false;
+    rehashSnapshot(forgedCustom);
+    assert.ok(getEffectiveReviewSnapshotViolations(forgedCustom).some(violation => (
+        violation.includes("lane 'architecture-boundary' profile activity is inconsistent")
+    )));
+
+    const builtin = buildProfileActivityFixture('test', true, false);
+    const forgedBuiltin = JSON.parse(JSON.stringify(builtin.snapshot)) as typeof builtin.snapshot;
+    const builtinLane = forgedBuiltin.lanes.find(lane => lane.id === 'test');
+    assert.ok(builtinLane);
+    builtinLane.profile.built_in = false;
+    rehashSnapshot(forgedBuiltin as unknown as Record<string, unknown>);
+    assert.ok(getEffectiveReviewSnapshotViolations(forgedBuiltin).some(violation => (
+        violation.includes("lane 'test' definition binding is invalid")
+    )));
+    assert.throws(() => assertEffectiveReviewSnapshotCurrent(
+        forgedBuiltin, builtin.catalog, PROFILE_HASH, builtin.profilePolicy
+    ), /definition binding is invalid/u);
+    const changedPolicy = resolveProfileReviewCatalogPolicy(
+        'balanced', { 'architecture-boundary': false, test: false }, builtin.capabilities, builtin.catalog
+    );
+    assert.throws(() => assertEffectiveReviewSnapshotCurrent(
+        builtin.snapshot, builtin.catalog, PROFILE_HASH, changedPolicy
+    ), /profile policy does not match the frozen active profile/u);
+});
 
 test('effective review snapshot preserves built-in requirements and never triggers a disabled custom lane', () => {
     const snapshot = buildSnapshot(false, {
@@ -466,7 +638,9 @@ test('task audit rejects gate-derived custom trust when receipt lane evidence is
     const reviewType = 'architecture-boundary';
     const taskId = 'T-CUSTOM-AUDIT';
     const preflightSha256 = 'b'.repeat(64);
-    const reviewsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'custom-audit-trust-'));
+    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'custom-audit-trust-'));
+    const reviewsRoot = path.join(fixtureRoot, 'runtime', 'reviews');
+    fs.mkdirSync(reviewsRoot, { recursive: true });
     const receiptPath = path.join(reviewsRoot, `${taskId}-${reviewType}-receipt.json`);
     const reviewGate = {
         task_id: taskId,
@@ -494,6 +668,9 @@ test('task audit rejects gate-derived custom trust when receipt lane evidence is
     };
 
     try {
+        const lockRelativePath = path.relative(fixtureRoot, getReviewArtifactTransactionLockPath(reviewsRoot));
+        assert.ok(!path.isAbsolute(lockRelativePath) && !lockRelativePath.split(path.sep).includes('..'),
+            'Review transaction locks must remain inside the isolated fixture workspace.');
         fs.writeFileSync(receiptPath, JSON.stringify({
             task_id: taskId,
             review_type: reviewType
@@ -538,7 +715,7 @@ test('task audit rejects gate-derived custom trust when receipt lane evidence is
             reviewsRoot
         )?.status, 'INDEPENDENT_AUDITED');
     } finally {
-        fs.rmSync(reviewsRoot, { recursive: true, force: true });
+        fs.rmSync(fixtureRoot, { recursive: true, force: true });
     }
 });
 
@@ -560,6 +737,177 @@ test('built-in compatibility decisions preserve contextual profile guardrails', 
         disabledByProfile.lanes.find((lane) => lane.id === 'code')?.inactive_reasons,
         ['profile_disabled']
     );
+});
+
+test('mandatory code-review safety floor is bound and reconstructs the selected lane', () => {
+    const input = { legacyRequiredReviews: { code: true }, codeReviewSafetyFloor: true };
+    const snapshot = buildSnapshot('auto', input);
+    assert.equal((snapshot.inputs as unknown as Record<string, unknown>).code_review_safety_floor, true);
+    assert.equal(snapshot.required_reviews.code, true);
+    assert.deepEqual(snapshot.lanes.find(lane => lane.id === 'code')?.trigger_reasons, ['code_review_safety_floor']);
+    assert.deepEqual(getEffectiveReviewSnapshotViolations(snapshot), []);
+});
+
+test('canonical reconstruction rejects a self-rehashed code-floor reason substitution', () => {
+    const catalog = buildCatalog();
+    const capabilities = Object.fromEntries(catalog.review_types.map(definition => [definition.id, true])) as ReviewCapabilitiesConfigMap;
+    const profilePolicy = resolveProfileReviewCatalogPolicy('balanced', { 'architecture-boundary': 'auto' }, capabilities, catalog);
+    const snapshot = buildSnapshot('auto', { legacyRequiredReviews: { code: true }, codeReviewSafetyFloor: true });
+    assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(snapshot, catalog, PROFILE_HASH, profilePolicy));
+    const substituted = JSON.parse(JSON.stringify(snapshot)) as typeof snapshot;
+    const lane = substituted.lanes.find(entry => entry.id === 'code');
+    assert.ok(lane);
+    lane.trigger_reasons = ['built_in_compatibility_required'];
+    rehashSnapshot(substituted as unknown as Record<string, unknown>);
+    assert.deepEqual(getEffectiveReviewSnapshotViolations(substituted), []);
+    assert.throws(() => assertEffectiveReviewSnapshotCurrent(substituted, catalog, PROFILE_HASH, profilePolicy),
+        /canonical reconstruction mismatch/u);
+});
+
+test('mandatory code-review safety floor fails closed for an inactive configured code lane', () => {
+    const input = { legacyRequiredReviews: { code: true }, codeReviewSafetyFloor: true };
+    assert.throws(() => buildSnapshot('auto', input, { profileOverrides: { code: false } }),
+        /code.review safety floor.*inactive/i);
+    const catalog = buildCatalog();
+    const capabilities = Object.fromEntries(catalog.review_types.map(definition => [definition.id, true])) as ReviewCapabilitiesConfigMap;
+    capabilities.code = false;
+    const profilePolicy = resolveProfileReviewCatalogPolicy('fast', { code: 'auto' }, capabilities, catalog);
+    assert.throws(() => buildEffectiveReviewSnapshot({ catalog, profilePolicy, profileSnapshotSha256: PROFILE_HASH,
+        scopeCategory: 'code', taskIntent: 'Adjust widget processing', changedFiles: ['scripts/widget.py'],
+        taskTriggers: {}, ...input }), /code.review safety floor.*inactive/i);
+});
+
+test('zero-diff suppression takes precedence over the code-review safety floor', () => {
+    const input = { legacyRequiredReviews: { code: true }, codeReviewSafetyFloor: true, zeroDiffBaselineOnly: true };
+    const snapshot = buildSnapshot('auto', input);
+    assert.equal(snapshot.required_reviews.code, false);
+    assert.equal((snapshot.inputs as unknown as Record<string, unknown>).code_review_safety_floor, undefined);
+    assert.deepEqual(getEffectiveReviewSnapshotViolations(snapshot), []);
+});
+
+test('code-review safety floor rejects contradictory input bindings even after rehashing', () => {
+    for (const changedInput of [
+        { code_review_safety_floor: false },
+        { zero_diff_baseline_only: true },
+        { scope_category: 'docs-only' },
+        { legacy_required_reviews: { code: false } }
+    ]) {
+        const snapshot = JSON.parse(JSON.stringify(buildSnapshot('auto'))) as Record<string, unknown>;
+        const inputs = snapshot.inputs as Record<string, unknown>;
+        Object.assign(inputs, { code_review_safety_floor: true }, changedInput);
+        rehashSnapshot(snapshot);
+        assert.ok(getEffectiveReviewSnapshotViolations(snapshot).some(violation =>
+            violation.includes('code-review safety floor')), JSON.stringify(changedInput));
+    }
+});
+
+test('task-required lanes override profile defaults with frozen reconstruction and capability checks', () => {
+    const catalog = buildCatalog();
+    const capabilities = Object.fromEntries(
+        catalog.review_types.map(definition => [definition.id, true])
+    ) as ReviewCapabilitiesConfigMap;
+    const profilePolicy = resolveProfileReviewCatalogPolicy('fast', { api: false }, capabilities, catalog);
+    const options = {
+        catalog, profilePolicy, profileSnapshotSha256: PROFILE_HASH,
+        legacyRequiredReviews: { code: true, api: true },
+        taskRequiredReviewIds: ['api'], scopeCategory: 'code', taskIntent: 'Change diagnostics',
+        changedFiles: ['src/diagnostics.ts'], taskTriggers: {},
+        reviewExecutionPolicyMode: 'strict_sequential' as const
+    };
+    const snapshot = buildEffectiveReviewSnapshot(options);
+    assert.equal(snapshot.required_reviews.api, true);
+    assert.deepEqual(snapshot.inputs.task_required_review_ids, ['api']);
+    assert.deepEqual(getEffectiveReviewSnapshotViolations(snapshot), []);
+    assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(snapshot, catalog, PROFILE_HASH, profilePolicy));
+    assert.ok(snapshot.review_dependency_graph?.nodes.includes('api'));
+    assert.equal(buildEffectiveReviewSnapshot({ ...options, taskRequiredReviewIds: [] }).required_reviews.api, false);
+    assert.equal(buildEffectiveReviewSnapshot({ ...options, zeroDiffBaselineOnly: true }).required_reviews.api, false);
+    assert.throws(() => buildEffectiveReviewSnapshot({ ...options, taskRequiredReviewIds: ['unknown'] }), /unknown or capability-disabled/);
+    assert.throws(() => buildEffectiveReviewSnapshot({ ...options, taskRequiredReviewIds: ['api', 'api'] }), /unique/);
+    const unavailable = resolveProfileReviewCatalogPolicy('fast', { api: false }, { ...capabilities, api: false }, catalog);
+    assert.throws(() => buildEffectiveReviewSnapshot({ ...options, profilePolicy: unavailable }), /capability-disabled/);
+    const forged = JSON.parse(JSON.stringify(snapshot));
+    forged.lanes.find((lane: { id: string }) => lane.id === 'api').profile.capability_enabled = false;
+    rehashSnapshot(forged);
+    assert.ok(getEffectiveReviewSnapshotViolations(forged).some(violation => violation.includes('capability-disabled')));
+    const unknown = JSON.parse(JSON.stringify(snapshot));
+    unknown.inputs.task_required_review_ids = ['unknown'];
+    rehashSnapshot(unknown);
+    assert.ok(getEffectiveReviewSnapshotViolations(unknown).some(violation => violation.includes('unknown lane')));
+});
+
+test('task-required lanes extend explicit graphs while preserving frozen declarations and existing edges', () => {
+    const catalog = buildCatalog();
+    const capabilities = Object.fromEntries(
+        catalog.review_types.map(definition => [definition.id, true])
+    ) as ReviewCapabilitiesConfigMap;
+    const policy = Object.fromEntries(catalog.review_types.map(definition => [definition.id, false]));
+    const profilePolicy = resolveProfileReviewCatalogPolicy('fast', { ...policy, code: true, test: true }, capabilities, catalog);
+    const declaration = { preparation_order: ['code', 'test'], dependencies: { code: [], test: ['code'] } };
+    const snapshot = buildEffectiveReviewSnapshot({
+        catalog, profilePolicy, profileSnapshotSha256: PROFILE_HASH,
+        legacyRequiredReviews: { code: true, test: true, api: true }, taskRequiredReviewIds: ['api'],
+        scopeCategory: 'code', taskIntent: 'Change diagnostics', changedFiles: ['src/diagnostics.ts'], taskTriggers: {},
+        reviewExecutionPolicyMode: 'strict_sequential', reviewDependencyGraph: declaration,
+        fullSuiteValidation: { enabled: true, placement: 'after_compile_before_reviews' }
+    });
+    assert.deepEqual(snapshot.inputs.review_execution_policy?.review_dependency_graph, declaration);
+    assert.deepEqual(declaration.preparation_order, ['code', 'test']);
+    assert.deepEqual(snapshot.review_dependency_graph?.nodes, ['code', 'test', 'api']);
+    assert.deepEqual(snapshot.review_dependency_graph?.dependencies, { code: [], test: ['code'], api: ['code', 'test'] });
+    assert.deepEqual(snapshot.review_dependency_graph?.full_suite_barrier.before_review_ids, ['code', 'test', 'api']);
+    assert.deepEqual(getEffectiveReviewSnapshotViolations(snapshot), []);
+    const frozenPolicy = {
+        mode: 'strict_sequential' as const, review_dependency_graph: declaration,
+        full_suite_validation: { enabled: true, placement: 'after_compile_before_reviews' as const }
+    };
+    assert.doesNotThrow(() => assertEffectiveReviewSnapshotExecutionPolicyBinding(snapshot, frozenPolicy));
+    assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(snapshot, catalog, PROFILE_HASH, profilePolicy, frozenPolicy));
+    const invalidProfileGraph = resolveProfileReviewCatalogPolicy(
+        'fast', { ...policy, code: true, test: true, api: 'auto' }, capabilities, catalog
+    );
+    assert.throws(() => buildEffectiveReviewSnapshot({
+        catalog, profilePolicy: invalidProfileGraph, profileSnapshotSha256: PROFILE_HASH,
+        legacyRequiredReviews: { code: true, test: true, api: true }, taskRequiredReviewIds: ['api'],
+        scopeCategory: 'code', taskIntent: 'Change diagnostics', changedFiles: ['src/diagnostics.ts'], taskTriggers: {},
+        reviewExecutionPolicyMode: 'strict_sequential', reviewDependencyGraph: declaration
+    }), /missing active review lane 'api'/);
+});
+
+test('newly task-required lane pairs retain compatibility dependencies in every execution mode', () => {
+    const catalog = buildCatalog();
+    const capabilities = Object.fromEntries(
+        catalog.review_types.map(definition => [definition.id, true])
+    ) as ReviewCapabilitiesConfigMap;
+    const policy = Object.fromEntries(catalog.review_types.map(definition => [definition.id, false]));
+    const profilePolicy = resolveProfileReviewCatalogPolicy('fast', { ...policy, code: true }, capabilities, catalog);
+    const declaration = { preparation_order: ['code'], dependencies: { code: [] } };
+    const candidates = catalog.review_types.filter(definition => definition.built_in && definition.id !== 'code').map(definition => definition.id);
+    for (const mode of [LEGACY_REVIEW_EXECUTION_POLICY_MODE, ...REVIEW_EXECUTION_POLICY_MODES]) {
+        for (let left = 0; left < candidates.length; left += 1) {
+            for (const right of candidates.slice(left + 1)) {
+                const added = [candidates[left], right];
+                const required = Object.fromEntries(['code', ...added].map(id => [id, true]));
+                const snapshot = buildEffectiveReviewSnapshot({
+                    catalog, profilePolicy, profileSnapshotSha256: PROFILE_HASH,
+                    legacyRequiredReviews: required, taskRequiredReviewIds: added,
+                    scopeCategory: 'code', taskIntent: 'Change diagnostics', changedFiles: ['src/diagnostics.ts'], taskTriggers: {},
+                    reviewExecutionPolicyMode: mode, reviewDependencyGraph: declaration,
+                    fullSuiteValidation: { enabled: true, placement: 'after_compile_before_reviews' }
+                });
+                assert.deepEqual(snapshot.review_dependency_graph?.nodes,
+                    getReviewExecutionPreparationOrder(mode).filter(id => required[id]), `${mode}: ${added.join(',')}`);
+                for (const id of added) {
+                    assert.deepEqual(snapshot.review_dependency_graph?.dependencies[id],
+                        getReviewExecutionDependencies(id, required, mode), `${mode}: ${id}`);
+                }
+                assert.doesNotThrow(() => assertEffectiveReviewSnapshotCurrent(snapshot, catalog, PROFILE_HASH, profilePolicy, {
+                    mode, review_dependency_graph: declaration,
+                    full_suite_validation: { enabled: true, placement: 'after_compile_before_reviews' }
+                }));
+            }
+        }
+    }
 });
 
 test('zero-diff baseline suppresses profile-required built-in and custom lanes', () => {
@@ -880,6 +1228,8 @@ test('downstream routing preserves frozen policy across non-routing profile drif
         fs.appendFileSync(path.join(configDir, 'profiles.json'), '\n', 'utf8');
 
         assert.deepEqual(validatePreflightForReview(preflightPath, 'T-729-3').errors, []);
+        assert.equal(readTaskProfilePolicyDrift(bundleRoot, frozenProfileSnapshot), null,
+            'non-routing profile bytes are not a review-policy change');
 
         const profilesPath = path.join(configDir, 'profiles.json');
         const profiles = JSON.parse(fs.readFileSync(profilesPath, 'utf8')) as Record<string, any>;
@@ -889,6 +1239,21 @@ test('downstream routing preserves frozen policy across non-routing profile drif
         assert.ok(validatePreflightForReview(preflightPath, 'T-729-3').errors.some(
             (error) => /profile policy inputs changed after preflight \(review lane policy\)/iu.test(error)
         ));
+        // Operator-approved re-entry checks the same drift the refusal reports before adopting the change.
+        assert.equal(readTaskProfilePolicyDrift(bundleRoot, frozenProfileSnapshot), 'review lane policy');
+        const adoption = readReviewPolicyAdoption(bundleRoot, frozenProfileSnapshot);
+        assert.ok(adoption.laneChanges.some((change) => /^code: .* -> false$/u.test(change)), adoption.laneChanges.join('; '));
+        // The code lane is a safety floor here, so it stays active and no `active code` change is reported.
+        assert.equal(adoption.laneChanges.some((change) => change.startsWith('active code: ')),
+            frozenProfileSnapshot.review_lane_selection.effective_review_policy.code
+                !== adoption.snapshot?.review_lane_selection.effective_review_policy.code);
+        assert.deepEqual(adoption.unadoptableChanges, []);
+
+        // A workflow-config edit riding along with the lane change would rebind later gates' trusted config hash.
+        const workflowConfigPath = path.join(configDir, 'workflow-config.json');
+        const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as Record<string, unknown>;
+        fs.writeFileSync(workflowConfigPath, `${JSON.stringify({ ...workflowConfig, synthetic_drift_probe: true }, null, 2)}\n`, 'utf8');
+        assert.ok(readReviewPolicyAdoption(bundleRoot, frozenProfileSnapshot).unadoptableChanges.includes('config_hashes.workflow_config'));
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

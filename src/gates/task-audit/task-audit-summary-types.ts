@@ -36,6 +36,42 @@ export interface TaskAuditSummaryOptions {
     workspaceSnapshotRequest?: WorkspaceSnapshotRequest;
 }
 
+export interface ParentAuditEventReference {
+    taskId: string;
+    sequence: number;
+    sha256: string;
+}
+
+export type DecomposedParentRequiredProof =
+    | 'authenticated-decomposition'
+    | 'source-qualified-child-acceptance'
+    | 'preserved-parent-wip'
+    | 'full-suite-composition'
+    | 'parent-memory-impact'
+    | 'historical-failure-resolution'
+    | 'aggregate-parent-review';
+
+export interface DecomposedParentAuditFacts {
+    taskId: string;
+    taskStatus: string | null;
+    childTaskIds: readonly string[];
+    completedChildTaskIds: readonly string[];
+    childGraphComplete: boolean;
+    decomposition: ParentAuditEventReference | null;
+    completion: ParentAuditEventReference | null;
+    historicalFailures: readonly string[];
+    fullSuiteRequired: boolean;
+    projectMemoryRequired: boolean | null;
+}
+
+export interface DecomposedParentAuditRequirements {
+    status: 'NOT_APPLICABLE' | 'BLOCKED' | 'REQUIRES_PROOF';
+    childTaskIds: string[];
+    requiredProofs: DecomposedParentRequiredProof[];
+    historicalFailures: string[];
+    violations: string[];
+}
+
 export interface FinalCloseoutArtifact {
     schema_version: 1;
     event_source: 'task-audit-summary';
@@ -45,7 +81,10 @@ export interface FinalCloseoutArtifact {
     status: 'READY' | 'NOT_READY';
     blocker: string | null;
     artifact_state: 'PENDING' | 'MATERIALIZED' | 'REMOVED' | 'NOT_READY';
-    cycle_binding?: TaskCycleBindingSnapshot | null;
+    cycle_binding?: (TaskCycleBindingSnapshot & {
+        no_op_sha256?: string | null;
+        no_op_event_sha256?: string | null;
+    }) | null;
     artifact_paths: FinalCloseoutArtifactPaths;
     implementation_summary: FinalCloseoutImplementationSummary;
     review_trust?: FinalCloseoutReviewTrustSummary | null;

@@ -134,7 +134,8 @@ export function getWorkflowConfigWorkViolations(options: {
     ) {
         return [
             `Workflow config baseline hashes are missing before ${options.phaseLabel}. ` +
-            'Re-enter task mode so workflow_config_file_hashes are captured before guarded workflow-config checks continue.'
+            'Run next-step to resolve task-mode policy before retrying this gate. If the pinned task-mode policy is lost or corrupt, '
+            + 'ask the operator to reset the task with task-reset and enter it again; do not regenerate its baseline hashes in place.'
         ];
     }
 
@@ -147,6 +148,7 @@ export function getWorkflowConfigWorkViolations(options: {
             repoRoot: options.repoRoot,
             changedFiles: changedWorkflowConfigFiles,
             currentFileHashes: options.currentFileHashes,
+            baselineFileHashes: options.baselineFileHashes,
             taskId: options.taskModeEvidence.task_id
         });
         if (provenance.accepted) {

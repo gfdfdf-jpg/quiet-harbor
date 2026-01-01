@@ -1,10 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { runInstall } from '../../../src/materialization/install';
+import { runInit } from '../../../src/materialization/init';
+import { resolveInstallCliMode } from '../../../src/materialization/install/install-entrypoint-stage';
 import {
+    buildSharedStartTaskWorkflowContent,
     getLegacyUninstallBackupGitignoreEntry,
     UNINSTALL_BACKUP_GITIGNORE_COMMENT,
     getUninstallBackupGitignoreEntry,
@@ -36,6 +40,122 @@ describe('runInstall — core deploy and invariants', () => {
             `# ${legacyBundleName}:commit-guard-end`
         ].join('\n');
     }
+
+    it('G1 installs bundle ownership rules without an operator-approval staging exception', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const answersPath = writeInitAnswers(bundleRoot, { AssistantLanguage: 'English', AssistantBrevity: 'concise',
+                SourceOfTruth: 'Claude', EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE' });
+            runInstall({ targetRoot: projectRoot, bundleRoot, runInit: true, sourceOfTruth: 'Claude',
+                assistantLanguage: 'English', assistantBrevity: 'concise', initAnswersPath: answersPath,
+                initRunner(options) {
+                    assert.match(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'), /even with operator approval/);
+                    runInit({ ...options, bundleRoot, lifecycleLockAlreadyHeld: true });
+                } });
+            for (const relative of ['CLAUDE.md', ...['00-core.md', '35-strict-coding-rules.md', '40-commands.md', '80-task-workflow.md']
+                .map(name => 'garda-agent-orchestrator/live/docs/agent-rules/' + name)]) {
+                const rules = fs.readFileSync(path.join(projectRoot, relative), 'utf8');
+                assert.match(rules, /even with operator approval/);
+                assert.doesNotMatch(rules, /unless the user explicitly (?:asks to version|requests versioning) orchestrator internals/);
+            }
+            for (const relative of ['CLAUDE.md', ...['00-core.md', '40-commands.md', '80-task-workflow.md']
+                .map(name => 'garda-agent-orchestrator/live/docs/agent-rules/' + name)]) {
+                assert.match(fs.readFileSync(path.join(projectRoot, relative), 'utf8'),
+                    /Write files under `garda-agent-orchestrator\/runtime\/` only where a gate or next-step instructs.*never stage or commit them/);
+            }
+            // Provider bridges and live skills are installed guidance too; none may keep the old staging exception.
+            const installedGuidance: string[] = [];
+            const walk = (directory: string) => {
+                for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+                    const absolute = path.join(directory, entry.name);
+                    const relative = path.relative(projectRoot, absolute).replace(/\\/gu, '/');
+                    const insideBundle = relative === 'garda-agent-orchestrator' || relative.startsWith('garda-agent-orchestrator/');
+                    const bundleGuidance = relative === 'garda-agent-orchestrator' || relative === 'garda-agent-orchestrator/live'
+                        || relative.startsWith('garda-agent-orchestrator/live/');
+                    if (entry.isDirectory()) {
+                        if (relative !== '.git' && (!insideBundle || bundleGuidance)) walk(absolute);
+                    } else if (entry.name.endsWith('.md') && (!insideBundle || bundleGuidance)) installedGuidance.push(relative);
+                }
+            };
+            walk(projectRoot);
+            for (const expected of ['garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
+                'garda-agent-orchestrator/live/docs/agent-rules/50-structure-and-docs.md']) {
+                assert.ok(installedGuidance.includes(expected), installedGuidance.join(', '));
+            }
+            for (const relative of installedGuidance) {
+                const guidance = fs.readFileSync(path.join(projectRoot, relative), 'utf8');
+                assert.doesNotMatch(guidance, /unless the user explicitly (?:asks to version|requests versioning) orchestrator internals/, relative);
+                assert.doesNotMatch(guidance, /when the user explicitly requests orchestrator-source changes/, relative);
+            }
+        } finally { fs.rmSync(projectRoot, { recursive: true, force: true }); }
+    });
+
+    // Every provider bridge variant and redirect entrypoint is installed guidance and must stay project-neutral.
+    for (const [sourceOfTruth, expectedSurface] of [
+        ['Claude', 'AGENTS.md'],
+        ['GitHubCopilot', '.github/agents/orchestrator.md'],
+        ['Windsurf', '.windsurf/agents/orchestrator.md'],
+        ['Junie', '.junie/agents/orchestrator.md'],
+        ['Antigravity', '.antigravity/agents/orchestrator.md']
+    ] as const) it(`installs guidance without Garda-internal content (${sourceOfTruth})`, () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const answersPath = writeInitAnswers(bundleRoot, { AssistantLanguage: 'English', AssistantBrevity: 'concise',
+                SourceOfTruth: sourceOfTruth, EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE', ActiveAgentFiles: 'CLAUDE.md, AGENTS.md' });
+            runInstall({ targetRoot: projectRoot, bundleRoot, runInit: true, sourceOfTruth,
+                assistantLanguage: 'English', assistantBrevity: 'concise', initAnswersPath: answersPath,
+                initRunner(options) { runInit({ ...options, bundleRoot, lifecycleLockAlreadyHeld: true }); } });
+            const installedGuidance: string[] = [];
+            const walk = (directory: string) => {
+                for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+                    const absolute = path.join(directory, entry.name);
+                    const relative = path.relative(projectRoot, absolute).replace(/\\/gu, '/');
+                    const insideBundle = relative === 'garda-agent-orchestrator' || relative.startsWith('garda-agent-orchestrator/');
+                    const bundleGuidance = relative === 'garda-agent-orchestrator' || relative === 'garda-agent-orchestrator/live'
+                        || relative.startsWith('garda-agent-orchestrator/live/');
+                    if (entry.isDirectory()) {
+                        if (relative !== '.git' && (!insideBundle || bundleGuidance)) walk(absolute);
+                    } else if (entry.name.endsWith('.md') && (!insideBundle || bundleGuidance)) installedGuidance.push(relative);
+                }
+            };
+            walk(projectRoot);
+            for (const surface of ['.agents/workflows/start-task.md', expectedSurface]) {
+                assert.ok(installedGuidance.includes(surface), `${surface} missing: ${installedGuidance.join(', ')}`);
+            }
+            // Placeholder IDs used by shipped examples; any other task ID is Garda's own history.
+            const illustrativeTaskIds = new Set(['T-001', 'T-003', 'T-022', 'T-042', 'T-100', 'T-105', 'T-200']);
+            const leaks: string[] = [];
+            for (const relative of installedGuidance) {
+                const guidance = fs.readFileSync(path.join(projectRoot, relative), 'utf8');
+                for (const marker of [/self-hosted/iu, /source[- ]checkout/iu, /bundle source itself/iu, /`node bin\/garda\.js/u, /\{\{GARDA_CLI\}\}/u]) {
+                    if (marker.test(guidance)) leaks.push(`${relative}: ${marker.source}`);
+                }
+                for (const taskId of guidance.match(/\bT-\d{3,4}\b/gu) || []) {
+                    if (!illustrativeTaskIds.has(taskId)) leaks.push(`${relative}: ${taskId}`);
+                }
+            }
+            assert.deepEqual([...new Set(leaks)], []);
+            assert.equal(fs.existsSync(path.join(bundleRoot, 'live', 'docs', 'tasks')), false);
+        } finally { fs.rmSync(projectRoot, { recursive: true, force: true }); }
+    });
+
+    it('names the source CLI only inside the Garda source checkout', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-cli-mode-'));
+        try {
+            fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }));
+            assert.equal(resolveInstallCliMode(root), 'deployed', 'a Garda-named package without sources is not a source checkout');
+            fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+            fs.writeFileSync(path.join(root, 'src', 'index.ts'), 'export {};\n');
+            // A fresh clone before the build has no bin/garda.js yet and is still the source checkout.
+            assert.equal(resolveInstallCliMode(root), 'source');
+            fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'my-app' }));
+            assert.equal(resolveInstallCliMode(root), 'deployed');
+            assert.match(buildSharedStartTaskWorkflowContent('AGENTS.md', 'source'), /`node bin\/garda\.js next-step/u);
+            assert.doesNotMatch(buildSharedStartTaskWorkflowContent('AGENTS.md'), /`node bin\/garda\.js|self-hosted|source checkout/iu);
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
 
     it('deploys TASK.md and creates entrypoint files', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
@@ -610,6 +730,9 @@ describe('runInstall — core deploy and invariants', () => {
             );
             assert.ok(hookContent.includes('commit-guard'));
             assert.ok(hookContent.includes('GARDA_ALLOW_COMMIT'));
+            if (process.platform !== 'win32') {
+                assert.equal(fs.statSync(path.join(projectRoot, '.git', 'hooks', 'pre-commit')).mode & 0o111, 0o111);
+            }
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -659,6 +782,65 @@ describe('runInstall — core deploy and invariants', () => {
             assert.ok(hookContent.includes('echo "user hook remains"'));
             assert.ok(!hookContent.includes(legacyBundleName));
             assert.ok(!hookContent.includes(`${legacyBundleName}/bin/garda.js`));
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('removes a pre-rename Octopus commit guard block that precedes the current Garda block', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const hookPath = path.join(projectRoot, '.git', 'hooks', 'pre-commit');
+            const octopusName = ['Octopus', 'agent', 'orchestrator'].join('-');
+            fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+            fs.writeFileSync(
+                hookPath,
+                [
+                    '#!/usr/bin/env bash',
+                    '',
+                    `# ${octopusName}:commit-guard-start`,
+                    'if [ "${OCTOPUS_ALLOW_COMMIT:-}" = "1" ]; then',
+                    '  exit 0',
+                    'fi',
+                    'if [ -n "${CODEX_THREAD_ID:-}" ]; then',
+                    `  echo "  node ${octopusName}/bin/octopus.js gate human-commit"`,
+                    '  exit 1',
+                    'fi',
+                    `# ${octopusName}:commit-guard-end`,
+                    '',
+                    buildCommitGuardManagedBlock(),
+                    '',
+                    'echo "user hook remains"'
+                ].join('\n'),
+                'utf8'
+            );
+            const answersPath = writeInitAnswers(bundleRoot, {
+                AssistantLanguage: 'English',
+                AssistantBrevity: 'concise',
+                SourceOfTruth: 'Claude',
+                EnforceNoAutoCommit: 'true',
+                ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true',
+                CollectedVia: 'CLI_NONINTERACTIVE'
+            });
+
+            const result = runInstall({
+                targetRoot: projectRoot,
+                bundleRoot,
+                runInit: false,
+                assistantLanguage: 'English',
+                assistantBrevity: 'concise',
+                sourceOfTruth: 'Claude',
+                initAnswersPath: answersPath
+            });
+
+            const hookContent = fs.readFileSync(hookPath, 'utf8');
+            const expectedGuard = buildCommitGuardManagedBlock();
+            assert.ok(result.preCommitHookUpdated);
+            assert.equal(hookContent.split(expectedGuard).length - 1, 1);
+            assert.ok(hookContent.includes('echo "user hook remains"'));
+            assert.ok(!hookContent.includes(octopusName));
+            assert.ok(!hookContent.includes('OCTOPUS_ALLOW_COMMIT'));
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

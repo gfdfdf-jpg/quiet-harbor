@@ -30,6 +30,26 @@ import {
     withLifecycleOperationLock
 } from '../../../src/lifecycle/common';
 
+it('rejects an update sentinel under a linked runtime directory', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-linked-sentinel-'));
+    try {
+        const bundleRoot = path.join(root, 'bundle');
+        const outside = path.join(root, 'outside');
+        fs.mkdirSync(bundleRoot);
+        fs.mkdirSync(outside);
+        fs.writeFileSync(path.join(outside, '.update-in-progress'), JSON.stringify({ phase: 'lifecycle' }));
+        try {
+            fs.symlinkSync(outside, path.join(bundleRoot, 'runtime'), 'junction');
+        } catch {
+            t.skip('Directory symlinks or junctions are unavailable');
+            return;
+        }
+        assert.throws(() => readUpdateSentinel(bundleRoot), /symlink|junction/);
+    } finally {
+        removePathRecursive(root);
+    }
+});
+
 
 function findRepoRoot() {
     let dir = __dirname;
@@ -312,7 +332,7 @@ describe('Update locked-file edge cases', () => {
 describe('Rollback locked-file edge cases', () => {
     const repoRoot = findRepoRoot();
 
-    it('rollback snapshot restore fails clearly when target is EBUSY-locked', async () => {
+    it('rejects altered rollback records before attempting snapshot restore', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
             // Do a successful update first to create a rollback snapshot
@@ -324,8 +344,7 @@ describe('Rollback locked-file edge cases', () => {
                 skipManifestValidation: true
             });
 
-            // Sabotage restoreRollbackSnapshot by making the snapshot records
-            // point at a file that will cause rollback to fail
+            // Altering serialized records must fail integrity preflight.
             const snapshotDir = path.join(bundleRoot, 'runtime', 'update-rollbacks');
             assert.ok(fs.existsSync(snapshotDir), 'Snapshot directory must exist');
 
@@ -342,15 +361,26 @@ describe('Rollback locked-file edge cases', () => {
                 ...records,
                 { relativePath: 'PHANTOM_LOCKED_FILE.md', existed: true, pathType: 'file' }
             ];
-            writeRollbackRecords(latestSnapshot, corruptedRecords);
+            fs.writeFileSync(
+                path.join(latestSnapshot, 'rollback-records.json'),
+                JSON.stringify(corruptedRecords, null, 2),
+                'utf8'
+            );
+
+            const targetVersionPath = path.join(bundleRoot, 'VERSION');
+            const targetVersion = '99.99.99\n';
+            fs.writeFileSync(targetVersionPath, targetVersion, 'utf8');
 
             await assert.rejects(
                 runRollback({
                     targetRoot: projectRoot,
                     bundleRoot
                 }),
-                /Rollback snapshot entry missing|PHANTOM_LOCKED_FILE/
+                /Rollback snapshot integrity mismatch/
             );
+            assert.equal(fs.readFileSync(targetVersionPath, 'utf8'), targetVersion);
+            assert.deepEqual(fs.readdirSync(snapshotDir).sort(), snapshots,
+                'Integrity preflight must not create a safety snapshot');
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -432,15 +462,15 @@ describe('Update sentinel interruption detection', () => {
         }
     });
 
-    it('readUpdateSentinel returns null for corrupt sentinel JSON', () => {
+    it('readUpdateSentinel rejects unknown corrupt sentinel JSON', () => {
         const { bundleRoot, projectRoot } = setupUpdateWorkspace(repoRoot);
         try {
             const sentinelPath = getUpdateSentinelPath(bundleRoot);
             fs.mkdirSync(path.dirname(sentinelPath), { recursive: true });
             fs.writeFileSync(sentinelPath, '{corrupt json!!!', 'utf8');
 
-            const result = readUpdateSentinel(bundleRoot);
-            assert.equal(result, null, 'Corrupt sentinel should return null');
+            assert.throws(() => readUpdateSentinel(bundleRoot), /lifecycle.*state.*unknown|unknown.*sentinel/i);
+            assert.equal(fs.readFileSync(sentinelPath, 'utf8'), '{corrupt json!!!');
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -601,7 +631,7 @@ describe('Partial rollback snapshot edge cases', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-partial-snap-'));
         try {
             const rootPath = path.join(tmpDir, 'project');
-            const snapshotRoot = path.join(tmpDir, 'snapshot');
+            const snapshotRoot = path.join(rootPath, 'snapshot');
             fs.mkdirSync(rootPath, { recursive: true });
             fs.mkdirSync(snapshotRoot, { recursive: true });
 
@@ -621,7 +651,7 @@ describe('Partial rollback snapshot edge cases', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-partial-snap-'));
         try {
             const rootPath = path.join(tmpDir, 'project');
-            const snapshotRoot = path.join(tmpDir, 'snapshot');
+            const snapshotRoot = path.join(rootPath, 'snapshot');
 
             // Create a nested directory tree
             const subDir = path.join(rootPath, 'config', 'nested');
@@ -653,6 +683,8 @@ describe('Partial rollback snapshot edge cases', () => {
                 { relativePath: 'missing-c.txt', existed: false, pathType: 'missing' }
             ];
 
+            fs.writeFileSync(path.join(tmpDir, 'file-a.txt'), 'data');
+            fs.mkdirSync(path.join(tmpDir, 'dir-b'));
             writeRollbackRecords(tmpDir, records);
             const read = readRollbackRecords(tmpDir);
 

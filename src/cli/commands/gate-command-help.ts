@@ -7,6 +7,7 @@ import {
     resolveBundleNameForTarget
 } from '../../core/constants';
 import { isOrchestratorSourceCheckout } from '../../gates/shared/helpers';
+import { REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE } from '../../gates/review-remediation/review-remediation-impact-template';
 import { bold, cyan, dim, green, styleHelpCommandLine } from './cli-format-output';
 
 interface GateHelpEntry {
@@ -162,8 +163,8 @@ function buildPreflightGateHelpEntries(
         },
         'enter-task-mode': {
             ...createSingleUsageEntry(
-                'Enter explicit task mode before any implementation, with runtime identity pinned through explicit provider selection; omit --requested-depth to use the selected task profile depth, or pass it as an explicit operator override.',
-                `${cliPrefix} gate enter-task-mode --task-id "${TASK_ID_PLACEHOLDER}" --entry-mode "EXPLICIT_TASK_EXECUTION" [--requested-depth "<1|2|3>"] --task-summary "<task summary>" --provider "<provider>" [--routed-to "<provider-bridge-or-entrypoint>"] [--start-banner "<repo-owned-marker>"] [--orchestrator-work [--workflow-config-work] [--upgrade-existing-task-mode] --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"] --repo-root "."`,
+                'Enter explicit task mode before any implementation, with runtime identity pinned through explicit provider selection; omit --requested-depth to use the selected task profile depth, or pass it as an explicit operator override. If unfinished tasks own this worktree, ask the operator before using repeated --allow-active-task <id> with --operator-confirmed yes, --operator-confirmed-at-utc, and an explicit --planned-changed-file scope. The approval is task-specific and reused by later gates. The review policy frozen at first entry stays for the task; after the operator approves a changed review policy, re-enter with --adopt-changed-review-policy "<policy digest the navigator showed>" and the same fresh operator confirmation.',
+                `${cliPrefix} gate enter-task-mode --task-id "${TASK_ID_PLACEHOLDER}" --entry-mode "EXPLICIT_TASK_EXECUTION" [--requested-depth "<1|2|3>"] --task-summary "<task summary>" --provider "<provider>" [--routed-to "<provider-bridge-or-entrypoint>"] [--start-banner "<repo-owned-marker>"] [--orchestrator-work] [--workflow-config-work] [--upgrade-existing-task-mode] [--adopt-changed-review-policy "<policy-digest>"] [--allow-active-task "<unfinished-task-id>" ...] [--planned-changed-file "<task-owned-file>" ...] [--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"] --repo-root "."`,
                 true
             )
         },
@@ -224,6 +225,12 @@ function buildPreflightGateHelpEntries(
                 true
             )
         },
+        'parent-audit': {
+            ...createGateHelpEntry('Inspect or advance explicit parent completion, one aggregate review and its grouped correction.', [
+                `${cliPrefix} gate parent-audit --task-id "${TASK_ID_PLACEHOLDER}" --phase "register|validate|prepare|started|failed|complete|inspect" --repo-root "."`,
+                `${cliPrefix} gate parent-audit --task-id "${TASK_ID_PLACEHOLDER}" --phase register --audit-enabled "true|false" --compatibility-reason "<retained parent intent>" --repo-root "."`
+            ], true)
+        },
         'list-split-required-wip': {
             ...createSingleUsageEntry(
                 'List task-owned WIP manifests captured when a parent was moved to SPLIT_REQUIRED.',
@@ -283,10 +290,13 @@ function buildPreflightGateHelpEntries(
         },
         'run-intermediate-command': {
             ...createGateHelpEntry(
-                'Run an opt-in auditable intermediate validation command with full raw output artifact and compact visible output. --expect-failure is restricted to an exact TASK.md Notes marker "Test-first: expected-red", a current test-only preflight, and a focused changed test; a real nonzero test exit is recorded as successful expected-red evidence, while timeout, cancellation, or an unexpected pass fails closed.',
+                'Run an opt-in auditable intermediate validation command with full raw output artifact and compact visible output. --timeout-ms overrides the default 120000 ms command timeout for slow runs such as cold container pulls.--expect-failure requires explicit operator approval before adding the exact TASK.md Notes marker "Test-first: expected-red", a current test-only preflight, and a focused changed test; changing that test invalidates its RED. Record fresh RED for current test bytes if still reproducible, or with operator approval remove the marker and continue ordinary tests, compile, full suite and every required review without task-reset. A real nonzero test exit is recorded as successful expected-red evidence, while timeout, cancellation, or an unexpected pass fails closed.',
                 [
-                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --command-source "<node-test|targeted-test|typecheck|validation>" --command "<validation command>" --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --coverage-contract-sha256 "<coverage contract sha256>" --repo-root "."`,
-                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --command-source "<node-test|targeted-test>" --command "<focused changed test command>" --expect-failure --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --repo-root "."`
+                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --command-source targeted-test --command "<validation command producing reports/result.xml>" --report-file '{"path":"reports/result.xml","max_bytes":1048576}' --repo-root "."`,
+                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --command-source "<targeted-test|typecheck|validation|node-test>" --command "<validation command>" [--selected-case '{"source":"<test file>","case_id":"<case>","selector":"<selector>"}'] --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --coverage-contract-sha256 "<coverage contract sha256>" --repo-root "."`,
+                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --recipe-id "<admitted-recipe-id>" --repo-root "."`,
+                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --command-source validation --command "<slow validation command>" --timeout-ms 900000 --repo-root "."`,
+                    `${cliPrefix} gate run-intermediate-command --task-id "${TASK_ID_PLACEHOLDER}" --command-source "<targeted-test|node-test>" --command "<focused changed test command>" --expect-failure --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --repo-root "."`
                 ],
                 true
             )
@@ -299,15 +309,15 @@ function buildPreflightGateHelpEntries(
         },
         'restart-coherent-cycle': {
             ...createSingleUsageEntry(
-                'Refresh preflight and downstream compile evidence for the current task after scope drift. This reruns the configured compile gate and can take the full project compile duration.',
-                `${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" --task-intent "<task summary>" --changed-file "src/<file>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --repo-root "."`,
+                'Refresh preflight and downstream compile evidence for the current task after scope drift. This reruns the configured compile gate and can take the full project compile duration. Confirmation flags are required when re-entering protected task mode requires fresh operator approval; an ordinary unprotected restart does not require them. After files changed past REVIEW_GATE_PASSED the restart starts a new review cycle and requires the user\'s approval (--review-restart-approved yes with the approval time); revert the change instead unless the user approves. Follow next-step for the applicable command.',
+                `${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" --task-intent "<task summary>" --changed-file "src/<file>" [--allow-plan-drift --allow-plan-drift-reason "<approved reason>"] [--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"] [--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp of the user approval>"] --repo-root "."`,
                 true
             )
         },
         'restart-review-cycle': {
             ...createSingleUsageEntry(
                 'Refresh failed-review remediation evidence after a small blocker fix, requiring main-agent impact analysis and preserving review reuse boundaries.',
-                `${cliPrefix} gate restart-review-cycle --task-id "${TASK_ID_PLACEHOLDER}" --task-intent "<task summary>" --changed-file "src/<file>" --impact-analysis "<replace with main-agent remediation impact analysis>" --repo-root "."`,
+                `${cliPrefix} gate restart-review-cycle --task-id "${TASK_ID_PLACEHOLDER}" --task-intent "<task summary>" --changed-file "src/<file>" --impact-analysis "${REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE}" [--allow-plan-drift --allow-plan-drift-reason "<approved reason>"] [--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp of the user approval>"] --repo-root "."`,
                 true
             )
         },
@@ -369,8 +379,29 @@ function buildReviewGateHelpEntries(
         },
         'record-review-result': {
             ...createSingleUsageEntry(
-                'Materialize exact delegated reviewer output from stdin into canonical raw-output artifacts, receipts, and routing telemetry; close or release the delegated reviewer after the receipt persists.',
+                'Materialize delegated reviewer output and receipts; close or release the delegated reviewer after the receipt persists. With --check-only, validate the draft against the current launch and findings contract without recording evidence or changing state.',
                 `${cliPrefix} gate record-review-result --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --review-output-stdin --reviewer-execution-mode "delegated_subagent" --reviewer-identity "<agent:...>" --repo-root "."`,
+                true
+            )
+        },
+        'record-review-output-correction-transport': {
+            ...createSingleUsageEntry(
+                'Record the actual provider session availability before selecting a review-output correction route.',
+                `${cliPrefix} gate record-review-output-correction-transport --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --correction-artifact-path "<correction-artifact-path>" --session-availability "<session-availability>" --reviewer-identity "<agent:...>" --provider-invocation-id "<provider-owned invocation id>" --attestation-source "<provider-owned attestation>" --repo-root "."`,
+                true
+            )
+        },
+        'record-review-output-correction-response': {
+            ...createSingleUsageEntry(
+                'Bind the exact correction response to the originating reviewer session and output file.',
+                `${cliPrefix} gate record-review-output-correction-response --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --correction-artifact-path "<correction-artifact-path>" --review-output-path "<raw-response-path>" --reviewer-identity "<agent:...>" --provider-invocation-id "<provider-owned invocation id>" --attestation-source "<provider-owned attestation>" --repo-root "."`,
+                true
+            )
+        },
+        'record-review-output-correction-invocation': {
+            ...createSingleUsageEntry(
+                'Record actual correction-producer invocation evidence for the selected transport.',
+                `${cliPrefix} gate record-review-output-correction-invocation --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --correction-artifact-path "<correction-artifact-path>" --correction-producer-identity "<agent:...>" --launch-input-sha256 "<launch-input-sha256>" --fork-context false --provider-invocation-id "<provider-owned invocation id>" --attestation-source "<provider-owned attestation>" --repo-root "."`,
                 true
             )
         },
@@ -425,10 +456,11 @@ function buildReviewGateHelpEntries(
         },
         'materialize-review-follow-up-tasks': {
             ...createGateHelpEntry(
-                'Materialize idempotent F-suffixed backlog tasks from accepted review_findings_disposition and validation artifacts, carrying severity, evidence, remediation, receipt hashes, validation hashes, and a stable fingerprint.',
+                'Materialize idempotent F-suffixed backlog tasks from accepted review findings. Use review-type recorded-out-of-scope for separate grouped test-run obligations, regardless of review lanes or review follow-up policy.',
                 [
                     `${cliPrefix} gate materialize-review-follow-up-tasks --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --disposition-artifact-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-findings-disposition.json`)}" --repo-root "."`,
-                    `${cliPrefix} gate materialize-review-follow-up-tasks --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --disposition-artifact-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-findings-disposition.json`)}" --receipt-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-receipt.json`)}" --artifact-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-findings-follow-ups.json`)}" --repo-root "."`
+                    `${cliPrefix} gate materialize-review-follow-up-tasks --task-id "${TASK_ID_PLACEHOLDER}" --review-type "<review-type>" --disposition-artifact-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-findings-disposition.json`)}" --receipt-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-receipt.json`)}" --artifact-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-<review-type>-findings-follow-ups.json`)}" --repo-root "."`,
+                    `${cliPrefix} gate materialize-review-follow-up-tasks --task-id "${TASK_ID_PLACEHOLDER}" --review-type recorded-out-of-scope --repo-root "."`
                 ],
                 true
             )
@@ -450,7 +482,7 @@ function buildLifecycleGateHelpEntries(
         },
         'full-suite-validation': {
             ...createSingleUsageEntry(
-                'Run repository-wide test suite as part of mandatory closeout (when enabled). Configuration: edit garda-agent-orchestrator/live/config/workflow-config.json to set full_suite_validation.enabled=true. Integrated into completion-gate when enabled.',
+                'Run repository-wide test suite as part of mandatory closeout (when enabled). Enable it through workflow set --full-suite-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" after operator approval. Follow next-step for the configured full-suite placement; do not edit workflow-config.json directly.',
                 `${cliPrefix} gate full-suite-validation --task-id "${TASK_ID_PLACEHOLDER}" --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --repo-root "."`,
                 true
             )
@@ -467,7 +499,7 @@ function buildLifecycleGateHelpEntries(
         },
         'materialize-full-suite-repair-task': {
             ...createSingleUsageEntry(
-                'Validate an audited two-or-more-child repair handoff for an exhausted full-suite timeout blocker, suspend task-owned parent WIP, and latch the parent as split-required.',
+                'Validate an audited repair handoff with one or more meaningful linked children for an exhausted full-suite timeout blocker or an AUDIT_AND_BLOCK out-of-scope failure. Declare one repair task with independent Repair scope paths (more only for independent repairs), without asking the operator, then run the printed command to suspend parent WIP and latch the repair handoff.',
                 `${cliPrefix} gate materialize-full-suite-repair-task --task-id "${TASK_ID_PLACEHOLDER}" --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --full-suite-artifact-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-full-suite-validation.json`)}" --repo-root "."`,
                 true
             )
@@ -520,8 +552,8 @@ function buildLifecycleGateHelpEntries(
         },
         'human-commit': {
             ...createSingleUsageEntry(
-                'Run a commit through the guarded helper path only after explicit operator yes/no confirmation.',
-                `${cliPrefix} gate human-commit --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --message "<commit message>" --repo-root "."`,
+                'Commit completed and audited task scope. Authenticated ON needs no confirmation; OFF or missing authority requires --operator-confirmed yes and --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" from a fresh operator yes. Both modes retain task, staged-scope and post-commit audit checks.',
+                `${cliPrefix} gate human-commit --task-id "<task-id>" --message "<commit message>" --repo-root "."`,
                 false
             )
         },

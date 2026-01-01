@@ -1,4 +1,5 @@
 import { buildReviewExecutionPolicySummaryLine } from '../../core/review-execution-policy';
+import { declaredFileRole, isTestScopePath } from '../../core/file-role-bindings';
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
 import {
     buildGeneratedRuntimeArtifactHygieneWarnings,
@@ -74,6 +75,7 @@ export interface ClassifyChangeMetrics {
     classification_config_path: string;
     changed_files_count: number;
     ignored_generated_runtime_files_count: number;
+    ignored_build_output_files_count?: number;
     changed_lines_total: number;
     additions_total: number;
     deletions_total: number;
@@ -148,6 +150,7 @@ export interface ClassifyChangeTriggers {
     ui_i18n_review_trigger_files: string[];
     ui_i18n_review_trigger_suppressed_files: string[];
     ignored_generated_runtime_files: string[];
+    ignored_build_output_files?: string[];
     protected_control_plane_snapshot_sha256?: string;
     protected_control_plane_manifest_status?: string;
     protected_control_plane_manifest_path?: string | null;
@@ -254,13 +257,18 @@ export function classifyChange(options: ClassifyChangeOptions): ClassifyChangeRe
         caseInsensitive: true
     });
 
-    const uiI18nCompanionScope = analyzeUiI18nCompanionScope({
+    const detectedUiI18nScope = analyzeUiI18nCompanionScope({
         normalizedFiles,
         classificationConfig,
         changedFileStats: options.changedFileStats,
         maxDriverFiles: fastPathMaxFiles,
         maxDriverChangedLines: fastPathMaxChangedLines
     });
+    const uiI18nCompanionScope = normalizedFiles.some(file => options.declaredTestPaths?.includes(file)
+        || declaredFileRole(file, classificationConfig.file_roles))
+        ? { ...detectedUiI18nScope, eligible: false, reviewTriggerSuppressionEligible: false,
+            reason: 'explicit_test_scope' }
+        : detectedUiI18nScope;
     const reviewTriggerFiles = uiI18nCompanionScope.reviewTriggerSuppressionEligible
         ? uiI18nCompanionScope.reviewTriggerFiles
         : normalizedFiles;
@@ -289,7 +297,9 @@ export function classifyChange(options: ClassifyChangeOptions): ClassifyChangeRe
         ? uiI18nCompanionScope.effectiveChangedLinesTotal
         : changedLinesTotal;
 
-    const rawScopeClassification = classifyScopeCategory(normalizedFiles, codeLike, runtimeRoots, {
+    const scopeCategoryOptions = {
+        fileRoles: classificationConfig.file_roles,
+        declaredTestPaths: options.declaredTestPaths,
         ordinaryDocPaths: classificationConfig.ordinary_doc_paths,
         protectedControlPlaneRoots: classificationConfig.protected_control_plane_roots,
         testTriggerRegexes: classificationConfig.test_trigger_regexes,
@@ -298,7 +308,16 @@ export function classifyChange(options: ClassifyChangeOptions): ClassifyChangeRe
         securityTriggerRegexes: classificationConfig.security_trigger_regexes,
         apiTriggerRegexes: classificationConfig.api_trigger_regexes,
         dependencyTriggerRegexes: classificationConfig.dependency_trigger_regexes
-    });
+    };
+    const rawScopeClassification = classifyScopeCategory(normalizedFiles, codeLike, runtimeRoots, scopeCategoryOptions);
+    const testTriggered = pathTriggers.testTriggered || reviewTriggerFiles.some((file) => (
+        (options.declaredTestPaths?.includes(file)
+            || isTestScopePath(file, [], classificationConfig.file_roles))
+        && classifyScopeCategory([file], codeLike, runtimeRoots, scopeCategoryOptions).category === 'test-only'
+    ));
+    const reviewableCodeChanged = reviewTriggerFiles.some((file) => (
+        classifyScopeCategory([file], codeLike, runtimeRoots, scopeCategoryOptions).category === 'code'
+    ));
     const scopeClassification = uiI18nCompanionScope.eligible
         ? {
             category: 'code' as ScopeCategory,
@@ -309,7 +328,7 @@ export function classifyChange(options: ClassifyChangeOptions): ClassifyChangeRe
         }
         : rawScopeClassification;
     const testOnlyDomainReviewSuppressed = scopeClassification.category === 'test-only';
-    const runtimeIntentReviewEligible = pathTriggers.runtimeCodeChanged && !testOnlyDomainReviewSuppressed;
+    const runtimeIntentReviewEligible = (pathTriggers.runtimeCodeChanged || reviewableCodeChanged) && !testOnlyDomainReviewSuppressed;
 
     const securityIntentClassification = runtimeIntentReviewEligible
         ? classifySecurityReviewIntent(taskIntent)
@@ -366,13 +385,13 @@ export function classifyChange(options: ClassifyChangeOptions): ClassifyChangeRe
     }
 
     const requiredReviews = buildRequiredReviews({
-        runtimeCodeChanged: pathTriggers.runtimeCodeChanged,
+        runtimeCodeChanged: pathTriggers.runtimeCodeChanged || reviewableCodeChanged,
         mode,
         dbTriggered: pathTriggers.dbTriggered,
         securityTriggered,
         refactorTriggered,
         apiTriggered,
-        testTriggered: pathTriggers.testTriggered,
+        testTriggered,
         performanceTriggered,
         infraTriggered: pathTriggers.infraTriggered,
         dependencyTriggered: pathTriggers.dependencyTriggered,
@@ -430,7 +449,7 @@ export function classifyChange(options: ClassifyChangeOptions): ClassifyChangeRe
             api_intent: apiIntentTriggered,
             api_path_changed_files: pathTriggers.apiTriggeredFiles,
             api_test_only_suppressed_files: testOnlyDomainReviewSuppressed ? pathTriggers.apiTriggeredFiles : [],
-            test: pathTriggers.testTriggered,
+            test: testTriggered,
             performance: performanceTriggered,
             performance_intent: performanceIntentTriggered,
             infra: pathTriggers.infraTriggered,

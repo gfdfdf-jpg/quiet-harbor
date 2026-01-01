@@ -4,15 +4,36 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { runInstall } from '../../../src/materialization/install';
-import { ANTIGRAVITY_INDEPENDENT_REVIEW_UNAVAILABLE_STOP_INSTRUCTION } from '../../../src/materialization/content-builders';
+import {
+    ANTIGRAVITY_INDEPENDENT_REVIEW_UNAVAILABLE_STOP_INSTRUCTION,
+    buildProviderOrchestratorAgentContent
+} from '../../../src/materialization/content-builders';
 import {
     findRepoRoot,
     setupTestWorkspace,
     writeInitAnswers
 } from './install-workspace-builder';
 
+function assertPhaseResumeContract(content: string): void {
+    assert.match(content, /context_selection\.controller_read_set/);
+    assert.match(content, /context_selection\.navigator_command/);
+    assert.match(content, /before_code_edit_read_set/);
+    assert.match(content, /unknown or stale.*implementation context/);
+    assert.match(content, /missing section.*full source/);
+    assert.match(content, /RULE_PACK_LOADED.*session knowledge/);
+    assert.match(content, /reviewer repository-rule read sets remain empty/);
+    assert.match(content, /exact prepared launch input/);
+    assert.match(content, /canonical audit and verbatim final-report order/);
+}
+
 describe('runInstall — provider bridges and start-task router', () => {
     const repoRoot = findRepoRoot();
+
+    it('keeps the resume contract in the Windsurf and Junie generated profiles', () => {
+        for (const [label, bridge] of [['Windsurf', '.windsurf/agents/orchestrator.md'], ['Junie', '.junie/agents/orchestrator.md']]) {
+            assertPhaseResumeContract(buildProviderOrchestratorAgentContent(label, 'AGENTS.md', bridge));
+        }
+    });
 
     it('creates provider bridges when GitHubCopilot is active', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
@@ -41,6 +62,7 @@ describe('runInstall — provider bridges and start-task router', () => {
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'code-review.md')));
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'reviewer.md')));
             const orchestratorBridge = fs.readFileSync(path.join(projectRoot, '.github', 'agents', 'orchestrator.md'), 'utf8');
+            assertPhaseResumeContract(orchestratorBridge);
             const apiBridge = fs.readFileSync(path.join(projectRoot, '.github', 'agents', 'api-review.md'), 'utf8');
             const infraBridge = fs.readFileSync(path.join(projectRoot, '.github', 'agents', 'infra-review.md'), 'utf8');
             assert.ok(orchestratorBridge.includes('dependent downstream reviewer'));
@@ -130,6 +152,7 @@ describe('runInstall — provider bridges and start-task router', () => {
             assert.ok(fs.existsSync(bridgePath));
             assert.ok(fs.existsSync(workflowPath));
             const bridge = fs.readFileSync(bridgePath, 'utf8');
+            assertPhaseResumeContract(bridge);
             const workflow = fs.readFileSync(workflowPath, 'utf8');
             assert.ok(bridge.includes('.agents/workflows/start-task.md'));
             assert.ok(bridge.includes(ANTIGRAVITY_INDEPENDENT_REVIEW_UNAVAILABLE_STOP_INSTRUCTION));
@@ -139,11 +162,11 @@ describe('runInstall — provider bridges and start-task router', () => {
             assert.ok(bridge.includes('upstream accepted findings receipt reports findings-satisfied'));
             assert.ok(bridge.includes('Parallel reviewer fan-out is allowed only between independent review types'));
             assert.ok(bridge.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-            assert.ok(bridge.includes('build:node-foundation'));
+            assert.ok(bridge.includes('a generator, build or compile step followed by a command that consumes its output'));
             assert.ok(workflow.includes('gate enter-task-mode'));
             assert.ok(workflow.includes('gate completion-gate'));
             assert.ok(workflow.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-            assert.ok(workflow.includes('build:node-foundation'));
+            assert.ok(workflow.includes('a generator, build or compile step followed by a command that consumes its output'));
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -232,7 +255,7 @@ describe('runInstall — provider bridges and start-task router', () => {
                     'Do not treat downstream reviewers as speculative sidecars.'
                 )
                 .replace(
-                    'Do not fan out known producer-consumer validation commands as raw shell sidecars around the gate flow. Flows such as `npm run build:node-foundation` -> direct `node --test .node-build/...` must use the guarded workflow path or run strictly sequentially, never in parallel.',
+                    'Do not fan out known producer-consumer validation commands as raw shell sidecars around the gate flow. Flows such as a generator, build or compile step followed by a command that consumes its output (for example tests over generated or compiled artifacts) must use the guarded workflow path or run strictly sequentially, never in parallel.',
                     'Treat generated-artifact validation as best-effort shell fan-out and let local runners coordinate freshness opportunistically.'
                 );
             const staleWorkflow = fs.readFileSync(workflowPath, 'utf8')
@@ -245,7 +268,7 @@ describe('runInstall — provider bridges and start-task router', () => {
                     '- Do not parallelize dependent reviews.'
                 )
                 .replace(
-                    '- Do not fan out known producer-consumer validation commands as raw shell sidecars. Flows such as `npm run build:node-foundation` -> direct `node --test .node-build/...` must use the guarded workflow path or run strictly sequentially, never in parallel.',
+                    '- Do not fan out known producer-consumer validation commands as raw shell sidecars. Flows such as a generator, build or compile step followed by a command that consumes its output (for example tests over generated or compiled artifacts) must use the guarded workflow path or run strictly sequentially, never in parallel.',
                     '- Treat generated-artifact validation fan-out as acceptable when it is only local shell coordination.'
                 );
             assert.notEqual(staleBridge, fs.readFileSync(bridgePath, 'utf8'));
@@ -279,14 +302,14 @@ describe('runInstall — provider bridges and start-task router', () => {
             assert.ok(refreshedBridge.includes('ReviewLaunchableBatch'));
             assert.ok(refreshedBridge.includes('BlockedReviewLanes'));
             assert.ok(refreshedBridge.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-            assert.ok(refreshedBridge.includes('build:node-foundation'));
+            assert.ok(refreshedBridge.includes('a generator, build or compile step followed by a command that consumes its output'));
             assert.ok(refreshedWorkflow.includes('Do not spawn or pre-launch a dependent downstream reviewer'));
             assert.ok(refreshedWorkflow.includes('Parallel reviewer fan-out is allowed only between independent review types'));
             assert.ok(refreshedWorkflow.includes('ReviewLaunchableBatch'));
             assert.ok(refreshedWorkflow.includes('BlockedReviewLanes'));
             assert.ok(refreshedWorkflow.includes('failed current reviews take remediation priority'));
             assert.ok(refreshedWorkflow.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
-            assert.ok(refreshedWorkflow.includes('build:node-foundation'));
+            assert.ok(refreshedWorkflow.includes('a generator, build or compile step followed by a command that consumes its output'));
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

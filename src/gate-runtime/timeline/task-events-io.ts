@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { revokeProtectedTaskContinuationForEvent } from '../../core/auth/protected-task-continuation';
 
 import {
     appendAggregateEventAsync,
@@ -36,6 +37,7 @@ import {
     getBlockingTaskEventAppendWarnings,
     markTaskEventCommitted,
     markTaskEventSkippedDuplicate,
+    recordBlockingAppendError,
     recordDerivedAppendWarning,
     taskEventAppendHasBlockingFailure
 } from './task-events-io-result';
@@ -114,7 +116,24 @@ function shouldEmitOnce(value: unknown): boolean {
     return value === true || String(value || '').trim().toLowerCase() === 'true';
 }
 
-function handleAppendFailure(result: AppendTaskEventResult, warning: string, passThru: boolean): AppendTaskEventResult | null {
+function continuationAppendValidator(
+    repoRoot: string, paths: TaskEventPaths, event: TaskEvent, validate?: () => void
+): () => void {
+    return () => {
+        const result: unknown = validate?.();
+        if (result != null && (typeof result === 'object' || typeof result === 'function')
+            && typeof (result as { then?: unknown }).then === 'function') {
+            void Promise.resolve(result).catch(() => undefined);
+            throw new Error('Canonical append validator must complete synchronously; promise-returning validators are unsupported.');
+        }
+        revokeProtectedTaskContinuationForEvent(repoRoot, paths.eventsRoot, event.task_id, event.event_type, event.details);
+    };
+}
+
+function handleAppendFailure(
+    result: AppendTaskEventResult, warning: string, error: unknown, passThru: boolean
+): AppendTaskEventResult | null {
+    recordBlockingAppendError(result, error);
     result.warnings.push(warning);
     process.stderr.write(`WARNING: ${warning}\n`);
     return passThru ? result : null;
@@ -141,7 +160,7 @@ function handleTaskEventWriteFailure(
 ): AppendTaskEventResult | null {
     if (!taskEventPersisted) {
         abortUncommittedTaskEventMutation(mutationTicket);
-        return handleAppendFailure(result, buildAppendWarning('task-event append failed', error), passThru);
+        return handleAppendFailure(result, buildAppendWarning('task-event append failed', error), error, passThru);
     }
 
     markTaskEventCommitted(result, event);
@@ -156,6 +175,7 @@ function handleTaskEventWriteFailure(
             return handleAppendFailure(
                 result,
                 buildAppendWarning('task-event generation commit failed after canonical append', settlementError),
+                settlementError,
                 passThru
             );
         }
@@ -200,7 +220,7 @@ export function appendTaskEvent(
         const taskLockResult = withFilesystemLock(paths.taskLockPath, lockOptions, function (): void {
             line = appendTaskEventLineSync(paths.taskFilePath, safeTaskId, event, emitOnce, () => {
                 taskEventPersisted = true;
-            });
+            }, options.expectedPreviousState, continuationAppendValidator(repoRoot, paths, event, options.validateBeforeCanonicalAppend));
             if (line == null) {
                 if (mutationTicket) {
                     abortRuntimeMutationGeneration(mutationTicket);
@@ -230,6 +250,7 @@ export function appendTaskEvent(
     if (lowNoiseRuntimeWrites) {
         applyAggregateLockTelemetry(result, 'skipped_low_noise');
     } else {
+        // Global lock order: finish the task-lock section before acquiring the aggregate lock.
         try {
             const retentionResult = appendAggregateEventSync(
                 paths.allTasksPath,
@@ -294,9 +315,18 @@ export async function appendTaskEventAsync(
 
         const taskLockResult = await withFilesystemLockAsync(paths.taskLockPath, lockOptions, async function (): Promise<void> {
             const preWriteDelayMs = toPositiveInteger(options.preWriteDelayMs, 0);
-            line = await appendTaskEventLineAsync(paths.taskFilePath, safeTaskId, event, preWriteDelayMs, emitOnce, () => {
-                taskEventPersisted = true;
-            });
+            line = await appendTaskEventLineAsync(
+                paths.taskFilePath,
+                safeTaskId,
+                event,
+                preWriteDelayMs,
+                emitOnce,
+                () => {
+                    taskEventPersisted = true;
+                },
+                options.expectedPreviousState,
+                continuationAppendValidator(repoRoot, paths, event, options.validateBeforeCanonicalAppend)
+            );
             if (line == null) {
                 if (mutationTicket) {
                     abortRuntimeMutationGeneration(mutationTicket);
@@ -326,6 +356,7 @@ export async function appendTaskEventAsync(
     if (lowNoiseRuntimeWrites) {
         applyAggregateLockTelemetry(result, 'skipped_low_noise');
     } else {
+        // Global lock order: finish the task-lock section before acquiring the aggregate lock.
         try {
             const retentionResult = await appendAggregateEventAsync(
                 paths.allTasksPath,

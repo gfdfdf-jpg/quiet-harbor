@@ -14,6 +14,8 @@ import {
     sha256Hex
 } from '../core/project-memory';
 
+import { GARDA_OWNED_RULE_FILES, MIXED_RULE_FILES } from './rule-refresh';
+
 export { OPTIONAL_RULE_SUPPORT_FILES } from './rule-support-files';
 
 interface SelectRuleSourceOptions {
@@ -227,11 +229,17 @@ function resolveExistingRuleSourceCandidates(ruleFile: string, options: SelectRu
     const isContextRule = CONTEXT_RULE_FILES.includes(ruleFile);
     const candidates: RuleSourceSelection[] = [];
 
-    if (ruleFile === '00-core.md') {
+    if (GARDA_OWNED_RULE_FILES.includes(ruleFile)) {
         candidates.push(
             { path: templateCandidate, origin: 'template' },
             { path: liveCandidate, origin: 'live-existing' },
             { path: legacyCandidate, origin: 'legacy-docs' }
+        );
+    } else if (MIXED_RULE_FILES.includes(ruleFile)) {
+        candidates.push(
+            { path: liveCandidate, origin: 'live-existing' },
+            { path: legacyCandidate, origin: 'legacy-docs' },
+            { path: templateCandidate, origin: 'template' }
         );
     } else if (isContextRule) {
         candidates.push(
@@ -267,8 +275,9 @@ function resolveRuleSourceCandidates(ruleFile: string, options: SelectRuleSource
 
 /**
  * Selects the best source for a rule file following priority rules:
- * - 00-core.md: template > live > legacy
- * - Context rules (10-60): legacy > live > template
+ * - Garda-owned rules: template > live > legacy
+ * - Project rules (10/20/30): legacy > live > template
+ * - Mixed rules (40/50/60): live > legacy > template
  * - Other rules: live > template > legacy
  */
 export function selectRuleSource(ruleFile: string, options: SelectRuleSourceOptions): RuleSourceSelection | null {
@@ -297,14 +306,19 @@ export function applyContextDefaults(content: string, ruleFile: string, discover
         return content;
     }
 
-    let updated = content.trimEnd();
-    const overlayPattern = /^## Project Discovery Snapshot[\s\S]*?(?=^## |\z)/m;
-    if (overlayPattern.test(updated)) {
-        updated = updated.replace(overlayPattern, discoveryOverlay);
-        return updated + '\r\n';
+    // A snapshot is its heading plus `- key: value` bullets. Earlier releases could leave several
+    // (including Garda's own repository snapshot) before later subsections, so remove every
+    // snapshot body exactly and keep one current overlay where the first one was.
+    const snapshotPattern = /^## Project Discovery Snapshot[ \t]*(?:\r?\n|$)(?:[ \t]*-[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*/gm;
+    const trimmed = content.trimEnd();
+    const firstSnapshot = trimmed.search(snapshotPattern);
+    if (firstSnapshot === -1) {
+        return trimmed + '\r\n\r\n' + discoveryOverlay + '\r\n';
     }
-
-    return updated + '\r\n\r\n' + discoveryOverlay + '\r\n';
+    const before = trimmed.slice(0, firstSnapshot).replace(snapshotPattern, '');
+    const after = trimmed.slice(firstSnapshot).replace(snapshotPattern, '');
+    const rest = after.trim() ? '\r\n\r\n' + after.replace(/^\s+/u, '') : '';
+    return (before.trimEnd() ? before.trimEnd() + '\r\n\r\n' : '') + discoveryOverlay + rest + '\r\n';
 }
 
 function isReplaceableCompileGatePlaceholder(command: string): boolean {
@@ -335,7 +349,30 @@ export function applyCompileGateCommandDefaults(content: string, ruleFile: strin
         return content;
     }
 
-    return content.replace(sectionPattern, `$1${command}$3`);
+    return content.replace(sectionPattern, (_match, head: string, _old: string, tail: string) => `${head}${command}${tail}`);
+}
+
+export function migrateLegacyOutputCompactionGuidance(content: string, templateContent: string): string {
+    const legacyLine = '- At `depth=1` and `depth=2`, the implementation summary must include an output-compaction line; at `depth=3` it is optional. Use chars as the primary unit, keep approximate percentage when baseline is known, keep spaced breakdown formatting, and include token estimate only as a secondary note when available: `Suppressed output: ~3528 chars (~67%) (code review context ~3296 chars + DB review context ~100 chars + compile gate output ~132 chars). Token estimate: ~882.`';
+    if (!content.includes(legacyLine)) return content;
+
+    const replacement = templateContent.split(/\r?\n/).find((line) => (
+        line.startsWith('- Do not add an agent-authored output-compaction line ')
+    ));
+    if (!replacement) return content;
+
+    // Replace only the exact shipped legacy line; retain user wording and line endings.
+    return content.replace(new RegExp(`^${escapeRegex(legacyLine)}(?=\\r?$)`, 'gm'), () => replacement);
+}
+
+export function migrateLegacyTaskTestSelectionGuidance(content: string, templateContent: string): string {
+    const legacyLine = '- `garda workflow set` is a guarded workflow-config mutation surface and requires separate explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`; agents must not approve workflow-config mutations for themselves.';
+    const lines = templateContent.split(/\r?\n/u);
+    const general = lines.find(line => line.startsWith('- Ordinary `garda workflow set` mutations '));
+    const selection = lines.find(line => line.startsWith('- `task_test_selection.require_operator_confirmation` defaults '));
+    if (!general || !selection) return content;
+    const newline = content.includes('\r\n') ? '\r\n' : '\n';
+    return content.replace(new RegExp(`^${escapeRegex(legacyLine)}(?=\\r?$)`, 'gm'), () => general + newline + selection);
 }
 
 export function applyAssistantDefaults(content: string, ruleFile: string, assistantLanguage: string, assistantBrevity: string): string {

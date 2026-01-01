@@ -167,9 +167,9 @@ describe('gates/next-step decomposed parent status sync', () => {
         const result = resolveNextStep({ taskId: 'T-322', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        assert.equal(result.status, 'DONE');
-        assert.equal(result.next_gate, null);
-        assert.equal(result.commands.length, 0);
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'task-audit-summary');
+        assert.equal(result.commands.length, 1);
         assert.ok(result.reason.includes('transitioned completed parent task(s) to DONE: T-413, T-409, T-322'));
         assert.ok(taskMd.includes('| T-322 | 🟩 DONE |'));
         assert.match(taskMd, /\| T-409\s+\| 🟩 DONE \| P1\s+\| workflow\/task-queue-formatting-nested \| Nested parent\s+\|/u);
@@ -199,8 +199,8 @@ describe('gates/next-step decomposed parent status sync', () => {
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
         const [upperQueue, lowerSummary] = taskMd.split('## Блок очереди');
 
-        assert.equal(result.status, 'DONE');
-        assert.equal(result.next_gate, null);
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'task-audit-summary');
         assert.match(upperQueue, /\| T-980\s+\| 🟩 DONE \| P1\s+\| workflow\s+\| Parent\s+\| gpt-5\.5 \| 2026-05-06 \| strict\s+\| Execute child tasks `T-981` through normal gates; preserve escaped \\| pipe\. \|/u);
         assert.match(upperQueue, /\| T-981\s+\| 🟩 DONE \| P1\s+\| workflow\/task-queue-formatting \| Child with longer area \| gpt-5\.5 \| 2026-05-06 \| strict\s+\| Complete\.\s+\|/u);
         assert.doesNotMatch(upperQueue, /^\|---\|---\|---\|---\|---\|---\|---\|---\|---\|$/mu);
@@ -265,11 +265,10 @@ describe('gates/next-step decomposed parent status sync', () => {
         }) as typeof fs.readFileSync;
 
         try {
-            const result = resolveNextStep({ taskId: 'T-800', repoRoot });
+            const result = syncDecomposedParentsToDone(repoRoot, 'T-800', ['T-800']);
 
-            assert.equal(result.status, 'DECOMPOSED');
-            assert.equal(result.next_gate, 'task-status-sync');
-            assert.ok(result.reason.includes('write-time revalidation'));
+            assert.equal(result.outcome, 'write_failed');
+            assert.match(result.error_message || '', /write-time revalidation/u);
             const taskMd = originalReadFileSync(taskPath, 'utf8') as string;
             assert.ok(taskMd.includes('| T-800 | 🟪 DECOMPOSED |'));
             assert.ok(taskMd.includes('| T-801 | TODO |'));
@@ -313,11 +312,10 @@ describe('gates/next-step decomposed parent status sync', () => {
         }) as typeof fs.readFileSync;
 
         try {
-            const result = resolveNextStep({ taskId: 'T-900', repoRoot });
+            const result = syncDecomposedParentsToDone(repoRoot, 'T-900', ['T-900']);
 
-            assert.equal(result.status, 'DECOMPOSED');
-            assert.equal(result.next_gate, 'task-status-sync');
-            assert.ok(result.reason.includes('write-time revalidation'));
+            assert.equal(result.outcome, 'write_failed');
+            assert.match(result.error_message || '', /write-time revalidation/u);
             const taskMd = originalReadFileSync(taskPath, 'utf8') as string;
             assert.ok(taskMd.includes('| T-900 | 🟪 DECOMPOSED |'));
             assert.ok(taskMd.includes('| T-901 | 🟩 DONE |'));
@@ -344,8 +342,8 @@ describe('gates/next-step decomposed parent status sync', () => {
         const result = resolveNextStep({ taskId: 'T-408', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        assert.equal(result.status, 'DONE');
-        assert.equal(result.next_gate, null);
+        assert.equal(result.status, 'DECOMPOSED');
+        assert.equal(result.next_gate, 'task-audit-summary');
         assert.ok(!result.reason.includes('next-step'));
         assert.ok(!result.reason.includes('DECOMPOSED`'));
         assert.ok(taskMd.includes('| T-408 | 🟩 DONE |'));
@@ -376,13 +374,16 @@ describe('gates/next-step decomposed parent status sync', () => {
             'T-950.jsonl'
         );
         const mutableFs = requireFromTest('node:fs') as typeof fs;
-        const originalAppendFileSync = mutableFs.appendFileSync;
-        mutableFs.appendFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: unknown): void => {
-            if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(targetEventPath)) {
+        const originalOpenSync = mutableFs.openSync;
+        mutableFs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+            const opensForAppend = typeof flags === 'number'
+                ? (flags & fs.constants.O_APPEND) !== 0
+                : String(flags).includes('a');
+            if (opensForAppend && typeof filePath === 'string' && path.resolve(filePath) === path.resolve(targetEventPath)) {
                 throw new Error('forced event append failure');
             }
-            return (originalAppendFileSync as unknown as (...args: unknown[]) => void)(filePath, data, options);
-        }) as typeof fs.appendFileSync;
+            return originalOpenSync(filePath, flags, mode);
+        }) as typeof fs.openSync;
 
         try {
             const result = resolveNextStep({ taskId: 'T-950', repoRoot });
@@ -396,7 +397,7 @@ describe('gates/next-step decomposed parent status sync', () => {
             assert.doesNotMatch(upperQueue, /^\|---\|---\|---\|---\|---\|---\|---\|---\|---\|$/mu);
             assert.ok(lowerSummary.includes('|---|---|---|---|---|---|---|---|---|'));
         } finally {
-            mutableFs.appendFileSync = originalAppendFileSync;
+            mutableFs.openSync = originalOpenSync;
         }
     });
 
@@ -419,17 +420,20 @@ describe('gates/next-step decomposed parent status sync', () => {
             'T-960.jsonl'
         );
         const mutableFs = requireFromTest('node:fs') as typeof fs;
-        const originalAppendFileSync = mutableFs.appendFileSync;
-        let targetAppendCount = 0;
-        mutableFs.appendFileSync = ((filePath: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: unknown): void => {
-            if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(targetEventPath)) {
-                targetAppendCount += 1;
-                if (targetAppendCount === 2) {
+        const originalOpenSync = mutableFs.openSync;
+        let targetOpenCount = 0;
+        mutableFs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+            const opensForAppend = typeof flags === 'number'
+                ? (flags & fs.constants.O_APPEND) !== 0
+                : String(flags).includes('a');
+            if (opensForAppend && typeof filePath === 'string' && path.resolve(filePath) === path.resolve(targetEventPath)) {
+                targetOpenCount += 1;
+                if (targetOpenCount === 2) {
                     throw new Error('forced completion event append failure');
                 }
             }
-            return (originalAppendFileSync as unknown as (...args: unknown[]) => void)(filePath, data, options);
-        }) as typeof fs.appendFileSync;
+            return originalOpenSync(filePath, flags, mode);
+        }) as typeof fs.openSync;
 
         try {
             const result = resolveNextStep({ taskId: 'T-960', repoRoot });
@@ -447,7 +451,7 @@ describe('gates/next-step decomposed parent status sync', () => {
             assert.ok(taskMd.includes('| T-960 | 🟪 DECOMPOSED |'));
             assert.deepEqual(statusEvents.map((event) => event.details?.new_status), ['DONE', 'DECOMPOSED']);
         } finally {
-            mutableFs.appendFileSync = originalAppendFileSync;
+            mutableFs.openSync = originalOpenSync;
         }
     });
 

@@ -32,6 +32,19 @@ import {
     seedSourceCheckoutRuntime
 } from './next-step-completion-fixtures';
 
+function seedHashBoundNoOpEvent(repoRoot: string, preflightPath: string): void {
+    const noOpPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-no-op.json`);
+    const noOp = JSON.parse(fs.readFileSync(noOpPath, 'utf8')) as Record<string, unknown>;
+    appendEvent(repoRoot, TASK_ID, 'NO_OP_RECORDED', 'INFO', {
+        artifact_path: noOpPath.replace(/\\/gu, '/'),
+        artifact_sha256: fileSha256(noOpPath),
+        classification: noOp.classification,
+        reason: noOp.reason,
+        preflight_path: preflightPath.replace(/\\/gu, '/'),
+        preflight_sha256: noOp.preflight_sha256
+    });
+}
+
 describe('gates/next-step', () => {
     const expectedSourceRuntimeRebuildCommand = buildForcedSourceCheckoutRuntimeBuildCommand();
 
@@ -331,6 +344,34 @@ describe('gates/next-step', () => {
         assert.equal(result.commands.length, 0);
     });
 
+    it('refreshes stale compile evidence before required reviews for an audited zero-diff task', () => {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+        preflight.scope_category = 'empty';
+        preflight.zero_diff_guard = {
+            zero_diff_detected: true,
+            status: 'BASELINE_ONLY',
+            completion_requires_audited_no_op: true
+        };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        seedGitAutoCompilePass(repoRoot, TASK_ID);
+        const compilePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-compile-gate.json`);
+        const compile = JSON.parse(fs.readFileSync(compilePath, 'utf8'));
+        compile.preflight_hash_sha256 = '0'.repeat(64);
+        writeJson(compilePath, compile);
+        writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        seedHashBoundNoOpEvent(repoRoot, preflightPath);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'compile-gate', result.reason);
+        assert.ok(result.commands[0].command.includes('gate compile-gate'));
+    });
+
     it('continues to required reviews check after current zero-diff no-op evidence exists', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
@@ -348,16 +389,46 @@ describe('gates/next-step', () => {
         };
         writeJson(preflightPath, preflight);
         seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
-        seedGitAutoCompilePass(repoRoot, TASK_ID);
         writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        seedHashBoundNoOpEvent(repoRoot, preflightPath);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'required-reviews-check');
         assert.equal(result.title, 'Validate zero-diff no-review closeout.');
         assert.ok(result.commands[0].command.includes('gate required-reviews-check'));
+        assert.ok(!result.commands[0].command.includes('gate compile-gate'));
+        assert.equal(result.missing_artifacts.some((artifact) => artifact.key === 'compile-gate'), false);
         assert.equal(result.missing_artifacts.some((artifact) => artifact.key === 'full-suite-validation'), false);
         assert.equal(result.missing_artifacts.some((artifact) => artifact.key === 'completion-gate'), true);
+    });
+
+    it('does not route an authenticated audited zero-diff no-op back through compile', () => {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.scope_category = 'empty';
+        preflight.zero_diff_guard = {
+            zero_diff_detected: true,
+            status: 'BASELINE_ONLY',
+            completion_requires_audited_no_op: true
+        };
+        preflight.profile_guardrails = {
+            zero_diff_no_reviewable_scope: true
+        };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        seedHashBoundNoOpEvent(repoRoot, preflightPath);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'required-reviews-check');
+        assert.ok(result.commands[0].command.includes('gate required-reviews-check'));
+        assert.ok(!result.commands[0].command.includes('gate compile-gate'));
+        assert.equal(result.missing_artifacts.some((artifact) => artifact.key === 'compile-gate'), false);
     });
 
     it('accepts an external-input rationale as audited zero-diff evidence', () => {
@@ -424,6 +495,16 @@ describe('gates/next-step', () => {
         seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
         seedGitAutoCompilePass(repoRoot, TASK_ID);
         writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        const noOpPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-no-op.json`);
+        const noOp = JSON.parse(fs.readFileSync(noOpPath, 'utf8')) as Record<string, unknown>;
+        appendEvent(repoRoot, TASK_ID, 'NO_OP_RECORDED', 'INFO', {
+            artifact_path: noOpPath.replace(/\\/gu, '/'),
+            artifact_sha256: fileSha256(noOpPath),
+            classification: noOp.classification,
+            reason: noOp.reason,
+            preflight_path: preflightPath.replace(/\\/gu, '/'),
+            preflight_sha256: noOp.preflight_sha256
+        });
         seedReviewGatePass(repoRoot, TASK_ID);
         seedDocImpactPass(repoRoot, TASK_ID);
         seedCompletionPass(repoRoot, TASK_ID);
@@ -436,6 +517,47 @@ describe('gates/next-step', () => {
             ['final-closeout-json', 'final-closeout-markdown', 'final-user-report']
         );
     });
+
+    for (const recovery of ['failed publication', 'missing task entry', 'startup rules'] as const) {
+        it(`restores ${recovery} before rebinding an old no-op`, () => {
+            const repoRoot = makeTempRepo();
+            initGitRepo(repoRoot);
+            seedStartedTask(repoRoot, TASK_ID, 'Audit-only: verify zero-diff closeout');
+            const preflightPath = writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+            preflight.scope_category = 'empty';
+            preflight.zero_diff_guard = {
+                zero_diff_detected: true,
+                status: 'BASELINE_ONLY',
+                completion_requires_audited_no_op: true
+            };
+            preflight.profile_guardrails = { zero_diff_no_reviewable_scope: true };
+            writeJson(preflightPath, preflight);
+            seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+            writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+            seedHashBoundNoOpEvent(repoRoot, preflightPath);
+            const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+            appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', { artifact_path: taskModePath });
+            if (recovery !== 'startup rules') {
+                fs.unlinkSync(taskModePath);
+            }
+            if (recovery === 'failed publication') {
+                appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTRY_FAILED', 'FAIL', {
+                    reason: 'Protected authority publication failed; task-mode artifact was invalidated.'
+                });
+            }
+
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+            const expectedGate = recovery === 'failed publication'
+                ? 'task-reset' : recovery === 'missing task entry' ? 'enter-task-mode' : 'load-rule-pack';
+            assert.equal(result.next_gate, expectedGate, result.reason);
+            assert.ok(!result.commands[0].command.includes('gate record-no-op'));
+            if (recovery === 'failed publication') {
+                assert.ok(result.commands[0].command.includes('--dry-run'));
+            }
+        });
+    }
 
     it('routes stale zero-diff no-op evidence back to record-no-op', () => {
         const repoRoot = makeTempRepo();

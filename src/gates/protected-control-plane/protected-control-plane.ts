@@ -1,6 +1,7 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { writeFileAtomically } from '../../core/filesystem';
+import { bindContainedDestination, writeContainedFile } from '../../core/contained-filesystem';
 import {
     computeProtectedSnapshotDigest,
     resolveProtectedControlPlaneManifestPath,
@@ -41,7 +42,7 @@ export function isOrchestratorSourceCheckout(repoRoot: string): boolean {
         return false;
     }
     try {
-        const parsed = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as Record<string, unknown>;
+        const parsed = JSON.parse(readInvocationTextFile(packageJsonPath)) as Record<string, unknown>;
         return isRecognizedPackageName(parsed.name);
     } catch {
         return false;
@@ -178,8 +179,9 @@ export function buildProtectedControlPlaneManifest(repoRoot: string): ProtectedC
  */
 export function writeProtectedControlPlaneManifest(repoRoot: string): string {
     const manifestPath = resolveProtectedControlPlaneManifestPath(repoRoot);
+    bindContainedDestination(repoRoot, manifestPath);
     const manifest = buildProtectedControlPlaneManifest(repoRoot);
-    writeFileAtomically(manifestPath, JSON.stringify(manifest, null, 2), { encoding: 'utf8' });
+    writeContainedFile(repoRoot, manifestPath, JSON.stringify(manifest, null, 2));
     return manifestPath;
 }
 

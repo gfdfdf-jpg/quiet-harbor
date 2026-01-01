@@ -2,6 +2,7 @@ import { assertExplicitCliTrustOverride } from '../../lifecycle/update-trust';
 import { runCheckUpdate } from '../../lifecycle/check-update';
 import { runUpdateFromGit } from '../../lifecycle/update-git';
 import { runRollback } from '../../lifecycle/rollback';
+import { traceUpdateProgress } from '../../lifecycle/update/update-progress';
 import {
     bold,
     cyan,
@@ -22,7 +23,7 @@ import {
     finalizeAppliedUpdateOutput,
     formatKeyValueOutput,
     getDefaultInitAnswersPath,
-    invalidateBundleRuntimeModuleCache,
+    markRuntimeRestartRequired,
     mergeUpdateLifecycleOutput,
     printUpdateAnnouncementSections,
     ParsedOptionsRecord,
@@ -31,6 +32,17 @@ import {
 } from './shared-command-utils';
 
 type UpdateStatusTone = 'success' | 'attention' | 'failure';
+
+async function runWithRestartOnFailure<T>(operation: () => Promise<T>, mutationPossible: boolean): Promise<T> {
+    try {
+        return await operation();
+    } catch (error) {
+        if (mutationPossible) {
+            markRuntimeRestartRequired();
+        }
+        throw error;
+    }
+}
 
 function resolveUpdateStatusBanner(result: Record<string, unknown>): {
     title: string;
@@ -234,6 +246,7 @@ function formatHumanUpdateOutput(result: Record<string, unknown>): void {
 }
 
 export async function handleUpdate(commandArgv: string[], packageJson: PackageJsonLike): Promise<void> {
+    traceUpdateProgress('cli:update');
     if (commandArgv.length > 0 && String(commandArgv[0] || '').trim().toLowerCase() === 'git') {
         await handleUpdateGit(commandArgv.slice(1), packageJson);
         return;
@@ -272,7 +285,7 @@ export async function handleUpdate(commandArgv: string[], packageJson: PackageJs
     });
 
     let lifecycleResult: UpdateLifecycleResult | null = null;
-    const updateResult = await runCheckUpdate({
+    const updateResult = await runWithRestartOnFailure(() => runCheckUpdate({
         targetRoot,
         bundleRoot: bundlePath,
         initAnswersPath: typeof options.initAnswersPath === 'string'
@@ -289,16 +302,13 @@ export async function handleUpdate(commandArgv: string[], packageJson: PackageJs
         updateRunner(runnerOptions) {
             lifecycleResult = buildUpdateLifecycleRunner(bundlePath, options.dryRun === true)(runnerOptions);
         }
-    });
+    }), options.dryRun !== true);
+    if (updateResult.updateApplied) {
+        markRuntimeRestartRequired();
+    }
     const mergedUpdateResultBase = mergeUpdateLifecycleOutput(toKeyValueRecord(updateResult), lifecycleResult);
     const mergedUpdateResult = updateResult.updateApplied
-        ? finalizeAppliedUpdateOutput(
-            (() => {
-                invalidateBundleRuntimeModuleCache(bundlePath);
-                return mergedUpdateResultBase;
-            })(),
-            bundlePath
-        )
+        ? finalizeAppliedUpdateOutput(mergedUpdateResultBase, bundlePath)
         : mergedUpdateResultBase;
     if (options.json === true) {
         console.log(JSON.stringify(mergedUpdateResult, null, 2));
@@ -345,7 +355,7 @@ export async function handleUpdateGit(commandArgv: string[], packageJson: Packag
     });
 
     let lifecycleResult: UpdateLifecycleResult | null = null;
-    const updateResult = await runUpdateFromGit({
+    const updateResult = await runWithRestartOnFailure(() => runUpdateFromGit({
         targetRoot,
         bundleRoot: bundlePath,
         initAnswersPath: typeof options.initAnswersPath === 'string'
@@ -362,16 +372,13 @@ export async function handleUpdateGit(commandArgv: string[], packageJson: Packag
         updateRunner(runnerOptions) {
             lifecycleResult = buildUpdateLifecycleRunner(bundlePath, options.dryRun === true)(runnerOptions);
         }
-    }) as Record<string, unknown>;
+    }), options.checkOnly !== true && options.dryRun !== true) as Record<string, unknown>;
+    if (updateResult.updateApplied === true) {
+        markRuntimeRestartRequired();
+    }
     const mergedUpdateGitResultBase = mergeUpdateLifecycleOutput(updateResult, lifecycleResult);
     const mergedUpdateGitResult = updateResult.updateApplied === true
-        ? finalizeAppliedUpdateOutput(
-            (() => {
-                invalidateBundleRuntimeModuleCache(bundlePath);
-                return mergedUpdateGitResultBase;
-            })(),
-            bundlePath
-        )
+        ? finalizeAppliedUpdateOutput(mergedUpdateGitResultBase, bundlePath)
         : mergedUpdateGitResultBase;
     if (options.json === true) {
         console.log(JSON.stringify(mergedUpdateGitResult, null, 2));
@@ -418,7 +425,7 @@ export async function handleCheckUpdate(commandArgv: string[], packageJson: Pack
     });
 
     let lifecycleResult: UpdateLifecycleResult | null = null;
-    const checkResult = await runCheckUpdate({
+    const checkResult = await runWithRestartOnFailure(() => runCheckUpdate({
         targetRoot,
         bundleRoot: bundlePath,
         initAnswersPath: typeof options.initAnswersPath === 'string'
@@ -435,16 +442,13 @@ export async function handleCheckUpdate(commandArgv: string[], packageJson: Pack
         updateRunner(runnerOptions) {
             lifecycleResult = buildUpdateLifecycleRunner(bundlePath, options.dryRun === true)(runnerOptions);
         }
-    });
+    }), options.apply === true && options.dryRun !== true);
+    if (checkResult.updateApplied) {
+        markRuntimeRestartRequired();
+    }
     const mergedCheckResultBase = mergeUpdateLifecycleOutput(toKeyValueRecord(checkResult), lifecycleResult);
     const mergedCheckResult = checkResult.updateApplied
-        ? finalizeAppliedUpdateOutput(
-            (() => {
-                invalidateBundleRuntimeModuleCache(bundlePath);
-                return mergedCheckResultBase;
-            })(),
-            bundlePath
-        )
+        ? finalizeAppliedUpdateOutput(mergedCheckResultBase, bundlePath)
         : mergedCheckResultBase;
     if (options.json === true) {
         console.log(JSON.stringify(mergedCheckResult, null, 2));
@@ -464,6 +468,10 @@ export async function handleRollback(commandArgv: string[], packageJson: Package
         '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
         '--source-path': { key: 'sourcePath', type: 'string' },
         '--package-spec': { key: 'packageSpec', type: 'string' },
+        '--trust-override': { key: 'trustOverride', type: 'boolean' },
+        '--no-prompt': { key: 'noPrompt', type: 'boolean' },
+        '--skip-verify': { key: 'skipVerify', type: 'boolean' },
+        '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
         '--dry-run': { key: 'dryRun', type: 'boolean' },
         '--json': { key: 'json', type: 'boolean' }
     };
@@ -482,19 +490,29 @@ export async function handleRollback(commandArgv: string[], packageJson: Package
     const targetRoot = normalizePathValue(options.targetRoot || '.');
     ensureDirectoryExists(targetRoot, 'Target root');
     const bundlePath = ensureBundleExists(targetRoot, 'rollback');
+    assertExplicitCliTrustOverride('rollback', {
+        trustOverride: options.trustOverride === true,
+        noPrompt: options.noPrompt === true
+    });
 
-    const rollbackResult = await runRollback({
+    const rollbackResult = await runWithRestartOnFailure(() => runRollback({
         targetRoot,
         bundleRoot: bundlePath,
         snapshotPath: typeof options.snapshotPath === 'string' ? options.snapshotPath : undefined,
         targetVersion: typeof options.toVersion === 'string' ? options.toVersion : undefined,
         sourcePath: typeof options.sourcePath === 'string' ? options.sourcePath : undefined,
         packageSpec: typeof options.packageSpec === 'string' ? options.packageSpec : undefined,
+        trustOverride: options.trustOverride === true,
+        skipVerify: options.skipVerify === true,
+        skipManifestValidation: options.skipManifestValidation === true,
         initAnswersPath: typeof options.initAnswersPath === 'string'
             ? options.initAnswersPath
             : getDefaultInitAnswersPath(targetRoot, bundlePath),
         dryRun: options.dryRun === true
-    }) as Record<string, unknown>;
+    }), options.dryRun !== true) as Record<string, unknown>;
+    if (options.dryRun !== true) {
+        markRuntimeRestartRequired();
+    }
 
     if (options.json === true) {
         console.log(JSON.stringify(rollbackResult, null, 2));
@@ -517,7 +535,4 @@ export async function handleRollback(commandArgv: string[], packageJson: Package
         ]);
     }
 
-    if (options.dryRun !== true) {
-        invalidateBundleRuntimeModuleCache(bundlePath);
-    }
 }

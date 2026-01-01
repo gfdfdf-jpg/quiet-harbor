@@ -1,9 +1,16 @@
-import * as fs from 'node:fs';
+import { resolveTaskAcceptanceCriteria } from './review-context-coverage';
+import { getReviewContextTaskCriteriaViolation } from './review-context-task-criteria-binding';
+import { countNextStepWork, describeProcessInputs } from '../../core/next-step-measurement';
+import type { ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
+import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead } from '../../core/invocation-read-observation';
+import { cloneFrozenJson, cloneJson } from '../../core/immutable-json';
+import { readReviewValidationBytes } from './review-validation-invocation';
 import { extractFilePathFromDiffLine, parseUnifiedDiff } from '../../gate-runtime/scoped-diff';
 import { fileSha256, normalizePath, parseBool } from '../shared/helpers';
 import { isPlainRecord } from '../../core/records';
 import { getReviewCoverageContractViolations } from '../review/review-coverage-ledger';
 import { resolveReviewCoverageChangedFiles } from './review-coverage-scope';
+import { resolveAuthoritativeReviewValidationObligations } from './review-context-coverage';
 import {
     isCustomReviewLaneInSnapshot,
     resolveReviewContextLaneBinding,
@@ -15,6 +22,7 @@ import {
     type ReviewRemediationReviewContractValidationAuthority
 } from '../review-remediation/review-remediation-review-contract';
 import { resolveCatalogReviewSkillBinding } from './review-context-skill-binding';
+import { validateReviewTriggerPolicy } from '../../policy/review-trigger-policy';
 
 const NON_CODE_SCOPE_CATEGORIES = new Set(['docs-only', 'config-only', 'audit-only', 'empty']);
 const CODE_SCOPE_CATEGORIES = new Set(['code', 'mixed']);
@@ -276,7 +284,7 @@ function getScopedDiffOutputFileSetViolations(options: {
     const changedFilesText = formatChangedFilesForDiagnostic(expectedChangedFiles);
     let diffText = '';
     try {
-        diffText = fs.readFileSync(options.metadataOutputPath, 'utf8');
+        diffText = readReviewValidationBytes(options.metadataOutputPath).toString('utf8');
     } catch {
         return [];
     }
@@ -673,6 +681,7 @@ function getScopedDiffExpectedViolations(options: {
 }
 
 export interface ReviewContextContractValidationOptions {
+    inspection?: ValidationEvidenceInspection;
     contextPath: string;
     reviewContext: Record<string, unknown> | null;
     expectedTaskId?: string | null;
@@ -699,9 +708,51 @@ export interface ReviewContextContractValidationOptions {
     expectedReviewExecutionValidationAuthority?: ReviewRemediationReviewContractValidationAuthority | null;
 }
 
-export function getReviewContextContractViolations(
-    options: ReviewContextContractValidationOptions
+type ValidationObservation =
+    | { obligations: ReturnType<typeof resolveAuthoritativeReviewValidationObligations> }
+    | { error: string };
+interface ContractObservation { violations: string[]; validation: ValidationObservation | null }
+const CONTRACT_OBSERVATIONS = createInvocationReadMemoKey<ContractObservation>('review-context-contract-violations');
+
+function observeValidationObligations(options: ReviewContextContractValidationOptions): ValidationObservation {
+    try {
+        return { obligations: resolveAuthoritativeReviewValidationObligations({
+            repoRoot: options.repoRoot!, preflight: options.expectedPreflightPayload!,
+            reviewType: normalizeOptionalReviewType(options.expectedReviewType) || '',
+            preflightPath: normalizeOptionalString(options.expectedPreflightPath) ?? undefined,
+            inspection: options.inspection
+        }) };
+    } catch (error) { return { error: String(error instanceof Error ? error.message : error) }; }
+}
+
+export function getReviewContextContractViolations(options: ReviewContextContractValidationOptions): string[] {
+    if (!isInvocationReadObservationActive()) return deriveReviewContextContractViolations(options);
+    const key = describeProcessInputs(options);
+    if (key.opaque) return deriveReviewContextContractViolations(options);
+    let built = false;
+    const retained = memoizeInvocationRead(CONTRACT_OBSERVATIONS, key.text, () => {
+        built = true;
+        let validation: ValidationObservation | null = null;
+        const violations = deriveReviewContextContractViolations(options, value => { validation = value; });
+        return cloneFrozenJson({ violations, validation });
+    }).value;
+    if (!built && retained.validation) {
+        // This facade also synchronizes the live REVIEW_CONTRACTS registry. Keep its
+        // per-consumer effect while sharing the pure reduction and captured inputs.
+        const current = observeValidationObligations(options);
+        const before = describeProcessInputs(retained.validation), after = describeProcessInputs(current);
+        if (before.opaque || after.opaque || after.text !== before.text)
+            return deriveReviewContextContractViolations(options, undefined, current);
+    }
+    return cloneJson(retained.violations);
+}
+
+function deriveReviewContextContractViolations(
+    options: ReviewContextContractValidationOptions,
+    captureValidation?: (value: ValidationObservation) => void,
+    suppliedValidation?: ValidationObservation
 ): string[] {
+    countNextStepWork('derive:getReviewContextContractViolations');
     const reviewContext = options.reviewContext;
     if (!reviewContext || typeof reviewContext !== 'object' || Array.isArray(reviewContext)) {
         return [];
@@ -794,8 +845,11 @@ export function getReviewContextContractViolations(
         }
     }
 
-    if (expectedLaneBinding && !expectedLaneBinding.built_in) {
-        if (JSON.stringify(reviewContext.review_lane) !== JSON.stringify(expectedLaneBinding)) {
+    const reviewContextSchemaVersion = Number(reviewContext.schema_version);
+    if (expectedLaneBinding && (!expectedLaneBinding.built_in || reviewContextSchemaVersion >= 4)) {
+        const laneLabel = expectedLaneBinding.built_in ? 'built-in' : 'custom';
+        if (!expectedLaneBinding.built_in
+            && JSON.stringify(reviewContext.review_lane) !== JSON.stringify(expectedLaneBinding)) {
             violations.push(
                 `Review context '${normalizedContextPath}' custom review_lane binding does not match ` +
                 `the immutable effective review snapshot for '${expectedReviewType}'.`
@@ -817,32 +871,32 @@ export function getReviewContextContractViolations(
         const selectedSkillId = normalizeOptionalString(ruleSelectedSkill?.skill_id);
         if (!selectedSkillId || !expectedLaneBinding.skill_ids.includes(selectedSkillId)) {
             violations.push(
-                `Review context '${normalizedContextPath}' custom selected_skill is not bound to ` +
+                `Review context '${normalizedContextPath}' ${laneLabel} selected_skill is not bound to ` +
                 `immutable lane skill_ids for '${expectedReviewType}'.`
             );
         }
         if (JSON.stringify(ruleSelectedSkill) !== JSON.stringify(roleSelectedSkill)) {
             violations.push(
-                `Review context '${normalizedContextPath}' custom selected_skill differs between ` +
+                `Review context '${normalizedContextPath}' ${laneLabel} selected_skill differs between ` +
                 `rule_context and reviewer_handoff.role_prompt.`
             );
         }
         if (JSON.stringify(ruleSelectedSkill?.candidate_skill_ids) !== JSON.stringify(expectedLaneBinding.skill_ids)) {
             violations.push(
-                `Review context '${normalizedContextPath}' custom selected_skill candidates do not match ` +
+                `Review context '${normalizedContextPath}' ${laneLabel} selected_skill candidates do not match ` +
                 `immutable lane skill_ids for '${expectedReviewType}'.`
             );
         }
         if (ruleSelectedSkill?.skill_entrypoint_exists !== true
             || !normalizeOptionalHash(ruleSelectedSkill?.skill_sha256)) {
             violations.push(
-                `Review context '${normalizedContextPath}' custom selected_skill artifact is missing ` +
+                `Review context '${normalizedContextPath}' ${laneLabel} selected_skill artifact is missing ` +
                 `an authenticated entrypoint hash for '${expectedReviewType}'.`
             );
         }
         if (!options.repoRoot) {
             violations.push(
-                `Review context '${normalizedContextPath}' custom selected_skill cannot be authenticated ` +
+                `Review context '${normalizedContextPath}' ${laneLabel} selected_skill cannot be authenticated ` +
                 `without the current repo root for '${expectedReviewType}'.`
             );
         } else {
@@ -853,13 +907,13 @@ export function getReviewContextContractViolations(
                 );
                 if (JSON.stringify(ruleSelectedSkill) !== JSON.stringify(expectedSelectedSkill)) {
                     violations.push(
-                        `Review context '${normalizedContextPath}' custom selected_skill path or content hash does not match ` +
+                        `Review context '${normalizedContextPath}' ${laneLabel} selected_skill path or content hash does not match ` +
                         `the current catalog skill entrypoint for '${expectedReviewType}'.`
                     );
                 }
             } catch (error) {
                 violations.push(
-                    `Review context '${normalizedContextPath}' custom selected_skill cannot be authenticated ` +
+                    `Review context '${normalizedContextPath}' ${laneLabel} selected_skill cannot be authenticated ` +
                     `for '${expectedReviewType}': ${String(error)}`
                 );
             }
@@ -889,8 +943,21 @@ export function getReviewContextContractViolations(
         expectedScopedDiffUseStaged: options.expectedScopedDiffUseStaged,
         validateScopedDiffOutputFile: options.validateScopedDiffOutputFile
     }));
+    const treeState = isPlainRecord(reviewContext.tree_state) ? reviewContext.tree_state : null;
+    if (treeState?.review_trigger_policy !== undefined) {
+        try {
+            const profileSnapshot = isPlainRecord(options.expectedPreflightPayload?.profile_policy_snapshot)
+                ? options.expectedPreflightPayload.profile_policy_snapshot : null;
+            const actualPolicy = validateReviewTriggerPolicy(treeState.review_trigger_policy);
+            const expectedPolicy = validateReviewTriggerPolicy(profileSnapshot?.review_trigger_policy);
+            if (JSON.stringify(actualPolicy) !== JSON.stringify(expectedPolicy)) {
+                violations.push('tree_state.review_trigger_policy does not match the authoritative frozen preflight policy.');
+            }
+        } catch (error) {
+            violations.push(`tree_state.review_trigger_policy binding is invalid: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
     const currentPreflightRequiresCoverage = options.expectedPreflightPayload?.review_coverage_contract_required === true;
-    const reviewContextSchemaVersion = Number(reviewContext.schema_version);
     if (currentPreflightRequiresCoverage
         && (!Number.isInteger(reviewContextSchemaVersion) || reviewContextSchemaVersion < 4)) {
         violations.push(
@@ -967,13 +1034,27 @@ export function getReviewContextContractViolations(
         if (unexpectedCoverageFiles.length > 0) {
             violations.push(`Review coverage scope contains files outside the current preflight: ${unexpectedCoverageFiles.join(', ')}.`);
         }
+        let validationObligations;
+        if (options.repoRoot && options.expectedPreflightPayload) {
+            const validation = suppliedValidation ?? observeValidationObligations(options);
+            captureValidation?.(validation);
+            if ('error' in validation) violations.push(`Declared review coverage rejected: ${validation.error}`);
+            else validationObligations = validation.obligations;
+        }
         violations.push(...getReviewCoverageContractViolations(reviewContext.coverage_contract, {
             reviewType: expectedReviewType,
             changedFiles: expectedCoverageChangedFiles,
+            acceptanceCriteria: options.repoRoot ? resolveTaskAcceptanceCriteria(options.repoRoot, expectedTaskId || '') : undefined,
             categoryIds: expectedLaneBinding && !expectedLaneBinding.built_in
                 ? expectedLaneBinding.coverage_category_ids
-                : undefined
+                : undefined,
+            validationObligations
         }));
+    }
+    if (options.repoRoot && expectedTaskId && options.expectedPreflightPayload) {
+        const criteriaViolation = getReviewContextTaskCriteriaViolation({ reviewContext, repoRoot: options.repoRoot,
+            taskId: expectedTaskId, preflight: options.expectedPreflightPayload });
+        if (criteriaViolation) violations.push(criteriaViolation);
     }
 
     return violations;

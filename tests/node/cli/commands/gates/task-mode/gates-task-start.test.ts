@@ -30,7 +30,7 @@ import {
     appendPreflightClassifiedEvent,
     initializeGitRepo
 } from '../../gate-test-seed-helpers';
-import { createManagedTestTempDirectory } from '../../gate-test-temp-manager';
+import { createManagedTestTempDirectory, removeTempRepoWithRetry } from '../../gate-test-temp-manager';
 import {
     buildRuleFileHashes,
     getLegacyPostPreflightRulePackFiles,
@@ -43,6 +43,10 @@ import {
 import {
     runCliMain
 } from '../../../../../../src/cli/main';
+import {
+    OPERATOR_CONFIRMATION_MAX_AGE_MS,
+    OPERATOR_CONFIRMATION_MAX_FUTURE_SKEW_MS
+} from '../../../../../../src/core/operator-confirmation';
 
 function escapeRegExp(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -303,7 +307,7 @@ function writeTaskEntryRulePackArtifact(
     taskId: string,
     options: { ruleFiles: string[]; effectiveDepth: number; staleHash?: boolean }
 ): void {
-    const loadedRuleHashes = buildRuleFileHashes(options.ruleFiles);
+    const loadedRuleHashes = buildRuleFileHashes(repoRoot, options.ruleFiles);
     if (options.staleHash) {
         loadedRuleHashes[options.ruleFiles[0]] = 'deadbeef';
     }
@@ -326,7 +330,7 @@ function writeTaskEntryRulePackArtifact(
                 loaded_rule_files: options.ruleFiles,
                 missing_rule_files: [],
                 extra_rule_files: [],
-                required_rule_hashes: buildRuleFileHashes(options.ruleFiles),
+                required_rule_hashes: buildRuleFileHashes(repoRoot, options.ruleFiles),
                 loaded_rule_hashes: loadedRuleHashes,
                 required_rule_count: options.ruleFiles.length,
                 loaded_rule_count: options.ruleFiles.length,
@@ -388,8 +392,8 @@ function writeLegacyPostPreflightRulePackArtifact(
             loaded_rule_files: legacyRuleFiles,
             missing_rule_files: [],
             extra_rule_files: [],
-            required_rule_hashes: buildRuleFileHashes(legacyRuleFiles),
-            loaded_rule_hashes: buildRuleFileHashes(legacyRuleFiles),
+            required_rule_hashes: buildRuleFileHashes(repoRoot, legacyRuleFiles),
+            loaded_rule_hashes: buildRuleFileHashes(repoRoot, legacyRuleFiles),
             required_rule_count: legacyRuleFiles.length,
             loaded_rule_count: legacyRuleFiles.length,
             effective_depth: effectiveDepth,
@@ -603,7 +607,7 @@ describe('cli/commands/gates — task-start', () => {
         assert.match(output, /TASK_MODE_ENTERED/);
         assert.match(output, /PlannedChangedFilesCount: 2/);
 
-        fs.rmSync(repoRoot, { recursive: true, force: true });
+        removeTempRepoWithRetry(repoRoot);
     });
 
     it('parses --planned-changed-files through handleEnterTaskMode before emitting the orchestrator-work handoff', async () => {
@@ -796,7 +800,7 @@ describe('cli/commands/gates — task-start', () => {
     it('rejects stale orchestrator-work operator confirmation timestamps', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-900planned-protected-stale-confirm';
-        const staleConfirmation = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+        const staleConfirmation = new Date(Date.now() - OPERATOR_CONFIRMATION_MAX_AGE_MS - 60_000).toISOString();
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
         markAsSourceCheckout(repoRoot);
@@ -813,6 +817,34 @@ describe('cli/commands/gates — task-start', () => {
             }),
             /enter-task-mode --orchestrator-work operator confirmation is stale/
         );
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('rejects future-skewed orchestrator-work operator confirmation timestamps', () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-900planned-protected-future-confirm';
+        const futureConfirmation = new Date(
+            Date.now() + OPERATOR_CONFIRMATION_MAX_FUTURE_SKEW_MS + 30_000
+        ).toISOString();
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot);
+        markAsSourceCheckout(repoRoot);
+        const artifactPath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
+
+        assert.throws(
+            () => runEnterTaskMode({
+                repoRoot,
+                taskId,
+                taskSummary: 'Reject future-skewed operator approval for protected planned scope',
+                orchestratorWork: true,
+                operatorConfirmed: 'yes',
+                operatorConfirmedAtUtc: futureConfirmation,
+                plannedChangedFiles: ['.github/agents/orchestrator.md']
+            }),
+            /enter-task-mode --orchestrator-work operator confirmation timestamp is in the future/
+        );
+        assert.equal(fs.existsSync(artifactPath), false);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

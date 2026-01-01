@@ -1,3 +1,4 @@
+import { WORKFLOW_SET_CONFIRMATION_EXAMPLE } from '../../core/workflow-command-guidance';
 import {
     ALL_CLI_NAMES,
     PRIMARY_CLI_NAME,
@@ -6,7 +7,7 @@ import {
     PRODUCT_ACRONYM_EXPANSION,
     PRODUCT_NAME
 } from '../../core/constants';
-import { buildDefaultRetentionPolicy, RETENTION_POLICY_DEFAULTS } from '../../lifecycle/cleanup';
+import { buildDefaultRetentionPolicy, RETENTION_POLICY_DEFAULTS } from '../../lifecycle/cleanup/cleanup-defaults';
 import { formatLocalUiLanguageCliChoices } from '../../reports/ui/ui-i18n';
 import { bold, cyan, dim, green, padRight, red, yellow } from './cli-colors';
 import { COMMAND_SUMMARY } from './cli-constants';
@@ -41,6 +42,9 @@ export type CommandHelpName =
     | 'debug'
     | 'cleanup'
     | 'backup'
+    | 'update'
+    | 'check-update'
+    | 'rollback'
     | 'repair'
     | 'gc'
     | 'clean';
@@ -182,37 +186,41 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
     workflow: Object.freeze({
         summary: 'Show and set repo-local workflow config.',
         usage: Object.freeze([
+            `${PRIMARY_CLI_NAME} workflow set --full-suite-command "<command that runs only this task's tests and required regressions>" --task-id "<task-id>" --reason "<task behavior>" --focused-required-test-path "<test path>" [--focused-required-test-path "<test path>" ...] [--target-root PATH]`,
+            `${PRIMARY_CLI_NAME} workflow set --full-suite-report-files '[{"path":"reports/suite.xml","max_bytes":1048576}]' ${WORKFLOW_SET_CONFIRMATION_EXAMPLE} [--target-root PATH]`,
             `${PRIMARY_CLI_NAME} workflow [show] [--target-root PATH] [--bundle-root PATH] [--json]`,
-            `${PRIMARY_CLI_NAME} workflow set [--compile-gate-command CMD] [--full-suite on|off|--full-suite-enabled true|false] [--full-suite-command CMD] [--full-suite-timeout-blocker true|false] [--full-suite-timeout-retry-count N] [--full-suite-placement after_compile_before_reviews|before_test_review|before_completion] [--review-execution-policy MODE] [--no-delegate true|false|--review-delegation-no-delegate true|false] [--scope-budget on|off|--scope-budget-enabled true|false] [--scope-budget-action BLOCK_FOR_SPLIT|WARN_ONLY] [--scope-budget-profiles LIST] [--scope-budget-max-files N] [--scope-budget-max-changed-lines N] [--scope-budget-max-required-reviews N] [--scope-budget-max-review-tokens N] [--scope-budget-warn-files N] [--scope-budget-block-files N] [--scope-budget-warn-changed-lines N] [--scope-budget-block-changed-lines N] [--scope-budget-warn-required-reviews N] [--scope-budget-block-required-reviews N] [--scope-budget-warn-review-tokens N] [--scope-budget-block-review-tokens N] [--review-cycle on|off|--review-cycle-enabled true|false] [--review-cycle-action BLOCK_FOR_OPERATOR_DECISION|WARN_ONLY] [--review-cycle-max-failed-non-test-reviews N] [--review-cycle-max-total-non-test-reviews N] [--review-cycle-excluded-review-types LIST] [--review-cycle-auto-split on|off|--review-cycle-auto-split-enabled true|false] [--project-memory on|off|--project-memory-enabled true|false] [--project-memory-mode off|check|update|strict] [--project-memory-run-before-final-closeout on|off] [--project-memory-require-user-approval-for-writes on|off] [--project-memory-max-compact-summary-chars N] [--project-memory-read-strategy index_first] [--project-memory-impact-artifact-retention-days N] [--task-reset on|off|--task-reset-enabled true|false] [--auto-backup on|off|--auto-backup-enabled true|false] [--auto-backup-interval-days N] [--auto-backup-keep-latest N] [--optional-checks on|off|--optional-checks-enabled true|false] [--optional-checks-review-failure-cadence-interval N] [--optional-check-rule-id ID --optional-check-rule-title TITLE --optional-check-rule-prompt PROMPT --optional-check-rule-enabled true|false --optional-check-rule-exclude-test-only true|false] [--optional-check-rule-delete ID] [--optional-skill-selection-mode off|optional|mandatory] [--garda-self-guard on|off] --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" [--target-root PATH] [--json]`
+            `${PRIMARY_CLI_NAME} workflow set [--compile-gate-command CMD] [--full-suite on|off|--full-suite-enabled true|false] [--full-suite-command CMD] [--full-suite-timeout-ms N] [--full-suite-timeout-blocker true|false] [--full-suite-timeout-retry-count N] [--full-suite-placement after_compile_before_reviews|before_test_review|before_completion] [--review-execution-policy MODE] [--no-delegate true|false|--review-delegation-no-delegate true|false] [--scope-budget on|off|--scope-budget-enabled true|false] [--scope-budget-action BLOCK_FOR_SPLIT|WARN_ONLY] [--scope-budget-profiles LIST] [--scope-budget-max-files N] [--scope-budget-max-changed-lines N] [--scope-budget-max-required-reviews N] [--scope-budget-max-review-tokens N] [--scope-budget-warn-files N] [--scope-budget-block-files N] [--scope-budget-warn-changed-lines N] [--scope-budget-block-changed-lines N] [--scope-budget-warn-required-reviews N] [--scope-budget-block-required-reviews N] [--scope-budget-warn-review-tokens N] [--scope-budget-block-review-tokens N] [--review-cycle on|off|--review-cycle-enabled true|false] [--review-cycle-action BLOCK_FOR_OPERATOR_DECISION|WARN_ONLY] [--review-cycle-max-failed-non-test-reviews N] [--review-cycle-max-total-non-test-reviews N] [--review-cycle-excluded-review-types LIST] [--review-cycle-auto-split on|off|--review-cycle-auto-split-enabled true|false] [--project-memory on|off|--project-memory-enabled true|false] [--project-memory-mode off|check|update|strict] [--project-memory-run-before-final-closeout on|off] [--project-memory-require-user-approval-for-writes on|off] [--project-memory-max-compact-summary-chars N] [--project-memory-read-strategy index_first] [--project-memory-impact-artifact-retention-days N] [--task-reset on|off|--task-reset-enabled true|false] [--auto-backup on|off|--auto-backup-enabled true|false] [--auto-backup-interval-days N] [--auto-backup-keep-latest N] [--optional-checks on|off|--optional-checks-enabled true|false] [--optional-checks-review-failure-cadence-interval N] [--optional-check-rule-id ID --optional-check-rule-title TITLE --optional-check-rule-prompt PROMPT --optional-check-rule-enabled true|false --optional-check-rule-exclude-test-only true|false] [--optional-check-rule-delete ID] [--optional-skill-selection-mode off|optional|mandatory] [--garda-self-guard on|off] ${WORKFLOW_SET_CONFIRMATION_EXAMPLE} [--target-root PATH] [--json]`
         ]),
         examples: Object.freeze([
             `${PRIMARY_CLI_NAME} workflow`,
-            `${PRIMARY_CLI_NAME} workflow set --compile-gate-command "<compile/build/type-check command>" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --full-suite on --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --full-suite-enabled true --full-suite-command "npm test" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --full-suite-timeout-blocker true --full-suite-timeout-retry-count 1 --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --full-suite-placement before_test_review --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --review-execution-policy strict_sequential --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --no-delegate true|false --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --scope-budget on --scope-budget-warn-changed-lines 2000 --scope-budget-block-changed-lines 5000 --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --scope-budget-warn-review-tokens 50000 --scope-budget-block-review-tokens 100000 --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --review-cycle-enabled true --review-cycle-max-total-non-test-reviews 30 --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --review-cycle-auto-split on --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --project-memory on --project-memory-mode update --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --task-reset on --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --optional-checks on --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --optional-checks-review-failure-cadence-interval 3 --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --optional-check-rule-id custom_focus --optional-check-rule-title "Custom focus" --optional-check-rule-prompt "Check the custom concern." --optional-check-rule-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --optional-check-rule-id custom_focus --optional-check-rule-exclude-test-only true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
-            `${PRIMARY_CLI_NAME} workflow set --optional-skill-selection-mode mandatory --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`,
+            `${PRIMARY_CLI_NAME} workflow set --compile-gate-command "<compile/build/type-check command>" ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --full-suite on ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --full-suite-enabled true --full-suite-command "npm test" ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --full-suite-timeout-ms 3600000 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --full-suite-timeout-blocker true --full-suite-timeout-retry-count 1 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --full-suite-placement before_test_review ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --review-execution-policy strict_sequential ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --no-delegate true|false ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --scope-budget on --scope-budget-warn-changed-lines 2000 --scope-budget-block-changed-lines 5000 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --scope-budget-warn-review-tokens 50000 --scope-budget-block-review-tokens 100000 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --review-cycle-enabled true --review-cycle-max-total-non-test-reviews 30 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --review-cycle-auto-split on ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --project-memory on --project-memory-mode update ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --task-reset on ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --optional-checks on ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --optional-checks-review-failure-cadence-interval 3 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --optional-check-rule-id custom_focus --optional-check-rule-title "Custom focus" --optional-check-rule-prompt "Check the custom concern." --optional-check-rule-enabled true ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --optional-check-rule-id custom_focus --optional-check-rule-exclude-test-only true ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --optional-skill-selection-mode mandatory ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
             `${PRIMARY_CLI_NAME} workflow set --garda-self-guard on`,
-            `${PRIMARY_CLI_NAME} workflow set --garda-self-guard off --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`
+            `${PRIMARY_CLI_NAME} workflow set --garda-self-guard off ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`,
+            `${PRIMARY_CLI_NAME} workflow set --local-commit on ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}`
         ]),
         hints: Object.freeze([
             'Default mode: workflow with no subcommand behaves like workflow show.',
             'compile_gate.command is the executable compile-gate source; unconfigured workspaces fail closed instead of falling back to 40-commands.md.',
             'Compile-gate command changes must stay compile/build/type-check commands and must not match the configured full-suite command.',
-            'Full-suite timeout blocker controls whether repeated timeout evidence blocks task progress; timeout retry count controls same-scope retries before blocker handling.',
+            'Full-suite timeout blocker controls whether repeated timeout evidence blocks task progress; timeout retry count controls same-scope retries before blocker handling. --full-suite-timeout-ms sets the overall full-suite command ceiling (default 900000 ms); raise it when the project suite legitimately runs longer.',
             'Review execution policy modes: parallel_all, test_after_code, code_first_optional, strict_sequential.',
             'Scope budget guard uses tiered warning and blocking thresholds; legacy --scope-budget-max-* and --scope-budget-action flags remain accepted for old automation.',
             'Legacy --scope-budget-action only controls how max_* values map to warn_* or block_* thresholds; explicit block_* thresholds still block in every mode.',
@@ -224,7 +232,10 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
             'Task reset mutations are disabled by default and can be enabled with --task-reset on.',
             'Optional quality checks are advisory, default-enabled, routed before expensive gates when current implementation changes need checklist evidence, and configurable with --optional-checks on|off plus --optional-checks-review-failure-cadence-interval and --optional-check-rule-* without replacing mandatory compile/review/full-suite gates. Use --optional-check-rule-exclude-test-only true to skip one rule only for pure test changes.',
             'Garda self-guard defaults to on for application workspaces and blocks agent self-entry into --orchestrator-work.',
-            'workflow set writes require --operator-confirmed yes and --operator-confirmed-at-utc after explicit operator approval; agents must not approve workflow-config mutations for themselves.'
+            'Durable local commit permission is OFF by default. --local-commit on (same as --local-commit-enabled true) lets completed and audited tasks commit through task-bound gate human-commit without asking. OFF revokes durable permission and requires a fresh operator confirmation and answer timestamp for each native task commit. Neither mode grants push or CI.',
+            'Select a command that runs only this task\'s tests and relevant regressions; next-step prefills changed test targets and leaves an explicit command placeholder. The configured project command is a reference to narrow from. Audited task-scoped test selection requires a current authenticated preflight; unchanged regression targets need a reason relating them to a task file. A supported focused runner or a provably containing module or directory must include every changed test and every target carried from failed selections. A broad failure can be recorded with its authenticated command and artifact without per-test attribution, including older evidence without refs or verdict. Failure of selected task tests requires repair. The task timeline stores the selection; shared configuration is unchanged. Confirmation is required when task_test_selection.require_operator_confirmation is enabled.',
+            'The selector records a task-scoped command in the authenticated task timeline. Shared configuration is preserved; a changed task cycle, semantic preflight scope or test content requires a new selection.',
+            'Ordinary workflow set changes require --operator-confirmed yes and --operator-confirmed-at-utc after explicit operator approval, except a standalone --garda-self-guard on change. A true no-op needs no approval unless repairing task-reset audit evidence. Confirmation parsing trims whitespace and ignores letter case; use canonical yes in commands. Agents must not approve workflow-config mutations for themselves.'
         ])
     }),
     stats: Object.freeze({
@@ -246,10 +257,13 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
         ])
     }),
     task: Object.freeze({
-        summary: 'Inspect one task through read-only stats and event timeline views.',
+        summary: 'Inspect tasks and prepare optional JSON plans before execution.',
         usage: Object.freeze([
             `${PRIMARY_CLI_NAME} task "<task-id>" stats [--target-root PATH] [--events-root PATH] [--reviews-root PATH] [--json]`,
             `${PRIMARY_CLI_NAME} task "<task-id>" events [--repo-root PATH] [--events-root PATH] [--reviews-root PATH] [--include-details] [--as-json]`,
+            `${PRIMARY_CLI_NAME} task plan list [--missing] [--repo-root PATH]`,
+            `${PRIMARY_CLI_NAME} task plan show "<task-id>" [--repo-root PATH]`,
+            `${PRIMARY_CLI_NAME} task plan save "<task-id>" --input FILE [--repo-root PATH]`,
             `${PRIMARY_CLI_NAME} task help`
         ]),
         examples: Object.freeze([
@@ -258,8 +272,14 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
             `${PRIMARY_CLI_NAME} task "<task-id>" events --include-details`
         ]),
         hints: Object.freeze([
-            'This namespace is read-only and does not change task lifecycle state.',
+            'Stats, events, plan list and plan show are read-only. Plan save changes only the prepared JSON plan, without starting the task.',
+            'Requested-plan preparation examples and schema guidance: docs/task-plan-workflow.md in the Garda package. Agents follow canonical orchestration planning instructions; load details only on demand.',
             'Use stats for task metrics and events for the task timeline.',
+            'Plan list selects TODO rows with a literal leading [plan] Notes token; --missing selects only absent JSON plans.',
+            'Plan show preserves the original JSON text and reports draft, ready, invalid or missing. Reads are bounded to 1 MiB per plan and 4 MiB for TASK.md.',
+            'Plan save atomically creates or replaces a validated plan for an existing TODO task with no start evidence or retained lifecycle history. Input paths must stay inside the repository.',
+            'Ready (approved) plans require acceptance_criteria, verification_expectations and out_of_scope. Approved means ready for execution, not operator approval. Task entry freezes plan replacement, including after a reset to TODO.',
+            'Task entry automatically attaches a ready canonical JSON plan; explicit --plan-path takes precedence. Missing or draft optional plans keep freeform execution; invalid canonical plans are rejected. Re-entry preserves the original attachment.',
             'The events action does not expose --output-path; use the gate command directly when you intentionally need an artifact.'
         ])
     }),
@@ -436,8 +456,58 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
             'Mutating backup create requires --confirm; use the live UI with --actions for guarded browser confirmation.'
         ])
     }),
+    update: Object.freeze({
+        summary: 'Check for a newer Garda bundle and apply it to this workspace (npm registry by default).',
+        usage: Object.freeze([
+            `${PRIMARY_CLI_NAME} update [--package-spec SPEC] [--source-path PATH] [--dry-run] [--no-prompt] [--target-root PATH] [--json]`,
+            `${PRIMARY_CLI_NAME} update git [--repo-url URL] [--branch NAME] [--check-only] [--dry-run] [--no-prompt] [--target-root PATH] [--json]`
+        ]),
+        examples: Object.freeze([
+            `${PRIMARY_CLI_NAME} update`,
+            `${PRIMARY_CLI_NAME} update --dry-run`,
+            `${PRIMARY_CLI_NAME} update --package-spec garda-agent-orchestrator@1.4.4`,
+            `${PRIMARY_CLI_NAME} check-update`
+        ]),
+        hints: Object.freeze([
+            'Default mode: update compares the installed bundle with the latest npm release, prints a summary, and applies it after confirmation.',
+            'Use --dry-run to preview, or check-update to compare without changing files.',
+            'update git needs a ref that commits prebuilt bin/ and dist/ files; the official repository does not, so use plain update for releases.',
+            'A pre-update snapshot is saved; rollback restores it.',
+            'After an update, run status: new agent-init checkpoints may ask your agent to confirm new settings.'
+        ])
+    }),
+    'check-update': Object.freeze({
+        summary: 'Compare the installed bundle with a newer npm package or local source without changing files.',
+        usage: Object.freeze([
+            `${PRIMARY_CLI_NAME} check-update [--package-spec SPEC] [--source-path PATH] [--target-root PATH] [--json]`,
+            `${PRIMARY_CLI_NAME} check-update --apply [--no-prompt] [--dry-run]`
+        ]),
+        examples: Object.freeze([
+            `${PRIMARY_CLI_NAME} check-update`,
+            `${PRIMARY_CLI_NAME} check-update --package-spec garda-agent-orchestrator@latest`
+        ]),
+        hints: Object.freeze([
+            'Default mode: check-update is read-only; --apply behaves like update.'
+        ])
+    }),
+    rollback: Object.freeze({
+        summary: 'Restore the latest pre-update snapshot or move the workspace to a specific Garda version.',
+        usage: Object.freeze([
+            `${PRIMARY_CLI_NAME} rollback [--snapshot-path PATH] [--dry-run] [--no-prompt] [--target-root PATH] [--json]`,
+            `${PRIMARY_CLI_NAME} rollback --to-version VERSION [--package-spec SPEC] [--source-path PATH]`
+        ]),
+        examples: Object.freeze([
+            `${PRIMARY_CLI_NAME} rollback --dry-run`,
+            `${PRIMARY_CLI_NAME} rollback --to-version 1.4.3`
+        ]),
+        hints: Object.freeze([
+            'Without --to-version, rollback restores the latest saved pre-update snapshot.',
+            'With --to-version, rollback acquires that version, syncs the bundle, and re-materializes the workspace.',
+            'Snapshots created before rollback metadata persistence cannot be restored automatically.'
+        ])
+    }),
     repair: Object.freeze({
-        summary: 'Inspect and rebuild derived runtime indexes, protected manifests, and stale lock state.',
+        summary: 'Inspect and repair runtime indexes, task timelines, protected manifests, and stale lock state.',
         usage: Object.freeze([
             `${PRIMARY_CLI_NAME} repair [inspect] [--target-root PATH] [--json]`,
             `${PRIMARY_CLI_NAME} repair rebuild-indexes [--target-root PATH] [--confirm] [--json]`,
@@ -446,7 +516,9 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
             `${PRIMARY_CLI_NAME} repair catalog health [--target-root PATH] [--json]`,
             `${PRIMARY_CLI_NAME} repair catalog drift [--target-root PATH] [--json]`,
             `${PRIMARY_CLI_NAME} repair catalog repair [--target-root PATH] [--confirm] [--json]`,
-            `${PRIMARY_CLI_NAME} repair catalog rebuild [--target-root PATH] [--confirm] [--json]`
+            `${PRIMARY_CLI_NAME} repair catalog rebuild [--target-root PATH] [--confirm] [--json]`,
+            `${PRIMARY_CLI_NAME} repair task-events migrate-legacy-suffix --task-id ID [--target-root PATH] [--json]`,
+            `${PRIMARY_CLI_NAME} repair task-events migrate-legacy-suffix --task-id ID --apply --expected-plan-sha256 HASH [--target-root PATH] [--json]`
         ]),
         examples: Object.freeze([
             `${PRIMARY_CLI_NAME} repair inspect`,
@@ -457,13 +529,16 @@ export const COMMAND_HELP: Readonly<Record<CommandHelpName, CommandHelpDescripto
             `${PRIMARY_CLI_NAME} repair catalog health`,
             `${PRIMARY_CLI_NAME} repair catalog drift`,
             `${PRIMARY_CLI_NAME} repair catalog repair --confirm`,
-            `${PRIMARY_CLI_NAME} repair catalog rebuild --confirm`
+            `${PRIMARY_CLI_NAME} repair catalog rebuild --confirm`,
+            `${PRIMARY_CLI_NAME} repair task-events migrate-legacy-suffix --task-id T-123 --json`,
+            `${PRIMARY_CLI_NAME} repair task-events migrate-legacy-suffix --task-id T-123 --apply --expected-plan-sha256 HASH --json`
         ]),
         hints: Object.freeze([
             'inspect is read-only and names canonical versus derived runtime state.',
             'rebuild-indexes and protected-manifest are dry-run by default; pass --confirm to write.',
             'locks reports task-event, review-artifact, and completion-finalization locks; cleanup only removes proven-stale task-event/review-artifact locks after --cleanup-stale --confirm.',
-            'catalog health and drift are read-only; catalog repair and rebuild are preview-first and require --confirm to write.'
+            'catalog health and drift are read-only; catalog repair and rebuild are preview-first and require --confirm to write.',
+            'task-events migrate-legacy-suffix is read-only by default; apply requires the exact plan hash from a current eligible preview.'
         ])
     }),
     gc: Object.freeze({
@@ -680,6 +755,7 @@ export function buildHelpText(packageJson: PackageJsonLike): string {
             '  agent-init    Finalize mandatory agent onboarding after AGENT_INIT_PROMPT work is complete.',
             '  preprompt     Read-only task bootstrap context and exact next commands.',
             '  next-step     Show the deterministic next command for a task.',
+            '  compact       Run bounded Git, file, and search inspection with retained-output retrieval.',
             '  status        Show current project status without changing files.',
             '  doctor        Run verify + manifest validation using existing init answers.',
             '  debug env     Show environment and runtime triage snapshot for bug reports.',
@@ -699,7 +775,7 @@ export function buildHelpText(packageJson: PackageJsonLike): string {
             '  backup        Create a manual rollback backup snapshot.',
             '  uninstall     Remove the deployed orchestrator bundle and managed files; preserve TASK.md by default (--keep-task-file no removes it).',
             '  cleanup       Remove stale runtime artifacts and manage review-artifact storage policy.',
-            '  repair        Inspect and rebuild runtime indexes, protected manifests, and stale lock state.',
+            '  repair        Inspect and rebuild indexes, manifests, stale locks, and task-event suffixes.',
             '  gc            Extended cleanup with dry-run default, allowlist, stale locks, and isolation sandbox (alias: clean).',
             '  verify        Validate deployment consistency and rule contracts.',
             '  check-update  Compare current deployment with a newer npm package or local source.',

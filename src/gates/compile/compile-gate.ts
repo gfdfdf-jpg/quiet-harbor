@@ -1,8 +1,19 @@
+import { filterBuildOutputScopePaths } from '../../core/build-output-paths';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../core/constants';
-import { stringSha256, normalizePath, joinOrchestratorPath } from '../shared/helpers';
+import { parseCommandChain, splitCommandLine } from '../../core/command-line';
+import {
+    PACKAGE_MANAGER_EXECUTABLES, PACKAGE_MANAGER_VALUE_OPTIONS, NPM_VALUE_OPTIONS, PNPM_EXEC_VALUE_OPTIONS,
+    skipValidationCommandOptions as skipCompileCommandOptions,
+    parseValidationRunnerCommandText as parsePackageRunnerCommand,
+    resolveValidationCommandDispatch as compileCommandParts
+} from '../../core/validation-command-dispatch';
+import { inspectValidationCommand, type ValidationCommandPurpose } from '../../core/validation-command-contract';
+import { countFileLines, stringSha256, normalizePath, joinOrchestratorPath } from '../shared/helpers';
+import { canonicalPathList, pathListSha256 } from '../shared/canonical-path-list';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
+import { parseNumstatZ, type GitNumstatEntry } from '../../core/git-path-output';
 import {
     readStagedBlobFingerprints,
     type StagedBlobFingerprints
@@ -89,58 +100,81 @@ export function getCompileCommandProfile(command: string) {
 }
 
 export interface CompileCommandContractOptions {
+    purpose?: ValidationCommandPurpose;
     fullSuiteCommand?: string | null;
     allowFullTestCompileCommand?: boolean;
     allowFullTestCompileCommandReason?: string | null;
     allowUnconfiguredSentinel?: boolean;
 }
 
-function normalizeCompileCommandForContract(command: string): string {
-    return String(command || '')
-        .trim()
-        .replace(/\\/g, '/')
-        .replace(/\s+/g, ' ')
-        .toLowerCase();
+export function getCompileInvocationProfile(tokens: readonly string[]) {
+    return getCompileCommandProfile(compileProfileCommand(tokens.map(token => token.replace(/\\/gu, '/').toLowerCase()), tokens));
 }
 
-function commandTokensForContract(command: string): string[] {
-    return normalizeCompileCommandForContract(command)
-        .split(/\s+/)
-        .map((token) => token.trim())
-        .filter(Boolean);
+function literalInvocationIdentity(tokens: readonly string[]): string {
+    return JSON.stringify(tokens.map((token, index) => index === 0 && process.platform === 'win32'
+        ? path.win32.normalize(token).toLowerCase() : token));
 }
 
 function isMavenExecutableToken(token: string): boolean {
-    const normalized = token.replace(/^\.?\//, '');
-    return normalized === 'mvn' || normalized === 'mvnw' || normalized === 'mvnw.cmd';
+    const normalized = path.posix.basename(token);
+    return ['mvn', 'mvn.cmd', 'mvnw', 'mvnw.cmd'].includes(normalized);
 }
 
 function isGradleExecutableToken(token: string): boolean {
-    const normalized = token.replace(/^\.?\//, '');
-    return normalized === 'gradle' || normalized === 'gradlew' || normalized === 'gradlew.bat';
+    const normalized = path.posix.basename(token);
+    return ['gradle', 'gradle.bat', 'gradlew', 'gradlew.bat'].includes(normalized);
+}
+
+const MAVEN_VALUE_OPTIONS = new Set([
+    '-f', '--file', '-s', '--settings', '-gs', '--global-settings', '-t', '--toolchains',
+    '-gt', '--global-toolchains', '-l', '--log-file', '-P', '--activate-profiles', '-pl', '--projects',
+    '-rf', '--resume-from', '-b', '--builder', '-T', '--threads', '--color', '--metadata-update-policy'
+]);
+const GRADLE_VALUE_OPTIONS = new Set([
+    '-p', '--project-dir', '-g', '--gradle-user-home', '-I', '--init-script', '--project-cache-dir',
+    '--include-build', '-b', '--build-file', '-c', '--settings-file', '-D', '--system-prop',
+    '-P', '--project-prop', '--console', '--warning-mode', '--max-workers', '--priority', '--update-locks',
+    '--configuration-cache-problems', '--configuration-cache-max-problems',
+    '-F', '--dependency-verification', '-M', '--write-verification-metadata'
+]);
+const TEST_SUBCOMMAND_EXECUTABLES = new Set(['playwright', 'cypress', 'go', 'cargo', 'dotnet']);
+function findCompileToolExecutableIndex(
+    tokens: readonly string[], matches: (token: string) => boolean, rawTokens: readonly string[] = tokens
+): number {
+    const { executableIndex } = compileCommandParts(tokens, rawTokens);
+    return executableIndex < tokens.length && matches(tokens[executableIndex]) ? executableIndex : -1;
 }
 
 function hasMavenSkipTestsFlag(tokens: readonly string[]): boolean {
-    return tokens.some((token) => (
-        token === '-dskiptests'
-        || token === '-dskiptests=true'
-        || token === '-dmaven.test.skip=true'
-    ));
+    let skipTests = false;
+    let skipAllTests = false;
+    for (const token of tokens) {
+        const property = /^-D(skipTests|maven\.test\.skip)(?:=(.*))?$/u.exec(token);
+        if (!property) continue;
+        const enabled = property[2] === undefined || property[2].toLowerCase() === 'true';
+        if (property[1] === 'skipTests') skipTests = enabled;
+        else skipAllTests = enabled;
+    }
+    return skipTests || skipAllTests;
 }
 
-function getMavenLifecycleViolation(command: string): string | null {
-    const tokens = commandTokensForContract(command);
-    const executableIndex = tokens.findIndex(isMavenExecutableToken);
+function getMavenLifecycleViolation(tokens: readonly string[], rawTokens: readonly string[]): string | null {
+    const executableIndex = findCompileToolExecutableIndex(tokens, isMavenExecutableToken, rawTokens);
     if (executableIndex < 0) {
         return null;
     }
     const testBoundPhases = new Set(['test', 'package', 'verify', 'install', 'deploy']);
-    const goals = tokens.slice(executableIndex + 1).filter((token) => !token.startsWith('-'));
-    const violatingGoal = goals.find((goal) => testBoundPhases.has(goal));
-    if (!violatingGoal) {
-        return null;
+    const contractTokens: string[] = [];
+    for (let index = executableIndex + 1; index < tokens.length; index += 1) {
+        const token = rawTokens[index];
+        if (token === '-D' || token === '--define') contractTokens.push('-D' + (rawTokens[++index] || ''));
+        else if (MAVEN_VALUE_OPTIONS.has(token)) index += 1;
+        else contractTokens.push(token.startsWith('--define=') ? '-D' + token.slice('--define='.length) : token);
     }
-    if (violatingGoal !== 'test' && hasMavenSkipTestsFlag(tokens)) {
+    const skipTests = hasMavenSkipTestsFlag(contractTokens);
+    const violatingGoal = contractTokens.find((goal) => testBoundPhases.has(goal.toLowerCase()) && (goal.toLowerCase() === 'test' || !skipTests));
+    if (!violatingGoal) {
         return null;
     }
     return `Maven phase '${violatingGoal}' is test-bound; use 'compile' or 'test-compile' for compile-gate, or move this command to full-suite validation.`;
@@ -167,12 +201,17 @@ function getGradleExcludedTestTasks(tokens: readonly string[]): string[] {
     const excludedTasks: string[] = [];
     for (let index = 0; index < tokens.length; index += 1) {
         const token = tokens[index];
+        if (GRADLE_VALUE_OPTIONS.has(token)) {
+            index += 1;
+            continue;
+        }
         let excludedTask: string | null = null;
         if (token === '-x' || token === '--exclude-task') {
-            excludedTask = tokens[index + 1] || null;
+            excludedTask = tokens[++index] || null;
         } else if (token.startsWith('--exclude-task=')) {
             excludedTask = token.slice('--exclude-task='.length);
         }
+        excludedTask = excludedTask?.replace(/\\/g, '/').toLowerCase() || null;
         if (excludedTask && getGradleTaskName(excludedTask) === 'test') {
             excludedTasks.push(excludedTask);
         }
@@ -196,7 +235,7 @@ function getGradleTaskTokensForContract(tokens: readonly string[], executableInd
     const rawTokens = tokens.slice(executableIndex + 1);
     for (let index = 0; index < rawTokens.length; index += 1) {
         const token = rawTokens[index];
-        if (token === '-x' || token === '--exclude-task') {
+        if (GRADLE_VALUE_OPTIONS.has(token) || token === '-x' || token === '--exclude-task') {
             index += 1;
             continue;
         }
@@ -206,29 +245,27 @@ function getGradleTaskTokensForContract(tokens: readonly string[], executableInd
         if (token.startsWith('-')) {
             continue;
         }
-        tasks.push(token);
+        tasks.push(token.replace(/\\/g, '/').toLowerCase());
     }
     return tasks;
 }
 
-function isGradleTestTokenOnlyExcluded(command: string): boolean {
-    const tokens = commandTokensForContract(command);
-    const executableIndex = tokens.findIndex(isGradleExecutableToken);
-    if (executableIndex < 0 || !hasGradleExcludedTestTask(tokens)) {
+function isGradleTestTokenOnlyExcluded(tokens: readonly string[], rawTokens: readonly string[]): boolean {
+    const executableIndex = findCompileToolExecutableIndex(tokens, isGradleExecutableToken, rawTokens);
+    if (executableIndex < 0 || !hasGradleExcludedTestTask(rawTokens.slice(executableIndex + 1))) {
         return false;
     }
-    return !getGradleTaskTokensForContract(tokens, executableIndex)
+    return !getGradleTaskTokensForContract(rawTokens, executableIndex)
         .map(getGradleTaskName)
         .includes('test');
 }
 
-function getGradleLifecycleViolation(command: string): string | null {
-    const tokens = commandTokensForContract(command);
-    const executableIndex = tokens.findIndex(isGradleExecutableToken);
+function getGradleLifecycleViolation(tokens: readonly string[], rawTokens: readonly string[]): string | null {
+    const executableIndex = findCompileToolExecutableIndex(tokens, isGradleExecutableToken, rawTokens);
     if (executableIndex < 0) {
         return null;
     }
-    const taskTokens = getGradleTaskTokensForContract(tokens, executableIndex);
+    const taskTokens = getGradleTaskTokensForContract(rawTokens, executableIndex);
     const taskNames = taskTokens.map(getGradleTaskName);
     if (taskNames.includes('test')) {
         return "Gradle task 'test' runs tests; use 'assemble', 'classes', or 'testClasses' for compile-gate, or move this command to full-suite validation.";
@@ -236,7 +273,7 @@ function getGradleLifecycleViolation(command: string): string | null {
     if (taskNames.includes('check')) {
         return "Gradle task 'check' is a verification lifecycle task; use 'assemble', 'classes', or 'testClasses' for compile-gate, or move this command to full-suite validation.";
     }
-    const excludedTestTasks = getGradleExcludedTestTasks(tokens);
+    const excludedTestTasks = getGradleExcludedTestTasks(rawTokens.slice(executableIndex + 1));
     const buildTasks = taskTokens.filter((task) => getGradleTaskName(task) === 'build');
     const hasUnexcludedBuildTask = buildTasks.some((task) => !isGradleBuildTaskTestExcluded(task, excludedTestTasks));
     if (hasUnexcludedBuildTask) {
@@ -245,39 +282,98 @@ function getGradleLifecycleViolation(command: string): string | null {
     return null;
 }
 
-export function getCompileCommandContractViolations(
+function assessCompileCommandContract(
     command: string,
     options: CompileCommandContractOptions = {}
-): string[] {
+): { hints: string[]; matchesConfiguredSuite: boolean } {
     const trimmedCommand = String(command || '').trim();
+    if (!trimmedCommand) return { hints: [], matchesConfiguredSuite: false };
+    const commands = parseCommandChain(command);
     const violations: string[] = [];
-    if (!trimmedCommand) {
-        return violations;
+    let matchesConfiguredSuite = false;
+    const configuredFullSuiteTokens = splitCommandLine(options.fullSuiteCommand || '');
+    const configuredFullSuiteIdentity = literalInvocationIdentity(configuredFullSuiteTokens);
+    for (const commandTokens of commands) {
+        const tokens = commandTokens.map((token) => token.replace(/\\/g, '/').toLowerCase());
+        if (configuredFullSuiteTokens.length && literalInvocationIdentity(commandTokens) === configuredFullSuiteIdentity) {
+            matchesConfiguredSuite = true;
+            violations.push('matches the configured full-suite validation command');
+        }
+        const { executableIndexes, commandText, delegatedTokens } = compileCommandParts(tokens, commandTokens);
+        if (configuredFullSuiteTokens.length && executableIndexes.some((index) => index > 0
+            && literalInvocationIdentity(commandTokens.slice(index)) === configuredFullSuiteIdentity)) {
+            matchesConfiguredSuite = true;
+            violations.push('matches the configured full-suite validation command');
+        }
+        if (delegatedTokens) {
+            // WSL --exec delegates argv, not executable shell text; never join or reparse its data.
+            commands.push(delegatedTokens);
+            continue;
+        }
+        if (commandText !== undefined) {
+            // These operands are executable text; ordinary argv values remain data.
+            for (const delegated of parsePackageRunnerCommand(commandText)) commands.push(delegated);
+            continue;
+        }
+        const profile = getCompileCommandProfile(compileProfileCommand(tokens, commandTokens));
+        if (profile.kind === 'test' && findCompileToolExecutableIndex(tokens, isMavenExecutableToken, commandTokens) < 0
+            && !isGradleTestTokenOnlyExcluded(tokens, commandTokens)) {
+            violations.push('is classified as a test command');
+        }
+        const mavenViolation = getMavenLifecycleViolation(tokens, commandTokens);
+        if (mavenViolation) violations.push(mavenViolation);
+        const gradleViolation = getGradleLifecycleViolation(tokens, commandTokens);
+        if (gradleViolation) violations.push(gradleViolation);
     }
+    return { hints: [...new Set(violations)], matchesConfiguredSuite };
+}
 
-    const configuredFullSuiteCommand = normalizeCompileCommandForContract(options.fullSuiteCommand || '');
-    if (
-        configuredFullSuiteCommand
-        && normalizeCompileCommandForContract(trimmedCommand) === configuredFullSuiteCommand
-    ) {
-        violations.push('matches the configured full-suite validation command');
-    }
+export function getCompileCommandContractHints(command: string, options: CompileCommandContractOptions = {}): string[] {
+    return assessCompileCommandContract(command, options).hints;
+}
 
-    const profile = getCompileCommandProfile(trimmedCommand);
-    if (profile.kind === 'test' && !isGradleTestTokenOnlyExcluded(trimmedCommand)) {
-        violations.push('is classified as a test command');
-    }
+/** @deprecated Legacy diagnostic name; these hints never authorize or reject execution. */
+export const getCompileCommandContractViolations = getCompileCommandContractHints;
 
-    const mavenViolation = getMavenLifecycleViolation(trimmedCommand);
-    if (mavenViolation) {
-        violations.push(mavenViolation);
+function compileProfileCommand(tokens: readonly string[], rawTokens: readonly string[]): string {
+    const { executable, args, rawArgs } = compileCommandParts(tokens, rawTokens);
+    let commandArgs: string[] = [];
+    if (PACKAGE_MANAGER_EXECUTABLES.has(executable)) {
+        const valueOptions = executable === 'npm' ? NPM_VALUE_OPTIONS
+            : executable === 'pnpm' ? PNPM_EXEC_VALUE_OPTIONS : PACKAGE_MANAGER_VALUE_OPTIONS;
+        const scriptIndex = skipCompileCommandOptions(rawArgs, 1, valueOptions);
+        commandArgs = args[0] === 'run' ? [args[0], args[scriptIndex] || ''] : args.slice(0, 1);
+    } else if (TEST_SUBCOMMAND_EXECUTABLES.has(executable)) {
+        commandArgs = args.slice(0, 1);
+    } else if (/^(?:python(?:\d+(?:\.\d+)*)?|py)$/u.test(executable)) {
+        commandArgs = pythonModuleArguments(rawArgs);
     }
-    const gradleViolation = getGradleLifecycleViolation(trimmedCommand);
-    if (gradleViolation) {
-        violations.push(gradleViolation);
-    }
+    return [executable, ...commandArgs].map(compileProfileArgument).join(' ');
+}
 
-    return [...new Set(violations)];
+function pythonModuleArguments(args: readonly string[]): string[] {
+    for (let index = 0; index < args.length; index += 1) {
+        const token = args[index];
+        if (token === '-' || token === '--' || !token.startsWith('-')) return [];
+        if (token === '--check-hash-based-pycs') {
+            index += 1;
+            continue;
+        }
+        const argumentOption = /^-[bBdEhiIOPqRsSuvVx]*([cmWX])(.*)$/u.exec(token);
+        if (!argumentOption) continue;
+        if (argumentOption[1] === 'c') return [];
+        if (argumentOption[1] === 'm') return ['-m', argumentOption[2] || args[index + 1] || ''];
+        if (!argumentOption[2]) index += 1;
+    }
+    return [];
+}
+
+function compileProfileArgument(token: string): string {
+    if (!/\s/u.test(token)) return token;
+    // Profiling must not treat whitespace inside one argv value as command separators.
+    return JSON.stringify(token).replace(/\s/gu, (character) => (
+        '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0')
+    ));
 }
 
 function validateCompileCommandContract(
@@ -285,7 +381,10 @@ function validateCompileCommandContract(
     rulePath: string,
     options: CompileCommandContractOptions
 ): void {
-    const violations = getCompileCommandContractViolations(command, options);
+    const assessment = assessCompileCommandContract(command, options);
+    const violations: string[] = assessment.matchesConfiguredSuite
+        ? ['matches the configured full-suite validation command'] : [];
+    if (options.purpose && options.purpose !== 'compile') violations.push('declared purpose is not compile');
     if (violations.length === 0) {
         return;
     }
@@ -318,12 +417,8 @@ export function validateCompileGateCommand(
     if (/^\s*<[^>]+>\s*$/.test(trimmedCommand)) {
         throw new Error(`Compile command placeholder is unresolved in ${sourceLabel}: ${trimmedCommand}`);
     }
-    if (/\borg\.apache\.maven\.wrapper\.mavenwrappermain\b/i.test(trimmedCommand)) {
-        throw new Error(
-            `Compile command anti-pattern detected in ${sourceLabel}: ` +
-            "use wrapper entrypoint script (for example './mvnw' or '.\\mvnw.cmd') instead of MavenWrapperMain class invocation."
-        );
-    }
+    const admission = inspectValidationCommand(command, 'compile', { allowConjunction: true });
+    if (!admission.supported) throw new Error(`Invalid compile command in ${sourceLabel}: ${admission.violation}`);
     validateCompileCommandContract(trimmedCommand, sourceLabel, options);
 }
 
@@ -460,8 +555,7 @@ export function buildScopeContentFingerprint(
         return getSplitCheckpointWorkspaceSnapshot(repoRoot, source, changedFiles).scope_content_sha256;
     }
     const useStaged = ['git_staged_only', 'git_staged_plus_untracked'].includes(source);
-    const normalizedChangedFiles = [...new Set(changedFiles.map((entry) => normalizePath(entry)).filter(Boolean))]
-        .sort();
+    const normalizedChangedFiles = canonicalPathList(changedFiles.map((entry) => normalizePath(entry)).filter(Boolean));
     const resolvedStagedBlobFingerprints = useStaged
         ? stagedBlobFingerprints || readStagedBlobFingerprints(repoRoot, normalizedChangedFiles)
         : undefined;
@@ -478,13 +572,13 @@ export function buildScopeContentFingerprint(
 export interface WorkspaceSnapshotGitGeneration {
     readonly repo_root: string;
     readClassification(explicitUntrackedPaths: readonly string[]): GitChangeClassificationResult;
-    readNumstat(useStaged: boolean): readonly string[];
+    readNumstat(useStaged: boolean): readonly GitNumstatEntry[];
     readStagedBlobFingerprints(relativePaths: readonly string[]): StagedBlobFingerprints;
 }
 
 const workspaceSnapshotGitGenerations = new WeakSet<WorkspaceSnapshotGitGeneration>();
 
-function runWorkspaceSnapshotGitLines(repoRoot: string, args: string[], failMsg: string): string[] {
+function runWorkspaceSnapshotGitNumstat(repoRoot: string, args: string[], failMsg: string): GitNumstatEntry[] {
     const result = spawnSyncWithTimeout('git', ['-C', String(repoRoot), ...args], {
         encoding: 'utf8',
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -501,7 +595,7 @@ function runWorkspaceSnapshotGitLines(repoRoot: string, args: string[], failMsg:
         const errText = String(result.stderr || '').trim();
         throw new Error(`${failMsg} git exited with code ${result.status}. ${errText}`);
     }
-    return String(result.stdout || '').split(/\r?\n/).filter((line) => line.trim());
+    return parseNumstatZ(String(result.stdout || ''));
 }
 
 function normalizeGenerationPaths(relativePaths: readonly string[]): string[] {
@@ -516,7 +610,7 @@ export function createWorkspaceSnapshotGitGeneration(repoRoot: string): Workspac
     const resolvedRepoRoot = path.resolve(repoRoot);
     let classificationSnapshot: GitChangeClassificationSnapshot | null = null;
     const classifications = new Map<string, GitChangeClassificationResult>();
-    const numstatByTarget = new Map<boolean, readonly string[]>();
+    const numstatByTarget = new Map<boolean, readonly GitNumstatEntry[]>();
 
     function readClassificationSnapshot(): GitChangeClassificationSnapshot {
         classificationSnapshot ??= collectGitChangeClassificationSnapshot(resolvedRepoRoot, {
@@ -540,15 +634,20 @@ export function createWorkspaceSnapshotGitGeneration(repoRoot: string): Workspac
             classifications.set(key, classification);
             return classification;
         },
-        readNumstat(useStaged: boolean): readonly string[] {
+        readNumstat(useStaged: boolean): readonly GitNumstatEntry[] {
             const cached = numstatByTarget.get(useStaged);
             if (cached) return cached;
-            const args = ['diff', '--numstat', '--diff-filter=ACDMRTUXB', useStaged ? '--cached' : 'HEAD'];
-            const rows = Object.freeze(runWorkspaceSnapshotGitLines(
+            if (readClassificationSnapshot().classification.changes.length === 0) {
+                const empty = Object.freeze([] as GitNumstatEntry[]);
+                numstatByTarget.set(useStaged, empty);
+                return empty;
+            }
+            const args = ['diff', '--numstat', '-z', '--diff-filter=ACDMRTUXB', useStaged ? '--cached' : 'HEAD'];
+            const rows = Object.freeze(runWorkspaceSnapshotGitNumstat(
                 resolvedRepoRoot,
                 args,
                 'Failed to collect changed files snapshot.'
-            ));
+            ).map((entry) => Object.freeze(entry)));
             numstatByTarget.set(useStaged, rows);
             return rows;
         },
@@ -600,6 +699,8 @@ export function getWorkspaceSnapshot(
             git_change_classification: null,
             authorized_files: snapshot.changed_files,
             authorized_files_count: snapshot.changed_files_count,
+            ignored_build_output_files: [] as string[],
+            ignored_build_output_files_count: 0,
             authorized_files_sha256: snapshot.changed_files_sha256
         };
     }
@@ -633,7 +734,12 @@ export function getWorkspaceSnapshot(
         .filter((item: string) => !isIgnoredWorkspaceSnapshotPath(item))
         .sort();
     const explicitSplit = splitGeneratedRuntimeControlPlaneArtifacts(allNormalizedExplicit, generatedRuntimeSplitOptions);
-    const normalizedExplicit = explicitSplit.reviewableFiles;
+    const normalizedExplicit = filterBuildOutputScopePaths(repoRoot, explicitSplit.reviewableFiles);
+    const includedExplicitFiles = new Set(normalizedExplicit);
+    const ignoredBuildOutputFiles = source === 'explicit_changed_files'
+        ? explicitSplit.reviewableFiles.filter(file => !includedExplicitFiles.has(file)).sort()
+        : [];
+
     const ignoredGeneratedRuntimeFiles = [
         ...rawExplicitSplit.ignoredGeneratedRuntimeFiles,
         ...explicitSplit.ignoredGeneratedRuntimeFiles
@@ -664,7 +770,7 @@ export function getWorkspaceSnapshot(
             generatedRuntimeSplitOptions
         );
         ignoredGeneratedRuntimeFiles.push(...canonicalSplit.ignoredGeneratedRuntimeFiles);
-        const normalizedChanged = [...new Set(canonicalSplit.reviewableFiles)].sort();
+        const normalizedChanged = canonicalPathList(canonicalSplit.reviewableFiles);
         const normalizedChangedSet = new Set(normalizedChanged);
         const gitChangeClassification = selectGitChangeClassificationLayers(completeGitClassification, {
             layers: selectedGitLayers,
@@ -674,32 +780,27 @@ export function getWorkspaceSnapshot(
 
         let additionsTotal = 0, deletionsTotal = 0;
         if (normalizedExplicit.length > 0) {
-            try {
-                const numstatLines = authenticatedGitGeneration
-                    ? authenticatedGitGeneration.readNumstat(false)
-                    : runWorkspaceSnapshotGitLines(
-                        repoRoot,
-                        ['diff', '--numstat', '--diff-filter=ACDMRTUXB', 'HEAD', '--', ...normalizedExplicit],
-                        'Failed numstat'
-                    );
-                for (const line of numstatLines) {
-                    const parts = line.split('\t');
-                    if (parts.length >= 3) {
-                        const changedPath = normalizePath(extractNewPathFromNumstat(parts.slice(2).join('\t')));
-                        if (!changedPath || isIgnoredWorkspaceSnapshotPath(changedPath)) continue;
-                        if (!normalizedChangedSet.has(changedPath)) continue;
-                        const additions = /^\d+$/.test(parts[0]) ? parseInt(parts[0], 10) : 0;
-                        const deletions = /^\d+$/.test(parts[1]) ? parseInt(parts[1], 10) : 0;
-                        additionsTotal += additions;
-                        deletionsTotal += deletions;
-                        changedFileStats[changedPath] = {
-                            additions,
-                            deletions,
-                            changed_lines: additions + deletions
-                        };
-                    }
-                }
-            } catch { /* best effort */ }
+            const numstatEntries = authenticatedGitGeneration
+                ? authenticatedGitGeneration.readNumstat(false)
+                : runWorkspaceSnapshotGitNumstat(
+                    repoRoot,
+                    ['diff', '--numstat', '-z', '--diff-filter=ACDMRTUXB', 'HEAD', '--', ...normalizedExplicit],
+                    'Failed numstat'
+                );
+            for (const entry of numstatEntries) {
+                const changedPath = normalizePath(entry.path);
+                if (!changedPath || isIgnoredWorkspaceSnapshotPath(changedPath)) continue;
+                if (!normalizedChangedSet.has(changedPath)) continue;
+                const additions = entry.additions ?? 0;
+                const deletions = entry.deletions ?? 0;
+                additionsTotal += additions;
+                deletionsTotal += deletions;
+                changedFileStats[changedPath] = {
+                    additions,
+                    deletions,
+                    changed_lines: additions + deletions
+                };
+            }
         }
 
         if (includeUntracked) {
@@ -713,9 +814,12 @@ export function getWorkspaceSnapshot(
                 };
             }
         }
+        for (const item of normalizedChanged) {
+            changedFileStats[item] ??= { additions: 0, deletions: 0, changed_lines: 0 };
+        }
 
         const changedLinesTotal = additionsTotal + deletionsTotal;
-        const filesFingerprint = stringSha256(normalizedChanged.join('\n'));
+        const filesFingerprint = pathListSha256(normalizedChanged);
         const authorizedFilesFingerprint = stringSha256(normalizedExplicit.join('\n'));
         const contentFingerprint = buildScopeContentFingerprint(repoRoot, source, normalizedChanged);
         const scopeFingerprint = stringSha256(
@@ -730,6 +834,8 @@ export function getWorkspaceSnapshot(
             authorized_files_count: normalizedExplicit.length,
             authorized_files_sha256: authorizedFilesFingerprint,
             changed_files: normalizedChanged, changed_files_count: normalizedChanged.length,
+            ignored_build_output_files: ignoredBuildOutputFiles,
+            ignored_build_output_files_count: ignoredBuildOutputFiles.length,
             ignored_generated_runtime_files: [...new Set(ignoredGeneratedRuntimeFiles)].sort(),
             ignored_generated_runtime_files_count: new Set(ignoredGeneratedRuntimeFiles).size,
             additions_total: additionsTotal, deletions_total: deletionsTotal,
@@ -760,7 +866,7 @@ export function getWorkspaceSnapshot(
         generatedRuntimeSplitOptions
     );
     ignoredGeneratedRuntimeFiles.push(...canonicalSplit.ignoredGeneratedRuntimeFiles);
-    const normalizedChanged = [...new Set(canonicalSplit.reviewableFiles)].sort();
+    const normalizedChanged = canonicalPathList(canonicalSplit.reviewableFiles);
     const normalizedChangedSet = new Set(normalizedChanged);
     const gitChangeClassification = selectGitChangeClassificationLayers(completeGitClassification, {
         layers: selectedGitLayers,
@@ -768,24 +874,21 @@ export function getWorkspaceSnapshot(
         context: `workspace snapshot detection_source=${source}`
     });
 
-    const diffArgs = ['diff', '--numstat', '--diff-filter=ACDMRTUXB'];
+    const diffArgs = ['diff', '--numstat', '-z', '--diff-filter=ACDMRTUXB'];
     diffArgs.push(useStaged ? '--cached' : 'HEAD');
     const numstatOutput = authenticatedGitGeneration
         ? authenticatedGitGeneration.readNumstat(useStaged)
-        : runWorkspaceSnapshotGitLines(repoRoot, diffArgs, 'Failed to collect changed files snapshot.');
+        : runWorkspaceSnapshotGitNumstat(repoRoot, diffArgs, 'Failed to collect changed files snapshot.');
 
     // Extract both file names and line counts from the single numstat call
     const diffFileStats: Record<string, { additions: number; deletions: number; changed_lines: number }> = {};
     let additionsTotal = 0, deletionsTotal = 0;
-    for (const row of numstatOutput) {
-        const parts = row.split('\t');
-        if (parts.length < 3) continue;
-        const filePath = extractNewPathFromNumstat(parts.slice(2).join('\t'));
-        const normalizedFilePath = normalizePath(filePath);
+    for (const entry of numstatOutput) {
+        const normalizedFilePath = normalizePath(entry.path);
         if (!normalizedFilePath || isIgnoredWorkspaceSnapshotPath(normalizedFilePath)) continue;
         if (!normalizedChangedSet.has(normalizedFilePath)) continue;
-        const additions = /^\d+$/.test(parts[0]) ? parseInt(parts[0], 10) : 0;
-        const deletions = /^\d+$/.test(parts[1]) ? parseInt(parts[1], 10) : 0;
+        const additions = entry.additions ?? 0;
+        const deletions = entry.deletions ?? 0;
         additionsTotal += additions;
         deletionsTotal += deletions;
         diffFileStats[normalizedFilePath] = {
@@ -806,9 +909,12 @@ export function getWorkspaceSnapshot(
             };
         }
     }
+    for (const item of normalizedChanged) {
+        diffFileStats[item] ??= { additions: 0, deletions: 0, changed_lines: 0 };
+    }
 
     const changedLinesTotal = additionsTotal + deletionsTotal;
-    const filesFingerprint = stringSha256(normalizedChanged.join('\n'));
+    const filesFingerprint = pathListSha256(normalizedChanged);
     const contentFingerprint = buildScopeContentFingerprint(
         repoRoot,
         source,
@@ -828,6 +934,8 @@ export function getWorkspaceSnapshot(
         authorized_files_count: normalizedChanged.length,
         authorized_files_sha256: filesFingerprint,
         changed_files: normalizedChanged, changed_files_count: normalizedChanged.length,
+        ignored_build_output_files: ignoredBuildOutputFiles,
+        ignored_build_output_files_count: ignoredBuildOutputFiles.length,
         ignored_generated_runtime_files: [...new Set(ignoredGeneratedRuntimeFiles)].sort(),
         ignored_generated_runtime_files_count: new Set(ignoredGeneratedRuntimeFiles).size,
         additions_total: additionsTotal, deletions_total: deletionsTotal,
@@ -844,15 +952,7 @@ function countWorktreeFileLines(repoRoot: string, relativePath: string): number 
     if (!normalized || getSafeWorktreePathState(repoRoot, normalized).status !== 'file') {
         return 0;
     }
-    const filePath = path.join(repoRoot, normalized);
-    try {
-        let count = 0;
-        const content = fs.readFileSync(filePath, 'utf8');
-        for (const line of content.split(/\r?\n/)) {
-            if (line.trimEnd() !== '') count++;
-        }
-        return count;
-    } catch { return 0; }
+    return countFileLines(path.join(repoRoot, normalized));
 }
 
 function resolvePreflightContainingGitRoot(preflightPath: string): string {
@@ -896,7 +996,7 @@ export function getPreflightContext(preflightPath: string, taskId: string) {
         throw new Error('Preflight field `required_reviews` is required.');
     }
 
-    const preflightChangedFiles = [...new Set(
+    const preflightChangedFiles: string[] = [...new Set<string>(
         (preflightObject.changed_files || []).map((f: string) => normalizePath(String(f).replace(/\\/g, '/'))).filter(Boolean)
     )].sort();
     const preflightAuthorizedFiles: string[] = [...new Set<string>(
@@ -944,7 +1044,7 @@ export function getPreflightContext(preflightPath: string, taskId: string) {
         changed_files: preflightChangedFiles,
         changed_files_count: preflightChangedFiles.length,
         changed_lines_total: changedLinesTotal,
-        changed_files_sha256: actualChangedFilesSha256 || stringSha256(preflightChangedFiles.join('\n')),
+        changed_files_sha256: actualChangedFilesSha256 || pathListSha256(preflightChangedFiles),
         scope_sha256: scopeSha256 || null,
         scope_content_sha256: scopeContentSha256 || null,
         budget_forecast: preflightObject.budget_forecast ?? null

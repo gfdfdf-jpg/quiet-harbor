@@ -1,5 +1,13 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
+import { readTaskTimelineCadenceWindow } from '../../gate-runtime/timeline/task-events-integrity';
+import { selectReviewCadence } from '../review-attempts/review-cadence-window';
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { resolveValidationSemanticReviewLanes, type EffectiveReviewSnapshot } from '../../policy/effective-review-snapshot';
+import type { ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
     DEFAULT_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL,
@@ -12,6 +20,7 @@ import {
     assessQualityChecklistAnswersTemplateFile,
     assessQualityChecklistPolicyCompatibility,
     buildQualityChecklistArtifact,
+    buildQualityChecklistAnswersTemplate,
     buildQualityChecklistCadenceSkipArtifact,
     materializeQualityChecklistAnswersTemplate,
     QUALITY_CHECKLIST_ID,
@@ -45,12 +54,22 @@ import {
     assessTrustBoundaryAnalysisApplicability,
     TRUST_BOUNDARY_ANALYSIS_RULE_ID
 } from '../../core/trust-boundary-analysis';
-import { readTaskTimelineEventLikes } from './next-step-review-timeline-evidence';
+import { readImmutableTaskTimelineEventLikes } from './next-step-review-timeline-evidence';
+import { currentProjectValidationAuthority } from '../project-validation/authority';
+import { readQualityValidationPhaseAnalysis } from '../review-context/review-context-trust-boundary-analysis';
+import { inspectQualityValidationPhases, type QualityValidationPhases } from '../quality-checklist/quality-checklist-validation-phases';
+import {
+    createNextStepEffectPlanner,
+    NextStepEffectPlanStaleError,
+    type NextStepEffectController
+} from './next-step-effects';
 
 export type NextStepQualityChecklistEvidenceStatus = 'disabled' | 'not_required' | 'missing' | 'invalid' | 'stale' | 'current';
-export type NextStepQualityChecklistEffect = 'disabled' | 'not_required' | 'missing' | 'invalid' | 'stale' | 'passed' | 'helped' | 'warned' | 'required_rework' | 'skipped_cadence';
+export type NextStepQualityChecklistEffect = 'disabled' | 'not_required' | 'missing' | 'invalid' | 'stale' | 'passed' | 'helped' | 'warned' | 'required_rework' | 'skipped_cadence' | 'validation_pending';
 
 export interface NextStepQualityChecklistReadiness {
+    validationPhases?: QualityValidationPhases;
+    validationRejection?: string;
     enabled: boolean;
     required: boolean;
     ready: boolean;
@@ -100,6 +119,148 @@ function fileExists(filePath: string): boolean {
     return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
 }
 
+function currentAnswersTemplatePolicySha256(options: {
+    binding: Record<string, unknown>;
+    template: Record<string, unknown>;
+}): string | null {
+    if (!Array.isArray(options.binding.active_rule_ids)
+        || !Array.isArray(options.template.active_rule_ids)
+        || !isPlainRecord(options.binding.active_rule_fingerprints)
+        || !isPlainRecord(options.template.active_rule_fingerprints)) {
+        return null;
+    }
+    const bindingFingerprints = options.binding.active_rule_fingerprints;
+    const templateFingerprints = options.template.active_rule_fingerprints;
+    const bindingRuleIds = options.binding.active_rule_ids.map((entry) => (countNextStepWork('visit:next-step-quality-checklist-readiness:128'), String(entry || '').trim()));
+    const templateRuleIds = options.template.active_rule_ids.map((entry) => (countNextStepWork('visit:next-step-quality-checklist-readiness:129'), String(entry || '').trim()));
+    if (
+        bindingRuleIds.some((ruleId) => (countNextStepWork('visit:next-step-quality-checklist-readiness:131'), !ruleId))
+        || JSON.stringify(bindingRuleIds) !== JSON.stringify(templateRuleIds)
+    ) {
+        return null;
+    }
+    const fingerprints = bindingRuleIds.map((ruleId) => {
+        countNextStepWork('visit:next-step-quality-checklist-readiness:136');
+        const bindingFingerprint = String(bindingFingerprints[ruleId] || '')
+            .trim()
+            .toLowerCase();
+        const templateFingerprint = String(templateFingerprints[ruleId] || '')
+            .trim()
+            .toLowerCase();
+        return /^[a-f0-9]{64}$/u.test(bindingFingerprint) && bindingFingerprint === templateFingerprint
+            ? [ruleId, bindingFingerprint]
+            : null;
+    });
+    if (fingerprints.some((entry) => (countNextStepWork('visit:next-step-quality-checklist-readiness:147'), entry === null))) {
+        return null;
+    }
+    return createHash('sha256').update(JSON.stringify({
+        schema_version: 1,
+        active_rule_ids: bindingRuleIds,
+        active_rule_fingerprints: fingerprints
+    })).digest('hex');
+}
+
+function qualityChecklistAnswersMaterializationRequired(options: {
+    repoRoot: string;
+    taskId: string;
+    preflightPath: string;
+    refreshIfOlderThanUtc: string | null;
+    answersPath?: string;
+}): boolean {
+    const answersPath = options.answersPath
+        ?? resolveDefaultQualityChecklistAnswersTemplatePath(options.repoRoot, options.taskId);
+    const assessment = assessQualityChecklistAnswersTemplateFile({
+        repoRoot: options.repoRoot,
+        taskId: options.taskId,
+        preflightPath: options.preflightPath,
+        answersPath
+    });
+    if (assessment.status !== 'current' || !assessment.template) {
+        return true;
+    }
+    const refreshThreshold = Date.parse(String(options.refreshIfOlderThanUtc || ''));
+    const templateTimestamp = Date.parse(String(assessment.template.timestamp_utc || ''));
+    if (Number.isFinite(refreshThreshold) && (!Number.isFinite(templateTimestamp) || templateTimestamp <= refreshThreshold)) {
+        return true;
+    }
+    const bindingPath = `${answersPath}.binding.json`;
+    if (!fileExists(bindingPath)) {
+        return true;
+    }
+    try {
+        const binding = JSON.parse(fs.readFileSync(bindingPath, 'utf8')) as Record<string, unknown>;
+        const template = assessment.template as unknown as Record<string, unknown>;
+        const expectedPolicySha256 = currentAnswersTemplatePolicySha256({ binding, template });
+        const scalarKeys = [
+            'task_id',
+            'checklist_id',
+            'preflight_path',
+            'preflight_sha256',
+            'workflow_config_path',
+            'workflow_config_sha256',
+            'effective_policy_sha256'
+        ];
+        if (
+            binding.schema_version !== 1
+            || binding.event_source !== 'quality-checklist-answers-template-binding'
+            || normalizePath(binding.answers_path) !== normalizePath(answersPath)
+            || scalarKeys.some((key) => (countNextStepWork('visit:next-step-quality-checklist-readiness:201'), binding[key] !== template[key]))
+            || JSON.stringify(binding.active_rule_ids) !== JSON.stringify(template.active_rule_ids)
+            || !expectedPolicySha256
+            || binding.answers_template_policy_sha256 !== expectedPolicySha256
+        ) {
+            return true;
+        }
+        const bindingSha256 = fileSha256(bindingPath);
+        const eventsRoot = joinOrchestratorPath(options.repoRoot, path.join('runtime', 'task-events'));
+        return !readImmutableTaskTimelineEventLikes(eventsRoot, options.taskId, 'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED').some((event) => {
+            countNextStepWork('visit:next-step-quality-checklist-readiness:210');
+            if (String(event.event_type || '') !== 'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED') {
+                return false;
+            }
+            const details = isPlainRecord(event.details) ? event.details : {};
+            return normalizePath(details.answers_path) === normalizePath(answersPath)
+                && normalizePath(details.binding_path) === normalizePath(bindingPath)
+                && String(details.binding_sha256 || '').trim().toLowerCase() === bindingSha256
+                && String(details.answers_template_policy_sha256 || '').trim().toLowerCase()
+                    === String(binding.answers_template_policy_sha256).trim().toLowerCase();
+        });
+    } catch {
+        return true;
+    }
+}
+
+function resolveBoundQualityChecklistAnswersPath(options: {
+    repoRoot: string;
+    taskId: string;
+    preflightPath: string;
+    refreshIfOlderThanUtc: string | null;
+}): string {
+    const defaultPath = resolveDefaultQualityChecklistAnswersTemplatePath(options.repoRoot, options.taskId);
+    if (!qualityChecklistAnswersMaterializationRequired({ ...options, answersPath: defaultPath })) {
+        return defaultPath;
+    }
+    const repairPrefix = `${normalizePath(defaultPath)}.repair.json`;
+    const eventsRoot = joinOrchestratorPath(options.repoRoot, path.join('runtime', 'task-events'));
+    const events = readImmutableTaskTimelineEventLikes(eventsRoot, options.taskId, 'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED');
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:next-step-quality-checklist-readiness:239');
+        const event = events[index];
+        if (String(event.event_type || '') !== 'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED') continue;
+        const details = isPlainRecord(event.details) ? event.details : {};
+        const candidate = normalizePath(details.answers_path);
+        if (!candidate.startsWith(repairPrefix)) continue;
+        const suffix = candidate.slice(repairPrefix.length);
+        if (suffix !== '' && suffix !== '.recovery.json'
+            && !/^\.recovery\.(?:[2-9]|[1-9]\d+)\.json$/u.test(suffix)) continue;
+        if (!qualityChecklistAnswersMaterializationRequired({ ...options, answersPath: candidate })) {
+            return candidate;
+        }
+    }
+    return defaultPath;
+}
+
 function parseOptionalNumberField(value: unknown): number | null {
     if (typeof value === 'number' && Number.isFinite(value)) {
         return value;
@@ -136,7 +297,7 @@ function preflightChangedFiles(preflight: Record<string, unknown> | null): strin
         return [];
     }
     return preflight.changed_files
-        .map((entry) => String(entry || '').replace(/\\/g, '/').trim())
+        .map((entry) => (countNextStepWork('visit:next-step-quality-checklist-readiness:290'), String(entry || '').replace(/\\/g, '/').trim()))
         .filter(Boolean);
 }
 
@@ -147,7 +308,7 @@ function preflightScopeCategory(preflight: Record<string, unknown> | null): stri
 
 function readJsonRecordOrNull(filePath: string): Record<string, unknown> | null {
     try {
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const parsed = JSON.parse(readInvocationTextFile(filePath));
         return isPlainRecord(parsed) ? parsed : null;
     } catch {
         return null;
@@ -159,7 +320,7 @@ function formatQualityChecklistActions(actions: unknown): string | null {
         return null;
     }
     const normalizedActions = actions
-        .map((entry) => String(entry || '').trim())
+        .map((entry) => (countNextStepWork('visit:next-step-quality-checklist-readiness:313'), String(entry || '').trim()))
         .filter(Boolean);
     if (normalizedActions.length === 0) {
         return null;
@@ -183,6 +344,7 @@ function reviewRecordedFailed(details: Record<string, unknown>): boolean {
         return true;
     }
     for (const candidate of [details.review_artifact_snapshot_path]) {
+        countNextStepWork('visit:next-step-quality-checklist-readiness:337');
         const artifactPath = String(candidate || '').trim();
         if (!artifactPath || !fileExists(artifactPath)) continue;
         const verdictMatch = fs.readFileSync(artifactPath, 'utf8')
@@ -199,6 +361,7 @@ function writeActiveQuestionReference(options: {
     repoRoot: string;
     taskId: string;
     rules: readonly { id: string; prompt?: string }[];
+    effects: NextStepEffectController;
 }): string {
     const referencePath = joinOrchestratorPath(
         options.repoRoot,
@@ -212,19 +375,39 @@ function writeActiveQuestionReference(options: {
             `- ${rule.id}: ${String(rule.prompt || '').trim()}`
         ])
     ];
-    fs.mkdirSync(path.dirname(referencePath), { recursive: true });
-    fs.writeFileSync(referencePath, `${lines.join('\n')}\n`, 'utf8');
-    return referencePath;
+    const content = `${lines.join('\n')}\n`;
+    if (fileExists(referencePath) && fs.readFileSync(referencePath, 'utf8') === content) {
+        return referencePath;
+    }
+    return options.effects.run({
+        kind: 'materialize-quality-checklist-question-reference',
+        summary: `Materialize the active quality-checklist question reference for ${options.taskId}`,
+        input: {
+            task_id: options.taskId,
+            reference_path: normalizePath(referencePath),
+            content_sha256: createHash('sha256').update(content).digest('hex')
+        },
+        preview: () => referencePath,
+        execute: () => {
+            fs.mkdirSync(path.dirname(referencePath), { recursive: true });
+            fs.writeFileSync(referencePath, content, 'utf8');
+            return referencePath;
+        }
+    });
 }
 
 function tryWriteActiveQuestionReference(options: {
     repoRoot: string;
     taskId: string;
     rules: readonly { id: string; prompt?: string }[];
+    effects: NextStepEffectController;
 }): { path: string | null; error: string | null } {
     try {
         return { path: writeActiveQuestionReference(options), error: null };
     } catch (error: unknown) {
+        if (error instanceof NextStepEffectPlanStaleError) {
+            throw error;
+        }
         return {
             path: null,
             error: error instanceof Error ? error.message : String(error)
@@ -241,6 +424,7 @@ function assertActiveQuestionReferencePathIsSafe(pathValue: string, repoRoot: st
     }
     let currentPath = absoluteRoot;
     for (const segment of relativePath.split(path.sep).filter(Boolean)) {
+        countNextStepWork('visit:next-step-quality-checklist-readiness:416');
         currentPath = path.join(currentPath, segment);
         if (!fs.existsSync(currentPath)) break;
         if (fs.lstatSync(currentPath).isSymbolicLink()) {
@@ -262,7 +446,7 @@ function combineMaterializationErrors(
     first: string | null,
     second: string | null
 ): string | null {
-    return [first, second].filter((value): value is string => !!value).join(' ') || null;
+    return [first, second].filter((value): value is string => (countNextStepWork('visit:next-step-quality-checklist-readiness:438'), !!value)).join(' ') || null;
 }
 
 interface QualityChecklistTemplateMaterialization {
@@ -279,35 +463,40 @@ function buildTemplateMaterializationResult(
     };
 }
 
-function reviewFailureCadence(repoRoot: string, taskId: string, reviewFailureCadenceInterval: number): {
+function reviewFailureCadence(repoRoot: string, taskId: string, reviewFailureCadenceInterval: number, declaredRequired = false): {
     due: boolean;
     skip: boolean;
     failureCount: number;
     testResetPending: boolean;
 } {
-    const events = readTaskTimelineEventLikes(
-        joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events')),
-        taskId
-    );
+    const eventsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events'));
+    const captured = readTaskTimelineCadenceWindow(path.join(eventsRoot, `${taskId}.jsonl`), taskId);
+    if (captured) {
+        countNextStepWork('cadence_fast_path');
+        return selectReviewCadence(declaredRequired ? captured.declaredRequired : captured.ordinary, reviewFailureCadenceInterval);
+    }
+    countNextStepWork('cadence_legacy_fallback');
+    const events = readImmutableTaskTimelineEventLikes(eventsRoot, taskId);
     const checklistPasses: number[] = [];
     const reviewFailures: Array<{ index: number; reviewType: string }> = [];
     events.forEach((event, index) => {
+        countNextStepWork('visit:next-step-quality-checklist-readiness:467');
         const details = isPlainRecord(event.details) ? event.details : {};
         if (String(event.event_type || '') === 'QUALITY_CHECKLIST_RECORDED') {
             const status = String(details.status || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
-            if (status === 'PASS' || status === 'WARN') checklistPasses.push(index);
+            if (status === 'PASS' || status === 'WARN' || (declaredRequired && status === 'PENDING_VALIDATION')) checklistPasses.push(index);
             return;
         }
         if (String(event.event_type || '') !== 'REVIEW_RECORDED') return;
         if (!reviewRecordedFailed(details)) return;
         reviewFailures.push({ index, reviewType: String(details.review_type || '').trim().toLowerCase() });
     });
-    const firstTestFailure = reviewFailures.find((failure) => failure.reviewType === 'test');
+    const firstTestFailure = reviewFailures.find((failure) => (countNextStepWork('visit:next-step-quality-checklist-readiness:478'), failure.reviewType === 'test'));
     const testResetConsumed = !!firstTestFailure
-        && checklistPasses.some((index) => index > firstTestFailure.index);
+        && checklistPasses.some((index) => (countNextStepWork('visit:next-step-quality-checklist-readiness:480'), index > firstTestFailure.index));
     const testResetPending = !!firstTestFailure && !testResetConsumed;
     const latestChecklistPass = checklistPasses.at(-1) ?? -1;
-    const failureCount = reviewFailures.filter((failure) => failure.index > latestChecklistPass).length;
+    const failureCount = reviewFailures.filter((failure) => (countNextStepWork('visit:next-step-quality-checklist-readiness:483'), failure.index > latestChecklistPass)).length;
     const hasBaseline = latestChecklistPass >= 0;
     return {
         due: !hasBaseline || testResetPending || failureCount >= reviewFailureCadenceInterval,
@@ -323,28 +512,49 @@ function writeCadenceSkipEvidence(options: {
     preflightPath: string;
     artifactPath: string;
     failureCount: number;
+    effects: NextStepEffectController;
 }): Record<string, unknown> {
     const artifact: Record<string, unknown> = {
         ...(buildQualityChecklistCadenceSkipArtifact(options) as unknown as Record<string, unknown>),
         review_failure_count: options.failureCount
     };
-    const status = String(artifact.status || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
-    fs.mkdirSync(path.dirname(options.artifactPath), { recursive: true });
-    fs.writeFileSync(options.artifactPath, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
-    appendMandatoryTaskEvent(options.repoRoot, options.taskId, 'QUALITY_CHECKLIST_RECORDED', status === 'SKIPPED_CADENCE' ? 'INFO' : 'FAIL',
-        status === 'SKIPPED_CADENCE'
-            ? `Quality checklist skipped by review-failure cadence after failure ${options.failureCount}.`
-            : `Quality checklist cadence skip blocked by current configuration errors after failure ${options.failureCount}.`, {
-            artifact_path: options.artifactPath.replace(/\\/g, '/'),
-            artifact_hash: fileSha256(options.artifactPath),
-            status,
-            outcome: artifact.outcome,
-            preflight_path: artifact.preflight_path,
+    return options.effects.run({
+        kind: 'record-quality-checklist-cadence-skip',
+        summary: `Record the quality-checklist cadence decision for ${options.taskId}`,
+        input: {
+            task_id: options.taskId,
+            artifact_path: normalizePath(options.artifactPath),
+            preflight_path: normalizePath(options.preflightPath),
             preflight_sha256: artifact.preflight_sha256,
+            workflow_config_path: artifact.workflow_config_path,
+            workflow_config_sha256: artifact.workflow_config_sha256,
+            effective_policy_sha256: artifact.effective_policy_sha256,
             review_failure_count: options.failureCount,
-            violations: Array.isArray(artifact.violations) ? artifact.violations : []
-        });
-    return artifact;
+            status: artifact.status,
+            outcome: artifact.outcome,
+            violations: artifact.violations
+        },
+        preview: () => artifact,
+        execute: () => {
+            const status = String(artifact.status || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+            fs.mkdirSync(path.dirname(options.artifactPath), { recursive: true });
+            fs.writeFileSync(options.artifactPath, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
+            appendMandatoryTaskEvent(options.repoRoot, options.taskId, 'QUALITY_CHECKLIST_RECORDED', status === 'SKIPPED_CADENCE' ? 'INFO' : 'FAIL',
+                status === 'SKIPPED_CADENCE'
+                    ? `Quality checklist skipped by review-failure cadence after failure ${options.failureCount}.`
+                    : `Quality checklist cadence skip blocked by current configuration errors after failure ${options.failureCount}.`, {
+                    artifact_path: options.artifactPath.replace(/\\/g, '/'),
+                    artifact_hash: fileSha256(options.artifactPath),
+                    status,
+                    outcome: artifact.outcome,
+                    preflight_path: artifact.preflight_path,
+                    preflight_sha256: artifact.preflight_sha256,
+                    review_failure_count: options.failureCount,
+                    violations: Array.isArray(artifact.violations) ? artifact.violations : []
+                });
+            return artifact;
+        }
+    });
 }
 
 function materializePendingQualityChecklistAnswers(
@@ -352,18 +562,54 @@ function materializePendingQualityChecklistAnswers(
         repoRoot: string;
         taskId: string;
         preflightPath: string;
+        effects: NextStepEffectController;
     },
     refreshIfOlderThanUtc: string | null = null
 ): QualityChecklistTemplateMaterialization {
     try {
-        const result = materializeQualityChecklistAnswersTemplate({
+        const defaultAnswersPath = resolveBoundQualityChecklistAnswersPath({
+            ...options,
+            refreshIfOlderThanUtc
+        });
+        if (!qualityChecklistAnswersMaterializationRequired({
             repoRoot: options.repoRoot,
             taskId: options.taskId,
             preflightPath: options.preflightPath,
-            refreshIfOlderThanUtc
+            refreshIfOlderThanUtc,
+            answersPath: defaultAnswersPath
+        })) {
+            return { error: null, answersPath: normalizePath(defaultAnswersPath) };
+        }
+        const expectedTemplate = buildQualityChecklistAnswersTemplate({
+            repoRoot: options.repoRoot,
+            taskId: options.taskId,
+            preflightPath: options.preflightPath
         });
-        return buildTemplateMaterializationResult(result);
+        return options.effects.run({
+            kind: 'materialize-quality-checklist-answers',
+            summary: `Materialize the quality-checklist answers template for ${options.taskId}`,
+            input: {
+                task_id: options.taskId,
+                preflight_path: normalizePath(options.preflightPath),
+                preflight_sha256: fileSha256(options.preflightPath),
+                answers_path: normalizePath(defaultAnswersPath),
+                workflow_config_path: expectedTemplate.workflow_config_path,
+                workflow_config_sha256: expectedTemplate.workflow_config_sha256,
+                effective_policy_sha256: expectedTemplate.effective_policy_sha256,
+                refresh_if_older_than_utc: refreshIfOlderThanUtc
+            },
+            preview: () => ({ error: null, answersPath: normalizePath(defaultAnswersPath) }),
+            execute: () => buildTemplateMaterializationResult(materializeQualityChecklistAnswersTemplate({
+                repoRoot: options.repoRoot,
+                taskId: options.taskId,
+                preflightPath: options.preflightPath,
+                refreshIfOlderThanUtc
+            }))
+        });
     } catch (error) {
+        if (error instanceof NextStepEffectPlanStaleError) {
+            throw error;
+        }
         return {
             error: error instanceof Error ? error.message : String(error),
             answersPath: null
@@ -432,23 +678,67 @@ export function readQualityChecklistReadiness(options: {
     preflightPath: string;
     preflightSha256: string | null;
     workflowConfig: Record<string, unknown> | null;
+    inspection?: ValidationEvidenceInspection;
+    effects?: NextStepEffectController;
 }): NextStepQualityChecklistReadiness {
+    const effects = options.effects ?? createNextStepEffectPlanner();
+    const effectOptions = { ...options, effects };
     const hasOptionalQualityChecksConfig = options.workflowConfig?.optional_quality_checks !== undefined;
     const ruleSetDiagnostic = formatOptionalQualityChecksRuleSetDiagnostics(options.workflowConfig?.optional_quality_checks);
     const ruleSetDiagnosticSuffix = ruleSetDiagnostic ? ` ${ruleSetDiagnostic}` : '';
     const optionalQualityChecks = normalizeOptionalQualityChecksConfig(options.workflowConfig?.optional_quality_checks);
     const cadenceInterval = resolveOptionalQualityChecksReviewFailureCadenceInterval(options.workflowConfig?.optional_quality_checks);
+    let declaredRequired = false, authorityError: string | null = null;
+    try {
+        declaredRequired = !!(options.preflight && (currentProjectValidationAuthority(options.repoRoot, options.preflight)
+            || assessTrustBoundaryAnalysisApplicability(options.preflight).required));
+    } catch (error) { declaredRequired = true; authorityError = String(error); }
     const buildReadiness = (
         readinessOptions: Parameters<typeof buildQualityChecklistReadiness>[0]
-    ): NextStepQualityChecklistReadiness => buildQualityChecklistReadiness({
-        ...readinessOptions,
-        reviewFailureCadenceInterval: cadenceInterval.value
-    });
+    ): NextStepQualityChecklistReadiness => {
+        const readiness = buildQualityChecklistReadiness({ ...readinessOptions, reviewFailureCadenceInterval: cadenceInterval.value });
+        if (!declaredRequired) return readiness;
+        const requiredReadiness = { ...readiness, enabled: true, required: true };
+        if (authorityError) return { ...requiredReadiness, ready: false, status: 'CONFIG_ERROR',
+            evidenceStatus: 'invalid', effect: 'invalid', reason: authorityError, validationRejection: authorityError };
+        if (!readiness.ready || readiness.evidenceStatus !== 'current'
+            || readiness.status === 'ACTION_REQUIRED' || readiness.status === 'CONFIG_ERROR') return requiredReadiness;
+        const analysis = readQualityValidationPhaseAnalysis({ repoRoot: options.repoRoot, taskId: options.taskId,
+            preflight: options.preflight!, preflightSha256: options.preflightSha256, inspection: options.inspection });
+        if (analysis.status === 'current' && analysis.validation_phases?.obligations.length) {
+            try { resolveValidationSemanticReviewLanes(options.preflight!.effective_review_snapshot as EffectiveReviewSnapshot); }
+            catch (error) {
+                const reason = error instanceof Error ? error.message : String(error);
+                return { ...requiredReadiness, ready: false, status: 'CONFIG_ERROR', evidenceStatus: 'invalid',
+                    effect: 'invalid', reason, validationRejection: reason };
+            }
+        }
+        if (analysis.status === 'current' && analysis.validation_phases) return { ...requiredReadiness,
+            validationPhases: analysis.validation_phases, effect: 'validation_pending',
+            reason: 'Current declared validation phases retain pending independent semantic obligations.' };
+        let rejection: string | undefined;
+        try {
+            const answer = Array.isArray(readinessOptions.artifact?.answers)
+                ? readinessOptions.artifact.answers.find(entry => (countNextStepWork('visit:next-step-quality-checklist-readiness:698'), isPlainRecord(entry)
+                    && entry.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID)) : null;
+            const current = inspectQualityValidationPhases({ repoRoot: options.repoRoot, taskId: options.taskId,
+                preflight: options.preflight!, preflightSha256: options.preflightSha256, inspection: options.inspection,
+                matrixRequired: assessTrustBoundaryAnalysisApplicability(options.preflight).required,
+                matrix: answer?.trust_boundary_matrix });
+            if (current && (current.phases.structural !== 'BOUND' || current.phases.execution === 'REJECTED'))
+                rejection = current.phases.execution_diagnostics.join(' ') || 'Declared structural evidence is invalid.';
+        } catch (error) { rejection = String(error); }
+        const template = rejection ? null : materializePendingQualityChecklistAnswers(effectOptions);
+        return { ...requiredReadiness, ready: false, evidenceStatus: rejection ? 'invalid' : 'stale',
+            effect: rejection ? 'invalid' : 'stale', reason: analysis.violations.join(' '),
+            ...(rejection ? { validationRejection: rejection } : {}),
+            answersTemplatePath: template?.answersPath ?? readiness.answersTemplatePath };
+    };
     const changedFilesCount = preflightChangedFilesCount(options.preflight);
     const changedFiles = preflightChangedFiles(options.preflight);
     const scopeCategory = preflightScopeCategory(options.preflight);
     const trustBoundaryRequired = assessTrustBoundaryAnalysisApplicability(options.preflight).required;
-    const required = preflightHasChangedFiles(options.preflight) || trustBoundaryRequired;
+    const required = preflightHasChangedFiles(options.preflight) || trustBoundaryRequired || declaredRequired;
     const sourceCheckoutDefaultEnabled = !hasOptionalQualityChecksConfig && isOrchestratorSourceCheckout(options.repoRoot);
     const ordinaryChecksEnabled = (hasOptionalQualityChecksConfig || sourceCheckoutDefaultEnabled)
         && optionalQualityChecks.enabled;
@@ -468,7 +758,7 @@ export function readQualityChecklistReadiness(options: {
         .filter(isRuleEffectivelyActive)
         .length;
     const skippedByScopeRuleCount = enabledRuleCount - activeRuleCount;
-    const enabled = enabledRuleCount > 0;
+    const enabled = enabledRuleCount > 0 || declaredRequired;
     if (cadenceInterval.violation && required) {
         return buildReadiness({
             enabled,
@@ -530,11 +820,11 @@ export function readQualityChecklistReadiness(options: {
         || countArray(existingArtifact?.actions_required) > 0
         || !!ruleSetDiagnostic
         || !!cadenceInterval.violation;
-    const cadence = reviewFailureCadence(options.repoRoot, options.taskId, cadenceInterval.value);
-    if (cadence.skip && !forceChecklistRun && !trustBoundaryRequired) {
+    const cadence = reviewFailureCadence(options.repoRoot, options.taskId, cadenceInterval.value, declaredRequired);
+    if (cadence.skip && !forceChecklistRun && !trustBoundaryRequired && !declaredRequired) {
         const answersTemplatePath = resolveDefaultQualityChecklistAnswersTemplatePath(options.repoRoot, options.taskId);
         const templateMaterialization = fileExists(answersTemplatePath)
-            ? materializePendingQualityChecklistAnswers(options)
+            ? materializePendingQualityChecklistAnswers(effectOptions)
             : { error: null, answersPath: null };
         const expectedPreflightSha256 = String(options.preflightSha256 || '').trim().toLowerCase()
             || (fileExists(options.preflightPath) ? fileSha256(options.preflightPath) : '');
@@ -558,7 +848,8 @@ export function readQualityChecklistReadiness(options: {
                 taskId: options.taskId,
                 preflightPath: options.preflightPath,
                 artifactPath,
-                failureCount: cadence.failureCount
+                failureCount: cadence.failureCount,
+                effects
             });
         const artifactStatus = String(artifact.status || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
         if (artifactStatus !== 'SKIPPED_CADENCE') {
@@ -611,13 +902,14 @@ export function readQualityChecklistReadiness(options: {
         activeQuestionReference ??= tryWriteActiveQuestionReference({
             repoRoot: options.repoRoot,
             taskId: options.taskId,
-            rules: activeRules
+            rules: activeRules,
+            effects
         });
         return activeQuestionReference;
     };
     const materializeRequiredChecklistInputs = (): QualityChecklistTemplateMaterialization => {
         const activeQuestionReferenceResult = getActiveQuestionReference();
-        const templateMaterialization = materializePendingQualityChecklistAnswers(options);
+        const templateMaterialization = materializePendingQualityChecklistAnswers(effectOptions);
         return {
             error: combineMaterializationErrors(
                 templateMaterialization.error,
@@ -628,8 +920,65 @@ export function readQualityChecklistReadiness(options: {
             answersPath: templateMaterialization.answersPath
         };
     };
+    const buildInvalidCompletedTemplateReadiness = (
+        templateMaterialization: QualityChecklistTemplateMaterialization
+    ): NextStepQualityChecklistReadiness | null => {
+        if (!templateMaterialization.answersPath || templateMaterialization.error) {
+            return null;
+        }
+        try {
+            const assessment = assessQualityChecklistAnswersTemplateFile({
+                repoRoot: options.repoRoot,
+                taskId: options.taskId,
+                preflightPath: options.preflightPath,
+                answersPath: templateMaterialization.answersPath
+            });
+            const completedTemplate = assessment.status === 'current' && assessment.template
+                && assessment.template.answers.every((answer) => (countNextStepWork('visit:next-step-quality-checklist-readiness:913'), (
+                    String(answer.status || '').trim().length > 0
+                    && String(answer.answer || '').trim().length > 0
+                )));
+            if (!completedTemplate || !assessment.template) {
+                return null;
+            }
+            const candidate = buildQualityChecklistArtifact({
+                repoRoot: options.repoRoot,
+                taskId: options.taskId,
+                preflightPath: options.preflightPath,
+                answers: assessment.template
+            }) as unknown as Record<string, unknown>;
+            const candidateStatus = String(candidate.status || '').trim().toUpperCase();
+            if (candidateStatus !== 'CONFIG_ERROR') {
+                return null;
+            }
+            return buildReadiness({
+                enabled,
+                required,
+                ready: false,
+                status: candidateStatus,
+                evidenceStatus: 'invalid',
+                effect: 'invalid',
+                reason:
+                    'Completed quality checklist answers failed validation. ' +
+                    `Violations: ${formatQualityChecklistActions(candidate.violations) || 'unknown validation error'}. ` +
+                    'Correct the answers template and rerun next-step.',
+                artifactPath,
+                artifact: candidate,
+                changedFilesCount,
+                scopeCategory,
+                enabledRuleCount,
+                activeRuleCount,
+                skippedByScopeRuleCount,
+                answersTemplatePath: templateMaterialization.answersPath
+            });
+        } catch {
+            return null;
+        }
+    };
     if (cadence.due && artifactExists && !forceChecklistRun) {
         const templateMaterialization = materializeRequiredChecklistInputs();
+        const invalidCompletedTemplate = buildInvalidCompletedTemplateReadiness(templateMaterialization);
+        if (invalidCompletedTemplate) return invalidCompletedTemplate;
         return buildReadiness({
             enabled,
             required: true,
@@ -658,6 +1007,8 @@ export function readQualityChecklistReadiness(options: {
             options.repoRoot,
             path.join('runtime', 'tmp', `${options.taskId}-quality-checklist-questions.md`)
         );
+        const invalidCompletedTemplate = buildInvalidCompletedTemplateReadiness(templateMaterialization);
+        if (invalidCompletedTemplate) return invalidCompletedTemplate;
         return buildReadiness({
             enabled,
             required,
@@ -670,7 +1021,7 @@ export function readQualityChecklistReadiness(options: {
                 `skipped_by_scope=${skippedByScopeRuleCount}. ` +
                 `Read-only active questions: ${activeRules
                     .slice(0, 12)
-                    .map((rule) => `${rule.id}: ${String(rule.prompt || '').trim().slice(0, 160)}`)
+                    .map((rule) => (countNextStepWork('visit:next-step-quality-checklist-readiness:998'), `${rule.id}: ${String(rule.prompt || '').trim().slice(0, 160)}`))
                     .join(' | ')}. ` +
                 `Complete active-question reference: ${normalizePath(path.relative(options.repoRoot, activeQuestionReferencePath))}.` +
                 ruleSetDiagnosticSuffix,
@@ -776,6 +1127,8 @@ export function readQualityChecklistReadiness(options: {
     const artifactPreflightSha256 = String(artifact.preflight_sha256 || '').trim().toLowerCase();
     if (expectedPreflightSha256 && artifactPreflightSha256 !== expectedPreflightSha256) {
         const templateMaterialization = materializeRequiredChecklistInputs();
+        const invalidCompletedTemplate = buildInvalidCompletedTemplateReadiness(templateMaterialization);
+        if (invalidCompletedTemplate) return invalidCompletedTemplate;
         return buildReadiness({
             enabled,
             required,
@@ -819,7 +1172,7 @@ export function readQualityChecklistReadiness(options: {
             let templateMaterializationError: string | null = null;
             let answersTemplatePath: string | null = null;
             if (status === 'CONFIG_ERROR') {
-                const templateMaterialization = materializePendingQualityChecklistAnswers(options);
+                const templateMaterialization = materializePendingQualityChecklistAnswers(effectOptions);
                 templateMaterializationError = templateMaterialization.error;
                 answersTemplatePath = templateMaterialization.answersPath;
             }
@@ -858,6 +1211,8 @@ export function readQualityChecklistReadiness(options: {
             });
         }
         const templateMaterialization = materializeRequiredChecklistInputs();
+        const invalidCompletedTemplate = buildInvalidCompletedTemplateReadiness(templateMaterialization);
+        if (invalidCompletedTemplate) return invalidCompletedTemplate;
         return buildReadiness({
             enabled,
             required,
@@ -881,8 +1236,8 @@ export function readQualityChecklistReadiness(options: {
         });
     }
 
-    if (status === 'ACTION_REQUIRED') {
-        const templateMaterialization = materializePendingQualityChecklistAnswers(options);
+    if (status === 'ACTION_REQUIRED' || status === 'CONFIG_ERROR') {
+        const templateMaterialization = materializePendingQualityChecklistAnswers(effectOptions);
         const answersPath = templateMaterialization.answersPath;
         if (answersPath && !templateMaterialization.error) {
             try {
@@ -892,15 +1247,19 @@ export function readQualityChecklistReadiness(options: {
                     preflightPath: options.preflightPath,
                     answersPath
                 });
-                const candidateStatus = assessment.status === 'current' && assessment.template
-                    ? String(buildQualityChecklistArtifact({
+                const candidate = assessment.status === 'current' && assessment.template
+                    ? buildQualityChecklistArtifact({
                         repoRoot: options.repoRoot,
                         taskId: options.taskId,
                         preflightPath: options.preflightPath,
                         answers: assessment.template
-                    }).status || '').trim().toUpperCase()
-                    : '';
-                if (candidateStatus === 'PASS' || candidateStatus === 'WARN') {
+                    })
+                    : null;
+                const candidateStatus = candidate?.status;
+                const updatedBlockingAnswers = candidate?.status === 'ACTION_REQUIRED'
+                    && !isDeepStrictEqual(candidate.answers, artifact.answers);
+                if (candidateStatus === 'PASS' || candidateStatus === 'WARN' || candidateStatus === 'PENDING_VALIDATION'
+                    || updatedBlockingAnswers) {
                     return buildReadiness({
                         enabled,
                         required,
@@ -909,7 +1268,8 @@ export function readQualityChecklistReadiness(options: {
                         evidenceStatus: 'stale',
                         effect: 'stale',
                         reason:
-                            'Quality checklist answers were updated after ACTION_REQUIRED remediation and now produce a non-blocking candidate. ' +
+                            `Quality checklist answers were updated after ${status} remediation` +
+                            (updatedBlockingAnswers ? ' and retain unresolved action items. ' : ' and now produce a non-blocking candidate. ') +
                             'Rerun the quality checklist to replace the blocking artifact before compile, review, full-suite, or completion gates.',
                         artifactPath,
                         artifact,
@@ -944,7 +1304,7 @@ export function readQualityChecklistReadiness(options: {
         ? formatQualityChecklistActions(artifact.violations)
         : null;
     if (status === 'CONFIG_ERROR') {
-        const templateMaterialization = materializePendingQualityChecklistAnswers(options);
+        const templateMaterialization = materializePendingQualityChecklistAnswers(effectOptions);
         return buildReadiness({
             enabled,
             required,

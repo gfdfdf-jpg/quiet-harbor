@@ -1,3 +1,4 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
 import { createHash } from 'node:crypto';
 
 import { sha256RedactedJsonPayload } from '../../core/redaction';
@@ -203,7 +204,7 @@ function assertExactKeys(
 }
 
 function withoutHash<T extends Record<string, unknown>>(value: T, hashKey: keyof T): Record<string, unknown> {
-    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== hashKey));
+    return Object.fromEntries(Object.entries(value).filter(([key]) => (countNextStepWork('visit:review-remediation-validation-evidence:event:206'), key !== hashKey)));
 }
 
 function validateCanonicalPath(value: unknown, label: string, violations: string[]): string | null {
@@ -347,6 +348,21 @@ export function getReviewRemediationDeltaClassificationViolations(
     delta: ReviewRemediationDeltaClassification
 ): string[] {
     const violations: string[] = [];
+    if (delta.lane_deltas !== undefined) {
+        if (!isPlainRecord(delta.lane_deltas)) {
+            violations.push('delta.lane_deltas must be an object.');
+        } else {
+            for (const [lane, candidate] of Object.entries(delta.lane_deltas)) {
+                if (!/^[a-z][a-z0-9-]*$/u.test(lane) || lane === delta.review_type || !isPlainRecord(candidate)
+                    || candidate.task_id !== delta.task_id || candidate.review_type !== lane || candidate.lane_deltas !== undefined) {
+                    violations.push(`delta.lane_deltas.${lane} has an invalid task, lane, or nested lineage.`);
+                    continue;
+                }
+                violations.push(...getReviewRemediationDeltaClassificationViolations(candidate as unknown as ReviewRemediationDeltaClassification)
+                    .map((message) => `delta.lane_deltas.${lane}: ${message}`));
+            }
+        }
+    }
     if (delta.schema_version !== 1 || delta.status !== 'CLASSIFIED') {
         violations.push('delta must be a schema v1 CLASSIFIED remediation delta.');
     }
@@ -462,6 +478,7 @@ export function getReviewRemediationDeltaClassificationViolations(
     } else {
         const readableOperationsByPath = new Map<string, Set<string>>();
         for (const [index, page] of readableDiff.pages.entries()) {
+            countNextStepWork('visit:review-remediation-validation-evidence:event:464');
             const { page_sha256: pageSha256, ...pageWithoutHash } = page;
             const normalizedPagePath = normalizePath(page.path);
             if (!normalizedPagePath || normalizedPagePath !== page.path) {

@@ -95,6 +95,7 @@ export function parseJsonReviewFindingsArtifact(
         ...(coverageContract
             ? {
                 expectedCoverageObligationIds: getCoverageObligationIds(coverageContract),
+                expectedCoverageContract: coverageContract,
                 expectedChangedFilePaths: getCoverageChangedFilePaths(coverageContract)
             }
             : {}),
@@ -163,6 +164,7 @@ export function validateReviewFindingsContract(
         expectedTaskId: options.expectedTaskId,
         expectedReviewType: options.expectedReviewType,
         expectedCoverageObligationIds: getCoverageObligationIds(options.coverageContract),
+        expectedCoverageContract: options.coverageContract || undefined,
         expectedChangedFilePaths: getCoverageChangedFilePaths(options.coverageContract),
         expectedReviewContextSha256: options.expectedReviewContextSha256 || undefined,
         expectedTreeStateSha256: options.expectedTreeStateSha256 || undefined,
@@ -180,11 +182,11 @@ export function validateReviewFindingsContract(
     const coverageViolations = coverageValidation?.status === 'FAIL'
         ? coverageValidation.violations
         : [];
-    const violations = [
+    const violations = [...new Set([
         ...validation.violations,
         ...(coverageContractSha256Violation ? [coverageContractSha256Violation] : []),
         ...coverageViolations
-    ];
+    ])];
 
     return {
         detected: true,

@@ -251,7 +251,6 @@ export function runQualityChecklistCommand(options: QualityChecklistCommandOptio
     const outputLines = formatQualityChecklistResult(artifact);
     outputLines.push(`QualityChecklistArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`);
     outputLines.push(`QualityChecklistArtifactSha256: ${artifactHash}`);
-
     return {
         outputLines,
         exitCode: artifact.status === 'ACTION_REQUIRED' || artifact.status === 'CONFIG_ERROR'

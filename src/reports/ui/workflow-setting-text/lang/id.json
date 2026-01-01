@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Izin commit lokal",
+    "description": "Pengaktifan eksplisit yang diaudit memberi izin tetap pada ruang kerja ini untuk commit tugas yang selesai dan diaudit. Menonaktifkannya mencabut izin. Tes, tinjauan dan audit setelah commit tetap wajib; tidak mengizinkan push atau CI.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Izinkan commit asli untuk lingkup tugas yang selesai dan diaudit."
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Blokir commit lokal dan cabut izin sebelumnya."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Keluaran ringkas",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Aktif"
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Nonaktif"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git melalui compact",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Aktif"
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Nonaktif"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Berkas melalui compact",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Aktif"
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Nonaktif"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Pencarian melalui compact",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Aktif"
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan. Nonaktif"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Baris pratinjau",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-preview-chars": {
+    "label": "Karakter pratinjau",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-exact-bytes": {
+    "label": "Byte rentang terpilih",
+    "description": "Byte rentang terpilih. Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-read-bytes": {
+    "label": "Byte halaman baca",
+    "description": "Byte halaman baca. Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-search-context": {
+    "label": "Baris konteks pencarian",
+    "description": "Baris konteks pencarian. Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-run-bytes": {
+    "label": "Batas byte tangkapan",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-task-bytes": {
+    "label": "Batas byte cache tugas",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-workspace-bytes": {
+    "label": "Batas byte cache proyek",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
+  "compact-max-runs": {
+    "label": "Batas jumlah tangkapan",
+    "description": "Pengaturan compact. Perubahan memerlukan konfirmasi; rahasia tidak disamarkan."
+  },
   "compile-gate-command": {
     "label": "Perintah compile-gate",
     "description": "Perintah yang dijalankan compile-gate untuk validasi kompilasi, build, dan type-check. Jika tidak dikonfigurasi di workflow-config, compile-gate gagal tertutup hingga perintah khusus proyek dikonfigurasi."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Nonaktif",
         "description": "Gerbang full-suite dilewati kecuali jalur workflow lain mewajibkannya."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Konfirmasi pemilihan tes tugas",
+    "description": "Memerlukan konfirmasi operator untuk memilih tes tugas aktif. Nonaktif secara bawaan. Perubahan pengaturan ini tetap memerlukan konfirmasi; tes dan tinjauan wajib tidak berubah.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Minta konfirmasi sebelum setiap pemilihan tes tugas."
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Izinkan pemilihan tes tugas aktif yang beralasan dan tercatat tanpa pertanyaan tambahan."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "scope budget: token review - blok BLOCK",
     "description": "blok BLOCK: token review above threshold; next-step diarahkan ke split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Audit dan tinjauan penuh tugas induk",
+    "description": "Untuk tugas yang dipecah saat pengerjaan: satu tinjauan gabungan setelah semua anak diterima. Temuan digabung dalam satu tugas F; penerimaannya menutup induk. Kelompok manual sejak pembuatan selalu selesai otomatis. Berlaku untuk pemecahan berikutnya.",
+    "options": {
+      "true": {
+        "label": "Aktif",
+        "description": "Tinjau hasil gabungan secara independen satu kali."
+      },
+      "false": {
+        "label": "Nonaktif",
+        "description": "Selesaikan otomatis setelah semua anak diterima."
+      }
+    }
   }
 }

@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -15,7 +16,7 @@ import {
     runTaskAuditSummaryCommand
 } from '../../../../../../src/cli/commands/gates';
 import { runCompletionGate } from '../../../../../../src/gates/completion';
-import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
+import { acquireFilesystemLock, appendTaskEvent, releaseFilesystemLock } from '../../../../../../src/gate-runtime/task-events';
 import { buildDefaultWorkflowConfig } from '../../../../../../src/core/workflow-config';
 import {
     bindFixtureEffectiveReviewSnapshot,
@@ -23,8 +24,62 @@ import {
     writeBudgetOutputFilters
 } from '../../gate-test-seed-helpers';
 import { createManagedTestTempDirectory } from '../../gate-test-temp-manager';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
 
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
+const CLI_EXECUTION_TIMEOUT_MS = 30_000;
+
+function findSourceRepoRoot(): string {
+    let current = path.resolve(__dirname);
+    while (current !== path.dirname(current)) {
+        if (fs.existsSync(path.join(current, 'package.json')) && fs.existsSync(path.join(current, 'bin', 'garda.js'))) {
+            return current;
+        }
+        current = path.dirname(current);
+    }
+    throw new Error(`Cannot resolve source repo root from ${__dirname}`);
+}
+
+const SOURCE_REPO_ROOT = findSourceRepoRoot();
+
+function writeBundleCliProxy(repoRoot: string): string {
+    const cliPath = path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js');
+    fs.mkdirSync(path.dirname(cliPath), { recursive: true });
+    fs.writeFileSync(
+        cliPath,
+        `const { main } = require(${JSON.stringify(path.join(SOURCE_REPO_ROOT, 'bin', 'garda.js'))});\nvoid main();\n`,
+        'utf8'
+    );
+    return cliPath;
+}
+
+function runCli(repoRoot: string, cliPath: string, args: string[]) {
+    return spawnSync(process.execPath, [cliPath, ...args], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        timeout: CLI_EXECUTION_TIMEOUT_MS,
+        windowsHide: true
+    });
+}
+
+function executePrintedCommand(repoRoot: string, command: string) {
+    return spawnSync(command, {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        shell: true,
+        timeout: CLI_EXECUTION_TIMEOUT_MS,
+        windowsHide: true
+    });
+}
+
+function combinedCliOutput(result: ReturnType<typeof spawnSync>): string {
+    return `${result.stdout || ''}\n${result.stderr || ''}`;
+}
+
+function readPrintedCommand(output: string): string {
+    const match = /^  Command: (.+)$/mu.exec(output);
+    assert.ok(match, output);
+    return match[1].trim();
+}
 
 function createTempRepo(): string {
     const root = createManagedTestTempDirectory('repo-');
@@ -40,6 +95,7 @@ function createTempRepo(): string {
         'utf8'
     );
     seedRuleFiles(root);
+    writeTestCompileFixture(root);
     const workflowConfig = buildDefaultWorkflowConfig();
     workflowConfig.compile_gate.command = TEST_COMPILE_GATE_COMMAND;
     workflowConfig.full_suite_validation.enabled = false;
@@ -204,7 +260,8 @@ function appendPreflightClassifiedEvent(repoRoot: string, taskId: string, prefli
             changed_files_count: changedFilesCount,
             changed_lines_total: changedLinesTotal,
             required_reviews: preflight.required_reviews || {},
-            zero_diff_guard: zeroDiffGuard
+            zero_diff_guard: zeroDiffGuard,
+            effective_review_snapshot: preflight.effective_review_snapshot
         }
     );
 }
@@ -505,6 +562,7 @@ describe('cli/commands/gates', () => {
     it('requires audited no-op evidence before zero-diff completion can pass', { concurrency: false }, async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903b';
+        const cliPath = writeBundleCliProxy(repoRoot);
         const workflowConfigPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
         const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as ReturnType<typeof buildDefaultWorkflowConfig>;
         workflowConfig.full_suite_validation.enabled = true;
@@ -538,14 +596,7 @@ describe('cli/commands/gates', () => {
                 rationale: 'Preflight on a clean workspace is baseline-only.'
             }
         });
-        const commandsPath = path.join(repoRoot, 'commands-zero.md');
         const outputFiltersPath = writeBudgetOutputFilters(repoRoot);
-        fs.writeFileSync(commandsPath, [
-            '### Compile Gate (Mandatory)',
-            '```bash',
-            'node -e "console.log(\'build ok\')"',
-            '```'
-        ].join('\n'), 'utf8');
 
         runEnterTaskMode({
             repoRoot,
@@ -557,17 +608,8 @@ describe('cli/commands/gates', () => {
         runShellSmokeForTask(repoRoot, taskId);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
-        const compileResult = await runCompileGateCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            commandsPath,
-            outputFiltersPath,
-            emitMetrics: false
-        });
-        assert.equal(compileResult.exitCode, 0);
-
-        // Review gate must fail when zero-diff preflight has no no-op artifact.
+        // Review gate must fail when zero-diff preflight has no no-op artifact,
+        // even though this exact audit-only route does not require compile evidence.
         const failedReviewResult = runRequiredReviewsCheckCommand({
             repoRoot,
             taskId,
@@ -589,40 +631,21 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(noOpResult.exitCode, 0);
 
-        // Review gate should now pass with no-op artifact
-        const passedReviewResult = runRequiredReviewsCheckCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            outputFiltersPath,
-            emitMetrics: false
-        });
-        assert.equal(passedReviewResult.exitCode, 0);
+        // Execute the exact closeout command printed by next-step through the CLI boundary.
+        const nextStepResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--repo-root', '.']);
+        const nextStepOutput = combinedCliOutput(nextStepResult);
+        assert.equal(nextStepResult.status, 0, nextStepOutput);
+        const printedCommand = readPrintedCommand(nextStepOutput);
+        assert.match(printedCommand, /^node garda-agent-orchestrator\/bin\/garda\.js gate required-reviews-check /u);
 
-        // A later compile+review rerun must emit a fresh REVIEW_PHASE_STARTED
-        // for the latest no-required-review cycle, otherwise completion would
-        // incorrectly demand a missing same-cycle review phase.
-        const rerunCompileResult = await runCompileGateCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            commandsPath,
-            outputFiltersPath,
-            emitMetrics: false
-        });
-        assert.equal(rerunCompileResult.exitCode, 0);
-
-        const rerunReviewResult = runRequiredReviewsCheckCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            outputFiltersPath,
-            emitMetrics: false
-        });
-        assert.equal(rerunReviewResult.exitCode, 0);
-        assert.ok(
+        const passedReviewResult = executePrintedCommand(repoRoot, printedCommand);
+        const passedReviewOutput = combinedCliOutput(passedReviewResult);
+        assert.equal(passedReviewResult.status, 0, passedReviewOutput);
+        assert.match(passedReviewOutput, /REVIEW_GATE_PASSED/u);
+        assert.equal(
             readTaskTimelineEvents(repoRoot, taskId)
-                .filter((event) => event.event_type === 'REVIEW_PHASE_STARTED').length >= 2
+                .some((event) => event.event_type === 'COMPILE_GATE_PASSED'),
+            false
         );
 
         const docImpactResult = runDocImpactGateCommand({
@@ -643,7 +666,7 @@ describe('cli/commands/gates', () => {
             preflightPath,
             taskId
         });
-        assert.equal(passedCompletion.outcome, 'PASS');
+        assert.equal(passedCompletion.outcome, 'PASS', passedCompletion.violations.join('\n'));
         assert.equal(passedCompletion.zero_diff_evidence.status, 'SATISFIED_BY_AUDITED_NO_OP');
         assert.equal(passedCompletion.full_suite_validation_evidence.status, 'NOT_REQUIRED');
         appendTaskEvent(
@@ -670,8 +693,31 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(auditResult.exitCode, 0, auditResult.rendered);
         assert.ok(auditResult.rendered.includes('FinalReportContract: READY'));
+        assert.ok(!auditResult.rendered.includes('[ ] compile-gate'));
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('refuses to acknowledge a no-op whose native event append failed, then accepts an explicit retry', { concurrency: false }, async () => {
+        const taskId = 'T-no-op-publication';
+        const { repoRoot, preflightPath } = await setupZeroDiffReviewGateFixture(taskId);
+        const timelinePath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events', taskId + '.jsonl');
+        const before = fs.readFileSync(timelinePath);
+        const lock = acquireFilesystemLock(path.join(path.dirname(timelinePath), '.' + taskId + '.lock'), { projectRoot: repoRoot });
+        const options = { repoRoot, taskId, preflightPath, classification: 'ALREADY_DONE',
+            reason: 'The current baseline already satisfies this zero-diff closeout.', emitMetrics: false };
+        try {
+            const refused = runRecordNoOpCommand(options);
+            assert.equal(refused.exitCode, EXIT_GATE_FAILURE);
+            assert.match(refused.outputLines.join('\n'), /NO_OP_RECORDING_BLOCKED.*NO_OP_RECORDED could not be authenticated.*release its obstructing lock.*rerun record-no-op/su);
+            assert.ok(!refused.outputLines.includes('NO_OP_RECORDED'));
+            assert.deepEqual(fs.readFileSync(timelinePath), before);
+            assert.ok(fs.existsSync(path.join(getReviewsRoot(repoRoot), taskId + '-no-op.json')), 'Retain failed publication evidence');
+        } finally { releaseFilesystemLock(lock.handle); }
+        const retried = runRecordNoOpCommand(options);
+        assert.equal(retried.exitCode, 0);
+        const events = fs.readFileSync(timelinePath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { event_type: string });
+        assert.equal(events.filter(event => event.event_type === 'NO_OP_RECORDED').length, 1);
     });
 
     it('keeps suppressed zero-diff reviews inside the review gate until audited no-op is recorded', { concurrency: false }, async () => {

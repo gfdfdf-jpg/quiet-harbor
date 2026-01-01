@@ -1,11 +1,17 @@
+import { readInvocationFileBytes } from './invocation-file-observation';
+import { filterUntrackedBuildOutputPaths } from './build-output-paths';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { TextDecoder } from 'node:util';
 
-import { runGitBinary } from './git-helpers';
+import { isGitExitFailure, runGitBinary } from './git-helpers';
+import { parsePorcelainV1Z, splitNulRecords } from './git-path-output';
 import { normalizeLineEndings } from './line-endings';
 import { isPathInsideRoot, isPathRealpathInsideRoot } from './paths';
 import { DEFAULT_GIT_TIMEOUT_MS } from './subprocess';
+import { isInvocationReadObservationActive } from './invocation-read-observation';
+import { countNextStepWork } from './next-step-measurement';
+import { tryReadSmallInvocationGitBatch } from './invocation-git-observation';
 
 export const GIT_EOL_CHANGE_POLICY = Object.freeze({
     schemaVersion: 1,
@@ -269,25 +275,10 @@ function mapChangeKind(status: string): GitChangeKind {
 }
 
 function parsePorcelainStatus(output: Buffer): ParsedPorcelainStatus {
-    const fields = output.toString('utf8').split('\0');
     const staged: ParsedNameStatus[] = [];
     const unstaged: ParsedNameStatus[] = [];
     const untracked: string[] = [];
-    let index = 0;
-    while (index < fields.length) {
-        const record = String(fields[index++] || '');
-        if (!record) {
-            continue;
-        }
-        if (record.length < 4 || record.charAt(2) !== ' ') {
-            throw new Error(`Git porcelain output contains a malformed record: '${record.slice(0, 20)}'.`);
-        }
-        const xStatus = record.charAt(0);
-        const yStatus = record.charAt(1);
-        const filePath = record.slice(3);
-        if (!filePath) {
-            throw new Error(`Git porcelain output omitted the path for status '${xStatus}${yStatus}'.`);
-        }
+    for (const { indexStatus: xStatus, worktreeStatus: yStatus, path: filePath, previousPath } of parsePorcelainV1Z(output)) {
         if (xStatus === '?' && yStatus === '?') {
             untracked.push(filePath);
             continue;
@@ -307,11 +298,6 @@ function parsePorcelainStatus(output: Buffer): ParsedPorcelainStatus {
                 changeKind: 'unmerged'
             });
             continue;
-        }
-        const renameOrCopy = /[RC]/u.test(xStatus) || /[RC]/u.test(yStatus);
-        const previousPath = renameOrCopy ? String(fields[index++] || '') : null;
-        if (renameOrCopy && !previousPath) {
-            throw new Error(`Git porcelain output omitted the source path for status '${xStatus}${yStatus}'.`);
         }
         if (xStatus !== ' ' && xStatus !== '?') {
             staged.push({
@@ -337,7 +323,7 @@ function parseIndexBlobReferences(output: Buffer, wantedPaths: ReadonlySet<strin
     const references = new Map<string, GitBlobReference>();
     const trackedPaths = new Set<string>();
     const stagedBlobFingerprints = new Map<string, string>();
-    for (const record of output.toString('utf8').split('\0')) {
+    for (const record of splitNulRecords(output)) {
         if (!record) continue;
         const tabIndex = record.indexOf('\t');
         if (tabIndex < 0) continue;
@@ -360,7 +346,7 @@ function parseIndexBlobReferences(output: Buffer, wantedPaths: ReadonlySet<strin
 
 function parseHeadBlobReferences(output: Buffer, wantedPaths: ReadonlySet<string>): Map<string, GitBlobReference> {
     const references = new Map<string, GitBlobReference>();
-    for (const record of output.toString('utf8').split('\0')) {
+    for (const record of splitNulRecords(output)) {
         if (!record) continue;
         const tabIndex = record.indexOf('\t');
         if (tabIndex < 0) continue;
@@ -392,18 +378,42 @@ function readIndexBlobReferences(
     return parseIndexBlobReferences(output, wantedPaths);
 }
 
+function hasUnbornHead(repoRoot: string, budget: GitCommandBudget): boolean {
+    const reference = runGitBinary(repoRoot, ['symbolic-ref', '--quiet', 'HEAD'], {
+        allowFailure: true,
+        allowedFailureExitCodes: [1],
+        maxBuffer: GIT_STATUS_MAX_BUFFER_BYTES,
+        timeoutMs: remainingGitCommandTimeoutMs(budget)
+    }).toString('utf8').trim();
+    if (!reference.startsWith('refs/heads/')) return false;
+    try {
+        runGitBinary(repoRoot, ['show-ref', '--verify', '--quiet', reference], {
+            maxBuffer: GIT_STATUS_MAX_BUFFER_BYTES,
+            timeoutMs: remainingGitCommandTimeoutMs(budget)
+        });
+        return false;
+    } catch (error: unknown) {
+        if (isGitExitFailure(error, 1)) return true;
+        throw error;
+    }
+}
+
 function readHeadBlobReferences(
     repoRoot: string,
     wantedPaths: ReadonlySet<string>,
     budget: GitCommandBudget
 ): Map<string, GitBlobReference> {
     if (wantedPaths.size === 0) return new Map();
-    const output = runGitBinary(repoRoot, ['ls-tree', '-r', '-z', 'HEAD'], {
-        allowFailure: true,
-        maxBuffer: GIT_STATUS_MAX_BUFFER_BYTES,
-        timeoutMs: remainingGitCommandTimeoutMs(budget)
-    });
-    return parseHeadBlobReferences(output, wantedPaths);
+    try {
+        const output = runGitBinary(repoRoot, ['ls-tree', '-r', '-z', 'HEAD'], {
+            maxBuffer: GIT_STATUS_MAX_BUFFER_BYTES,
+            timeoutMs: remainingGitCommandTimeoutMs(budget)
+        });
+        return parseHeadBlobReferences(output, wantedPaths);
+    } catch (error: unknown) {
+        if (isGitExitFailure(error, 128) && hasUnbornHead(repoRoot, budget)) return new Map();
+        throw error;
+    }
 }
 
 function parseBatchObjectSizes(output: Buffer): Map<string, number> {
@@ -444,7 +454,7 @@ function splitBlobObjectBatches(objectIds: string[], sizes: ReadonlyMap<string, 
     return batches;
 }
 
-function parseBatchBlobContents(output: Buffer, expectedObjectIds: readonly string[]): Map<string, Buffer> {
+function parseBatchBlobContents(output: Buffer, expectedObjectIds: readonly string[], exact = false): Map<string, Buffer> {
     const contents = new Map<string, Buffer>();
     let offset = 0;
     for (const expectedObjectId of expectedObjectIds) {
@@ -452,9 +462,12 @@ function parseBatchBlobContents(output: Buffer, expectedObjectIds: readonly stri
         if (headerEnd < 0) {
             throw new Error('git cat-file --batch returned a truncated object header.');
         }
-        const [objectId, type, rawSize] = output.subarray(offset, headerEnd).toString('utf8').split(/\s+/u);
+        const header = output.subarray(offset, headerEnd).toString('utf8');
+        const [objectId, type, rawSize] = header.split(/\s+/u);
         const size = Number.parseInt(rawSize, 10);
-        if (objectId !== expectedObjectId || type !== 'blob' || !Number.isSafeInteger(size) || size < 0) {
+        if (objectId !== expectedObjectId || type !== 'blob' || !Number.isSafeInteger(size) || size < 0
+            || (exact && (!/^[0-9a-f]{40,64} blob (?:0|[1-9][0-9]*)$/u.test(header)
+                || size > MAX_CLASSIFICATION_CONTENT_BYTES))) {
             throw new Error('git cat-file --batch returned an unexpected object header.');
         }
         const contentStart = headerEnd + 1;
@@ -465,7 +478,20 @@ function parseBatchBlobContents(output: Buffer, expectedObjectIds: readonly stri
         contents.set(objectId, Buffer.from(output.subarray(contentStart, contentEnd)));
         offset = contentEnd + 1;
     }
+    if (exact && offset !== output.length) throw new Error('git cat-file --batch returned trailing content.');
     return contents;
+}
+
+/** Small checked navigation reads need no separate size process: headers and bytes arrive together.
+ * Overflow or unsupported object records retain the original size-first, bounded batch reader. */
+function readSmallBlobBatch(repoRoot: string, objectIds: string[], budget: GitCommandBudget): Map<string, Buffer> | null {
+    countNextStepWork('git_small_blob_batch');
+    const output = tryReadSmallInvocationGitBatch(repoRoot, objectIds, remainingGitCommandTimeoutMs(budget), bytes => {
+        try { parseBatchBlobContents(bytes, objectIds, true); return true; } catch { return false; }
+    });
+    if (output) return parseBatchBlobContents(output, objectIds, true);
+    countNextStepWork('git_small_blob_batch_fallback');
+    return null;
 }
 
 function readBlobContents(
@@ -477,6 +503,11 @@ function readBlobContents(
         [...objectIds].filter((objectId) => /^[0-9a-f]{40,64}$/iu.test(objectId))
     );
     if (uniqueObjectIds.length === 0) return new Map();
+
+    if (isInvocationReadObservationActive()) {
+        const small = readSmallBlobBatch(repoRoot, uniqueObjectIds, budget);
+        if (small) return small;
+    }
 
     const batchInput = `${uniqueObjectIds.join('\n')}\n`;
     const sizes = parseBatchObjectSizes(runGitBinary(repoRoot, ['cat-file', '--batch-check'], {
@@ -573,7 +604,7 @@ function readWorktreeSnapshot(repoRoot: string, filePath: string): ContentSnapsh
         if (stat.size > MAX_CLASSIFICATION_CONTENT_BYTES) {
             return { kind: 'unavailable', content: null };
         }
-        const content = fs.readFileSync(resolvedPath);
+        const content = readInvocationFileBytes(resolvedPath);
         return content.length <= MAX_CLASSIFICATION_CONTENT_BYTES
             ? { kind: 'file', content }
             : { kind: 'unavailable', content: null };
@@ -718,6 +749,7 @@ function readRelevantGitConfig(
         '^core\.(autocrlf|eol|safecrlf)$'
     ], {
         allowFailure: true,
+        allowedFailureExitCodes: [1],
         timeoutMs: remainingGitCommandTimeoutMs(budget)
     });
     for (const record of output.toString('utf8').split('\0')) {
@@ -788,7 +820,8 @@ export function collectGitChangeClassificationSnapshot(
         .map((change) => classifyLayerChange(repoRoot, 'staged', change, snapshots));
     const unstaged = porcelain.unstaged
         .map((change) => classifyLayerChange(repoRoot, 'unstaged', change, snapshots));
-    const untracked = porcelain.untracked.map((filePath) => classifyUntrackedPath(repoRoot, filePath));
+    const untracked = filterUntrackedBuildOutputPaths(repoRoot, porcelain.untracked)
+        .map((filePath) => classifyUntrackedPath(repoRoot, filePath));
     const changes = [...staged, ...unstaged, ...untracked].sort((left, right) =>
         compareOrdinal(left.path, right.path) || LAYER_ORDER[left.layer] - LAYER_ORDER[right.layer]
     );
@@ -807,9 +840,9 @@ export function deriveGitChangeClassification(
     explicitPaths: readonly string[] = []
 ): GitChangeClassificationResult {
     const explicitUntrackedPaths = uniqueSorted(
-        explicitPaths
+        filterUntrackedBuildOutputPaths(repoRoot, explicitPaths
             .map(normalizeGitRepoRelativePath)
-            .filter((filePath): filePath is string => filePath !== null)
+            .filter((filePath): filePath is string => filePath !== null))
     );
     if (explicitUntrackedPaths.length === 0) {
         return snapshot.classification;

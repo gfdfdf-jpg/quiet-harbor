@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Uprawnienie do lokalnego commitu",
+    "description": "Jawne i audytowane włączenie daje temu obszarowi roboczemu trwałe uprawnienie do commitów zakończonych i sprawdzonych zadań. Wyłączenie je cofa. Testy, przeglądy i audyt po commicie pozostają wymagane; bez uprawnień do push ani CI.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Zezwól na natywne commity zakończonych i sprawdzonych zadań."
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Zablokuj lokalne commity i cofnij wcześniejsze uprawnienia."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Zwięzłe wyjście",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Włączone"
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Wyłączone"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git przez compact",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Włączone"
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Wyłączone"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Pliki przez compact",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Włączone"
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Wyłączone"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Wyszukiwanie przez compact",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Włączone"
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane. Wyłączone"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Wiersze podglądu",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-preview-chars": {
+    "label": "Znaki podglądu",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-exact-bytes": {
+    "label": "Bajty wybranego zakresu",
+    "description": "Bajty wybranego zakresu. Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-read-bytes": {
+    "label": "Bajty strony odczytu",
+    "description": "Bajty strony odczytu. Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-search-context": {
+    "label": "Wiersze kontekstu wyszukiwania",
+    "description": "Wiersze kontekstu wyszukiwania. Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-run-bytes": {
+    "label": "Limit bajtów przechwycenia",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-task-bytes": {
+    "label": "Limit bajtów pamięci zadania",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-workspace-bytes": {
+    "label": "Limit bajtów pamięci projektu",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
+  "compact-max-runs": {
+    "label": "Limit liczby przechwyceń",
+    "description": "Ustawienie compact. Zmiany wymagają potwierdzenia; sekrety nie są maskowane."
+  },
   "compile-gate-command": {
     "label": "Polecenie compile-gate",
     "description": "Polecenie uruchamiane przez compile-gate do walidacji kompilacji, buildu i type-check. Gdy nie jest skonfigurowane, compile-gate kończy się fail-closed, dopóki nie zostanie ustawione polecenie specyficzne dla projektu."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Wyłączone",
         "description": "Brama pełnej walidacji jest pomijana, chyba że inna ścieżka workflow tego wymaga."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Potwierdzaj wybór testów zadania",
+    "description": "Wymaga potwierdzenia wyboru testów aktywnego zadania. Domyślnie wyłączone. Zmiana tego ustawienia nadal wymaga potwierdzenia; obowiązkowe testy i przeglądy pozostają bez zmian.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Pytaj o potwierdzenie przed każdym wyborem testów zadania."
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Pozwól na uzasadniony i zapisany wybór testów aktywnego zadania bez dodatkowego pytania."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "budżet zakresu: tokeny review - blokada BLOCK",
     "description": "blokada BLOCK: tokeny review above threshold; next-step przechodzi do split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Pełny audyt i przegląd zadania nadrzędnego",
+    "description": "Dla zadań podzielonych w trakcie pracy: jeden wspólny przegląd po przyjęciu wszystkich podzadań. Uwagi trafiają do jednego zadania F; jego przyjęcie zamyka rodzica. Grupy ręcznie utworzone na początku zamykają się automatycznie. Dotyczy przyszłych podziałów.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Jednorazowy niezależny przegląd całości."
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Automatyczne zamknięcie po przyjęciu wszystkich podzadań."
+      }
+    }
   }
 }

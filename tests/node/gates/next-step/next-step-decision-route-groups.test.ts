@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
 
 import {
     resolveClassifyDecisionRoute,
@@ -123,6 +124,38 @@ test('resolveTaskQueueTerminalDecisionRoute preserves DONE conflict routing thro
     assert.equal(route.nextGate, 'task-reset');
     assert.equal(route.commands[0]?.label, 'Preview explicit operator reopen');
     assert.match(route.reason, /completion-gate: missing or not passed/);
+});
+
+test('aggregate completion keeps every audit blocker visible and preserves accepted terminal evidence', () => {
+    const runtime = makeTempRuntime();
+    try {
+        const bundle = path.dirname(path.dirname(runtime.eventsRoot));
+        appendMandatoryTaskEvent(bundle, 'T-1', 'STATUS_CHANGED', 'INFO', 'Isolated fixture.', {
+            previous_status: 'DECOMPOSED', new_status: 'DONE', reason: 'decomposed_explicit_children_done'
+        });
+        appendMandatoryTaskEvent(bundle, 'T-1', 'DECOMPOSED_PARENT_COMPLETED', 'INFO', 'Isolated fixture.', {
+            previous_status: 'DECOMPOSED', new_status: 'DONE', reason: 'explicit_children_done'
+        });
+        const options = {
+            ...runtime, taskId: 'T-1', cliPrefix: 'node bin/garda.js', taskEntries: new Map(),
+            taskEntry: { taskId: 'T-1', status: 'DONE', area: 'workflow', title: 'Aggregate', profile: 'balanced', notes: '' },
+            completionGatePassed: false, latestCompletionCurrent: false,
+            finalReportContractReady: true, finalReportContractBlocker: null,
+            summaryBlockers: [] as string[], filteredMissingArtifacts: [], corePresentArtifacts: []
+        };
+        assert.equal(resolveTaskQueueTerminalDecisionRoute(options)?.status, 'DONE');
+        for (const blocker of ['decomposed-parent-obligations: missing source', 'integrity: invalid timeline', 'finalization: in flight']) {
+            const route = resolveTaskQueueTerminalDecisionRoute({ ...options, summaryBlockers: [blocker] });
+            assert.equal(route?.status, 'BLOCKED');
+            assert.equal(route?.nextGate, 'decomposed-parent-obligations');
+            assert.ok(route?.reason.includes(blocker));
+            assert.deepEqual(route?.commands, []);
+        }
+        const notReady = resolveTaskQueueTerminalDecisionRoute({ ...options,
+            finalReportContractReady: false, finalReportContractBlocker: 'parent finalization is pending' });
+        assert.equal(notReady?.status, 'BLOCKED');
+        assert.match(notReady?.reason || '', /parent finalization is pending/);
+    } finally { fs.rmSync(runtime.repoRoot, { recursive: true, force: true }); }
 });
 
 test('resolveTaskQueueTerminalDecisionRoute keeps an operator terminal discard DONE without completion evidence', () => {
@@ -902,7 +935,7 @@ test('resolvePreGuardDecisionRoute preserves stale-cycle refresh ahead of later 
             taskModeHasOrchestratorWork: false,
             selfGuardDeny: true,
             selfGuardGuidance: 'Operator maintenance required.',
-            selfGuardPolicyChangeCommand: 'node bin/garda.js workflow set --self-guard',
+            maintenanceInspectionCommand: 'node bin/garda.js workflow set --self-guard',
             orchestratorWorkRestartCommand: 'node bin/garda.js gate enter-task-mode --orchestrator-work'
         },
         workspaceReadiness: {
@@ -963,6 +996,8 @@ test('resolveFullSuiteDecisionRoute preserves after-compile full-suite routing',
         targetedDiagnosticRetryReason: null,
         configPath: 'garda-agent-orchestrator/live/config/workflow-config.json',
         commandText: 'npm run test:sharded',
+        testSelectionCommand: 'garda workflow set',
+        testSelectionRequiresConfirmation: false,
         timeoutForecastLine: 'Recommended full-suite command timeout: 389s.',
         command: 'node bin/garda.js gate full-suite-validation --task-id "T-1"',
         runMarkerRecoveryCommand: 'node bin/garda.js gate full-suite-run-marker-recovery --task-id "T-1"',
@@ -975,6 +1010,29 @@ test('resolveFullSuiteDecisionRoute preserves after-compile full-suite routing',
     assert.equal(route.nextGate, 'full-suite-validation');
     assert.equal(route.commands[0]?.label, 'Run full-suite validation');
     assert.match(route.reason, /before launching independent reviewers/);
+});
+
+test('a materialized repair handoff never substitutes for pre-review full-suite evidence', () => {
+    for (const placement of ['after_compile_before_reviews', 'before_test_review'] as const) {
+        for (const gateStatus of ['FAIL', null] as const) {
+            const options = {
+                enabled: true, placement, notRequiredForCurrentScope: false, gateStatus, gatePassed: false,
+                timeoutBlockerExhausted: true, timeoutRepairTaskMaterialized: true, timeoutRepairTaskProposal: null,
+                timedOutRetryAvailable: false, transientRetryEvidenceAvailable: false, transientRetryEvidenceReason: null,
+                targetedDiagnosticRetryAvailable: false, targetedDiagnosticRetryReason: null,
+                configPath: 'workflow-config.json', commandText: 'node suite.cjs', timeoutForecastLine: null,
+                testSelectionCommand: 'garda workflow set', testSelectionRequiresConfirmation: false,
+                command: 'garda gate full-suite-validation', runMarkerRecoveryCommand: 'garda gate full-suite-run-marker-recovery',
+                runMarkerCleanupCommand: 'garda gate full-suite-run-marker-recovery --clear-dead-marker',
+                navigatorCommand: 'garda next-step T-1', nextReviewType: 'test'
+            };
+            const route = resolveFullSuiteDecisionRoute(options);
+            assert.ok(route, 'An admitted handoff does not authorize reviewer launch over failed or absent suite evidence');
+            assert.equal(route.commands[0].command, options.command);
+            assert.equal(route.nextGate, gateStatus === 'FAIL' ? 'implementation' : 'full-suite-validation');
+            assert.equal(resolveFullSuiteDecisionRoute({ ...options, gateStatus: 'PASS', gatePassed: true }), null);
+        }
+    }
 });
 
 test('resolveDelegatedReviewDecisionRoute preserves missing routing recovery before reviewer launch', () => {

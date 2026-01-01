@@ -14,6 +14,29 @@ import { buildDefaultWorkflowConfig } from './next-step-test-support';
 
 const TASK_ID = 'T-NEXT-1';
 
+describe('exact task identities in child links', () => {
+    it('keeps T-9 distinct from T-90 and F1 distinct from F10', () => {
+        const ids = ['T-9', 'T-90', 'T-PARENT-F1', 'T-PARENT-F10'];
+        assert.deepEqual(extractExplicitLinkedChildTaskIds('Child tasks: `T-90`, `T-PARENT-F10`.', ids),
+            ['T-90', 'T-PARENT-F10']);
+    });
+
+    it('accepts the Children: marker as an alias for Child tasks:', () => {
+        const ids = ['T-9', 'T-90'];
+        assert.deepEqual(extractExplicitLinkedChildTaskIds('Children: `T-9`, `T-90`.', ids), ['T-9', 'T-90']);
+        assert.deepEqual(extractExplicitLinkedChildTaskIds('No children here; see T-9 for context.', ids), []);
+    });
+
+    it('keeps direct review follow-ups separate from numeric and nested infrastructure children', () => {
+        const ids = ['T-PARENT-F1', 'T-PARENT-F10', 'T-PARENT-Future', 'T-PARENT-1', 'T-PARENT-F1-I1'];
+        const mentions = ids.map(id => `\`${id}\``).join(', ');
+        assert.deepEqual(extractExplicitLinkedChildTaskIds(`Review follow-up tasks materialized: ${mentions}; artifact \`result.json\`.`,
+            ids, 'T-PARENT'), ['T-PARENT-F1', 'T-PARENT-F10']);
+        assert.deepEqual(extractExplicitLinkedChildTaskIds('Child tasks: `T-PARENT-1`, `T-PARENT-F1-I1`.', ids, 'T-PARENT'),
+            ['T-PARENT-1', 'T-PARENT-F1-I1']);
+    });
+});
+
 
 let tempRoots: string[] = [];
 
@@ -145,6 +168,65 @@ afterEach(() => {
 });
 
 describe('gates/next-step decomposed parent child parsing', () => {
+    for (const notes of [
+        'Children: T-422-5, T-422-6.',
+        'Children: `T-422-5`, `T-422-6`.',
+        'Children: `T-422-5` through `T-422-7`.',
+        'Children: T-422-5 to T-422-7.',
+        'Children: none. Child tasks: `T-422-5`, `T-422-6`.',
+        'Children: see T-422-7. Children: `T-422-5`, `T-422-6`.'
+    ]) {
+        it(`routes hierarchical child lists through next-step: ${notes}`, () => {
+            const repoRoot = makeTempRepo();
+            fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+                '|---|---|---|---|---|---|---|---|---|',
+                `| T-422 | DECOMPOSED | P1 | workflow | Parent | local | 2026-10-25 | balanced | ${notes} |`,
+                '| T-422-5 | DONE | P1 | workflow | First child | local | 2026-10-25 | balanced | Complete. |',
+                '| T-422-6 | TODO | P1 | workflow | Next child | local | 2026-10-25 | balanced | Next. |',
+                '| T-422-7 | TODO | P1 | workflow | Later child | local | 2026-10-25 | balanced | Later. |',
+                ''
+            ].join('\n'), 'utf8');
+
+            const result = resolveNextStep({ taskId: 'T-422', repoRoot });
+
+            assert.equal(result.status, 'DECOMPOSED');
+            assert.equal(result.next_gate, 'child-task');
+            assert.equal(result.commands.length, 1);
+            assert.match(result.commands[0].command, /next-step "T-422-6"/u);
+        });
+    }
+
+    for (const notes of [
+        'No children: see T-12.',
+        'No children: see `T-12`.',
+        'Children: see T-12 through T-14.',
+        'Children: see `T-12` through `T-14`.',
+        'Child tasks: see T-12.',
+        'Child tasks: `guide` and `T-12`.',
+        'Child tasks: and T-12.',
+        'Children: see T-422-5.'
+    ]) {
+        it(`does not infer child links from prose through next-step: ${notes}`, () => {
+            const repoRoot = makeTempRepo();
+            fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+                '|---|---|---|---|---|---|---|---|---|',
+                `| T-422 | DECOMPOSED | P1 | workflow | Parent | local | 2026-10-25 | balanced | ${notes} |`,
+                '| T-12 | TODO | P1 | workflow | Unrelated numeric task | local | 2026-10-25 | balanced | Context. |',
+                '| T-14 | TODO | P1 | workflow | Unrelated range task | local | 2026-10-25 | balanced | Context. |',
+                '| T-422-5 | TODO | P1 | workflow | Unlinked suffix task | local | 2026-10-25 | balanced | Context. |',
+                ''
+            ].join('\n'), 'utf8');
+
+            const result = resolveNextStep({ taskId: 'T-422', repoRoot });
+
+            assert.equal(result.status, 'DECOMPOSED');
+            assert.equal(result.next_gate, null);
+            assert.deepEqual(result.commands, []);
+        });
+    }
+
     it('does not mark decomposed parents DONE when an explicit range child is missing', () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
@@ -512,7 +594,7 @@ describe('gates/next-step decomposed parent child parsing', () => {
         assert.equal(result.reason.includes('T-959-1'), false);
     });
 
-    it('closes a manually decomposed parent after every explicit child is done without decomposition artifacts', () => {
+    it('blocks manual DONE text without Git and SOURCE instead of completing the parent', () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -528,9 +610,12 @@ describe('gates/next-step decomposed parent child parsing', () => {
         const result = resolveNextStep({ taskId: 'T-960', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        assert.equal(result.status, 'DONE');
-        assert.match(result.reason, /manual operator decomposition provenance/iu);
-        assert.ok(taskMd.includes('| T-960 | 🟩 DONE |'));
+        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.next_gate, null);
+        assert.equal(result.commands.length, 0);
+        assert.equal(result.final_report, null);
+        assert.match(result.reason, /Git workspace.*SOURCE/iu);
+        assert.ok(taskMd.includes('| T-960 | 🟪 DECOMPOSED |'));
         assert.equal(
             fs.existsSync(path.join(
                 repoRoot,

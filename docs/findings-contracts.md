@@ -22,10 +22,68 @@ the canonical filename but preserves unrelated user-owned files under
 
 ## Reviewer Output
 
+### Raw output preservation
+
+Path input must resolve inside the repository and remain in the task-owned review
+scratch area. External symlink/junction escapes and another task's scratch aliases
+are rejected. Canonical raw reviewer output is retained separately from the
+normalized artifact, with its source mtime, raw digest, artifact digest and fidelity
+classification.
+
+Path-mode output older than delegation-start evidence, or with ambiguous timing,
+is rejected with stdin recovery guidance. This metadata consistency check does
+not prove authorship. Rejected or empty replacement input preserves existing
+canonical raw output; stdin follows the same validation and receipt path.
+
+Supported legacy PASS normalization preserves narrative residual-risk text while
+classifying non-actionable notes. Actionable findings retain the existing
+findings/disposition contract. Raw-output fidelity still requires secret redaction
+and does not authorize saving credentials or accepting legacy output in a current
+findings-only context.
+
+### Focused reviewer command policy
+
+Reviewer self-validation uses the project's configured runner for one exact
+repository target. Reviewers must not create temporary runners or replace that
+invocation with their own compilation, transpilation or dynamic module loading.
+Inline interpreter programs, including `node -e`, `python -c`, `ruby -e`,
+`perl -e`, `php -r`, PowerShell `-Command`/`-EncodedCommand` and shell `-c`/`/c`,
+are prohibited. The same rule applies to other stacks. Normal transformations
+inside a configured test tool, such as TypeScript loading or Python assertion
+rewriting, remain permitted; this is not a blanket ban on runtime compilation.
+
+The focused evidence handoff includes exact command hints from eligible current
+task/cycle-bound evidence only when the review-result validator recognizes a
+single safe target. Each hint names its source event and artifact hash. Existing
+PASS evidence must be read rather than duplicated. A hint is syntax guidance,
+not permission to execute a command, proof of filesystem isolation or a
+replacement for compile, test or review gates. Commands are never executed by
+hint generation. No command is guessed from a filename or another stack.
+
+An absent hint is not a finding. If a configured focused check cannot run,
+record its exact attempted command and concrete unavailable/prohibited
+diagnostics under the existing focused-self-validation contract. Do not invent
+an inline compiler or temporary script to manufacture a successful result.
+
 A reviewer in a new cycle returns exactly one JSON object. It reports evidence
 and findings only; it does not decide the verdict, disposition, remediation,
 follow-up, profile, or downstream task state. The generated output template is
 the authoritative fill-in form for the cycle.
+
+A current authenticated empty `FULL` source scope has zero coverage obligations.
+It requires a substantive validation observation with `evidence: []`, an empty
+coverage ledger, empty findings arrays and no residual risks. Supporting records
+may inform that observation, but no supporting, planned, unchanged or historical
+file becomes location evidence, and no focused command target is authorized.
+
+This exception requires matching current context and tree hashes, the deterministic
+non-required zero-obligation coverage contract and the authenticated empty execution
+contract. A report cannot grant the exception through its own fields. The JSON
+Schema permits empty observation evidence structurally; native ingestion enforces
+these scope conditions. Every nonempty scope retains complete concrete note,
+finding, risk and coverage evidence requirements. Native delegated launch, receipt
+and audited-no-op integrity checks still apply. Regenerate current handoffs after
+this contract change; rejected reports and prior source acceptance remain history.
 
 The following is a schema-valid empty-findings example. Its hashes and coverage
 obligations are illustrative and must be replaced with the exact values from
@@ -34,7 +92,7 @@ binding and complete-coverage checks.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "task_id": "T-001",
   "review_type": "code",
   "review_context_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -67,6 +125,12 @@ binding and complete-coverage checks.
       }
     ]
   },
+  "review_execution": {
+    "mode": "FULL",
+    "contract_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "covered_delta_targets": [],
+    "inspected_prior_finding_ids": []
+  },
   "findings": {
     "critical": [],
     "high": [],
@@ -93,6 +157,169 @@ result:
 
 An empty findings object is findings-satisfied only after these checks pass.
 Malformed output is not a finding and does not become pass evidence.
+
+### Focused command evidence
+
+Task timeline history retains immutable review and restart evidence within a
+finite 1,000,000 structural-token budget. Existing container, depth, record,
+line and snapshot byte limits continue to apply. Increasing this bounded
+capacity does not permit rewriting history or reusing stale review receipts.
+
+A focused self-validation attempt must name exactly one concrete repository
+target. A quoted `--test-name-pattern` may contain literal regex alternation,
+for example `node --test --test-name-pattern "parser|schema" tests/parser.test.js`.
+ASCII double quotes are supported, including `--test-name-pattern="parser|schema"`.
+Single quoting is rejected without an execution-shell binding because CMD treats
+apostrophes as ordinary characters and may interpret enclosed operators.
+The original attempted command remains unchanged in the review evidence.
+The command field is validated and returned without trimming. Admissible ASCII
+spaces and tabs at either edge remain part of the attempted evidence; forbidden
+whitespace and controls are rejected at the edges as well as inside the command.
+For runtimes and direct validators, `--` ends option parsing: subsequent arguments
+are positional and cannot supply a validation option or hide additional targets.
+Recognized package managers permit one argument-forwarding delimiter; the next
+actual `--` ends the forwarded runner's option parsing. Following selector and
+scalar flags remain positional and cannot hide additional input files. A consumed
+selector value of `"--"` neither uses the forwarding allowance nor terminates
+option parsing.
+Argument spelling and empty arguments remain intact until their roles are known:
+`./` cannot disappear as a positional directory, and `./--test` cannot become a
+runtime option. Path normalization applies only to path checks and comparisons.
+Known literal selector values remain regex data, including a leading escaped dot;
+separate-value and `=` forms have the same admission behavior. Reconstructed path
+restrictions still apply to programs, positional inputs and non-selector option
+values, including consumed configuration paths.
+Inline selector roles apply only before the actual option terminator; unknown
+options and post-terminator arguments cannot gain that exemption. Local validator
+program paths accept both `/` and ordinary Windows `\` separators by normalizing
+a program-path copy while retaining the command and selector spelling.
+Node's built-in validation mode requires an actual `--test` or `--check` option
+before the program target and option terminator. Selectors such as
+`--test-name-pattern` and `--test-only` do not establish that mode; consumed
+selector values and arguments after an ordinary script name cannot supply it.
+For Node's built-in test/check modes, the first file operand ends option roles:
+later selector or scalar tokens remain positional and cannot conceal more files
+or retain literal-selector path exemptions. Program and positional boundaries
+come from the same argument-role parse used for runner and target accounting.
+Recognized local validation scripts retain their existing admission rules.
+Without a built-in Node mode, recognized validator scripts retain their own
+selector arguments; Python module validators retain their runner arguments.
+A runtime terminator does not hide its following program: local validator
+programs and the known Node test wrapper remain distinct from their one concrete
+input. A wrapper command must occupy its actual first program-argument position.
+Python module validation requires a real `-m` option before the program and
+terminator, followed by a recognized validator module. Other runtimes, consumed
+selector values and ordinary script arguments cannot supply Python module mode.
+Reconstructed command tokens must also remain repository-relative: leading
+slashes, drive prefixes and `..` path segments are prohibited even when split
+across quoted fragments, including in the validator script path.
+
+Pipes, command chaining and background operators outside quotes remain
+prohibited. Line breaks, substitutions, variable expansions and network access
+remain prohibited inside quoted selectors. Literal braces, brackets and caret
+anchors inside ordinary double quotes remain regex data. Mutation and output-file
+options are rejected in option positions; the same spelling inside a consumed
+selector value is data. Typographic quotes, unterminated quotes and backslash-escaped quotes are rejected because
+their boundaries cannot be interpreted consistently across supported shells.
+Special and positional dollar parameters, Unicode variable names and
+shell-prefixed quote forms are also rejected. Literal regex end anchors inside
+ordinary ASCII quotes remain supported.
+History and delayed expansion markers (`!`) are conservatively rejected inside
+and outside quotes; unquoted `!(...)` remains prohibited.
+Unquoted wildcard and grouping syntax is rejected, including prefixes or suffixes
+attached to quoted selector fragments. Literal regex wildcards and parentheses
+inside ordinary ASCII quotes remain supported.
+Unquoted backslash-escaped whitespace or dots, tilde prefixes (including `~user`, `~+` and `~-`),
+comment/splatting markers and whitespace other than ASCII space or tab are
+rejected because they can change shell argument boundaries or values. Ordinary
+Windows path separators remain supported, except before an unquoted dot: POSIX
+shells can interpret that escape as part of a parent traversal hidden by Windows
+path normalization. Escaped regex dots inside double quotes remain supported.
+Percent expansion guards include CMD substring/replacement syntax, complex or
+Unicode environment names and positional/batch forms. Shell control characters,
+including NUL, are rejected inside and outside quotes. A single percent sign
+without an expansion prefix remains a supported literal selector character.
+
+## Focused Reviewer Commands
+
+A focused self-validation note names one repository file and the exact local
+command, outcome, diagnostics and changed-file evidence. Quoted selector data
+may contain spaces and literal operators; both attached and spaced option
+operands retain their argument boundaries:
+
+```bash
+node --test --test-name-pattern="command chain|loader" tests/node/example.test.mjs
+node --test --test-name-pattern "command chain|loader" tests/node/example.test.mjs
+node --import tsx --test tests/node/example.test.ts
+node --import=./tests/helpers/loader.mjs --test tests/node/example.test.mjs
+node --require @scope/preload --test tests/node/example.test.mjs
+```
+
+Selector values that resemble runtime switches remain argument data and cannot
+authorize a test runner or syntax check. Node selectors beginning with `--` use
+the attached spelling, for example `--test-name-pattern="--check"`.
+Node runtime validation mode comes from actual `--test` or `--check` flags;
+`--test-only` modifies test mode and cannot establish it. Validation module
+recognition with `-m` belongs to Python runtimes.
+
+A real Node `--` ends option parsing. Subsequent operands remain positional,
+including selector-looking arguments, and must still identify exactly one test
+target. Direct `node -- <test-file>` attempts retain the same unavailable or
+prohibited F-000 binding as other supported direct test commands.
+
+Node test commands may use `--import`, `--require`/`-r`, `--loader` or
+`--experimental-loader` before the test target, with an attached or separate
+module operand. These operands identify locally resolved modules, not extra
+test targets; they must not be empty, remote, absolute or traversing paths.
+Leading `./` paths and scoped module names retain equivalent attached and
+separate operand interpretation. The scoped-module exception belongs only to
+the Node loader operand; an unscoped `@response-file` is rejected in attached,
+separate and quoted loader values. Response-file arguments elsewhere remain
+prohibited.
+Loaders remain disallowed for syntax-only checks and unrelated runners.
+
+Maven focused commands use `mvn` or `mvnw`, including `.cmd` and `.bat`
+wrappers and leading `./`. Explicit `-o`/`--offline` is required to prohibit
+implicit dependency fetching;
+`-f`/`--file` selects a repository-contained POM or project directory and
+does not count as a test target. Attached and separate operands retain quoted
+spaces and literal operand bytes after the option separator.
+`-Dtest=<selector>`, `-D test=<selector>`, `--define=test=<selector>`
+or `--define test=<selector>` must select one concrete Java class, optionally
+with one named method, with exactly one `test` or `surefire:test` goal.
+Simple class names must resolve uniquely; qualified names and Java paths
+identify an exact file under the selected project's `src/test/java`.
+Existing default `target/test-classes` directories, their ancestors and entries
+must also remain contained and unlinked. Direct `surefire:test` requires one
+existing compiled class matching the selected source path; the `test` lifecycle
+may create missing compiled output. Ambiguous or mismatched existing compiled
+targets are rejected. Both tree scans have a bounded entry budget.
+An existing repository root and standalone POM are required. Parent model
+references are rejected because inherited test-source settings are not resolved.
+Aggregator POMs, custom test-source, build-directory or explicit class/output-directory layouts,
+linked test trees, ambiguous or missing classes, broad selectors,
+extra goals/properties, output flags and unknown options are rejected.
+Layout checks ignore XML comments and distinguish build-directory overrides
+from ordinary resource directories. Element ancestry is inspected without
+resolving inherited models, properties or plugins; unsupported declarations
+remain rejected, including active or inactive profile build overrides.
+POM reads are capped at 1 MiB. XML scanning advances once through the input,
+rejects unterminated constructs and checks build-directory ancestry at fixed depths.
+Single-hyphen long option aliases and abbreviations cannot masquerade as an
+attached `-f` project operand.
+`-Dtest ExampleTest` and `-D test ExampleTest` are rejected: Maven treats them
+as an unvalued property followed by an unrelated lifecycle phase. The property
+key and selector value must remain joined by `=`.
+These options do not acquire Maven semantics for other runners. Parser-only checks
+do not establish Maven execution; retain actual execution diagnostics and the
+existing passed, failed or unavailable report contracts.
+
+Actual unquoted pipelines, command chains and redirections are rejected.
+Shell substitutions and variable expansions, source-writing flags, interactive
+modes, implicit dependency fetching and unfocused checks remain prohibited.
+An unavailable loader must keep its actual diagnostics and `unavailable`
+outcome with the canonical F-000 finding; a failed executed check requires its
+linked ordinary finding. Quoting never changes those outcome or receipt rules.
 
 ## Derived Artifacts and Policy
 
@@ -154,6 +381,28 @@ garda gate materialize-review-follow-up-tasks \
 
 ## Selective Remediation and Recovery
 
+For DELTA remediation, new baselines preserve `origin_coverage_contract`, bound
+to the accepted findings-validation coverage hash. Lane-local `FILE-NNN` ids
+are resolved from that contract, never from task-wide file ordering. The
+reviewer's required targets include the actual changed files plus the original
+targets of blocking findings, all within the authenticated task scope. Thus a
+test-only fix can recheck its source-linked finding without pretending the
+source changed. The reviewer must cover every assigned target and explicitly
+inspect each resolvable prior finding.
+
+The actual content diff still determines remediation category and affected
+review lanes: a lane repeats when the fix reached its scope, also in DELTA when
+it had passed on the reviewed tree, and its execution contract names the failed
+review as `origin_review_type`. Such a lane owes no findings of the failed
+review. Mandatory reinspection does not invalidate independent lanes;
+the frozen dependency graph still controls downstream invalidation, except for
+`strict_sequential` without a graph declared by the profile: there the order only
+says when a review may start, so lanes between re-opened ones keep their results
+and are reused in order. When an
+original file mapping cannot be resolved safely, including legacy baselines
+without that mapping, Garda selects FULL before rerun setup rather than failing
+while building a DELTA context.
+
 After a `fix_now` finding, change only the required implementation/test scope
 and rerun `garda next-step <task-id>`. When recovery is eligible, the navigator
 prints one `restart-review-cycle` command. Its impact analysis classifies the
@@ -187,6 +436,25 @@ lane evidence without silently accepting stale output.
 
 Legacy data remains readable, but it never becomes current evidence merely
 because it can be parsed.
+
+Legacy text verdicts must have one unambiguous exact outcome. Conflicting
+recognized PASS and FAIL lines, including repeated verdict sections, yield no
+accepted token. Every present `## Verdict` section must contain an accepted
+token; an empty or invalid repeated section cannot reuse another section's
+token or fall back to unrelated text. Fenced code and example or allowed-token
+headings and labels are examples, not verdict authority. Body labels must be
+explicit example or token-list labels; ordinary prose beginning with `Example`
+or `Examples` remains review text. Balanced inline code and markers indented
+by four or more columns within their containing block do not open a fence or
+example region. Structural markers retain their significant indentation.
+List-item indentation and containment also remain significant; a fence or
+example region ends when its containing item ends, and external tokens cannot
+fill an empty list-contained Verdict section. Canonical tokens, supported
+code-review aliases and matching repetitions of the same outcome remain readable. Content
+inside an active fence stays literal, including bullet-prefixed fence markers.
+The modern findings-only JSON consumer retains its schema, coverage and
+execution bindings and derives the result from
+structured findings.
 
 | Legacy state | Runtime behavior and diagnostic | Supported operator action |
 |---|---|---|
@@ -253,3 +521,16 @@ garda next-step T-001
 Use only its single command. Do not recover by adding a verdict to findings
 JSON, copying an older receipt, inventing a provider action, or launching an
 extra reviewer outside the current dependency graph.
+
+Malformed reviewer output stays in the bounded correction flow. When the rejected
+output has no findings object, correction requires the same reviewer through
+`live_reviewer_continuation` or `api_conversation_continuation`. Without either
+transport, recovery requires FULL review with the missing-findings-fingerprint
+reason; a new correction-only reviewer cannot supply the report. A report with
+a findings fingerprint retains every supported correction transport. The corrected report still requires the original context, tree and
+provider-owned producer/response bindings, and must pass normal report
+validation. Existing findings fingerprints remain immutable. Keep the reviewer
+session open until the result is accepted and its receipt is persisted; use the
+same open reviewer when authenticated continuation is available. The correction
+limit remains two attempts, with the existing transport fallback on exhaustion
+or unavailable continuation evidence.

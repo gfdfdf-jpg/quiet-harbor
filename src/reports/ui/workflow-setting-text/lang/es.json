@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Permiso de commit local",
+    "description": "Una activación explícita y auditada concede permiso duradero en este espacio para tareas completadas y auditadas. Desactivarlo revoca el permiso. Se mantienen pruebas, revisiones y auditoría posterior; no autoriza push ni CI.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Permitir commits nativos de tareas completadas y auditadas."
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Bloquear commits locales y revocar permisos anteriores."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Salida compacta",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Activado"
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Desactivado"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git mediante compact",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Activado"
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Desactivado"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Archivos mediante compact",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Activado"
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Desactivado"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Búsqueda mediante compact",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Activado"
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan. Desactivado"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Líneas de vista previa",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-preview-chars": {
+    "label": "Caracteres de vista previa",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-exact-bytes": {
+    "label": "Bytes del rango seleccionado",
+    "description": "Bytes del rango seleccionado. Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-read-bytes": {
+    "label": "Bytes por página de lectura",
+    "description": "Bytes por página de lectura. Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-search-context": {
+    "label": "Líneas de contexto de búsqueda",
+    "description": "Líneas de contexto de búsqueda. Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-run-bytes": {
+    "label": "Límite de bytes por captura",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-task-bytes": {
+    "label": "Límite de bytes de caché de tarea",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-workspace-bytes": {
+    "label": "Límite de bytes de caché del proyecto",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
+  "compact-max-runs": {
+    "label": "Límite de capturas",
+    "description": "Ajuste de compact. Los cambios requieren confirmación; los secretos no se ocultan."
+  },
   "compile-gate-command": {
     "label": "Comando compile-gate",
     "description": "Comando que ejecuta compile-gate para validación de compilación, build y type-check. Si no está configurado en workflow-config, compile-gate falla en modo fail-closed hasta que se configure un comando específico del proyecto."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Desactivado",
         "description": "El gate de suite completa se omite salvo que otro camino del workflow lo requiera."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Confirmar selección de pruebas",
+    "description": "Exige confirmación para seleccionar pruebas de la tarea activa. Desactivado por defecto. Cambiar este ajuste sigue requiriendo confirmación; las pruebas y revisiones obligatorias no cambian.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Pedir confirmación antes de cada selección de pruebas de la tarea."
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Permitir una selección justificada y registrada para la tarea activa sin otra pregunta."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "presupuesto de alcance: tokens de revisión - bloqueo BLOCK",
     "description": "bloqueo BLOCK: tokens de revisión above threshold; next-step deriva a split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Auditoría y revisión de la tarea principal",
+    "description": "Para tareas divididas durante la ejecución: una revisión conjunta tras aceptar todas las subtareas. Los hallazgos se agrupan en una tarea F; su aceptación cierra la principal. Los grupos manuales creados inicialmente se cierran automáticamente. Se aplica a futuras divisiones.",
+    "options": {
+      "true": {
+        "label": "Activado",
+        "description": "Revisar el resultado conjunto una sola vez."
+      },
+      "false": {
+        "label": "Desactivado",
+        "description": "Cerrar automáticamente al aceptar todas las subtareas."
+      }
+    }
   }
 }

@@ -19,7 +19,7 @@ function basePreGuardOptions(overrides?: Partial<NextStepPreGuardRoutingOptions>
             taskModeHasOrchestratorWork: false,
             selfGuardDeny: false,
             selfGuardGuidance: 'operator maintenance required',
-            selfGuardPolicyChangeCommand: 'node bin/garda.js workflow set --garda-self-guard off',
+            maintenanceInspectionCommand: 'node bin/garda.js doctor --target-root "."',
             orchestratorWorkRestartCommand: 'node bin/garda.js gate enter-task-mode --orchestrator-work'
         },
         workspaceReadiness: {
@@ -73,7 +73,7 @@ test('resolveNextStepPreGuardRoute routes protected control-plane scope through 
 
     assert.ok(route);
     assert.equal(route.nextGate, 'operator-maintenance');
-    assert.equal(route.commands[0].label, 'Operator policy change');
+    assert.equal(route.commands[0].label, 'Inspect Garda installation');
     assert.match(route.reason, /protected Garda control-plane files/);
 });
 
@@ -142,6 +142,37 @@ test('resolveNextStepPreGuardRoute uses coherent restart after a closed review b
     assert.doesNotMatch(route.commands[0]?.command || '', /gate restart-review-cycle/u);
 });
 
+test('resolveNextStepPreGuardRoute keeps expanded remediation on the all-FULL review restart', () => {
+    const route = resolveNextStepPreGuardRoute(basePreGuardOptions({
+        workspaceReadiness: { ready: false, reason: 'workspace scope changed' },
+        failedReviewRemediation: {
+            reviewType: 'test',
+            verdictToken: 'TEST REVIEW FAILED',
+            restartReviewCycleCommand: 'node bin/garda.js gate restart-review-cycle --task-id "T-1"',
+            expandedNonTestFiles: ['tests/package.json']
+        }
+    }));
+
+    assert.ok(route);
+    assert.equal(route.nextGate, 'restart-review-cycle');
+    assert.match(route.reason, /requires every review in FULL/u);
+    assert.match(route.reason, /tests\/package\.json/u);
+    assert.match(route.commands[0]?.command || '', /gate restart-review-cycle/u);
+});
+
+test('resolveNextStepPreGuardRoute repairs an incoherent diagnostic prefix before stale workspace reclassification', () => {
+    const command = 'node bin/garda.js gate restart-coherent-cycle --task-id "T-1"';
+    const route = resolveNextStepPreGuardRoute(basePreGuardOptions({
+        workspaceReadiness: { ready: false, reason: 'scope changed after the last preflight' },
+        coherentCycleReadiness: { ready: false, reason: 'handshake and shell smoke are missing inside the current cycle', command }
+    }));
+    assert.ok(route);
+    assert.equal(route.nextGate, 'restart-coherent-cycle');
+    assert.equal(route.commands.length, 1);
+    assert.equal(route.commands[0].command, command);
+    assert.doesNotMatch(route.commands[0].command, /gate classify-change/u);
+});
+
 test('resolveNextStepPreGuardRoute preserves POST_PREFLIGHT rebind route wording and command label', () => {
     const route = resolveNextStepPreGuardRoute(basePreGuardOptions({
         postPreflightRulePack: {
@@ -186,4 +217,59 @@ test('resolveNextStepCompileGateRoute returns null only when compile gate passed
         refreshPreflightCommand: 'refresh',
         compileCommand: 'compile'
     }), null);
+});
+
+test('resolveNextStepCompileGateRoute offers the plan-drift override after a plan drift failure', () => {
+    const options = {
+        compileGatePassed: false,
+        ready: false,
+        reason: 'Compile gate failed.',
+        restartTaskModeCommand: 'node bin/garda.js gate enter-task-mode --orchestrator-work',
+        refreshPreflightCommand: 'node bin/garda.js gate classify-change --task-id "T-1"',
+        compileCommand: 'node bin/garda.js gate compile-gate --task-id "T-1"'
+    };
+    const route = resolveNextStepCompileGateRoute({ ...options, planDriftExtraFiles: ['scripts/release-security-evidence.cjs'] });
+    assert.ok(route);
+    assert.equal(route.nextGate, 'compile-gate');
+    assert.equal(route.title, 'Resolve plan drift before compile.');
+    assert.match(route.reason, /scripts\/release-security-evidence\.cjs/u);
+    assert.match(route.commands[0].command, /--allow-plan-drift --allow-plan-drift-reason "<why these files belong to this task>"$/u);
+    const plain = resolveNextStepCompileGateRoute({ ...options, planDriftExtraFiles: [] });
+    assert.equal(plain?.commands[0].command, options.compileCommand);
+});
+
+test('a change after passed reviews routes to the review-cycle restart or records a finished review first', () => {
+    const stale = { ready: false, reason: 'Workspace changed after preflight.' };
+    const restart = resolveNextStepPreGuardRoute(basePreGuardOptions({
+        workspaceReadiness: stale,
+        coherentCycleReadiness: { ready: false, reason: 'boundary crossed', command: 'node bin/garda.js gate restart-coherent-cycle' },
+        workspaceRefreshRecovery: {
+            nextGate: 'restart-review-cycle',
+            title: 'Restart the review cycle for the change made after passed reviews.',
+            label: 'Restart the review cycle for the change',
+            reason: 'Measured against the passed code review baseline.',
+            command: 'node bin/garda.js gate restart-review-cycle --review-type "code"'
+        }
+    }));
+    assert.ok(restart);
+    assert.equal(restart.nextGate, 'restart-review-cycle');
+    assert.equal(restart.title, 'Restart the review cycle for the change made after passed reviews.');
+    assert.equal(restart.reason, 'Measured against the passed code review baseline. Workspace changed after preflight.');
+    assert.deepEqual(restart.commands.map(command => [command.label, command.command]),
+        [['Restart the review cycle for the change', 'node bin/garda.js gate restart-review-cycle --review-type "code"']]);
+
+    const record = resolveNextStepPreGuardRoute(basePreGuardOptions({
+        workspaceReadiness: stale,
+        workspaceRefreshRecovery: { nextGate: 'record-review-result', title: 'Record the finished review first.', label: 'Record it',
+            reason: 'The reviewer finished before the change.', command: 'node bin/garda.js gate record-review-result --review-type "code"' }
+    }));
+    assert.equal(record?.nextGate, 'record-review-result');
+    assert.equal(record?.commands[0].label, 'Record it');
+
+    const diagnostic = resolveNextStepPreGuardRoute(basePreGuardOptions({
+        workspaceReadiness: stale,
+        workspaceRefreshRecovery: { nextGate: 'handshake-diagnostics', reason: 'Refresh handshake.', command: 'node bin/garda.js gate handshake-diagnostics' }
+    }));
+    assert.equal(diagnostic?.title, 'Prepare the diagnostic sequence before refreshing workspace scope.', 'Other recoveries keep their wording');
+    assert.equal(diagnostic?.commands[0].label, 'Refresh current task cycle');
 });

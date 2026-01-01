@@ -7,6 +7,9 @@ import { createHash } from 'node:crypto';
 
 import { buildDefaultWorkflowConfig } from '../../../../src/core/workflow-config';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
+import { handleTaskReset } from '../../../../src/cli/commands/gate-task-handlers';
+import { EXIT_GENERAL_FAILURE, EXIT_USAGE_ERROR } from '../../../../src/cli/exit-codes';
+import { runCliWithCapturedOutput } from '../../cli/commands/gate-test-cli-capture';
 import { computeProtectedSnapshotDigest } from '../../../../src/gates/protected-control-plane/protected-control-plane';
 import {
     resolveTaskResetScope,
@@ -815,6 +818,63 @@ describe('runTaskResetCommand — RESET_COMPLETE', () => {
         }
     });
 
+    it('removes this task\'s reviewer copies and keeps another active task\'s copies', () => {
+        const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ hasEventsFile: true });
+        const cacheRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp', '.reviewer-input-cache');
+        const digest = 'b'.repeat(64);
+        const own = path.join(cacheRoot, taskId, digest);
+        const other = path.join(cacheRoot, 'T-OTHER', digest);
+        const unscoped = path.join(cacheRoot, digest);
+        const extraRoots = ['.reviewer-output-cache', '.review-context-cache'].map(name => path.join(path.dirname(cacheRoot), name));
+        const extraOwn = extraRoots.map(root => path.join(root, taskId, digest));
+        const extraOther = extraRoots.map(root => path.join(root, 'T-OTHER', digest));
+        try {
+            for (const file of [own, other, unscoped, ...extraOwn, ...extraOther]) {
+                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.writeFileSync(file, 'copy\n', 'utf8');
+            }
+            const scope = resolveTaskResetScope({ taskId, repoRoot, eventsRoot, reviewsRoot });
+            assert.ok(scope.artifacts.some(artifact => artifact.type === 'review-temp-dir'
+                && path.resolve(artifact.path) === path.resolve(path.dirname(own))), 'reset reports the task copies');
+            runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, confirm: true, discard: true });
+            assert.ok(!fs.existsSync(path.dirname(own)), 'this task\'s copies are removed');
+            assert.ok(fs.existsSync(other), 'another task keeps its copies');
+            assert.ok(!fs.existsSync(unscoped), 'unscoped copies of the earlier layout belong to no task and are removed');
+            for (const file of extraOwn) assert.ok(!fs.existsSync(file), 'this task\'s output and context copies are removed');
+            for (const file of extraOther) assert.ok(fs.existsSync(file), 'another task keeps its output and context copies');
+        } finally {
+            cleanup(repoRoot);
+        }
+    });
+
+    it('removes old shared output and context copies at reset when no other task is open', () => {
+        const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ hasEventsFile: true });
+        const queue = ['## Active Queue', '', '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+            `| ${taskId} | IN_PROGRESS | P1 | code | Test task | agent | - | balanced | - |`, ''].join('\n');
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), queue);
+        const tmp = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp');
+        const digest = 'a'.repeat(64);
+        const roots = ['.reviewer-output-cache', '.review-context-cache'].map(name => path.join(tmp, name));
+        const inputRoot = path.join(tmp, '.reviewer-input-cache');
+        try {
+            for (const root of roots) {
+                fs.mkdirSync(path.join(root, 'T-OTHER'), { recursive: true });
+                fs.writeFileSync(path.join(root, digest), 'legacy');
+                fs.writeFileSync(path.join(root, 'T-OTHER', digest), 'task-owned');
+            }
+            fs.mkdirSync(inputRoot, { recursive: true });
+            fs.writeFileSync(path.join(inputRoot, digest), 'legacy input');
+            const result = runTaskResetCommand({ taskId, repoRoot, eventsRoot, reviewsRoot, confirm: true, discard: true });
+            assert.equal(result.outcome, 'RESET_COMPLETE');
+            for (const root of roots) {
+                assert.equal(fs.existsSync(path.join(root, digest)), false);
+                assert.equal(fs.readFileSync(path.join(root, 'T-OTHER', digest), 'utf8'), 'task-owned');
+            }
+            assert.equal(fs.existsSync(inputRoot), false, 'the empty legacy input cache root is removed');
+        } finally { cleanup(repoRoot); }
+    });
+
     it('writes audit breadcrumb before deletion', () => {
         const { repoRoot, eventsRoot, reviewsRoot, taskId } = buildFakeRepo({ hasEventsFile: true });
         const resetReportPath = path.join(reviewsRoot, `${taskId}-reset-report.json`);
@@ -1046,5 +1106,297 @@ describe('runTaskResetCommand — full artifact cleanup', () => {
         } finally {
             cleanup(repoRoot);
         }
+    });
+});
+
+describe('runTaskResetCommand — confirmed one-action reset', () => {
+    it('CLI reset handler admits a fresh confirmed one-action without changing permanent OFF', async () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasEventsFile: true });
+        const configPath = path.join(fixture.repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+        const originalConfig = fs.readFileSync(configPath);
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            await handleTaskReset(['--task-id', fixture.taskId, '--reopen', '--confirm', '--one-action',
+                '--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString(),
+                '--repo-root', fixture.repoRoot]);
+            assert.deepEqual(fs.readFileSync(configPath), originalConfig);
+            assert.equal(fs.existsSync(path.join(fixture.eventsRoot, `${fixture.taskId}.jsonl`)), false);
+            assert.match(fs.readFileSync(path.join(fixture.repoRoot, 'TASK.md'), 'utf8'), /TODO/u);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('executes a confirmed one-action reset while permanent reset stays disabled', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasEventsFile: true });
+        const configPath = path.join(fixture.repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+        const originalConfig = fs.readFileSync(configPath);
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const options = {
+                ...fixture, confirm: true, reopen: true, oneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+            };
+            const result = runTaskResetCommand(options);
+            assert.equal(result.outcome, 'RESET_COMPLETE');
+            assert.deepEqual(fs.readFileSync(configPath), originalConfig);
+        } finally {
+            cleanup(fixture.repoRoot);
+        }
+    });
+
+    it('interrupted authority preparation preserves permanent OFF and blocks unqualified reset', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasEventsFile: true });
+        const configPath = path.join(fixture.repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+        const originalConfig = fs.readFileSync(configPath);
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            assert.equal(prepared.outcome, 'ONE_ACTION_AUTHORITY_PREPARED');
+            assert.match(prepared.oneActionAuthority ?? '', /^[a-f0-9]{64}$/u);
+            assert.deepEqual(fs.readFileSync(configPath), originalConfig);
+            assert.equal(fs.existsSync(path.join(fixture.eventsRoot, `${fixture.taskId}.jsonl`)), true);
+            assert.equal(fs.existsSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`)), false);
+            assert.equal(runTaskResetCommand({ ...fixture, reopen: true, confirm: true }).outcome, 'TASK_RESET_DISABLED');
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('later explicit audited enable survives one-action reset completion', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasEventsFile: true });
+        const bundleRoot = path.join(fixture.repoRoot, 'garda-agent-orchestrator');
+        const configPath = path.join(bundleRoot, 'live/config/workflow-config.json');
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            captureConsole(() => handleWorkflow(['set', '--bundle-root', bundleRoot,
+                '--task-reset-enabled', 'true', '--operator-confirmed', 'yes',
+                '--operator-confirmed-at-utc', new Date().toISOString()],
+            { name: 'garda-agent-orchestrator', version: '1.0.0' }));
+            const enabledConfig = fs.readFileSync(configPath);
+            const receiptPath = path.join(bundleRoot, 'live/config/task-reset-enablement-receipt.json');
+            const enabledReceipt = fs.readFileSync(receiptPath);
+            const result = runTaskResetCommand({ ...fixture, reopen: true, confirm: true,
+                oneActionAuthority: prepared.oneActionAuthority });
+            assert.equal(result.outcome, 'RESET_COMPLETE');
+            assert.deepEqual(fs.readFileSync(configPath), enabledConfig);
+            assert.deepEqual(fs.readFileSync(receiptPath), enabledReceipt);
+            assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).task_reset.enabled, true);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('rejects malformed authority even when permanent reset is audited ON', () => {
+        const fixture = buildFakeRepo({ hasEventsFile: true });
+        try {
+            assert.throws(() => runTaskResetCommand({ ...fixture, reopen: true, confirm: true,
+                oneActionAuthority: '' }), /malformed/);
+            assert.equal(fs.existsSync(path.join(fixture.eventsRoot, `${fixture.taskId}.jsonl`)), true);
+            assert.equal(fs.existsSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`)), false);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('rejects replay of prepared authority after native reset completion', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasEventsFile: true });
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            const options = { ...fixture, reopen: true, confirm: true, oneActionAuthority: prepared.oneActionAuthority };
+            assert.equal(runTaskResetCommand(options).outcome, 'RESET_COMPLETE');
+            const report = fs.readFileSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`));
+            assert.throws(() => runTaskResetCommand(options), /replay|mismatch/);
+            assert.deepEqual(fs.readFileSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`)), report);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('rejects replaced task evidence between preparation and reset effects', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasEventsFile: true });
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            const events = path.join(fixture.eventsRoot, `${fixture.taskId}.jsonl`);
+            fs.appendFileSync(events, '{"changed":true}\n');
+            assert.throws(() => runTaskResetCommand({ ...fixture, reopen: true, confirm: true,
+                oneActionAuthority: prepared.oneActionAuthority }), /mismatch/);
+            assert.equal(fs.readFileSync(events, 'utf8').includes('"changed":true'), true);
+            assert.equal(fs.existsSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`)), false);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('rejects changed existing scratch descendants after authority preparation', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasReviewTempDir: true });
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const scratch = path.join(fixture.repoRoot, '.review-temp', fixture.taskId);
+            const nested = path.join(scratch, 'nested');
+            fs.mkdirSync(nested);
+            const context = path.join(nested, 'context.md');
+            fs.writeFileSync(context, '# original nested evidence\n');
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            const directoryBefore = fs.statSync(nested);
+            fs.writeFileSync(context, '# changed nested evidence\n');
+            const directoryAfter = fs.statSync(nested);
+            assert.equal(directoryAfter.mtimeMs, directoryBefore.mtimeMs);
+            assert.equal(directoryAfter.ctimeMs, directoryBefore.ctimeMs);
+            assert.throws(() => runTaskResetCommand({ ...fixture, reopen: true, confirm: true,
+                oneActionAuthority: prepared.oneActionAuthority }), /mismatch/);
+            assert.equal(fs.readFileSync(context, 'utf8'), '# changed nested evidence\n');
+            assert.equal(fs.existsSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`)), false);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('rejects count-preserving aggregate task evidence changes after authority preparation', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasAggregateLines: true });
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const aggregate = path.join(fixture.eventsRoot, 'all-tasks.jsonl');
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            const replacement = fs.readFileSync(aggregate, 'utf8').replace('COMPILE_PASSED', 'COMPILE_FAILED');
+            fs.writeFileSync(aggregate, replacement);
+            assert.equal(resolveTaskResetScope(fixture).aggregateLineCount, 2);
+            assert.throws(() => runTaskResetCommand({ ...fixture, reopen: true, confirm: true,
+                oneActionAuthority: prepared.oneActionAuthority }), /mismatch/);
+            assert.equal(fs.readFileSync(aggregate, 'utf8'), replacement);
+            assert.equal(fs.existsSync(path.join(fixture.reviewsRoot, `${fixture.taskId}-reset-report.json`)), false);
+        } finally { cleanup(fixture.repoRoot); }
+    });
+
+    it('preserves unrelated aggregate additions without invalidating task-specific authority', () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false, hasAggregateLines: true });
+        try {
+            fs.mkdirSync(path.join(fixture.repoRoot, '.git'));
+            const aggregate = path.join(fixture.eventsRoot, 'all-tasks.jsonl');
+            const prepared = runTaskResetCommand({ ...fixture, reopen: true, prepareOneAction: true,
+                operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            const foreignLine = '{"task_id":"T-999","event_type":"NEW_UNRELATED_EVIDENCE"}';
+            fs.appendFileSync(aggregate, foreignLine + '\n');
+            const result = runTaskResetCommand({ ...fixture, reopen: true, confirm: true,
+                oneActionAuthority: prepared.oneActionAuthority });
+            assert.equal(result.outcome, 'RESET_COMPLETE');
+            assert.equal(result.aggregateLinesRemoved, 2);
+            assert.equal(fs.readFileSync(aggregate, 'utf8'),
+                '{"task_id":"T-999","event_type":"OTHER","outcome":"INFO"}\n' + foreignLine + '\n');
+        } finally { cleanup(fixture.repoRoot); }
+    });
+});
+
+describe('handleTaskReset --as-json', () => {
+    it('prints one JSON object for parse and command errors without an outer CLI failure marker', async () => {
+        const fixture = buildFakeRepo({ hasEventsFile: true, hasReviewArtifact: true });
+        const taskMdBefore = fs.readFileSync(path.join(fixture.repoRoot, 'TASK.md'), 'utf8');
+        try {
+            for (const scenario of [
+                { argv: ['--as-json'], message: /TaskId must not be empty/u, exitCode: EXIT_USAGE_ERROR },
+                { argv: ['--unknown', '--as-json'], message: /Unknown option: --unknown/u, exitCode: EXIT_USAGE_ERROR },
+                { argv: ['--as-json=true', '--unknown'], message: /Unknown option: --unknown/u, exitCode: EXIT_USAGE_ERROR },
+                { argv: ['--as-json', 'yes', '--unknown'], message: /Unknown option: --unknown/u, exitCode: EXIT_USAGE_ERROR },
+                { argv: [fixture.taskId, '--as-json'], message: /Unexpected positional argument: T-001.*Suggested command:/u,
+                    exitCode: EXIT_GENERAL_FAILURE },
+                { argv: ['--task', fixture.taskId, '--as-json'], message: /Unknown option: --task.*Suggested command:/u,
+                    exitCode: EXIT_USAGE_ERROR },
+                { argv: ['--task-id', 'T-999', '--reopen', '--dry-run', '--as-json'],
+                    message: /Task 'T-999' not found in TASK.md/u, exitCode: EXIT_GENERAL_FAILURE }
+            ]) {
+                const result = await runCliWithCapturedOutput([
+                    'gate', 'task-reset', ...scenario.argv, '--repo-root', fixture.repoRoot
+                ], { cwd: fixture.repoRoot });
+                const payload = JSON.parse(result.logs.join('\n')) as Record<string, unknown>;
+
+                assert.equal(payload.outcome, 'ERROR');
+                assert.match(String(payload.error), scenario.message);
+                assert.equal(payload.exit_code, scenario.exitCode);
+                assert.equal(result.exitCode, scenario.exitCode);
+                assert.deepEqual(result.errors, []);
+            }
+            assert.equal(fs.readFileSync(path.join(fixture.repoRoot, 'TASK.md'), 'utf8'), taskMdBefore);
+        } finally {
+            cleanup(fixture.repoRoot);
+        }
+    });
+
+    it('keeps task-ID syntax remediation in text mode and for other gates', async () => {
+        const fixture = buildFakeRepo();
+        try {
+            for (const scenario of [
+                { argv: ['task-reset', fixture.taskId], exitCode: EXIT_GENERAL_FAILURE },
+                { argv: ['task-reset', '--task', fixture.taskId], exitCode: EXIT_USAGE_ERROR },
+                { argv: ['task-events-summary', fixture.taskId, '--as-json'], exitCode: EXIT_GENERAL_FAILURE }
+            ]) {
+                const result = await runCliWithCapturedOutput([
+                    'gate', ...scenario.argv, '--repo-root', fixture.repoRoot
+                ], { cwd: fixture.repoRoot });
+
+                assert.equal(result.exitCode, scenario.exitCode);
+                assert.deepEqual(result.logs, []);
+                assert.match(result.errors.join('\n'), /GARDA_CLI_FAILED/u);
+                assert.match(result.errors.join('\n'), /Canonical task-id syntax.*Suggested command:/u);
+            }
+        } finally {
+            cleanup(fixture.repoRoot);
+        }
+    });
+
+    it('keeps text error handling when JSON output is absent or explicitly disabled', async () => {
+        const fixture = buildFakeRepo();
+        try {
+            for (const formatArgs of [[], ['--as-json=false'], ['--as-json', 'false']]) {
+                const result = await runCliWithCapturedOutput([
+                    'gate', 'task-reset', ...formatArgs, '--unknown', '--repo-root', fixture.repoRoot
+                ], { cwd: fixture.repoRoot });
+
+                assert.equal(result.exitCode, EXIT_USAGE_ERROR);
+                assert.deepEqual(result.logs, []);
+                assert.match(result.errors.join('\n'), /GARDA_CLI_FAILED/u);
+                assert.match(result.errors.join('\n'), /Unknown option: --unknown/u);
+            }
+        } finally {
+            cleanup(fixture.repoRoot);
+        }
+    });
+
+    it('keeps returned failure results and their exit codes in JSON', async () => {
+        const fixture = buildFakeRepo({ taskResetEnabled: false });
+        try {
+            const result = await runCliWithCapturedOutput([
+                'gate', 'task-reset', '--task-id', fixture.taskId, '--reopen', '--confirm', '--as-json',
+                '--repo-root', fixture.repoRoot
+            ], { cwd: fixture.repoRoot });
+            const payload = JSON.parse(result.logs.join('\n')) as Record<string, unknown>;
+
+            assert.equal(payload.outcome, 'TASK_RESET_DISABLED');
+            assert.equal(payload.exit_code, EXIT_GENERAL_FAILURE);
+            assert.equal(result.exitCode, EXIT_GENERAL_FAILURE);
+            assert.deepEqual(result.errors, []);
+        } finally {
+            cleanup(fixture.repoRoot);
+        }
+    });
+
+    it('prints one JSON object for a dry run', async () => {
+        const fixture = buildFakeRepo({ hasEventsFile: true, hasReviewArtifact: true });
+        const written: string[] = [];
+        const originalWrite = process.stdout.write.bind(process.stdout);
+        const originalLog = console.log;
+        process.stdout.write = ((chunk: string | Uint8Array) => {
+            written.push(String(chunk));
+            return true;
+        }) as typeof process.stdout.write;
+        console.log = (...args: unknown[]) => { written.push(`${args.map(String).join(' ')}\n`); };
+        try {
+            await handleTaskReset(['--task-id', fixture.taskId, '--reopen', '--dry-run', '--as-json',
+                '--events-root', fixture.eventsRoot, '--reviews-root', fixture.reviewsRoot, '--repo-root', fixture.repoRoot]);
+        } finally {
+            process.stdout.write = originalWrite;
+            console.log = originalLog;
+            cleanup(fixture.repoRoot);
+        }
+        const payload = JSON.parse(written.join('').trim()) as Record<string, unknown>;
+        assert.equal(payload.outcome, 'DRY_RUN');
+        assert.equal(payload.dryRun, true);
+        assert.equal(payload.targetStatus, 'TODO');
+        assert.equal(payload.exit_code, 0);
+        assert.ok(Array.isArray(payload.outputLines));
     });
 });

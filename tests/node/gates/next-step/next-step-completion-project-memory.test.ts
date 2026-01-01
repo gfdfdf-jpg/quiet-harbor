@@ -12,7 +12,8 @@ import {
     resolveNextStep
 } from './next-step-test-support';
 import {
-    buildProjectMemoryNextStepSummary
+    buildProjectMemoryNextStepSummary,
+    isProjectMemoryEvidenceCurrentForCloseout
 } from '../../../../src/gates/next-step/next-step-doc-closeout-readiness';
 import {
     buildProjectMemoryImpactCommand
@@ -107,6 +108,24 @@ function formatProjectMemorySummaryForTest(
 }
 
 describe('gates/next-step', () => {
+    it('requires project-memory evidence after full-suite validation when review evidence was restarted', () => {
+        const eventsRoot = path.resolve('runtime/task-events');
+        const taskId = 'T-MEMORY-ORDER';
+        const event = (event_type: string, sequence: number, details: Record<string, unknown> | null = null) =>
+            ({ event_type, sequence, timestamp_utc: '', details });
+        const timelineSnapshot = { timelinePath: path.join(eventsRoot, `${taskId}.jsonl`), errors: [], events: [
+            event('REVIEW_CYCLE_RESTARTED', 1, { detection_source: 'review_evidence_only' }),
+            event('PROJECT_MEMORY_IMPACT_ASSESSED', 2), event('FULL_SUITE_VALIDATION_PASSED', 3)
+        ] };
+        const input = { eventsRoot, taskId, docImpactPath: path.join(eventsRoot, 'missing-doc-impact.json'),
+            evidenceCurrent: true, fullSuiteValidationEnabled: true, timelineSnapshot };
+        assert.equal(isProjectMemoryEvidenceCurrentForCloseout(input), false);
+        timelineSnapshot.events.push(event('PROJECT_MEMORY_IMPACT_ASSESSED', 4));
+        assert.equal(isProjectMemoryEvidenceCurrentForCloseout(input), true);
+        timelineSnapshot.events.push(event('FULL_SUITE_VALIDATION_WARNED', 5));
+        assert.equal(isProjectMemoryEvidenceCurrentForCloseout(input), false);
+        assert.equal(isProjectMemoryEvidenceCurrentForCloseout({ ...input, fullSuiteValidationEnabled: false }), true);
+    });
     it('routes to project-memory-impact before completion when project memory maintenance is enabled', () => {
 
         const repoRoot = makeTempRepo();
@@ -183,7 +202,7 @@ describe('gates/next-step', () => {
 
     });
 
-    it('parses the closeout task timeline once per next-step resolution', () => {
+    it('reuses the outer task timeline snapshot for closeout readiness', () => {
         const repoRoot = makeTempRepo();
         writeProjectMemoryWorkflowConfig(repoRoot, { enabled: true, mode: 'check' });
         seedProjectMemory(repoRoot);
@@ -203,15 +222,29 @@ describe('gates/next-step', () => {
             `${TASK_ID}.jsonl`
         );
         const mutableFs = nodeRequire('node:fs') as typeof fs;
+        const originalOpenSync = mutableFs.openSync;
         const originalReadFileSync = mutableFs.readFileSync;
-        let closeoutTimelineReads = 0;
+        let closeoutTimelinePhysicalReads = 0;
+        mutableFs.openSync = ((
+            file: fs.PathLike,
+            flags: fs.OpenMode,
+            mode?: fs.Mode
+        ) => {
+            if (
+                path.resolve(String(file)) === timelinePath
+                && String(new Error().stack || '').includes('next-step-doc-closeout-readiness')
+            ) {
+                closeoutTimelinePhysicalReads += 1;
+            }
+            return originalOpenSync(file, flags, mode);
+        }) as typeof fs.openSync;
         mutableFs.readFileSync = ((file: Parameters<typeof fs.readFileSync>[0], ...args: unknown[]) => {
             if (
                 typeof file === 'string'
                 && path.resolve(file) === timelinePath
                 && String(new Error().stack || '').includes('next-step-doc-closeout-readiness')
             ) {
-                closeoutTimelineReads += 1;
+                closeoutTimelinePhysicalReads += 1;
             }
             return originalReadFileSync(file as never, ...(args as never[]));
         }) as typeof fs.readFileSync;
@@ -220,10 +253,11 @@ describe('gates/next-step', () => {
 
             assert.equal(result.next_gate, 'completion-gate', result.reason);
         } finally {
+            mutableFs.openSync = originalOpenSync;
             mutableFs.readFileSync = originalReadFileSync;
         }
 
-        assert.equal(closeoutTimelineReads, 1);
+        assert.equal(closeoutTimelinePhysicalReads, 0);
     });
 
     it('recovers a stale project-memory order-only completion failure without refreshing unchanged preflight or review evidence', () => {

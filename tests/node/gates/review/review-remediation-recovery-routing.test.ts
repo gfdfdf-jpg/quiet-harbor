@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { buildLeafTestDeltaClassification } from '../next-step/next-step-benchmark-remediation-fixture';
 
 import { compileReviewDependencyGraph } from '../../../../src/core/review-dependency-graph';
 import { sha256RedactedJsonPayload } from '../../../../src/core/redaction';
@@ -20,6 +21,7 @@ import {
     type AuthoritativeReviewRemediationDecision,
     type BuildReviewRemediationRecoveryRouteOptions,
     type ResolveAuthoritativeReviewRemediationDecisionOptions,
+    type ReviewRemediationDecisionClassification,
     type ReviewRemediationCompletedReceipt,
     type ReviewRemediationModePolicyValidationInputs,
     type ReviewRemediationReusableReceipt
@@ -75,7 +77,8 @@ function makePersistedReusePolicyFixture(): PersistedReusePolicyFixture {
 
 function appendRestartDecision(
     fixture: PersistedReusePolicyFixture,
-    decision: AuthoritativeReviewRemediationDecision
+    decision: AuthoritativeReviewRemediationDecision,
+    classification?: ReviewRemediationDecisionClassification
 ): void {
     appendTaskEvent(
         fixture.bundleRoot,
@@ -88,7 +91,10 @@ function appendRestartDecision(
             event_type: 'REVIEW_CYCLE_RESTARTED',
             status: 'PASSED',
             preflight_sha256: fixture.preflightSha256,
-            authoritative_review_decision: decision
+            authoritative_review_decision: decision,
+            ...(classification === undefined
+                ? {}
+                : { authoritative_review_classification: classification })
         }
     );
 }
@@ -124,15 +130,32 @@ function readPersistedPolicyEvents(fixture: PersistedReusePolicyFixture): Record
 
 function resolvePersistedPolicy(
     fixture: PersistedReusePolicyFixture,
-    reviewType: string
+    reviewType: string,
+    authenticatedFreshPassReviewEvidence?: {
+        reviewRecordedSequence: number;
+        remediationMode: string | null;
+        authoritativeDecisionSha256: string | null;
+        classificationSha256: string | null;
+    }
 ): { blockedReason: string; preservedScopeMismatchReason: string } {
     return resolvePersistedRemediationReusePolicy({
         events: readPersistedPolicyEvents(fixture),
         taskId: TASK_ID,
         reviewType,
         preflightPath: fixture.preflightPath,
-        timelinePath: fixture.timelinePath
+        timelinePath: fixture.timelinePath,
+        authenticatedFreshPassReviewEvidence
     });
+}
+
+function latestReviewRecordedSequence(fixture: PersistedReusePolicyFixture): number {
+    const events = readPersistedPolicyEvents(fixture);
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        if (events[index].event_type === 'REVIEW_RECORDED') {
+            return Number((events[index].integrity as Record<string, unknown> | undefined)?.task_sequence) || 0;
+        }
+    }
+    return 0;
 }
 
 function makeSnapshot(): Record<string, unknown> {
@@ -417,49 +440,32 @@ describe('review remediation selective recovery routing', () => {
     });
 
     it('authenticates a task-wide FULL lane when remediation originated in another failed lane', () => {
-        const profilePolicySnapshot = makeSnapshot();
-        const delta = makeDelta('ambiguous', 'test');
-        const classification = {
-            source: 'delta' as const,
-            delta,
-            profilePolicySnapshot,
-            baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot)
-        };
-        const unboundDecision = resolveFixtureAuthoritativeDecision({
-            taskId: TASK_ID,
-            currentReviewType: 'test',
-            classification,
-            requiredReviews: { code: true, test: true },
-            reviewExecutionPolicyMode: 'strict_sequential'
-        });
-        assert.deepEqual(
-            unboundDecision.lane_decisions.map((entry) => [entry.review_type, entry.mode]),
-            [['code', 'FULL'], ['test', 'FULL']]
-        );
-        const preflightSha256 = hash('preflight');
-        const { decision_sha256: _, ...decisionCore } = {
-            ...unboundDecision,
-            preflight_sha256: preflightSha256
-        };
-        const authoritativeDecision = {
-            ...decisionCore,
-            decision_sha256: sha256RedactedJsonPayload(decisionCore)
-        };
-
-        const execution = buildAuthenticatedRemediationReviewExecution({
-            taskId: TASK_ID,
-            reviewType: 'code',
-            preflightSha256,
-            fullReviewScope: ['tests/node/example.test.ts'],
-            authoritativeDecision,
-            authoritativeClassification: classification,
-            persistedDecisionSha256: authoritativeDecision.decision_sha256
-        });
-
-        assert.equal(execution.contract.review_type, 'code');
-        assert.equal(execution.contract.mode, 'FULL');
-        assert.equal(execution.contract.source, 'remediation_full');
-        assert.equal(execution.contract.delta, null);
+        const fixture = makePersistedReusePolicyFixture();
+        try {
+            const profilePolicySnapshot = makeSnapshot();
+            const delta = buildLeafTestDeltaClassification({ repoRoot: fixture.root, taskId: TASK_ID, reviewType: 'test',
+                changedFile: 'assets/opaque.xyz', preflightPath: fixture.preflightPath, preflightSha256: fixture.preflightSha256,
+                profilePolicySnapshot, modePolicy: buildDefaultReviewRemediationModePolicy() });
+            assert.equal(delta.category, 'ambiguous');
+            const classification = { source: 'delta' as const, delta, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) };
+            const unboundDecision = resolveFixtureAuthoritativeDecision({ taskId: TASK_ID, currentReviewType: 'test',
+                classification, requiredReviews: { code: true, test: true }, reviewExecutionPolicyMode: 'strict_sequential' });
+            assert.deepEqual(unboundDecision.lane_decisions.map((entry) => [entry.review_type, entry.mode]),
+                [['code', 'FULL'], ['test', 'FULL']]);
+            const preflightSha256 = fixture.preflightSha256;
+            const { decision_sha256: _, ...decisionCore } = { ...unboundDecision, preflight_sha256: preflightSha256 };
+            const authoritativeDecision = { ...decisionCore, decision_sha256: sha256RedactedJsonPayload(decisionCore) };
+            const execution = buildAuthenticatedRemediationReviewExecution({ taskId: TASK_ID, reviewType: 'code',
+                preflightSha256, fullReviewScope: delta.scope.full_review_scope, authoritativeDecision,
+                authoritativeClassification: classification, persistedDecisionSha256: authoritativeDecision.decision_sha256 });
+            assert.equal(execution.contract.review_type, 'code');
+            assert.equal(execution.contract.mode, 'FULL');
+            assert.equal(execution.contract.source, 'remediation_full');
+            assert.equal(execution.contract.delta, null);
+        } finally {
+            fs.rmSync(fixture.root, { recursive: true, force: true });
+        }
     });
 
     it('applies a valid persisted authoritative REUSE decision from the task-event timeline', () => {
@@ -528,7 +534,7 @@ describe('review remediation selective recovery routing', () => {
         }
     });
 
-    it('rejects a tampered persisted authoritative decision', () => {
+    it('rejects a forged or tampered persisted authoritative decision', () => {
         const fixture = makePersistedReusePolicyFixture();
         try {
             const profilePolicySnapshot = makeSnapshot();
@@ -547,9 +553,15 @@ describe('review remediation selective recovery routing', () => {
             });
             decision.lane_decisions[0].reason = 'tampered persisted reason';
             appendRestartDecision(fixture, decision);
+            appendRecordedReview(fixture, false);
 
             assert.match(
-                resolvePersistedPolicy(fixture, 'code').blockedReason,
+                resolvePersistedPolicy(fixture, 'code', {
+                    reviewRecordedSequence: latestReviewRecordedSequence(fixture),
+                    remediationMode: 'FULL',
+                    authoritativeDecisionSha256: decision.decision_sha256,
+                    classificationSha256: decision.classification_sha256
+                }).blockedReason,
                 /persisted authoritative remediation decision failed validation/iu
             );
         } finally {
@@ -557,11 +569,55 @@ describe('review remediation selective recovery routing', () => {
         }
     });
 
-    it('requires fresh post-restart evidence to bypass an invalidated persisted lane', () => {
+    it('rejects stale reused evidence before accepting a fresh pass with superseded baseline bindings', () => {
         const fixture = makePersistedReusePolicyFixture();
         try {
             const profilePolicySnapshot = makeSnapshot();
-            appendRestartDecision(fixture, resolveFixtureAuthoritativeDecision({
+            const classification = {
+                source: 'delta' as const,
+                delta: makeDelta('leaf_test'),
+                profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot)
+            };
+            const decision = resolveFixtureAuthoritativeDecision({
+                taskId: TASK_ID,
+                currentReviewType: 'test',
+                classification,
+                requiredReviews: { code: true, test: true },
+                reviewExecutionPolicyMode: 'strict_sequential',
+                reusableReceipts: [acceptedReceipt('code'), acceptedReceipt('test')]
+            });
+            appendRestartDecision(fixture, decision, classification);
+            appendRecordedReview(fixture, true);
+            assert.match(
+                resolvePersistedPolicy(fixture, 'test').blockedReason,
+                /persisted remediation authority failed authentication/iu
+            );
+
+            appendRecordedReview(fixture, false);
+            assert.match(
+                resolvePersistedPolicy(fixture, 'test').blockedReason,
+                /persisted remediation authority failed authentication/iu
+            );
+            assert.deepEqual(resolvePersistedPolicy(fixture, 'test', {
+                reviewRecordedSequence: latestReviewRecordedSequence(fixture),
+                remediationMode: 'DELTA',
+                authoritativeDecisionSha256: decision.decision_sha256,
+                classificationSha256: decision.classification_sha256
+            }), {
+                blockedReason: '',
+                preservedScopeMismatchReason: ''
+            });
+        } finally {
+            fs.rmSync(fixture.root, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects stale or mismatched evidence and requires a fresh post-restart pass to bypass an invalidated persisted lane', () => {
+        const fixture = makePersistedReusePolicyFixture();
+        try {
+            const profilePolicySnapshot = makeSnapshot();
+            const decision = resolveFixtureAuthoritativeDecision({
                 taskId: TASK_ID,
                 currentReviewType: 'test',
                 classification: {
@@ -573,12 +629,47 @@ describe('review remediation selective recovery routing', () => {
                 requiredReviews: { code: true, test: true },
                 reviewExecutionPolicyMode: 'strict_sequential',
                 reusableReceipts: [acceptedReceipt('code'), acceptedReceipt('test')]
-            }));
+            });
+            appendRecordedReview(fixture, false);
+            const preRestartReviewSequence = latestReviewRecordedSequence(fixture);
+            appendRestartDecision(fixture, decision);
             appendRecordedReview(fixture, true);
             assert.match(resolvePersistedPolicy(fixture, 'test').blockedReason, /bounded DELTA review is required/iu);
 
             appendRecordedReview(fixture, false);
-            assert.deepEqual(resolvePersistedPolicy(fixture, 'test'), {
+            assert.match(resolvePersistedPolicy(fixture, 'test').blockedReason, /bounded DELTA review is required/iu);
+            const matchingEvidence = {
+                reviewRecordedSequence: latestReviewRecordedSequence(fixture),
+                remediationMode: 'DELTA',
+                authoritativeDecisionSha256: decision.decision_sha256,
+                classificationSha256: decision.classification_sha256
+            };
+            for (const rejectedEvidence of [
+                {
+                    ...matchingEvidence,
+                    reviewRecordedSequence: preRestartReviewSequence
+                },
+                {
+                    ...matchingEvidence,
+                    remediationMode: 'FULL'
+                },
+                {
+                    ...matchingEvidence,
+                    authoritativeDecisionSha256: 'f'.repeat(64)
+                },
+                {
+                    ...matchingEvidence,
+                    classificationSha256: 'e'.repeat(64)
+                }
+            ]) {
+                assert.match(
+                    resolvePersistedPolicy(fixture, 'test', rejectedEvidence).blockedReason,
+                    /bounded DELTA review is required/iu
+                );
+            }
+            assert.deepEqual(resolvePersistedPolicy(fixture, 'test', {
+                ...matchingEvidence
+            }), {
                 blockedReason: '',
                 preservedScopeMismatchReason: ''
             });

@@ -8,8 +8,16 @@ import type { PackageJsonLike } from '../../../../src/cli/commands/cli-types';
 import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../../../src/core/project-memory-rollout';
 import { OPTIONAL_QUALITY_CHECKS_ENABLED_NOTICE } from '../../../../src/core/workflow-config';
 import { printUpdateAnnouncementSections } from '../../../../src/cli/commands/shared-command-utils';
+import { withLifecycleOperationLock } from '../../../../src/lifecycle/lock/lifecycle-lock';
 
 type UpdateCommandModule = typeof import('../../../../src/cli/commands/update-command');
+
+function runUpdateWithLock(
+    runner: (options: Record<string, unknown>) => void,
+    options: { targetRoot: string } & Record<string, unknown>
+): void {
+    withLifecycleOperationLock(options.targetRoot, 'update', () => runner(options));
+}
 
 const WORKFLOW_CONFIG_MERGE_STATUS = 'live_config_missing_template_applied path=garda-agent-orchestrator/live/config/workflow-config.json full_suite_validation.enabled=false project_memory_maintenance.enabled=true project_memory_maintenance.mode=update review_cycle_guard.max_failed_non_test_reviews=10 review_cycle_guard.max_total_non_test_reviews=30 review_cycle_guard.limit_status=template_default_applied';
 const UPDATE_WARNING_TEXT = 'Review bundled announcement warnings before rollout.';
@@ -86,6 +94,14 @@ function makeTempBundleFixture(): { workspaceRoot: string; bundleUpdateModulePat
         ].join('\n'),
         'utf8'
     );
+    const handoffPath = path.join(bundleRoot, 'dist', 'src', 'cli', 'commands', 'update-runtime-handoff.js');
+    fs.mkdirSync(path.dirname(handoffPath), { recursive: true });
+    fs.writeFileSync(handoffPath, [
+        "const fs = require('node:fs');",
+        "const update = require('../../lifecycle/update.js');",
+        "fs.readFileSync(0, 'utf8');",
+        'fs.writeSync(3, JSON.stringify({ result: update.runUpdate() }));'
+    ].join('\n'));
     fs.writeFileSync(
         path.join(bundleRoot, 'live', 'config', 'update-messages.json'),
         JSON.stringify({
@@ -252,12 +268,12 @@ test('handleUpdate surfaces update messages and release notes in plain text and 
             [checkUpdateModulePath]: {
                 async runCheckUpdate(options: { updateRunner?: (runnerOptions: Record<string, unknown>) => void }) {
                     if (typeof options.updateRunner === 'function') {
-                        options.updateRunner({
+                        runUpdateWithLock(options.updateRunner, {
                             targetRoot: fixture.workspaceRoot,
                             initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
                             skipVerify: false,
                             skipManifestValidation: false,
-                            trustPolicy: 'explicit',
+                            trustPolicy: 'overridden',
                             trustOverrideUsed: true,
                             trustOverrideSource: 'cli',
                             sourceType: 'path',
@@ -281,7 +297,7 @@ test('handleUpdate surfaces update messages and release notes in plain text and 
                         updateAvailable: true,
                         updateApplied: true,
                         checkUpdateResult: 'UPDATED',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -326,7 +342,7 @@ test('handleUpdate surfaces update messages and release notes in plain text and 
             assertColoredLine(plainTextLines, '    - Re-check new workflow affordances.', /^\u001b\[32m    - Re-check new workflow affordances\.\u001b\[0m$/);
             assertColoredLine(plainTextLines, 'ReleaseNotes:', /^\u001b\[36mReleaseNotes:\u001b\[0m$/);
             assertColoredLine(plainTextLines, '    - added versioned notes', /^\u001b\[32m    - added versioned notes\u001b\[0m$/);
-            assert.equal(require.cache[fixture.bundleUpdateModulePath], undefined);
+            assert.notEqual(require.cache[fixture.bundleUpdateModulePath], undefined);
 
             const noColorLines = await captureConsoleLogsWithNoColor(async () => {
                 await reloaded.module.handleUpdate([
@@ -405,12 +421,12 @@ test('handleCheckUpdate --apply includes UpdateApplied in plain text and enriche
             [checkUpdateModulePath]: {
                 async runCheckUpdate(options: { updateRunner?: (runnerOptions: Record<string, unknown>) => void }) {
                     if (typeof options.updateRunner === 'function') {
-                        options.updateRunner({
+                        runUpdateWithLock(options.updateRunner, {
                             targetRoot: fixture.workspaceRoot,
                             initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
                             skipVerify: false,
                             skipManifestValidation: false,
-                            trustPolicy: 'explicit',
+                            trustPolicy: 'overridden',
                             trustOverrideUsed: true,
                             trustOverrideSource: 'cli',
                             sourceType: 'path',
@@ -434,7 +450,7 @@ test('handleCheckUpdate --apply includes UpdateApplied in plain text and enriche
                         updateAvailable: true,
                         updateApplied: true,
                         checkUpdateResult: 'UPDATED',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -470,7 +486,7 @@ test('handleCheckUpdate --apply includes UpdateApplied in plain text and enriche
             assertColoredLine(plainTextLines, 'UpdateMessages:', /^\u001b\[36mUpdateMessages:\u001b\[0m$/);
             assertColoredLine(plainTextLines, '  1.1.0 - Major registry note', /^\u001b\[32m  1\.1\.0 - Major registry note\u001b\[0m$/);
             assertColoredLine(plainTextLines, 'ReleaseNotes:', /^\u001b\[36mReleaseNotes:\u001b\[0m$/);
-            assert.equal(require.cache[fixture.bundleUpdateModulePath], undefined);
+            assert.notEqual(require.cache[fixture.bundleUpdateModulePath], undefined);
 
             const jsonLines = await captureConsoleLogs(async () => {
                 await reloaded.module.handleCheckUpdate([
@@ -603,12 +619,12 @@ test('handleCheckUpdate --apply corrects stale lifecycle UpdatedVersion after de
             [checkUpdateModulePath]: {
                 async runCheckUpdate(options: { updateRunner?: (runnerOptions: Record<string, unknown>) => void }) {
                     if (typeof options.updateRunner === 'function') {
-                        options.updateRunner({
+                        runUpdateWithLock(options.updateRunner, {
                             targetRoot: fixture.workspaceRoot,
                             initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
                             skipVerify: false,
                             skipManifestValidation: false,
-                            trustPolicy: 'explicit',
+                            trustPolicy: 'overridden',
                             trustOverrideUsed: true,
                             trustOverrideSource: 'cli',
                             sourceType: 'path',
@@ -638,7 +654,7 @@ test('handleCheckUpdate --apply corrects stale lifecycle UpdatedVersion after de
                         updateAvailable: true,
                         updateApplied: true,
                         checkUpdateResult: 'UPDATED',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -699,7 +715,7 @@ test('handleCheckUpdate surfaces a green up-to-date banner in plain text without
                         updateAvailable: false,
                         updateApplied: false,
                         checkUpdateResult: 'UP_TO_DATE',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -761,7 +777,7 @@ test('handleCheckUpdate surfaces a yellow update-available banner in color mode 
                         updateAvailable: true,
                         updateApplied: false,
                         checkUpdateResult: 'UPDATE_AVAILABLE',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -835,7 +851,7 @@ test('handleCheckUpdate surfaces a yellow dry-run banner without changing json o
                         updateAvailable: true,
                         updateApplied: false,
                         checkUpdateResult: 'DRY_RUN_UPDATE_AVAILABLE',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -917,12 +933,12 @@ test('handleUpdateGit surfaces the shared status banner in plain text without ch
             [updateGitModulePath]: {
                 async runUpdateFromGit(options: { updateRunner?: (runnerOptions: Record<string, unknown>) => void }) {
                     if (typeof options.updateRunner === 'function') {
-                        options.updateRunner({
+                        runUpdateWithLock(options.updateRunner, {
                             targetRoot: fixture.workspaceRoot,
                             initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
                             skipVerify: false,
                             skipManifestValidation: false,
-                            trustPolicy: 'explicit',
+                            trustPolicy: 'overridden',
                             trustOverrideUsed: true,
                             trustOverrideSource: 'cli',
                             sourceType: 'git',
@@ -945,7 +961,7 @@ test('handleUpdateGit surfaces the shared status banner in plain text without ch
                         updateAvailable: true,
                         updateApplied: true,
                         checkUpdateResult: 'UPDATED',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -1033,12 +1049,12 @@ test('handleUpdateGit keeps same-version content drift sync output operator-focu
             [updateGitModulePath]: {
                 async runUpdateFromGit(options: { updateRunner?: (runnerOptions: Record<string, unknown>) => void }) {
                     if (typeof options.updateRunner === 'function') {
-                        options.updateRunner({
+                        runUpdateWithLock(options.updateRunner, {
                             targetRoot: fixture.workspaceRoot,
                             initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
                             skipVerify: false,
                             skipManifestValidation: false,
-                            trustPolicy: 'explicit',
+                            trustPolicy: 'overridden',
                             trustOverrideUsed: true,
                             trustOverrideSource: 'cli',
                             sourceType: 'git',
@@ -1059,7 +1075,7 @@ test('handleUpdateGit keeps same-version content drift sync output operator-focu
                         driftedSyncItems: ['dist', 'live'],
                         updateApplied: true,
                         checkUpdateResult: 'UPDATED',
-                        trustPolicy: 'explicit',
+                        trustPolicy: 'overridden',
                         trustOverrideUsed: true,
                         trustOverrideSource: 'cli'
                     };
@@ -1148,7 +1164,7 @@ test('handleUpdateGit uses latest applied version for announcements when lifecyc
             [updateGitModulePath]: {
                 async runUpdateFromGit(options: { updateRunner?: (runnerOptions: Record<string, unknown>) => void }) {
                     if (typeof options.updateRunner === 'function') {
-                        options.updateRunner({
+                        runUpdateWithLock(options.updateRunner, {
                             targetRoot: fixture.workspaceRoot,
                             initAnswersPath: 'garda-agent-orchestrator/runtime/init-answers.json',
                             skipVerify: false,

@@ -1,5 +1,14 @@
-import * as fs from 'node:fs';
+import { readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
+import { routeInvocationCandidates, bindRouteEntryView, routeQueryForEntries, routeEventIndexBySha, routePreparedLaunchIndices, routeArtifactBindingIndices, routeLaunchDiscoveryIndices, routeLaunchInputPinIndices, routeLatestLaneEvent } from '../../gate-runtime/timeline/task-route-query';
+import { countNextStepWork } from '../../core/next-step-measurement';
 import * as path from 'node:path';
+import { readAuthenticatedCompileReplay } from '../review/review-artifact-recovery';
+import { hasReviewerOutputCopy } from '../review/review-output-copy';
+
+import {
+    readTaskTimelineJsonlEntries,
+    type TaskTimelineJsonlEntry
+} from '../../gate-runtime/timeline/task-events-helpers';
 
 import {
     getProviderEntryById,
@@ -36,6 +45,7 @@ import {
     fileExists,
     getArtifactStringField,
     getLatestTaskSequenceForEventTypes,
+    getLatestReviewerRestartBoundaryIndex,
     isPlainRecord,
     stringSha256
 } from './next-step-reviewer-launch-evidence-shared';
@@ -53,6 +63,7 @@ import {
     hasMatchingReviewerProviderFailureTelemetry,
     resolveReviewerLaunchArtifactPathFromTelemetry
 } from './next-step-reviewer-launch-evidence-telemetry';
+import { withNextStepReviewEvidenceSnapshot } from './next-step-review-timeline-evidence';
 
 export {
     getDelegatedReviewRoutingShaAfterCompile
@@ -68,6 +79,9 @@ export interface CurrentReviewerLaunchArtifactEvidence {
     launchInputSha256: string | null;
     copyPasteReviewerLaunchPromptSha256: string | null;
     reviewOutputPath: string | null;
+    reviewOutputSha256?: string | null;
+    reviewOutputSourceMtimeUtc?: string | null;
+    reviewOutputSourceMtimeMs?: number | null;
     reviewerIdentity: string | null;
     reviewContextSha256: string | null;
     orphanedReason: string | null;
@@ -95,7 +109,7 @@ function reviewerLaunchEvidencePathsEqual(left: string, right: string): boolean 
 
 function findPreparedReviewerLaunchInputPin(options: {
     repoRoot: string;
-    lines: string[];
+    lines: readonly TaskTimelineJsonlEntry[];
     preparedEventIndex: number;
     preparedLaunchEventSha256: string;
     launchArtifactPath: string;
@@ -116,9 +130,16 @@ function findPreparedReviewerLaunchInputPin(options: {
     if (!preparedInputArtifactPath) {
         return null;
     }
-    for (let index = options.preparedEventIndex + 1; index < options.lines.length; index += 1) {
+    const route = routeQueryForEntries(options.lines);
+    const indices = route ? routeLaunchInputPinIndices(route, options.taskId, options.reviewType,
+        options.preparedLaunchEventSha256, options.preparedEventIndex)
+        : nativeForwardEntryIndices(options.lines, options.preparedEventIndex);
+    for (const index of indices) {
         try {
-            const event = JSON.parse(options.lines[index]) as Record<string, unknown>;
+            const event = options.lines[index].record;
+            if (!event) {
+                continue;
+            }
             if (isAuthenticatedReviewRestartBoundary(event, options.taskId, options.reviewType)) {
                 return null;
             }
@@ -203,7 +224,7 @@ function findPreparedReviewerLaunchInputPin(options: {
 
 function resolveLaunchArtifactPathForPreparedEvent(options: {
     repoRoot: string;
-    lines: string[];
+    lines: readonly TaskTimelineJsonlEntry[];
     preparedEventIndex: number;
     preparedLaunchEventSha256: string;
     preparedArtifactPath: unknown;
@@ -219,9 +240,17 @@ function resolveLaunchArtifactPathForPreparedEvent(options: {
             candidates.push(resolved);
         }
     };
-    for (let index = options.lines.length - 1; index > options.preparedEventIndex; index -= 1) {
+    const route = routeQueryForEntries(options.lines);
+    const indices = route ? routeArtifactBindingIndices(route, options.taskId, options.reviewType,
+        options.reviewContextSha256, options.routingEventSha256, options.preparedEventIndex)
+        : nativeReverseEntryIndices(options.lines);
+    for (const index of indices) {
+        if (index <= options.preparedEventIndex) break;
         try {
-            const event = JSON.parse(options.lines[index]) as Record<string, unknown>;
+            const event = options.lines[index].record;
+            if (!event) {
+                continue;
+            }
             const details = isPlainRecord(event.details) ? event.details : {};
             if (
                 getArtifactStringField(details, 'task_id', 'taskId') === options.taskId
@@ -324,16 +353,22 @@ function getReviewContextSha256CandidatesForInvocationMatching(
 }
 
 function timelineHasMatchingReviewerRoutingEventSha(options: {
-    lines: string[];
+    lines: readonly TaskTimelineJsonlEntry[];
     taskId: string;
     reviewType: string;
     reviewerIdentity: string;
     plannedReviewerIdentity: string;
     routingEventSha256: string;
 }): boolean {
-    return options.lines.some((line) => {
+    const route = routeQueryForEntries(options.lines);
+    const matchingIndex = route ? routeEventIndexBySha(route, options.routingEventSha256) : -1;
+    const candidates = route ? (matchingIndex < 0 ? [] : [options.lines[matchingIndex]]) : options.lines;
+    return candidates.some((line) => {
         try {
-            const event = JSON.parse(line) as Record<string, unknown>;
+            const event = line.record;
+            if (!event) {
+                return false;
+            }
             if (String(event.event_type || '').trim() !== 'REVIEWER_DELEGATION_ROUTED') {
                 return false;
             }
@@ -356,13 +391,19 @@ function timelineHasMatchingReviewerRoutingEventSha(options: {
 }
 
 function findReviewerRoutingEventIndexBySha(
-    lines: string[],
+    lines: readonly TaskTimelineJsonlEntry[],
     reviewType: string,
     routingEventSha256: string
 ): number {
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const route = routeQueryForEntries(lines);
+    const matchedIndex = route ? routeEventIndexBySha(route, routingEventSha256) : -1;
+    for (let index = route ? matchedIndex : lines.length - 1; index >= 0; index = route ? -1 : index - 1) {
+        countNextStepWork('visit:route_query_routing_sha_candidate');
         try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
+            const event = lines[index].record;
+            if (!event) {
+                continue;
+            }
             const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
             const details = isPlainRecord(event.details) ? event.details : {};
             if (
@@ -385,46 +426,39 @@ export function timelineHasDelegatedReviewRoutingAfterCompile(
     reviewType: string,
     reviewerIdentity: string
 ): boolean {
-    const routingEventSha256 = getDelegatedReviewRoutingShaAfterCompile(
-        eventsRoot,
-        taskId,
-        reviewType,
-        reviewerIdentity
-    );
-    if (!routingEventSha256) {
-        return false;
-    }
-    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
-    if (!fileExists(timelinePath)) {
-        return false;
-    }
-    const timelineIntegrityStatus = inspectTaskEventFile(timelinePath, taskId).status;
-    if (timelineIntegrityStatus !== 'PASS' && timelineIntegrityStatus !== 'PASS_WITH_LEGACY_PREFIX') {
-        return false;
-    }
-    const lines = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean);
-    const routingEventIndex = findReviewerRoutingEventIndexBySha(lines, reviewType, routingEventSha256);
-    for (let index = lines.length - 1; index > routingEventIndex; index -= 1) {
-        try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
-            if (isAuthenticatedReviewRestartBoundary(event, taskId, reviewType)) {
-                return false;
-            }
-        } catch {
-            // Timeline integrity is verified above.
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => {
+        const routingEventSha256 = getDelegatedReviewRoutingShaAfterCompile(
+            eventsRoot,
+            taskId,
+            reviewType,
+            reviewerIdentity
+        );
+        if (!routingEventSha256) {
+            return false;
         }
-    }
-    return routingEventIndex >= 0;
+        const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
+        if (!fileExists(timelinePath)) {
+            return false;
+        }
+        const timelineIntegrityStatus = inspectTaskEventFile(timelinePath, taskId).status;
+        if (timelineIntegrityStatus !== 'PASS' && timelineIntegrityStatus !== 'PASS_WITH_LEGACY_PREFIX') {
+            return false;
+        }
+        const lines = readTaskTimelineJsonlEntries(timelinePath);
+    const launchQuery = readTaskTimelineRouteQuery(timelinePath, taskId);
+    if (launchQuery) bindRouteEntryView(launchQuery, lines);
+        const routingEventIndex = findReviewerRoutingEventIndexBySha(lines, reviewType, routingEventSha256);
+        return routingEventIndex >= 0
+            && getLatestReviewerRestartBoundaryIndex(lines, taskId, reviewType) <= routingEventIndex;
+    });
 }
 
-export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
     repoRoot: string,
     eventsRoot: string,
     taskId: string,
-    state: ReviewArtifactState
+    state: ReviewArtifactState,
+    skipRecordedLaunch?: (launch: Pick<CurrentReviewerLaunchArtifactEvidence, 'state' | 'sha256' | 'reviewContextSha256' | 'reviewerIdentity'>) => boolean
 ): CurrentReviewerLaunchArtifactEvidence {
     const missing: CurrentReviewerLaunchArtifactEvidence = {
         state: 'missing_or_invalid',
@@ -470,91 +504,87 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
     if (timelineIntegrityStatus !== 'PASS' && timelineIntegrityStatus !== 'PASS_WITH_LEGACY_PREFIX') {
         return missing;
     }
-    const lines = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean);
-    let latestRestartBoundaryIndex = -1;
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-        try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
-            if (isAuthenticatedReviewRestartBoundary(event, taskId, state.reviewType)) {
-                latestRestartBoundaryIndex = index;
-                break;
-            }
-        } catch {
-            // Timeline integrity is verified above.
-        }
-    }
+    const lines = readTaskTimelineJsonlEntries(timelinePath);
+    const launchQuery = readTaskTimelineRouteQuery(timelinePath, taskId);
+    if (launchQuery) bindRouteEntryView(launchQuery, lines);
+    const latestRestartBoundaryIndex = getLatestReviewerRestartBoundaryIndex(lines, taskId, state.reviewType);
     const currentRoutingEventIndex = currentRoutingEventSha256
         ? findReviewerRoutingEventIndexBySha(lines, state.reviewType, currentRoutingEventSha256)
         : -1;
     const currentRoutingIsAfterRestartBoundary = currentRoutingEventIndex > latestRestartBoundaryIndex;
-    const invocationCandidates: Array<{
-        reviewContextSha256: string;
-        routingEventSha256: string;
-        stale: boolean;
-    }> = currentRoutingEventSha256 && currentRoutingIsAfterRestartBoundary
-        ? reviewContextSha256Candidates.map((reviewContextSha256) => ({
-            reviewContextSha256,
-            routingEventSha256: currentRoutingEventSha256,
-            stale: false
-        }))
-        : [];
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-        try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
-            if (isAuthenticatedReviewRestartBoundary(event, taskId, state.reviewType)) {
-                break;
+    // Current evidence is tried before discovering stale attempts. The old eager walk
+    // computed all stale tuples even when the first current tuple returned successfully.
+    function* invocationCandidates(): Iterable<{
+        reviewContextSha256: string; routingEventSha256: string; stale: boolean;
+    }> {
+        const seen = new Set<string>();
+        const candidateKey = (context: string, routing: string) => JSON.stringify([context, routing]);
+        if (currentRoutingEventSha256 && currentRoutingIsAfterRestartBoundary) {
+            for (const reviewContextSha256 of reviewContextSha256Candidates) {
+                seen.add(candidateKey(reviewContextSha256, currentRoutingEventSha256));
+                yield { reviewContextSha256, routingEventSha256: currentRoutingEventSha256, stale: false };
             }
-            if (String(event.event_type || '').trim() !== 'REVIEWER_LAUNCH_PREPARED') {
-                continue;
+        }
+        const discoveryIndices = launchQuery ? routeLaunchDiscoveryIndices(launchQuery, latestRestartBoundaryIndex)
+            : nativeReverseEntryIndices(lines);
+        for (const index of discoveryIndices) {
+            try {
+                const event = lines[index].record;
+                if (!event) {
+                    continue;
+                }
+                if (isAuthenticatedReviewRestartBoundary(event, taskId, state.reviewType)) {
+                    break;
+                }
+                if (String(event.event_type || '').trim() !== 'REVIEWER_LAUNCH_PREPARED') {
+                    continue;
+                }
+                const details = isPlainRecord(event.details) ? event.details : {};
+                const reviewContextSha256 = getArtifactStringField(
+                    details,
+                    'review_context_sha256',
+                    'reviewContextSha256'
+                ).toLowerCase();
+                const routingEventSha256 = getArtifactStringField(
+                    details,
+                    'routing_event_sha256',
+                    'routingEventSha256'
+                ).toLowerCase();
+                const routingEventIndex = findReviewerRoutingEventIndexBySha(
+                    lines,
+                    state.reviewType,
+                    routingEventSha256
+                );
+                if (
+                    !/^[0-9a-f]{64}$/.test(reviewContextSha256)
+                    || !/^[0-9a-f]{64}$/.test(routingEventSha256)
+                    || routingEventIndex <= latestRestartBoundaryIndex
+                    || (
+                        reviewContextSha256Candidates.includes(reviewContextSha256)
+                        && routingEventSha256 === currentRoutingEventSha256
+                    )
+                    || seen.has(candidateKey(reviewContextSha256, routingEventSha256))
+                ) {
+                    continue;
+                }
+                seen.add(candidateKey(reviewContextSha256, routingEventSha256));
+                yield { reviewContextSha256, routingEventSha256, stale: true };
+            } catch {
+                // Timeline integrity is verified above.
             }
-            const details = isPlainRecord(event.details) ? event.details : {};
-            const reviewContextSha256 = getArtifactStringField(
-                details,
-                'review_context_sha256',
-                'reviewContextSha256'
-            ).toLowerCase();
-            const routingEventSha256 = getArtifactStringField(
-                details,
-                'routing_event_sha256',
-                'routingEventSha256'
-            ).toLowerCase();
-            const routingEventIndex = findReviewerRoutingEventIndexBySha(
-                lines,
-                state.reviewType,
-                routingEventSha256
-            );
-            if (
-                !/^[0-9a-f]{64}$/.test(reviewContextSha256)
-                || !/^[0-9a-f]{64}$/.test(routingEventSha256)
-                || routingEventIndex <= latestRestartBoundaryIndex
-                || (
-                    reviewContextSha256Candidates.includes(reviewContextSha256)
-                    && routingEventSha256 === currentRoutingEventSha256
-                )
-                || invocationCandidates.some((candidate) => (
-                    candidate.reviewContextSha256 === reviewContextSha256
-                    && candidate.routingEventSha256 === routingEventSha256
-                ))
-            ) {
-                continue;
-            }
-            invocationCandidates.push({
-                reviewContextSha256,
-                routingEventSha256,
-                stale: true
-            });
-        } catch {
-            // Timeline integrity is verified above.
         }
     }
-    for (const invocationCandidate of invocationCandidates) {
+    for (const invocationCandidate of invocationCandidates()) {
         const { reviewContextSha256, routingEventSha256 } = invocationCandidate;
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const preparedIndices = launchQuery
+        ? routePreparedLaunchIndices(launchQuery, state.reviewType, reviewContextSha256, routingEventSha256)
+        : nativeReverseEntryIndices(lines);
+    for (const index of preparedIndices) {
         try {
-            const event = JSON.parse(lines[index]) as Record<string, unknown>;
+            const event = lines[index].record;
+            if (!event) {
+                continue;
+            }
             if (String(event.event_type || '').trim() !== 'REVIEWER_LAUNCH_PREPARED') {
                 continue;
             }
@@ -760,7 +790,15 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
             if (artifactState === 'missing_or_invalid') {
                 continue;
             }
-            if (invocationCandidate.stale && artifactState !== 'launched') {
+            // Pending-policy recovery does not consume the input/output of a launch whose
+            // result is already authenticated. A negative filter cannot admit launch evidence.
+            if (artifactState === 'launched' && skipRecordedLaunch?.({ state: artifactState,
+                sha256: launchArtifactSha256, reviewContextSha256: matchedReviewContextSha256,
+                reviewerIdentity: artifactReviewerIdentity })) return missing;
+            // An attempt that never completed blocks routing and preparation for the lane until it is closed.
+            const wasPreparedAttempt = artifactState === 'prepared';
+            const unfinishedAttempt = wasPreparedAttempt || artifactState === 'delegation_started';
+            if (invocationCandidate.stale && artifactState !== 'launched' && !unfinishedAttempt) {
                 continue;
             }
             const reviewOutputPath = resolveReviewerLaunchArtifactPathFromTelemetry(
@@ -869,6 +907,27 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
             } else if (artifactDeclaresProviderFailure) {
                 continue;
             }
+            let recordedResultUnauthenticated = state.recordedResultUnauthenticated === true;
+            if (!recordedResultUnauthenticated && artifactState === 'launched'
+                && state.receiptExists && state.receiptContractCurrent === false && state.contextCurrent) {
+                // A well-formed but altered receipt can fail its contract too. Only a signed result for this exact
+                // context may identify the lost bytes; context rebinding or an implementation edit alone cannot.
+                let recorded = launchQuery ? routeLatestLaneEvent(launchQuery, 'REVIEW_RECORDED', state.reviewType) : null;
+                if (!launchQuery) for (const index of nativeReverseEntryIndices(lines)) {
+                    countNextStepWork('visit:lost_recorded_receipt_candidate');
+                    const event = lines[index].record;
+                    if (event?.event_type === 'REVIEW_RECORDED' && isPlainRecord(event.details)
+                        && event.details.review_type === state.reviewType) { recorded = event; break; }
+                }
+                const recordedDetails = recorded && isPlainRecord(recorded.details) ? recorded.details : null;
+                const recordedIntegrity = recorded && isPlainRecord(recorded.integrity) ? recorded.integrity : null;
+                const receiptPin = String(recordedDetails?.receipt_snapshot_sha256 || '').trim().toLowerCase();
+                if (recorded?.actor === 'gate' && recordedIntegrity?.event_sha256
+                    && recordedDetails?.task_id === taskId && recordedDetails?.review_context_sha256 === matchedReviewContextSha256
+                    && /^[0-9a-f]{64}$/u.test(receiptPin)) {
+                    recordedResultUnauthenticated = fileSha256(state.receiptPath) !== receiptPin;
+                }
+            }
             if (artifactState === 'delegation_started' && reviewOutputPath && !fileExists(reviewOutputPath)) {
                 if (hasControllerResumeAfterSequence(lines, matchingDelegationStarted?.taskSequence ?? null)) {
                     artifactState = 'orphaned';
@@ -878,10 +937,32 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
                 artifactState === 'launched'
                 && reviewOutputPath
                 && !fileExists(reviewOutputPath)
-                && !(state.artifactExists && state.receiptExists)
+                // A present report or receipt that the recorded result does not authenticate is lost, like a missing one.
+                && (!(state.artifactExists && state.receiptExists) || recordedResultUnauthenticated)
+                && !(Number.isFinite(Date.parse(getArtifactStringField(launchArtifact, 'review_output_source_mtime_utc')))
+                    && typeof launchArtifact.review_output_source_mtime_ms === 'number'
+                    && Number.isFinite(launchArtifact.review_output_source_mtime_ms)
+                    && hasReviewerOutputCopy({ repoRoot, taskId, reviewType: state.reviewType,
+                    outputPath: reviewOutputPath,
+                    sha256: getArtifactStringField(launchArtifact, 'review_output_sha256').toLowerCase() }))
             ) {
                 artifactState = 'orphaned';
                 orphanedReason = 'completed_launch_missing_review_output';
+            }
+            if (invocationCandidate.stale && unfinishedAttempt
+                && (artifactState === 'prepared' || artifactState === 'delegation_started'
+                    || artifactState === 'delegation_start_recovery')) {
+                // Its review context was rebuilt (lost or changed) after the attempt was prepared: the attempt can
+                // never complete for the current context, and routing refuses while it is open.
+                artifactState = 'orphaned';
+                orphanedReason = 'review_context_changed_before_launch_completed';
+            }
+            if (invocationCandidate.stale && artifactState === 'launched'
+                && !(state.artifactExists && state.receiptExists)) {
+                // The completed output cannot be recorded against a replacement context. Keep the authenticated
+                // attempt available to the existing lane-only recovery instead of trying to route over it.
+                artifactState = 'orphaned';
+                orphanedReason = 'review_context_changed_after_launch_completed';
             }
             if (invocationCandidate.stale && artifactState !== 'orphaned') {
                 continue;
@@ -924,14 +1005,29 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
                 launchBindingSha256,
                 reviewerLaunchAttemptId
             });
+            // The reviewer-facing launch input of an attempt that never completed is lost or changed: the attempt
+            // cannot be started or completed, and preparation refuses while it is open, so it is closed instead.
+            const unfinishedAttemptWithLostLaunchInput = (): CurrentReviewerLaunchArtifactEvidence | null => (
+                unfinishedAttempt && artifactState !== 'provider_failed'
+                    ? {
+                        ...missing,
+                        state: 'orphaned',
+                        path: launchArtifactPath,
+                        sha256: launchArtifactSha256 || null,
+                        reviewerIdentity: artifactReviewerIdentity || null,
+                        reviewContextSha256: matchedReviewContextSha256 || null,
+                        orphanedReason: 'launch_input_changed_before_launch_completed'
+                    }
+                    : null
+            );
             if (
                 !authenticatedInputPin
                 || !controlInputArtifactPath
                 || !reviewerLaunchEvidencePathsEqual(controlInputArtifactPath, authenticatedInputPin.path)
-                || !fileExists(authenticatedInputPin.path)
             ) {
                 continue;
             }
+            const launchInputExists = fileExists(authenticatedInputPin.path);
             const controlInputArtifactSha256 = getArtifactStringField(
                 launchArtifact,
                 'reviewer_launch_input_artifact_sha256',
@@ -946,8 +1042,22 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
                 launchArtifact.reviewer_launch_input_pinned_event_task_sequence
                 ?? launchArtifact.reviewerLaunchInputPinnedEventTaskSequence
             );
+            // Lost reviewer-facing bytes do not authorize repair of launch-control authority.
+            if (controlInputArtifactSha256 !== authenticatedInputPin.sha256
+                || controlInputPinnedEventSha256 !== authenticatedInputPin.eventSha256
+                || controlInputPinnedEventTaskSequence !== authenticatedInputPin.eventTaskSequence) continue;
+            if (!launchInputExists) {
+                const lostLaunchInput = unfinishedAttemptWithLostLaunchInput();
+                if (lostLaunchInput) return lostLaunchInput;
+                continue;
+            }
             launchInputArtifactPath = authenticatedInputPin.path;
             launchInputArtifactSha256 = fileSha256(authenticatedInputPin.path);
+            if (!launchInputArtifactSha256 || launchInputArtifactSha256 !== authenticatedInputPin.sha256) {
+                const lostLaunchInput = unfinishedAttemptWithLostLaunchInput();
+                if (lostLaunchInput) return lostLaunchInput;
+                continue;
+            }
             const authenticatedInputArtifact = safeReadJson(authenticatedInputPin.path);
             const authenticatedCopyPastePrompt = authenticatedInputArtifact
                 ? getArtifactStringField(
@@ -969,18 +1079,13 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
                 'copyPasteReviewerLaunchPromptSha256'
             ).toLowerCase();
             if (
-                !launchInputArtifactSha256
-                || controlInputArtifactSha256 !== authenticatedInputPin.sha256
-                || launchInputArtifactSha256 !== authenticatedInputPin.sha256
-                || controlInputPinnedEventSha256 !== authenticatedInputPin.eventSha256
-                || controlInputPinnedEventTaskSequence !== authenticatedInputPin.eventTaskSequence
-                || !/^[0-9a-f]{64}$/.test(authenticatedCopyPastePromptSha256)
+                !/^[0-9a-f]{64}$/.test(authenticatedCopyPastePromptSha256)
                 || stringSha256(authenticatedCopyPastePrompt) !== authenticatedCopyPastePromptSha256
                 || controlCopyPastePromptSha256 !== authenticatedCopyPastePromptSha256
             ) {
                 continue;
             }
-            if (artifactState !== 'prepared') {
+            if (!wasPreparedAttempt) {
                 const persistedLaunchInputMode = getArtifactStringField(
                     launchArtifact,
                     'launch_input_mode',
@@ -1054,6 +1159,11 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
                 launchInputSha256,
                 copyPasteReviewerLaunchPromptSha256: authenticatedCopyPastePromptSha256,
                 reviewOutputPath,
+                reviewOutputSha256: getArtifactStringField(launchArtifact, 'review_output_sha256').toLowerCase() || null,
+                reviewOutputSourceMtimeUtc: getArtifactStringField(launchArtifact, 'review_output_source_mtime_utc') || null,
+                reviewOutputSourceMtimeMs: typeof launchArtifact.review_output_source_mtime_ms === 'number'
+                    && Number.isFinite(launchArtifact.review_output_source_mtime_ms)
+                    ? launchArtifact.review_output_source_mtime_ms : null,
                 reviewerIdentity: artifactReviewerIdentity || null,
                 reviewContextSha256: matchedReviewContextSha256 || null,
                 orphanedReason,
@@ -1083,6 +1193,24 @@ export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
     return missing;
 }
 
+export function getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+    repoRoot: string,
+    eventsRoot: string,
+    taskId: string,
+    state: ReviewArtifactState,
+    skipRecordedLaunch?: (launch: Pick<CurrentReviewerLaunchArtifactEvidence, 'state' | 'sha256' | 'reviewContextSha256' | 'reviewerIdentity'>) => boolean
+): CurrentReviewerLaunchArtifactEvidence {
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => (
+        getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
+            repoRoot,
+            eventsRoot,
+            taskId,
+            state,
+            skipRecordedLaunch
+        )
+    ));
+}
+
 function getCurrentReviewerLaunchArtifactStateForInvocation(
     repoRoot: string,
     eventsRoot: string,
@@ -1092,7 +1220,7 @@ function getCurrentReviewerLaunchArtifactStateForInvocation(
     return getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot, taskId, state).state;
 }
 
-export function timelineHasDelegatedReviewInvocationForCurrentContext(
+function timelineHasDelegatedReviewInvocationForCurrentContextFromSnapshot(
     repoRoot: string,
     eventsRoot: string,
     taskId: string,
@@ -1137,19 +1265,13 @@ export function timelineHasDelegatedReviewInvocationForCurrentContext(
     if (!routingEventSha256) {
         return false;
     }
-    const events = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .flatMap((line) => {
-            try {
-                return [JSON.parse(line) as Record<string, unknown>];
-            } catch {
-                return [];
-            }
-        });
+    const route = readTaskTimelineRouteQuery(timelinePath, taskId);
+    const events = route ? routeInvocationCandidates(route, state.reviewType, routingEventSha256)
+        : readTaskTimelineJsonlEntries(timelinePath)
+            .flatMap((entry) => (countNextStepWork('visit:next-step-reviewer-launch-evidence:event:1181'), entry.record ? [entry.record] : []));
     let routingSequence: number | null = null;
     for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:next-step-reviewer-launch-evidence:event:1184');
         const event = events[index];
         if (String(event.event_type || '').trim() !== 'REVIEWER_DELEGATION_ROUTED') {
             continue;
@@ -1162,8 +1284,12 @@ export function timelineHasDelegatedReviewInvocationForCurrentContext(
         const taskSequence = typeof integrity?.task_sequence === 'number'
             ? integrity.task_sequence
             : Number(integrity?.task_sequence);
-        if (!Number.isInteger(taskSequence) || taskSequence <= latestCompileSequence) {
+        if (!Number.isInteger(taskSequence)) {
             continue;
+        }
+        if (taskSequence <= latestCompileSequence) {
+            const replay = readAuthenticatedCompileReplay(timelinePath, taskId);
+            if (!replay || replay.latestSequence !== latestCompileSequence || taskSequence <= replay.firstSequence) continue;
         }
         routingSequence = taskSequence;
         break;
@@ -1172,6 +1298,7 @@ export function timelineHasDelegatedReviewInvocationForCurrentContext(
         return false;
     }
     for (let index = events.length - 1; index >= 0; index -= 1) {
+        countNextStepWork('visit:next-step-reviewer-launch-evidence:event:1206');
         const event = events[index];
         if (String(event.event_type || '').trim() !== 'REVIEWER_INVOCATION_ATTESTED') {
             continue;
@@ -1180,7 +1307,7 @@ export function timelineHasDelegatedReviewInvocationForCurrentContext(
         const taskSequence = typeof integrity?.task_sequence === 'number'
             ? integrity.task_sequence
             : Number(integrity?.task_sequence);
-        if (!Number.isInteger(taskSequence) || taskSequence <= routingSequence) {
+        if (!Number.isInteger(taskSequence) || taskSequence <= routingSequence || taskSequence <= latestCompileSequence) {
             continue;
         }
         const details = isPlainRecord(event.details) ? event.details : {};
@@ -1211,7 +1338,23 @@ export function timelineHasDelegatedReviewInvocationForCurrentContext(
     return false;
 }
 
-export function buildReviewerReadinessChainSummary(
+export function timelineHasDelegatedReviewInvocationForCurrentContext(
+    repoRoot: string,
+    eventsRoot: string,
+    taskId: string,
+    state: ReviewArtifactState
+): boolean {
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => (
+        timelineHasDelegatedReviewInvocationForCurrentContextFromSnapshot(
+            repoRoot,
+            eventsRoot,
+            taskId,
+            state
+        )
+    ));
+}
+
+function buildReviewerReadinessChainSummaryFromSnapshot(
     repoRoot: string,
     eventsRoot: string,
     taskId: string,
@@ -1305,6 +1448,26 @@ export function buildReviewerReadinessChainSummary(
     ].join(' -> ')}`;
 }
 
+export function buildReviewerReadinessChainSummary(
+    repoRoot: string,
+    eventsRoot: string,
+    taskId: string,
+    reviewType: string,
+    state: ReviewArtifactState | undefined,
+    reviewStateHasSatisfiedEvidence: (state: ReviewArtifactState) => boolean
+): string {
+    return withNextStepReviewEvidenceSnapshot(eventsRoot, taskId, () => (
+        buildReviewerReadinessChainSummaryFromSnapshot(
+            repoRoot,
+            eventsRoot,
+            taskId,
+            reviewType,
+            state,
+            reviewStateHasSatisfiedEvidence
+        )
+    ));
+}
+
 export function buildProviderNativeReviewerLaunchTargetSummary(taskMode: Record<string, unknown> | null): string {
     const provider = normalizeProviderId(taskMode?.provider);
     const providerEntry = provider ? getProviderEntryById(provider) : null;
@@ -1315,4 +1478,16 @@ export function buildProviderNativeReviewerLaunchTargetSummary(taskMode: Record<
         `ProviderLaunchTarget: ${providerEntry.reviewerLaunchLabel || providerEntry.displayLabel}; ` +
         `${providerEntry.delegatedReviewerLaunchInstruction || 'launch a clean-context delegated reviewer subagent with isolated context.'}`
     );
+}
+
+function* nativeReverseEntryIndices(lines: readonly TaskTimelineJsonlEntry[]): Iterable<number> {
+    for (let index = lines.length - 1; index >= 0; index--) {
+        countNextStepWork('visit:route_query_native_prepared_fallback'); yield index;
+    }
+}
+
+function* nativeForwardEntryIndices(lines: readonly TaskTimelineJsonlEntry[], after: number): Iterable<number> {
+    for (let index = after + 1; index < lines.length; index++) {
+        countNextStepWork('visit:route_query_native_launch_scan'); yield index;
+    }
 }

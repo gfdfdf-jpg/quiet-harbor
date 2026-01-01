@@ -17,8 +17,7 @@ import { getStatusSnapshot } from '../../../src/validators/status';
 import { runVerify } from '../../../src/validators/verify';
 import { validateManifest } from '../../../src/validators/validate-manifest';
 import { PROJECT_MEMORY_REQUIRED_FILE_NAMES } from '../../../src/core/project-memory';
-
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../cli/commands/gate-test-repo-bootstrap';
 
 function findRepoRoot(): string {
     let dir = __dirname;
@@ -89,6 +88,7 @@ function materializeProjectMemory(bundleRoot: string) {
 }
 
 function configureCompileGateCommand(bundleRoot: string) {
+    writeTestCompileFixture(path.dirname(bundleRoot));
     const workflowConfigPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
     const workflowConfig = readJson(workflowConfigPath);
     const compileGate = workflowConfig.compile_gate;
@@ -225,7 +225,7 @@ describe('full local lifecycle', () => {
                 'Set default response brevity',
                 'Set primary source-of-truth entrypoint',
                 'Set no-auto-commit guard mode',
-                'Set Claude access level for orchestrator files',
+                'Allow Claude Code to run Garda, git diff/log and grep without asking each time (skip if you do not use Claude Code)',
                 'Set default token economy mode'
             ]);
 
@@ -391,6 +391,12 @@ describe('full local lifecycle', () => {
             const liveVersion = readJson(path.join(bundleRoot, 'live', 'version.json'));
             assert.equal(liveVersion.Version, '1.0.9');
 
+            const taskBeforeUninstall = fs.readFileSync(path.join(workspaceRoot, 'TASK.md'), 'utf8');
+            const managedTaskEnd = taskBeforeUninstall.indexOf(MANAGED_END);
+            assert.notEqual(managedTaskEnd, -1);
+            const retainedTaskContent = taskBeforeUninstall.slice(managedTaskEnd + MANAGED_END.length).trimStart();
+            assert.ok(retainedTaskContent.startsWith('## Task Candidates\n'));
+
             const uninstallResult = runUninstall({
                 targetRoot: workspaceRoot,
                 bundleRoot,
@@ -425,6 +431,12 @@ describe('full local lifecycle', () => {
                         'Redundant wildcard entry must not be present');
                     assert.ok(restoredContent.includes('# Backup artifacts created by Garda Agent Orchestrator uninstall'),
                         'Explanatory comment for uninstall backups must be present');
+                } else if (relativePath === 'TASK.md') {
+                    const restoredContent = fs.readFileSync(restoredPath, 'utf8');
+                    assert.equal(restoredContent, retainedTaskContent);
+                    assert.ok(restoredContent.endsWith(originalContent));
+                    assert.ok(!restoredContent.includes(MANAGED_START));
+                    assert.ok(!restoredContent.includes(MANAGED_END));
                 } else {
                     assert.equal(fs.readFileSync(restoredPath, 'utf8'), originalContent);
                 }

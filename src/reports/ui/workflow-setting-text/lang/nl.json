@@ -1,4 +1,110 @@
 {
+  "local-commit-enabled": {
+    "label": "Toestemming voor lokale commits",
+    "description": "Expliciet en gecontroleerd AAN verleent deze werkruimte blijvende toestemming voor commits van afgeronde en gecontroleerde taken. UIT trekt dit in. Tests, reviews en controle na de commit blijven verplicht; geen toestemming voor push of CI.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Native commits van afgeronde en gecontroleerde taken toestaan."
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Lokale commits blokkeren en eerdere toestemmingen intrekken."
+      }
+    }
+  },
+  "compact-enabled": {
+    "label": "Compacte uitvoer",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Aan"
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Uit"
+      }
+    }
+  },
+  "compact-git": {
+    "label": "Git via compact",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Aan"
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Uit"
+      }
+    }
+  },
+  "compact-file": {
+    "label": "Bestanden via compact",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Aan"
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Uit"
+      }
+    }
+  },
+  "compact-rg": {
+    "label": "Zoeken via compact",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Aan"
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd. Uit"
+      }
+    }
+  },
+  "compact-preview-lines": {
+    "label": "Voorbeeldregels",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-preview-chars": {
+    "label": "Voorbeeldtekens",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-exact-bytes": {
+    "label": "Bytes van geselecteerd bereik",
+    "description": "Bytes van geselecteerd bereik. Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-read-bytes": {
+    "label": "Bytes per leespagina",
+    "description": "Bytes per leespagina. Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-search-context": {
+    "label": "Zoekcontextregels",
+    "description": "Zoekcontextregels. Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-run-bytes": {
+    "label": "Bytelimiet per opname",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-task-bytes": {
+    "label": "Bytelimiet taakcache",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-workspace-bytes": {
+    "label": "Bytelimiet projectcache",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
+  "compact-max-runs": {
+    "label": "Maximumaantal opnamen",
+    "description": "Instelling voor compact. Wijzigingen vereisen bevestiging; geheimen worden niet gemaskeerd."
+  },
   "compile-gate-command": {
     "label": "Compile-gate-opdracht",
     "description": "Opdracht die compile-gate uitvoert voor compile-, build- en typecheck-validatie. Zonder configuratie faalt compile-gate gesloten totdat een projectspecifieke opdracht is ingesteld."
@@ -17,6 +123,20 @@
       "false": {
         "label": "Uit",
         "description": "De volledige testgate wordt overgeslagen, tenzij een ander workflowpad dit vereist."
+      }
+    }
+  },
+  "task-test-selection-require-operator-confirmation": {
+    "label": "Testkeuze voor taak bevestigen",
+    "description": "Vraagt bevestiging voor de testkeuze van de actieve taak. Standaard uit. Deze instelling wijzigen vereist nog steeds bevestiging; verplichte tests en reviews blijven ongewijzigd.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Vraag bevestiging vóór elke testkeuze voor de taak."
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Sta onderbouwde en vastgelegde testkeuze voor de actieve taak toe zonder extra vraag."
       }
     }
   },
@@ -454,5 +574,19 @@
   "scope-budget-block-review-tokens": {
     "label": "scope-budget: review-tokens - BLOCK-blokkade",
     "description": "BLOCK-blokkade: review-tokens above threshold; next-step gaat naar split-required."
+  },
+  "parent-audit-enabled": {
+    "label": "Volledige controle van de bovenliggende taak",
+    "description": "Bij splitsing tijdens het werk volgt één gezamenlijke controle na acceptatie van alle deeltaken. Bevindingen komen in één F-taak; acceptatie daarvan sluit de hoofdtaak. Handmatig vooraf gemaakte groepen sluiten automatisch. Geldt voor toekomstige splitsingen.",
+    "options": {
+      "true": {
+        "label": "Aan",
+        "description": "Het gezamenlijke resultaat eenmaal onafhankelijk beoordelen."
+      },
+      "false": {
+        "label": "Uit",
+        "description": "Automatisch sluiten na acceptatie van alle deeltaken."
+      }
+    }
   }
 }

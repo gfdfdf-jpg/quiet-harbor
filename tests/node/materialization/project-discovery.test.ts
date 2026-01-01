@@ -46,7 +46,7 @@ describe('getProjectDiscovery', () => {
             assert.ok(result.suggestedCommands.length > 0);
             assert.ok(result.suggestedCompileGateCommands.includes('npm run build'));
             assert.ok(result.suggestedCompileGateCommands.includes('go build ./...'));
-            assert.equal(result.suggestedFullSuiteValidationCommand, 'npm test');
+            assert.equal(result.suggestedFullSuiteValidationCommand, 'go test ./...');
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
@@ -405,6 +405,47 @@ describe('buildDiscoveryOverlaySection', () => {
             suggestedFullSuiteValidationCommand: null
         };
         const result = buildDiscoveryOverlaySection(discovery as unknown as ProjectDiscovery);
-        assert.ok(result.includes('keep workflow-config unconfigured'));
+        assert.ok(result.includes('the agent must inspect and configure all applicable project validation surfaces'));
+        assert.ok(result.includes('Coverage: unverified'));
+    });
+});
+
+describe('.NET solution formats', () => {
+    it('suggests dotnet build and test for an slnx solution with nested projects', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-discovery-slnx-'));
+        try {
+            fs.writeFileSync(path.join(tmpDir, 'Billing.slnx'), '<Solution />\n');
+            fs.mkdirSync(path.join(tmpDir, 'src', 'Billing'), { recursive: true });
+            fs.writeFileSync(path.join(tmpDir, 'src', 'Billing', 'Billing.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />\n');
+            assert.deepEqual(resolveSuggestedCompileGateCommands(tmpDir), ['dotnet build']);
+            assert.ok(getProjectDiscovery(tmpDir).detectedStacks.includes('.NET'));
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('CMake discovery suggestions', () => {
+    it('suggests an out-of-source cmake build and ctest for a root CMakeLists.txt', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-discovery-cmake-'));
+        try {
+            fs.writeFileSync(path.join(tmpDir, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.20)\nproject(billing CXX)\n', 'utf8');
+            assert.deepEqual(resolveSuggestedCompileGateCommands(tmpDir), ['cmake -S . -B build && cmake --build build']);
+            assert.equal(resolveSuggestedFullSuiteValidationCommand(tmpDir), 'ctest --test-dir build --output-on-failure');
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('does not suggest cmake without a root CMakeLists.txt', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-discovery-no-cmake-'));
+        try {
+            fs.mkdirSync(path.join(tmpDir, 'vendor'));
+            fs.writeFileSync(path.join(tmpDir, 'vendor', 'CMakeLists.txt'), 'project(dep)\n', 'utf8');
+            assert.ok(!resolveSuggestedCompileGateCommands(tmpDir).some(command => command.includes('cmake')));
+            assert.equal(resolveSuggestedFullSuiteValidationCommand(tmpDir), null);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });

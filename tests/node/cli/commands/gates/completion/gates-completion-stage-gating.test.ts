@@ -2,7 +2,13 @@ import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { writeBudgetOutputFilters } from '../../gate-test-helpers';
+import { writeBudgetOutputFilters, writeReceiptBackedReviewArtifact } from '../../gate-test-helpers';
+import {
+    buildCurrentReviewCycleCaseResolutions,
+    prepareCurrentReviewCycleValidation,
+    TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH,
+    writeCurrentReviewCycleValidationSource
+} from '../review-cycle/gates-review-cycle-fixtures';
 
 import {
     runCompileGateCommand,
@@ -402,9 +408,12 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(completionResult.outcome, 'FAIL');
         assert.ok(completionResult.stage_sequence_evidence.violations.some((item) => item.includes("Do not backfill 'COMPILE_GATE_PASSED' from an older execution cycle.")));
-        assert.match(String((completionResult as Record<string, unknown>).coherent_cycle_restart_command || ''), /restart-coherent-cycle/);
-        assert.match(String((completionResult as Record<string, unknown>).coherent_cycle_restart_command || ''), new RegExp(escapeRegExp(taskId)));
-        assert.match(String((completionResult as Record<string, unknown>).coherent_cycle_restart_command || ''), new RegExp(escapeRegExp(outputFiltersPath.replace(/\\/g, '/'))));
+        const restartCommand = String((completionResult as Record<string, unknown>).coherent_cycle_restart_command || '');
+        assert.match(restartCommand, /restart-coherent-cycle/);
+        assert.match(restartCommand, new RegExp(escapeRegExp(taskId)));
+        assert.match(restartCommand, new RegExp(escapeRegExp(outputFiltersPath.replace(/\\/g, '/'))));
+        assert.ok(restartCommand.includes(`--task-intent 'Seed reusable review evidence for ${taskId}'`), restartCommand);
+        assert.ok(!restartCommand.includes("--task-intent 'Recover a later coherent completion cycle'"), restartCommand);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -424,6 +433,8 @@ describe('cli/commands/gates', () => {
             'export const protectedCompletionFixture = true;\n',
             'utf8'
         );
+        fs.mkdirSync(path.dirname(path.join(repoRoot, TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH)), { recursive: true });
+        writeCurrentReviewCycleValidationSource(repoRoot);
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
@@ -457,6 +468,7 @@ describe('cli/commands/gates', () => {
         runHandshakeForTask(repoRoot, taskId);
         runShellSmokeForTask(repoRoot, taskId);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         writeCompilePassEvidence(repoRoot, taskId, preflightPath);
         appendTaskEvent(
             getOrchestratorRoot(repoRoot),
@@ -486,7 +498,9 @@ describe('cli/commands/gates', () => {
                 trigger_reason: 'review_skill'
             }
         );
-        writeCleanReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
+        writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED', undefined, {
+            caseResolutions: buildCurrentReviewCycleCaseResolutions(repoRoot, taskId)
+        });
         const reviewResult = runRequiredReviewsCheckCommand({
             repoRoot,
             taskId,

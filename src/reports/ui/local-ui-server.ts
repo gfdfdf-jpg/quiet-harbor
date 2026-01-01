@@ -5,6 +5,8 @@ import * as crypto from 'node:crypto';
 import { URL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { isCanonicalTaskId } from '../../core/task-ids';
+import { createUpdateAvailabilityService } from '../../lifecycle/update-availability/update-availability-service';
+import type { UpdateAvailabilityService } from '../../lifecycle/update-availability/update-availability-types';
 import {
     ORDINARY_DOC_PATHS_CONFIG_KEY,
     normalizeOrdinaryDocPathPattern
@@ -12,11 +14,11 @@ import {
 import { joinOrchestratorPath, toPosix } from '../../gates/shared/helpers';
 import {
     buildReportDataContract,
-    buildReportSnapshotFingerprint,
     buildReportTaskDetail,
     type ReportDataContract,
     type ReportTaskDetail
 } from '../report-data-contract';
+import { buildReportSnapshotCacheKey } from '../report-data/report-snapshot-fingerprint';
 import {
     buildUiActionsPayload,
     buildUiCleanupPayload,
@@ -41,7 +43,9 @@ import {
     type UiActionRunnerResult
 } from './ui-action-registry';
 import { appendUiActionAudit } from './actions/action-common';
+import { isValidActionRequestBoundary } from './actions/http/action-http-common';
 import { renderLocalUiHtml } from './ui-dashboard-html';
+import { readTaskFinalReport } from './task-final-report';
 import {
     DEFAULT_LOCAL_UI_LANGUAGE,
     normalizeLocalUiLanguage,
@@ -158,6 +162,7 @@ export interface StartLocalUiServerOptions {
     idleWarningSeconds?: number | null;
     language?: LocalUiLanguage | null;
     actionRunner?: UiActionRunner;
+    updateAvailabilityService?: UpdateAvailabilityService;
 }
 
 export interface LocalUiServer {
@@ -269,8 +274,8 @@ function buildReport(repoRoot: string): ReportDataContract {
 }
 
 function getCachedReport(repoRoot: string, cache: ReportSnapshotCache): ReportDataContract {
-    const fingerprint = buildReportSnapshotFingerprint(repoRoot);
-    if (cache.report && cache.fingerprint === fingerprint) {
+    const fingerprint = buildReportSnapshotCacheKey(repoRoot);
+    if (fingerprint !== null && cache.report && cache.fingerprint === fingerprint) {
         return cache.report;
     }
     const report = buildReport(repoRoot);
@@ -570,20 +575,41 @@ function expectedLocalUiOrigin(request: http.IncomingMessage): string | null {
     if (typeof localPort !== 'number' || !Number.isInteger(localPort) || localPort < 0 || localPort > 65535) {
         return null;
     }
-    return `http://${DEFAULT_UI_HOST}:${localPort}`;
+    return new URL(`http://${DEFAULT_UI_HOST}:${localPort}`).origin;
 }
 
 function assertUiPostBoundary(request: http.IncomingMessage, actionToken: string): void {
-    const contentType = headerValue(request.headers['content-type']).toLowerCase().split(';', 1)[0].trim();
-    const origin = headerValue(request.headers.origin);
-    const token = headerValue(request.headers['x-garda-action-token']);
+    if (!isValidActionRequestBoundary(request, { actionToken, trustedOriginHost: DEFAULT_UI_HOST })) {
+        throw new Error('Session request rejected by local UI boundary.');
+    }
+}
+
+function admitLocalUiRequest(request: http.IncomingMessage): URL {
     const expectedOrigin = expectedLocalUiOrigin(request);
-    if (contentType !== 'application/json' || token !== actionToken) {
-        throw new Error('Session request rejected by local UI boundary.');
+    const fetchSite = request.headers['sec-fetch-site'];
+    const hostHeaderCount = request.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === 'host').length;
+    if (expectedOrigin === null || hostHeaderCount !== 1
+        || (request.headers.host !== `${DEFAULT_UI_HOST}:${request.socket.localPort}`
+            && !(request.socket.localPort === 80 && request.headers.host === DEFAULT_UI_HOST))
+        || (request.headers.origin !== undefined && request.headers.origin !== expectedOrigin)
+        || (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none')
+        || !request.url?.startsWith('/')) {
+        throw new Error('Request rejected by local UI boundary.');
     }
-    if (expectedOrigin === null || origin !== expectedOrigin) {
-        throw new Error('Session request rejected by local UI boundary.');
+    const parsedUrl = new URL(request.url, expectedOrigin);
+    if (parsedUrl.origin !== expectedOrigin) {
+        throw new Error('Request rejected by local UI boundary.');
     }
+    return parsedUrl;
+}
+
+function localUiBoundaryErrorCode(request: http.IncomingMessage): string {
+    if (request.method !== 'POST') return 'local_ui_boundary_rejected';
+    const pathname = (request.url || '').split(/[?#]/u, 1)[0];
+    if (pathname.startsWith('/api/session/')) return 'session_boundary_rejected';
+    if (pathname === '/api/update-availability/check') return 'update_boundary_rejected';
+    if (pathname === '/api/ordinary-docs') return 'ordinary_docs_boundary_rejected';
+    return 'action_boundary_rejected';
 }
 
 function headerOriginMatches(value: string, expectedOrigin: string): boolean {
@@ -622,6 +648,7 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
     idleMinutes?: number | null;
     idleWarningSeconds?: number | null;
     language?: LocalUiLanguage | null;
+    updateAvailabilityService?: UpdateAvailabilityService;
 }): http.Server {
     const resolvedRepoRoot = path.resolve(repoRoot);
     const options: LocalUiServerRuntimeOptions = {
@@ -635,6 +662,8 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
         report: null
     };
     const language = normalizeLocalUiLanguage(runtimeOptions?.language || DEFAULT_LOCAL_UI_LANGUAGE);
+    const updates = runtimeOptions?.updateAvailabilityService || createUpdateAvailabilityService(resolvedRepoRoot);
+    let startupUpdateCheck: Promise<unknown> = Promise.resolve();
     let server: http.Server;
     const session = buildLocalUiSessionController({
         idleShutdownEnabled: runtimeOptions?.idleShutdownEnabled !== false,
@@ -644,13 +673,37 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
             void closeServer(server);
         }
     });
-    server = http.createServer((request, response) => {
-        if (!request.url) {
-            sendText(response, 405, 'Only GET is supported.');
+    const handleRequest = (request: http.IncomingMessage, response: http.ServerResponse): void => {
+        response.setHeader('x-content-type-options', 'nosniff');
+        response.setHeader('x-frame-options', 'DENY');
+        response.setHeader('content-security-policy', "frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
+        response.setHeader('cross-origin-resource-policy', 'same-origin');
+        response.setHeader('referrer-policy', 'same-origin');
+        let parsedUrl: URL;
+        try {
+            parsedUrl = admitLocalUiRequest(request);
+        } catch {
+            if (request.url?.startsWith('/api/')) {
+                sendApiError(response, 403, 'Request rejected by local UI boundary.', localUiBoundaryErrorCode(request));
+            } else {
+                sendText(response, 403, 'Request rejected by local UI boundary.');
+            }
             return;
         }
-        const parsedUrl = new URL(request.url, `http://${DEFAULT_UI_HOST}`);
         const pathname = parsedUrl.pathname;
+        if (request.method === 'POST' && pathname === '/api/update-availability/check') {
+            try {
+                assertUiPostBoundary(request, options.actionToken);
+                request.resume();
+            } catch {
+                sendApiError(response, 403, 'Update check rejected by local UI boundary.', 'update_boundary_rejected');
+                return;
+            }
+            void updates.check({ manual: true }).then(view => sendJson(response, 200, view)).catch(() => {
+                sendJson(response, 200, { status: 'unavailable', currentVersion: null, latestVersion: null, updateCommand: null });
+            });
+            return;
+        }
         if (request.method === 'POST' && pathname === '/api/session/activity') {
             try {
                 assertUiPostBoundary(request, options.actionToken);
@@ -719,6 +772,16 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
         }
         const taskActionMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/actions$/u);
         if (request.method === 'POST' && taskActionMatch) {
+            if (!options.actionsEnabled) {
+                sendApiError(response, 403, 'UI actions are disabled. Restart with --actions to enable allow-listed commands.', 'actions_disabled');
+                return;
+            }
+            try {
+                assertUiPostBoundary(request, options.actionToken);
+            } catch {
+                sendApiError(response, 403, 'UI action request failed origin, token, or content-type validation.', 'action_boundary_rejected');
+                return;
+            }
             const taskId = decodeTaskIdSegment(taskActionMatch[1]);
             if (taskId === null || !isCanonicalTaskId(taskId)) {
                 sendApiError(response, 400, 'Invalid task id.', 'invalid_task_id');
@@ -744,6 +807,13 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
         }
         if (pathname === '/') {
             sendHtml(response, renderLocalUiHtml(options.actionsEnabled, options.actionToken, language));
+            return;
+        }
+        if (pathname === '/api/update-availability') {
+            void startupUpdateCheck.then(() => updates.snapshotAsync ? updates.snapshotAsync() : updates.snapshot())
+                .then(view => sendJson(response, 200, view)).catch(() => {
+                sendJson(response, 200, { status: 'unavailable', currentVersion: null, latestVersion: null, updateCommand: null });
+            });
             return;
         }
         if (pathname === '/files') {
@@ -793,8 +863,17 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
             sendJson(response, 200, buildUiCleanupPayload(resolvedRepoRoot, options.actionsEnabled));
             return;
         }
-        const detailMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/detail$/u);
+        const detailMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/(detail|final-report)$/u);
         if (detailMatch) {
+            const isFinalReport = detailMatch[2] === 'final-report';
+            if (isFinalReport) {
+                try {
+                    assertUiFileBoundary(request, parsedUrl, options.actionToken);
+                } catch (error: unknown) {
+                    sendApiError(response, 403, error instanceof Error ? error.message : String(error), 'invalid_file_request');
+                    return;
+                }
+            }
             const taskId = decodeTaskIdSegment(detailMatch[1]);
             if (taskId === null || !isCanonicalTaskId(taskId)) {
                 sendApiError(response, 400, 'Invalid task id.', 'invalid_task_id');
@@ -809,7 +888,9 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
                 repoRoot: resolvedRepoRoot,
                 taskId
             });
-            sendJson(response, 200, detail);
+            sendJson(response, 200, isFinalReport
+                ? readTaskFinalReport({ repoRoot: resolvedRepoRoot, taskId, reference: detail.progress?.final_report })
+                : detail);
             return;
         }
         if (pathname.startsWith('/api/')) {
@@ -817,8 +898,23 @@ export function createLocalUiServer(repoRoot: string, runtimeOptions?: Partial<L
             return;
         }
         sendText(response, 404, 'Not found.');
+    };
+    server = http.createServer((request, response) => {
+        // A failing request (for example unreadable runtime state) must not terminate the whole UI process.
+        try {
+            handleRequest(request, response);
+        } catch {
+            if (response.headersSent) {
+                response.destroy();
+            } else if (request.url?.startsWith('/api/')) {
+                sendApiError(response, 500, 'Local UI could not read workspace state. Run garda status or garda repair inspect.', 'internal_error');
+            } else {
+                sendText(response, 500, 'Local UI could not read workspace state. Run garda status or garda repair inspect.');
+            }
+        }
     });
     server.once('close', () => session.dispose());
+    server.once('listening', () => { startupUpdateCheck = updates.check().catch(() => undefined); });
     return server;
 }
 
@@ -938,7 +1034,8 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
                 idleShutdownEnabled: options.idleShutdownEnabled !== false,
                 idleMinutes: options.idleMinutes ?? DEFAULT_UI_IDLE_MINUTES,
                 idleWarningSeconds: options.idleWarningSeconds ?? DEFAULT_UI_IDLE_WARNING_SECONDS,
-                language: normalizeLocalUiLanguage(options.language || DEFAULT_LOCAL_UI_LANGUAGE)
+                language: normalizeLocalUiLanguage(options.language || DEFAULT_LOCAL_UI_LANGUAGE),
+                updateAvailabilityService: options.updateAvailabilityService
             });
             try {
                 const actualPort = await listenOnPort(server, host, port);
@@ -978,6 +1075,7 @@ export function formatLocalUiServerOutput(server: LocalUiServer): string {
         `Host: ${server.host}`,
         `Port: ${server.port}`,
         `Mode: ${server.actionsEnabled ? 'controlled-actions' : 'read-only'}`,
+        ...(server.actionsEnabled ? [] : ['Actions: off. To change settings or run actions from the browser, restart with: garda ui --actions']),
         `Language: ${server.language}`,
         `IdleShutdown: ${server.idleShutdownEnabled ? `enabled; idle=${server.idleMinutes}m; warning=${server.idleWarningSeconds}s` : 'disabled'}`,
         'Stop: Ctrl+C'

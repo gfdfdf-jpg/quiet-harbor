@@ -240,9 +240,11 @@ test('repo governance files use the current owner handle and root-relative paths
 
     assert.ok(!gitleaks.includes("'''tests/.*'''"));
     assert.ok(!gitleaks.includes("'''dist/.*'''"));
-    assert.match(gitleaks, /'''runtime\/\.\*'''/);
-    assert.match(gitleaks, /'''garda-agent-orchestrator\/runtime\/\.\*'''/);
-    assert.ok(gitleaks.includes("'''tests/node/core/redaction\\.test\\.ts'''"));
+    assert.match(gitleaks, /\[extend\]\s+useDefault = true/u);
+    assert.ok(!gitleaks.includes("'''runtime/.*'''"));
+    assert.ok(gitleaks.includes("'''^garda-agent-orchestrator/runtime/'''"));
+    assert.ok(gitleaks.includes("'''^tests/node/core/redaction\\.test\\.ts$'''"));
+    assert.ok(!gitleaks.includes('regexTarget = "line"'));
 });
 
 test('review artifact templates point new cycles to generated findings-only JSON', () => {
@@ -274,11 +276,11 @@ test('source-checkout generated router files stay synced with builder output whe
     const repoRoot = getRepoRoot();
     const normalize = (content: string) => content.replace(/\r\n/g, '\n').trim();
     const generatedFiles = [
-        ['.agents/workflows/start-task.md', buildSharedStartTaskWorkflowContent('AGENTS.md')],
-        ['.github/agents/orchestrator.md', buildProviderOrchestratorAgentContent('GitHub Copilot', 'AGENTS.md', '.github/agents/orchestrator.md')],
-        ['.windsurf/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Windsurf', 'AGENTS.md', '.windsurf/agents/orchestrator.md')],
-        ['.junie/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Junie', 'AGENTS.md', '.junie/agents/orchestrator.md')],
-        ['.antigravity/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md')]
+        ['.agents/workflows/start-task.md', buildSharedStartTaskWorkflowContent('AGENTS.md', 'source')],
+        ['.github/agents/orchestrator.md', buildProviderOrchestratorAgentContent('GitHub Copilot', 'AGENTS.md', '.github/agents/orchestrator.md', 'source')],
+        ['.windsurf/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Windsurf', 'AGENTS.md', '.windsurf/agents/orchestrator.md', 'source')],
+        ['.junie/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Junie', 'AGENTS.md', '.junie/agents/orchestrator.md', 'source')],
+        ['.antigravity/agents/orchestrator.md', buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md', 'source')]
     ] as const;
     for (const [relativePath, expectedContent] of generatedFiles) {
         assertRepoFileIgnoredAndNotTracked(relativePath);
@@ -545,6 +547,36 @@ test('reviewer session contract stays synced across rule-pack guidance files', (
     }
 });
 
+const GENERATED_HANDOFF_AUTHORITY_SNIPPETS = [
+    '## Generated Findings-Only Handoff',
+    'sole instruction and output-format authority',
+    'Never modify source files, control artifacts, or task state',
+    'never launch another agent',
+    'only permitted write is the exact `ReviewOutputPath`',
+    'exactly one findings-only JSON object',
+    'every coverage-ledger obligation',
+    'do not add verdict, pass/fail, status, downstream disposition, or remediation fields'
+] as const;
+
+function assertGeneratedHandoffAuthority(content: string, label: string): void {
+    for (const snippet of GENERATED_HANDOFF_AUTHORITY_SNIPPETS) {
+        const sentenceCaseSnippet = snippet.replace(/^do\b/u, 'Do');
+        assert.ok(content.includes(snippet) || content.includes(sentenceCaseSnippet),
+            `${label} must include findings-only handoff snippet: ${snippet}`);
+    }
+    if (/## Verdict|REVIEW (?:PASSED|FAILED)|Produce final [^\n]*verdict/u.test(content)) {
+        assert.ok(
+            content.includes('historical audit-only guidance and never applies to generated or other new review cycles'),
+            `${label} must isolate retained verdict recipes from new review cycles`
+        );
+    }
+    assert.ok(
+        content.indexOf('## Generated Findings-Only Handoff') < content.indexOf('## Core Workflow')
+            || !content.includes('## Core Workflow'),
+        `${label} must establish the generated contract before workflow guidance`
+    );
+}
+
 test('reviewer skill templates make generated findings-only handoff authoritative', () => {
     const reviewerSkillPaths = [
         'template/skills/code-review/SKILL.md',
@@ -564,28 +596,44 @@ test('reviewer skill templates make generated findings-only handoff authoritativ
         'template/skill-packs/frontend-web/skills/frontend-accessibility/SKILL.md'
     ] as const;
 
-    const requiredSnippets = [
-        '## Generated Findings-Only Handoff',
-        'sole instruction and output-format authority',
-        'Never modify source files, control artifacts, or task state',
-        'never launch another agent',
-        'only permitted write is the exact `ReviewOutputPath`',
-        'exactly one findings-only JSON object',
-        'every coverage-ledger obligation',
-        'do not add verdict, pass/fail, status, downstream disposition, or remediation fields',
-        'historical audit-only guidance and never applies to generated or other new review cycles'
-    ] as const;
-
     for (const relativePath of reviewerSkillPaths) {
         assertRepoFileTrackedAndNotIgnored(relativePath);
-        const content = readRepoFile(relativePath);
-        for (const snippet of requiredSnippets) {
-            assert.ok(content.includes(snippet), `${relativePath} must include findings-only handoff snippet: ${snippet}`);
-        }
-        assert.ok(
-            content.indexOf('## Generated Findings-Only Handoff') < content.indexOf('## Core Workflow')
-                || !content.includes('## Core Workflow'),
-            `${relativePath} must establish the generated contract before workflow guidance`
-        );
+        assertGeneratedHandoffAuthority(readRepoFile(relativePath), relativePath);
     }
+});
+
+test('generated handoff governance accepts sentence case without obsolete recipes and rejects missing authority', () => {
+    const content = readRepoFile('template/skills/code-review/SKILL.md');
+    assert.doesNotMatch(content, /historical audit-only guidance and never applies to generated or other new review cycles/iu);
+    assertGeneratedHandoffAuthority(content, 'current code-review');
+    const lowerCaseDirective = content.replace('Do not add verdict,', 'do not add verdict,');
+    assert.notEqual(lowerCaseDirective, content);
+    assertGeneratedHandoffAuthority(lowerCaseDirective, 'lower-case directive');
+    const wrongOutputPathCase = content.replace('`ReviewOutputPath`', '`reviewoutputpath`');
+    assert.notEqual(wrongOutputPathCase, content);
+    assert.throws(() => assertGeneratedHandoffAuthority(wrongOutputPathCase, 'wrong output-path field case'),
+        /must include findings-only handoff snippet/u);
+    for (const snippet of GENERATED_HANDOFF_AUTHORITY_SNIPPETS) {
+        const position = content.toLowerCase().indexOf(snippet.toLowerCase());
+        assert.notEqual(position, -1);
+        const missingAuthority = content.slice(0, position) + content.slice(position + snippet.length);
+        assert.throws(() => assertGeneratedHandoffAuthority(missingAuthority, 'missing obligation'),
+            /must include findings-only handoff snippet/u);
+    }
+});
+
+test('findings-only governance rejects missing authority, field bans and legacy isolation', () => {
+    const canonical = readRepoFile('template/skills/code-review/SKILL.md');
+    assert.throws(
+        () => assertGeneratedHandoffAuthority(canonical.replace('sole instruction and output-format authority', ''), 'authority-negative'),
+        /sole instruction and output-format authority/u
+    );
+    assert.throws(
+        () => assertGeneratedHandoffAuthority(canonical.replace(/do not add verdict, pass\/fail, status, downstream disposition, or remediation fields/iu, ''), 'field-ban-negative'),
+        /do not add verdict/iu
+    );
+    assert.throws(
+        () => assertGeneratedHandoffAuthority(`${canonical}\n## Verdict\nREVIEW PASSED\n`, 'legacy-negative'),
+        /isolate retained verdict recipes/u
+    );
 });

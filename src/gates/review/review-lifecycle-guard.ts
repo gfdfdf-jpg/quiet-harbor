@@ -1,7 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
+import {
+    taskTimelineAwareFileExists,
+    withTaskTimelineFileReadSnapshot
+} from '../../gate-runtime/timeline/task-timeline-read-snapshot';
 
 import { joinOrchestratorPath, normalizePath } from '../shared/helpers';
+import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../task-mode/no-op';
+import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../full-suite/full-suite-validation-results';
 
 export type ReviewLifecycleActionType = 'review_phase' | 'review_gate';
 
@@ -43,13 +50,15 @@ const REVIEW_RESET_EVENTS = new Set([
 
 function collectTimelineEntries(timelinePath: string, errors: string[]): ReviewLifecycleTimelineEntry[] {
     const entries: ReviewLifecycleTimelineEntry[] = [];
-    const lines = fs.readFileSync(timelinePath, 'utf8')
-        .split('\n')
-        .filter((line) => line.trim().length > 0);
     let sequence = 0;
-    for (const line of lines) {
+    for (const timelineEntry of readTaskTimelineJsonlEntries(timelinePath)) {
+        const parsed = timelineEntry.record;
+        if (!parsed) {
+            errors.push(`Task timeline '${normalizePath(timelinePath)}' contains invalid JSON.`);
+            sequence += 1;
+            continue;
+        }
         try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
             const eventType = String(parsed.event_type || '').trim().toUpperCase();
             if (eventType) {
                 entries.push({
@@ -165,24 +174,55 @@ export function getReviewLifecycleGuard(
     actionType: ReviewLifecycleActionType
 ): ReviewLifecycleGuardResult {
     const timelinePath = resolveTimelinePath(repoRoot, taskId);
-    if (!fs.existsSync(timelinePath) || !fs.statSync(timelinePath).isFile()) {
-        return {
-            status: 'ALLOW',
-            timeline_path: normalizePath(timelinePath),
-            blocking_event: null,
-            violations: []
-        };
-    }
+    return withTaskTimelineFileReadSnapshot(timelinePath, () => {
+        if (!taskTimelineAwareFileExists(timelinePath)) {
+            return {
+                status: 'ALLOW',
+                timeline_path: normalizePath(timelinePath),
+                blocking_event: null,
+                violations: []
+            };
+        }
 
-    const timelineErrors: string[] = [];
-    const timelineEntries = collectTimelineEntries(timelinePath, timelineErrors);
-    return getReviewLifecycleGuardFromEntries(
-        timelinePath,
-        timelineEntries,
-        timelineErrors.length > 0,
-        actionLabel,
-        actionType
-    );
+        const timelineErrors: string[] = [];
+        const timelineEntries = collectTimelineEntries(timelinePath, timelineErrors);
+        const result = getReviewLifecycleGuardFromEntries(
+            timelinePath,
+            timelineEntries,
+            timelineErrors.length > 0,
+            actionLabel,
+            actionType
+        );
+        if (result.status !== 'BLOCK' || actionType !== 'review_gate' || timelineErrors.length > 0) {
+            return result;
+        }
+        const latestBlockingEntry = getLatestBlockingEntry(timelineEntries);
+        const latestNoOpEntry = [...timelineEntries].reverse().find((entry) => entry.event_type === 'NO_OP_RECORDED');
+        if (!latestBlockingEntry || !latestNoOpEntry || latestNoOpEntry.sequence <= latestBlockingEntry.sequence) {
+            return result;
+        }
+        const preflightPath = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews', `${taskId}-preflight.json`));
+        try {
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            if (!isFullSuiteNotRequiredForZeroDiffNoReviewableScope(preflight)
+                || !Array.isArray(preflight.changed_files)
+                || preflight.changed_files.length !== 0) {
+                return result;
+            }
+            const evidence = getNoOpEvidence(repoRoot, taskId, '', preflightPath);
+            if (!getCurrentNoOpEventSha256(repoRoot, taskId, evidence)) {
+                return result;
+            }
+            return {
+                status: 'ALLOW',
+                timeline_path: normalizePath(timelinePath),
+                blocking_event: null,
+                violations: []
+            };
+        } catch {
+            return result;
+        }
+    });
 }
 
 export function assertReviewLifecycleGuardFromEntries(

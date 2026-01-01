@@ -1,3 +1,4 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
 import {
     isTaskQueueBlockedStatus,
     isTaskQueueDecomposedStatus,
@@ -61,6 +62,7 @@ interface NumericTaskIdRangeEndpoint {
 }
 
 export interface StrictDecompositionSplitRoutingState {
+    expectedChildProfile: string;
     ready: boolean;
     linkedChildTaskIds: string[];
     missingLinkedChildTaskIds: string[];
@@ -88,7 +90,7 @@ export interface SplitRequiredDecompositionState {
 
 const TASK_QUEUE_LEGACY_SPLIT_NOTE_PATTERN = /\b(?:paused\s+for\s+split|split\s+into|continue\s+via\s+child\s+tasks)\b/i;
 const TASK_QUEUE_CHILD_LINK_MARKER_PATTERN =
-    /\b(?:split\s+into|continue\s+via|execute|created?|linked)\b[^.;\n|]*\b(?:child(?:ren)?|leaf)\s+tasks?\b|\b(?:child(?:ren)?|leaf)\s+tasks?\s*:|\breview\s+follow-up\s+tasks?\s+materialized\s*:|\bchild\s+range\b/igu;
+    /\b(?:split\s+into|continue\s+via|execute|created?|linked)\b[^.;\n|]*\b(?:child(?:ren)?|leaf)\s+tasks?\b|\b(?:child(?:ren)?|leaf)\s+tasks?\s*:|\bchildren\s*:|\breview\s+follow-up\s+tasks?\s+materialized\s*:|\bchild\s+range\b/igu;
 const TASK_QUEUE_REVIEW_FOLLOW_UP_LINK_MARKER_PATTERN = /\breview\s+follow-up\s+tasks?\s+materialized\s*:/iu;
 const TASK_QUEUE_TASK_ID_PATTERN = TASK_ID_ALLOWED_PATTERN;
 const TASK_QUEUE_TASK_ID_REFERENCE_PATTERN = /(^|[^A-Za-z0-9-])([Tt]-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)(?=$|[^A-Za-z0-9-])/gu;
@@ -194,7 +196,7 @@ function appendTaskMentionIfMissing(taskMentions: ChildTaskIdMention[], taskId: 
 }
 
 function isExplicitChildListMentionPosition(text: string, index: number): boolean {
-    const introPattern = /\b(?:(?:child(?:ren)?|leaf)\s+tasks?|child\s+range|review\s+follow-up\s+tasks?\s+materialized)\b\s*:*/igu;
+    const introPattern = /\b(?:(?:child(?:ren)?|leaf)\s+tasks?|children|child\s+range|review\s+follow-up\s+tasks?\s+materialized)\b\s*:*/igu;
     let introMatch: RegExpExecArray | null;
     let introEnd: number | null = null;
     while ((introMatch = introPattern.exec(text)) !== null) {
@@ -206,10 +208,20 @@ function isExplicitChildListMentionPosition(text: string, index: number): boolea
     if (introEnd == null) {
         return false;
     }
-    const listPrefix = text.slice(introEnd, index)
-        .replace(/`[A-Za-z0-9._-]+`/gu, ' ')
-        .replace(TASK_QUEUE_TASK_ID_REFERENCE_PATTERN, '$1 ');
-    return /^[\s,:()[\]\-–—]*(?:(?:and|or|through|to)[\s,:()[\]\-–—]*)*$/iu.test(listPrefix);
+    const listPrefix = text.slice(introEnd, index);
+    const firstTaskId = new RegExp(
+        TASK_QUEUE_TASK_ID_REFERENCE_PATTERN.source,
+        TASK_QUEUE_TASK_ID_REFERENCE_PATTERN.flags
+    ).exec(listPrefix);
+    const firstTaskIdIndex = firstTaskId
+        ? firstTaskId.index + firstTaskId[1].length
+        : listPrefix.length;
+    if (!/^[\s,:()[\]`*_\-–—]*$/u.test(listPrefix.slice(0, firstTaskIdIndex))) {
+        return false;
+    }
+    return /^[\s,:()[\]`*_\-–—]*(?:(?:and|or|through|to)[\s,:()[\]`*_\-–—]*)*$/iu.test(
+        listPrefix.replace(TASK_QUEUE_TASK_ID_REFERENCE_PATTERN, '$1 ')
+    );
 }
 
 function parseNumericTaskIdRangeEndpoint(taskId: string): NumericTaskIdRangeEndpoint | null {
@@ -295,6 +307,9 @@ function extractChildTaskMentions(notes: string | null, knownTaskIds: Iterable<s
     let rangeMatch: RegExpExecArray | null;
     while ((rangeMatch = rangePattern.exec(text)) !== null) {
         const leadingBoundary = rangeMatch[1] || '';
+        if (!isExplicitChildListMentionPosition(text, rangeMatch.index + leadingBoundary.length)) {
+            continue;
+        }
         const startEndpoint = parseNumericTaskIdRangeEndpoint(rangeMatch[2] || '');
         const endEndpoint = parseNumericTaskIdRangeEndpoint(rangeMatch[3] || '');
         if (!startEndpoint || !endEndpoint || startEndpoint.prefix !== endEndpoint.prefix) {
@@ -337,7 +352,9 @@ function extractChildTaskMentions(notes: string | null, knownTaskIds: Iterable<s
     while ((conventionalTaskIdMatch = conventionalTaskIdPattern.exec(text)) !== null) {
         const taskId = conventionalTaskIdMatch[2];
         const mentionIndex = conventionalTaskIdMatch.index + conventionalTaskIdMatch[1].length;
-        appendTaskMentionIfMissing(taskMentions, taskId, mentionIndex);
+        if (isExplicitChildListMentionPosition(text, mentionIndex)) {
+            appendTaskMentionIfMissing(taskMentions, taskId, mentionIndex);
+        }
     }
 
     const referencedTaskIdPattern = new RegExp(
@@ -362,8 +379,7 @@ function extractChildTaskMentions(notes: string | null, knownTaskIds: Iterable<s
         const taskIdMatch = taskIdPattern.exec(text);
         if (taskIdMatch) {
             const mentionIndex = taskIdMatch.index + taskIdMatch[1].length;
-            const isConventionalTaskId = /^[Tt]-\d+$/u.test(taskId);
-            if (!isConventionalTaskId && !isExplicitChildListMentionPosition(text, mentionIndex)) {
+            if (!isExplicitChildListMentionPosition(text, mentionIndex)) {
                 continue;
             }
             appendTaskMentionIfMissing(taskMentions, taskId, taskIdMatch.index + taskIdMatch[1].length);
@@ -437,6 +453,12 @@ export function extractExplicitLinkedChildTaskIds(
         .map((mention) => mention.taskId);
 }
 
+export function hasExplicitLinkedChildTasks(taskEntries: Map<string, TaskQueueEntry>, parentTaskId: string): boolean {
+    return extractExplicitLinkedChildTaskIds(
+        taskEntries.get(parentTaskId)?.notes || null, taskEntries.keys(), parentTaskId
+    ).length > 0;
+}
+
 export function resolveNextUnfinishedChildRoute(
     taskEntries: Map<string, TaskQueueEntry>,
     parentTaskId: string,
@@ -453,7 +475,7 @@ export function resolveNextUnfinishedChildRoute(
     visited.add(parentTaskId);
     const parentEntry = taskEntries.get(parentTaskId);
     const childTaskIds = childTaskIdExtractor(parentEntry?.notes || null, taskEntries.keys(), parentTaskId)
-        .filter((childTaskId) => childTaskId !== parentTaskId);
+        .filter((childTaskId) => (countNextStepWork('visit:next-step-task-queue:event:476'), childTaskId !== parentTaskId));
     if (!hasValidDecompositionChildSetForProvenance(parentEntry?.notes || null, childTaskIds)) {
         return null;
     }
@@ -548,7 +570,7 @@ export function resolveDecomposedParentCompletionState(
     visited.add(parentTaskId);
     const parentEntry = taskEntries.get(parentTaskId);
     const childTaskIds = childTaskIdExtractor(parentEntry?.notes || null, taskEntries.keys(), parentTaskId)
-        .filter((childTaskId) => childTaskId !== parentTaskId);
+        .filter((childTaskId) => (countNextStepWork('visit:next-step-task-queue:event:571'), childTaskId !== parentTaskId));
 
     if (childTaskIds.length === 0
         || !hasValidDecompositionChildSetForProvenance(parentEntry?.notes || null, childTaskIds)) {
@@ -570,7 +592,7 @@ export function resolveDecomposedParentCompletionState(
             continue;
         }
         const childLinkedTaskIds = childTaskIdExtractor(childEntry.notes || null, taskEntries.keys(), childTaskId)
-            .filter((nestedChildTaskId) => nestedChildTaskId !== childTaskId);
+            .filter((nestedChildTaskId) => (countNextStepWork('visit:next-step-task-queue:event:593'), nestedChildTaskId !== childTaskId));
         if (childLinkedTaskIds.length > 0 && (
             isTaskQueueDoneStatus(childEntry.status)
             || isTaskQueueDecomposedStatus(childEntry.status)
@@ -673,7 +695,7 @@ function normalizeChildScopePart(value: string | null): string {
     return String(value || '').trim().toLowerCase().replace(/\s+/gu, ' ');
 }
 
-function childSetQuality(taskEntries: Map<string, TaskQueueEntry>, childTaskIds: string[]): Omit<
+export function childSetQuality(taskEntries: Map<string, TaskQueueEntry>, childTaskIds: string[]): Omit<
     SplitRequiredDecompositionState,
     'ready' | 'linkedChildTaskIds' | 'missingChildTaskIds' | 'childRoute'
 > {
@@ -725,7 +747,7 @@ export function resolveSplitRequiredDecompositionState(
         taskEntries.keys(),
         parentTaskId
     )
-        .filter((childTaskId) => childTaskId !== parentTaskId);
+        .filter((childTaskId) => (countNextStepWork('visit:next-step-task-queue:event:744'), childTaskId !== parentTaskId));
     const missingChildTaskIds = linkedChildTaskIds.filter((childTaskId) => !taskEntries.has(childTaskId));
     const quality = childSetQuality(taskEntries, linkedChildTaskIds);
     const ready = linkedChildTaskIds.length >= 2
@@ -758,7 +780,8 @@ function isParentDerivedChildTaskId(parentTaskId: string, childTaskId: string): 
 export function resolveStrictDecompositionSplitRoutingState(
     taskEntries: Map<string, TaskQueueEntry>,
     parentTaskId: string,
-    proposedChildTaskIds: string[]
+    proposedChildTaskIds: string[],
+    expectedChildProfile = 'strict'
 ): StrictDecompositionSplitRoutingState {
     const parentEntry = taskEntries.get(parentTaskId);
     const linkedChildTaskIds = extractExplicitLinkedChildTaskIds(
@@ -766,7 +789,7 @@ export function resolveStrictDecompositionSplitRoutingState(
         taskEntries.keys(),
         parentTaskId
     )
-        .filter((childTaskId) => childTaskId !== parentTaskId);
+        .filter((childTaskId) => (countNextStepWork('visit:next-step-task-queue:event:786'), childTaskId !== parentTaskId));
     const linkedChildTaskIdSet = new Set(linkedChildTaskIds);
     const proposedChildTaskIdSet = new Set(proposedChildTaskIds);
     const nonParentDerivedChildTaskIds = [...new Set([...proposedChildTaskIds, ...linkedChildTaskIds])]
@@ -780,7 +803,7 @@ export function resolveStrictDecompositionSplitRoutingState(
     const nonStrictChildTaskIds = proposedChildTaskIds
         .filter((childTaskId) => {
             const childEntry = taskEntries.get(childTaskId);
-            return childEntry && String(childEntry.profile || '').trim().toLowerCase() !== 'strict';
+            return childEntry && String(childEntry.profile || '').trim().toLowerCase() !== expectedChildProfile;
         });
     // Strict routing shares the complete child-quality contract with generic split-required routing.
     const quality = childSetQuality(taskEntries, proposedChildTaskIds);
@@ -800,6 +823,7 @@ export function resolveStrictDecompositionSplitRoutingState(
         ready,
         linkedChildTaskIds,
         missingLinkedChildTaskIds,
+        expectedChildProfile,
         missingChildTaskIds,
         nonParentDerivedChildTaskIds,
         unexpectedLinkedChildTaskIds,
@@ -829,7 +853,7 @@ export function formatStrictDecompositionSplitRoutingViolations(state: StrictDec
         violations.push(`linked child tasks not declared in the decision artifact: ${state.unexpectedLinkedChildTaskIds.join(', ')}`);
     }
     if (state.nonStrictChildTaskIds.length > 0) {
-        violations.push(`child tasks without strict profile: ${state.nonStrictChildTaskIds.join(', ')}`);
+        violations.push(`child tasks without ${state.expectedChildProfile} profile: ${state.nonStrictChildTaskIds.join(', ')}`);
     }
     if (state.terminalChildTaskIds.length > 0) {
         violations.push(`terminal child tasks cannot establish a new split: ${state.terminalChildTaskIds.join(', ')}`);

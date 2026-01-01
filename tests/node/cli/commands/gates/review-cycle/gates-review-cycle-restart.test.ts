@@ -1,5 +1,7 @@
 import {
     EXIT_GATE_FAILURE,
+    TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH,
+    writeCurrentReviewCycleValidationSource,
     appendTaskEvent,
     assert,
     buildDefaultRemediationImpactAnalysis,
@@ -22,6 +24,8 @@ import {
     path,
     readTaskTimelineEvents,
     runBuildReviewContextCommand,
+    prepareCurrentReviewCycleValidation,
+    buildCurrentReviewCycleCaseResolutions,
     runCompileGateCommand,
     runCompletionGate,
     runEnterTaskMode,
@@ -49,6 +53,8 @@ import {
     writeWorkflowConfig
 } from './gates-review-cycle-fixtures';
 import { writeBudgetOutputFilters } from '../../gate-test-helpers';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
+import { OPERATOR_CONFIRMATION_MAX_AGE_MS } from '../../../../../../src/core/operator-confirmation';
 import {
     handleCompleteReviewerLaunch,
     handlePrepareReviewerLaunch,
@@ -57,26 +63,12 @@ import {
     handleRecordReviewRouting
 } from '../../../../../../src/cli/commands/gate-review-handlers';
 import { buildEventIntegrityHash } from '../../../../../../src/gate-runtime/task-events-helpers';
-import {
-    runFullSuiteValidationCommand,
-    runQualityChecklistCommand
-} from '../../../../../../src/cli/commands/gates';
+import { runFullSuiteValidationCommand } from '../../../../../../src/cli/commands/gates';
 import { buildTaskProfilePolicySnapshot } from '../../../../../../src/policy/task-profile-policy-snapshot';
 import { resolveNextStep } from '../../../../gates/next-step/next-step-test-support';
 
 describe('cli/commands/gates – review-cycle restart suite', () => {
     const OPTIONAL_SKILL_HEADLINES_PATH = 'garda-agent-orchestrator/live/config/skills-headlines.json';
-    const TRUST_BOUNDARY_QUALITY_RULE_IDS = [
-        'code_simplification',
-        'project_style_fit',
-        'unnecessary_abstraction',
-        'size_growth',
-        'hardcoded_values_contracts',
-        'duplicated_logic_contracts',
-        'test_verification_scope',
-        'trust_boundary_adversarial_analysis'
-    ];
-
     function seedRemediationRepoBase(repoRoot: string): void {
         seedRemediationRepoBaseWithoutProfiles(repoRoot);
         fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
@@ -85,50 +77,6 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             'it("rejects stale review recovery evidence", () => { assert.equal(true, true); });\n',
             'utf8'
         );
-    }
-
-    function runPassingTrustBoundaryQualityChecklist(options: {
-        repoRoot: string;
-        taskId: string;
-        preflightPath: string;
-        evidenceFiles: string[];
-    }): void {
-        const result = runQualityChecklistCommand({
-            repoRoot: options.repoRoot,
-            taskId: options.taskId,
-            preflightPath: options.preflightPath,
-            answersJson: JSON.stringify(TRUST_BOUNDARY_QUALITY_RULE_IDS.map((ruleId) => ({
-                rule_id: ruleId,
-                status: 'PASS',
-                answer: `Reviewed ${ruleId} for the focused restart-recovery fixture; no action is required.`,
-                evidence_files: options.evidenceFiles,
-                actions_taken: [],
-                actions_required: [],
-                ...(ruleId === 'trust_boundary_adversarial_analysis'
-                    ? {
-                        trust_boundary_matrix: [{
-                            boundary_id: 'review-recovery-evidence',
-                            boundary: 'Review recovery evidence',
-                            authority_source: 'Gate-owned task timeline and authenticated preflight',
-                            mutable_inputs: ['Reviewer output', 'Remediation impact analysis'],
-                            integrity_evidence: ['Preflight hash', 'Quality-checklist timeline binding'],
-                            canonical_reconstruction: 'Recompute current preflight and checklist hashes from repository state.',
-                            toctou_replay: 'Reject stale or replayed evidence before review-context preparation.',
-                            negative_paths: [{
-                                kind: 'stale',
-                                scenario: 'rejects stale review recovery evidence',
-                                expected_behavior: 'Reject stale review recovery evidence before preparing review contexts.',
-                                evidence_files: [
-                                    'tests/trust-boundary-recovery.test.ts#rejects stale review recovery evidence'
-                                ]
-                            }]
-                        }]
-                    }
-                    : {})
-            }))),
-            emitMetrics: false
-        });
-        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
     }
 
     function copyWorkflowConfig(repoRoot: string, sourcePath: string, targetRelativePath: string): void {
@@ -408,9 +356,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             }
         );
 
-        writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED', undefined, {
-            allowLegacyManualReviewContext: true
-        });
+        writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
 
         const firstReviewResult = runRequiredReviewsCheckCommand({
             repoRoot,
@@ -480,6 +426,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             preflightPath,
             commandsPath,
             outputFiltersPath,
+            // Decision 3: reopening a passed review with workspace drift needs separate user consent.
+            reviewRestartApproved: 'yes',
+            reviewRestartApprovedAtUtc: new Date().toISOString(),
             operatorConfirmed: 'yes',
             operatorConfirmedAtUtc: new Date().toISOString(),
             emitMetrics: false
@@ -1221,7 +1170,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as {
             compile_gate: { command: string };
         };
-        workflowConfig.compile_gate.command = `node -e "${compileScript}"`;
+        const compileFixture = 'garda-agent-orchestrator/runtime/compile-publish-manifest.cjs';
+        fs.writeFileSync(path.join(repoRoot, compileFixture), compileScript + ';\n', 'utf8');
+        workflowConfig.compile_gate.command = `node ${compileFixture}`;
         fs.writeFileSync(workflowConfigPath, `${JSON.stringify(workflowConfig, null, 2)}\n`, 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'scripts'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, ...taskFile.split('/')), 'export const value = 1;\n', 'utf8');
@@ -1307,7 +1258,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
 
     it('rejects protected coherent-cycle restart with stale operator confirmation', async () => {
         const fixture = prepareProtectedCoherentRestartFixture('T-903a-restart-coherent-cycle-stale-approval');
-        const staleConfirmation = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+        const staleConfirmation = new Date(Date.now() - OPERATOR_CONFIRMATION_MAX_AGE_MS - 60_000).toISOString();
 
         const restartResult = await runRestartCoherentCycleCommand({
             repoRoot: fixture.repoRoot,
@@ -1413,6 +1364,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             preflightPath,
             commandsPath,
             outputFiltersPath,
+            // Decision 3: reopening a passed review with workspace drift needs separate user consent.
+            reviewRestartApproved: 'yes',
+            reviewRestartApprovedAtUtc: new Date().toISOString(),
             operatorConfirmed: 'yes',
             operatorConfirmedAtUtc: new Date().toISOString(),
             emitMetrics: false
@@ -1446,6 +1400,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             preflightPath: fixture.preflightPath,
             commandsPath: fixture.commandsPath,
             outputFiltersPath: fixture.outputFiltersPath,
+            // Decision 3: reopening a passed review with workspace drift needs separate user consent.
+            reviewRestartApproved: 'yes',
+            reviewRestartApprovedAtUtc: new Date().toISOString(),
             operatorConfirmed: 'yes',
             operatorConfirmedAtUtc: new Date().toISOString(),
             emitMetrics: false
@@ -1481,6 +1438,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             preflightPath: fixture.preflightPath,
             commandsPath: fixture.commandsPath,
             outputFiltersPath: fixture.outputFiltersPath,
+            // Decision 3: reopening a passed review with workspace drift needs separate user consent.
+            reviewRestartApproved: 'yes',
+            reviewRestartApprovedAtUtc: new Date().toISOString(),
             operatorConfirmed: 'yes',
             operatorConfirmedAtUtc: new Date().toISOString(),
             emitMetrics: false
@@ -1511,6 +1471,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             preflightPath: fixture.preflightPath,
             commandsPath: fixture.commandsPath,
             outputFiltersPath: fixture.outputFiltersPath,
+            // Decision 3: reopening a passed review with workspace drift needs separate user consent.
+            reviewRestartApproved: 'yes',
+            reviewRestartApprovedAtUtc: new Date().toISOString(),
             operatorConfirmed: 'yes',
             operatorConfirmedAtUtc: new Date().toISOString(),
             emitMetrics: false
@@ -2029,6 +1992,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, 'tests', 'app.test.ts'), 'it("works", () => {});\n', 'utf8');
         const { commandsPath, outputFiltersPath } = writeSimpleCompileCommandsFile(repoRoot, 'restart-review-cycle-code-only');
+        writeCurrentReviewCycleValidationSource(repoRoot);
 
         runEnterTaskMode({
             repoRoot,
@@ -2038,7 +2002,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
                 'commands-restart-review-cycle-code-only.md',
                 'garda-agent-orchestrator/live/config/review-capabilities.json',
                 'src/app.ts',
-                'tests/app.test.ts'
+                'tests/app.test.ts',
+                TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH
             ]
         });
         loadTaskEntryRulePack(repoRoot, taskId);
@@ -2048,16 +2013,11 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             repoRoot,
             taskId,
             'Restart only the review cycle after a failed code review',
-            ['src/app.ts', 'tests/app.test.ts']
+            ['src/app.ts', 'tests/app.test.ts', TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH]
         );
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
-        runPassingTrustBoundaryQualityChecklist({
-            repoRoot,
-            taskId,
-            preflightPath,
-            evidenceFiles: ['src/app.ts', 'tests/app.test.ts']
-        });
 
         const compileResult = await runCompileGateCommand({
             repoRoot,
@@ -2157,9 +2117,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         ) as Record<string, unknown>;
         assert.equal(rejectedLaunchArtifact.attestation_state, 'launched');
         assert.equal(rejectedLaunchArtifact.launch_failure_stage, undefined);
+        // The calling agent first asks its own reviewer to correct the report; a FULL rerun is the executable fallback.
         const reportCorrectionRoute = resolveNextStep({ taskId, repoRoot });
-        assert.equal(reportCorrectionRoute.next_gate, 'restart-review-cycle', reportCorrectionRoute.reason);
-        assert.match(reportCorrectionRoute.reason, /cannot safely continue/u);
+        assert.equal(reportCorrectionRoute.next_gate, 'record-review-result', reportCorrectionRoute.reason);
+        assert.match(reportCorrectionRoute.reason, /Ask your reviewer to correct its report/u);
+        assert.match(reportCorrectionRoute.reason, /If your reviewer cannot be reached, launch a new FULL reviewer/u);
+        assert.match(reportCorrectionRoute.commands[1]?.command || '', /gate restart-review-cycle/u);
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2189,12 +2152,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
         assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
 
-        runPassingTrustBoundaryQualityChecklist({
-            repoRoot,
-            taskId,
-            preflightPath,
-            evidenceFiles: ['src/app.ts', 'tests/app.test.ts']
-        });
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         const refreshedContextResult = await runBuildReviewContextCommand({
             repoRoot,
             reviewType: 'code',
@@ -2366,12 +2324,13 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903b-restart-review-cycle-legacy-compat';
         seedRemediationRepoBase(repoRoot);
+        writeTestCompileFixture(repoRoot);
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config'), { recursive: true });
         fs.writeFileSync(
             path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json'),
             JSON.stringify({
                 compile_gate: {
-                    command: 'node -e "console.log(\'build ok\')"'
+                    command: TEST_COMPILE_GATE_COMMAND
                 },
                 full_suite_validation: {
                     enabled: false,
@@ -2613,7 +2572,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.match(output, /ReviewExecutionPolicy: parallel_all/);
         assert.match(output, /PreparedReviewTypes: none/);
         assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
+        assert.match(output, /PendingReviewTypes: code, security, refactor, performance, test/);
         assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-performance-review-context.json`)),
@@ -2939,6 +2898,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
 
     it('restart-review-cycle refreshes the current diff with a custom task-mode artifact path', { concurrency: false }, async () => {
         const repoRoot = createTempRepo();
+        markAsSourceCheckout(repoRoot);
         const taskId = 'T-903b-restart-review-cycle-custom-task-mode';
         const customTaskModePath = path.join(repoRoot, 'custom-artifacts', `${taskId}-task-mode.json`);
         seedRemediationRepoBase(repoRoot);
@@ -3035,8 +2995,10 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
 
     it('restart-review-cycle escalates to restart-coherent-cycle after a prior review gate closed the latest cycle', { concurrency: false }, async () => {
         const repoRoot = createTempRepo();
+        markAsSourceCheckout(repoRoot);
         const taskId = 'T-903b-restart-review-cycle-after-review-gate';
         seedRemediationRepoBase(repoRoot);
+        writeCurrentReviewCycleValidationSource(repoRoot);
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot, 'Codex');
@@ -3063,6 +3025,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             'Restart the review cycle after a prior review gate already closed the last cycle',
             ['src/app.ts']
         );
+        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
         const compileResult = await runCompileGateCommand({
@@ -3075,12 +3038,6 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         });
         assert.equal(compileResult.exitCode, 0);
 
-        runPassingTrustBoundaryQualityChecklist({
-            repoRoot,
-            taskId,
-            preflightPath,
-            evidenceFiles: ['src/app.ts']
-        });
 
         const codeReviewContextPath = path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`);
         seedReusableReviewEvidence(
@@ -3090,7 +3047,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             'REVIEW PASSED',
             preflightPath,
             codeReviewContextPath,
-            'agent:code-reviewer'
+            'agent:code-reviewer',
+            { caseResolutions: buildCurrentReviewCycleCaseResolutions(repoRoot, taskId) }
         );
         seedReusableReviewEvidence(
             repoRoot,
@@ -3099,7 +3057,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             'SECURITY REVIEW PASSED',
             preflightPath,
             path.join(getReviewsRoot(repoRoot), `${taskId}-security-review-context.json`),
-            'agent:security-reviewer'
+            'agent:security-reviewer',
+            { caseResolutions: buildCurrentReviewCycleCaseResolutions(repoRoot, taskId) }
         );
         seedReusableReviewEvidence(
             repoRoot,
@@ -3108,7 +3067,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             'REFACTOR REVIEW PASSED',
             preflightPath,
             path.join(getReviewsRoot(repoRoot), `${taskId}-refactor-review-context.json`),
-            'agent:refactor-reviewer'
+            'agent:refactor-reviewer',
+            { caseResolutions: buildCurrentReviewCycleCaseResolutions(repoRoot, taskId) }
         );
 
         const reviewGateResult = runRequiredReviewsCheckCommand({
@@ -3352,7 +3312,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /DetectionSource: git_auto_current_workspace/);
         assert.match(output, /ReviewRemediationCycleArtifact:/);
-        assert.match(output, /RemediationFixClassification: test_coverage_only; invalidated_review_types=refactor, test; preserved_review_types=code, security/);
+        assert.match(output, /RemediationFixClassification: test_coverage_only; invalidated_review_types=code, security, refactor, test; preserved_review_types=none/);
         assert.match(output, /ScopeBoundary: OK; previous=1; current=2; expanded_non_test=none/);
         assert.match(output, /RefreshPoints: preflight=refreshed; post_preflight_rule_pack=reloaded; compile=rerun/);
         assert.match(output, /ReuseBoundaries: non_test_changes_must_stay_within_previous_preflight_scope/);
@@ -3379,11 +3339,11 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         );
         assert.deepEqual(
             (remediationArtifact.remediation_fix_classification as Record<string, unknown>).invalidated_review_types,
-            ['refactor', 'test']
+            ['test']
         );
         assert.deepEqual(
             (remediationArtifact.remediation_fix_classification as Record<string, unknown>).preserved_review_types,
-            ['code', 'security']
+            ['code', 'security', 'refactor']
         );
         assert.deepEqual(
             (remediationArtifact.remediation_scope as Record<string, unknown>).allowed_test_only_expansion_files,

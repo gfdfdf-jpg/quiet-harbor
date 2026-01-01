@@ -27,6 +27,65 @@ import {
     createGateFixture,
     writeGateFixturePreflight
 } from '../../gate-fixtures';
+import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
+import { runClassifyChangeCommand } from '../../../../src/cli/commands/gates';
+import { executeValidationRecipe } from '../../../../src/gates/project-validation/execution';
+import { evaluateValidationAttempt } from '../../../../src/gates/project-validation/result-evaluation';
+import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode, runHandshakeForTask, runShellSmokeForTask, seedInitAnswers, seedTaskQueue }
+    from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
+import { removeTempRepoWithRetry } from '../../cli/commands/gate-test-repo-bootstrap';
+
+function declaredQualityFixture(mode = 'passed', targetlessMode?: string, optionalChecksEnabled = true) {
+    const root = createTempRepo(), orchestratorRoot = path.join(root, 'garda-agent-orchestrator');
+    const fixture = { repoRoot: root, orchestratorRoot, reviewsRoot: path.join(orchestratorRoot, 'runtime/reviews'),
+        taskId: 'T-quality-phase', cleanup: () => removeTempRepoWithRetry(root) };
+    const configPath = path.join(fixture.orchestratorRoot, 'live/config/workflow-config.json');
+    const config = buildDefaultWorkflowConfig();
+    config.optional_quality_checks.enabled = optionalChecksEnabled;
+    fs.mkdirSync(path.dirname(configPath), { recursive: true }); fs.writeFileSync(configPath, JSON.stringify(config));
+    fs.mkdirSync(path.join(root, 'src/security'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src/security/evidence.ts'), 'export const boundary = 1;\n');
+    fs.writeFileSync(path.join(root, 'RootSuite'), 'declared source with unknown syntax');
+    fs.writeFileSync(path.join(root, 'driver'), 'process.stdout.write(process.argv[2]==="opaque"?"unknown success":"TAP version 13\\n"+(process.argv[2]==="failed"?"not ok":"ok")+" 1 - declared case\\n1..1\\n");process.exitCode=process.argv[2]==="failed"?7:0;');
+    const recipe = { id: 'neutral', purpose: 'test', executable: process.execPath,
+        argv: ['driver', mode, { target: 'opaque-1' }], cwd: '.', environment: {},
+        inputs: [{ path: 'src/security/evidence.ts', role: 'source' }, { path: 'RootSuite', role: 'test' }, { path: 'driver', role: 'helper' }],
+        targets: [{ id: 'opaque-1', source: 'RootSuite', selector: 'declared case' }], timeout_ms: 5000,
+        max_attempts: 3, max_output_bytes: 1024, max_input_bytes: 65536, required_capabilities: [], result_format: 'tap' };
+    const recipes = targetlessMode === undefined ? [recipe] : [recipe,
+        { ...recipe, id: 'compile', purpose: 'compile', argv: ['driver', targetlessMode], targets: [] }];
+    fs.writeFileSync(path.join(root, 'recipes.json'), JSON.stringify({ schema_version: 1, recipes }));
+    seedInitAnswers(root); seedTaskQueue(root, fixture.taskId, 'TODO', 'default', 'Required reviews: code, security, test.', 'Security validation phase evidence');
+    initializeGitRepo(root);
+    handleWorkflow(['set', '--target-root', root, '--project-validation-contract', 'recipes.json', '--operator-confirmed', 'yes',
+        '--operator-confirmed-at-utc', new Date().toISOString()], { name: 'garda-agent-orchestrator', version: '1.0.0' });
+    runEnterTaskMode({ repoRoot: root, taskId: fixture.taskId, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2,
+        taskSummary: 'Security validation phase evidence', provider: 'Codex' });
+    loadTaskEntryRulePack(root, fixture.taskId); runHandshakeForTask(root, fixture.taskId); runShellSmokeForTask(root, fixture.taskId);
+    fs.appendFileSync(path.join(root, 'src/security/evidence.ts'), '\nexport const phase = 1;\n');
+    fs.appendFileSync(path.join(root, 'RootSuite'), '\ncurrent declared source\n');
+    const preflightPath = path.join(fixture.reviewsRoot, `${fixture.taskId}-preflight.json`);
+    runClassifyChangeCommand({ repoRoot: root, taskId: fixture.taskId, taskIntent: 'Security validation phase evidence',
+        outputPath: preflightPath, changedFiles: ['src/security/evidence.ts', 'RootSuite'], emitMetrics: false });
+    const answer = buildTrustBoundaryAnswer(), matrix = answer.trust_boundary_matrix as Array<Record<string, unknown>>;
+    matrix[0].negative_paths = [{ kind: 'other', scenario: 'проверка', expected_behavior: 'Block invalid evidence.', evidence_files: ['RootSuite#opaque-1'] }];
+    const answers = buildQualityChecklistAnswersTemplate({ repoRoot: root, taskId: fixture.taskId, preflightPath }).answers
+        .map(entry => entry.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID ? answer : { ...entry, status: 'PASS', answer: 'Checked current scope.' });
+    return { ...fixture, answers,
+        artifact: (currentAnswers = answers) => buildQualityChecklistArtifact({ repoRoot: root, taskId: fixture.taskId, preflightPath, answers: currentAnswers }),
+        execute: async (signal?: AbortSignal, recipeId = 'neutral') => {
+            const attempt = await executeValidationRecipe({ repoRoot: root, taskId: fixture.taskId, recipeId, signal });
+            return evaluateValidationAttempt({ repoRoot: root, taskId: fixture.taskId, attemptId: attempt.attempt_id });
+        } };
+}
+
+function declaredPhases(artifact: ReturnType<typeof buildQualityChecklistArtifact>) {
+    return (artifact as typeof artifact & { validation_phases?: {
+        structural: string; execution: string; semantic: string; sha256: string;
+        executions: Array<{ recipe_id: string; attempt_id: string | null; result_sha256: string | null }>;
+        obligations: Array<{ id: string; recipe_id: string; target_id: string; source_identity: { path: string; sha256: string }; result_status: string | null }>;
+    } }).validation_phases;
+}
 
 const UNIVERSAL_QUALITY_RULE_EXPECTATIONS = Object.freeze([
     Object.freeze({
@@ -189,23 +248,6 @@ function buildTrustBoundaryAnswer(): Record<string, unknown> {
     };
 }
 
-function seedTrustBoundaryEvidenceFile(fixture: ReturnType<typeof createGateFixture>): void {
-    const evidencePath = path.join(
-        fixture.repoRoot,
-        'tests',
-        'node',
-        'gates',
-        'quality-checklist',
-        'quality-checklist.test.ts'
-    );
-    fs.mkdirSync(path.dirname(evidencePath), { recursive: true });
-    fs.writeFileSync(
-        evidencePath,
-        "test('rejects stale trust-boundary evidence', () => { assert.equal(true, true); });\n",
-        'utf8'
-    );
-}
-
 function buildGenericActionRequiredAnswers(): Array<Record<string, unknown>> {
     const actionByRuleId = new Map<string, string>(
         UNIVERSAL_QUALITY_RULE_EXPECTATIONS.map((rule) => [rule.id, rule.action])
@@ -230,6 +272,85 @@ function buildGenericActionRequiredAnswers(): Array<Record<string, unknown>> {
 }
 
 describe('quality-checklist gate', () => {
+    it('keeps declared source and absent execution pending without semantic completion', () => {
+        const f = declaredQualityFixture();
+        try {
+            const artifact = f.artifact(), phases = declaredPhases(artifact);
+            assert.equal(artifact.status, 'PENDING_VALIDATION');
+            assert.deepEqual([phases?.structural, phases?.execution, phases?.semantic], ['BOUND', 'PENDING', 'PENDING_INDEPENDENT_REVIEW']);
+            assert.equal(phases?.obligations.length, 1);
+            assert.equal(phases?.obligations[0].source_identity.path, 'RootSuite');
+            assert.equal(phases?.obligations[0].target_id, 'opaque-1');
+            assert.equal(phases?.obligations[0].source_identity.sha256, createHash('sha256').update(fs.readFileSync(path.join(f.repoRoot, 'RootSuite'))).digest('hex'));
+        } finally { f.cleanup(); }
+    });
+
+    it('records genuine execution observations while preserving failed and unknown result semantics', async () => {
+        const states: Array<[string | undefined, string | undefined, string | null | undefined]> = [];
+        for (const mode of ['passed', 'failed', 'opaque']) {
+            const f = declaredQualityFixture(mode);
+            try {
+                await f.execute(); const phases = declaredPhases(f.artifact());
+                states.push([phases?.execution, phases?.semantic, phases?.obligations[0].result_status]);
+            } finally { f.cleanup(); }
+        }
+        assert.deepEqual(states, [['OBSERVED', 'PENDING_INDEPENDENT_REVIEW', 'PASSED'],
+            ['REJECTED', 'PENDING_INDEPENDENT_REVIEW', 'FAILED'], ['OBSERVED', 'PENDING_INDEPENDENT_REVIEW', 'UNRESOLVED']]);
+    });
+
+    it('rejects tampered stale and superseded validation facts instead of closing semantic obligations', async () => {
+        const f = declaredQualityFixture();
+        try {
+            const result = await f.execute(), file = path.join(f.repoRoot, result.result_path), original = fs.readFileSync(file);
+            const sourceFile = path.join(f.repoRoot, 'RootSuite'), originalSource = fs.readFileSync(sourceFile);
+            const current = declaredPhases(f.artifact());
+            fs.appendFileSync(file, ' '); const tampered = declaredPhases(f.artifact()); fs.writeFileSync(file, original);
+            fs.appendFileSync(sourceFile, '\nchanged after validation\n');
+            const stale = f.artifact();
+            fs.writeFileSync(sourceFile, originalSource);
+            await f.execute(AbortSignal.abort()); const superseded = declaredPhases(f.artifact());
+            assert.deepEqual([current?.execution, tampered?.execution, superseded?.execution],
+                ['OBSERVED', 'REJECTED', 'REJECTED']);
+            assert.equal(stale.status, 'CONFIG_ERROR');
+            assert.equal(declaredPhases(stale), undefined);
+            assert.ok(stale.violations.some(violation => violation.startsWith('Project validation quality rejected:')));
+            assert.equal(current?.obligations[0].id, tampered?.obligations[0].id);
+            assert.notEqual(current?.sha256, tampered?.sha256);
+            assert.equal(superseded?.semantic, 'PENDING_INDEPENDENT_REVIEW');
+        } finally { f.cleanup(); }
+    });
+
+    it('rejects delayed evaluation of an earlier success after a newer cancelled attempt', async () => {
+        const f = declaredQualityFixture();
+        try {
+            const earlier = await executeValidationRecipe({ repoRoot: f.repoRoot, taskId: f.taskId, recipeId: 'neutral' });
+            await f.execute(AbortSignal.abort());
+            const cancelled = declaredPhases(f.artifact());
+            await evaluateValidationAttempt({ repoRoot: f.repoRoot, taskId: f.taskId, attemptId: earlier.attempt_id });
+            const delayed = declaredPhases(f.artifact());
+            assert.deepEqual([cancelled?.execution, delayed?.execution], ['REJECTED', 'REJECTED']);
+            assert.equal(delayed?.sha256, cancelled?.sha256);
+            assert.equal(delayed?.semantic, 'PENDING_INDEPENDENT_REVIEW');
+        } finally { f.cleanup(); }
+    });
+
+    it('retains targetless recipe execution and rejects a failed compile beside observed tests', async () => {
+        const states: Array<[string | undefined, string | undefined]> = [];
+        for (const mode of ['passed', 'failed']) {
+            const f = declaredQualityFixture('passed', mode);
+            try {
+                await f.execute(); const pending = declaredPhases(f.artifact());
+                await f.execute(undefined, 'compile'); const completed = declaredPhases(f.artifact());
+                states.push([pending?.execution, completed?.execution]);
+                assert.notEqual(pending?.sha256, completed?.sha256);
+                const compile = completed?.executions.find(recipe => recipe.recipe_id === 'compile');
+                assert.ok(compile?.attempt_id);
+                assert.match(compile?.result_sha256 ?? '', /^[a-f0-9]{64}$/u);
+                assert.equal(completed?.semantic, 'PENDING_INDEPENDENT_REVIEW');
+            } finally { f.cleanup(); }
+        }
+        assert.deepEqual(states, [['PENDING', 'OBSERVED'], ['PENDING', 'REJECTED']]);
+    });
     it('ships enabled universal baseline prompts and excludes project-local rule classes', () => {
         const rulesById = new Map(DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => [rule.id, rule]));
 
@@ -935,6 +1056,132 @@ describe('quality-checklist gate', () => {
             });
             assert.equal(checklistResult.exitCode, 0);
             assert.ok(checklistResult.outputLines.includes('QUALITY_CHECKLIST_PASSED'));
+        } finally {
+            fixture.cleanup();
+        }
+    });
+
+    it('rejects a failed atomic template replacement without advancing binding or event authority', (context) => {
+        const fixture = createGateFixture({ taskId: 'T-quality-atomic-template-failure' });
+        try {
+            const preflightPath = writeGateFixturePreflight(fixture);
+            const options = { repoRoot: fixture.repoRoot, taskId: fixture.taskId, preflightPath };
+            const initial = materializeQualityChecklistAnswersTemplate(options);
+            const answersPath = initial.answers_path;
+            initial.template.answers[0].status = 'PASS';
+            initial.template.answers[0].answer = 'Retain this authenticated rule answer after recovery.';
+            fs.writeFileSync(answersPath, JSON.stringify(initial.template, null, 2) + '\n', 'utf8');
+            const original = fs.readFileSync(answersPath, 'utf8');
+            const bindingPath = `${answersPath}.binding.json`;
+            const originalBinding = fs.readFileSync(bindingPath, 'utf8');
+            const timelinePath = path.join(fixture.orchestratorRoot, 'runtime', 'task-events', `${fixture.taskId}.jsonl`);
+            const originalTimeline = fs.readFileSync(timelinePath, 'utf8');
+            const originalDirectory = fs.readdirSync(path.dirname(answersPath)).sort();
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            preflight.changed_files = ['src/app.ts', 'src/refreshed.ts'];
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + '\n', 'utf8');
+            const filesystem = require('node:fs') as typeof fs;
+            const rename = filesystem.renameSync;
+            const failedReplace = context.mock.method(filesystem, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+                if (path.resolve(String(to)) === path.resolve(answersPath)) {
+                    throw Object.assign(new Error('Injected template publication failure'), { code: 'EIO' });
+                }
+                rename(from, to);
+            });
+
+            assert.throws(() => materializeQualityChecklistAnswersTemplate(options), /template publication failure/u);
+            assert.equal(fs.readFileSync(answersPath, 'utf8'), original);
+            assert.equal(fs.readFileSync(bindingPath, 'utf8'), originalBinding);
+            assert.equal(fs.readFileSync(timelinePath, 'utf8'), originalTimeline);
+            assert.deepEqual(fs.readdirSync(path.dirname(answersPath)).sort(), originalDirectory);
+
+            failedReplace.mock.restore();
+            const recovered = materializeQualityChecklistAnswersTemplate(options);
+            assert.equal(recovered.status, 'refreshed');
+            assert.equal(recovered.template.answers[0].answer, initial.template.answers[0].answer);
+            const binding = JSON.parse(fs.readFileSync(bindingPath, 'utf8')) as { preflight_sha256: string };
+            assert.equal(binding.preflight_sha256, recovered.template.preflight_sha256);
+        } finally {
+            context.mock.restoreAll();
+            fixture.cleanup();
+        }
+    });
+
+    it('rejects stale answer reuse after an atomic binding replacement fails', (context) => {
+        const fixture = createGateFixture({ taskId: 'T-quality-atomic-binding-failure' });
+        try {
+            const preflightPath = writeGateFixturePreflight(fixture);
+            const options = { repoRoot: fixture.repoRoot, taskId: fixture.taskId, preflightPath };
+            const initial = materializeQualityChecklistAnswersTemplate(options);
+            const answersPath = initial.answers_path;
+            initial.template.answers[0].status = 'PASS';
+            initial.template.answers[0].answer = 'Do not reuse without matching authenticated binding.';
+            fs.writeFileSync(answersPath, JSON.stringify(initial.template, null, 2) + '\n', 'utf8');
+            const bindingPath = `${answersPath}.binding.json`;
+            const originalBinding = fs.readFileSync(bindingPath, 'utf8');
+            const timelinePath = path.join(fixture.orchestratorRoot, 'runtime', 'task-events', `${fixture.taskId}.jsonl`);
+            const originalTimeline = fs.readFileSync(timelinePath, 'utf8');
+            const originalDirectory = fs.readdirSync(path.dirname(answersPath)).sort();
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            preflight.changed_files = ['src/app.ts', 'src/first-refresh.ts'];
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + '\n', 'utf8');
+            const filesystem = require('node:fs') as typeof fs;
+            const rename = filesystem.renameSync;
+            const failedReplace = context.mock.method(filesystem, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+                if (path.resolve(String(to)) === path.resolve(bindingPath)) {
+                    throw Object.assign(new Error('Injected binding publication failure'), { code: 'EIO' });
+                }
+                rename(from, to);
+            });
+
+            assert.throws(() => materializeQualityChecklistAnswersTemplate(options), /binding publication failure/u);
+            assert.equal(fs.readFileSync(bindingPath, 'utf8'), originalBinding);
+            assert.equal(fs.readFileSync(timelinePath, 'utf8'), originalTimeline);
+            assert.deepEqual(fs.readdirSync(path.dirname(answersPath)).sort(), originalDirectory);
+            const unboundBytes = fs.readFileSync(answersPath, 'utf8');
+            const unboundTemplate = JSON.parse(unboundBytes) as { preflight_sha256: string };
+            assert.notEqual(unboundTemplate.preflight_sha256, initial.template.preflight_sha256);
+
+            failedReplace.mock.restore();
+            preflight.changed_files = ['src/app.ts', 'src/second-refresh.ts'];
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + '\n', 'utf8');
+            const repaired = materializeQualityChecklistAnswersTemplate(options);
+            assert.equal(repaired.status, 'repair_created');
+            assert.equal(repaired.original_answers_path, answersPath);
+            assert.equal(fs.readFileSync(answersPath, 'utf8'), unboundBytes);
+            assert.equal(fs.readFileSync(bindingPath, 'utf8'), originalBinding);
+            assert.ok(repaired.template.answers.every((answer) => answer.status === '' && answer.answer === ''));
+        } finally {
+            context.mock.restoreAll();
+            fixture.cleanup();
+        }
+    });
+
+    it('rejects stale answer reuse when matching binding event evidence is missing', () => {
+        const fixture = createGateFixture({ taskId: 'T-quality-missing-binding-event' });
+        try {
+            const preflightPath = writeGateFixturePreflight(fixture);
+            const options = { repoRoot: fixture.repoRoot, taskId: fixture.taskId, preflightPath };
+            const initial = materializeQualityChecklistAnswersTemplate(options);
+            const answersPath = initial.answers_path;
+            initial.template.answers[0].status = 'PASS';
+            initial.template.answers[0].answer = 'Untrusted without the native task-event binding.';
+            fs.writeFileSync(answersPath, JSON.stringify(initial.template, null, 2) + '\n', 'utf8');
+            const original = fs.readFileSync(answersPath, 'utf8');
+            const bindingPath = `${answersPath}.binding.json`;
+            const originalBinding = fs.readFileSync(bindingPath, 'utf8');
+            const timelinePath = path.join(fixture.orchestratorRoot, 'runtime', 'task-events', `${fixture.taskId}.jsonl`);
+            fs.renameSync(timelinePath, `${timelinePath}.preserved`);
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            preflight.changed_files = ['src/app.ts', 'src/after-missing-event.ts'];
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + '\n', 'utf8');
+
+            const repaired = materializeQualityChecklistAnswersTemplate(options);
+            assert.equal(repaired.status, 'repair_created');
+            assert.equal(repaired.original_answers_path, answersPath);
+            assert.equal(fs.readFileSync(answersPath, 'utf8'), original);
+            assert.equal(fs.readFileSync(bindingPath, 'utf8'), originalBinding);
+            assert.ok(repaired.template.answers.every((answer) => answer.status === '' && answer.answer === ''));
         } finally {
             fixture.cleanup();
         }
@@ -2433,27 +2680,23 @@ describe('quality-checklist gate', () => {
     });
 
     it('rejects forged and missing trust-boundary matrix evidence for security-sensitive preflight', () => {
-        const fixture = createGateFixture({ taskId: 'T-quality-trust-boundary' });
+        const fixture = declaredQualityFixture();
         try {
-            seedTrustBoundaryEvidenceFile(fixture);
-            const preflightPath = writeGateFixturePreflight(fixture, {
-                changed_files: ['src/gates/review/review-findings-schema.ts'],
-                triggers: { security: true }
-            });
-            const complete = buildQualityChecklistArtifact({
-                repoRoot: fixture.repoRoot,
-                taskId: fixture.taskId,
-                preflightPath,
-                answers: [...buildPassAnswers(), buildTrustBoundaryAnswer()]
-            });
-            assert.equal(complete.status, 'PASS');
+            const otherAnswers = fixture.answers.filter(answer => answer.rule_id !== TRUST_BOUNDARY_ANALYSIS_RULE_ID);
+            const trustAnswer = fixture.answers.find(answer => answer.rule_id === TRUST_BOUNDARY_ANALYSIS_RULE_ID)!;
+            const complete = fixture.artifact();
+            assert.equal(complete.status, 'PENDING_VALIDATION', JSON.stringify(complete.violations));
+            assert.deepEqual(
+                [declaredPhases(complete)?.structural, declaredPhases(complete)?.execution, declaredPhases(complete)?.semantic],
+                ['BOUND', 'PENDING', 'PENDING_INDEPENDENT_REVIEW']
+            );
             assert.equal(
                 complete.rules.find((rule) => rule.id === TRUST_BOUNDARY_ANALYSIS_RULE_ID)?.scope_applicability,
                 'active'
             );
 
             const incompleteAnswer = {
-                ...buildTrustBoundaryAnswer(),
+                ...trustAnswer,
                 trust_boundary_matrix: [{
                     boundary_id: 'TB-001',
                     boundary: 'Reviewer output receipt',
@@ -2465,55 +2708,35 @@ describe('quality-checklist gate', () => {
                     negative_paths: []
                 }]
             };
-            const incomplete = buildQualityChecklistArtifact({
-                repoRoot: fixture.repoRoot,
-                taskId: fixture.taskId,
-                preflightPath,
-                answers: [...buildPassAnswers(), incompleteAnswer]
-            });
+            const incomplete = fixture.artifact([...otherAnswers, incompleteAnswer]);
             assert.equal(incomplete.status, 'CONFIG_ERROR');
             assert.ok(incomplete.violations.some((violation) => violation.includes('negative_paths')));
 
-            const missing = buildQualityChecklistArtifact({
-                repoRoot: fixture.repoRoot,
-                taskId: fixture.taskId,
-                preflightPath,
-                answers: buildPassAnswers()
-            });
+            const missing = fixture.artifact(otherAnswers);
             assert.equal(missing.status, 'CONFIG_ERROR');
             assert.ok(missing.violations.some((violation) => violation.includes(TRUST_BOUNDARY_ANALYSIS_RULE_ID)));
 
-            const malformedDuplicate = buildQualityChecklistArtifact({
-                repoRoot: fixture.repoRoot,
-                taskId: fixture.taskId,
-                preflightPath,
-                answers: [
-                    ...buildPassAnswers(),
+            const malformedDuplicate = fixture.artifact([
+                    ...otherAnswers,
                     {
                         rule_id: TRUST_BOUNDARY_ANALYSIS_RULE_ID,
                         status: 'PASS',
                         answer: 'Claims trust-boundary coverage without a matrix.'
                     },
                     { rule_id: TRUST_BOUNDARY_ANALYSIS_RULE_ID }
-                ]
-            });
+                ]);
             assert.equal(malformedDuplicate.status, 'CONFIG_ERROR');
             assert.ok(malformedDuplicate.violations.some((violation) => violation.includes('Duplicate answer')));
 
             for (const evidenceFile of ['tests/node/missing.test.ts', 'src/app.ts']) {
-                const unsupportedEvidence = buildTrustBoundaryAnswer();
+                const unsupportedEvidence = structuredClone(trustAnswer);
                 const matrix = unsupportedEvidence.trust_boundary_matrix as Array<Record<string, unknown>>;
                 const negativePaths = matrix[0].negative_paths as Array<Record<string, unknown>>;
                 negativePaths[0].evidence_files = [`${evidenceFile}#rejects stale trust-boundary evidence`];
-                const invalidEvidence = buildQualityChecklistArtifact({
-                    repoRoot: fixture.repoRoot,
-                    taskId: fixture.taskId,
-                    preflightPath,
-                    answers: [...buildPassAnswers(), unsupportedEvidence]
-                });
+                const invalidEvidence = fixture.artifact([...otherAnswers, unsupportedEvidence]);
                 assert.equal(invalidEvidence.status, 'CONFIG_ERROR', evidenceFile);
                 assert.ok(
-                    invalidEvidence.violations.some((violation) => violation.includes('test file')),
+                    invalidEvidence.violations.some((violation) => violation.includes(evidenceFile)),
                     evidenceFile
                 );
             }
@@ -2523,26 +2746,14 @@ describe('quality-checklist gate', () => {
     });
 
     it('keeps the trust-boundary rule mandatory when optional checks are disabled', () => {
-        const fixture = createGateFixture({ taskId: 'T-quality-trust-boundary-disabled' });
+        const fixture = declaredQualityFixture('passed', undefined, false);
         try {
-            seedTrustBoundaryEvidenceFile(fixture);
-            const workflowConfigPath = path.join(fixture.orchestratorRoot, 'live', 'config', 'workflow-config.json');
-            const workflowConfig = buildDefaultWorkflowConfig();
-            workflowConfig.optional_quality_checks.enabled = false;
-            fs.writeFileSync(workflowConfigPath, `${JSON.stringify(workflowConfig, null, 2)}\n`, 'utf8');
-            const preflightPath = writeGateFixturePreflight(fixture, {
-                changed_files: ['src/gates/review/review-findings-schema.ts'],
-                triggers: { security: true }
-            });
-
-            const artifact = buildQualityChecklistArtifact({
-                repoRoot: fixture.repoRoot,
-                taskId: fixture.taskId,
-                preflightPath,
-                answers: [buildTrustBoundaryAnswer()]
-            });
-
-            assert.equal(artifact.status, 'PASS');
+            const artifact = fixture.artifact();
+            assert.equal(artifact.status, 'PENDING_VALIDATION', JSON.stringify(artifact.violations));
+            assert.deepEqual(
+                [declaredPhases(artifact)?.structural, declaredPhases(artifact)?.execution, declaredPhases(artifact)?.semantic],
+                ['BOUND', 'PENDING', 'PENDING_INDEPENDENT_REVIEW']
+            );
             assert.equal(artifact.active_rule_count, 1);
             assert.equal(artifact.answers[0].rule_id, TRUST_BOUNDARY_ANALYSIS_RULE_ID);
         } finally {

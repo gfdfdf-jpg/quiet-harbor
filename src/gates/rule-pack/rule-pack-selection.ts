@@ -1,4 +1,6 @@
+import { readInvocationFileBytes } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { selectRulePackFiles } from '../review-context/review-context-token-economy';
 import { fileSha256, normalizePath, resolvePathInsideRepo } from '../shared/helpers';
@@ -208,9 +210,35 @@ export function normalizeLoadedRuleFiles(repoRoot: string, loadedRuleFiles: stri
     return unique.sort();
 }
 
-export function buildRuleFileHashes(ruleFiles: string[]): Record<string, string | null> {
+// Latin-1 preserves byte offsets, including UTF-8 BOM/title bytes and invalid UTF-8 in the body.
+const GENERATED_MEMORY_HEADER_PATTERN = /^(?:\xEF\xBB\xBF)?(?:<!--[^\r\n]*-->\r?\n\r?\n)?# 15 \xC2\xB7 Project Memory Summary\r?\n\r?\n(Generated at: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?=\r?\n|$)/u;
+
+/** Normalize only the generated canonical header timestamp; every other byte remains evidence.
+ * The replacement is itself a valid header timestamp so malformed raw headers cannot collide.
+ */
+export function ruleFileContentSha256(repoRoot: string, ruleFile: string): string | null {
+    const normalizedPath = normalizePath(path.resolve(ruleFile));
+    const comparablePath = process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
+    const canonicalPath = normalizePath(path.resolve(getRulePackRulesRoot(repoRoot), '15-project-memory.md'));
+    const comparableCanonicalPath = process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
+    if (comparablePath !== comparableCanonicalPath) return fileSha256(ruleFile);
+    try {
+        const bytes = readInvocationFileBytes(ruleFile);
+        const header = GENERATED_MEMORY_HEADER_PATTERN.exec(bytes.toString('latin1'));
+        const spanStart = header ? header[0].length - header[1].length : 0;
+        const content = header ? Buffer.concat([
+            bytes.subarray(0, spanStart), Buffer.from('Generated at: 1970-01-01T00:00:00.000Z', 'ascii'),
+            bytes.subarray(spanStart + header[1].length)
+        ]) : bytes;
+        return createHash('sha256').update(content).digest('hex');
+    } catch {
+        return null;
+    }
+}
+
+export function buildRuleFileHashes(repoRoot: string, ruleFiles: string[]): Record<string, string | null> {
     return Object.fromEntries(ruleFiles.map(function (ruleFile) {
-        return [ruleFile, fileSha256(ruleFile)];
+        return [ruleFile, ruleFileContentSha256(repoRoot, ruleFile)];
     }));
 }
 
@@ -254,10 +282,12 @@ export function readRuleHash(record: unknown, ruleFile: string): string | null {
     return null;
 }
 
-export function findStaleLoadedRuleFile(loadedRuleHashes: unknown, loadedRuleFiles: readonly string[]): string | null {
+export function findStaleLoadedRuleFile(repoRoot: string, loadedRuleHashes: unknown, loadedRuleFiles: readonly string[]): string | null {
     return loadedRuleFiles.find(function (ruleFile) {
         const previousHash = readRuleHash(loadedRuleHashes, ruleFile);
-        const currentHash = fileSha256(ruleFile);
-        return !previousHash || !currentHash || previousHash !== currentHash.toLowerCase();
+        const currentHash = ruleFileContentSha256(repoRoot, ruleFile);
+        // Evidence recorded before timestamp normalization still matches the raw file hash.
+        return !previousHash || !currentHash || (previousHash !== currentHash.toLowerCase()
+            && previousHash !== String(fileSha256(ruleFile) || '').toLowerCase());
     }) || null;
 }

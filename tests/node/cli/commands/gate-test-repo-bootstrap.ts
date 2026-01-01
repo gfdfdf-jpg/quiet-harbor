@@ -21,7 +21,14 @@ import {
 
 const DEFAULT_GIT_SETUP_RETRY_DELAYS_MS = [0, 25, 100];
 const RETRYABLE_GIT_SETUP_PATTERN = /\b(?:EACCES|EBUSY|ENOTEMPTY|EPERM|Permission denied)\b|\.git[\\/]+config|could not set ['"]?core\./iu;
-const TEST_COMPILE_GATE_COMMAND = 'node -e "console.log(\'build ok\')"';
+export const TEST_COMPILE_FIXTURE_PATH = 'garda-agent-orchestrator/runtime/compile-fixture.cjs';
+export const TEST_COMPILE_GATE_COMMAND = `node ${TEST_COMPILE_FIXTURE_PATH}`;
+
+export function writeTestCompileFixture(repoRoot: string): void {
+    const filePath = path.join(repoRoot, TEST_COMPILE_FIXTURE_PATH);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, "console.log('build ok');\n", 'utf8');
+}
 
 interface RunGitOptions {
     readonly spawnSync?: (
@@ -92,6 +99,7 @@ function seedTempRepoScaffold(root: string): void {
     fs.writeFileSync(path.join(root, 'src', 'app.ts'), 'const a = 1;\nconst b = 2;\nconsole.log(a + b);\n', 'utf8');
     
     seedRuleFiles(root);
+    writeTestCompileFixture(root);
     const workflowConfig = buildDefaultWorkflowConfig();
     workflowConfig.compile_gate.command = TEST_COMPILE_GATE_COMMAND;
     workflowConfig.full_suite_validation.enabled = false;
@@ -249,10 +257,12 @@ export function initializeGitRepo(repoRoot: string): void {
         runGit(repoRoot, [...gitArgs, 'init']);
     }
 
-    // 2. Direct write of user and GPG properties to .git/config to save process spawning
+    // 2. Direct write of user and GPG properties to .git/config to save process spawning.
+    // Auto gc/maintenance is disabled: a detached maintenance run rewrites .git/objects while
+    // fixtures copy the repository, which fails the copy with ENOENT.
     const configPath = path.join(repoRoot, '.git', 'config');
     if (fs.existsSync(configPath)) {
-        const userConfig = '\n[core]\n\tautocrlf = false\n\teol = lf\n\tsafecrlf = false\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[user]\n\tname = Garda Tests\n\temail = garda-tests@example.com\n';
+        const userConfig = '\n[core]\n\tautocrlf = false\n\teol = lf\n\tsafecrlf = false\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[user]\n\tname = Garda Tests\n\temail = garda-tests@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n';
         fs.appendFileSync(configPath, userConfig, 'utf8');
     }
 

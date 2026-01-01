@@ -1,3 +1,6 @@
+import { countNextStepWork } from '../../core/next-step-measurement';
+import { readInvocationFileContent, readInvocationPathObservation } from '../../core/invocation-file-observation';
+import { readNativeRealpath } from '../../core/paths';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
@@ -26,6 +29,7 @@ const INDEX_VERSION = 4;
 const DEFAULT_INDEX_LOCK_TIMEOUT_MS = 5000;
 const DEFAULT_INDEX_LOCK_RETRY_MS = 25;
 const DEFAULT_INDEX_LOCK_STALE_MS = 30 * 1000;
+const DEFAULT_INDEX_MAX_STALENESS_MS = 60_000;
 const SELF_WRITE_MARKER_TOLERANCE_MS = 0.01;
 const MAX_COMPRESSED_ARTIFACT_OUTPUT_BYTES = 64 * 1024 * 1024;
 const MAX_REVIEW_ARTIFACT_INPUT_BYTES = 64 * 1024 * 1024;
@@ -34,6 +38,10 @@ const REVIEW_PATTERN_CACHE_LIMIT = 64;
 const immutableReviewSnapshotPatternCache = new Map<string, RegExp | null>();
 const immutableReviewArtifactTypePatternCache = new Map<string, RegExp | null>();
 const inProcessReviewTransactionSnapshots = new Map<string, { depth: number; index: ReviewsIndex }>();
+const inProcessTaskIndexReadSnapshots = new Map<string, {
+    depth: number;
+    index: ReviewsIndex | null;
+}>();
 
 export const KNOWN_SUFFIXES = KNOWN_REVIEW_ARTIFACT_SUFFIXES;
 
@@ -90,8 +98,23 @@ function cloneReviewsIndex(index: ReviewsIndex): ReviewsIndex {
             : {}),
         generatedAtMs: index.generatedAtMs,
         entries_sha256: index.entries_sha256 ?? computeEntriesSha256(index.entries),
-        entries: index.entries.map((entry) => ({ ...entry }))
+        entries: index.entries.map((entry) => { countNextStepWork('visit:review_index_clone_entry'); return { ...entry }; })
     };
+}
+
+function resolveTaskIndexReadSnapshotKey(reviewsDir: string, taskId: string): string {
+    return `${path.resolve(reviewsDir)}\u0000${taskId}`;
+}
+
+function releaseTaskIndexReadSnapshot(snapshotKey: string): void {
+    const snapshot = inProcessTaskIndexReadSnapshots.get(snapshotKey);
+    if (!snapshot) {
+        return;
+    }
+    snapshot.depth -= 1;
+    if (snapshot.depth <= 0) {
+        inProcessTaskIndexReadSnapshots.delete(snapshotKey);
+    }
 }
 
 function computeEntriesSha256(entries: readonly ReviewsIndexEntry[]): string {
@@ -192,7 +215,7 @@ function isReviewsIndexEntry(value: unknown): value is ReviewsIndexEntry {
 }
 
 function createTaskScopedIndexView(index: ReviewsIndex, taskId: string): ReviewsIndex {
-    const entries = index.entries.filter((entry) => entry.taskId === taskId);
+    const entries = index.entries.filter((entry) => { countNextStepWork('visit:review_index_task_entry'); return entry.taskId === taskId; });
     return {
         version: index.version,
         directoryMtimeMs: index.directoryMtimeMs,
@@ -252,13 +275,13 @@ function readIndexFile(
         if (raw.entries_sha256 !== computeEntriesSha256(entries)) {
             return null;
         }
-        const fileNames = new Set(entries.map((entry) => entry.fileName));
+        const fileNames = new Set(entries.map((entry) => { countNextStepWork('visit:review_index_name_entry'); return entry.fileName; }));
         if (fileNames.size !== entries.length) {
             return null;
         }
         const scopedEntries = taskId === null
             ? entries
-            : entries.filter((entry) => entry.taskId === taskId);
+            : entries.filter((entry) => { countNextStepWork('visit:review_index_task_entry'); return entry.taskId === taskId; });
         const entriesRequiringDiskAuthorization = scopedEntries.filter((entry) => (
             !entriesPendingRemoval.has(entry.fileName)
             && parseKnownReviewArtifactTaskId(entry.fileName, KNOWN_SUFFIXES) !== entry.taskId
@@ -285,7 +308,7 @@ function readIndexFile(
                         )
                     )
                 ))
-                .map((entry) => entry.fileName),
+                .map((entry) => { countNextStepWork('visit:review_index_name_entry'); return entry.fileName; }),
             reviewsRootRealPath
         );
         const entriesAreAuthorized = entriesRequiringDiskAuthorization.every((entry) => {
@@ -327,7 +350,7 @@ function readIndexFile(
 export function isIndexStale(
     indexPath: string,
     reviewsDir: string,
-    maxStalenessMs: number = 60_000
+    maxStalenessMs: number = DEFAULT_INDEX_MAX_STALENESS_MS
 ): boolean {
     const cached = readIndexFile(indexPath);
     if (!cached) return true;
@@ -365,16 +388,24 @@ function escapeRegex(value: string): string {
 function resolveContainedRegularReviewArtifact(
     reviewsDir: string,
     fileName: string,
-    reviewsRootRealPath: string | null = null
+    reviewsRootRealPath: string | null = null,
+    observeReads = false
 ): { artifactPath: string; stat: fs.Stats } | null {
     const artifactPath = path.join(reviewsDir, fileName);
     try {
+        if (observeReads) {
+            readInvocationPathObservation(reviewsDir);
+            readInvocationPathObservation(artifactPath);
+        }
         const stat = fs.lstatSync(artifactPath);
         if (!stat.isFile() || stat.isSymbolicLink()) {
             return null;
         }
         const reviewsRoot = reviewsRootRealPath || fs.realpathSync(reviewsDir);
         const artifactRealPath = fs.realpathSync(artifactPath);
+        // Native directory membership uses the stored filename, including its spelling.
+        // Do not accept a case-insensitive alias as an exact catalog entry.
+        if (observeReads && path.basename(readNativeRealpath(artifactPath)) !== fileName) return null;
         const relativePath = path.relative(reviewsRoot, artifactRealPath);
         if (
             relativePath === '..'
@@ -400,14 +431,23 @@ function resolveReviewsRootRealPath(reviewsDir: string): string | null {
 function readReviewArtifactText(
     reviewsDir: string,
     fileName: string,
-    reviewsRootRealPath: string | null = null
+    reviewsRootRealPath: string | null = null,
+    observeReads = false
 ): string {
-    const artifact = resolveContainedRegularReviewArtifact(reviewsDir, fileName, reviewsRootRealPath);
+    const artifact = resolveContainedRegularReviewArtifact(reviewsDir, fileName, reviewsRootRealPath, observeReads);
     if (!artifact) {
         throw new Error(`Review artifact must be a regular file inside the reviews root: ${fileName}`);
     }
     if (artifact.stat.size > MAX_REVIEW_ARTIFACT_INPUT_BYTES) {
         throw new Error(`Review artifact exceeds the bounded input size: ${fileName}`);
+    }
+    if (observeReads) {
+        const observed = readInvocationFileContent(artifact.artifactPath, MAX_REVIEW_ARTIFACT_INPUT_BYTES);
+        if (observed) {
+            const bytes = observed.copyBytes();
+            return (fileName.endsWith('.gz')
+                ? zlib.gunzipSync(bytes, { maxOutputLength: MAX_COMPRESSED_ARTIFACT_OUTPUT_BYTES }) : bytes).toString('utf8');
+        }
     }
     if (!fileName.endsWith('.gz')) {
         return fs.readFileSync(artifact.artifactPath, 'utf8');
@@ -474,17 +514,19 @@ function buildImmutableReviewArtifactTypePattern(reviewTypeIds: readonly string[
 function collectSnapshotBackedReviewTypeIdsFromFileNames(
     reviewsDir: string,
     fileNames: readonly string[],
-    reviewsRootRealPath: string | null = null
+    reviewsRootRealPath: string | null = null,
+    observeReads = false
 ): ReadonlyMap<string, readonly string[]> {
     const reviewTypeIdsByTask = new Map<string, readonly string[]>();
     for (const fileName of fileNames) {
+        countNextStepWork('visit:review_index_file');
         const taskId = parseKnownReviewArtifactTaskId(fileName, ['-preflight.json']);
         if (!taskId) {
             continue;
         }
         try {
             const preflight = JSON.parse(
-                readReviewArtifactText(reviewsDir, fileName, reviewsRootRealPath)
+                readReviewArtifactText(reviewsDir, fileName, reviewsRootRealPath, observeReads)
             ) as Record<string, unknown>;
             if (String(preflight.task_id || '').trim() !== taskId) {
                 continue;
@@ -737,7 +779,8 @@ function buildArtifactTaskBindingCandidates(fileName: string): readonly string[]
 function readDeclaredArtifactTaskId(
     reviewsDir: string,
     fileName: string,
-    reviewsRootRealPath: string | null = null
+    reviewsRootRealPath: string | null = null,
+    observeReads = false
 ): string | null {
     const candidateFileNames = buildArtifactTaskBindingCandidates(fileName);
     for (const candidateFileName of candidateFileNames) {
@@ -749,7 +792,7 @@ function readDeclaredArtifactTaskId(
         }
         try {
             const payload = JSON.parse(
-                readReviewArtifactText(reviewsDir, candidateFileName, reviewsRootRealPath)
+                readReviewArtifactText(reviewsDir, candidateFileName, reviewsRootRealPath, observeReads)
             ) as Record<string, unknown>;
             const taskId = String(payload.task_id || '').trim();
             if (isCanonicalTaskId(taskId)) {
@@ -766,7 +809,8 @@ function parseSnapshotAuthorizedReviewArtifactFromDisk(
     fileName: string,
     reviewTypeIdsByTask: ReadonlyMap<string, readonly string[]>,
     reviewsDir: string,
-    reviewsRootRealPath: string | null = null
+    reviewsRootRealPath: string | null = null,
+    observeReads = false
 ): { taskId: string; artifactType: string } | null {
     const unbound = parseSnapshotAuthorizedReviewArtifactFileNameDetails(
         fileName,
@@ -778,7 +822,8 @@ function parseSnapshotAuthorizedReviewArtifactFromDisk(
     const declaredTaskId = readDeclaredArtifactTaskId(
         reviewsDir,
         fileName,
-        reviewsRootRealPath
+        reviewsRootRealPath,
+        observeReads
     );
     if (!declaredTaskId) {
         return null;
@@ -838,6 +883,7 @@ function rebuildIndexScope(reviewsDir: string, taskId: string | null): ReviewsIn
         reviewsRootRealPath
     );
     for (const fileName of scopedCandidates) {
+        countNextStepWork('visit:review_index_candidate');
         const parsed = parseSnapshotAuthorizedReviewArtifactFromDisk(
             fileName,
             reviewTypeIdsByTask,
@@ -906,12 +952,31 @@ export function resolveIndexPath(reviewsDir: string): string {
     return path.join(reviewsDir, INDEX_FILE_NAME);
 }
 
+export function resolveCanonicalReviewsDirectoryPath(reviewsDir: string): string {
+    const resolved = path.resolve(reviewsDir);
+    const missingSegments: string[] = [];
+    let candidate = resolved;
+    while (true) {
+        try {
+            return path.join(fs.realpathSync.native(candidate), ...missingSegments);
+        } catch (error: unknown) {
+            const code = (error as NodeJS.ErrnoException)?.code;
+            const parent = path.dirname(candidate);
+            if ((code !== 'ENOENT' && code !== 'ENOTDIR') || parent === candidate) {
+                return resolved;
+            }
+            missingSegments.unshift(path.basename(candidate));
+            candidate = parent;
+        }
+    }
+}
+
 export function resolveIndexLockPath(reviewsDir: string): string {
-    return path.join(path.dirname(reviewsDir), '.reviews-index.lock');
+    return path.join(path.dirname(resolveCanonicalReviewsDirectoryPath(reviewsDir)), '.reviews-index.lock');
 }
 
 export function resolveReviewTransactionLockPath(reviewsDir: string): string {
-    return path.join(path.dirname(reviewsDir), '.reviews-transaction.lock');
+    return path.join(path.dirname(resolveCanonicalReviewsDirectoryPath(reviewsDir)), '.reviews-transaction.lock');
 }
 
 export function beginInProcessReviewTransactionSnapshot(reviewsDir: string): () => void {
@@ -1020,7 +1085,7 @@ export function loadIndex(
                     indexPath,
                     reviewsDir,
                     cached,
-                    options.maxStalenessMs ?? 60_000
+                    options.maxStalenessMs ?? DEFAULT_INDEX_MAX_STALENESS_MS
                 )
             ) {
                 return { index: cached, source: 'cache' };
@@ -1043,7 +1108,7 @@ export function loadIndex(
                         indexPath,
                         reviewsDir,
                         cached,
-                        options.maxStalenessMs ?? 60_000
+                        options.maxStalenessMs ?? DEFAULT_INDEX_MAX_STALENESS_MS
                     )
                 ) {
                     return { index: cached, source: 'cache' as const };
@@ -1068,6 +1133,89 @@ export function loadIndex(
  */
 export function loadTaskIndex(reviewsDir: string, taskId: string): ReviewsIndexLoadResult {
     const safeTaskId = assertCanonicalTaskId(taskId);
+    const snapshotKey = resolveTaskIndexReadSnapshotKey(reviewsDir, safeTaskId);
+    const activeReadSnapshot = inProcessTaskIndexReadSnapshots.get(snapshotKey);
+    if (activeReadSnapshot?.index) {
+        return {
+            index: cloneReviewsIndex(activeReadSnapshot.index),
+            source: 'cache'
+        };
+    }
+
+    const result = loadTaskIndexUncached(reviewsDir, safeTaskId);
+    if (activeReadSnapshot) {
+        activeReadSnapshot.index = cloneReviewsIndex(result.index);
+    }
+    return result;
+}
+
+/** This marker deliberately fails native readIndexFile's version check. */
+export const EXACT_CURRENT_REVIEW_INDEX_MARKER = '{"version":0,"mode":"exact-current"}\n';
+
+/** A valid/unknown cache must retain its native membership semantics, including omissions. */
+export function canReadCurrentReviewArtifactEntries(reviewsDir: string, taskId: string): boolean {
+    const safeTaskId = assertCanonicalTaskId(taskId);
+    if (currentProcessOwnsReviewTransactionLock(reviewsDir)
+        || inProcessReviewTransactionSnapshots.has(resolveReviewTransactionLockPath(reviewsDir))
+        || inProcessTaskIndexReadSnapshots.get(resolveTaskIndexReadSnapshotKey(reviewsDir, safeTaskId))?.index) return false;
+    const indexPath = resolveIndexPath(reviewsDir);
+    readInvocationPathObservation(indexPath);
+    if (!fs.existsSync(indexPath)) return true;
+    try {
+        const stat = fs.statSync(indexPath);
+        if (!stat.isFile() || stat.size !== Buffer.byteLength(EXACT_CURRENT_REVIEW_INDEX_MARKER)) return false;
+        const observed = readInvocationFileContent(indexPath, Buffer.byteLength(EXACT_CURRENT_REVIEW_INDEX_MARKER));
+        const bytes = observed ? observed.copyBytes() : fs.readFileSync(indexPath);
+        return bytes.toString('utf8') === EXACT_CURRENT_REVIEW_INDEX_MARKER;
+    } catch {
+        return false;
+    }
+}
+
+/** Exact candidate membership in the native rebuilt catalog; never trust the requested task as authority. */
+export function readCurrentReviewArtifactIndexEntry(reviewsDir: string, taskId: string, fileName: string): ReviewsIndexEntry | { nativeFallback: true } | null {
+    const safeTaskId = assertCanonicalTaskId(taskId);
+    if (!fileName.startsWith(`${safeTaskId}-`) || path.basename(fileName) !== fileName) return null;
+    return withReviewTransactionReadBarrier(reviewsDir, () => {
+        if (!canReadCurrentReviewArtifactEntries(reviewsDir, safeTaskId)) return null;
+        readInvocationPathObservation(reviewsDir);
+        // Native rebuilding requires directory listing access, not merely access to a named child.
+        // Read one directory entry to preserve that permission check without enumerating history.
+        try {
+            const directory = fs.opendirSync(reviewsDir, { bufferSize: 1 });
+            try { directory.readSync(); } finally { directory.closeSync(); }
+            countNextStepWork('review_index_current_directory_probe');
+        } catch {
+            // opendir/readSync can have different platform error behavior than native readdir.
+            // Defer to the original catalog rather than turn an uncertain probe into rejection.
+            return { nativeFallback: true } as const;
+        }
+        const reviewsRootRealPath = resolveReviewsRootRealPath(reviewsDir);
+        if (!reviewsRootRealPath) return null;
+        const authorityFileNames: string[] = [];
+        // Only task prefixes of this exact filename can affect collectMatchingTaskIds.
+        // Include parent/child interpretations, not just the caller's desired task.
+        let separator = fileName.indexOf('-', 2);
+        while (separator > 0 && separator <= TASK_ID_MAX_LENGTH) {
+            const candidateTaskId = fileName.slice(0, separator);
+            if (isCanonicalTaskId(candidateTaskId) && taskIdsShareHierarchy(safeTaskId, candidateTaskId))
+                authorityFileNames.push(`${candidateTaskId}-preflight.json`);
+            separator = fileName.indexOf('-', separator + 1);
+        }
+        const authority = collectSnapshotBackedReviewTypeIdsFromFileNames(
+            reviewsDir, authorityFileNames, reviewsRootRealPath, true
+        );
+        const parsed = parseSnapshotAuthorizedReviewArtifactFromDisk(fileName, authority, reviewsDir, reviewsRootRealPath, true);
+        if (!parsed || parsed.taskId !== safeTaskId) return null;
+        const artifact = resolveContainedRegularReviewArtifact(reviewsDir, fileName, reviewsRootRealPath, true);
+        if (!artifact) return null;
+        countNextStepWork('review_index_current_entry');
+        return { fileName, taskId: parsed.taskId, artifactType: parsed.artifactType,
+            mtimeMs: artifact.stat.mtimeMs, sizeBytes: artifact.stat.size };
+    }, { readOnly: true });
+}
+
+function loadTaskIndexUncached(reviewsDir: string, safeTaskId: string): ReviewsIndexLoadResult {
     if (currentProcessOwnsReviewTransactionLock(reviewsDir)) {
         const transactionSnapshot = getInProcessReviewTransactionSnapshot(reviewsDir);
         if (transactionSnapshot) {
@@ -1106,6 +1254,30 @@ export function loadTaskIndex(reviewsDir: string, taskId: string): ReviewsIndexL
     }, { readOnly: true });
 }
 
+/**
+ * Reuse one fully validated task-scoped index during a synchronous read-only
+ * operation. The snapshot is always released at the invocation boundary.
+ */
+export function withTaskIndexReadSnapshot<T>(
+    reviewsDir: string,
+    taskId: string,
+    callback: () => T
+): T {
+    const safeTaskId = assertCanonicalTaskId(taskId);
+    const snapshotKey = resolveTaskIndexReadSnapshotKey(reviewsDir, safeTaskId);
+    const existing = inProcessTaskIndexReadSnapshots.get(snapshotKey);
+    if (existing) {
+        existing.depth += 1;
+    } else {
+        inProcessTaskIndexReadSnapshots.set(snapshotKey, { depth: 1, index: null });
+    }
+    try {
+        return callback();
+    } finally {
+        releaseTaskIndexReadSnapshot(snapshotKey);
+    }
+}
+
 export function rebuildAndPersistIndex(reviewsDir: string): ReviewsIndexMutationResult {
     const indexPath = resolveIndexPath(reviewsDir);
     try {
@@ -1128,7 +1300,7 @@ export function rebuildAndPersistIndex(reviewsDir: string): ReviewsIndexMutation
 
 /**
  * Add or update a single entry in the index without a full rebuild.
- * If the index doesn't exist or is corrupt, a full rebuild is triggered.
+ * If the index is missing, corrupt or stale, a full rebuild is triggered.
  */
 export function upsertEntry(reviewsDir: string, fileName: string): ReviewsIndexMutationResult {
     const indexPath = resolveIndexPath(reviewsDir);
@@ -1174,7 +1346,7 @@ export function upsertEntry(reviewsDir: string, fileName: string): ReviewsIndexM
 
             let index = readIndexFile(indexPath);
 
-            if (!index) {
+            if (!index || isLoadedIndexStale(indexPath, reviewsDir, index, DEFAULT_INDEX_MAX_STALENESS_MS)) {
                 index = rebuildIndex(reviewsDir);
             } else {
                 const existingIdx = index.entries.findIndex(e => e.fileName === fileName);
@@ -1214,7 +1386,7 @@ export function upsertEntry(reviewsDir: string, fileName: string): ReviewsIndexM
 
 /**
  * Remove entries for the given file names from the index.
- * If none of the names are in the index, this is a no-op.
+ * A current index with none of the names is left unchanged.
  */
 export function removeEntries(reviewsDir: string, fileNames: string[]): void {
     if (fileNames.length === 0) return;
@@ -1222,13 +1394,15 @@ export function removeEntries(reviewsDir: string, fileNames: string[]): void {
     withIndexUpdateLock(reviewsDir, () => {
         const indexPath = resolveIndexPath(reviewsDir);
         const removeSet = new Set(fileNames);
-        const index = readIndexFile(indexPath, removeSet);
-        if (!index) return;
+        const cached = readIndexFile(indexPath, removeSet);
+        const index = cached && !isLoadedIndexStale(indexPath, reviewsDir, cached, DEFAULT_INDEX_MAX_STALENESS_MS)
+            ? cached : rebuildIndex(reviewsDir);
+        const stale = index !== cached;
 
         const originalLength = index.entries.length;
         index.entries = index.entries.filter(e => !removeSet.has(e.fileName));
 
-        if (index.entries.length === originalLength) return;
+        if (!stale && index.entries.length === originalLength) return;
 
         refreshIndexDirectoryMetadata(index, reviewsDir);
 
@@ -1258,7 +1432,7 @@ export function invalidateIndex(reviewsDir: string): void {
  * Get all entries for a specific task id.
  */
 export function entriesForTask(index: ReviewsIndex, taskId: string): ReviewsIndexEntry[] {
-    return index.entries.filter(e => e.taskId === taskId);
+    return index.entries.filter(e => { countNextStepWork('visit:review_index_task_entry'); return e.taskId === taskId; });
 }
 
 /**
@@ -1284,6 +1458,7 @@ export function taskIds(index: ReviewsIndex): string[] {
 export function groupByTask(index: ReviewsIndex): Map<string, ReviewsIndexEntry[]> {
     const groups = new Map<string, ReviewsIndexEntry[]>();
     for (const entry of index.entries) {
+        countNextStepWork('visit:review_index_entry');
         const group = groups.get(entry.taskId) || [];
         group.push(entry);
         groups.set(entry.taskId, group);

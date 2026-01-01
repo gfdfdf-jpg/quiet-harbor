@@ -1,5 +1,13 @@
+import { collectImmutableTimelineEvents as collectOrderedTimelineEvents } from './next-step-timeline-readers';
 import * as path from 'node:path';
+import { declaredFileRole, isTestScopePath } from '../../core/file-role-bindings';
+import { resolveReviewReuseClassificationConfig } from '../review-reuse/review-reuse';
+import { isValidatedCompletionFinalizationFailure } from '../completion/completion-finalization-retry';
 
+import {
+    getInternalCloseoutEvidenceKind,
+    normalizeDocImpactInputPath
+} from '../doc-impact/doc-impact';
 import {
     resolveBundleNameForTarget
 } from '../../core/constants';
@@ -28,7 +36,6 @@ import {
     safeReadJson
 } from '../task-audit/task-audit-summary-collectors';
 import {
-    collectOrderedTimelineEvents,
     type TimelineEventEntry
 } from '../completion/completion-evidence';
 import {
@@ -50,6 +57,7 @@ import {
     findLatestTimelineEvent
 } from './next-step-timeline-readers';
 import { isPlainRecord } from '../../core/records';
+import { readCloseoutLinkageRecovery } from '../completion/completion-linkage-recovery';
 
 export interface NextStepProjectMemorySummary {
     enabled: boolean;
@@ -83,7 +91,7 @@ export interface PreflightCycleReadinessOptions {
 
 export interface NextStepCloseoutTimelineSnapshot {
     timelinePath: string;
-    events: TimelineEventEntry[];
+    events: readonly TimelineEventEntry[];
     errors: string[];
 }
 
@@ -131,7 +139,7 @@ function collectCloseoutTimelineEvents(
     eventsRoot: string,
     taskId: string,
     snapshot?: NextStepCloseoutTimelineSnapshot
-): TimelineEventEntry[] {
+): readonly TimelineEventEntry[] {
     const expectedTimelinePath = path.resolve(eventsRoot, `${taskId}.jsonl`);
     const resolvedSnapshotPath = snapshot
         ? path.resolve(snapshot.timelinePath)
@@ -148,13 +156,15 @@ export function isProjectMemoryEvidenceCurrentForCloseout(input: {
     taskId: string;
     docImpactPath: string;
     evidenceCurrent: boolean;
+    fullSuiteValidationEnabled?: boolean;
     timelineSnapshot?: NextStepCloseoutTimelineSnapshot;
 }): boolean {
     if (!input.evidenceCurrent) {
         return false;
     }
     const docImpact = readPassedDocImpactArtifact(input.docImpactPath);
-    if (!docImpact || docImpactClaimsProjectMemoryEvidence(docImpact)) {
+    const requiresDocOrder = Boolean(docImpact && !docImpactClaimsProjectMemoryEvidence(docImpact));
+    if (!input.fullSuiteValidationEnabled && !requiresDocOrder) {
         return true;
     }
     const events = collectCloseoutTimelineEvents(
@@ -162,13 +172,25 @@ export function isProjectMemoryEvidenceCurrentForCloseout(input: {
         input.taskId,
         input.timelineSnapshot
     );
-    const latestProjectMemoryImpact = findLatestTimelineEvent(
-        events,
-        (entry) => entry.event_type === PROJECT_MEMORY_IMPACT_ASSESSED_EVENT
-    );
+    // An evidence-only restart can rerun compile after a passed review gate, making previously current
+    // project-memory evidence older than the full-suite validation that follows it.
+    const latestReviewRestart = input.fullSuiteValidationEnabled ? findLatestTimelineEvent(events, 'REVIEW_CYCLE_RESTARTED') : null;
+    const requiresFullSuiteOrder = latestReviewRestart?.details?.detection_source === 'review_evidence_only';
+    if (!requiresFullSuiteOrder && !requiresDocOrder) return true;
+    const latestProjectMemoryImpact = findLatestTimelineEvent(events, PROJECT_MEMORY_IMPACT_ASSESSED_EVENT);
+    if (requiresFullSuiteOrder) {
+        const fullSuiteEvents = ['FULL_SUITE_VALIDATION_PASSED', 'FULL_SUITE_VALIDATION_WARNED', 'FULL_SUITE_VALIDATION_SKIPPED']
+            .map((eventType) => findLatestTimelineEvent(events, eventType))
+            .filter((event): event is TimelineEventEntry => Boolean(event));
+        const latestFullSuite = fullSuiteEvents.reduce<TimelineEventEntry | null>(
+            (latest, event) => !latest || event.sequence > latest.sequence ? event : latest, null
+        );
+        if (!latestFullSuite || !latestProjectMemoryImpact || latestProjectMemoryImpact.sequence <= latestFullSuite.sequence) return false;
+    }
+    if (!requiresDocOrder) return true;
     const latestDocImpact = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'DOC_IMPACT_ASSESSED'
+        'DOC_IMPACT_ASSESSED'
     );
     return !latestProjectMemoryImpact
         || !latestDocImpact
@@ -194,11 +216,11 @@ function getProjectMemoryOrderOnlyRecoveryReason(
     const events = collectCloseoutTimelineEvents(eventsRoot, taskId, timelineSnapshot);
     const latestPreflight = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'PREFLIGHT_CLASSIFIED'
+        'PREFLIGHT_CLASSIFIED'
     );
     const latestCompletionFailure = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'COMPLETION_GATE_FAILED'
+        'COMPLETION_GATE_FAILED'
     );
     const latestProjectMemoryImpact = findLatestTimelineEvent(
         events,
@@ -206,7 +228,7 @@ function getProjectMemoryOrderOnlyRecoveryReason(
     );
     const latestDocImpact = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'DOC_IMPACT_ASSESSED'
+        'DOC_IMPACT_ASSESSED'
     );
     if (
         !latestPreflight
@@ -339,15 +361,15 @@ function getPassedOrdinaryDocsOnlyDocImpactUpdatedFiles(
     }
     const latestPreflight = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'PREFLIGHT_CLASSIFIED'
+        'PREFLIGHT_CLASSIFIED'
     );
     const latestDocImpactAssessed = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'DOC_IMPACT_ASSESSED'
+        'DOC_IMPACT_ASSESSED'
     );
     const latestCompletionFailure = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'COMPLETION_GATE_FAILED'
+        'COMPLETION_GATE_FAILED'
     );
     if (
         !latestPreflight
@@ -380,6 +402,13 @@ export function buildStaleCompletionFailureDocCloseoutAllowance(
 ): PreflightCycleReadinessOptions {
     if (!preflightWorkspaceReadiness.ready) {
         return {};
+    }
+    if (readCloseoutLinkageRecovery(repoRoot, taskId, preflightPath,
+        timelineSnapshot?.timelinePath || path.join(eventsRoot, `${taskId}.jsonl`))) {
+        return {
+            allowStaleCompletionFailureForDocCloseout: true,
+            staleCompletionFailureDocCloseoutReason: 'canonical follow-up linkage is corrected and all original validation bindings remain unchanged'
+        };
     }
     const projectMemoryOrderRecoveryReason = getProjectMemoryOrderOnlyRecoveryReason(
         eventsRoot,
@@ -450,7 +479,7 @@ export function readPreflightCycleReadiness(
 
     const latestPreflight = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'PREFLIGHT_CLASSIFIED'
+        'PREFLIGHT_CLASSIFIED'
     );
     if (!latestPreflight) {
         return {
@@ -461,7 +490,7 @@ export function readPreflightCycleReadiness(
 
     const latestTaskMode = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'TASK_MODE_ENTERED'
+        'TASK_MODE_ENTERED'
     );
     if (latestTaskMode && latestPreflight.sequence < latestTaskMode.sequence) {
         return {
@@ -472,7 +501,7 @@ export function readPreflightCycleReadiness(
 
     const latestShellSmoke = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'SHELL_SMOKE_PREFLIGHT_RECORDED'
+        'SHELL_SMOKE_PREFLIGHT_RECORDED'
     );
     if (latestShellSmoke && latestPreflight.sequence < latestShellSmoke.sequence) {
         return {
@@ -483,9 +512,13 @@ export function readPreflightCycleReadiness(
 
     const latestCompletionFailure = findLatestTimelineEvent(
         events,
-        (entry) => entry.event_type === 'COMPLETION_GATE_FAILED'
+        'COMPLETION_GATE_FAILED'
     );
-    if (latestCompletionFailure && latestPreflight.sequence < latestCompletionFailure.sequence) {
+    if (
+        latestCompletionFailure
+        && latestPreflight.sequence < latestCompletionFailure.sequence
+        && !isValidatedCompletionFinalizationFailure(latestCompletionFailure)
+    ) {
         if (options.allowStaleCompletionFailureForDocCloseout) {
             return {
                 ready: true,
@@ -527,51 +560,51 @@ function isChangelogPath(filePath: string): boolean {
 
 function getDocImpactChangedFiles(
     preflight: Record<string, unknown> | null,
-    repoRoot: string
+    repoRoot: string,
+    classificationConfig: ResolvedClassificationConfig
 ): string[] {
-    const classificationConfig = getClassificationConfig(repoRoot);
-    return getPreflightChangedFiles(preflight).filter((filePath) => (
-        isDocumentationLikePath(filePath, classificationConfig.ordinary_doc_paths)
-        && !isRuntimeCodeLikePath(filePath, classificationConfig.code_like_regexes, classificationConfig.runtime_roots)
-    ));
+    return getPreflightChangedFiles(preflight)
+        .map((filePath) => normalizeDocImpactInputPath(filePath, repoRoot))
+        .filter((filePath) => (
+            !declaredFileRole(filePath, classificationConfig.file_roles)
+            && isDocumentationLikePath(filePath, classificationConfig.ordinary_doc_paths)
+            && !isRuntimeCodeLikePath(filePath, classificationConfig.code_like_regexes, classificationConfig.runtime_roots)
+        ));
 }
 
 function hasNonDocumentationPreflightScope(
     preflight: Record<string, unknown> | null,
-    repoRoot: string
+    classificationConfig: ResolvedClassificationConfig
 ): boolean {
-    const classificationConfig = getClassificationConfig(repoRoot);
     return getPreflightChangedFiles(preflight).some((filePath) => (
-        !isDocumentationLikePath(filePath, classificationConfig.ordinary_doc_paths)
+        declaredFileRole(filePath, classificationConfig.file_roles) === 'source'
+        || (!isTestScopePath(filePath, classificationConfig.test_trigger_regexes, classificationConfig.file_roles)
+            && !isDocumentationLikePath(filePath, classificationConfig.ordinary_doc_paths))
     ));
-}
-
-function shouldDefaultDocImpactBehaviorChanged(
-    preflight: Record<string, unknown> | null,
-    repoRoot: string,
-    docsUpdated: string[]
-): boolean {
-    const changelogUpdated = docsUpdated.some((filePath) => isChangelogPath(filePath));
-    if (!changelogUpdated) {
-        return false;
-    }
-    return hasNonDocumentationPreflightScope(preflight, repoRoot);
-}
-
-function shouldDefaultInternalOnlyBehaviorChanged(
-    preflight: Record<string, unknown> | null,
-    repoRoot: string,
-    docsUpdated: string[]
-): boolean {
-    const scopeCategory = String(preflight?.scope_category || '').trim().toLowerCase();
-    return docsUpdated.length === 0
-        && scopeCategory !== 'test-only'
-        && hasNonDocumentationPreflightScope(preflight, repoRoot);
 }
 
 export interface DocImpactCommandPlan {
     command: string;
     requiresProjectMemoryBeforeAssessment: boolean;
+}
+
+function buildInternalCloseoutFields(
+    changedFiles: string[],
+    repoRoot: string,
+    requiresInternalBehaviorEvidence: boolean
+): string[] {
+    const evidenceKinds = new Set(changedFiles.map((filePath) => getInternalCloseoutEvidenceKind(filePath, repoRoot)));
+    const fields: string[] = [];
+    if (evidenceKinds.has('internal-changelog')) fields.push('--internal-changelog-updated true');
+    if (evidenceKinds.has('project-memory')) {
+        fields.push('--project-memory-updated true');
+    } else if (requiresInternalBehaviorEvidence) {
+        const memoryImpact = routeProjectMemoryImpact(changedFiles);
+        fields.push(memoryImpact.affectedFileNames.length > 0
+            ? '--project-memory-updated true'
+            : '--project-memory-update-not-needed true');
+    }
+    return fields;
 }
 
 export function buildDocImpactCommandPlan(
@@ -582,13 +615,22 @@ export function buildDocImpactCommandPlan(
     repoRoot: string,
     additionalDocsUpdated: string[] = []
 ): DocImpactCommandPlan {
+    const classificationConfig = resolveReviewReuseClassificationConfig(preflight || {}, repoRoot);
+    const additionalPaths = additionalDocsUpdated
+        .map((entry) => normalizeDocImpactInputPath(entry, repoRoot)).filter(Boolean);
+    const changedFiles = [...getPreflightChangedFiles(preflight), ...additionalPaths]
+        .map((entry) => normalizeDocImpactInputPath(entry, repoRoot));
     const docsUpdated = [...new Set([
-        ...getDocImpactChangedFiles(preflight, repoRoot),
-        ...additionalDocsUpdated.map((entry) => normalizePath(entry)).filter(Boolean)
-    ])].sort();
+        ...getDocImpactChangedFiles(preflight, repoRoot, classificationConfig),
+        ...additionalPaths
+    ].filter((entry) => getInternalCloseoutEvidenceKind(entry, repoRoot) === null
+        && !declaredFileRole(entry, classificationConfig.file_roles)))].sort();
     const changelogUpdated = docsUpdated.some((filePath) => isChangelogPath(filePath));
-    const behaviorChanged = shouldDefaultDocImpactBehaviorChanged(preflight, repoRoot, docsUpdated);
-    const internalOnlyBehaviorChanged = shouldDefaultInternalOnlyBehaviorChanged(preflight, repoRoot, docsUpdated);
+    const behaviorChanged = hasNonDocumentationPreflightScope(preflight, classificationConfig);
+    const internalOnlyBehaviorChanged = docsUpdated.length === 0
+        && String(preflight?.scope_category || '').trim().toLowerCase() !== 'test-only'
+        && behaviorChanged;
+    const requiresInternalBehaviorEvidence = (behaviorChanged || internalOnlyBehaviorChanged) && !changelogUpdated;
     const parts = [
         `${cliPrefix} gate doc-impact-gate`,
         `--task-id ${quoteCommandValue(taskId)}`,
@@ -605,19 +647,16 @@ export function buildDocImpactCommandPlan(
         parts.push('--decision "NO_DOC_UPDATES"');
         parts.push(`--behavior-changed ${internalOnlyBehaviorChanged ? 'true' : 'false'}`);
         parts.push('--changelog-updated false');
-        if (internalOnlyBehaviorChanged) {
-            const memoryImpact = routeProjectMemoryImpact(getPreflightChangedFiles(preflight));
-            parts.push(memoryImpact.affectedFileNames.length > 0
-                ? '--project-memory-updated true'
-                : '--project-memory-update-not-needed true');
-        }
     }
+    parts.push(...buildInternalCloseoutFields(changedFiles, repoRoot, requiresInternalBehaviorEvidence));
     if (requiresSensitiveScopeDocAcknowledgement(preflight)) {
         parts.push('--sensitive-scope-reviewed true');
     }
     parts.push(docsUpdated.length > 0
         ? behaviorChanged
-            ? '--rationale "Changelog and implementation files changed in the current preflight; recording documentation impact as behavior-changing by default. Adjust only if the changelog entry is not user-visible behavior."'
+            ? changelogUpdated
+                ? '--rationale "Changelog and implementation files changed in the current preflight; recording documentation impact as behavior-changing by default. Adjust only if the changelog entry is not user-visible behavior."'
+                : '--rationale "Implementation and documentation changed in the current preflight; record behavior impact with current internal evidence when the public changelog is unchanged."'
             : '--rationale "Documentation or changelog files were changed in the current preflight; next-step records them without requiring a fresh code/test review when non-doc scope is unchanged."'
         : internalOnlyBehaviorChanged
             ? '--rationale "Implementation files changed with no user-facing documentation paths; recording internal-only behavior evidence. Update task-scoped project memory before running if this command reports missing internal evidence."'
@@ -625,7 +664,7 @@ export function buildDocImpactCommandPlan(
     parts.push('--repo-root "."');
     return {
         command: parts.join(' '),
-        requiresProjectMemoryBeforeAssessment: internalOnlyBehaviorChanged
+        requiresProjectMemoryBeforeAssessment: requiresInternalBehaviorEvidence
     };
 }
 

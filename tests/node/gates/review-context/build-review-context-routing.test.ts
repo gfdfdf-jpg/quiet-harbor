@@ -1,3 +1,4 @@
+import { admitLegacyFullSuiteFixture, appendFixtureCompileEvent } from '../../task-test-selection-fixtures';
 import { describe, it } from 'node:test';
 import {
     assert,
@@ -191,12 +192,14 @@ import {
                 task_id: 'T-920',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
+            admitLegacyFullSuiteFixture(repoRoot, 'T-920', preflightPath);
             const preflightSha256 = sha256Text(fs.readFileSync(preflightPath, 'utf8'));
             const compileGateTimestamp = '2026-05-05T00:00:00.000Z';
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-920.jsonl'), JSON.stringify({
+            const compileEvent = {
                 event_type: 'COMPILE_GATE_PASSED',
                 timestamp_utc: compileGateTimestamp
-            }) + '\n', 'utf8');
+            };
+            appendFixtureCompileEvent(repoRoot, 'T-920', compileEvent.timestamp_utc, {});
             fs.writeFileSync(path.join(reviewsRoot, 'T-920-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:00:00.250Z',
                 status: 'PASSED'
@@ -263,13 +266,18 @@ import {
             assert.ok(promptArtifactText.includes('- Matches current preflight: true'));
             assert.ok(promptArtifactText.includes('- Matches current compile gate: true'));
             assert.ok(promptArtifactText.includes('- Cycle binding valid: true'));
-            assert.ok(promptArtifactText.includes('do not rerun full tests.'));
+            assert.ok(promptArtifactText.includes('Do not duplicate a relevant current test run.'));
             assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
             assert.ok(promptArtifactText.includes('never invoke Garda or write task-owned validation logs'));
             assert.equal(promptArtifactText.includes('gate run-intermediate-command'), false);
-            assert.ok(promptArtifactText.includes('Missing prior focused execution evidence is not by itself a finding or residual risk'));
-            assert.ok(promptArtifactText.includes('execute the smallest safe relevant local test or validation command yourself'));
-            assert.ok(promptArtifactText.includes('Record the exact attempted command, command_outcome'));
+            const rolePrompt = result.reviewer_handoff.role_prompt;
+            const rolePromptText = fs.readFileSync(rolePrompt.artifact_path, 'utf8');
+            assert.ok(promptArtifactText.includes(`Role prompt artifact: ${rolePrompt.artifact_path.replace(/\\/g, '/')}`));
+            assert.equal(rolePrompt.artifact_sha256, sha256Text(rolePromptText));
+            assert.ok(rolePromptText.includes('Missing prior focused execution evidence is not by itself a finding or residual risk'));
+            assert.ok(rolePromptText.includes('execute the smallest safe relevant local test or validation command yourself'));
+            assert.ok(rolePromptText.includes('Record the exact attempted command, command_outcome'));
+            assert.ok(rolePromptText.includes('must not invoke Garda'));
             assert.ok(!promptArtifactText.includes('## Commands Run'));
             assert.ok(promptArtifactText.includes('- # pass 91'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -954,12 +962,14 @@ import {
                 task_id: 'T-927',
                 required_reviews: { code: true }
             }, null, 2), 'utf8');
+            admitLegacyFullSuiteFixture(repoRoot, 'T-927', preflightPath);
             const preflightSha256 = sha256Text(fs.readFileSync(preflightPath, 'utf8'));
             const compileGateTimestamp = '2026-05-05T00:30:00.000Z';
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-927.jsonl'), JSON.stringify({
+            const compileEvent = {
                 event_type: 'COMPILE_GATE_PASSED',
                 timestamp_utc: compileGateTimestamp
-            }) + '\n', 'utf8');
+            };
+            appendFixtureCompileEvent(repoRoot, 'T-927', compileEvent.timestamp_utc, {});
             fs.writeFileSync(path.join(reviewsRoot, 'T-927-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:30:00.250Z',
                 status: 'PASSED'
@@ -1011,7 +1021,7 @@ import {
             assert.ok(promptArtifactText.includes('- Required before this review: yes'));
             assert.ok(promptArtifactText.includes('- Placement: after_compile_before_reviews'));
             assert.ok(promptArtifactText.includes('- Duration: 1m 30s (90000 ms)'));
-            assert.ok(promptArtifactText.includes('do not rerun full tests.'));
+            assert.ok(promptArtifactText.includes('Do not duplicate a relevant current test run.'));
             assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
             assert.equal(promptArtifactText.includes('gate run-intermediate-command'), false);
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -1047,12 +1057,14 @@ import {
                 task_id: 'T-928',
                 required_reviews: { code: true }
             }, null, 2), 'utf8');
+            admitLegacyFullSuiteFixture(repoRoot, 'T-928', preflightPath);
             const preflightSha256 = sha256Text(fs.readFileSync(preflightPath, 'utf8'));
             const compileGateTimestamp = '2026-05-05T00:40:00.000Z';
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-928.jsonl'), JSON.stringify({
+            const compileEvent = {
                 event_type: 'COMPILE_GATE_PASSED',
                 timestamp_utc: compileGateTimestamp
-            }) + '\n', 'utf8');
+            };
+            appendFixtureCompileEvent(repoRoot, 'T-928', compileEvent.timestamp_utc, {});
             fs.writeFileSync(path.join(reviewsRoot, 'T-928-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:40:00.250Z',
                 status: 'PASSED'
@@ -1098,7 +1110,7 @@ import {
             assert.equal(result.full_suite_validation?.artifact_freshness, 'current');
 
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
-            assert.ok(promptArtifactText.includes('current review-ready full-suite evidence already covers this review'));
+            assert.ok(promptArtifactText.includes('The configured test command passed for this cycle; this does not prove it covers the task.'));
             assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
             assert.equal(promptArtifactText.includes('gate run-intermediate-command'), false);
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -2172,14 +2184,21 @@ import {
                 runtimeIdentityStatus: 'resolved'
             });
             const preflightPath = path.join(reviewsRoot, 'T-922-preflight.json');
+            fs.writeFileSync(path.join(orchestratorRoot, 'live/config/workflow-config.json'), JSON.stringify({
+                full_suite_validation: { enabled: true, command: 'npm test', placement: 'before_test_review',
+                    timeout_ms: 600000, green_summary_max_lines: 5, red_failure_chunk_lines: 50,
+                    out_of_scope_failure_policy: 'AUDIT_AND_BLOCK' }
+            }));
             fs.writeFileSync(preflightPath, JSON.stringify({
                 task_id: 'T-922',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            const changedFilesSha = '1'.repeat(64);
-            const scopeSha = '2'.repeat(64);
-            const scopeContentSha = '3'.repeat(64);
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-922.jsonl'), JSON.stringify({
+            admitLegacyFullSuiteFixture(repoRoot, 'T-922', preflightPath);
+            const currentScope = JSON.parse(fs.readFileSync(preflightPath, 'utf8')).metrics;
+            const changedFilesSha = currentScope.changed_files_sha256;
+            const scopeSha = currentScope.scope_sha256;
+            const scopeContentSha = currentScope.scope_content_sha256;
+            const compileEvent = {
                 event_type: 'COMPILE_GATE_PASSED',
                 timestamp_utc: '2026-05-05T00:05:00.000Z',
                 details: {
@@ -2189,7 +2208,8 @@ import {
                     preflight_scope_sha256: scopeSha,
                     preflight_scope_content_sha256: scopeContentSha
                 }
-            }) + '\n', 'utf8');
+            };
+            appendFixtureCompileEvent(repoRoot, 'T-922', compileEvent.timestamp_utc, compileEvent.details);
             fs.writeFileSync(path.join(reviewsRoot, 'T-922-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:05:00.250Z',
                 status: 'PASSED',

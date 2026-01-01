@@ -1,5 +1,12 @@
+import { createHash } from 'node:crypto';
+import { cloneFrozenJson, cloneJson } from '../../core/immutable-json';
+import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead } from '../../core/invocation-read-observation';
+import { readInvocationFileContent, readInvocationPathObservation } from '../../core/invocation-file-observation';
+import { countNextStepWork, describeProcessInputs } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { mergeFileRoleBindings, type FileRoleBindings } from '../../core/file-role-bindings';
+import { readProjectValidationFileRoles } from '../../core/project-validation-authority';
 
 import {
     DEFAULT_ORDINARY_DOC_PATHS,
@@ -17,7 +24,21 @@ import {
     normalizeReviewTriggerPolicyFromPaths,
     type ReviewTriggerPolicy
 } from '../../policy/review-trigger-policy';
+import {
+    DEFAULT_API_TRIGGER_REGEXES,
+    DEFAULT_CODE_LIKE_REGEXES,
+    DEFAULT_DB_TRIGGER_REGEXES,
+    DEFAULT_DEPENDENCY_TRIGGER_REGEXES,
+    DEFAULT_INFRA_TRIGGER_REGEXES,
+    DEFAULT_PERFORMANCE_TRIGGER_REGEXES,
+    DEFAULT_RUNTIME_ROOTS
+} from '../../policy/default-path-regexes';
 import { resolveGateExecutionPath } from '../isolation/isolation-sandbox';
+import {
+    DEFAULT_TRIGGER_NAME_TOKENS,
+    normalizeTriggerNameTokens,
+    TRIGGER_NAME_TOKENS_CONFIG_KEY
+} from './trigger-name-tokens';
 import {
     getProtectedControlPlaneRoots,
     normalizePath,
@@ -49,12 +70,14 @@ export interface ClassificationConfig {
     sql_or_migration_regexes: string[];
     test_refactor_changed_lines_threshold: number;
     triggers: TriggerConfig;
+    trigger_name_tokens: Record<string, string[]>;
     code_like_regexes: string[];
     protected_control_plane_roots: string[];
     ordinary_doc_paths: string[];
 }
 
 export interface ResolvedClassificationConfig {
+    file_roles?: FileRoleBindings;
     source: string;
     config_path: string;
     metrics_path: string;
@@ -73,6 +96,9 @@ export interface ResolvedClassificationConfig {
     test_trigger_regexes: string[];
     test_refactor_structural_trigger_regexes: string[];
     performance_trigger_regexes: string[];
+    /** Whole file-name words that trigger the lane for code-like files, independent of folder layout. */
+    security_trigger_name_tokens?: string[];
+    db_trigger_name_tokens?: string[];
     code_like_regexes: string[];
     protected_control_plane_roots: string[];
     ordinary_doc_paths: string[];
@@ -84,6 +110,7 @@ interface MatchConfiguredRootOptions {
 }
 
 export interface ClassifyChangeOptions {
+    declaredTestPaths?: readonly string[];
     normalizedFiles?: string[];
     repoRoot?: string;
     isSourceCheckout?: boolean;
@@ -112,7 +139,7 @@ export interface GetClassificationConfigOptions {
 export function getDefaultClassificationConfig(repoRoot: string): ClassificationConfig {
     return {
         metrics_path: orchestratorRelativePath(repoRoot, 'runtime/metrics.jsonl'),
-        runtime_roots: ['src/', 'app/', 'apps/', 'backend/', 'frontend/', 'web/', 'api/', 'services/', 'packages/'],
+        runtime_roots: [...DEFAULT_RUNTIME_ROOTS],
         fast_path_roots: ['frontend/', 'web/', 'ui/', 'mobile/', 'apps/'],
         fast_path_allowed_regexes: [
             '^.+\\.(ts|tsx|js|jsx|vue|svelte|css|scss|sass|less|html)$',
@@ -124,52 +151,22 @@ export function getDefaultClassificationConfig(repoRoot: string): Classification
         sql_or_migration_regexes: ['\\.sql$', '(^|/)(db|database|migrations?|schema)(/|$)'],
         test_refactor_changed_lines_threshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold,
         triggers: {
-            db: [
-                '(^|/)(db|database|migrations?|schema)(/|$)',
-                '\\.sql$',
-                '(Repository|Dao|Specification|Query|Migration)[^/]*\\.(java|kt|ts|js|py|go|cs|rb|php)$',
-                '(typeorm|prisma|flyway|liquibase|alembic|knex|sequelize)'
-            ],
+            db: [...DEFAULT_DB_TRIGGER_REGEXES],
             security: [
                 '(^|/)(auth|security|oauth|jwt|token|rbac|acl|keycloak|okta|saml|openid|mfa|crypt|encryption|certificate|secret|vault|webhook|payment|checkout|billing)(/|\\.|$)'
             ],
-            api: [
-                '(^|/)(controllers?|routes?|handlers?|endpoints?|graphql)(/|\\.|$)',
-                '(Request|Response|Dto|DTO|Contract|Schema)[^/]*\\.(java|kt|ts|tsx|js|jsx|py|go|cs|rb|php)$',
-                '(^|/)(openapi|swagger)\\.(ya?ml|json)$'
-            ],
-            dependency: [
-                '(^|/)pom\\.xml$',
-                '(^|/)build\\.gradle(\\.kts)?$',
-                '(^|/)settings\\.gradle(\\.kts)?$',
-                '(^|/)package\\.json$',
-                '(^|/)package-lock\\.json$',
-                '(^|/)pnpm-lock\\.yaml$',
-                '(^|/)yarn\\.lock$',
-                '(^|/)requirements(\\.txt|-dev\\.txt)?$',
-                '(^|/)poetry\\.lock$',
-                '(^|/)pyproject\\.toml$',
-                '(^|/)go\\.mod$',
-                '(^|/)go\\.sum$',
-                '(^|/)Cargo\\.toml$',
-                '(^|/)Cargo\\.lock$',
-                '(^|/)composer\\.json$',
-                '(^|/)Gemfile(\\.lock)?$'
-            ],
-            infra: [
-                '(^|/)Dockerfile(\\..+)?$',
-                '(^|/)docker-compose(\\.[^/]+)?\\.ya?ml$',
-                '(^|/)(terraform|infra|infrastructure|helm|k8s|kubernetes)(/|$)',
-                '(^|/)\\.github/workflows/'
-            ],
+            api: [...DEFAULT_API_TRIGGER_REGEXES],
+            dependency: [...DEFAULT_DEPENDENCY_TRIGGER_REGEXES],
+            infra: [...DEFAULT_INFRA_TRIGGER_REGEXES],
             refactor: [...DEFAULT_REVIEW_TRIGGER_POLICY.refactor_path_regexes],
             test: [...DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes],
-            performance: [
-                '(Cache|Redis|Elasticsearch|Search|Query|Benchmark|Profiling)[^/]*\\.(java|kt|ts|js|py|go|cs|rb|php)$',
-                '(^|/)(performance|perf|benchmark)/'
-            ]
+            performance: [...DEFAULT_PERFORMANCE_TRIGGER_REGEXES]
         },
-        code_like_regexes: ['\\.(java|kt|kts|groovy|ts|tsx|js|jsx|cjs|mjs|cs|go|py|rb|php|rs)$'],
+        trigger_name_tokens: {
+            security: [...DEFAULT_TRIGGER_NAME_TOKENS.security],
+            db: [...DEFAULT_TRIGGER_NAME_TOKENS.db]
+        },
+        code_like_regexes: [...DEFAULT_CODE_LIKE_REGEXES],
         protected_control_plane_roots: getProtectedControlPlaneRoots(repoRoot),
         ordinary_doc_paths: [...DEFAULT_ORDINARY_DOC_PATHS]
     };
@@ -178,18 +175,41 @@ export function getDefaultClassificationConfig(repoRoot: string): Classification
 /**
  * Load classification config from paths.json with defaults.
  */
-export function getClassificationConfig(
+const CLASSIFICATION_CONFIG = createInvocationReadMemoKey<ResolvedClassificationConfig>('resolved-classification-config');
+
+export function getClassificationConfig(repoRoot: string, options: GetClassificationConfigOptions = {}): ResolvedClassificationConfig {
+    if (!isInvocationReadObservationActive()) return deriveClassificationConfig(repoRoot, options);
+    const identity = describeProcessInputs([path.resolve(repoRoot), options]);
+    countNextStepWork('classification_config_key_characters', identity.text.length);
+    if (identity.opaque) return deriveClassificationConfig(repoRoot, options);
+    return cloneJson(memoizeInvocationRead(CLASSIFICATION_CONFIG, identity.text,
+        () => cloneFrozenJson(deriveClassificationConfig(repoRoot, options))).value);
+}
+
+function readClassificationConfigText(configPath: string): string {
+    const content = readInvocationFileContent(configPath);
+    if (!content) return fs.readFileSync(configPath, 'utf8');
+    if (content.size <= 128 * 1024 * 1024) return content.copyBytes().toString('utf8');
+    const bytes = fs.readFileSync(configPath);
+    if (createHash('sha256').update(bytes).digest('hex') !== content.sha256)
+        throw new Error('Classification config changed after observation: ' + configPath);
+    return bytes.toString('utf8');
+}
+
+function deriveClassificationConfig(
     repoRoot: string,
     options: GetClassificationConfigOptions = {}
 ): ResolvedClassificationConfig {
+    countNextStepWork('derive:classification_config');
     const defaults = getDefaultClassificationConfig(repoRoot);
     const configPath = resolveGateExecutionPath(repoRoot, 'live/config/paths.json');
     let source = 'defaults';
     let rawPathsConfig: Record<string, unknown> = {};
 
+    readInvocationPathObservation(configPath);
     if (fs.existsSync(configPath)) {
         try {
-            const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+            const raw = JSON.parse(readClassificationConfigText(configPath)) as Record<string, unknown>;
             rawPathsConfig = raw;
             for (const key of [
                 'metrics_path', 'runtime_roots', 'fast_path_roots',
@@ -206,6 +226,10 @@ export function getClassificationConfig(
                         defaults.triggers[triggerKey] = rawTriggers[triggerKey] as string[];
                     }
                 }
+            }
+            if (raw[TRIGGER_NAME_TOKENS_CONFIG_KEY] !== undefined) {
+                const configured = normalizeTriggerNameTokens(raw[TRIGGER_NAME_TOKENS_CONFIG_KEY], `paths.${TRIGGER_NAME_TOKENS_CONFIG_KEY}`);
+                defaults.trigger_name_tokens = { ...defaults.trigger_name_tokens, ...configured };
             }
             source = 'paths_json';
         } catch (error: unknown) {
@@ -226,8 +250,16 @@ export function getClassificationConfig(
         `paths.${ORDINARY_DOC_PATHS_CONFIG_KEY}`,
         { allowScalar: true }
     );
+    const fileRoles = mergeFileRoleBindings(reviewTriggerPolicy.file_roles ?? {}, readProjectValidationFileRoles(repoRoot));
+    const protectedControlPlaneRoots = normalizeProtectedControlPlaneRoots(toStringArray(defaults.protected_control_plane_roots));
+    for (const [file, role] of Object.entries(fileRoles)) {
+        if (role === 'test' && testPathPrefix(file, protectedControlPlaneRoots)) {
+            throw new Error(`Declared test role cannot downgrade protected control-plane scope: ${file}`);
+        }
+    }
 
     return {
+        ...(Object.keys(fileRoles).length > 0 ? { file_roles: fileRoles } : {}),
         source: options.reviewTriggerPolicy ? 'task_profile_policy_snapshot' : source,
         config_path: toPosix(path.resolve(configPath)),
         metrics_path: String(defaults.metrics_path),
@@ -246,14 +278,17 @@ export function getClassificationConfig(
         test_trigger_regexes: [...reviewTriggerPolicy.test_path_regexes],
         test_refactor_structural_trigger_regexes: [...reviewTriggerPolicy.test_refactor_structural_path_regexes],
         performance_trigger_regexes: toStringArray(defaults.triggers.performance),
+        security_trigger_name_tokens: [...(defaults.trigger_name_tokens.security ?? [])],
+        db_trigger_name_tokens: [...(defaults.trigger_name_tokens.db ?? [])],
         code_like_regexes: toStringArray(defaults.code_like_regexes),
-        protected_control_plane_roots: normalizeProtectedControlPlaneRoots(toStringArray(defaults.protected_control_plane_roots)),
+        protected_control_plane_roots: protectedControlPlaneRoots,
         ordinary_doc_paths: ordinaryDocPaths
     };
 }
 
 function validateClassificationReviewTriggerPolicy(policy: ReviewTriggerPolicy): ReviewTriggerPolicy {
     return normalizeReviewTriggerPolicyFromPaths({
+        file_roles: policy.file_roles,
         test_refactor_changed_lines_threshold: policy.test_refactor_changed_lines_threshold,
         triggers: {
             refactor: policy.refactor_path_regexes,
