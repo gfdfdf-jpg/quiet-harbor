@@ -5,7 +5,7 @@ import { sha256RedactedJsonPayload } from '../../core/redaction';
 import { isPlainRecord } from '../../core/records';
 import { inspectTaskEventFile } from '../../gate-runtime/task-events';
 import { readRestartReviewClassification } from './review-remediation-classification-evidence';
-import { collectReviewRemediationProtectedBoundarySignals, getReviewRemediationModeAssessmentViolations,
+import { collectReviewRemediationProtectedBoundarySignals, hasOnlyLaneOwnFullReviewReasons, getReviewRemediationModeAssessmentViolations,
     hasReviewRemediationPolicySourceChange, PROTECTED_BOUNDARY_SIGNAL_OWNERS,
     resolveReviewRemediationModePolicyFromSnapshot, resolveReviewRemediationScopeReviewTypes } from '../../policy/review-remediation-mode-policy';
 import { normalizePath } from '../shared/helpers';
@@ -64,11 +64,16 @@ function getScopeBindingViolations(classification: ReviewRemediationDecisionClas
         changedFilesCount: classification.delta.changed_files.length, changedLinesTotal: classification.delta.changed_lines_total
     }), ...getReviewRemediationScopeReviewTypesViolations({
         repoRoot,
-        delta: classification.delta, profilePolicySnapshot: classification.profilePolicySnapshot
+        delta: classification.delta, profilePolicySnapshot: classification.profilePolicySnapshot,
+        authenticatedPreflightSha256: decision && 'preflight_sha256' in decision
+            && typeof decision.preflight_sha256 === 'string' ? decision.preflight_sha256 : undefined
     })];
 }
 
-/** Authenticate a carried lane's cumulative fix against that lane's own passed review. */
+/**
+ * Authenticate a lane's cumulative fix against that lane's own last review, passed or failed. A failed review's
+ * fix-now findings are reconciled from that lane's own baseline, as for the review that started the restart.
+ */
 function getLaneDelta(classification: Extract<ReviewRemediationDecisionClassification, { source: 'delta' }>,
     decision: AuthoritativeReviewRemediationDecision, reviewType: string): ReviewRemediationDeltaClassification {
     const parent = classification.delta;
@@ -76,23 +81,26 @@ function getLaneDelta(classification: Extract<ReviewRemediationDecisionClassific
     if (!candidate) return parent;
     const lane = decision.lane_decisions.find((entry) => entry.review_type === reviewType);
     const candidateScope = resolveReviewRemediationScopeReviewTypes(candidate.mode_policy_assessment);
-    if (parent.full_review_required || candidate.full_review_required || !lane?.invalidated || lane.mode !== 'DELTA'
+    // FULL reasons that belong only to the review that started the restart leave the other reviews to their own measure.
+    const parentAllowsLane = parent.full_review_required
+        ? hasOnlyLaneOwnFullReviewReasons(parent) && reviewType !== parent.review_type
+            && !parent.mode_policy_assessment?.full_review_types?.includes(reviewType)
+        : parent.mode_policy_assessment?.delta_eligible_review_types.includes(reviewType) === true;
+    if (!parentAllowsLane || candidate.full_review_required || lane?.mode !== 'DELTA'
         || candidate.task_id !== parent.task_id || candidate.review_type !== reviewType
-        || !parent.mode_policy_assessment?.delta_eligible_review_types.includes(reviewType)
         || !candidate.mode_policy_assessment?.delta_eligible_review_types.includes(reviewType)
         || !candidateScope?.includes(reviewType)
         || JSON.stringify(candidate.scope.full_review_scope) !== JSON.stringify(parent.scope.full_review_scope)
         || getReviewRemediationDeltaClassificationViolations(candidate).length) {
         throw new Error(`Carried DELTA for '${reviewType}' has invalid classification or scope.`);
     }
-    const baseline = readAuthenticatedBaseline(candidate);
-    if (baseline.fix_now_items.length !== 0) throw new Error(`Carried DELTA for '${reviewType}' does not start from a passed review.`);
+    readAuthenticatedBaseline(candidate);
     const childClassification = { ...classification, delta: candidate };
-    const scopeViolations = getScopeBindingViolations(childClassification);
+    const scopeViolations = getScopeBindingViolations(childClassification, decision);
     const historyViolations = getReviewRemediationDeltaHistoryViolations({
         repoRoot: resolveRemediationRepositoryRoot(candidate.baseline.artifact_path), delta: candidate, reviewType,
         profilePolicySnapshot: classification.profilePolicySnapshot,
-        timelineBoundaryClassificationSha256: parent.classification_sha256, requirePassedOrigin: true
+        timelineBoundaryClassificationSha256: parent.classification_sha256
     });
     if (scopeViolations.length || historyViolations.length) {
         throw new Error(`Carried DELTA for '${reviewType}' is not authenticated: ${[...scopeViolations, ...historyViolations].join(' ')}`);
@@ -166,13 +174,20 @@ export interface ReviewRemediationReviewContractValidationAuthority {
     authoritativeDecision: ReviewRemediationAuthoritativeDecisionBinding | null;
     authoritativeClassification: ReviewRemediationDecisionClassification | null;
     acceptedCurrentPassReplacement?: boolean;
+    /** Native preservation authority for unchanged reviewed work. The execution contract keeps its original preflight. */
+    preserved_current_scope?: {
+        current_preflight_sha256: string;
+        preserving_decision_sha256: string;
+        preserving_classification_sha256: string;
+    };
 }
 
 /**
  * Receipt trees kept through the current fix and consecutive authenticated decisions whose trees link up.
  */
 export function resolveFixPreservedTreeStateSha256s(
-    authority: ReviewRemediationReviewContractValidationAuthority | null
+    authority: Pick<ReviewRemediationReviewContractValidationAuthority,
+        'taskId' | 'reviewType' | 'authoritativeDecision' | 'authoritativeClassification'> | null
 ): string[] {
     const decision = authority?.authoritativeDecision;
     const classification = authority?.authoritativeClassification;
@@ -327,12 +342,6 @@ const REVIEW_CONTRACT_RECONCILIATION_KEYS = [
     'protected_open_finding_ids_sha256',
     'resolvable_finding_ids',
     'resolvable_finding_ids_sha256'
-] as const;
-const REVIEWER_REMEDIATION_COVERAGE_KEYS = [
-    'contract_sha256',
-    'covered_delta_targets',
-    'inspected_prior_finding_ids',
-    'mode'
 ] as const;
 
 function hasExactKeys(value: Record<string, unknown>, expectedKeys: readonly string[]): boolean {
@@ -580,8 +589,7 @@ export function getRemediationContractClassificationBindingViolations(
                 violations.push(...getReviewRemediationDeltaHistoryViolations({
                     repoRoot: resolveRemediationRepositoryRoot(delta.baseline.artifact_path), delta,
                     reviewType: contract.review_type, profilePolicySnapshot: classification.profilePolicySnapshot,
-                    ...(delta !== parentDelta ? { timelineBoundaryClassificationSha256: parentDelta.classification_sha256,
-                        requirePassedOrigin: true } : {})
+                    ...(delta !== parentDelta ? { timelineBoundaryClassificationSha256: parentDelta.classification_sha256 } : {})
                 }));
                 if (delta.mode_policy_assessment && !delta.mode_policy_assessment.delta_eligible_review_types.includes(contract.review_type)) {
                     violations.push('DELTA review lane is not eligible under the authenticated mode assessment.');
@@ -601,7 +609,10 @@ export function getRemediationContractClassificationBindingViolations(
             && Array.isArray(delta.scope.optional_context_files)
             ? delta.scope
             : null;
-        if (deltaScope) {
+        // A DELTA review reads targets inside the classification's scope, so its contract carries that scope.
+        // A lane in FULL reviews its own current preflight scope, which the caller checks against the
+        // authenticated preflight; the origin lane's DELTA union (the baseline files too) does not bound it.
+        if (contract.mode === 'DELTA' && deltaScope) {
             const expectedFullScope = normalizeCanonicalPaths(deltaScope.full_review_scope);
             if (JSON.stringify(contract.full_review_scope) !== JSON.stringify(expectedFullScope)) {
                 violations.push(
@@ -745,8 +756,7 @@ export function buildReviewRemediationReviewContract(options: {
             const historyViolations = getReviewRemediationDeltaHistoryViolations({
                 repoRoot: resolveRemediationRepositoryRoot(delta.baseline.artifact_path), delta, reviewType,
                 profilePolicySnapshot: classification?.source === 'delta' ? classification.profilePolicySnapshot : null,
-                ...(delta !== parentDelta ? { timelineBoundaryClassificationSha256: parentDelta!.classification_sha256,
-                    requirePassedOrigin: true } : {})
+                ...(delta !== parentDelta ? { timelineBoundaryClassificationSha256: parentDelta!.classification_sha256 } : {})
             });
             if (historyViolations.length) throw new Error(historyViolations.join(' '));
         }
@@ -1213,6 +1223,17 @@ export function getReviewRemediationReviewContractViolations(
     return violations;
 }
 
+export function buildReviewerRemediationCoverageDeclaration(
+    contract: ReviewRemediationReviewContract
+): ReviewerRemediationCoverageDeclaration {
+    return {
+        mode: contract.mode,
+        contract_sha256: contract.contract_sha256,
+        covered_delta_targets: contract.delta?.required_delta_targets ?? [],
+        inspected_prior_finding_ids: contract.finding_reconciliation.resolvable_finding_ids
+    };
+}
+
 export function getReviewerRemediationCoverageViolations(
     declaration: unknown,
     contract: ReviewRemediationReviewContract
@@ -1221,15 +1242,16 @@ export function getReviewerRemediationCoverageViolations(
         return ['review_execution evidence declaration is required.'];
     }
     const violations: string[] = [];
-    if (!hasExactKeys(declaration, REVIEWER_REMEDIATION_COVERAGE_KEYS)) {
+    const expected = buildReviewerRemediationCoverageDeclaration(contract);
+    if (!hasExactKeys(declaration, Object.keys(expected))) {
         violations.push(
             'review_execution evidence declaration must contain exactly the canonical fields.'
         );
     }
-    if (declaration.mode !== contract.mode) {
-        violations.push(`review_execution evidence mode must be '${contract.mode}'.`);
+    if (declaration.mode !== expected.mode) {
+        violations.push(`review_execution evidence mode must be '${expected.mode}'.`);
     }
-    if (declaration.contract_sha256 !== contract.contract_sha256) {
+    if (declaration.contract_sha256 !== expected.contract_sha256) {
         violations.push('review_execution evidence contract_sha256 does not match the launch contract.');
     }
     const rawCoveredTargets = Array.isArray(declaration.covered_delta_targets)
@@ -1242,8 +1264,7 @@ export function getReviewerRemediationCoverageViolations(
             'review_execution evidence covered_delta_targets must be a present, canonical, duplicate-free string array.'
         );
     }
-    const expectedTargets = contract.delta?.required_delta_targets ?? [];
-    if (JSON.stringify(coveredTargets) !== JSON.stringify(expectedTargets)) {
+    if (JSON.stringify(coveredTargets) !== JSON.stringify(expected.covered_delta_targets)) {
         violations.push('review_execution evidence must exhaust every assigned delta target exactly once.');
     }
     const rawInspectedFindingIds = Array.isArray(declaration.inspected_prior_finding_ids)
@@ -1259,7 +1280,7 @@ export function getReviewerRemediationCoverageViolations(
             'review_execution evidence inspected_prior_finding_ids must be a present, canonical, duplicate-free string array.'
         );
     }
-    if (JSON.stringify(inspectedFindingIds) !== JSON.stringify(contract.finding_reconciliation.resolvable_finding_ids)) {
+    if (JSON.stringify(inspectedFindingIds) !== JSON.stringify(expected.inspected_prior_finding_ids)) {
         violations.push(
             'review_execution evidence may inspect only, and must exhaust, prior findings covered by the current delta.'
         );

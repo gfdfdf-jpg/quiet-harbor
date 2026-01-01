@@ -37,7 +37,8 @@ import { hasTestFirstExpectedRedDeclaration } from '../../../../gates/test-first
 import { executeCommandAsync, splitCommandLine } from '../../../gate-cli/gates-subprocess';
 import { buildNextStepRecoveryCommand } from '../compile/compile-flow-shared-evidence';
 import { runRecipeCommand } from './recipe-command-flow';
-import { getCurrentIntermediateTestTargets, hasReportedFailedTestCase, isLiteralIntermediateInvocation, observeNativeIntermediateScope } from './intermediate-command-scope';
+import { getCurrentIntermediateTestTargets, isLiteralIntermediateInvocation, observeNativeIntermediateScope } from './intermediate-command-scope';
+import { classifyExpectedRedOutput } from '../../../../gates/full-suite/full-suite-validation-failure-evidence';
 
 const ALLOWED_COMMAND_SOURCES = ['node-test', 'targeted-test', 'typecheck', 'validation'] as const;
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -374,9 +375,6 @@ function readExpectedFailurePreflightBinding(options: {
     }
     if (String(preflight.task_id || '').trim() !== options.taskId) {
         throw new Error('--expect-failure preflight task_id must match --task-id.');
-    }
-    if (String(preflight.scope_category || '').trim().toLowerCase() !== 'test-only') {
-        throw new Error('--expect-failure requires a current test-only preflight scope.');
     }
     const taskEntry = readTaskQueueEntries(options.repoRoot).get(options.taskId);
     if (!hasTestFirstExpectedRedDeclaration(taskEntry)) {
@@ -759,12 +757,17 @@ export async function runIntermediateCommandCommand(
         }
         const outputArtifactSizeBytes = fs.statSync(artifacts.outputPath).size;
         let semanticCandidate = false;
-        if (expectFailure && selectionBinding?.before.cases.length && result.exitCode > 0
+        // RED is a failed test, never a build, compile, dependency or timeout stop.
+        const testFailure = expectFailure && result.exitCode > 0 ? classifyExpectedRedOutput(rawLines) : null;
+        const redTargets = selectionBinding ? getCurrentIntermediateTestTargets(repoRoot, command,
+            nativeScopeBefore.changed_files, selectionBinding.before) : [];
+        if (expectFailure && selectionBinding && redTargets.length > 0 && result.exitCode > 0
             && !result.timedOut && !result.cancelled && result.invocations?.length === 1
             && !result.terminationSignal && !result.outputTruncated && result.sinkError === undefined
             && result.invocations[0].exitCode === result.exitCode && !result.invocations[0].executionError
             && nativeScopeAfter?.preflight_sha256 === nativeScopeBefore.preflight_sha256
             && nativeScopeAfter?.scope_content_sha256 === nativeScopeBefore.scope_content_sha256
+            && testFailure !== 'not-test-failure'
             && selectionBinding.before.cases.every(claim => nativeScopeBefore.changed_files.includes(claim.source))) {
             try {
                 assertCurrentIntermediateSelection(repoRoot, selectionBinding, selectionBinding.before.sources
@@ -778,7 +781,7 @@ export async function runIntermediateCommandCommand(
                 ? 'FAILED'
                 : result.exitCode === EXIT_SUCCESS
                     ? 'UNEXPECTED_PASS'
-                    : hasReportedFailedTestCase(streamOutput) ? 'EXPECTED_FAILURE' : semanticCandidate ? 'PENDING_REVIEW' : 'FAILED'
+                    : semanticCandidate ? 'PENDING_REVIEW' : 'FAILED'
             : result.exitCode === EXIT_SUCCESS
                 ? 'PASSED'
                 : 'FAILED';
@@ -791,13 +794,19 @@ export async function runIntermediateCommandCommand(
             artifacts.artifactPath,
             artifacts.outputPath,
         );
-        const visibleLines = status === 'PASSED' ? statusLines : [...statusLines, ...reports?.violations ?? [], ...boundedTail(rawLines)];
+        const redRefusal = testFailure === 'not-test-failure' && status === 'FAILED'
+            ? ['Reason: the tests did not run to a failed test, so this is not a RED. Fix the build (for example add -am for a '
+                + 'Maven submodule so its dependencies are built; if the test does not compile because the class under test does not '
+                + 'exist yet, add a minimal stub so the test compiles and fails on an assertion), make sure the command runs the task '
+                + 'tests, and rerun it with --expect-failure.']
+            : [];
+        const visibleLines = status === 'PASSED' ? statusLines : [...statusLines, ...redRefusal, ...reports?.violations ?? [], ...boundedTail(rawLines)];
         const telemetry = buildOutputTelemetry(rawLines, visibleLines, {
             filterMode: 'compact_summary',
             parserName: 'intermediate-command',
             parserStrategy: status === 'PASSED'
                 ? 'status_summary'
-                : status === 'EXPECTED_FAILURE'
+                : status === 'PENDING_REVIEW'
                     ? 'bounded_expected_failure_tail'
                     : 'bounded_failure_tail',
         });
@@ -865,7 +874,7 @@ export async function runIntermediateCommandCommand(
         const outputLines = [...visibleLines, `OutputTelemetry: ${formatTelemetryLine(telemetry)}`];
         return {
             exitCode: reports?.violations.length ? EXIT_GATE_FAILURE : expectFailure
-                ? (status === 'EXPECTED_FAILURE' || status === 'PENDING_REVIEW' ? EXIT_SUCCESS : EXIT_GATE_FAILURE)
+                ? (status === 'PENDING_REVIEW' ? EXIT_SUCCESS : EXIT_GATE_FAILURE)
                 : result.exitCode,
             outputLines: savingsLine ? [...outputLines, savingsLine] : outputLines,
         };

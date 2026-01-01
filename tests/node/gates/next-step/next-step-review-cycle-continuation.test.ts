@@ -31,6 +31,7 @@ import {
     restoreSplitRequiredWip
 } from '../../../../src/gates/split-required/split-required-wip';
 import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 const requireFromTest = createRequire(__filename);
@@ -258,6 +259,7 @@ describe('gates/next-step review cycle continuation', () => {
             output_path: normalizeForTimeline(path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`)),
             effective_review_snapshot: stalePreflight.effective_review_snapshot
         });
+        appendCycleRestarts(repoRoot, 2);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
@@ -459,13 +461,14 @@ describe('gates/next-step review cycle continuation', () => {
             reason: 'scope changed after one-shot continuation approval',
             effective_review_snapshot: refreshedPreflight.effective_review_snapshot
         });
+        appendCycleRestarts(repoRoot, 2);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
         assert.equal(result.next_gate, 'review-cycle-attempt-guard');
         assert.ok(text.includes('Review cycle one-shot continuation expired'));
-        assert.ok(text.includes('expired after PREFLIGHT_CLASSIFIED'));
+        assert.ok(text.includes('expired after REVIEW_CYCLE_RESTARTED'));
         assert.equal(result.commands.some((command) => command.label === 'Record one-shot review-cycle continuation'), false);
         assert.equal(result.commands[0]?.label, 'Record review-cycle split decision');
         assert.equal(result.review_cycle_block?.choices.includes('allow_one_more_cycle'), false);
@@ -515,6 +518,52 @@ describe('gates/next-step review cycle continuation', () => {
         assert.ok(
             secondResult.outputLines.some((line) => line.includes('already recorded for the current task attempt'))
         );
+    });
+
+    it('keeps the continuation through the rework preflight and first restart, and expires it on the second restart', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        writeReviewCycleContinuation(repoRoot, TASK_ID, {
+            baselineTotalNonTestReviewCount: 12,
+            baselineFailedNonTestReviewCount: 10,
+            maxTotalNonTestReviews: 30,
+            maxFailedNonTestReviews: 10
+        });
+        appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_CLASSIFIED', 'INFO', { reason: 'rework after the approval' });
+        appendEvent(repoRoot, TASK_ID, 'COMPILE_GATE_PASSED', 'PASS', {});
+        appendCycleRestarts(repoRoot, 1);
+        const assess = () => assessReviewCycleContinuationEvidence({
+            repoRoot,
+            reviewsRoot: reviewsRoot(repoRoot),
+            eventsRoot: eventsRoot(repoRoot),
+            taskId: TASK_ID,
+            evaluation: {
+                active: true,
+                action: 'BLOCK_FOR_OPERATOR_DECISION',
+                auto_split_enabled: true,
+                max_failed_non_test_reviews: 10,
+                max_total_non_test_reviews: 30,
+                total_non_test_review_count: 12,
+                failed_non_test_review_count: 10,
+                counts_by_review_type: {},
+                excluded_review_types: ['test'],
+                violations: [{ metric: 'failed_non_test_review_count', actual: 10, limit: 10 }],
+                should_block: true,
+                summary_line: 'Review cycle guard blocked after failed non-test reviews.'
+            },
+            reviewPhase: {
+                required_review_types: ['code', 'security', 'api', 'test'],
+                pending_required_review_types: ['code', 'security', 'api', 'test']
+            }
+        });
+
+        const active = assess();
+        assert.equal(active.status, 'ACTIVE', active.reason);
+
+        appendCycleRestarts(repoRoot, 1);
+        const expired = assess();
+        assert.equal(expired.status, 'EXPIRED');
+        assert.ok(expired.reason.includes('expired after REVIEW_CYCLE_RESTARTED'), expired.reason);
     });
 
     it('expires phase-based one-shot continuation after a failed non-test review cycle', () => {
@@ -824,6 +873,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         ...(preflightPath ? { preflight_path: normalizeForTimeline(preflightPath) } : {}),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -856,6 +906,12 @@ function writePreflight(repoRoot: string, taskId: string, requiredReviews: Recor
     });
     seedRulePack(repoRoot, taskId, 'POST_PREFLIGHT', preflightPath);
     return preflightPath;
+}
+
+function appendCycleRestarts(repoRoot: string, count: number): void {
+    for (let index = 0; index < count; index += 1) {
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_CYCLE_RESTARTED', 'PASS', { reason: `review cycle restart ${index + 1}` });
+    }
 }
 
 function writeReviewCycleContinuation(

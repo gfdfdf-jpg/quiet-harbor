@@ -92,8 +92,41 @@ test('resolveNextStepPreGuardRoute blocks frozen deferred findings before ordina
     assert.ok(route);
     assert.equal(route.nextGate, 'post-review-source-mutation-guard');
     assert.equal(route.title, 'Stop unauthorized post-review source mutation.');
-    assert.equal(route.commands.length, 0);
+    // Without an operator intent-change command the guard still names the restore route.
+    assert.equal(route.commands.length, 1);
+    assert.equal(route.commands[0].command, 'node bin/garda.js next-step "T-1" --repo-root "."');
+    assert.match(route.commands[0].label, /restore source, test and config to the frozen preflight state/u);
     assert.match(route.reason, /freezes parent source remediation/);
+});
+
+test('a blocked post-review source mutation guard always names a route (meta-check)', () => {
+    const operatorCommand = 'node bin/garda.js gate restart-coherent-cycle --task-id "T-1" --task-intent "<operator-stated task intent>" '
+        + '--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"';
+    const variants: NonNullable<NextStepPreGuardRoutingOptions['postReviewSourceMutationGuard']>[] = [
+        { blocked: true, reason: 'frozen deferred finding' },
+        { blocked: true, reason: 'frozen deferred finding', navigatorCommand: 'node bin/garda.js next-step "T-1"' },
+        { blocked: true, reason: 'frozen deferred finding', operatorIntentChangeCommand: operatorCommand },
+        { blocked: true, reason: 'frozen deferred finding', operatorIntentChangeCommand: operatorCommand,
+            navigatorCommand: 'node bin/garda.js next-step "T-1"' }
+    ];
+    for (const guard of variants) {
+        for (const workspaceReady of [true, false]) {
+            const route = resolveNextStepPreGuardRoute(basePreGuardOptions({
+                postReviewSourceMutationGuard: guard,
+                workspaceReadiness: { ready: workspaceReady, reason: 'workspace source hash changed' }
+            }));
+            assert.ok(route);
+            assert.equal(route.status, 'BLOCKED');
+            assert.equal(route.nextGate, 'post-review-source-mutation-guard');
+            assert.ok(route.commands.length > 0, 'A blocked guard must never return commands: [].');
+            assert.ok(route.commands.every((entry) => entry.command.trim().length > 0));
+            if (guard.operatorIntentChangeCommand) {
+                assert.equal(route.commands[0].command, operatorCommand);
+                assert.match(route.commands[0].label, /Only after the operator approves/u);
+            }
+            assert.match(route.commands.at(-1)!.command, /next-step/u);
+        }
+    }
 });
 
 test('resolveNextStepPreGuardRoute keeps authenticated failed-review remediation ahead of ordinary workspace refresh', () => {
@@ -191,6 +224,30 @@ test('resolveNextStepPreGuardRoute preserves POST_PREFLIGHT rebind route wording
     assert.match(route.reason, /Rule file hashes match/);
 });
 
+test('resolveNextStepPreGuardRoute replaces the unmaterialized planned-scope guidance for an expected-red task', () => {
+    const workspaceReadiness = { ready: false, awaitingMaterializedPlannedScope: true,
+        reason: 'Implement or create the planned files first, then rerun next-step.' };
+    const command = { label: 'Classify only the failing task test',
+        command: 'node bin/garda.js gate classify-change --task-id "T-1" --changed-files "<task-test-source>" --repo-root "."' };
+    const expectedRed = resolveNextStepPreGuardRoute(basePreGuardOptions({ workspaceReadiness,
+        expectedRedTestFirst: { title: 'Write the failing test first for this expected-red task.', reason: 'Write only the failing test.', command } }));
+    assert.equal(expectedRed?.nextGate, 'materialize-planned-scope');
+    assert.equal(expectedRed?.title, 'Write the failing test first for this expected-red task.');
+    assert.equal(expectedRed?.reason, 'Write only the failing test.');
+    assert.deepEqual(expectedRed?.commands, [command]);
+
+    const ordinary = resolveNextStepPreGuardRoute(basePreGuardOptions({ workspaceReadiness, expectedRedTestFirst: null }));
+    assert.equal(ordinary?.nextGate, 'materialize-planned-scope');
+    assert.equal(ordinary?.title, 'Materialize planned task changes before refreshing preflight.');
+    assert.equal(ordinary?.reason, workspaceReadiness.reason);
+    assert.deepEqual(ordinary?.commands, []);
+
+    // Any other unready workspace keeps its ordinary refresh even for an expected-red task.
+    const refresh = resolveNextStepPreGuardRoute(basePreGuardOptions({ workspaceReadiness: { ready: false, reason: 'diff changed' },
+        expectedRedTestFirst: { title: 'x', reason: 'y', command } }));
+    assert.equal(refresh?.nextGate, 'classify-change');
+});
+
 test('resolveNextStepCompileGateRoute returns preflight refresh for compile scope drift', () => {
     const route = resolveNextStepCompileGateRoute({
         compileGatePassed: false,
@@ -217,6 +274,35 @@ test('resolveNextStepCompileGateRoute returns null only when compile gate passed
         refreshPreflightCommand: 'refresh',
         compileCommand: 'compile'
     }), null);
+});
+
+test('an unconfigured compile failure offers task-local command and N/A without a retry loop', () => {
+    const route = resolveNextStepCompileGateRoute({ compileGatePassed: false, ready: false,
+        reason: 'Compile gate command is unconfigured in workflow-config.json.',
+        restartTaskModeCommand: 'restart', refreshPreflightCommand: 'refresh', compileCommand: 'garda gate compile-gate --task-id "T-1"' });
+    assert.ok(route);
+    assert.match(route.commands[0].command, /--compile-command/u);
+    assert.match(route.commands[1].command, /--compile-not-applicable-reason/u);
+    assert.doesNotMatch(route.commands.map(command => command.command).join('\n'), /workflow set|operator/u);
+});
+
+test('a failed required task compile has an executable rerun rather than an N/A loop', () => {
+    const route = resolveNextStepCompileGateRoute({ compileGatePassed: false, ready: false,
+        reason: 'Not-applicable cannot close a failed required compile. Fix and rerun the task compile command.',
+        restartTaskModeCommand: 'restart', refreshPreflightCommand: 'refresh', compileCommand: 'garda gate compile-gate --task-id "T-1"' });
+    assert.ok(route);
+    assert.equal(route.commands.length, 1);
+    assert.match(route.commands[0].command, /--compile-command/u);
+    assert.doesNotMatch(route.commands[0].command, /--compile-not-applicable/u);
+});
+
+test('an unset project compile offers the declaration before any failed artifact exists', () => {
+    const route = resolveNextStepCompileGateRoute({ compileGatePassed: false, ready: false,
+        compileCommandUnconfigured: true, reason: 'Compile gate evidence missing: T-1-compile-gate.json.',
+        restartTaskModeCommand: 'restart', refreshPreflightCommand: 'refresh', compileCommand: 'garda gate compile-gate' });
+    assert.ok(route);
+    assert.match(route.commands[0].command, /--compile-command "<task-compile-command>"/u);
+    assert.match(route.commands[1].command, /--compile-not-applicable-reason/u);
 });
 
 test('resolveNextStepCompileGateRoute offers the plan-drift override after a plan drift failure', () => {

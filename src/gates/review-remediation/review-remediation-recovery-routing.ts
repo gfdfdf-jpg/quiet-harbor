@@ -14,14 +14,15 @@ import {
     resolveReviewRemediationRerunPolicyFromSnapshot
 } from '../../policy/review-remediation-rerun-policy';
 import {
-    collectReviewRemediationProtectedBoundarySignals,
     evaluateReviewRemediationMode,
     getReviewRemediationModeAssessmentViolations,
+    hasOnlyLaneOwnFullReviewReasons,
     resolveReviewRemediationModePolicyFromSnapshot,
     resolveReviewRemediationScopeReviewTypes,
     type ReviewRemediationProtectedBoundarySignal
 } from '../../policy/review-remediation-mode-policy';
 import type { ReviewRemediationDeltaClassification } from './review-remediation-delta';
+import { collectReviewRemediationDeltaBoundarySignals } from './review-remediation-scope-boundary';
 import {
     buildReviewRemediationValidationRequirement,
     getReviewRemediationDeltaClassificationViolations,
@@ -143,6 +144,10 @@ export interface ReviewRemediationModePolicyValidationInputs {
     scopeReviewTypes?: readonly string[] | null;
     /** Other reviews that passed on the tree the failed review saw, within the DELTA chain limit. */
     deltaReadyReviewTypes?: readonly string[];
+    /** Lanes with any earlier review in the authenticated timeline; diagnostic only, never DELTA authority. */
+    reviewedReviewTypes?: readonly string[];
+    /** Why a reviewed lane cannot run DELTA from its own last review; diagnostic only, never DELTA authority. */
+    laneFullReviewReasons?: Readonly<Record<string, string>>;
     /**
      * The baseline review itself passed (authenticated receipt, baseline without fix-now items). It then repeats
      * only when the fix reaches its scope, like every other passed review.
@@ -555,6 +560,7 @@ export function resolveAuthoritativeReviewRemediationDecision(
     let authenticatedDeltaEligibleReviewTypes = new Set<string>();
     let fullFallbackFromDelta = false;
     let fullFallbackReason = '';
+    let originOwnFullReason = '';
 
     if (options.classification.source === 'delta') {
         const delta = options.classification.delta;
@@ -601,10 +607,9 @@ export function resolveAuthoritativeReviewRemediationDecision(
                     assessment: delta.mode_policy_assessment,
                     policy: modePolicyResolution.policy,
                     legacyFallback: modePolicyResolution.legacy_fallback,
-                    expectedProtectedBoundarySignals: collectReviewRemediationProtectedBoundarySignals({
-                        changedFiles: delta.documents_only || delta.file_deltas.every((entry) =>
-                            entry.operation === 'added' && entry.category === 'leaf_test') ? [] : delta.changed_files,
-                        preflight: {}
+                    expectedProtectedBoundarySignals: collectReviewRemediationDeltaBoundarySignals({
+                        changedFiles: delta.documents_only ? [] : delta.changed_files,
+                        fileDeltas: delta.file_deltas
                     }),
                     reviewType: delta.review_type,
                     category: delta.category,
@@ -676,17 +681,36 @@ export function resolveAuthoritativeReviewRemediationDecision(
                 invalidatedReviewTypes = requiredReviewTypes.filter((reviewType) => (
                     invalidatedReviewTypes.includes(reviewType) || lostEvidenceReviewTypes.includes(reviewType)
                 ));
-                if (delta.full_review_required || fullFallbackFromDelta || scopeReviewTypes === null) {
+                // FULL reasons that belong only to the review that started the restart keep that review FULL;
+                // every other review is measured from its own last review.
+                const originOwnFull = !fullFallbackFromDelta && !modePolicyResolution.legacy_fallback
+                    && hasOnlyLaneOwnFullReviewReasons(delta);
+                if (originOwnFull) {
+                    originOwnFullReason = delta.full_review_reasons.join('; ');
+                }
+                if (!originOwnFull && (delta.full_review_required || fullFallbackFromDelta || scopeReviewTypes === null)) {
                     fullFallbackFromDelta = true;
-                    fullFallbackReason = fullFallbackReason || delta.full_review_reasons.join('; ')
+                    // A category that forces FULL names the files that put the fix into it.
+                    const forcingFiles = delta.file_deltas
+                        .filter((entry) => modePolicyResolution.policy.force_full_categories.includes(entry.category))
+                        .map((entry) => `${entry.path} (${entry.reason})`).join(', ');
+                    fullFallbackReason = fullFallbackReason || delta.full_review_reasons.map((reason) => (
+                        forcingFiles && reason === `remediation category '${delta.category}' requires FULL mode`
+                            ? `${reason}: ${forcingFiles}` : reason
+                    )).join('; ')
                         || 'authenticated remediation snapshot requires FULL review';
                 } else {
                     const deltaReadyReviewTypes = options.modePolicyValidationInputs?.deltaReadyReviewTypes ?? [];
+                    // A kept review whose reuse is rejected repeats in DELTA under the same conditions as an invalidated one.
                     authenticatedDeltaEligibleReviewTypes = new Set(
-                        invalidatedReviewTypes.filter((reviewType) => (
-                            (reviewType === currentReviewType || deltaReadyReviewTypes.includes(reviewType))
+                        requiredReviewTypes.filter((reviewType) => (
+                            (originOwnFull
+                                ? reviewType !== currentReviewType && deltaReadyReviewTypes.includes(reviewType)
+                                    && modePolicyResolution.policy.delta_eligible_review_types.includes(reviewType)
+                                    && !delta.mode_policy_assessment?.full_review_types?.includes(reviewType)
+                                : (reviewType === currentReviewType || deltaReadyReviewTypes.includes(reviewType))
+                                    && delta.mode_policy_assessment?.delta_eligible_review_types.includes(reviewType))
                             && !lostEvidenceReviewTypes.includes(reviewType)
-                            && delta.mode_policy_assessment?.delta_eligible_review_types.includes(reviewType)
                         ))
                     );
                     authenticatedDelta = authenticatedDeltaEligibleReviewTypes.size > 0;
@@ -777,7 +801,7 @@ export function resolveAuthoritativeReviewRemediationDecision(
             reuseEligible = false;
             reasonCode = deltaEligible
                 ? 'authenticated_delta_invalidated_lane'
-                : fullFallbackFromDelta
+                : fullFallbackFromDelta || originOwnFullReason && reviewType === currentReviewType
                     ? 'authenticated_snapshot_requires_full_fallback'
                     : options.classification.source === 'delta'
                         ? 'delta_policy_requires_full_lane'
@@ -786,11 +810,32 @@ export function resolveAuthoritativeReviewRemediationDecision(
                 ? `Authenticated remediation delta '${category}' invalidated '${reviewType}'; bounded DELTA review is required.`
                 : fullFallbackFromDelta
                     ? `Authenticated remediation snapshot requires FULL review for '${reviewType}': ${fullFallbackReason}.`
+                    : originOwnFullReason && reviewType === currentReviewType
+                        ? `Lane '${reviewType}' started the restart and needs FULL review itself: ${originOwnFullReason}.`
+                    : options.classification.source === 'delta'
+                        && options.classification.delta.mode_policy_assessment?.full_review_types?.includes(reviewType)
+                        ? `The fix crosses a protected boundary that '${reviewType}' owns `
+                            + `(${options.classification.delta.mode_policy_assessment.protected_boundary_signals.join(', ')}); FULL review is required.`
                     : options.classification.source === 'delta'
                         ? `Frozen remediation mode policy does not permit DELTA for invalidated lane '${reviewType}'; FULL review is required.`
                         : `Runtime remediation classification '${category}' invalidated '${reviewType}': `
                             + `${fullFallbackReason || 'authenticated DELTA authority is unavailable'}; `
                             + 'FULL review is required.';
+            if (!deltaEligible && !fullFallbackFromDelta && options.classification.source === 'delta'
+                && reviewType !== currentReviewType
+                && (options.classification.delta.mode_policy_assessment?.delta_eligible_review_types.includes(reviewType)
+                    || Boolean(originOwnFullReason)
+                        && !options.classification.delta.mode_policy_assessment?.full_review_types?.includes(reviewType))
+                && !options.modePolicyValidationInputs?.deltaReadyReviewTypes?.includes(reviewType)) {
+                const firstReview = options.modePolicyValidationInputs?.reviewedReviewTypes !== undefined
+                    && !options.modePolicyValidationInputs.reviewedReviewTypes.includes(reviewType);
+                const laneFullReason = options.modePolicyValidationInputs?.laneFullReviewReasons?.[reviewType];
+                reasonCode = firstReview ? 'first_review_requires_full' : 'lane_requires_authenticated_previous_review';
+                reason = firstReview
+                    ? `Lane '${reviewType}' has no earlier review; its first review must be FULL even though the frozen policy permits DELTA.`
+                    : laneFullReason ? `Lane '${reviewType}' needs FULL review: ${laneFullReason}.`
+                    : `Lane '${reviewType}' has no eligible earlier authenticated complete-scope coverage; FULL review is required before DELTA can be used.`;
+            }
             if (evidenceOnlyOwnReviewTypes && !evidenceOnlyOwnReviewTypes.includes(reviewType)
                 && carriedReviewTypes.includes(reviewType)) {
                 reasonCode = EVIDENCE_ONLY_CARRIED_LANE_REASON_CODE;
@@ -830,11 +875,17 @@ export function resolveAuthoritativeReviewRemediationDecision(
                 reason = `Fresh authenticated FULL review evidence satisfied '${reviewType}' without reuse.`;
             }
         } else {
-            mode = 'FULL';
+            // A kept review whose reuse fails repeats as a DELTA of the fix since its own last review, when that is allowed.
+            const deltaAfterRejectedReuse = Boolean(receipt) && authenticatedDeltaEligibleReviewTypes.has(reviewType);
+            const laneFullReason = options.modePolicyValidationInputs?.laneFullReviewReasons?.[reviewType]
+                || (fullFallbackFromDelta ? fullFallbackReason : '');
+            mode = deltaAfterRejectedReuse ? 'DELTA' : 'FULL';
             reuseEligible = true;
             reasonCode = receipt ? 'authoritative_reuse_rejected' : 'authoritative_reuse_pending';
             reason = receipt
-                ? `Authoritative reuse validation rejected '${reviewType}': ${String(receipt.reason || 'accepted satisfied reuse evidence is unavailable')}. FULL review is required.`
+                ? `Authoritative reuse validation rejected '${reviewType}': ${String(receipt.reason || 'accepted satisfied reuse evidence is unavailable')}. `
+                    + (deltaAfterRejectedReuse ? 'A bounded DELTA review of the fix since its own last review is required.'
+                        : `FULL review is required${laneFullReason ? `: ${laneFullReason}` : ''}.`)
                 : `Authoritative reuse validation has not accepted '${reviewType}'; FULL is the fail-closed fallback until build-review-context proves reuse.`;
             if (receipt) {
                 rejectedReuseReviewTypes.push(reviewType);

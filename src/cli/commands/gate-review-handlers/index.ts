@@ -3,7 +3,7 @@ import {
     normalizeCanonicalReviewSectionHeadings
 } from '../../../gates/completion/completion';
 import {
-    runMaterializeReviewFollowUpTasksCommand
+    runMaterializeFollowUpTasksGateCommand
 } from '../gate-flows/review/review-follow-up-task-flow';
 import {
     parseOptions
@@ -232,13 +232,17 @@ export async function handleMaterializeReviewFollowUpTasks(gateArgv: string[]): 
     const { options } = parseOptions(gateArgv, {
         '--task-id': { key: 'taskId', type: 'string' },
         '--review-type': { key: 'reviewType', type: 'string' },
+        '--review-types': { key: 'reviewTypes', type: 'string' },
+        '--operator-confirmed-unmaterialized-lanes': { key: 'operatorConfirmedUnmaterializedLanes', type: 'string' },
+        '--operator-confirmed': { key: 'operatorConfirmed', type: 'string' },
+        '--operator-confirmed-at-utc': { key: 'operatorConfirmedAtUtc', type: 'string' },
         '--disposition-artifact-path': { key: 'dispositionArtifactPath', type: 'string' },
         '--receipt-path': { key: 'receiptPath', type: 'string' },
         '--artifact-path': { key: 'artifactPath', type: 'string' },
         '--reviews-root': { key: 'reviewsRoot', type: 'string' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     });
-    const result = runMaterializeReviewFollowUpTasksCommand(options);
+    const result = await runMaterializeFollowUpTasksGateCommand(options);
     process.stdout.write(`${result.outputLines.join('\n')}\n`);
     if (result.exitCode !== 0) {
         process.exitCode = result.exitCode;

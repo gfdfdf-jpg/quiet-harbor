@@ -1,3 +1,4 @@
+import { readTaskCriteriaBinding } from '../../../../src/gates/review-context/review-context-task-criteria-binding';
 import { seedAuthenticatedReviewerLaunchFixture } from '../../gates/next-step/next-step-reviewer-launch-fixtures';
 /**
  * Test helpers: rule/config seeding, artifact writers, evidence builders,
@@ -91,6 +92,8 @@ import {
 import {type TaskProfilePolicySnapshot} from '../../../../src/policy/task-profile-policy-snapshot';
 
 import {getOrchestratorRoot, getReviewsRoot} from './gate-test-repo-bootstrap';
+import {GROUPED_COMPLETION_QUEUE_STATUS, GROUPED_PUBLICATION_AUTHORIZED_EVENT} from '../../../../src/gates/completion/grouped-completion-evidence';
+import {GROUPED_PUBLICATION_EVENT} from '../../../../src/gates/review/review-follow-up-lineage';
 
 
 export {
@@ -1775,6 +1778,7 @@ export function writeReceiptBackedReviewArtifact(
         reviewExecutionFindingReconciliationSha256:
             reviewExecutionBindings.review_execution_finding_reconciliation_sha256,
         reviewContextReuseSha256,
+        taskCriteriaBindingSha256: readTaskCriteriaBinding(reviewContext.task_criteria_binding)?.sha256,
         reviewCoverageContractSha256: reviewContextContractBindings.coverageContractSha256,
         reviewRuleContextSha256: reviewContextContractBindings.ruleContextSha256,
         reviewArtifactSha256: artifactHash,
@@ -1924,6 +1928,7 @@ export function seedReusableReviewEvidence(
         omitReceiptExecutionBindings?: boolean;
         reviewFindingsValidationExecutionBindingOverrides?: Partial<ReviewExecutionEvidenceBindings>;
         reviewContextSchemaVersion?: 3 | 4;
+        omitTaskCriteriaBinding?: boolean;
         sourceOfTruth?: string;
         invocationTimingOverride?: {
             launchPreparedAtUtc?: string;
@@ -2131,6 +2136,7 @@ export function seedReusableReviewEvidence(
         reviewExecutionFindingReconciliationSha256:
             reviewExecutionBindings?.review_execution_finding_reconciliation_sha256,
         reviewContextReuseSha256: computeReviewContextReuseHash(reviewContext),
+        taskCriteriaBindingSha256: options.omitTaskCriteriaBinding ? null : readTaskCriteriaBinding(reviewContext.task_criteria_binding)?.sha256,
         reviewCoverageContractSha256,
         reviewRuleContextSha256,
         reviewArtifactSha256: artifactHash,
@@ -2647,4 +2653,79 @@ export function readTaskQueueStatusFromTaskFile(repoRoot: string, taskId: string
         return statusMatch ? statusMatch[1].toUpperCase() : null;
     }
     return null;
+}
+
+/**
+ * Writes the parent follow-up artifact that materialized a review follow-up task, so task-mode entry confirms it.
+ * A per-finding artifact is bound to the disposition file it names; a grouped artifact to the parent's authenticated
+ * grouped publication, so the grouped child must be the parent's -F1. Grouped artifacts return the child-row notes
+ * (snapshot, cycle, lane binding and lane artifact) the task row must carry beside its group fingerprint.
+ */
+export function writeReviewFollowUpMaterializationArtifact(repoRoot: string, options: {
+    parentTaskId: string;
+    taskId: string;
+    artifactRelativePath: string;
+    itemFingerprint: string;
+    groupFingerprint?: string;
+}): string | null {
+    const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+    const artifactRelative = options.artifactRelativePath.split(path.sep).join('/');
+    const artifactPath = path.join(repoRoot, artifactRelative);
+    fs.mkdirSync(path.dirname(artifactPath), { recursive: true });
+    const dispositionRelative = artifactRelative.replace(/\.json$/u, '-disposition.json');
+    const dispositionContent = `${JSON.stringify({ task_id: options.parentTaskId, review_type: 'code' }, null, 2)}\n`;
+    if (!options.groupFingerprint) fs.writeFileSync(path.join(repoRoot, dispositionRelative), dispositionContent, 'utf8');
+    const artifactContent = `${JSON.stringify({
+        artifact_type: 'review_findings_follow_up_tasks',
+        task_id: options.parentTaskId,
+        review_type: 'code',
+        status: 'MATERIALIZED',
+        materialization_policy: options.groupFingerprint
+            ? { mode: 'grouped_by_parent', group_fingerprint: options.groupFingerprint }
+            : { mode: 'per_finding' },
+        ...(options.groupFingerprint ? {} : {
+            source_disposition: { artifact_path: dispositionRelative, artifact_sha256: sha256(dispositionContent) }
+        }),
+        items: [{
+            action: 'create_follow_up', materialization_status: 'created',
+            task_id: options.taskId, fingerprint: options.itemFingerprint
+        }]
+    }, null, 2)}\n`;
+    fs.writeFileSync(artifactPath, artifactContent, 'utf8');
+    if (!options.groupFingerprint) return null;
+    const fingerprintsSha256 = sha256(`${JSON.stringify([options.itemFingerprint], null, 2)}\n`);
+    const snapshotHash = sha256('snapshot:' + options.parentTaskId);
+    const cycleId = sha256('cycle:' + options.parentTaskId);
+    const publication = {
+        child_task_id: options.taskId, group_fingerprint: options.groupFingerprint, snapshot_hash: snapshotHash, cycle_id: cycleId,
+        lanes: [{
+            review_type: 'code', receipt_sha256: sha256('receipt:' + options.parentTaskId), retained_reviews: [], item_count: 1,
+            item_fingerprints_sha256: fingerprintsSha256, source_binding_sha256: '0'.repeat(64),
+            artifact_path: artifactRelative, artifact_sha256: sha256(artifactContent)
+        }]
+    };
+    const orchestratorRoot = getOrchestratorRoot(repoRoot);
+    appendTaskEvent(orchestratorRoot, options.parentTaskId, 'COMPLETION_GATE_PASSED', 'PASS',
+        'Grouped follow-up closeout passed.', { grouped_follow_up_closeout: true }, { actor: 'gate' });
+    const timeline = fs.readFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', `${options.parentTaskId}.jsonl`), 'utf8')
+        .split('\n').filter((line) => line.trim());
+    const completionSha256 = (JSON.parse(timeline[timeline.length - 1]) as { integrity?: { event_sha256?: string } })
+        .integrity?.event_sha256;
+    assert.ok(completionSha256, 'the grouped completion fixture event carries integrity');
+    appendTaskEvent(orchestratorRoot, options.parentTaskId, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS',
+        'Grouped follow-up publication authorized.', {
+            task_id: options.parentTaskId, completion_event_sha256: completionSha256,
+            queue_status_before: GROUPED_COMPLETION_QUEUE_STATUS
+        }, { actor: 'gate' });
+    appendTaskEvent(orchestratorRoot, options.parentTaskId, GROUPED_PUBLICATION_EVENT, 'PASS',
+        'Published the grouped review follow-up after validated completion.', {
+            task_id: options.parentTaskId, child_task_id: options.taskId, completion_event_sha256: completionSha256,
+            publication, publication_sha256: sha256(`${JSON.stringify(publication, null, 2)}\n`)
+        }, { actor: 'orchestrator' });
+    return [
+        `review_follow_up_snapshot_sha256=${snapshotHash}.`,
+        `review_follow_up_cycle=${cycleId}.`,
+        `review_follow_up_lane_binding=code:1:${fingerprintsSha256}:${'0'.repeat(64)}.`,
+        `review_follow_up_lane_artifact=code:\`${artifactRelative}\`.`
+    ].join(' ');
 }

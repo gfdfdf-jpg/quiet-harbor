@@ -1,6 +1,10 @@
 import * as fs from 'node:fs';
+import type { ReviewRemediationReviewContractValidationAuthority } from '../../../../gates/review-remediation/review-remediation-review-contract';
 import * as path from 'node:path';
-import { findLostReviewGateEvidence } from '../../../../gates/review/review-artifact-recovery';
+import { findLostReviewGateEvidence, readPreservedReviewContextCopy } from '../../../../gates/review/review-artifact-recovery';
+import { hasHistoricalFullSuitePass } from '../../../../gates/review-context/review-context-validation-evidence';
+import { baselineCheckReviewAdmissionViolations } from '../../../../gates/full-suite/baseline-checks';
+import { stringSha256 } from '../../../../gate-runtime/hash';
 
 import { matchAnyRegex } from '../../../../gate-runtime/text-utils';
 import type { ResolvedClassificationConfig } from '../../../../gates/preflight/classify-change';
@@ -26,6 +30,8 @@ import {
     materializeReusedReviewEvidence
 } from '../../../../gates/review-reuse/review-reuse-materialization';
 import * as gateHelpers from '../../../../gates/shared/helpers';
+import { getTaskModeEvidence } from '../../../../gates/task-mode/task-mode';
+import { getEffectiveDepthForPostPreflightRules } from '../../../../gates/next-step/next-step-lifecycle-command-builders';
 import {
     readTimelineEventsSummary,
     type TimelineEventsSummaryResult
@@ -52,6 +58,13 @@ export interface ReviewReuseResult {
     reviewerExecutionMode: string | null;
     reviewerIdentity: string | null;
     reason: string;
+    suiteBindingRejected?: boolean;
+}
+
+function hasSuiteReportEvidence(context: Record<string, unknown> | null): boolean {
+    const suite = context?.full_suite_validation;
+    return isRecord(suite) && suite.required_for_review === true
+        && (suite.report_attempts !== undefined || suite.task_test_adapter_reports !== undefined);
 }
 
 const TEST_DELTA_DOMAIN_REUSE_REVIEW_TYPES = new Set([
@@ -163,6 +176,17 @@ function evaluateTestOnlyDeltaReuseEligibility(options: {
     };
 }
 
+/** The depth the current classification prescribes, resolved exactly as next-step resolves the review depth. */
+function resolvePrescribedReviewDepth(repoRoot: string, taskId: string, preflightPayload: Record<string, unknown>): number {
+    let taskMode: Record<string, unknown> | null = null;
+    try {
+        taskMode = getTaskModeEvidence(repoRoot, taskId) as unknown as Record<string, unknown>;
+    } catch {
+        taskMode = null;
+    }
+    return getEffectiveDepthForPostPreflightRules(preflightPayload, taskMode);
+}
+
 function resolveHistoricalArtifactPath(repoRoot: string, rawPath: unknown, fallbackPath: string): string {
     const text = String(rawPath || '').trim();
     if (!text) {
@@ -246,6 +270,7 @@ function collectHistoricalReviewReuseCandidates(options: {
 }
 
 export async function tryReuseReviewEvidence(options: {
+    reviewExecutionValidationAuthority?: ReviewRemediationReviewContractValidationAuthority | null;
     repoRoot: string;
     taskId: string;
     reviewType: string;
@@ -387,6 +412,8 @@ export async function tryReuseReviewEvidence(options: {
     const hasCurrentCodeScope = codeScopeFingerprint.non_test_changed_files.length > 0;
     const hasCurrentReviewScope = reviewScopeFingerprint.review_relevant_changed_files.length > 0;
     const currentReviewContext = JSON.parse(fs.readFileSync(options.reviewContextPath, 'utf8')) as Record<string, unknown>;
+    const currentSuite = currentReviewContext.full_suite_validation;
+    const currentSuiteRequired = isRecord(currentSuite) && currentSuite.required_for_review === true;
     const currentReviewContextSha256 = String(gateHelpers.fileSha256(options.reviewContextPath) || '').trim().toLowerCase() || null;
     const currentReviewTreeStateSha256 = getReviewTreeStateSha256FromContext(currentReviewContext);
     const currentContextReuseSha256 = String(computeReviewContextReuseHash(currentReviewContext) || '').trim().toLowerCase() || null;
@@ -394,6 +421,7 @@ export async function tryReuseReviewEvidence(options: {
         computeSchema3ReviewContextReuseCompatibilityHash(currentReviewContext) || ''
     ).trim().toLowerCase() || null;
     const currentReviewContextContractBindings = resolveReviewContextReuseContractBindings(currentReviewContext);
+    const prescribedReviewDepth = resolvePrescribedReviewDepth(options.repoRoot, options.taskId, options.preflightPayload);
     const testOnlyDeltaReuseEligibility = evaluateTestOnlyDeltaReuseEligibility({
         repoRoot: options.repoRoot,
         taskId: options.taskId,
@@ -407,6 +435,7 @@ export async function tryReuseReviewEvidence(options: {
     });
 
     const candidateRejections: string[] = [];
+    let suiteBindingRejected = false;
     for (const candidate of candidates) {
         const validation = validateHistoricalReviewReuseCandidate({
             candidate,
@@ -414,9 +443,9 @@ export async function tryReuseReviewEvidence(options: {
             taskId: options.taskId,
             reviewType: options.reviewType,
             preflightPayload: options.preflightPayload,
-            previousReviewContextReuseSha256: options.previousReviewContextReuseSha256,
             previousReviewContextText: options.previousReviewContextText,
             currentReviewContext,
+            prescribedReviewDepth,
             timelineEvents,
             latestCompilePassSequence,
             nonTestReviewScope,
@@ -438,10 +467,48 @@ export async function tryReuseReviewEvidence(options: {
             continue;
         }
         const evidence = validation.evidence;
+        // A rematerialized receipt still represents the original reviewer's inputs.
+        let reviewedContext: Record<string, unknown> | null = null;
+        if (evidence.expectedContextSha256) {
+            const previousText = options.previousReviewContextText;
+            const reviewedText = previousText && stringSha256(previousText) === evidence.expectedContextSha256
+                ? previousText : readPreservedReviewContextCopy({ repoRoot: options.repoRoot, taskId: options.taskId,
+                    reviewType: options.reviewType, contextPath: options.reviewContextPath },
+                    evidence.expectedContextSha256)?.toString('utf8');
+            if (reviewedText) {
+                try {
+                    const value: unknown = JSON.parse(reviewedText);
+                    if (isRecord(value)) reviewedContext = value;
+                } catch { /* Invalid context cannot prove the original review's inputs. */ }
+            }
+        }
+        if (delegatesPerformanceSupportToPerformanceReview) {
+            const reviewedScope = reviewedContext?.task_scope;
+            if (!isRecord(reviewedScope) || !Array.isArray(reviewedScope.required_reviews)
+                || !reviewedScope.required_reviews.includes('performance')) {
+                candidateRejections.push(
+                    `${candidate.sourceDescription}: historical code review does not prove an existing performance review obligation; FULL code review is required`
+                );
+                continue;
+            }
+        }
+        if ((!reviewedContext && currentSuiteRequired)
+            || hasSuiteReportEvidence(currentReviewContext) || hasSuiteReportEvidence(reviewedContext)) {
+            const violation = baselineCheckReviewAdmissionViolations(options.repoRoot, options.taskId)[0]
+                || (hasHistoricalFullSuitePass(options.repoRoot, options.taskId, reviewedContext,
+                    evidence.historicalReviewerProvenance.task_sequence)
+                    ? null : 'original full-suite snapshot does not prove a valid PASS for this review');
+            if (violation) {
+                suiteBindingRejected = true;
+                candidateRejections.push(`${candidate.sourceDescription}: ${violation}`);
+                continue;
+            }
+        }
         const materialized = await serializeReviewContextTelemetry(
             gateHelpers.joinOrchestratorPath(options.repoRoot, ''),
             options.taskId,
             () => materializeReusedReviewEvidence({
+                reviewExecutionValidationAuthority: options.reviewExecutionValidationAuthority,
                 repoRoot: options.repoRoot,
                 taskId: options.taskId,
                 reviewType: options.reviewType,
@@ -513,9 +580,9 @@ export async function tryReuseReviewEvidence(options: {
         };
     }
     const rejectionSummary = candidateRejections.slice(0, 4).join('; ');
-    return reject(
+    return { ...reject(
         `no reusable historical PASS review evidence matched current scope` +
         (latestReceiptReadFailure ? `; latest receipt: ${latestReceiptReadFailure}` : '') +
         (rejectionSummary ? `; checked candidates: ${rejectionSummary}` : '')
-    );
+    ), ...(suiteBindingRejected ? { suiteBindingRejected } : {}) };
 }

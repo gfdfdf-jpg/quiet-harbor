@@ -32,7 +32,8 @@ import {
 import {
     findMatchingReviewerDelegationStartedEvent,
     findMatchingReviewerLaunchCompletedEvent,
-    findMatchingReviewerLaunchPreparedEvent
+    findMatchingReviewerLaunchPreparedEvent,
+    isPreparedTimeFromPreparedEvent
 } from './review-launch-artifact-fields';
 
 export function isCurrentCompletedReviewerLaunchArtifact(options: {
@@ -97,6 +98,7 @@ export function validateReviewerLaunchArtifact(options: {
     timelineEvents: readonly ReviewDependencyTimelineEvent[];
     artifactPathValue: unknown;
     allowMissingCompletedEventForRecovery?: boolean;
+    recoveryArtifact?: { artifact: Record<string, unknown>; sha256: string };
 }): ReviewerLaunchArtifactValidationResult {
     const rawArtifactPath = String(options.artifactPathValue || '').trim();
     if (!rawArtifactPath) {
@@ -113,8 +115,8 @@ export function validateReviewerLaunchArtifact(options: {
         );
     }
 
-    const artifact = readJsonFile(artifactPath, 'ReviewerLaunchArtifactPath');
-    const reviewerLaunchArtifactSha256 = fileSha256(artifactPath) || '';
+    const artifact = options.recoveryArtifact?.artifact ?? readJsonFile(artifactPath, 'ReviewerLaunchArtifactPath');
+    const reviewerLaunchArtifactSha256 = options.recoveryArtifact?.sha256 ?? (fileSha256(artifactPath) || '');
     const schemaVersion = Number(artifact.schema_version);
     const evidenceType = String(artifact.evidence_type || artifact.artifact_type || '').trim();
     const attestationState = getStringField(artifact, 'attestation_state', 'attestationState');
@@ -412,8 +414,8 @@ export function validateReviewerLaunchArtifact(options: {
         violations.push('prepared_launch_event_sha256 is required');
     } else if (!/^[0-9a-f]{64}$/.test(preparedLaunchEventSha256)) {
         violations.push('prepared_launch_event_sha256 must be a lowercase sha256 hex digest');
-    } else if (
-        !findMatchingReviewerLaunchPreparedEvent(options.timelineEvents, {
+    } else {
+        const preparedEvent = findMatchingReviewerLaunchPreparedEvent(options.timelineEvents, {
             taskId: options.taskId,
             reviewType: options.reviewType,
             reviewerExecutionMode: options.reviewerExecutionMode,
@@ -424,9 +426,12 @@ export function validateReviewerLaunchArtifact(options: {
             launchBindingSha256: expectedLaunchBindingSha256,
             preparedLaunchEventSha256,
             minSequenceExclusive: options.routingEventSequence
-        })
-    ) {
-        violations.push('prepared_launch_event_sha256 must reference current REVIEWER_LAUNCH_PREPARED telemetry');
+        });
+        if (!preparedEvent) {
+            violations.push('prepared_launch_event_sha256 must reference current REVIEWER_LAUNCH_PREPARED telemetry');
+        } else if (!isPreparedTimeFromPreparedEvent(artifact, preparedEvent)) {
+            violations.push('launch_prepared_at_utc must match the REVIEWER_LAUNCH_PREPARED telemetry');
+        }
     }
     const resolvedPinnedReviewerLaunchInputArtifactPath = reviewerLaunchInputArtifactPath
         ? gateHelpers.resolvePathInsideRepo(

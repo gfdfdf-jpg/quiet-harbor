@@ -71,7 +71,9 @@ import type { QualityValidationObligation } from '../../../../src/gates/quality-
 import { readValidationEvents } from '../../../../src/gates/project-validation/attempt-evidence';
 import { inspectFullSuiteReports, startFullSuiteReports } from '../../../../src/gates/full-suite/full-suite-report-evidence';
 import { collectFullSuiteValidationEvidence } from '../../../../src/gates/completion/completion-full-suite-evidence';
+import { buildFullSuiteValidationEvidence } from '../../../../src/gates/review-context/review-context-validation-evidence';
 import { collectOrderedTimelineEvents } from '../../../../src/gates/completion/completion-evidence';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
 import { createTempRepo, loadTaskEntryRulePack, runEnterTaskMode, runHandshakeForTask,
     runShellSmokeForTask, seedInitAnswers, seedTaskQueue } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 
@@ -284,15 +286,20 @@ describe('native full-suite declared report channel', () => {
             };
             assert.equal(artifact.exit_code, 0, 'The actual test process completed successfully in every report scenario.');
             assert.equal(artifact.report_attempts.length, 1);
-            if (mode !== 'fresh') {
-                assert.notEqual(suite.exitCode, 0, suite.outputText);
-                assert.equal(artifact.status, 'FAILED');
-                assert.equal(inspect().attempts[0].violations.length, 1);
-                return;
-            }
             assert.equal(suite.exitCode, 0, suite.outputText);
             assert.equal(artifact.status, 'PASSED');
             assert.deepEqual(completionErrors(), []);
+            const projected = () => buildFullSuiteValidationEvidence({ repoRoot: f.repoRoot, taskId: f.taskId,
+                reviewType: 'code', preflightPath: f.preflightPath, preflightSha256: fileSha256(f.preflightPath) });
+            if (mode !== 'fresh') {
+                assert.equal(artifact.report_attempts[0].violations.length, 1);
+                assert.throws(inspect, /Failed declared reports cannot become accepted full-suite evidence/u);
+                assert.ok(projected()?.warnings.some(warning => warning.includes(artifact.report_attempts[0].violations[0])),
+                    'The existing reviewer receives the concrete optional report observation.');
+                assert.equal(f.next().next_gate, 'build-review-context', f.next().reason);
+                assert.ok(fs.existsSync((await f.review()).outputPath));
+                return;
+            }
             assert.equal(artifact.output_artifact_path, null, 'Clean stdout retention policy remains unchanged.');
             const proof = inspect();
             assert.match(proof.texts[0], /<case id="declared case">passed<\/case>/);
@@ -302,8 +309,9 @@ describe('native full-suite declared report channel', () => {
             assert.deepEqual(inspect().texts, proof.texts);
             fs.appendFileSync(path.join(f.repoRoot, proof.attempts[0].output_path), 'tampered');
             assert.throws(inspect, /output changed/);
-            assert.match(completionErrors().join('\n'), /report evidence rejected/);
-            assert.equal(f.next().next_gate, 'full-suite-validation', f.next().reason);
+            assert.deepEqual(completionErrors(), []);
+            assert.match(projected()?.warnings.join('\n') ?? '', /Optional report adapter finding.*output changed/isu);
+            assert.ok(['build-review-context', 'record-review-routing'].includes(f.next().next_gate ?? ''), f.next().reason);
             await startFullSuiteReports({ repoRoot: f.repoRoot, taskId: f.taskId, reviewsRoot: directory,
                 eventsRoot: path.join(directory, '../task-events'), command: artifact.command,
                 declarations: [{ path: 'reports/suite.xml', max_bytes: 4096 }], attempt: 1,
@@ -340,7 +348,14 @@ describe('declared validation phase navigation', () => {
             const rejected = await f.execute(cancelled.signal); await f.evaluate(rejected.attempt_id); f.publish();
             const blocked = f.next();
             assert.equal(blocked.next_gate, 'project-validation-evidence', blocked.reason);
-            assert.equal(blocked.commands.length, 0);
+            // The cancelled run does not count; the route states the fresh run of the admitted recipe, not the reopen preview.
+            assert.equal(blocked.commands.length, 1, blocked.reason);
+            assert.ok(blocked.commands[0].command.endsWith(
+                ` gate run-intermediate-command --task-id "${f.taskId}" --recipe-id "neutral" --repo-root "."`), blocked.commands[0].command);
+            assert.ok(!blocked.commands.some(entry => entry.label === SAFE_EXIT_LABEL), blocked.reason);
+            assert.equal(blocked.route_decision, undefined);
+            const fresh = await f.execute(); await f.evaluate(fresh.attempt_id); f.publish();
+            assert.notEqual(f.next().next_gate, 'project-validation-evidence', f.next().reason);
         } finally { await f.cleanup(); }
     });
 
@@ -892,7 +907,8 @@ describe('gates/next-step quality checklist routing', () => {
         assert.equal(result.status, 'BLOCKED');
         assert.equal(result.next_gate, 'next-step-effect', result.reason);
         assert.equal(result.full_suite_validation.config_source, 'project_command_reference');
-        assert.match(result.full_suite_validation.note, /reference only.*not the agent's task test selection/iu);
+        assert.match(result.full_suite_validation.note, /No task test selection is current for this task.*not shown/iu);
+        assert.equal(result.full_suite_validation.command, '');
         assert.ok(result.commands.every(command => command.command !== result.full_suite_validation.command));
         const configs = ['profiles.json', 'paths.json', 'isolation-mode.json', 'package.json', 'review-capabilities.json', 'workflow-config.json'];
         for (const name of configs) {
@@ -1546,7 +1562,7 @@ describe('gates/next-step quality checklist routing', () => {
             code: true,
             test: true
         }, { reviewPolicyMode: 'parallel_all' });
-        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false });
+        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false, testSelection: false });
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
@@ -1940,7 +1956,7 @@ describe('gates/next-step quality checklist routing', () => {
         assert.ok(!result.commands[0].command.includes('gate quality-checklist'));
     });
 
-    it('continues through after-compile full-suite after accepted WARN evidence', () => {
+    it('continues to mandatory task-test selection after accepted WARN evidence', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot, {
             fullSuiteEnabled: true,
@@ -1952,13 +1968,13 @@ describe('gates/next-step quality checklist routing', () => {
             code: true,
             test: true
         }, { reviewPolicyMode: 'parallel_all' });
-        seedCompilePass(repoRoot, TASK_ID);
+        seedCompilePass(repoRoot, TASK_ID, undefined, { testSelection: false });
         writeQualityChecklistArtifact(repoRoot, TASK_ID, 'WARN');
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'full-suite-validation', result.reason);
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.equal(result.next_gate, 'task-test-selection', result.reason);
+        assert.ok(result.commands[0].command.includes('workflow set'));
     });
 
     it('routes ACTION_REQUIRED quality checklist evidence back to implementation', () => {
@@ -2081,7 +2097,7 @@ describe('gates/next-step quality checklist routing', () => {
         assert.deepEqual(fs.readFileSync(artifactPath), refreshedArtifact);
     });
 
-    it('keeps T-839-derived ACTION_REQUIRED checklist findings ahead of full-suite and review routing', () => {
+    it('keeps ACTION_REQUIRED checklist findings ahead of full-suite and review routing', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot, {
             fullSuiteEnabled: true,
@@ -2093,7 +2109,7 @@ describe('gates/next-step quality checklist routing', () => {
             code: true,
             test: true
         }, { reviewPolicyMode: 'parallel_all' });
-        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false });
+        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false, testSelection: false });
         writeQualityChecklistArtifact(repoRoot, TASK_ID, 'ACTION_REQUIRED', {
             actionsRequired: [...T839_DERIVED_QUALITY_ACTIONS]
         });

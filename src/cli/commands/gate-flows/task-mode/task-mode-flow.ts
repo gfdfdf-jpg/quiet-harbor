@@ -1,4 +1,10 @@
+import { publishWorkspacePlannedFiles, workspacePlannedFilesDigest } from '../../../../core/workspace-planned-files';
+import { prepareNativeTaskEntryJson } from '../../../../core/task-entry-json';
+import { redactSecretText, serializeRedactedJson } from '../../../../core/redaction';
 import { assertProtectedTaskEntryStoreWritable } from '../../../../core/auth/protected-task-continuation';
+import { coherentScopeStageReceipt, writeProtectedCoherentScopeForAppend } from '../../../../core/auth/protected-coherent-scope';
+import { writeFileAtomically } from '../../../../core/filesystem';
+import type { AppendTaskEventOptions } from '../../../../gate-runtime/timeline/task-events-io-types';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { resolveProtectedTaskContinuation, publishProtectedTaskContinuation } from '../../../../core/auth/protected-task-continuation';
@@ -9,10 +15,11 @@ import {
 } from '../../../../gate-runtime/lifecycle-events';
 import {
     appendMandatoryTaskEvent,
-    assertValidTaskId
+    assertValidTaskId,
+    readTaskEventAppendState
 } from '../../../../gate-runtime/task-events';
-import { writeReviewArtifactJson } from '../../../../gate-runtime/review-artifacts';
-import type { LockHandle } from '../../../../gate-runtime/task-events-locking';
+import { withReviewArtifactJsonWriter, writeReviewArtifactJson } from '../../../../gate-runtime/review-artifacts';
+import { withFilesystemLock, type LockHandle } from '../../../../gate-runtime/task-events-locking';
 import {
     buildTaskModeArtifact,
     getTaskModeEvidence,
@@ -50,8 +57,13 @@ import {
     loadReviewExecutionPolicyConfig
 } from '../../../../core/review-execution-policy';
 import { loadFullSuiteValidationConfig } from '../../../../core/full-suite-validation-config';
-import { resolveReviewFollowUpTaskClosurePolicy } from '../../../../core/review-follow-up-task-closure-policy';
+import {
+    resolveReviewFollowUpTaskClosurePolicy,
+    type ReviewFollowUpTaskClosurePolicySnapshot
+} from '../../../../core/review-follow-up-task-closure-policy';
+import { confirmReviewFollowUpTaskClosurePolicy } from '../../../../gates/review/review-findings-disposition-evidence';
 import { readTaskQueueEntries } from '../../../../core/task-queue-read';
+import { readTaskQueueDraftStartRefusal } from '../../../../core/task-queue/task-queue-status';
 import { withTaskPlanMutationLock } from '../../../../core/task-plan-save';
 import {
     readImplementationTaskMode,
@@ -68,6 +80,7 @@ import {
     parseBooleanOption
 } from '../../../gate-cli/gates-parser';
 import { requireResolvedPath } from '../../shared-command-utils';
+import { EXIT_GATE_FAILURE } from '../../../exit-codes';
 import {
     getErrorMessage,
     resolveOrchestratorRoot,
@@ -81,12 +94,17 @@ import {
 } from './task-mode-entry-protection';
 import { resolveTaskModeEntryScope } from './task-mode-entry-scope';
 import { resolveTaskModeStartBanner } from './task-mode-entry-start-banner';
+import { matchesRetainedRuleStage, readReusableStartupRules, type ReusableStartupRules } from './task-mode-startup-reuse';
+import { assertCoherentScopePublication, type CoherentScopeApproval } from './task-mode-coherent-scope-approval';
+import type { PendingCoherentScope } from '../recovery/recovery-flow-pending-coherent-scope';
+import { getRulePackEvidence } from '../../../../gates/rule-pack/rule-pack';
 import {
     assertTaskModeRuntimeIdentity,
     resolveTaskModeReviewerRoutingFields
 } from './task-mode-runtime-identity';
 import {
     runCommandTimeoutDiagnosticsCommand,
+    resolvePrePreflightSequenceLockPath,
     runHandshakeDiagnosticsCommand,
     runShellSmokePreflightCommand,
     type CommandTimeoutDiagnosticsCommandOptions,
@@ -157,6 +175,19 @@ export class TaskModePolicyEvidenceError extends Error {
         super(message);
         this.name = 'TaskModePolicyEvidenceError';
     }
+}
+
+/** The closure-policy snapshot frozen at task-mode entry is confirmed against the parent follow-up artifact. */
+function resolveTaskModeReviewFollowUpTaskClosurePolicy(
+    repoRoot: string,
+    orchestratorRoot: string,
+    taskId: string,
+    taskQueueEntries: ReturnType<typeof readTaskQueueEntries>
+): ReviewFollowUpTaskClosurePolicySnapshot {
+    const snapshot = taskQueueEntries.get(taskId)?.reviewFollowUpTaskClosurePolicy || resolveReviewFollowUpTaskClosurePolicy(undefined);
+    return confirmReviewFollowUpTaskClosurePolicy(snapshot, {
+        repoRoot, orchestratorRoot, taskId, readTaskNotes: (rowTaskId) => taskQueueEntries.get(rowTaskId)?.notes ?? null
+    });
 }
 
 function readReusableProfilePolicySnapshot(
@@ -266,6 +297,9 @@ export interface EnterTaskModeCommandOptions {
     orchestratorWork?: unknown;
     workflowConfigWork?: unknown;
     upgradeExistingTaskMode?: unknown;
+    coherentScopeApproval?: CoherentScopeApproval | null;
+    pendingCoherentScope?: PendingCoherentScope | null;
+    assertReviewRestartApproval?: () => void;
     adoptChangedReviewPolicy?: unknown;
     operatorConfirmed?: unknown;
     operatorConfirmedAtUtc?: unknown;
@@ -364,20 +398,44 @@ function resolveTaskModeScopeUpgrade(input: {
     };
 }
 
-export function runEnterTaskModeCommand(options: EnterTaskModeCommandOptions): { outputLines: string[]; exitCode: number } {
+interface EnterTaskModeResult {
+    outputLines: string[];
+    exitCode: number;
+    startupReused: boolean;
+}
+
+function publishReusableStartupRules(repoRoot: string, taskId: string, taskModePath: string, reusable: ReusableStartupRules | null): boolean {
+    if (!reusable || !matchesRetainedRuleStage(reusable.artifactPath, reusable.stages[0])
+        || getRulePackEvidence(repoRoot, taskId, 'TASK_ENTRY',
+            { taskModePath, artifactPath: reusable.artifactPath }).evidence_status !== 'PASS') return false;
+    for (const stage of reusable.stages) {
+        if (!matchesRetainedRuleStage(reusable.artifactPath, stage)) continue;
+        appendMandatoryTaskEvent(resolveOrchestratorRoot(repoRoot), taskId, 'RULE_PACK_LOADED', 'PASS',
+            'Retained authenticated rules after planned scope expansion.', {
+                ...stage.details, reused_from_event_sha256: stage.eventSha256,
+                previous_task_mode_event_sha256: reusable.predecessorEventSha256
+            });
+    }
+    return true;
+}
+
+export function runEnterTaskModeCommand(options: EnterTaskModeCommandOptions): EnterTaskModeResult {
     const repoRoot = path.resolve(String(options.repoRoot || '.'));
-    return withImplementationOwnershipLock(
+    const taskId = assertValidTaskId(String(options.taskId || '').trim());
+    const enter = () => withImplementationOwnershipLock(
         repoRoot,
-        lock => withTaskPlanMutationLock(repoRoot, assertValidTaskId(String(options.taskId || '').trim()),
+        lock => withTaskPlanMutationLock(repoRoot, taskId,
             planLock => runEnterTaskModeWithOwnershipLock(options, lock, planLock))
     );
+    return parseBooleanOption(options.upgradeExistingTaskMode, false)
+        ? withFilesystemLock(resolvePrePreflightSequenceLockPath(repoRoot, taskId), {}, enter).result : enter();
 }
 
 function runEnterTaskModeWithOwnershipLock(
     options: EnterTaskModeCommandOptions,
     ownershipLock: LockHandle,
     taskPlanLock: LockHandle
-): { outputLines: string[]; exitCode: number } {
+): EnterTaskModeResult {
     const repoRoot = path.resolve(String(options.repoRoot || '.'));
     const orchestratorRoot = resolveOrchestratorRoot(repoRoot);
     const taskId = assertValidTaskId(String(options.taskId || '').trim());
@@ -391,8 +449,14 @@ function runEnterTaskModeWithOwnershipLock(
         protectedPlannedFiles,
         workflowConfigPlannedFiles
     } = resolveTaskModeEntryScope(repoRoot, options.plannedChangedFiles);
+    const previousTaskMode = readImplementationTaskMode(repoRoot, taskId, options.coherentScopeApproval ? artifactPath : '');
+    const preserveOwnershipBaseline = !!previousTaskMode && (
+        previousTaskMode.evidence_status !== 'EVIDENCE_FILE_MISSING' || !!previousTaskMode.timeline_artifact_path
+    );
+    const planSelection = selectTaskModePlan(repoRoot, taskId, String(options.planPath || '').trim(),
+        preserveOwnershipBaseline ? previousTaskMode?.plan ?? null : undefined);
     const currentDirtyWorkspaceBaseline = captureDirtyWorkspaceBaseline(
-        repoRoot, plannedChangedFiles, ownershipLock, { taskId, handle: taskPlanLock }
+        repoRoot, plannedChangedFiles, ownershipLock, { taskId, handle: taskPlanLock }, planSelection.plan?.scope_files
     );
     const orchestratorWork = parseBooleanOption(options.orchestratorWork, false);
     const workflowConfigWork = parseBooleanOption(options.workflowConfigWork, false);
@@ -405,6 +469,10 @@ function runEnterTaskModeWithOwnershipLock(
 
     const taskQueueEntries = readTaskQueueEntries(repoRoot);
     const taskQueueEntry = taskQueueEntries.get(taskId);
+    const draftRefusal = readTaskQueueDraftStartRefusal(taskId, taskQueueEntry?.status ?? null);
+    if (draftRefusal) {
+        return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: ['TASK_MODE_ENTRY_REFUSED', draftRefusal] };
+    }
     const taskQueueMetadata = readTaskQueueMetadata(repoRoot, taskId, taskQueueEntries);
 
     const activeTaskApproval = resolveActiveTaskEntryApproval({
@@ -431,10 +499,6 @@ function runEnterTaskModeWithOwnershipLock(
         validation_carry: capturePolicyValidationCarry(repoRoot, taskId)
     };
     const recoveryValidationCarry = approvedPolicyDigest === null ? capturePolicyValidationCarry(repoRoot, taskId, true) : null;
-    const previousTaskMode = readImplementationTaskMode(repoRoot, taskId);
-    const preserveOwnershipBaseline = !!previousTaskMode && (
-        previousTaskMode.evidence_status !== 'EVIDENCE_FILE_MISSING' || !!previousTaskMode.timeline_artifact_path
-    );
     const preservedScope = resolveTaskModeScopeUpgrade({
         repoRoot, taskId, artifactPath,
         requested: upgradeExistingTaskMode || preserveOwnershipBaseline,
@@ -445,15 +509,13 @@ function runEnterTaskModeWithOwnershipLock(
     });
     const scopeUpgrade = upgradeExistingTaskMode || activeTaskApproval ? preservedScope : null;
     const dirtyWorkspaceBaseline = preservedScope?.dirtyWorkspaceBaseline || currentDirtyWorkspaceBaseline;
-    const planSelection = selectTaskModePlan(repoRoot, taskId, String(options.planPath || '').trim(),
-        preserveOwnershipBaseline ? previousTaskMode?.plan ?? null : undefined);
 
     const equalFiles = (left: string[], right: string[]): boolean => JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
     const protectedContinuation = (upgradeExistingTaskMode || preserveOwnershipBaseline) && preservedScope && previousTaskMode
         && ['IN_PROGRESS', 'IN_REVIEW'].includes(String(readTaskQueueStatus(repoRoot, taskId)))
         && !String(options.operatorConfirmed || '').trim() && !String(options.operatorConfirmedAtUtc || '').trim()
         && previousTaskMode.orchestrator_work === orchestratorWork && previousTaskMode.workflow_config_work === workflowConfigWork
-        && previousTaskMode.provider === routingDecision.provider && previousTaskMode.task_summary === String(options.taskSummary || '')
+        && previousTaskMode.provider === routingDecision.provider && previousTaskMode.task_summary === redactSecretText(String(options.taskSummary || '').trim())
         && previousTaskMode.routed_to === routingDecision.routedTo
         && equalFiles(previousTaskMode.planned_changed_files, plannedChangedFiles)
         ? resolveProtectedTaskContinuation({ repoRoot, taskId, artifactPath, currentConfigHashes: workflowConfigFileHashes }) : null;
@@ -462,18 +524,22 @@ function runEnterTaskModeWithOwnershipLock(
         repoRoot,
         orchestratorRoot,
         taskId,
-        options: { ...options, provider: routingDecision.provider, routedTo: routingDecision.routedTo },
+        options: { ...options, taskSummary: redactSecretText(String(options.taskSummary || '').trim()),
+            provider: routingDecision.provider, routedTo: routingDecision.routedTo },
         plannedChangedFiles,
         protectedPlannedFiles,
         workflowConfigPlannedFiles,
         dirtyWorkflowConfigFiles,
         workflowConfigPreTaskBaseline,
+        workflowConfigFileHashes,
         orchestratorWork,
         workflowConfigWork,
         allowedDirtyWorkflowConfigFiles: scopeUpgrade?.allowedDirtyWorkflowConfigFiles
             || options.allowedDirtyWorkflowConfigFiles,
         taskQueueMetadata,
-        protectedContinuation
+        protectedContinuation,
+        inheritedWorkspaceFiles: dirtyWorkspaceBaseline.changed_files.filter(file => !plannedChangedFiles.includes(file)
+            && !planSelection.plan?.scope_files?.includes(file))
     });
     const workflowConfigFileHashesForArtifact = normalizeWorkflowConfigFileHashes(options.workflowConfigFileHashesOverride)
         || normalizeWorkflowConfigFileHashes(preservedScope?.workflowConfigFileHashes)
@@ -524,8 +590,8 @@ function runEnterTaskModeWithOwnershipLock(
             reviewExecutionPolicyConfigured: reviewExecutionPolicy.configured,
             fullSuiteValidationEnabled: fullSuiteValidation.enabled,
             fullSuiteValidationPlacement: fullSuiteValidation.placement,
-            reviewFollowUpTaskClosurePolicy: taskQueueEntry?.reviewFollowUpTaskClosurePolicy
-                || resolveReviewFollowUpTaskClosurePolicy(undefined)
+            reviewFollowUpTaskClosurePolicy: resolveTaskModeReviewFollowUpTaskClosurePolicy(
+                repoRoot, orchestratorRoot, taskId, taskQueueEntries)
         });
         if (
             Number.isInteger(resolvedProfile.effective_policy.depth)
@@ -594,12 +660,48 @@ function runEnterTaskModeWithOwnershipLock(
     if (orchestratorWork || workflowConfigWork) assertProtectedTaskEntryStoreWritable(repoRoot);
     // The pinned policy snapshot is large and is read on every navigation. Keep its
     // full redacted JSON and authenticated contents, without repeated indentation bytes.
-    writeReviewArtifactJson(artifactPath, taskModeArtifact, { compact: true });
+    const plannedSourceVisibilitySha256 = workspacePlannedFilesDigest(taskId,
+        [...plannedChangedFiles, ...(taskModeArtifact.plan?.scope_files ?? [])], taskModeArtifact.plan?.plan_sha256);
+    const nativeEntryJson = prepareNativeTaskEntryJson(taskModeArtifact);
+    const serializedNativeEntry = serializeRedactedJson(nativeEntryJson, 0);
+    const reusableStartup = upgradeExistingTaskMode && previousTaskMode && approvedPolicyDigest === null
+        ? readReusableStartupRules({ repoRoot, taskId, taskModePath: artifactPath, previous: previousTaskMode, next: taskModeArtifact }) : null;
+    const approval = options.coherentScopeApproval;
+    const pending = options.pendingCoherentScope;
+    const admittedArtifactHash = gateHelpers.stringSha256(serializedNativeEntry);
+    let predecessorBytes: Buffer | null = null;
+    let replacedPredecessor = false;
+    let publishAdmittedArtifact: (() => void) | null = null;
+    let appendOptions: AppendTaskEventOptions | undefined;
+    if (approval && pending) {
+        const timelinePath = path.join(orchestratorRoot, 'runtime/task-events', `${taskId}.jsonl`);
+        const assertApproval = () => assertCoherentScopePublication({ repoRoot, taskId, taskModePath: artifactPath, previous: previousTaskMode,
+            plannedFiles: plannedChangedFiles, taskSummary: String(options.taskSummary ?? '').trim(),
+            operatorConfirmed: options.operatorConfirmed, operatorConfirmedAtUtc: options.operatorConfirmedAtUtc,
+            approval });
+        const expectedPreviousState = readTaskEventAppendState(timelinePath, taskId);
+        if (expectedPreviousState.last_event_sha256 !== approval.previous_timeline_head_sha256)
+            throw new Error('Coherent scope approval no longer matches the current task timeline head.');
+        appendOptions = { expectedPreviousState, validateBeforeCanonicalAppend: event => {
+            if (!publishAdmittedArtifact) throw new Error('Coherent scope publication requires the review artifact lock.');
+            assertApproval();
+            options.assertReviewRestartApproval?.();
+            predecessorBytes = fs.readFileSync(artifactPath);
+            const entry = coherentScopeStageReceipt(event, artifactPath, admittedArtifactHash);
+            writeProtectedCoherentScopeForAppend(repoRoot, { task_id: taskId, entry,
+                admission: { ...pending, approval }, classification: null, ended_by: null }, event, true);
+            publishAdmittedArtifact();
+            replacedPredecessor = true;
+        } };
+    } else {
+        if (approval || pending) throw new Error('Coherent scope publication requires a complete protected admission.');
+        writeReviewArtifactJson(artifactPath, nativeEntryJson, { compact: true });
+    }
 
     const metricsPath = options.metricsPath
         ? requireResolvedPath(resolvePathForWrite(options.metricsPath, repoRoot), 'MetricsPath')
         : resolveDefaultMetricsPath(repoRoot);
-    appendMetricsIfEnabled(repoRoot, metricsPath, {
+    const writeMetrics = () => appendMetricsIfEnabled(repoRoot, metricsPath, {
         timestamp_utc: taskModeArtifact.timestamp_utc,
         event_type: 'task_mode_entered',
         status: taskModeArtifact.status,
@@ -629,9 +731,10 @@ function runEnterTaskModeWithOwnershipLock(
         workflow_config_file_hash_count: Object.keys(taskModeArtifact.workflow_config_file_hashes || {}).length,
         workflow_config_compatibility_baseline_count: taskModeArtifact.workflow_config_compatibility_baseline_files.length
     }, parseBooleanOption(options.emitMetrics, true));
+    if (!appendOptions) writeMetrics();
 
     try {
-        appendMandatoryTaskEvent(
+        const appendEntry = () => appendMandatoryTaskEvent(
             orchestratorRoot,
             taskModeArtifact.task_id,
             'TASK_MODE_ENTERED',
@@ -642,9 +745,13 @@ function runEnterTaskModeWithOwnershipLock(
             {
                 artifact_path: normalizeOptionalPath(artifactPath),
                 ...(reviewPolicyAdoption ? { review_policy_adoption: reviewPolicyAdoption } : {}),
+                ...(options.coherentScopeApproval ? { coherent_scope_approval: options.coherentScopeApproval } : {}),
+                ...(pending ? { pending_coherent_scope: {
+                    request_sha256: pending.request_sha256, admitted_task_mode_sha256: admittedArtifactHash
+                } } : {}),
                 ...(recoveryValidationCarry ? { review_policy_validation_carry: recoveryValidationCarry } : {}),
                 active_task_approval: activeTaskApproval
-                    ? { ...activeTaskApproval, task_mode_sha256: gateHelpers.fileSha256(artifactPath) }
+                    ? { ...activeTaskApproval, task_mode_sha256: admittedArtifactHash }
                     : null,
                 entry_mode: taskModeArtifact.entry_mode,
                 requested_depth: taskModeArtifact.requested_depth,
@@ -668,6 +775,7 @@ function runEnterTaskModeWithOwnershipLock(
                 runtime_identity_violations: taskModeArtifact.runtime_identity_violations,
                 routed_to: taskModeArtifact.routed_to,
                 actor: taskModeArtifact.actor,
+                planned_source_visibility_sha256: plannedSourceVisibilitySha256,
                 plan_guided: !!taskModeArtifact.plan,
                 plan_path: taskModeArtifact.plan?.plan_path ?? null,
                 plan_sha256: taskModeArtifact.plan?.plan_sha256 ?? null,
@@ -690,14 +798,27 @@ function runEnterTaskModeWithOwnershipLock(
                 dirty_workspace_baseline_sha256: taskModeArtifact.dirty_workspace_baseline?.changed_files_sha256 || null,
                 workflow_config_file_hash_count: Object.keys(taskModeArtifact.workflow_config_file_hashes || {}).length,
                 workflow_config_compatibility_baseline_count: taskModeArtifact.workflow_config_compatibility_baseline_files.length
-            }
+            },
+            appendOptions
         );
+        if (appendOptions) {
+            // Review history publication takes the artifact lock before the task-event lock as well.
+            withReviewArtifactJsonWriter(artifactPath, write => {
+                publishAdmittedArtifact = () => { write(nativeEntryJson, true); };
+                try { appendEntry(); }
+                catch (error) {
+                    if (replacedPredecessor && predecessorBytes) writeFileAtomically(artifactPath, predecessorBytes);
+                    throw error;
+                } finally { publishAdmittedArtifact = null; }
+            });
+        } else appendEntry();
     } catch (error: unknown) {
-        removeArtifactIfExists(artifactPath);
+        if (!appendOptions) removeArtifactIfExists(artifactPath);
         throw new Error(
             `enter-task-mode failed because mandatory lifecycle event 'TASK_MODE_ENTERED' could not be appended. ${getErrorMessage(error)}`
         );
     }
+    if (appendOptions) writeMetrics();
 
     emitPlanCreatedEvent(orchestratorRoot, taskModeArtifact.task_id, {
         artifact_path: normalizeOptionalPath(artifactPath),
@@ -738,7 +859,7 @@ function runEnterTaskModeWithOwnershipLock(
 
     try {
         if (orchestratorWork || workflowConfigWork) publishProtectedTaskContinuation({ repoRoot, taskId, artifactPath,
-            currentConfigHashes: workflowConfigFileHashes, expectedArtifact: taskModeArtifact,
+            currentConfigHashes: workflowConfigFileHashes, expectedArtifact: JSON.parse(serializedNativeEntry),
             operatorConfirmed: options.operatorConfirmed, operatorConfirmedAtUtc: options.operatorConfirmedAtUtc,
             previous: protectedContinuation });
     } catch (error) {
@@ -747,6 +868,11 @@ function runEnterTaskModeWithOwnershipLock(
             'Protected authority publication failed; task-mode artifact was invalidated.', { reason: getErrorMessage(error) });
         throw error;
     }
+
+    publishWorkspacePlannedFiles(repoRoot, taskId,
+        [...plannedChangedFiles, ...(taskModeArtifact.plan?.scope_files ?? [])], taskModeArtifact.plan?.plan_sha256,
+        gateHelpers.stringSha256(serializedNativeEntry) ?? '');
+    const startupReused = publishReusableStartupRules(repoRoot, taskId, artifactPath, reusableStartup);
 
     if (routingDecision.provider && routingDecision.routedTo) {
         emitProviderRoutingEvent(
@@ -759,8 +885,10 @@ function runEnterTaskModeWithOwnershipLock(
     }
 
     return {
+        startupReused,
         outputLines: [
             'TASK_MODE_ENTERED',
+            ...(startupReused ? ['StartupEvidence: reused current TASK_ENTRY rules. Handshake and shell smoke run live.'] : []),
             `TaskModeArtifactPath: ${gateHelpers.normalizePath(artifactPath)}`,
             `EntryMode: ${taskModeArtifact.entry_mode}`,
             `RequestedDepth: ${taskModeArtifact.requested_depth}`,

@@ -352,8 +352,8 @@ export const DEFAULT_REVIEW_FOLLOW_UP_POLICY: Readonly<ReviewFollowUpPolicy> = O
     schema_version: 1,
     materialization_mode: 'per_finding',
     task_profile: Object.freeze({
-        mode: 'one_level_lighter',
-        fixed_profile: null
+        mode: 'fixed_profile',
+        fixed_profile: 'balanced'
     })
 });
 
@@ -480,21 +480,13 @@ function shouldLightenReviewForLocalizationOnlyScope(
         && LOCALIZATION_ONLY_SUPPRESSIBLE_REVIEW_TYPES.has(reviewType);
 }
 
-function hasAnyDomainSurface(domainSurface: Record<string, boolean> | undefined): boolean {
-    if (!domainSurface) {
-        return false;
-    }
-    return Object.values(domainSurface).some((value) => value === true);
-}
-
+/** An empty diff has nothing to review; only explicit force flags or a protected change keep reviews. */
 function isZeroDiffNoReviewableScope(scopeCategory: string, options: ProfileGuardrailOptions): boolean {
     return scopeCategory === 'empty'
         && options.zeroDiffBaselineOnly === true
         && options.forceAllDomainReviews !== true
         && options.forceCodeReview !== true
-        && options.protectedControlPlaneChanged !== true
-        && options.domainSurface !== undefined
-        && !hasAnyDomainSurface(options.domainSurface);
+        && options.protectedControlPlaneChanged !== true;
 }
 
 function readJsonFile<T>(filePath: string): T | null {
@@ -688,7 +680,7 @@ export function resolveReviewFollowUpPolicy(
             policy: legacyDefault,
             diagnostics: [
                 `Profile '${profileName}' is missing review_follow_up_policy; defaulted compatibly to per_finding ` +
-                'with one_level_lighter follow-up task profiles.'
+                'with balanced follow-up task profiles.'
             ]
         };
     }
@@ -710,7 +702,7 @@ export function resolveReviewFollowUpPolicy(
             policy: legacyDefault,
             diagnostics: [
                 `Profile '${profileName}' has malformed review_follow_up_policy; defaulted to per_finding ` +
-                'with one_level_lighter follow-up task profiles.'
+                'with balanced follow-up task profiles.'
             ]
         };
     }
@@ -724,7 +716,7 @@ export function resolveReviewFollowUpPolicy(
             },
             diagnostics: [
                 `Profile '${profileName}' resolved a legacy review_follow_up_policy; ` +
-                `materialization_mode=${mode}, task_profile.mode=one_level_lighter by default.`
+                `materialization_mode=${mode}, task_profile fixed to balanced by default.`
             ]
         };
     }
@@ -1275,10 +1267,10 @@ export function resolveEffectivePolicy(
         if (lane.built_in) {
             continue;
         }
-        // T-729-2 records custom-lane profile intent in review_catalog_policy.
-        // Task/scope selection and immutable lifecycle snapshots are owned by
-        // T-729-3, so the compatibility effective policy must not expose a
-        // custom lane as selected before that boundary exists.
+        // Custom-lane profile intent is recorded in review_catalog_policy.
+        // Task/scope selection and immutable lifecycle snapshots own lane
+        // selection, so the compatibility effective policy must not expose a
+        // custom lane as selected.
         reviewPolicy[lane.id] = false;
     }
     const reviewFindingPolicyResolution = resolveReviewFindingPolicy(

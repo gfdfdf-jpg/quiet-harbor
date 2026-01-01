@@ -222,7 +222,7 @@ Before any code changes:
 ${buildTaskStartSnippetSection(runtimeProviderPlaceholder, routePlaceholder, cliMode)}
 
 Mandatory gate order:
-0. \`next-step "<task-id>"\` before the first gate and after every gate; run only the single recommended command it prints unless the user explicitly asks for diagnostics
+0. \`next-step "<task-id>"\` before the first gate and whenever the preceding output gives no current next action. Choose one when it offers alternatives.
 1. \`gate enter-task-mode\` with explicit runtime identity via \`--provider "<provider>"\`; add \`--routed-to "<provider-bridge-or-entrypoint>"\` only when route telemetry must be pinned, and never rely on canonical SourceOfTruth fallback
 2. \`gate load-rule-pack --stage TASK_ENTRY\`
 3. \`gate handshake-diagnostics\`
@@ -234,7 +234,7 @@ Mandatory gate order:
 9. \`gate build-review-context\` for each required review
 10. \`gate required-reviews-check\`
 11. \`gate doc-impact-gate\`
-12. \`gate full-suite-validation\` (when enabled via workflow-config.json)
+12. \`gate task-test-validation\` (when enabled via workflow-config.json)
 13. \`gate completion-gate\`
 
 Hard stops:
@@ -253,7 +253,7 @@ Hard stops:
 - Do not hand-edit active \`TASK.md\` lifecycle statuses (\`IN_PROGRESS\`, \`IN_REVIEW\`, \`DONE\`, \`BLOCKED\`) as a substitute for gates; completion finalization owns \`DONE\`, review-gate owns \`IN_REVIEW\`, task-mode owns \`IN_PROGRESS\`, and explicit operator \`task-reset\` owns reset/discard.
 - Do not mark \`DONE\` without \`COMPLETION_GATE_PASSED\`.
 - Do not create fake review artifacts or bypass reviewer routing.
-- The \`40-commands.md\` restraint applies only to standalone ad-hoc commands. It does NOT exempt mandatory gates: gates such as \`compile-gate\` and \`full-suite-validation\` must execute their underlying build/test/type-check commands when the workflow requires them.
+- The \`40-commands.md\` restraint applies only to standalone ad-hoc commands. It does NOT exempt mandatory gates: gates such as \`compile-gate\` and \`task-test-validation\` must execute their underlying build/test/type-check commands when the workflow requires them.
 ${MANAGED_END}`.trim();
 }
 
@@ -289,7 +289,7 @@ Use compact command protocol from \`40-commands.md\`: first \`scan\`, then \`ins
 - Keep downstream rule-pack evidence current via \`${gate} load-rule-pack ...\`; bridge execution is invalid without recorded rule-file loading.
 - Reviewer preparation must run \`${gate} build-review-context --review-type "<review-type>" ...\` before findings-result capture; completion for code-changing tasks validates the resulting review-skill telemetry.
 - Downstream \`test\` review must wait for current-cycle accepted findings receipts with findings-satisfied state from required upstream non-\`test\` reviews; on pure test-scope reruns, materialize reusable upstream \`code\` review evidence first.
-- On \`${reviewSkillBridgeHost.providerLabel}\`, spawn reviewer helper tasks via \`task\` tool with \`agent_type="general-purpose"\` and isolated context; same-agent self-review is invalid on this delegation-capable provider. ${REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION}
+- On \`${reviewSkillBridgeHost.providerLabel}\`, spawn reviewer helper tasks via \`task\` tool with \`agent_type="general-purpose"\` and isolated context, never a built-in specialized agent such as \`code-review\`, which ignores the Garda reviewer report contract; same-agent self-review is invalid on this delegation-capable provider. ${REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION}
 - ${REVIEWER_CLEANUP_AFTER_RECEIPT_INSTRUCTION}
 - Honor specialist skills added after initialization under \`${resolveBundleName()}/live/skills/**\`.
 - Record review routing and outcomes only through the review gates; \`log-task-event\` cannot emit reviewer provenance events.

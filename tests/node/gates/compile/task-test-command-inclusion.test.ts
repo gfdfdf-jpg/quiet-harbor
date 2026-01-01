@@ -86,15 +86,21 @@ test('Maven execution proof accepts a fresh executed class and refuses missing, 
         fs.writeFileSync(path.join(root, target), 'package example; class StatusTest {}');
         fs.mkdirSync(path.dirname(report), { recursive: true });
         fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="old"/></testsuite>');
-        for (const outcome of ['stale', 'missing', 'skipped', 'foreign', 'runs'] as const) {
+        for (const outcome of ['stale', 'missing', 'skipped', 'foreign', 'failed', 'runs'] as const) {
+            // Establish a real before observation after deletion: Windows file tunneling can
+            // otherwise preserve the deleted file's birth time and make the next write ambiguous.
+            if (!fs.existsSync(report)) fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="before"/></testsuite>');
             const start = startTaskTestExecutionProof(root, command, [target]);
-            await new Promise(resolve => setTimeout(resolve, 5));
+            await new Promise(resolve => setTimeout(resolve, 20));
             if (outcome === 'missing') fs.rmSync(report, { force: true });
             else if (outcome !== 'stale') fs.writeFileSync(report,
-                `<testsuite><testcase classname="${outcome === 'foreign' ? 'example.OtherTest' : 'example.StatusTest'}" name="${outcome}">${outcome === 'skipped' ? '<skipped/>' : ''}</testcase></testsuite>`);
+                `<testsuite><testcase classname="${outcome === 'foreign' ? 'example.OtherTest' : 'example.StatusTest'}" name="${outcome}">${outcome === 'skipped' ? '<skipped/>' : outcome === 'failed' ? '<failure message="expected 4"/>' : ''}</testcase></testsuite>`);
             const proof = completeTaskTestExecutionProof(root, start);
-            assert.equal(proof.violations.length, outcome === 'runs' ? 0 : 1, outcome);
-            assert.equal(proof.reports.length, outcome === 'runs' ? 1 : 0, outcome);
+            assert.equal(proof.violations.length === 0, outcome === 'runs', outcome);
+            if (outcome === 'skipped' || outcome === 'failed') assert.match(proof.violations.join(' '), /skipped, failed or errored/u);
+            // A failed case ran: only the failed observation is reported, never a missing execution.
+            assert.equal(proof.violations.some(violation => /no fresh unskipped/u.test(violation)), outcome !== 'runs' && outcome !== 'failed', outcome);
+            assert.equal(proof.reports.length, ['runs', 'skipped', 'foreign', 'failed'].includes(outcome) ? 1 : 0, outcome);
             if (proof.reports.length) assert.match(proof.reports[0].start.anchor.identity.path, /(?:^|\/)runtime\/validation-output\/task-test-proof-/u);
             assert.equal(taskTestExecutionProofSatisfied(command, [target], proof.reports), outcome === 'runs', outcome);
             assert.equal(taskTestExecutionProofSatisfied(command, [target], undefined), false);
@@ -117,7 +123,7 @@ test('Maven root and arbitrarily nested modules bind fresh Surefire and Failsafe
                 const start = startTaskTestExecutionProof(root, command, [target]);
                 assert.deepEqual(start[0].starts.map(capture => capture.declarations[0].path),
                     ['surefire-reports', 'failsafe-reports'].map(dir => path.posix.join(module, 'target', dir, 'TEST-example.StatusTest.xml')));
-                await new Promise(resolve => setTimeout(resolve, 5));
+                await new Promise(resolve => setTimeout(resolve, 20));
                 fs.mkdirSync(path.dirname(report), { recursive: true });
                 fs.writeFileSync(report, '<testsuite><testcase classname="example.StatusTest" name="runs"/></testsuite>');
                 const proof = completeTaskTestExecutionProof(root, start);
@@ -127,12 +133,12 @@ test('Maven root and arbitrarily nested modules bind fresh Surefire and Failsafe
                 fs.rmSync(report);
             }
             fs.writeFileSync(path.join(root, target), 'package wrong; class StatusTest {}');
-            assert.throws(() => startTaskTestExecutionProof(root, command, [target]), /Ambiguous Maven class layout.*supported runner/u);
+            assert.deepEqual(startTaskTestExecutionProof(root, command, [target]), [], 'An inconclusive adapter falls back to generic execution.');
         }
         const ambiguous = 'src/test/java/nested/src/test/java/example/StatusTest.java';
         fs.mkdirSync(path.dirname(path.join(root, ambiguous)), { recursive: true });
         fs.writeFileSync(path.join(root, ambiguous), 'package example; class StatusTest {}');
-        assert.throws(() => startTaskTestExecutionProof(root, command, [ambiguous]), /Cannot prove Maven execution.*supported test runner/u);
+        assert.deepEqual(startTaskTestExecutionProof(root, command, [ambiguous]), []);
         assert.equal(taskTestExecutionProofSatisfied(command, [ambiguous], []), false);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

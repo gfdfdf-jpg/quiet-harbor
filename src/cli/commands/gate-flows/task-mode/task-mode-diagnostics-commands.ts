@@ -110,7 +110,7 @@ function buildGateRerunCommand(repoRoot: string, taskId: string, gateName: strin
     return parts.join(' ');
 }
 
-function resolvePrePreflightSequenceLockPath(repoRoot: string, taskId: string): string {
+export function resolvePrePreflightSequenceLockPath(repoRoot: string, taskId: string): string {
     return gateHelpers.joinOrchestratorPath(
         repoRoot,
         path.join('runtime', 'task-events', `${taskId}-pre-preflight-sequence.lock`)
@@ -266,7 +266,8 @@ export function runShellSmokePreflightCommand(options: ShellSmokePreflightComman
             provider,
             effectiveCwd: options.effectiveCwd ? String(options.effectiveCwd) : undefined,
             probeTimeoutMs: (probeTimeoutMs && probeTimeoutMs > 0) ? probeTimeoutMs : undefined,
-            precheckViolations: handshakeViolations
+            precheckViolations: handshakeViolations,
+            taskModePath: options.taskModePath
         });
 
         writeJsonArtifact(artifactPath, artifact);

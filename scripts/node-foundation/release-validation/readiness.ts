@@ -44,9 +44,9 @@ const TRUSTED_RELEASE_PUBLISH_JOB_SHA256 = '867b3b86f96dbfe56aec55b8f8d01badef3e
 const TRUSTED_RELEASE_WORKFLOW_SHA256 = '461495504bbb5a33b18bebebe6f7d85873b019b7ae94f35a49b58f5e493527aa';
 // Bind all manual workflow bytes, including executable scalar comments, while
 // permitting CRLF and canonical quoting of the exact reviewed action pins.
-const TRUSTED_SECRET_WORKFLOW_CONTRACT_SHA256 = '8bc27162b24d5f8ea37e9afcb72836ce798501d0c861867c81c5db0bdb96b0d7';
+const TRUSTED_SECRET_WORKFLOW_CONTRACT_SHA256 = 'f4672aff59bc5ab3558f28c670abb360c1b75ddf4d34b72e429c80b7bf40e38b';
 const TRUSTED_SBOM_WORKFLOW_CONTRACT_SHA256 = 'f73eab636918fd22d13607fadcf433291095071c420c477d26f1347e934aa408';
-const TRUSTED_MANUAL_SELECTOR_SHA256 = 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5';
+const TRUSTED_MANUAL_SELECTOR_SHA256 = '3aee937f85155981782745e4f51263da6ea59420a95e9eba5b88d65fcacdc39a';
 const REVIEWED_WORKFLOW_ACTION_PINS: Readonly<Record<string, { version: string; readinessReference: string }>> = {
     'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0': {
         version: 'v7.0.0',
@@ -958,7 +958,7 @@ function validateTrustedPublishDocsContract(repoRoot: string, version: string | 
         'selected deployment branches/tags',
         'v*',
         'Trusted Publisher',
-        'Shubchynskyi',
+        'Garda-Studio',
         'publish.yml',
         'npm staged publishing approval',
         'Require two-factor authentication and disallow tokens',

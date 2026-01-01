@@ -1,9 +1,11 @@
+import assert from 'node:assert/strict';
 import { splitCommandLine } from '../../../../src/core/command-line';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { WalkScenario } from './navigator-walk';
 import { NativeWalkOwner } from './walk-native-owner';
 import { interruptPublication } from './walk-publication-interrupt';
+import { legacySourceRoute } from './walk-legacy-task-contract';
 
 function publication(kind: 'delegation-start' | 'launch-complete' | 'correction-transport'): WalkScenario {
     let owner: NativeWalkOwner | undefined;
@@ -24,9 +26,10 @@ function publication(kind: 'delegation-start' | 'launch-complete' | 'correction-
         expectedReviews: correction ? { code: 2, test: 1 } : { code: 1, test: 1 },
         expectedModes: correction ? ['code:FULL', 'code:FULL', 'test:FULL'] : ['code:FULL', 'test:FULL'],
         // After the original session is closed, recovery must restart the affected review in FULL.
-        expectedRoutes: correction ? ['src/gates/next-step/next-step-review-reuse-routing.ts:237:16']
-            : ['src/gates/next-step/next-step-review-readiness-routing.ts:'
-            + (kind === 'delegation-start' ? '181:20' : '208:20')],
+        expectedRoutes: correction ? [legacySourceRoute('src/gates/next-step/next-step-review-reuse-routing.ts',
+            'review-output correction cannot safely continue')]
+            : [legacySourceRoute('src/gates/next-step/next-step-review-readiness-routing.ts', kind === 'delegation-start'
+                ? 'delegated reviewer start telemetry.' : 'delegated reviewer completion telemetry.')],
         ...(correction ? { disturbances: [{ kind: 'invalid-report-shape' as const, lane: 'code' }],
             reviewerAttestation: 'provider-no-live-receipt' as const, expectedFailingGates: ['record-review-result'],
             prepare: async (root, steps, run) => {
@@ -45,6 +48,11 @@ function publication(kind: 'delegation-start' | 'launch-complete' | 'correction-
                 (last.preparation ??= []).push({ command: gate, output: 'Native owner interrupted at ' + boundary + '.' });
                 await run(argv);
             } } : {}),
+        ...(correction ? {} : { inspectResult: (_root, result) => {
+            const recovered = result.steps.filter(step => step.gate === gate
+                && step.command?.includes('--recover-publication-sha256') && step.exitCode === 0);
+            assert.equal(recovered.length, 1, result.detail);
+        } }),
         disturbanceReason: 'Interrupt the real native ' + gate + ' at a debugger breakpoint after durable publication and before its next authenticated write.',
         execute: async (root, step) => {
             if (correction || owner || step.gate !== gate) return false;

@@ -40,6 +40,8 @@ export interface NextStepPostPreflightRulePackRoutingOptions extends NextStepRea
 
 export interface NextStepCompileGateRoutingOptions extends NextStepReadinessState {
     compileGatePassed: boolean;
+    compileCommandUnconfigured?: boolean;
+    retryStoredCompileCommand?: boolean;
     recoveryGate?: 'classify-change' | 'enter-task-mode';
     restartTaskModeCommand: string;
     refreshPreflightCommand: string;
@@ -63,12 +65,19 @@ export interface NextStepOptionalSkillActivationRoutingOptions {
 }
 
 export interface NextStepPreGuardRoutingOptions {
+    testFirstAuthorityRefresh?: () => NextStepPreReviewRoute;
+    /** An expected-red task classifies only its failing test before the planned scope is materialized. */
+    expectedRedTestFirst?: { title: string; reason: string; command: NextStepCommand } | null;
     preflightCycleReadiness: NextStepReadinessState;
     preflightCycleRefreshCommand: string;
     protectedControlPlane: NextStepProtectedControlPlaneRoutingOptions;
     postReviewSourceMutationGuard?: {
         blocked: boolean;
         reason: string;
+        /** restart-coherent-cycle with an operator-stated task intent and the operator confirmation placeholders. */
+        operatorIntentChangeCommand?: string;
+        /** The navigator to rerun once source, test and config are restored to the frozen preflight state. */
+        navigatorCommand?: string;
     } | null;
     workspaceReadiness: NextStepWorkspaceReadinessState;
     workspaceRefreshCommand: string;
@@ -92,23 +101,49 @@ export interface NextStepPreGuardRoutingOptions {
         } | null;
         expandedNonTestFiles?: string[];
     } | null;
-    coherentCycleReadiness: NextStepReadinessState & { command?: string | null };
+    coherentCycleReadiness: NextStepReadinessState & { command?: string | null; reclassificationBoundReached?: boolean };
+    interruptedReviewRestartCommand?: string;
     navigatorCommand: string;
     postPreflightRulePack: NextStepPostPreflightRulePackRoutingOptions;
     optionalSkillActivation?: NextStepOptionalSkillActivationRoutingOptions | null;
+}
+
+/**
+ * A blocked guard always names its routes: an operator-confirmed task intent change that repeats every review in
+ * FULL, or the restored frozen preflight state (the change moves to the follow-up task), then the navigator again.
+ */
+export function buildPostReviewSourceMutationGuardRoute(
+    guard: NonNullable<NextStepPreGuardRoutingOptions['postReviewSourceMutationGuard']>,
+    fallbackNavigatorCommand: string
+): NextStepPreReviewRoute {
+    const commands: NextStepCommand[] = [];
+    if (guard.operatorIntentChangeCommand) {
+        commands.push(buildCommand(
+            'Only after the operator approves a changed task intent that includes this change (every required review '
+                + 'repeats in FULL): replace <operator-stated task intent> with the intent the operator states and fill in '
+                + 'the approval time; do not approve it yourself',
+            guard.operatorIntentChangeCommand
+        ));
+    }
+    commands.push(buildCommand(
+        'Otherwise restore source, test and config to the frozen preflight state (keep the change for the follow-up task), '
+            + 'then rerun the navigator',
+        guard.navigatorCommand || fallbackNavigatorCommand
+    ));
+    return {
+        status: 'BLOCKED',
+        nextGate: 'post-review-source-mutation-guard',
+        title: 'Stop unauthorized post-review source mutation.',
+        reason: `${guard.reason} Ask the operator which route to take: tell the user and wait for the decision.`,
+        commands
+    };
 }
 
 export function resolveNextStepPreGuardRoute(
     options: NextStepPreGuardRoutingOptions
 ): NextStepPreReviewRoute | null {
     if (options.postReviewSourceMutationGuard?.blocked) {
-        return {
-            status: 'BLOCKED',
-            nextGate: 'post-review-source-mutation-guard',
-            title: 'Stop unauthorized post-review source mutation.',
-            reason: options.postReviewSourceMutationGuard.reason,
-            commands: []
-        };
+        return buildPostReviewSourceMutationGuardRoute(options.postReviewSourceMutationGuard, options.navigatorCommand);
     }
 
     if (!options.preflightCycleReadiness.ready) {
@@ -220,6 +255,16 @@ export function resolveNextStepPreGuardRoute(
         };
     }
 
+    if (options.interruptedReviewRestartCommand) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'restart-review-cycle',
+            title: 'Resume the unfinished review remediation cycle.',
+            reason: options.coherentCycleReadiness.reason,
+            commands: [buildCommand('Retry review remediation restart', options.interruptedReviewRestartCommand)]
+        };
+    }
+
     if (!options.workspaceReadiness.ready && options.workspaceRefreshRecovery) {
         return {
             status: 'BLOCKED',
@@ -242,16 +287,20 @@ export function resolveNextStepPreGuardRoute(
         };
     }
 
+    if (!options.workspaceReadiness.ready && options.workspaceReadiness.awaitingMaterializedPlannedScope) {
+        const expectedRed = options.expectedRedTestFirst;
+        return {
+            status: 'BLOCKED',
+            nextGate: 'materialize-planned-scope',
+            title: expectedRed?.title ?? 'Materialize planned task changes before refreshing preflight.',
+            reason: expectedRed?.reason ?? options.workspaceReadiness.reason,
+            commands: expectedRed ? [expectedRed.command] : []
+        };
+    }
+
+    if (options.testFirstAuthorityRefresh) return options.testFirstAuthorityRefresh();
+
     if (!options.workspaceReadiness.ready) {
-        if (options.workspaceReadiness.awaitingMaterializedPlannedScope) {
-            return {
-                status: 'BLOCKED',
-                nextGate: 'materialize-planned-scope',
-                title: 'Materialize planned task changes before refreshing preflight.',
-                reason: options.workspaceReadiness.reason,
-                commands: []
-            };
-        }
         return {
             status: 'BLOCKED',
             nextGate: 'classify-change',
@@ -281,6 +330,17 @@ export function resolveNextStepPreGuardRoute(
         };
     }
 
+    if (!options.coherentCycleReadiness.ready && options.coherentCycleReadiness.reclassificationBoundReached
+        && options.coherentCycleReadiness.command) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'restart-coherent-cycle',
+            title: 'Stop: no further rerun of the unchanged reviewed cycle is allowed.',
+            reason: options.coherentCycleReadiness.reason,
+            commands: [buildCommand('Only after the user approves a new review cycle', options.coherentCycleReadiness.command)]
+        };
+    }
+
     if (!options.coherentCycleReadiness.ready) {
         return {
             status: 'BLOCKED',
@@ -297,9 +357,9 @@ export function resolveNextStepPreGuardRoute(
     }
 
     if (options.postPreflightRulePack.stage !== 'POST_PREFLIGHT' || !options.postPreflightRulePack.ready) {
-        const canBindPostPreflightRules =
-            options.postPreflightRulePack.stage === 'POST_PREFLIGHT'
-            && options.postPreflightRulePack.canBind;
+        // The same decision classify-change and bind-rule-pack-to-preflight use: a later TASK_ENTRY reload in this
+        // task-mode cycle keeps the reusable POST_PREFLIGHT stage, so the latest stage label does not decide.
+        const canBindPostPreflightRules = options.postPreflightRulePack.canBind;
         return {
             status: 'BLOCKED',
             nextGate: canBindPostPreflightRules ? 'bind-rule-pack-to-preflight' : 'load-rule-pack',
@@ -352,7 +412,7 @@ export function resolveNextStepQualityChecklistRoute(
             title: 'Resolve quality checklist action items.',
             reason:
                 `${options.reason}${actionSummary} Address the required quality checklist follow-up in implementation, ` +
-                'then refresh preflight if the workspace changed before rerunning compile, review, full-suite, or completion gates.',
+                'then refresh preflight if the workspace changed before rerunning compile, review, task test validation, or completion gates.',
             commands: []
         };
     }
@@ -421,6 +481,34 @@ export function resolveNextStepCompileGateRoute(
             commands: [
                 buildCommand('Run compile gate accepting the plan drift',
                     `${options.compileCommand} --allow-plan-drift --allow-plan-drift-reason "<why these files belong to this task>"`)
+            ]
+        };
+    }
+
+    if (/Not-applicable cannot close a failed required compile/u.test(options.reason)) {
+        return {
+            status: 'BLOCKED', nextGate: 'compile-gate', title: 'Fix and rerun the required task compile.',
+            reason: options.reason,
+            commands: [buildCommand('Rerun the required task compile',
+                `${options.compileCommand} --compile-command "<task-compile-command>"`)]
+        };
+    }
+
+    if (options.compileCommandUnconfigured && options.retryStoredCompileCommand) {
+        return {
+            status: 'BLOCKED', nextGate: 'compile-gate', title: 'Fix the failure and rerun the stored task compile.',
+            reason: options.reason,
+            commands: [buildCommand('Rerun the stored task compile command', options.compileCommand)]
+        };
+    }
+
+    if (options.compileCommandUnconfigured || /Compile gate command is unconfigured/u.test(options.reason)) {
+        return {
+            status: 'BLOCKED', nextGate: 'compile-gate', title: 'Declare task-local compile applicability.',
+            reason: options.reason,
+            commands: [
+                buildCommand('Run this task compile command', `${options.compileCommand} --compile-command "<task-compile-command>"`),
+                buildCommand('Record no separate compile phase', `${options.compileCommand} --compile-not-applicable-reason "<why this stack has no separate compile phase>"`)
             ]
         };
     }

@@ -25,7 +25,14 @@ export function buildCoherentCycleRestartCommand(
         /** A write after REVIEW_GATE_PASSED: the new review cycle runs only after the user approves it. */
         requiresReviewRestartApproval?: boolean;
         changedFiles?: readonly string[];
+        plannedScopeExpansion?: readonly string[];
+        /** The classified intent to keep; omitted when the command carries the protected re-entry confirmation. */
         taskIntent?: string | null;
+        /**
+         * An operator-confirmed criteria change: the operator states the new task intent and the time of the
+         * approval, and every mandatory review repeats in FULL.
+         */
+        operatorStatedTaskIntentChange?: boolean;
     } = {}
 ): string {
     const cliPrefix = isOrchestratorSourceCheckout(repoRoot)
@@ -37,7 +44,11 @@ export function buildCoherentCycleRestartCommand(
         `--task-id ${quotePowerShellCliValue(taskId)}`,
         `--preflight-path ${quotePowerShellCliValue(preflightPath)}`
     ];
-    const taskIntent = String(options.taskIntent || '').trim();
+    // With --operator-confirmed, --task-intent states an operator-confirmed criteria change. That confirmation is here
+    // only for protected re-entry, so the intent is left to the restart, which keeps the classified wording itself.
+    const operatorIntentChange = options.operatorStatedTaskIntentChange === true;
+    const taskIntent = operatorIntentChange ? '<operator-stated task intent>'
+        : options.requiresOperatorConfirmation === true ? '' : String(options.taskIntent || '').trim();
     if (taskIntent) {
         parts.push(`--task-intent ${quotePowerShellCliValue(taskIntent)}`);
     }
@@ -64,7 +75,13 @@ export function buildCoherentCycleRestartCommand(
             parts.push(`--changed-file ${quotePowerShellCliValue(changedFile)}`);
         }
     }
-    if (options.requiresOperatorConfirmation === true) {
+    // Planned files follow the --changed-file rule: workflow-config paths only for a task that works on workflow config.
+    for (const file of (options.plannedScopeExpansion ?? []).filter((entry) => (
+        includeWorkflowConfigFiles || omitWorkflowConfigChangedFiles([entry]).length > 0
+    ))) {
+        parts.push(`--planned-changed-file ${quotePowerShellCliValue(file)}`);
+    }
+    if (options.requiresOperatorConfirmation === true || operatorIntentChange || options.plannedScopeExpansion?.length) {
         parts.push('--operator-confirmed yes');
         parts.push(`--operator-confirmed-at-utc ${quotePowerShellCliValue('<ISO-8601 timestamp>')}`);
     }
@@ -119,10 +136,13 @@ export function buildReviewCycleRestartCommand(
     return parts.join(' ');
 }
 
-export function buildCompletionGateSuccessAfterCommand(repoRoot: string, taskId: string): string {
+export function buildCompletionGateSuccessAfterCommand(repoRoot: string, taskId: string, groupedFollowUp = false): string {
     const cliPrefix = isOrchestratorSourceCheckout(repoRoot)
         ? getSourceCliCommand()
         : getBundleCliCommand(resolveBundleName());
+    if (groupedFollowUp) {
+        return `AfterCommand: run ${cliPrefix} next-step "${taskId}" --repo-root "." for grouped follow-up publication and final audit.`;
+    }
     return `AfterCommand: rerun ${cliPrefix} next-step "${taskId}" --repo-root "."; `
         + 'deliver the mandatory final report that next-step prints before asking for commit permission.';
 }
@@ -196,7 +216,7 @@ export function formatCompletionGateResult(result: Record<string, unknown>): str
             ? result.repo_root
             : process.cwd();
         if (taskId) {
-            lines.push(buildCompletionGateSuccessAfterCommand(repoRoot, taskId));
+            lines.push(buildCompletionGateSuccessAfterCommand(repoRoot, taskId, result.grouped_follow_up_required === true));
         }
     }
 

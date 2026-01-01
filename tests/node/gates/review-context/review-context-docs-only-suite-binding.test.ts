@@ -2,6 +2,7 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { FIXTURE_TASK_TEST_COMMAND } from '../../task-test-selection-fixtures';
 import {
     buildFullSuiteValidationEvidence,
     getReviewContextFullSuiteValidationViolations
@@ -26,7 +27,7 @@ function makeFixture(scopeCategory = 'docs-only') {
     writeJson(configPath, {
         ...config,
         full_suite_validation: { ...config.full_suite_validation, enabled: true,
-            command: 'npm test', placement: 'after_compile_before_reviews' },
+            command: FIXTURE_TASK_TEST_COMMAND, placement: 'after_compile_before_reviews' },
         project_memory_maintenance: { ...config.project_memory_maintenance, enabled: false }
     });
     seedStartedTask(repoRoot, TASK_ID);
@@ -226,6 +227,29 @@ it('retains configuration binding for a docs-only review context', () => {
     assert.match(getReviewContextFullSuiteValidationViolations({ ...options,
         reviewContext: { full_suite_validation: { ...evidence, command: 'skip everything' } } })[0] || '',
     /command/u);
+});
+
+it('builds the test review context after task tests are turned off mid-task', () => {
+    const { options, configPath } = makeFixture('code');
+    seedFullSuiteValidation(options.repoRoot, TASK_ID, 'PASSED');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    const suite = config.full_suite_validation as Record<string, unknown>;
+    writeJson(configPath, { ...config, full_suite_validation: { ...suite, enabled: false } });
+    const testReview = { ...options, reviewType: 'test' };
+    const rebuilt = buildFullSuiteValidationEvidence(testReview);
+    // The old run artifact still says enabled=true; the rebuilt context copies it.
+    assert.equal(rebuilt?.required_for_review, false);
+    assert.equal(rebuilt?.enabled, true);
+    assert.deepEqual(getReviewContextFullSuiteValidationViolations({ ...testReview,
+        reviewContext: { full_suite_validation: rebuilt } }), []);
+    // A context built while tests were required still goes stale.
+    const requiredContext = { ...rebuilt, required_for_review: true };
+    assert.match(getReviewContextFullSuiteValidationViolations({ ...testReview,
+        reviewContext: { full_suite_validation: requiredContext } })[0] || '', /is stale/u);
+    // Turning tests back on (false -> true) still refuses the context built while they were off.
+    writeJson(configPath, config);
+    assert.match(getReviewContextFullSuiteValidationViolations({ ...testReview,
+        reviewContext: { full_suite_validation: rebuilt } })[0] || '', /not required before this review/u);
 });
 
 it('preserves placement rules for executable test review and completion', () => {

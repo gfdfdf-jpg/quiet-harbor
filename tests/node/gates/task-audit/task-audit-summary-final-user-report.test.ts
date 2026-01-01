@@ -306,6 +306,34 @@ describe('gates/task-audit-summary final user report rendering', () => {
         assert.ok(!renderedReport.includes('1m 10s'));
     });
 
+    it('measures reviewer work from the prepared launch when delegation start was recorded after a blocking reviewer returned', () => {
+        // Field case: prepared 17:04:47, output 17:06:33, delegation start 17:07:31, result recorded 17:07:49.
+        const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            review_timing_audit: {
+                entries: [makeFinalUserReportTimingEntry('code', 18_000, {
+                    launch_prepared_at_utc: '2026-12-08T17:04:47.000Z',
+                    delegation_started_at_utc: '2026-12-08T17:07:31.000Z',
+                    review_result_recorded_at_utc: '2026-12-08T17:07:49.000Z'
+                })],
+                visible_summary_line: 'Review timing audit: code(TRUSTED).'
+            }
+        }));
+
+        assert.ok(renderedReport.includes('code(1): passed (3m 02s)'), renderedReport);
+        assert.ok(!renderedReport.includes('0m 18s'));
+
+        const skewedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            review_timing_audit: {
+                entries: [makeFinalUserReportTimingEntry('code', 18_000, {
+                    launch_prepared_at_utc: '2026-12-08T17:09:00.000Z',
+                    review_result_recorded_at_utc: '2026-12-08T17:07:49.000Z'
+                })],
+                visible_summary_line: 'Review timing audit: code(TRUSTED).'
+            }
+        }));
+        assert.ok(skewedReport.includes('code(1): passed (0m 18s)'), skewedReport);
+    });
+
     it('renders zero attempts when neither attempt nor timing evidence exists', () => {
         const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
             review_timing_audit: {
@@ -387,6 +415,59 @@ describe('gates/task-audit-summary final user report rendering', () => {
 
         assert.ok(renderedReport.includes('api(1): passed (2m 05s)'));
         assert.ok(!renderedReport.includes('0m 01s'));
+    });
+
+    it('shows the declared reviewer provider and model on the review line and keeps lines without them unchanged', () => {
+        const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            implementation_summary: {
+                review_verdicts: { api: 'API REVIEW PASSED', code: 'CODE REVIEW PASSED', test: 'TEST REVIEW PASSED' },
+                docs_updated: false,
+                changed_files_count: 2,
+                changed_lines_total: 20,
+                scope_category: 'mixed',
+                active_profile: 'strict'
+            },
+            review_timing_audit: {
+                entries: [
+                    makeFinalUserReportTimingEntry('code', 60_000, { reviewer_provider: 'Codex', reviewer_model: 'gpt-6.2-sol' }),
+                    makeFinalUserReportTimingEntry('code', 90_000, { reviewer_provider: 'Codex', reviewer_model: 'gpt-6.2-sol' }),
+                    makeFinalUserReportTimingEntry('test', 30_000, { reviewer_provider: 'Gemini', reviewer_model: 'gemini-3-pro' }),
+                    makeFinalUserReportTimingEntry('test', 45_000, { reviewer_model: 'gemini-3-flash' }),
+                    makeFinalUserReportTimingEntry('api', 125_000)
+                ],
+                visible_summary_line: 'Review timing audit: fixture.'
+            }
+        }));
+
+        assert.ok(renderedReport.split('\n').includes('api(1): passed (2m 05s)'), renderedReport);
+        assert.ok(renderedReport.includes('code(2): passed (1m 00s / 1m 30s); reviewer: Codex gpt-6.2-sol'), renderedReport);
+        assert.ok(renderedReport.includes('test(2): passed (0m 30s / 0m 45s); reviewer: Gemini gemini-3-pro / gemini-3-flash'),
+            renderedReport);
+    });
+
+    it('always names the accepted reviewer even when it first appears after the previewed attempts', () => {
+        const recordedAt = (minute: number) => `2026-11-24T10:${String(minute).padStart(2, '0')}:00.000Z`;
+        const entries = Array.from({ length: 11 }, (_, index) => makeFinalUserReportTimingEntry('code', 60_000, {
+            review_result_recorded_at_utc: recordedAt(index),
+            ...(index === 10
+                ? { reviewer_provider: 'Claude', reviewer_model: 'opus-5.5' }
+                : { reviewer_provider: 'Codex', reviewer_model: 'gpt-6.2-sol' })
+        }));
+        const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            implementation_summary: {
+                review_verdicts: { code: 'CODE REVIEW PASSED' },
+                docs_updated: false,
+                changed_files_count: 2,
+                changed_lines_total: 20,
+                scope_category: 'mixed',
+                active_profile: 'strict'
+            },
+            // The newest (accepted) attempt is listed first, so only its timestamp makes it the latest.
+            review_timing_audit: { entries: [entries[10], ...entries.slice(0, 10)], visible_summary_line: 'Review timing audit: fixture.' }
+        }));
+        const line = renderedReport.split('\n').find((entry) => entry.startsWith('code(11): '));
+        assert.ok(line, renderedReport);
+        assert.ok(line.endsWith('; reviewer: Codex gpt-6.2-sol / Claude opus-5.5'), line);
     });
 
     it('renders all fresh review timings after a failed-then-passed review lifecycle', () => {

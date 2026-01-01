@@ -13,6 +13,8 @@ import { buildTaskModeArtifact } from './next-step-test-support';
 import { buildEventIntegrityHash } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -222,6 +224,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -251,6 +254,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -869,7 +873,8 @@ describe('gates/next-step decomposed parent routing', () => {
         assert.ok(firstResult.reason.includes('transitioned completed parent task(s) to DONE: T-603'));
         assert.equal(secondResult.status, 'BLOCKED');
         assert.equal(secondResult.next_gate, 'decomposed-parent-obligations');
-        assert.equal(secondResult.commands.length, 0);
+        // No agent command can progress this parent: only the operator's read-only reopen preview is offered.
+        assert.deepEqual(secondResult.commands.map(entry => entry.label), [SAFE_EXIT_LABEL]);
         assert.match(secondResult.reason, /Current parent decomposition reference is missing or invalid/);
         assert.doesNotMatch(secondResult.reason, /Treat this task as terminal/);
         assert.notEqual(secondResult.next_gate, 'task-reset');

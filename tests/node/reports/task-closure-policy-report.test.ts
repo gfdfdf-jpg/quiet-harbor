@@ -14,7 +14,8 @@ import {
     runEnterTaskMode,
     seedInitAnswers,
     seedTaskQueue,
-    writeBalancedProfilesConfig
+    writeBalancedProfilesConfig,
+    writeReviewFollowUpMaterializationArtifact
 } from '../cli/commands/gate-test-helpers';
 
 const TASK_ID = 'T-REPORT-F1';
@@ -43,6 +44,10 @@ function rewriteTaskNotes(repoRoot: string, notes: string): void {
         .replace('| fixture |', `| ${notes} |`);
     const parentRow = `| ${PARENT_TASK_ID} | IN_PROGRESS | P1 | core | Parent task | unassigned | 2026-03-28 | default | ${PARENT_NOTES} |`;
     fs.writeFileSync(taskPath, content.replace(taskRow, `${parentRow}\n${rewrittenTaskRow}`), 'utf8');
+    writeReviewFollowUpMaterializationArtifact(repoRoot, {
+        parentTaskId: PARENT_TASK_ID, taskId: TASK_ID, itemFingerprint: FINGERPRINT,
+        artifactRelativePath: `garda-agent-orchestrator/runtime/reviews/${PARENT_TASK_ID}-review-findings-follow-up-tasks.json`
+    });
 }
 
 function policyContext(notes: string): ReviewFollowUpTaskClosurePolicyTaskContext {
@@ -183,6 +188,38 @@ test('task detail keeps the current cycle frozen while reporting stored policy d
         assert.equal(untrustedPolicy.drift_detected, false);
         assert.equal(untrustedPolicy.effective.skip_low_findings, true);
         assert.equal(untrustedPolicy.effective.forbid_child_tasks, true);
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+});
+
+test('task detail reads an unconfirmed follow-up row as task-mode entry does, so it shows no next-cycle drift', () => {
+    const repoRoot = createTempRepo();
+    try {
+        seedTaskQueue(repoRoot, TASK_ID, 'IN_PROGRESS');
+        seedInitAnswers(repoRoot, 'Codex');
+        writeBalancedProfilesConfig(repoRoot);
+        rewriteTaskNotes(repoRoot, reviewFollowUpNotes(true, false));
+        // The TASK.md text stays; the parent follow-up artifact that would confirm it does not.
+        fs.rmSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews',
+            `${PARENT_TASK_ID}-review-findings-follow-up-tasks.json`));
+        runEnterTaskMode({
+            repoRoot,
+            taskId: TASK_ID,
+            taskSummary: 'Report an unconfirmed F-task closure policy.',
+            provider: 'Codex',
+            routedTo: 'AGENTS.md'
+        });
+
+        const policy = buildReportTaskDetail({ repoRoot, taskId: TASK_ID }).review_follow_up_task_closure_policy;
+        assert.equal(policy.effective_source, 'task_mode_profile_policy_snapshot');
+        assert.equal(policy.drift_detected, false);
+        assert.notEqual(policy.state, 'pending_next_cycle');
+        // The fail-closed snapshot is the one task-mode entry froze: not eligible, so no closure controls apply.
+        assert.equal(policy.state, 'inapplicable');
+        assert.equal(policy.stored.eligible, false);
+        assert.equal(policy.effective.eligible, false);
+        assert.ok(policy.diagnostics.some((message) => /not backed by the parent follow-up artifact/iu.test(message)));
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     }

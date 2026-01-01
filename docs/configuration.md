@@ -174,12 +174,12 @@ installation, or update application. Manual `garda check-update` and `garda upda
 | `profiles.json` | Active profile selection plus built-in and user profile definitions | Yes, through `garda profile ...` |
 | `review-artifact-storage.json` | Review artifact retention and storage policy | Yes, through `garda cleanup policy ...` |
 | `runtime-retention.json` | Tiered runtime-retention policy for active evidence, healthy `DONE` ledger compaction, problem-task compression, confirm-only purge, and daily maintenance | Yes, through template/config review for now; `garda cleanup policy` shows it read-only |
-| `workflow-config.json` | Compile-gate, full-suite, optional-check, and workflow command settings | Yes, through `garda workflow ...` and guarded UI settings |
+| `workflow-config.json` | Compile-gate, task tests, optional-check, and workflow command settings | Yes, through `garda workflow ...` and guarded UI settings |
 | `skills-index.json` | Compact optional-skill discovery index; generated runtime index and not part of `garda.config.json` | No, generated from pack manifests |
 | `skills-headlines.json` | Compact task-start optional-skill selection surface with installed skill headlines and pack summaries | No, generated from live skill/pack manifests |
 
 `garda.config.json` is rewritten from the bundled template during init/reinit/update, so stale local edits do not become the long-term source of truth.
-The editable live configs above are merged forward during init/reinit/update: existing live values are preserved and ordinary missing template keys are filled in. The guarded `profiles.json` remediation-mode policy is the exception: omission is preserved for an existing profile so a legacy workspace cannot acquire DELTA behavior without explicit migration.
+Init, reinit and update merge the editable live configs forward. Existing live values are preserved and missing template keys are filled in. Built-in profiles that omit the `profiles.json` remediation-mode policy receive the current schema-2 default. User profiles retain the omission.
 
 ## Validation
 
@@ -314,7 +314,7 @@ Controls how Garda-owned runtime artifacts are classified for cleanup and GC.
 | `compressed_forensic_candidate` | Blocked, failed, incomplete, tampered, or ambiguous tasks keep recovery-readable evidence; only heavy forensic artifacts are compression candidates. |
 | confirm-only purge | Full deletion requires an explicit confirmed cleanup/GC action; purge is not automatic. |
 
-Clean-success compile and full-suite raw output logs may be intentionally omitted by the gates. Retained evidence still records status, duration, hashes, and line/char counts; warning, failure, timeout, and non-clean runs retain raw output.
+Clean-success compile and task test raw output logs may be intentionally omitted by the gates. Retained evidence still records status, duration, hashes, and line/char counts; warning, failure, timeout, and non-clean runs retain raw output.
 
 An authenticated successful closeout can resolve earlier failed or blocked attempts for retention classification. The preview's runtime bundle must be the same canonical workspace bundle authenticated by the proof; a same-ID task in another workspace cannot authorize recovery. The current native task audit must pass, the materialized closeout must match the current cycle, and the verified ledger's canonical workspace references must still match their recorded hashes. A later failure, restart, reopened queue row, missing evidence or changed accepted content remains protected; event sequence takes precedence over skewed timestamps.
 
@@ -498,15 +498,16 @@ registered in `review-catalog.json`.
 Profile validation and effective-policy resolution reject syntactically valid but unregistered lane IDs. Remove a lane from `delta_eligible_review_types`
 to force only that lane to FULL; an empty array disables DELTA for every lane. Existing schema-2 allowlists are
 preserved so explicit removals remain stable. Valid schema-1 policies are upgraded
-once during init. An unresolved schema-1 policy and a profile with no policy both keep legacy FULL-only behavior.
+once during init. An unresolved schema-1 policy and a live profile with no policy both use legacy FULL-only behavior.
 
 The first review for every lane remains `FULL`. Eligible remediation may use
 `DELTA` only while the immutable task snapshot, exhaustive baseline lineage,
 scope membership, findings reconciliation, and bounded risk checks remain
-valid. Missing policy is not defaulted during init/update of an existing
-profile: it is preserved as a visible legacy `FULL`-only state. To migrate,
-create a current profile or add the exact schema-valid policy explicitly before
-starting the next task. Existing task snapshots never change retroactively.
+valid. Doctor warns about live profiles that omit the policy, and status warns
+when the active profile omits it. Run init or update to restore the current
+default on a built-in profile. For a user profile, add a schema-2 policy before
+starting the next task to enable eligible DELTA reviews. Existing tasks retain
+the profile snapshot locked at entry.
 
 After a failed review, Garda repeats a review only when the fix reached it:
 
@@ -517,7 +518,7 @@ After a failed review, Garda repeats a review only when the fix reached it:
 | A review that already passed | The fix stayed outside its scope | Kept, not repeated |
 | A review that has not run yet | As planned | `FULL` |
 
-A kept PASS can survive consecutive fixes only through authenticated restart decisions that each preserved that lane and whose result and baseline trees link up. A kept review retains that proof when refreshed full-suite evidence requires its context to be rebuilt. The walk stops at an unusable older link and keeps the links already authenticated; a failed timeline integrity check keeps only the current baseline. A reached lane that has no accepted review on the latest failed-review tree also runs FULL: for example, after test fails on tree A and code DELTA fails on tree B, test runs FULL on tree C because it never reviewed B.
+A kept PASS can survive consecutive fixes only through authenticated restart decisions that each preserved that lane and whose result and baseline trees link up. A kept review retains that proof when refreshed task test evidence requires its context to be rebuilt. The walk stops at an unusable older link and keeps the links already authenticated; a failed timeline integrity check keeps only the current baseline. A reached lane that has no accepted review on the latest failed-review tree also runs FULL: for example, after test fails on tree A and code DELTA fails on tree B, test runs FULL on tree C because it never reviewed B.
 
 A fix is small when it stays within `max_delta_changed_files`, `max_delta_changed_lines` and `max_consecutive_delta_reviews`, keeps the list of reviewed code files and only edits existing files. The defaults are 4 files and 240 changed lines; configured limits cannot exceed 5 files, 400 changed lines and 3 consecutive DELTA reviews. A larger fix repeats those reviews in `FULL` mode in their usual order, starting with the first one it reached. Added non-test, non-document files expand the scope and repeat every review in `FULL`; added tests do not expand it.
 
@@ -540,7 +541,7 @@ Profiles also control how non-blocking `create_follow_up` items become backlog w
 }
 ```
 
-`per_finding` preserves the legacy one-child-per-item behavior. `grouped_by_parent` waits until all required review lanes finish, then creates one snapshot- and cycle-bound pending child and appends each validated deferred item with its source lane, severity, evidence, receipt, validation, disposition, and deterministic fingerprints. It never groups `fix_now` work and refuses to mutate a child that is no longer `TODO`. Legacy profiles and snapshots default compatibly to `per_finding`; changing a profile affects future task snapshots only.
+`per_finding` preserves the legacy one-child-per-item behavior. `grouped_by_parent` waits for all required review lanes and a passing completion gate, then creates one snapshot- and cycle-bound pending child and appends each validated deferred item with its source lane, severity, evidence, receipt, validation, disposition, and deterministic fingerprints. It never groups `fix_now` work and refuses to mutate a child that is no longer `TODO`. Legacy profiles and snapshots default compatibly to `per_finding`; changing a profile affects future task snapshots only.
 
 See [Findings-Only Review Contracts and Legacy Migration](findings-contracts.md)
 for the reviewer JSON Schema, derived evidence chain, selective remediation,
@@ -610,9 +611,9 @@ Contract:
 - the mode is default-enabled when the setting is absent;
 - the shipped baseline version records which default rule set was materialized;
 - default rules cover simplification, project style fit, unnecessary abstraction, class/function/file growth, hardcoded values or contracts, duplicated logic or contracts, and test/verification scope;
-- `next-step` routes the gate after implementation and before compile, delegated review, or full-suite work when a current changed-file preflight needs checklist evidence;
+- `next-step` routes the gate after implementation and before compile, delegated review, or task test work when a current changed-file preflight needs checklist evidence;
 - `PASS` continues the normal lifecycle, while `ACTION_REQUIRED` sends the agent back to implementation before the expensive gates run;
-- disabled mode skips only the quality-checklist gate and does not replace or weaken compile-gate, full-suite validation, or independent review;
+- disabled mode skips only the quality-checklist gate and does not replace or weaken compile-gate, task test validation, or independent review;
 - baseline rule ids, titles, prompts, and deletion are managed by the shipped baseline; users can only toggle each baseline rule's `enabled` state;
 - custom rules, disabled mode, custom rule edits, and local audit metadata fields are preserved during init/update/materialization refresh;
 - update/setup refreshes shipped baseline text, adds missing shipped baseline rules, removes deprecated shipped baseline rules, and preserves each baseline rule's enabled or disabled state.
@@ -717,3 +718,8 @@ When such files are test code in your project, declare them by exact repository-
 Agent rules in `live/docs/agent-rules/40-commands.md` include a **Compact Command Hints** section that teaches agents to use efficient CLI flags. This reduces token consumption on everyday shell commands without any infrastructure changes.
 
 See `template/docs/agent-rules/40-commands.md` section `## Compact Command Hints` for the full reference.
+## Task test validation naming and migration
+
+Use `gate task-test-validation` and `workflow set --task-test-command ...` for the selected tests of the current task. The `--task-test-*` settings mirror the previous `--full-suite-*` settings; `--task-tests on|off` controls enablement. In configuration, `task_test_validation` and the legacy `full_suite_validation` section have the same contract. Keep one section; conflicting aliases are rejected. Existing configuration remains readable and does not need a rewrite.
+
+The old `gate full-suite-validation`, `--full-suite-*` options and `--full-suite on|off` remain accepted aliases. Persisted config output, gate IDs, `FULL_SUITE_*` events, artifact filenames and binding keys keep their internal names for evidence compatibility. A project command is a reference for selecting task tests, with no special admission privilege. Every new task entry, re-entry and reset requires a fresh selection; old receipts stay unchanged. Missing old execution identity routes to a new own-test run.

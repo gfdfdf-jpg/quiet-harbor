@@ -8,6 +8,7 @@ import { seedCompiledRuntimeLayout } from '../bundle-source-fixtures';
 import {
     getStatusSnapshot,
     getTaskCycleStatusSnapshot,
+    readTaskCommitGuard,
     formatStatusSnapshot,
     formatStatusSnapshotCompact,
     resolveInitAnswersPath
@@ -1253,6 +1254,28 @@ test('getStatusSnapshot summarizes toxin metrics without creating metrics.jsonl'
     }
 });
 
+test('commit presentation reads the same live/answers precedence without scanning runtime catalogs', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-commit-guard-'));
+    const fsModule = require('node:fs') as typeof import('node:fs');
+    const originalReaddirSync = fsModule.readdirSync;
+    try {
+        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md');
+        const liveVersion = path.join(tmpDir, 'garda-agent-orchestrator/live/version.json');
+        const expected = getTaskCycleStatusSnapshot(tmpDir, 'T-001').enforceNoAutoCommit;
+        fsModule.readdirSync = (() => { throw new Error('Commit setting must not enumerate catalogs'); }) as typeof fsModule.readdirSync;
+        assert.equal(readTaskCommitGuard(tmpDir), expected);
+        for (const value of [true, false]) {
+            writeStatusFixtureFile(liveVersion, JSON.stringify({ EnforceNoAutoCommit: value }));
+            assert.equal(readTaskCommitGuard(tmpDir), value);
+        }
+        writeStatusFixtureFile(liveVersion, '{broken');
+        assert.equal(readTaskCommitGuard(tmpDir), expected);
+    } finally {
+        fsModule.readdirSync = originalReaddirSync;
+        cleanupStatusTempDir(tmpDir);
+    }
+});
+
 test('getTaskCycleStatusSnapshot preserves routing fields and skips toxin traversal on cold and warm reads', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-cycle-status-'));
     const fsModule = require('node:fs') as typeof import('node:fs');
@@ -1891,27 +1914,13 @@ test('getStatusSnapshot surfaces protected-manifest DRIFT and blocks readyForTas
 
         const bundlePath = path.join(tmpDir, 'garda-agent-orchestrator');
 
-        // Create a protected file and a manifest referencing a stale hash
+        // Record the protected file before changing its bytes.
         const protectedDir = path.join(bundlePath, 'dist');
         fs.mkdirSync(protectedDir, { recursive: true });
         fs.writeFileSync(path.join(protectedDir, 'index.js'), 'console.log("hello");', 'utf8');
 
-        fs.writeFileSync(
-            path.join(bundlePath, 'runtime', 'protected-control-plane-manifest.json'),
-            JSON.stringify({
-                schema_version: 1,
-                event_source: 'refresh-protected-control-plane-manifest',
-                timestamp_utc: new Date().toISOString(),
-                workspace_root: tmpDir.replace(/\\/g, '/'),
-                orchestrator_root: bundlePath.replace(/\\/g, '/'),
-                protected_roots: ['garda-agent-orchestrator/dist'],
-                protected_snapshot: {
-                    'garda-agent-orchestrator/dist/index.js': 'stale-hash-does-not-match'
-                },
-                is_source_checkout: false
-            }, null, 2),
-            'utf8'
-        );
+        writeProtectedControlPlaneManifest(tmpDir);
+        fs.writeFileSync(path.join(protectedDir, 'index.js'), 'console.log("updated");', 'utf8');
 
         const snapshot = getStatusSnapshot(tmpDir);
         assert.ok(snapshot.protectedManifestEvidence !== null);
@@ -2032,7 +2041,7 @@ test('getStatusSnapshot surfaces protected-manifest INVALID and blocks readyForT
 });
 
 /* ------------------------------------------------------------------ */
-/*  formatStatusSnapshotCompact (T-019)                               */
+/*  formatStatusSnapshotCompact                                       */
 /* ------------------------------------------------------------------ */
 
 test('formatStatusSnapshotCompact emits single line when ready', () => {

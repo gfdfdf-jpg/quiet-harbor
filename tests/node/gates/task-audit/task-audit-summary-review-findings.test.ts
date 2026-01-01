@@ -22,7 +22,8 @@ import {
     seedTaskQueue,
     writeBalancedProfilesConfig,
     writePreflight,
-    writeReceiptBackedReviewArtifact
+    writeReceiptBackedReviewArtifact,
+    writeReviewFollowUpMaterializationArtifact
 } from '../../cli/commands/gate-test-helpers';
 
 function readJson(filePath: string): Record<string, unknown> {
@@ -106,6 +107,10 @@ function seedFollowUpClosurePolicyReview(
     assert.ok(taskRow);
     const parentNotes = `Review follow-up tasks materialized: \`${taskId}\`; artifact `
         + `\`garda-agent-orchestrator/runtime/reviews/${parentTaskId}-review-findings-follow-up-tasks.json\`.`;
+    writeReviewFollowUpMaterializationArtifact(repoRoot, {
+        parentTaskId, taskId, itemFingerprint: 'f'.repeat(64),
+        artifactRelativePath: `garda-agent-orchestrator/runtime/reviews/${parentTaskId}-review-findings-follow-up-tasks.json`
+    });
     const parentRow = `| ${parentTaskId} | IN_PROGRESS | P1 | core | Parent task | unassigned | 2026-03-28 | default | ${parentNotes} |`;
     const rewrittenTaskRow = taskRow
         .replace('| fixture |', `| ${taskNotes} |`);
@@ -309,6 +314,26 @@ describe('gates/task-audit-summary structured review findings', () => {
         const finalUserReport = formatFinalUserReport(result.final_closeout);
         assert.match(finalUserReport, /Residual risks:\ncode\/R-001: Seeded residual-risk fixture/u);
         assert.doesNotMatch(finalUserReport, /src\/app\.ts:1/u);
+    });
+
+    it('F-task with an untouched closure policy points its LOW finding to TASK.md and omits the all-zero policy line', () => {
+        // Field case: a LOW passed under review_finding_policy.findings.low and was listed in
+        // TASK.md "Open LOW review findings", but the report said "Follow-ups: none" and printed an all-zero policy line.
+        const taskId = 'T-AUDIT-CLOSURE-DEFAULT-F1';
+        const fixture = seedFollowUpClosurePolicyReview(taskId, { skip_low_findings: true, forbid_child_tasks: false });
+        tempRoots.push(fixture.repoRoot);
+        const closeout = structuredClone(buildTaskAuditSummary({
+            taskId, repoRoot: fixture.repoRoot, reviewsRoot: fixture.reviewsRoot
+        }).final_closeout);
+        const audit = closeout.review_findings_audit!;
+        Object.assign(audit.review_follow_up_task_closure_policy!, {
+            skip_low_findings: false, ignored_low_findings_count: 0, retained_current_task_count: 0,
+            prohibited_descendant_creation_count: 0
+        });
+        Object.assign(audit.lanes[0].findings[0], { action: 'ignore', source_rule: 'review_finding_policy.findings.low' });
+        const report = formatFinalUserReport(closeout);
+        assert.doesNotMatch(report, /F-task closure policy:/u);
+        assert.match(report, /\(low\): [^\n]* -> TASK\.md "Open LOW review findings"/u);
     });
 
     it('reports ignored low findings and prohibited descendants from the frozen F-task closure policy', () => {

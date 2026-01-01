@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import { buildNextStepInstruction } from '../../../../src/gates/next-step/next-step-command-formatters';
 import { buildOperatorNextActionBlock } from '../../../../src/gates/shared/operator-action-output';
+import { SAFE_EXIT_LABEL, applyNextStepSafeExit } from '../../../../src/gates/next-step/next-step-progress-invariant';
+import { resolveFocusedRunBeforeChecklistRoute } from '../../../../src/gates/next-step/next-step-validation-routes';
 
 const base = {
     task_id: 'T-9',
@@ -29,6 +31,29 @@ test('run-intermediate-command instruction is an editable command with the selec
     assert.ok(instruction.startsWith('node garda-agent-orchestrator/bin/garda.js gate run-intermediate-command --task-id'));
     assert.match(instruction, /--command-source targeted-test --command "<project focused test command>"/u);
     assert.match(instruction, /--selected-case/u);
+});
+
+test('compact output keeps every bound --selected-case claim of a focused run before the checklist', () => {
+    const sources = ['Catalog', 'Order', 'Payment', 'Inventory'].map(name =>
+        `backend/application/src/test/java/com/example/store/${name.toLowerCase()}/permissions/${name}PermissionIntegrationTest.java`);
+    const obligations = sources.map((source, index) => ({ id: `o-${index}`, recipe_id: 'native-task-command',
+        target_id: `everyRouteDeniesLegacyRolesWithoutStoredGrants${index}`, selector: `everyRouteDeniesLegacyRolesWithoutStoredGrants${index}`,
+        source_identity: { path: source, sha256: 'h', size: 1, identity: source }, snapshot_sha256: 's', execution: 'PENDING' as const, attempt_id: null,
+        result_status: null, result_sha256: null }));
+    const route = resolveFocusedRunBeforeChecklistRoute({ cliPrefix: 'node bin/garda.js', taskId: 'T-TEXT-1',
+        preflightPath: 'garda-agent-orchestrator/runtime/reviews/T-TEXT-1-preflight.json', phases: {
+        schema_version: 1, task_id: 'T-TEXT-1', preflight_sha256: 'p', authority_sha256: 'a', structural: 'BOUND', execution: 'PENDING',
+        semantic: 'PENDING_INDEPENDENT_REVIEW', matrix_sha256: null, obligations, executions: [], execution_diagnostics: [], sha256: 'x',
+        execution_kind: 'task-command' } })!;
+    assert.ok(route.reason.length > 400, 'The four long case paths exceed the compact Reason length.');
+    const instruction = buildNextStepInstruction({
+        ...base, task_id: 'T-TEXT-1', status: 'BLOCKED', next_gate: route.nextGate, reason: route.reason
+    }) ?? '';
+    for (const obligation of obligations) {
+        const claim = JSON.stringify({ source: obligation.source_identity.path, case_id: obligation.target_id, selector: obligation.selector });
+        assert.ok(instruction.includes(` --selected-case '${claim}'`), 'Every exact claim stays in compact output: ' + instruction);
+    }
+    assert.doesNotMatch(instruction, /<test file>/u, 'No generic placeholder claim replaces the bound ones.');
 });
 
 test('no instruction when a command exists or the task is done', () => {
@@ -96,23 +121,31 @@ test('Next reruns rejected declared evidence through its admitted recipe', () =>
     }
 });
 
-test('Next requests contract re-approval and preflight refresh for validation authority rejections', () => {
+test('Next never derives a contract re-approval from rejection text; the typed operator decision carries it', () => {
+    // Untyped text that spells an approval diagnostic (a user case id or path can) gets no operator re-approval advice.
     for (const reason of [
         'Error: Project validation authority changed; refresh preflight after audited admission',
         'Error: Project validation authority lacks an explicit recipe admission and current audited workflow configuration mutation',
         'Error: Unsupported audited workflow configuration mutation origin',
         'Recipe focused-java evidence rejected: Error: Approved dependency changed: driver.cjs',
-        'Recipe focused-java evidence rejected: Error: Approved executable identity changed'
+        'Recipe focused-java evidence rejected: Error: Approved executable identity changed',
+        'Matrix-selected case tests/Approved dependency changed.ts#approved identities has no declared validation target.',
+        // An untyped blocker such as missing suite evidence gets no generic re-approval option either.
+        'Current scoped full-suite validation is still required before this review.'
     ]) {
         const instruction = buildNextStepInstruction({
             ...base, status: 'BLOCKED', next_gate: 'project-validation-evidence', reason
         })!;
-        assert.match(instruction, /operator confirm or re-approve the project validation contract/u);
-        assert.match(instruction, /workflow set --project-validation-contract "<contract path>"/u);
-        assert.match(instruction, /refresh preflight with classify-change/u);
-        assert.doesNotMatch(instruction, /gate run-intermediate-command|--command-source targeted-test/u);
+        assert.doesNotMatch(instruction, /re-approv|workflow set --project-validation-contract/u, instruction);
         assert.ok(instruction.length <= 400, instruction);
     }
+    // The typed producers mark the decision and name the re-approval in Reason; Next defers to it.
+    const instruction = buildNextStepInstruction({
+        ...base, status: 'BLOCKED', next_gate: 'project-validation-evidence', route_decision: 'operator',
+        reason: 'Error: Approved dependency changed: driver.cjs The operator must confirm or re-approve the project validation contract.'
+    })!;
+    assert.match(instruction, /report the decision Reason names to the operator and wait; do not decide it yourself/u);
+    assert.doesNotMatch(instruction, /gate run-intermediate-command|--command-source targeted-test/u);
 });
 
 test('Next does not prescribe a native focused command for an unclassified declared validation rejection', () => {
@@ -123,4 +156,17 @@ test('Next does not prescribe a native focused command for an unclassified decla
     assert.match(instruction, /resolve the declared validation rejection in Reason/u);
     assert.match(instruction, /admitted --recipe-id/u);
     assert.doesNotMatch(instruction, /--command-source targeted-test/u);
+});
+
+test('the reopen preview alone keeps the route instruction', () => {
+    const reason = 'Error: Task/validation contract conflict: docs-only rules suppress both lanes. Ask the operator to resolve the task scope.';
+    const exit = applyNextStepSafeExit({ taskId: 'T-9', navigatorCommand: base.navigator_command, status: 'BLOCKED',
+        nextGate: 'project-validation-evidence', reason, commands: [] as Array<{ label: string; command: string }>, decision: 'operator' as const });
+    assert.deepEqual(exit.commands.map(entry => entry.label), [SAFE_EXIT_LABEL]);
+    const instruction = buildNextStepInstruction({ ...base, status: 'BLOCKED', next_gate: 'project-validation-evidence',
+        reason: exit.reason, commands: exit.commands as never[], route_decision: 'operator' });
+    assert.match(String(instruction), /report the decision Reason names to the operator and wait; do not decide it yourself/u);
+    // A real command still replaces the instruction.
+    assert.equal(buildNextStepInstruction({ ...base, status: 'BLOCKED', next_gate: 'project-validation-evidence', reason,
+        commands: [...exit.commands, { label: 'Run', command: 'garda gate compile-gate' }] as never[] }), null);
 });

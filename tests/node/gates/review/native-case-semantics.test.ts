@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { runClassifyChangeCommand, runIntermediateCommandCommand } from '../../../../src/cli/commands/gates';
 import { readValidationFile, validationDigest } from '../../../../src/core/project-validation-identity';
 import { readNativeCaseObligations, getNativeCaseResolutionViolations } from '../../../../src/gates/review/native-case-semantics';
+import { readExpectedRedVerdict } from '../../../../src/gates/test-first/expected-red-evidence';
 import { buildNativeCaseReviewCoverageContract } from '../../../../src/gates/review-context/review-context-coverage';
 import { classifyReviewOutputCorrectionDiagnostics } from '../../../../src/gates/review/review-output-correction';
 import { validateReviewFindingsContract } from '../../../../src/gates/review/review-findings-artifact-verdict';
@@ -61,7 +62,8 @@ async function fixture(missingCase = false, withSecondCase = false, symbolic = f
         ] : []),
         "function pay(value) { if (!value) throw new Error('empty payment'); return value; }",
         "function rejectsEmptyPayment() { assert.throws(() => pay(''), /empty payment/); }",
-        ...(missingCase ? ["console.log('runner ready');"] : [
+        // The source declares a case label even when the retained output only reports readiness.
+        ...(missingCase ? [`// case ${CASE}`, "console.log('runner ready');"] : [
             `assert.equal(process.argv.at(-1), ${JSON.stringify(CASE)});`,
             'rejectsEmptyPayment();', `console.log(process.argv.includes('--file-only') ? 'runner ready' : ${JSON.stringify(XML)});`
         ]), ''
@@ -97,6 +99,19 @@ async function fixture(missingCase = false, withSecondCase = false, symbolic = f
     return { repoRoot, obligations, preflightPath, preflight, preflightSha256: validationDigest(preflightFile), sources,
         command, selectedCases };
 }
+
+test('a direct caller cannot use a file-only execution to observe an absent case ID', async t => {
+    const f = await fixture();
+    t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    assert.equal(f.obligations[0].execution, 'OBSERVED');
+    assert.equal(fs.readFileSync(path.join(f.repoRoot, SOURCE), 'utf8').includes(SOURCE), false);
+    const forged = { repoRoot: f.repoRoot, taskId: TASK, preflightPath: f.preflightPath,
+        preflightSha256: f.preflightSha256, scopeContentSha256: f.preflight.metrics.scope_content_sha256,
+        sources: [{ ...f.sources[0], case_id: SOURCE, selector: SOURCE }], allowImplicitFileSelection: true };
+    assert.throws(() => readNativeCaseObligations(forged), /Cannot bind source.+custom/u);
+    // A passing file-only run is no RED: the one TDD verdict derives no RED/GREEN obligation from it.
+    assert.equal(readExpectedRedVerdict(forged).state, 'missing');
+});
 
 function rebindCycle(f: Awaited<ReturnType<typeof fixture>>, adopt: boolean, retainCarry = true) {
     const snapshot = readImmutableValidationEventSnapshot(f.repoRoot, TASK);
@@ -438,7 +453,9 @@ test('binds a symbolic selector without runner, option or source-extension gramm
 
 test('selected-source metadata rejects foreign, duplicate, oversized and linked inputs before any execution claim', t => {
     const repoRoot = createTempRepo(); t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
-    fs.mkdirSync(path.join(repoRoot, 'custom')); fs.writeFileSync(path.join(repoRoot, SOURCE), 'source bytes\n');
+    fs.mkdirSync(path.join(repoRoot, 'custom'));
+    // Keep the valid control claim bound while testing the unrelated admission and freshness checks.
+    fs.writeFileSync(path.join(repoRoot, SOURCE), CASE + '\n');
     const descriptor = inspectValidationCommand(`widget-check --чужая-опция=${CASE}`, 'test').descriptor!;
     const claim = { source: SOURCE, case_id: CASE, selector: CASE };
     const capture = (input: unknown) => captureIntermediateSelection(repoRoot, descriptor, input);
@@ -625,4 +642,45 @@ test('rejects missing selected-case execution despite exit zero', async t => {
         } }], requirePassed: true });
     assert.ok(result.some(item => item.includes('UNRESOLVED')));
     assert.equal(binding.result_status, 'UNRESOLVED');
+});
+
+test('a passing run of one command that did not bind a case neither proves nor hides it; a newer failed run still does', async t => {
+    // Field case: one class-level command served the RED/GREEN class case and the checklist method cases.
+    const SHARED = 'custom/Набор.case', X = 'Набор::acceptsCard', Y = 'Набор::rejectsCard', RUNNER = 'custom/Набор.runner';
+    const repoRoot = createTempRepo(); t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+    const config = path.join(repoRoot, 'garda-agent-orchestrator/live/config');
+    fs.mkdirSync(config, { recursive: true });
+    fs.copyFileSync(path.resolve('template/config/profiles.json'), path.join(config, 'profiles.json'));
+    seedTaskQueue(repoRoot, TASK); seedInitAnswers(repoRoot); initializeGitRepo(repoRoot);
+    assert.equal(runEnterTaskMode({ repoRoot, taskId: TASK, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2,
+        taskSummary: 'Shared command cases', provider: 'Codex' }).exitCode, 0);
+    loadTaskEntryRulePack(repoRoot, TASK); runHandshakeForTask(repoRoot, TASK); runShellSmokeForTask(repoRoot, TASK);
+    fs.mkdirSync(path.join(repoRoot, 'custom'));
+    fs.writeFileSync(path.join(repoRoot, SHARED), `// ${X}\n// ${Y}\n`);
+    // The case source is not an operand: only an explicit --selected-case binds it, as with a Maven -Dtest class.
+    fs.writeFileSync(path.join(repoRoot, RUNNER), "process.exitCode = require('node:fs').existsSync('shared-fails') ? 3 : 0;\n");
+    const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', `${TASK}-preflight.json`);
+    runClassifyChangeCommand({ repoRoot, taskId: TASK, taskIntent: 'Shared command cases', changedFiles: [SHARED, RUNNER], outputPath: preflightPath });
+    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+    const command = `node ${RUNNER} ${X} ${Y}`;
+    const run = (caseId?: string) => runIntermediateCommandCommand({ repoRoot, taskId: TASK, commandSource: 'targeted-test', command,
+        selectedCases: caseId ? [{ source: SHARED, case_id: caseId, selector: caseId }] : undefined, preflightPath });
+    const read = (caseIds: string[]) => readNativeCaseObligations({ repoRoot, taskId: TASK, preflightPath,
+        preflightSha256: validationDigest(fs.readFileSync(preflightPath)), scopeContentSha256: preflight.metrics.scope_content_sha256,
+        sources: caseIds.map(case_id => ({ source_identity: readValidationFile(repoRoot, SHARED).identity, case_id, selector: case_id,
+            syntax_status: 'UNRESOLVED' as const })) });
+    const records: string[] = [];
+    for (const caseId of [X, Y, undefined]) {
+        const result = await run(caseId);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        records.push(result.outputLines.find(line => line.startsWith('ArtifactPath: '))!.slice(14));
+    }
+    const [forX, forY] = read([X, Y]);
+    assert.equal(path.resolve(forX.case_execution!.record_path), path.resolve(records[0]), 'X keeps its own passing run');
+    assert.equal(path.resolve(forY.case_execution!.record_path), path.resolve(records[1]), 'Y keeps its own passing run');
+    fs.writeFileSync(path.join(repoRoot, 'shared-fails'), 'fail');
+    assert.notEqual((await run(Y)).exitCode, 0);
+    assert.throws(() => read([X]), /latest matching command.+not an authenticated successful execution/u,
+        'a newer failed run of the same command supersedes the older PASS even when it selected another case');
+    assert.throws(() => read([Y]), /latest matching command.+not an authenticated successful execution/u);
 });

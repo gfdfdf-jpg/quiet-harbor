@@ -14,7 +14,9 @@ import type {
     ReviewRemediationReviewContract,
     ReviewRemediationReviewContractValidationAuthority
 } from './review-remediation-review-contract';
-import { reviewEvidenceRequiresFindingsValidation } from './review-remediation-review-contract';
+import { buildReviewRemediationReviewContract, getReviewRemediationReviewContractViolations,
+    resolveFixPreservedTreeStateSha256s, reviewEvidenceRequiresFindingsValidation } from './review-remediation-review-contract';
+import { getPreservedReviewPassViolation } from './review-remediation-preserved-verdict';
 import { EVIDENCE_ONLY_CARRIED_LANE_REASON_CODE, getAuthoritativeReviewRemediationDecisionViolations, resolvePersistedReviewRemediationLaneDecision,
     type ReviewRemediationLaneDecision, type ReviewRemediationDecisionClassification } from './review-remediation-recovery-routing';
 import { sha256RedactedJsonPayload } from '../../core/redaction';
@@ -146,6 +148,19 @@ function hasAuthenticatedFreshCurrentPassReplacement(options: {
             ) === currentHashes.reviewArtifact;
     }
     const reviewRecordedEventsBySequence = new Map<number, Readonly<Record<string, unknown>>>();
+    // A kept PASS that is itself a reused review has no fresh REVIEW_RECORDED: build-review-context records its
+    // carry-forward without a sequence and with the receipt's findings snapshots. It binds to the lane's last
+    // REVIEW_RECORDED before the restart, which must still match the current receipt, context and artifact.
+    let lastRecordedBeforeRestart: Readonly<Record<string, unknown>> | undefined;
+    if (options.preservedOriginVerified === true && receipt.reused_existing_review === true) {
+        for (let eventIndex = options.restartIndex - 1; eventIndex >= 0 && !lastRecordedBeforeRestart; eventIndex -= 1) {
+            const event = options.events[eventIndex].event;
+            if (event.event_type === 'REVIEW_RECORDED' && isPlainRecord(event.details)
+                && event.details.review_type === authorityOptions.reviewType) lastRecordedBeforeRestart = event;
+        }
+    }
+    const snapshotPath = (reference: unknown): string => (
+        isPlainRecord(reference) ? String(reference.snapshot_path || '') : '');
     for (let eventIndex = options.restartIndex + 1; eventIndex < options.events.length; eventIndex += 1) {
         countNextStepWork('visit:remediation_query_event');
         const event = options.events[eventIndex].event;
@@ -156,8 +171,16 @@ function hasAuthenticatedFreshCurrentPassReplacement(options: {
             if (options.acceptRecordedOnly === true && matchesRecordedEvidence(event)) return true;
             continue;
         }
-        const reviewRecordedSequence = Number(details?.review_recorded_sequence);
-        const reviewRecordedEventSha256 = normalizeSha256(details?.review_recorded_event_sha256);
+        const carriedRecord = lastRecordedBeforeRestart && details?.preserved_current_pass_origin === true
+            && details.review_recorded_sequence == null && details.review_recorded_event_sha256 == null
+            ? lastRecordedBeforeRestart : undefined;
+        const reusedCarryForward = carriedRecord !== undefined;
+        const reviewRecordedSequence = carriedRecord
+            ? taskEventSequence(carriedRecord)
+            : Number(details?.review_recorded_sequence);
+        const reviewRecordedEventSha256 = normalizeSha256(carriedRecord
+            ? (isPlainRecord(carriedRecord.integrity) ? carriedRecord.integrity.event_sha256 : '')
+            : details?.review_recorded_event_sha256);
         const recordedFindingsValidationPath = String(details?.findings_validation_artifact_path || '');
         const recordedFindingsValidationSha256 = normalizeSha256(
             details?.findings_validation_artifact_sha256
@@ -167,10 +190,13 @@ function hasAuthenticatedFreshCurrentPassReplacement(options: {
             details?.findings_disposition_artifact_sha256
         );
         const findingsArtifactsMatch = findingsValidationRequired
-            ? pathsEqual(recordedFindingsValidationPath, findingsValidationArtifactPath)
+            ? (pathsEqual(recordedFindingsValidationPath, findingsValidationArtifactPath) || (reusedCarryForward
+                && pathsEqual(recordedFindingsValidationPath, snapshotPath(receipt.review_findings_validation))))
                 && recordedFindingsValidationSha256
                     === normalizeSha256(currentHashes.findingsValidation)
-                && pathsEqual(recordedFindingsDispositionPath, findingsDispositionArtifactPath)
+                && (pathsEqual(recordedFindingsDispositionPath, findingsDispositionArtifactPath) || (reusedCarryForward
+                    && pathsEqual(recordedFindingsDispositionPath,
+                        snapshotPath(receipt.review_findings_disposition_artifact))))
                 && recordedFindingsDispositionSha256
                     === normalizeSha256(currentHashes.findingsDisposition)
             : !recordedFindingsValidationPath
@@ -192,8 +218,8 @@ function hasAuthenticatedFreshCurrentPassReplacement(options: {
             || !reviewRecordedEventSha256
             || details.current_pass_review_evidence !== true
             || details.findings_validation_required !== findingsValidationRequired
-            || details.review_reuse_evidence !== 'FRESH'
-            || details.reused_existing_review !== false
+            || details.review_reuse_evidence !== (reusedCarryForward ? 'REUSED' : 'FRESH')
+            || details.reused_existing_review !== reusedCarryForward
             || details.remediation_authority_eligible !== true
             || details.review_type !== authorityOptions.reviewType
             || details.remediation_mode !== authorityOptions.reviewExecution.mode
@@ -243,6 +269,93 @@ function buildAuthority(
         authoritativeClassification: classification,
         acceptedCurrentPassReplacement
     };
+}
+
+/** Keep the accepted DELTA contract as historical work; a separate current decision proves that this fix preserves it. */
+export function resolvePreservedDeltaReviewExecutionAuthority(
+    options: PersistedRemediationReviewExecutionAuthorityOptions & {
+        preservingAuthority: ReviewRemediationReviewContractValidationAuthority;
+    }
+): ReviewRemediationReviewContractValidationAuthority | null {
+    if (!isInvocationReadObservationActive()) return derivePreservedDeltaReviewExecutionAuthority(options);
+    const timelinePath = path.join(path.dirname(options.reviewsRoot), 'task-events', options.taskId + '.jsonl');
+    const verified = readInvocationVerifiedTaskEventTimeline(timelinePath, options.taskId);
+    // Share the invocation's authenticated, mutation-observed snapshot, as the persisted authority reader does.
+    // Outside that boundary the full native inspection above remains mandatory.
+    return derivePreservedDeltaReviewExecutionAuthority(options, verified ?? undefined);
+}
+
+type ExecutionTimeline = {
+    result: Pick<InvocationVerifiedTaskEventTimeline['result'], 'status'>;
+    events: readonly { readonly event: Readonly<Record<string, unknown>> }[];
+};
+
+function derivePreservedDeltaReviewExecutionAuthority(
+    options: PersistedRemediationReviewExecutionAuthorityOptions & {
+        preservingAuthority: ReviewRemediationReviewContractValidationAuthority;
+    },
+    verified?: ExecutionTimeline
+): ReviewRemediationReviewContractValidationAuthority | null {
+    const refuse = (reason: string): null => { countNextStepWork('reuse:preserved_delta_rejected:' + reason); return null; };
+    try {
+        const execution = options.reviewExecution;
+        const preserving = options.preservingAuthority;
+        const decision = preserving.authoritativeDecision;
+        const classification = preserving.authoritativeClassification;
+        const lane = decision?.lane_decisions.find(entry => entry.review_type === options.reviewType);
+        if (execution.mode !== 'DELTA' || execution.source !== 'remediation_delta'
+            || execution.task_id !== options.taskId || execution.review_type !== options.reviewType
+            || execution.preflight_sha256 === options.preflightSha256
+            || preserving.taskId !== options.taskId || preserving.preflightSha256 !== options.preflightSha256
+            || !decision || !classification || classification.source !== 'delta'
+            || !lane || lane.invalidated || !lane.reuse_eligible) return null;
+        countNextStepWork('reuse:preserved_delta_attempt');
+        // Validate the actual failed lane, including its baseline, policy, fix scope and the whole READY decision.
+        const owner = String(decision.current_review_type);
+        const ownerScope = classification.delta.scope.full_review_scope;
+        const ownerExecution = buildReviewRemediationReviewContract({ taskId: options.taskId, reviewType: owner,
+            preflightSha256: options.preflightSha256, fullReviewScope: ownerScope, authoritativeDecision: decision, classification });
+        const ownerAuthority = { ...preserving, reviewType: owner, mode: ownerExecution.mode, fullReviewScope: ownerScope };
+        if (getReviewRemediationReviewContractViolations(ownerExecution, ownerAuthority).length) return refuse('preserving_authority');
+        const delivered: Array<{ event: Readonly<Record<string, unknown>> }> = [];
+        const inspection = verified?.result ?? inspectTaskEventFile(path.join(path.dirname(options.reviewsRoot),
+            'task-events', options.taskId + '.jsonl'), options.taskId, {
+            onIntegrityEvent: event => delivered.push({ event })
+        });
+        const events = verified?.events ?? delivered;
+        if (!inspection.status.startsWith('PASS') || !options.receiptPath || !options.reviewContextPath) return refuse('timeline');
+        const receipt = readJsonRecord(options.receiptPath);
+        const receiptHash = fileSha256(options.receiptPath);
+        if (!receipt || receipt.task_id !== options.taskId || receipt.review_type !== options.reviewType
+            || receipt.review_execution_mode !== 'DELTA'
+            || receipt.review_execution_contract_sha256 !== execution.contract_sha256
+            || !receiptHash || !events.some(({ event }) => {
+                const details = isPlainRecord(event.details) ? event.details : null;
+                return event.event_type === 'REVIEW_RECORDED' && event.actor === 'gate' && event.outcome === 'PASS'
+                    && details?.review_type === options.reviewType && details.receipt_sha256 === receiptHash
+                    && pathsEqual(String(details.receipt_path || ''), options.receiptPath!);
+            })) return refuse('unsigned_receipt');
+        const artifactPath = options.receiptPath.replace(/-receipt\.json$/u, '.md');
+        if (artifactPath === options.receiptPath || fileSha256(artifactPath) !== receipt.review_artifact_sha256) return refuse('artifact');
+        const reviewContext = readJsonRecord(options.reviewContextPath);
+        if (!reviewContext || getPreservedReviewPassViolation({ taskId: options.taskId, reviewType: options.reviewType,
+            receipt, reviewContext, reviewArtifactPath: artifactPath })) return refuse('verdict');
+        const originTree = String(receipt.reused_existing_review === true
+            ? receipt.reused_from_review_tree_state_sha256 : receipt.review_tree_state_sha256);
+        if (!resolveFixPreservedTreeStateSha256s({ ...preserving, reviewType: options.reviewType }).includes(originTree)) return refuse('preserved_tree');
+        const { preservingAuthority: _preserving, ...persisted } = options;
+        const originOptions = { ...persisted, preflightSha256: execution.preflight_sha256, fullReviewScope: execution.full_review_scope };
+        // The origin authority is its own memoized input; reuse the caller's verified snapshot instead of nesting its derivation.
+        const origin = verified && 'sha256' in verified && isInvocationReadObservationActive()
+            ? memoizedPersistedAuthority(originOptions, verified as InvocationVerifiedTaskEventTimeline)
+            : derivePersistedRemediationReviewExecutionAuthority(originOptions, { result: inspection, events });
+        if (!origin || getReviewRemediationReviewContractViolations(execution, origin).length) return refuse('origin_authority');
+        return { ...origin, preserved_current_scope: {
+            current_preflight_sha256: options.preflightSha256,
+            preserving_decision_sha256: decision.decision_sha256,
+            preserving_classification_sha256: decision.classification_sha256
+        } };
+    } catch { return refuse('exception'); }
 }
 
 const RESTART_CHAIN_BOUNDARY_EVENT_TYPES = new Set([
@@ -295,6 +408,26 @@ function readAuthenticatedRestartLane(options: {
         lane: resolvePersistedReviewRemediationLaneDecision(typedClassification,
             recordedLane as unknown as ReviewRemediationLaneDecision)
     };
+}
+
+export function isDocumentFixPreservingReview(options: {
+    reviewsRoot: string; taskId: string; reviewType: string; preflightSha256: string; reviewTreeSha256: string;
+}): boolean {
+    const timeline = path.resolve(options.reviewsRoot, '../task-events', options.taskId + '.jsonl');
+    let restart: AuthenticatedRestartLane | null = null;
+    const inspection = inspectTaskEventFile(timeline, options.taskId, { onIntegrityEvent: event => {
+        if (RESTART_CHAIN_BOUNDARY_EVENT_TYPES.has(String(event.event_type))
+            || event.event_type === 'COHERENT_CYCLE_RESTARTED') restart = null;
+        if (event.event_type === 'REVIEW_CYCLE_RESTARTED') {
+            restart = event.actor === 'orchestrator' ? readAuthenticatedRestartLane({ ...options, event, index: taskEventSequence(event) }) : null;
+        }
+    } });
+    const retained = restart as AuthenticatedRestartLane | null;
+    if (!inspection.status.startsWith('PASS') || retained?.classification.source !== 'delta'
+        || !retained.classification.delta.documents_only) return false;
+    return resolveFixPreservedTreeStateSha256s({ ...options,
+        authoritativeDecision: retained.decision as unknown as ReviewRemediationReviewContractValidationAuthority['authoritativeDecision'],
+        authoritativeClassification: retained.classification }).includes(options.reviewTreeSha256);
 }
 
 function isEvidenceOnlyClassification(classification: ReviewRemediationDecisionClassification): boolean {
@@ -435,6 +568,17 @@ export function resolvePersistedRemediationReviewExecutionAuthority(
     const timelinePath = path.join(path.dirname(options.reviewsRoot), 'task-events', `${options.taskId}.jsonl`);
     const verified = readInvocationVerifiedTaskEventTimeline(timelinePath, options.taskId);
     if (!verified) return derivePersistedRemediationReviewExecutionAuthority(options);
+    return memoizedPersistedAuthority(options, verified, key.text);
+}
+
+function memoizedPersistedAuthority(
+    options: PersistedRemediationReviewExecutionAuthorityOptions,
+    verified: InvocationVerifiedTaskEventTimeline,
+    keyText?: string
+): ReviewRemediationReviewContractValidationAuthority | null {
+    const key = keyText === undefined ? describeProcessInputs(options) : { opaque: false, text: keyText };
+    if (key.opaque) return derivePersistedRemediationReviewExecutionAuthority(options, verified);
+    const timelinePath = path.join(path.dirname(options.reviewsRoot), 'task-events', `${options.taskId}.jsonl`);
     // Authenticated appends replace the snapshot digest, so they never reuse an old authority result.
     const memoKey = JSON.stringify([path.resolve(timelinePath), verified.sha256, key.text]);
     const retained = memoizeInvocationRead(AUTHORITY_OBSERVATIONS, memoKey, () => cloneFrozenJson(
@@ -445,7 +589,7 @@ export function resolvePersistedRemediationReviewExecutionAuthority(
 
 function derivePersistedRemediationReviewExecutionAuthority(
     options: PersistedRemediationReviewExecutionAuthorityOptions,
-    verified?: InvocationVerifiedTaskEventTimeline
+    verified?: ExecutionTimeline
 ): ReviewRemediationReviewContractValidationAuthority | null {
     countNextStepWork('derive:resolvePersistedRemediationReviewExecutionAuthority');
     if (options.reviewExecution.source === 'initial_full') {
@@ -465,6 +609,23 @@ function derivePersistedRemediationReviewExecutionAuthority(
         return null;
     }
     const normalizedPreflightSha256 = options.preflightSha256.trim().toLowerCase();
+    if (options.reviewExecution.mode === 'DELTA'
+        && options.reviewExecution.preflight_sha256 !== normalizedPreflightSha256) {
+        for (let index = events.length - 1; index >= 0; index -= 1) {
+            const event = events[index].event;
+            const details = isPlainRecord(event.details) ? event.details : null;
+            if (event.event_type !== 'REVIEW_CYCLE_RESTARTED' || details?.task_id !== options.taskId
+                || normalizeSha256(details.preflight_sha256) !== normalizedPreflightSha256) continue;
+            const restart = readAuthenticatedRestartLane({ event: events[index].event, index,
+                taskId: options.taskId, reviewType: options.reviewType, preflightSha256: normalizedPreflightSha256,
+                reviewsRoot: options.reviewsRoot });
+            if (!restart) return null;
+            const preservingAuthority = buildAuthority(options, restart.decision, restart.classification);
+            const preserved = derivePreservedDeltaReviewExecutionAuthority({ ...options, preservingAuthority }, verified ?? { result: inspection, events });
+            return preserved;
+        }
+        return null;
+    }
     for (let index = events.length - 1; index >= 0; index -= 1) {
         countNextStepWork('visit:remediation_query_event');
         const event = events[index].event;

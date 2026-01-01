@@ -410,7 +410,7 @@ function createReadinessFixture(openChecklistItem?: string): string {
             'selected deployment branches/tags',
             'v*',
             'Trusted Publisher',
-            'Shubchynskyi',
+            'Garda-Studio',
             'publish.yml',
             'npm staged publishing approval',
             'Require two-factor authentication and disallow tokens',
@@ -456,16 +456,25 @@ function pinReadinessFixtureActions(repoRoot: string): void {
     // update fails this test if readiness normalization is left behind.
     const validatorSource = fs.readFileSync(path.join(process.cwd(), 'scripts', 'validate-workflow-references.cjs'), 'utf8');
     const catalogPins = new Map<string, { sha: string; version: string }>();
-    for (const match of validatorSource.matchAll(/\['([^']+)',\s*\{\s*sha:\s*'([0-9a-f]{40})',\s*version:\s*'(v\d+\.\d+\.\d+)'/gu)) {
+    for (const match of validatorSource.matchAll(/\['([^']+)',\s*\{\s*sha:\s*'([0-9a-f]{40})',\s*version:\s*'(v?\d+\.\d+\.\d+)'/gu)) {
         catalogPins.set(match[1], { sha: match[2], version: match[3] });
     }
-    assert.equal(catalogPins.size, 4, 'readiness fixture must reflect the complete reviewed workflow pin catalog');
     const reviewedPins = [
         ['actions/checkout', 'v7.0.0'],
         ['actions/setup-node', 'v6'],
         ['actions/upload-artifact', 'v7.0.1'],
         ['google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml', 'v2.3.0']
     ] as const;
+    // Catalog pins that no release workflow uses; readiness never normalizes them.
+    // actions/download-artifact is used only by the manual reference-stand workflow;
+    // the toolchain setup actions only by the CI real-toolchain job.
+    const nonReleasePins = ['actions/download-artifact', 'actions/setup-java', 'gradle/actions/setup-gradle', 'actions/setup-go',
+        'actions/setup-dotnet', 'actions/setup-python', 'shivammathur/setup-php', 'ruby/setup-ruby'] as const;
+    assert.deepEqual(
+        [...catalogPins.keys()].sort(),
+        [...reviewedPins.map(([identity]) => identity), ...nonReleasePins].sort(),
+        'readiness fixture must reflect the complete reviewed workflow pin catalog'
+    );
     for (const fileName of ['security.yml', 'secret-scanning.yml', 'sbom.yml', 'publish.yml']) {
         const workflowPath = path.join(repoRoot, '.github', 'workflows', fileName);
         let workflow = fs.readFileSync(workflowPath, 'utf8');
@@ -3000,6 +3009,9 @@ function ciJobFixture(commit: string): Record<string, unknown>[] {
             'Build', 'Build staged node-foundation test graph', 'Pack and install smoke test',
             'Lifecycle smoke (cross-platform E2E install → update → uninstall)'
         ]]);
+        for (const os of ['ubuntu-latest', 'windows-latest']) names.push(['Real Toolchains / ' + os + ' / Node ' + node, [
+            'Install test runners', 'Build node-foundation', 'Run real toolchain walks'
+        ]]);
     }
     return names.map(([name, steps], index) => ({
         id: index + 100, run_id: 41, run_attempt: 1, head_sha: commit, name, status: 'completed', conclusion: 'success',
@@ -3112,7 +3124,7 @@ test('candidate readiness rejects legacy Security records and missing or altered
             schema_version?: number; security: Record<string, unknown>;
         };
         assert.equal(original.schema_version, 2);
-        assert.equal(original.security.selector_sha256, 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5');
+        assert.equal(original.security.selector_sha256, '3aee937f85155981782745e4f51263da6ea59420a95e9eba5b88d65fcacdc39a');
         assert.equal(original.security.osv_checkout_ref, fixture.request.commit);
         const mutations = [
             (record: typeof original) => { record.schema_version = 1; },
@@ -3261,7 +3273,7 @@ test('candidate readiness accepts recovered upstream failures only after every s
     try {
         const original = fixture.jobs.map(job => ({ ...job }));
         const prior: Record<string, unknown> = { ...fixture.ci, conclusion: 'failure' };
-        const families = ['Unit Tests', 'Gate Tests', 'CLI Tests', 'Lifecycle Tests', 'Binary Tests', 'Release Validation', 'Smoke'];
+        const families = ['Unit Tests', 'Gate Tests', 'CLI Tests', 'Lifecycle Tests', 'Binary Tests', 'Release Validation', 'Smoke', 'Real Toolchains'];
         const fetch: GithubEvidenceFetcher = endpoint => endpoint.endsWith('/41/attempts/1') ? prior : fixture.fetch(endpoint);
         const verify = () => validateReleaseReadiness(fixture.root, fixture.request, { now: CANDIDATE_TEST_NOW, fetch });
         Object.assign(fixture.ci, { run_attempt: 2, run_started_at: '2026-09-26T09:40:00Z', updated_at: '2026-09-26T09:50:00Z' });
@@ -3273,7 +3285,7 @@ test('candidate readiness accepts recovered upstream failures only after every s
             // GitHub retains the literal expression-bearing name when a job-level if skips matrix expansion.
             const skipped = skippedFamilies.map((family, index) => ({
                 id: 900 + index, run_id: 41, head_sha: fixture.request.commit, run_attempt: 1,
-                name: family + (['Release Validation', 'Smoke'].includes(family)
+                name: family + (['Release Validation', 'Smoke', 'Real Toolchains'].includes(family)
                     ? ' / ${{ matrix.os }} / Node ${{ matrix.node-version }}' : ' / Node ${{ matrix.node-version }}'),
                 status: 'completed', conclusion: 'skipped', steps: [],
                 started_at: prior.updated_at, completed_at: prior.updated_at
@@ -3334,7 +3346,7 @@ test('publication CI proof rejects failed and reversed retained attempts after a
         const verify = () => publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository,
             { root: fixture.root, now: CANDIDATE_TEST_NOW, fetch });
         assert.deepEqual(verify(), { run_id: 41, run_attempt: 1, commit: fixture.request.commit,
-            verified_jobs: 23, attempts: [1] });
+            verified_jobs: 27, attempts: [1] });
         assert.ok(endpoints.some(call => call.endpoint.endsWith('/jobs?filter=all&per_page=100') && call.paginate));
         fixture.jobs.push({ ...fixture.jobs[1], id: 900, run_attempt: 2,
             started_at: '2026-09-26T09:40:00Z', completed_at: '2026-09-26T09:45:00Z' });
@@ -3355,7 +3367,7 @@ test('publication CI proof rejects summary-only, missing, partial, skipped, forg
     try {
         const verify = (fetch: GithubEvidenceFetcher = fixture.fetch) => publicationCi.verifyCiRun(41,
             fixture.request.commit, fixture.request.repository, { root: fixture.root, now: CANDIDATE_TEST_NOW, fetch });
-        assert.equal(verify().verified_jobs, 23);
+        assert.equal(verify().verified_jobs, 27);
         assert.throws(() => verify(() => ({ workflow_runs: [fixture.ci] })), /another run, repository or candidate commit/u);
         const originalRun = { ...fixture.ci };
         for (const mutation of [
@@ -3398,7 +3410,7 @@ test('publication CI transport rejects missing or malformed evidence while pinni
                 calls.push({ command, args, options });
                 return { status: 0, stdout: JSON.stringify(fixture.fetch(args[3])), stderr: '' };
             });
-        assert.equal(publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository).verified_jobs, 23);
+        assert.equal(publicationCi.verifyCiRun('41', fixture.request.commit, fixture.request.repository).verified_jobs, 27);
         assert.equal(calls.length, 2);
         for (const call of calls) {
             assert.equal(call.command, 'gh');

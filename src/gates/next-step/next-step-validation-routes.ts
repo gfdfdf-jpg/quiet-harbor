@@ -11,9 +11,11 @@ import type {
 } from './next-step-split-required-latch';
 import {
     buildCommand,
+    buildGatePathCommandParts,
     quoteCommandValue,
     formatNextStepInlineList,
-    formatNextStepInlineValue
+    formatNextStepInlineValue,
+    buildNavigatorCommand
 } from './next-step-command-formatters';
 import type {
     NextStepDecisionRoutePayload
@@ -22,28 +24,142 @@ import {
     getActiveTaskLifecycleGateIds,
     resolveFirstActiveTaskLifecycleGate
 } from '../../runtime/task-lifecycle-phase-runtime';
-import type { NextStepQualityChecklistReadiness } from './next-step-quality-checklist-readiness';
+import type {
+    NextStepQualityChecklistReadiness, NextStepValidationRejectionFacts
+} from './next-step-quality-checklist-readiness';
+import type { ProjectValidationAuthorityIssue } from '../../core/project-validation-errors';
+import type { NextStepPreReviewRoute } from './next-step-pre-review-routing';
+import type { QualityValidationPhases } from '../quality-checklist/quality-checklist-validation-phases';
 
 type ValidationRoute = NextStepDecisionRoutePayload;
 
+/** The navigator's preflight refresh for the current task scope (classify-change), built only when a route needs it. */
+export type ValidationPreflightRefresh = () => { command: string };
+
+/** The retry gate of a typed validation inspection race (listed in NEXT_STEP_RETRY_GATES). */
+export const VALIDATION_INSPECTION_RETRY_GATE = 'validation-inspection';
+
+function obligationCases(phases: QualityValidationPhases): Array<{ source: string; case_id: string }> {
+    return phases.obligations.map(obligation => ({ source: obligation.source_identity.path, case_id: obligation.target_id }));
+}
+
+/** A task command and its selected-case claims exactly as an authenticated gate record retains them. */
+export interface RecordedTaskInvocation {
+    command: string;
+    commandSource: string;
+    cases: ReadonlyArray<{ source: string; case_id: string; selector: string }>;
+}
+
+/** Reads the recorded invocation whose claims cover these cases; null keeps the placeholder (nothing is guessed). */
+export type RecordedTaskInvocationReader = (cases: ReadonlyArray<{ source: string; case_id: string }>) => RecordedTaskInvocation | null;
+
+export const EXACT_RECORDED_COMMAND_GUIDANCE = 'Run exactly this command: a different --command, or a run without these '
+    + '--selected-case claims, is not accepted for these cases.';
+
+function buildSelectedCaseParts(cases: RecordedTaskInvocation['cases']): string {
+    return [...new Set(cases.map(item => JSON.stringify({ source: item.source, case_id: item.case_id, selector: item.selector })))]
+        .map(claim => ` --selected-case ${quoteCommandValue(claim)}`).join('');
+}
+
+function buildNativeTaskCommandTemplate(cliPrefix: string, taskId: string, preflightPath: string, selectedCaseParts = '',
+    recorded?: RecordedTaskInvocation): string {
+    return `${cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(taskId)}`
+        + ` --command-source ${recorded ? quoteCommandValue(recorded.commandSource) : 'targeted-test'}`
+        + ` --command ${quoteCommandValue(recorded?.command ?? '<task-test-command>')}`
+        + ` ${buildGatePathCommandParts({ preflight_path: preflightPath }).join(' ')}`
+        + `${recorded ? buildSelectedCaseParts(recorded.cases) : selectedCaseParts} --repo-root "."`;
+}
+
+/** The ready-to-run command of a recorded invocation: its exact --command, --command-source and every --selected-case. */
+export function buildRecordedTaskCommand(cliPrefix: string, taskId: string, preflightPath: string,
+    recorded: RecordedTaskInvocation): string {
+    return buildNativeTaskCommandTemplate(cliPrefix, taskId, preflightPath, '', recorded);
+}
+
+/** The runnable recorded command for these cases, or null to keep the route's placeholder guidance. */
+function readRecordedCaseCommand(options: { cliPrefix: string; taskId: string; preflightPath: string;
+    readRecordedInvocation?: RecordedTaskInvocationReader }, cases: ReadonlyArray<{ source: string; case_id: string }>
+): ValidationRoute['commands'][number] | null {
+    let recorded: RecordedTaskInvocation | null = null;
+    try { recorded = cases.length ? options.readRecordedInvocation?.(cases) ?? null : null; }
+    catch { recorded = null; } // Unreadable evidence keeps the placeholder route.
+    return recorded ? buildCommand('Record current execution for the selected cases',
+        buildRecordedTaskCommand(options.cliPrefix, options.taskId, options.preflightPath, recorded)) : null;
+}
+
+/**
+ * Complete checklist answers whose selected trust-boundary cases have no current focused run yet. The checklist
+ * freezes the validation phases it reads, so recording it now would freeze PENDING execution, the focused run would
+ * then make that record stale and the checklist would run twice. Run the focused cases first; the next navigator
+ * call offers the checklist once, with their observed execution. Nothing is skipped: the gates still own every
+ * admission, scope and evidence check of the run and of the checklist that follows it.
+ */
+export function resolveFocusedRunBeforeChecklistRoute(options: {
+    phases: QualityValidationPhases | null | undefined; cliPrefix: string; taskId: string; preflightPath: string;
+    readRecordedInvocation?: RecordedTaskInvocationReader;
+}): ValidationRoute | null {
+    const phases = options.phases;
+    if (!phases || phases.execution_kind !== 'task-command' || phases.structural !== 'BOUND' || phases.execution !== 'PENDING'
+        || phases.obligations.length === 0) return null;
+    const cases = [...new Set(phases.obligations.map(obligation => `${obligation.source_identity.path}#${obligation.target_id}`))];
+    const recorded = readRecordedCaseCommand(options, obligationCases(phases));
+    // Each obligation is bound to its case by --selected-case, so a runner that names a class but no source file still
+    // proves the selected case rather than an unrelated passing run.
+    const claims = new Map(phases.obligations.map(obligation => {
+        const claim = JSON.stringify({ source: obligation.source_identity.path, case_id: obligation.target_id,
+            selector: obligation.selector });
+        return [claim, ` --selected-case ${quoteCommandValue(claim)}`];
+    }));
+    const template = buildNativeTaskCommandTemplate(options.cliPrefix, options.taskId, options.preflightPath, [...claims.values()].join(''));
+    return {
+        status: 'BLOCKED', nextGate: 'run-intermediate-command',
+        title: 'Run the selected focused cases before recording the quality checklist.',
+        reason: `The completed quality-checklist answers select ${formatNextStepInlineList(cases)}, and no focused run bound to `
+            + 'the current preflight covers them yet. ' + (recorded ? 'Run the recorded focused command for these cases, then '
+                + 'rerun next-step: it offers the quality checklist once, recorded with their observed execution. '
+                + EXACT_RECORDED_COMMAND_GUIDANCE
+                : 'Run the actual focused project check for these cases through gate '
+            + 'run-intermediate-command with --command-source targeted-test, then rerun next-step: it offers the quality '
+            + 'checklist once, recorded with their observed execution. No runner or command is inferred from the source language. '
+            + 'Keep each --selected-case source and case_id; its selector must name the case exactly as the actual --command '
+            + '(for example a full runner ID such as Class#method). '
+            + `Declare the actual command and record it using: ${template}`),
+        // The agent declares the project command; a template with an unresolved command is never queued for execution.
+        commands: recorded ? [recorded] : []
+    };
+}
+
 export function resolveDeclaredValidationDecisionRoute(options: {
-    readiness: NextStepQualityChecklistReadiness | null; cliPrefix: string; taskId: string;
+    readiness: NextStepQualityChecklistReadiness | null; cliPrefix: string; taskId: string; preflightPath: string;
+    refreshPreflight?: ValidationPreflightRefresh; readRecordedInvocation?: RecordedTaskInvocationReader;
 }): ValidationRoute | null {
     const readiness = options.readiness;
-    if (readiness?.validationRejection) return { status: 'BLOCKED', nextGate: 'project-validation-evidence',
-        title: 'Resolve rejected declared validation evidence.', reason: readiness.validationRejection, commands: [] };
+    const nativeCommand = buildNativeTaskCommandTemplate(options.cliPrefix, options.taskId, options.preflightPath);
+    if (readiness?.validationRejection) return resolveRejectedValidationRoute({ ...options,
+        rejection: readiness.validationRejection, facts: readiness.validationRejectionFacts,
+        answersPath: readiness.answersTemplatePath, nativeCommand });
     const phases = readiness?.ready && readiness.evidenceStatus === 'current' ? readiness.validationPhases : null;
     if (!phases || phases.execution === 'OBSERVED') return null;
     const pending = phases.executions.find(execution => execution.execution === 'PENDING' && execution.attempt_id)
         ?? phases.executions.find(execution => execution.execution === 'PENDING');
-    if (!pending) return { status: 'BLOCKED', nextGate: 'project-validation-evidence',
-        title: 'Resolve declared validation evidence.', reason: 'No current pending execution can be selected.', commands: [] };
+    if (!pending) return resolveRejectedValidationRoute({ ...options, rejection: 'No current pending execution can be selected.',
+        facts: { source: 'phases', executionKind: phases.execution_kind === 'task-command' ? 'task-command' : 'declared',
+            structural: phases.structural, rejectedRecipeIds: phases.execution_kind === 'task-command' ? []
+                : phases.executions.filter(execution => execution.execution === 'REJECTED').map(execution => execution.recipe_id) },
+        answersPath: readiness?.answersTemplatePath ?? null, nativeCommand });
+    const recorded = phases.execution_kind === 'task-command' ? readRecordedCaseCommand(options, obligationCases(phases)) : null;
     if (phases.execution_kind === 'task-command') return {
         status: 'BLOCKED', nextGate: 'run-intermediate-command', title: 'Execute the current project check.',
-        reason: 'Structural source/case references are bound. Run the explicit project check through gate run-intermediate-command '
+        reason: recorded ? 'Structural source/case references are bound. Run the recorded focused command through gate '
+            + 'run-intermediate-command; retain its current output. Independent per-case resolution remains required. '
+            + EXACT_RECORDED_COMMAND_GUIDANCE
+            : 'Structural source/case references are bound. Run the explicit project check through gate run-intermediate-command '
             + 'with --command-source targeted-test and the actual focused --command; retain its current output. '
-            + 'No runner or command is inferred from the source language. Independent per-case resolution remains required.',
-        commands: []
+            + 'No runner or command is inferred from the source language. Independent per-case resolution remains required. '
+            + `Declare the actual command and record it using: ${nativeCommand}`,
+        // This is the initial agent declaration step. A template containing an unresolved
+        // project command is guidance, never a command queued for automatic execution.
+        commands: recorded ? [recorded] : []
     };
     if (pending.attempt_id) return { status: 'BLOCKED', nextGate: 'await-project-validation',
         title: 'Collect the existing declared validation attempt.',
@@ -52,6 +168,120 @@ export function resolveDeclaredValidationDecisionRoute(options: {
     return { status: 'BLOCKED', nextGate: 'run-intermediate-command', title: 'Execute the admitted declared recipe.',
         reason: `Structural evidence is bound; recipe ${formatNextStepInlineValue(pending.recipe_id)} still requires a genuine current execution. Independent semantic obligations remain pending.`,
         commands: [buildCommand('Execute declared recipe', `${options.cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(options.taskId)} --recipe-id ${quoteCommandValue(pending.recipe_id)} --repo-root "."`)] };
+}
+
+export function resolveValidationAuthorityOperatorRoute(
+    reason: string, issue: ProjectValidationAuthorityIssue, cliPrefix: string
+): ValidationRoute {
+    const decision = issue === 'audit-repair'
+        ? 'The operator must repair the audit, then rerun the Navigator.'
+        : issue === 'readmitted'
+            ? 'The operator must decide how to continue test-first recovery. RED under the earlier admission cannot carry forward. '
+                + 'An agent refresh requires an entirely recognized test scope before implementation. '
+                + 'Reopening the task starts a fresh cycle.'
+            : 'The operator must confirm or re-approve the project validation contract '
+                + `(${cliPrefix} workflow set --project-validation-contract "<contract path>" with their confirmation), `
+                + 'then rerun the Navigator.';
+    const authorityReason = issue === 'readmitted' ? 'The active preflight holds an earlier audited validation admission.' : reason;
+    return { status: 'BLOCKED', nextGate: 'project-validation-evidence', decision: 'operator', commands: [],
+        title: issue === 'audit-repair' ? 'Ask the operator to repair the workflow-config audit.'
+            : 'Ask the operator to resolve project validation authority.',
+        reason: authorityReason + ' ' + decision };
+}
+
+export function resolveTestFirstAuthorityRoute(reason: string, command: string): NextStepPreReviewRoute {
+    return { status: 'BLOCKED', nextGate: 'classify-change',
+        title: 'Refresh preflight for the admitted validation contract.',
+        reason: reason + ' Refresh the same preflight to bind the audited admission, then rerun the Navigator to record current RED.',
+        commands: [buildCommand('Refresh preflight', command)] };
+}
+
+/**
+ * A rejected declared validation. Every class names its way on: the agent's own fresh run (an admitted recipe, or the
+ * focused native check it declares), its own checklist correction, or an operator decision marked as such. The gates
+ * still own every admission, scope and evidence check of whatever runs next.
+ */
+function resolveRejectedValidationRoute(options: {
+    cliPrefix: string; taskId: string; preflightPath: string; rejection: string; facts: NextStepValidationRejectionFacts | undefined;
+    answersPath: string | null; nativeCommand: string; refreshPreflight?: ValidationPreflightRefresh;
+    readRecordedInvocation?: RecordedTaskInvocationReader;
+}): ValidationRoute {
+    // Routing reads the typed facts only: the rejection text also carries user-supplied case ids and paths.
+    const { rejection, facts } = options;
+    const operator = (decision: string): ValidationRoute => ({ status: 'BLOCKED', nextGate: 'project-validation-evidence',
+        title: 'Ask the operator to resolve rejected declared validation evidence.', reason: `${rejection} ${decision}`,
+        commands: [], decision: 'operator' });
+    const refresh = (title: string, why: string): ValidationRoute | null => {
+        const invocation = options.refreshPreflight?.();
+        if (!invocation) return null;
+        return { status: 'BLOCKED', nextGate: 'classify-change', title, reason: `${rejection} ${why}`,
+            commands: [buildCommand('Refresh preflight', invocation.command)] };
+    };
+    if (facts?.source === 'review-lanes') return operator('The operator decides the task scope, review lanes or validation '
+        + 'contract named above; an agent must not change them to pass this gate.');
+    const authorityIssue = facts?.source === 'authority' ? facts.issue
+        : facts?.source === 'phases' ? facts.authorityIssue : undefined;
+    if (authorityIssue === 'audit-repair') return resolveValidationAuthorityOperatorRoute(rejection, authorityIssue, options.cliPrefix);
+    // The audited admission is already recorded: refreshing the preflight only binds it; nothing is approved here.
+    const readmitted = authorityIssue === 'readmitted' ? refresh('Refresh preflight for the admitted validation contract.',
+        'The current project validation contract has an audited admission newer than the one this preflight froze. '
+        + 'Refresh the preflight so it binds that admission, then rerun the Navigator.') : null;
+    if (readmitted) return readmitted;
+    if (authorityIssue) return operator(
+        'The operator must confirm or re-approve the project validation contract '
+        + `(${options.cliPrefix} workflow set --project-validation-contract "<contract path>" with their confirmation); `
+        + 'then refresh preflight with classify-change and rerun the Navigator.');
+    if (facts?.source === 'inspection' && facts.retry === 'classify-change') {
+        const route = refresh('Refresh preflight before inspecting declared validation.',
+            'The declared recipes froze a different preflight file than the one this run read. Refresh the preflight at '
+            + 'the navigator path so both name one classification, then rerun the Navigator.');
+        if (route) return route;
+    }
+    if (facts?.source === 'inspection' && facts.stop === 'preflight-identity') return operator('The preflight file is '
+        + 'stable and equal to the classification the declared recipes froze, but this run identified its preflight '
+        + 'differently, so nothing is changing and a retry would repeat the mismatch. Ask the operator to check the preflight '
+        + 'identity or refresh the classification, then rerun the Navigator.');
+    if (facts?.source === 'inspection' && facts.stop === 'unchanged') return operator('The same validation inspection race '
+        + 'repeated on unchanged preflight, timeline and recipe content, so it is not a concurrent change and a retry cannot clear '
+        + 'it. Ask the operator to repair the reported evidence, then rerun the Navigator.');
+    if (facts?.source === 'inspection' && facts.stop === 'exhausted') return operator(`Validation inputs kept changing `
+        + `across ${facts.attempts ?? 0} fresh inspections in a row. Ask the operator to stop whatever keeps changing the `
+        + 'preflight, the task timeline or the declared recipe inputs, then rerun the Navigator.');
+    if (facts?.source === 'inspection' && facts.retry === 'next-step' && facts.retryToken) {
+        // Bounded: the stated retry carries the attempt and the inputs' content witness, which the next answer compares.
+        return { status: 'BLOCKED', nextGate: VALIDATION_INSPECTION_RETRY_GATE,
+            title: 'Retry next-step with a fresh validation inspection.',
+            reason: `${rejection} Validation inputs changed while this run inspected them; nothing was accepted. `
+                + 'Wait for running checks or edits to finish, then retry next-step with a fresh inspection.',
+            commands: [buildCommand('Retry next-step', `${buildNavigatorCommand(options.cliPrefix, options.taskId)}`
+                + ` --inspection-retry ${quoteCommandValue(facts.retryToken)}`)] };
+    }
+    if (facts?.source === 'phases' && facts.executionKind === 'task-command' && facts.structural === 'BOUND') {
+        const recorded = readRecordedCaseCommand(options, facts.cases ?? []);
+        return { status: 'BLOCKED', nextGate: 'run-intermediate-command', title: 'Record current execution for the selected cases.',
+            reason: recorded ? `${rejection} ${EXACT_RECORDED_COMMAND_GUIDANCE}`
+                : `${rejection} Declare the actual command and record it using: ${options.nativeCommand}`,
+            commands: recorded ? [recorded] : [] };
+    }
+    if (facts?.source === 'phases' && facts.structural !== 'BOUND') return { status: 'BLOCKED', nextGate: 'quality-checklist',
+        title: 'Correct the trust-boundary matrix in the checklist answers.',
+        reason: `${rejection} Correct the trust-boundary matrix so each selected case cites a declared validation target `
+            + `(answer in ${options.answersPath ? formatNextStepInlineValue(options.answersPath) : 'the checklist answers file'}), `
+            + 'resubmit it through quality-checklist and rerun the Navigator. '
+            + 'If the case the task needs has no declared target, ask the operator to change the validation contract.',
+        commands: [] };
+    if (facts?.source === 'phases' && facts.rejectedRecipeIds.length > 0) return { status: 'BLOCKED',
+        nextGate: 'project-validation-evidence', title: 'Record a fresh run of the rejected declared recipe.',
+        reason: `${rejection} The rejected execution does not count. Fix the failure it reports if there is one, `
+            + 'then record a genuine fresh run of the admitted recipe.',
+        commands: [...new Set(facts.rejectedRecipeIds)].map(recipeId => buildCommand(`Record a fresh run of recipe ${recipeId}`,
+            `${options.cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(options.taskId)} `
+                + `--recipe-id ${quoteCommandValue(recipeId)} --repo-root "."`)) };
+    if (facts?.source === 'phases') return operator('The declared validation phases are bound but name no pending or rejected '
+        + 'recipe execution Garda can select, so no agent run can be stated safely. '
+        + 'Ask the operator to repair the reported evidence or validation contract, then rerun the Navigator.');
+    return operator('Garda could not inspect this declared validation evidence, so no agent run can be stated safely. '
+        + 'Ask the operator to repair the reported evidence or validation contract, then rerun the Navigator.');
 }
 
 interface BaselineOnlyRoute {
@@ -109,7 +339,7 @@ export function resolveScopeBudgetGuardDecisionRoute(options: {
                     `${guardReason}. The split-required latch artifact was materialized at ${formatNextStepInlineValue(options.formatArtifactPath(latchResult.artifact_path))}, ` +
                     `but TASK.md status sync failed with outcome ${formatNextStepInlineValue(latchResult.status_sync.outcome)}. ` +
                     `${latchResult.status_sync.error_message ? `${latchResult.status_sync.error_message} ` : ''}` +
-                    'Do not continue parent compile, review, full-suite, completion, or final closeout gates until the latch is repaired.',
+                    'Do not continue parent compile, review, task test validation, completion, or final closeout gates until the latch is repaired.',
                 commands: [],
                 finalReport: null
             }
@@ -126,7 +356,7 @@ export function resolveScopeBudgetGuardDecisionRoute(options: {
                 `${guardReason}. The gate moved this parent task to SPLIT_REQUIRED and materialized latch evidence at ` +
                 `${formatNextStepInlineValue(options.formatArtifactPath(latchResult.artifact_path))}. ` +
                 'Create and link child tasks before continuing; do not shrink or reshape the diff merely to bypass the guard. ' +
-                'Ordinary classify, compile, review, full-suite, completion, and final closeout gates are suppressed for the parent while the latch is active.',
+                'Ordinary classify, compile, review, task test validation, completion, and final closeout gates are suppressed for the parent while the latch is active.',
             commands: [],
             missingArtifacts: [],
             presentArtifacts: options.presentArtifacts,
@@ -231,7 +461,7 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
     const autoSplitEnabled = reviewCycleBlock.auto_split_enabled;
     const continuationDecisionGuidance = continuationAlreadyRecorded
         ? 'A one-shot continuation was already recorded for this task attempt; do not offer or accept another one. Continue by splitting/decomposing the task or choosing an explicit terminal/operator decision.'
-        : 'The configured workflow guard blocks additional compile, review, or full-suite continuation until operator decision. allow_one_more_cycle records task-scoped one-shot runtime evidence only; raise_limits is a permanent repo-local workflow-config change through workflow set.';
+        : 'The configured workflow guard blocks additional compile, review, or task test continuation until operator decision. allow_one_more_cycle records task-scoped one-shot runtime evidence only; raise_limits is a permanent repo-local workflow-config change through workflow set.';
     let splitRequiredLatch: SplitRequiredLatchResult | null = null;
     if (autoSplitEnabled) {
         splitRequiredLatch = options.materializeLatch();
@@ -253,7 +483,7 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
                         `${formatNextStepInlineValue(options.formatArtifactPath(splitRequiredLatch.artifact_path))}, ` +
                         `but TASK.md status sync failed with outcome ${formatNextStepInlineValue(splitRequiredLatch.status_sync.outcome)}. ` +
                         `${splitRequiredLatch.status_sync.error_message ? `${splitRequiredLatch.status_sync.error_message} ` : ''}` +
-                        'Do not continue parent compile, review, full-suite, completion, or final closeout gates until the latch is repaired.',
+                        'Do not continue parent compile, review, task test validation, completion, or final closeout gates until the latch is repaired.',
                     commands: [],
                     reviewCycleBlock,
                     finalReport: null
@@ -304,6 +534,8 @@ export function resolveReviewCycleGuardDecisionRoute(options: {
 export function resolveValidationDecisionRoute(options: {
     lifecycleGateIds?: readonly string[];
     resolveDeclaredValidationRoute?: () => ValidationRoute | null;
+    /** The focused run the checklist about to be recorded needs first; see resolveFocusedRunBeforeChecklistRoute. */
+    resolveChecklistFocusedRunRoute?: () => ValidationRoute | null;
     resolveQualityChecklistRoute: () => ValidationRoute | null;
     resolveBaselineOnlyPreImplementationRoute: () => BaselineOnlyRoute | null;
     resolveTestFirstExpectedFailureRoute?: () => TestFirstExpectedFailureRoute | null;
@@ -369,7 +601,13 @@ export function resolveValidationDecisionRoute(options: {
     const declaredRoute = options.resolveDeclaredValidationRoute?.();
     if (declaredRoute) return resolveBaselineRoute() ?? resolveTestFirstRoute() ?? declaredRoute;
     const route = resolveFirstActiveTaskLifecycleGate(gateIds, {
-        'optional-quality-checklist': options.resolveQualityChecklistRoute,
+        // Like a declared validation run, the checklist's focused run waits for the planned diff and the expected RED.
+        'optional-quality-checklist': () => {
+            const focusedRun = options.resolveChecklistFocusedRunRoute?.() ?? null;
+            return focusedRun
+                ? resolveBaselineRoute() ?? resolveTestFirstRoute() ?? focusedRun
+                : options.resolveQualityChecklistRoute();
+        },
         'compile-gate': () => (
             resolveBaselineRoute()
             ?? resolveTestFirstRoute()

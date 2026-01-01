@@ -99,7 +99,7 @@ function markAsSourceCheckout(repoRoot: string): void {
         'utf8'
     );
     fs.mkdirSync(path.join(repoRoot, 'bin'), { recursive: true });
-    fs.writeFileSync(path.join(repoRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
 }
 
 function readPreflightChangedFiles(preflightPath: unknown): string[] {
@@ -378,7 +378,7 @@ function seedRemediationRepoBase(repoRoot: string): void {
         { recursive: true }
     );
     fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-    fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
     for (const skillId of new Set(buildBuiltInReviewTypeDefinitions().flatMap((definition) => definition.skill_ids))) {
         const skillRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'skills', skillId);
         fs.mkdirSync(skillRoot, { recursive: true });
@@ -496,10 +496,19 @@ function writeCurrentReviewCycleValidationSource(repoRoot: string): void {
 async function prepareCurrentReviewCycleValidation(
     repoRoot: string,
     taskId: string,
-    preflightPath: string
+    preflightPath: string,
+    /** Keep the restart's preflight and compile: refresh only the checklist evidence, as an agent does after a restart. */
+    options: { keepPreflightAndCompile?: boolean } = {}
 ): Promise<void> {
     writeCurrentReviewCycleValidationSource(repoRoot);
     const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+    if (!options.keepPreflightAndCompile) bindCurrentReviewCycleFixturePreflight(repoRoot, taskId, preflightPath, preflight);
+    await recordCurrentReviewCycleValidation(repoRoot, taskId, preflightPath, preflight);
+}
+
+function bindCurrentReviewCycleFixturePreflight(
+    repoRoot: string, taskId: string, preflightPath: string, preflight: Record<string, unknown>
+): void {
     const files = preflight.changed_files as string[];
     const source = String(preflight.detection_source);
     const snapshot = getWorkspaceSnapshot(repoRoot, source, true, files);
@@ -518,6 +527,11 @@ async function prepareCurrentReviewCycleValidation(
             effective_review_snapshot: preflight.effective_review_snapshot
         });
     writeCompilePassEvidence(repoRoot, taskId, preflightPath);
+}
+
+async function recordCurrentReviewCycleValidation(
+    repoRoot: string, taskId: string, preflightPath: string, preflight: Record<string, unknown>
+): Promise<void> {
     const testContext = process.env.NODE_TEST_CONTEXT;
     let execution: Awaited<ReturnType<typeof runIntermediateCommandCommand>>;
     try {

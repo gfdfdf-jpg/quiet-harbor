@@ -5,6 +5,7 @@ import {
 import {
     REVIEWER_ONE_SHOT_LAUNCH_DEFAULT_INSTRUCTION
 } from '../../gate-runtime/reviewer-session-contract';
+import { REVIEWER_CALLER_OUTPUT_CHECK_NOTE, REVIEWER_RETURNED_OUTPUT_SAVE_NOTE } from '../review/reviewer-execution-contract';
 
 export type DelegatedReviewLaunchArtifactState =
     'missing_or_invalid'
@@ -45,6 +46,7 @@ export interface DelegatedReviewReadinessRouteOptions {
     contextReviewerIdentity: string;
     reviewerIdentityIsPlanned: boolean;
     launchArtifactState: DelegatedReviewLaunchArtifactState;
+    launchOutputOlderThanPrepared?: boolean;
     launchArtifactOrphanedReason?: string | null;
     providerLaunchTargetSummary: string;
     reviewerReadinessChain: string;
@@ -115,6 +117,21 @@ export function resolveDelegatedReviewReadinessRoute(
         };
     }
 
+    if (options.launchArtifactState === 'launched' && options.launchOutputOlderThanPrepared
+        && !options.currentReviewReuseRecorded && !options.stateReady) {
+        return {
+            status: 'BLOCKED',
+            nextGate: 'prepare-reviewer-launch',
+            title: `Relaunch the '${options.reviewType}' reviewer.`,
+            reason:
+                `Required review '${options.reviewType}' has a completed reviewer launch whose output is older than that launch attempt's preparation, ` +
+                'so record-review-result refuses that output on every retry. Relaunch only this review type with a fresh prepare-reviewer-launch attempt; other review types stay untouched. ' +
+                `${REVIEWER_ONE_SHOT_LAUNCH_DEFAULT_INSTRUCTION} ` +
+                `${options.providerLaunchTargetSummary} ${options.reviewerReadinessChain} ${options.launchPreparationChain}`,
+            commands: [options.commands.prepareLaunch]
+        };
+    }
+
     if (
         !options.currentReviewReuseRecorded
         && !options.currentReviewContextInvocationAttested
@@ -167,7 +184,7 @@ export function resolveDelegatedReviewReadinessRoute(
                 title: `Record '${options.reviewType}' delegated reviewer start.`,
                 reason:
                     `Required review '${options.reviewType}' has prepared launch metadata for the current routing event and review context. ` +
-                    `Launch the delegated reviewer with exactly one opaque handoff mode: either the exact generated CopyPasteReviewerLaunchPrompt or the reviewer-facing ReviewerLaunchInputArtifactPath; treat ReviewerLaunchArtifactPath as main-agent control metadata only. Then run the matching mutually-exclusive record-reviewer-delegation-started command with the provider/controller invocation id so the gate records the real delegation start timestamp before the reviewer returns. Do not mix the two launch-input modes. For launch_artifact_path mode, pass the ReviewerLaunchInputArtifactSha256 value to the CLI flag --launch-input-sha256; do not invent a --launch-input-artifact-sha256 flag. Do not reconstruct reviewer prompts from memory. ` +
+                    `Launch the delegated reviewer with exactly one opaque handoff mode: either the exact generated CopyPasteReviewerLaunchPrompt or the reviewer-facing ReviewerLaunchInputArtifactPath; treat ReviewerLaunchArtifactPath as main-agent control metadata only. Then run the matching mutually-exclusive record-reviewer-delegation-started command with the provider/controller invocation id so the gate records the real delegation start timestamp. Do not mix the two launch-input modes. For launch_artifact_path mode, pass the ReviewerLaunchInputArtifactSha256 value to the CLI flag --launch-input-sha256; do not invent a --launch-input-artifact-sha256 flag. Do not reconstruct reviewer prompts from memory. ` +
                     `Provider-owned placeholders in the command are --reviewer-identity, --provider-invocation-id, and --attestation-source; replace them with the delegated reviewer launch result after provider launch. If the provider exposes one subagent id, use that resolved id for both --reviewer-identity and --provider-invocation-id. Launch-input artifact path, launch-input hash, review type, and fork-context are already gate-owned command fragments when printed. ` +
                     `${options.oneShotLaunchHint ? `${options.oneShotLaunchHint} ` : ''}` +
                     `${REVIEWER_ONE_SHOT_LAUNCH_DEFAULT_INSTRUCTION} ` +
@@ -198,6 +215,7 @@ export function resolveDelegatedReviewReadinessRoute(
                 reason:
                     `Required review '${options.reviewType}' has recorded reviewer delegation start evidence for the current routing event and review context. ` +
                     `After the delegated reviewer returns, run complete-reviewer-launch so the gate records completion attestation without redefining the reviewer start time. ` +
+                    `${REVIEWER_RETURNED_OUTPUT_SAVE_NOTE} ${REVIEWER_CALLER_OUTPUT_CHECK_NOTE} ` +
                     `Provider-owned placeholders in the command are only --attestation-source; replace it with the delegated reviewer launch result after provider completion. Launch-input artifact path, launch-input hash, reviewer identity, review type, and fork-context are already gate-owned command fragments when printed. ` +
                     `${options.providerLaunchTargetSummary} ${options.instructions.opaqueHandoff} ${options.reviewerReadinessChain} ${options.launchCompletionChain}`,
                 commands: [options.commands.completeLaunch]
@@ -225,7 +243,8 @@ export function resolveDelegatedReviewReadinessRoute(
                 title: `Recover orphaned '${options.reviewType}' delegated reviewer launch.`,
                 reason:
                     (orphanedReason === 'completed_launch_missing_review_output'
-                        ? `Required review '${options.reviewType}' has completed reviewer launch evidence, but the completed reviewer launch has no bound review output. `
+                        ? `Required review '${options.reviewType}' has completed reviewer launch evidence, but the completed reviewer launch has no bound review output. ` +
+                            `If you hold the review JSON this reviewer returned, save it unchanged to ReviewOutputPath and rerun next-step; it records the output while this review context is still current and otherwise routes this restart. Without that JSON, do the following. `
                         : orphanedReason === 'review_context_changed_before_launch_completed'
                         ? `Required review '${options.reviewType}' has an open reviewer launch attempt that never completed, but its review context was rebuilt afterwards, so the attempt can no longer complete and routing refuses while it is open. `
                         : orphanedReason === 'review_context_changed_after_launch_completed'
@@ -275,6 +294,7 @@ export function resolveDelegatedReviewReadinessRoute(
             title: `Record '${options.reviewType}' review result from a delegated reviewer.`,
             reason:
                 `Required review '${options.reviewType}' needs a valid delegated artifact and receipt (${options.stateViolationsText}). ` +
+                `${REVIEWER_RETURNED_OUTPUT_SAVE_NOTE} ` +
                 `${options.acceptedVerdictTokens} ${options.instructions.cleanupAfterReceipt} ` +
                 `${options.reviewerReadinessChain} ${options.reviewResultChain}`,
             commands: [options.commands.recordResult]

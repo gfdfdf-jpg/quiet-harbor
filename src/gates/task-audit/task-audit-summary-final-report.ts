@@ -1,4 +1,5 @@
 import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
+import { formatReviewerProviderModel } from '../../gate-runtime/review/reviewer-provider-model';
 import type { FinalCloseoutArtifact } from './task-audit-summary';
 import {
     getReviewIntegrityAttestation,
@@ -18,13 +19,15 @@ function createFinalUserReportSection(): FinalUserReportSection {
     return { preview: [], totalEntries: 0 };
 }
 
+/** Preview entries are stored escaped; `gardaSuffix` is Garda's own markup (e.g. ` -> <follow-up id>`) appended after escaping. */
 function appendFinalUserReportSectionEntry(
     section: FinalUserReportSection,
-    buildEntry: () => string
+    buildEntry: () => string,
+    gardaSuffix: () => string = () => ''
 ): void {
     section.totalEntries += 1;
     if (section.preview.length < MAX_FINAL_USER_REPORT_FINDING_PREVIEW) {
-        section.preview.push(buildEntry());
+        section.preview.push(formatFinalUserReportInlineText(buildEntry()) + gardaSuffix());
     }
 }
 
@@ -66,6 +69,16 @@ function formatFinalUserReportInlineText(value: unknown): string {
         .replace(/^(\d{1,9})([.)])(?=\s)/u, '$1\\$2');
 }
 
+// A blocking reviewer launch records delegation start only after the reviewer returned, so the
+// reviewer work time runs from the prepared launch (the same anchor as the output timing checks).
+function reviewerWorkDurationMs(entry: { launch_prepared_at_utc?: string | null; review_result_recorded_at_utc?: string | null; delegation_to_result_ms?: number | null }): number | null | undefined {
+    const preparedMs = entry.launch_prepared_at_utc ? Date.parse(entry.launch_prepared_at_utc) : NaN;
+    const recordedMs = entry.review_result_recorded_at_utc ? Date.parse(entry.review_result_recorded_at_utc) : NaN;
+    return Number.isFinite(preparedMs) && Number.isFinite(recordedMs) && recordedMs >= preparedMs
+        ? recordedMs - preparedMs
+        : entry.delegation_to_result_ms;
+}
+
 function formatDurationMsAsMinutesSeconds(durationMs: number | null | undefined): string {
     if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0) {
         return 'unknown';
@@ -100,9 +113,11 @@ function selectPreferredFinalUserReportTimingEntries(
     timingEntries: readonly ReviewTimingAuditEntry[],
     reviewType: string,
     limit: number
-): { entries: ReviewTimingAuditEntry[]; totalEligibleEntries: number } {
+): { entries: ReviewTimingAuditEntry[]; totalEligibleEntries: number; latest: ReviewTimingAuditEntry | null } {
     const selected: Array<{ entry: ReviewTimingAuditEntry; index: number }> = [];
     let totalEligibleEntries = 0;
+    // The newest fresh attempt is the review the lane accepted (a kept review stands for it).
+    let latest: ReviewTimingAuditEntry | null = null;
     for (let index = 0; index < timingEntries.length; index += 1) {
         countNextStepWork('visit:task-audit-summary-final-report:event:105');
         const entry = timingEntries[index];
@@ -110,6 +125,7 @@ function selectPreferredFinalUserReportTimingEntries(
             continue;
         }
         totalEligibleEntries += 1;
+        if (!latest || getReviewTimingAuditSortTimestamp(entry) >= getReviewTimingAuditSortTimestamp(latest)) latest = entry;
         if (limit <= 0) {
             continue;
         }
@@ -131,7 +147,8 @@ function selectPreferredFinalUserReportTimingEntries(
     }
     return {
         entries: selected.map(({ entry }) => entry),
-        totalEligibleEntries
+        totalEligibleEntries,
+        latest
     };
 }
 
@@ -205,7 +222,7 @@ function buildUnescapedFinalUserReportReviewLine(
     const authenticatedTimedCount = Math.min(attemptCount, timingSelection.totalEligibleEntries);
     const durations = countNextStepArrayCopy('visit:task-audit-summary-final-report:copy:204', timingSelection.entries
         .slice(0, attemptCount))
-        .map((entry) => (countNextStepWork('visit:task-audit-summary-final-report:event:204'), formatDurationMsAsMinutesSeconds(entry.delegation_to_result_ms)));
+        .map((entry) => (countNextStepWork('visit:task-audit-summary-final-report:event:204'), formatDurationMsAsMinutesSeconds(reviewerWorkDurationMs(entry))));
     const omittedDurationCount = Math.max(0, authenticatedTimedCount - durations.length);
     if (omittedDurationCount > 0) {
         durations.push(`${omittedDurationCount} more duration(s); see machine-readable closeout evidence`);
@@ -215,7 +232,24 @@ function buildUnescapedFinalUserReportReviewLine(
         durations.push(missingDurationCount === 1 ? 'unknown' : `unknown x${missingDurationCount}`);
     }
     const durationSuffix = durations.length > 0 ? ` (${durations.join(' / ')})` : '';
-    return `${boundedReviewType}(${attemptCount}): ${normalizedVerdict}${durationSuffix}`;
+    return `${boundedReviewType}(${attemptCount}): ${normalizedVerdict}${durationSuffix}`
+        + formatReviewerProviderModelSuffix(timingSelection.entries, timingSelection.latest);
+}
+
+/**
+ * Distinct declared reviewer provider/model values of the shown attempts, always including the accepted (newest)
+ * attempt even when the preview of the oldest attempts leaves it out; none declared keeps the line unchanged.
+ */
+function formatReviewerProviderModelSuffix(entries: readonly ReviewTimingAuditEntry[],
+    accepted: ReviewTimingAuditEntry | null): string {
+    const labels: string[] = [];
+    for (const entry of accepted && !entries.includes(accepted) ? [...entries, accepted] : entries) {
+        const label = formatReviewerProviderModel(entry);
+        if (label && !labels.includes(label)) labels.push(label);
+    }
+    if (labels.length === 0) return '';
+    return `; reviewer: ${labels.map((label) => normalizeBoundedFinalUserReportInlineText(
+        label, MAX_FINAL_USER_REPORT_REVIEW_COMPONENT_CHARACTERS)).join(' / ')}`;
 }
 
 function buildReviewTimingWarning(closeout: FinalCloseoutArtifact, attestation: ReviewIntegrityAttestation): string {
@@ -310,8 +344,12 @@ function buildReviewFindingSections(closeout: FinalCloseoutArtifact): {
                     + (item.source_rule === 'review_follow_up_task_closure_policy.skip_low_findings'
                         ? ' [ignored by F-task skip-low policy]'
                         : '')
-                    + (item.follow_up_task_id ? ` -> ${item.follow_up_task_id}` : '')
-                ));
+                ), () => (item.follow_up_task_id
+                    ? ` -> ${formatFinalUserReportInlineText(item.follow_up_task_id)}`
+                    : (summary.review_follow_up_task_closure_policy && item.severity === 'low'
+                        && item.source_rule === 'review_finding_policy.findings.low'
+                        ? ' -> TASK.md "Open LOW review findings"'
+                        : '')));
             }
             if (
                 hasMaterializedFollowUp
@@ -342,7 +380,7 @@ function formatFinalUserReportSectionEntries(
     entryLabel: string,
     emptyEntry: string = 'none'
 ): string[] {
-    const entries = section.preview.map((entry) => formatFinalUserReportInlineText(entry));
+    const entries = [...section.preview];
     if (section.totalEntries > section.preview.length) {
         entries.push(formatFinalUserReportInlineText(
             `${section.totalEntries - section.preview.length} more ${entryLabel}(s); `
@@ -398,12 +436,12 @@ export function formatFinalUserReport(closeout: FinalCloseoutArtifact): string {
     reviewSection.totalEntries = reviewEntries.totalEntries;
     for (const [reviewType, verdict] of reviewEntries.preview) {
         countNextStepWork('visit:task-audit-summary-final-report:event:397');
-        reviewSection.preview.push(buildUnescapedFinalUserReportReviewLine(
+        reviewSection.preview.push(formatFinalUserReportInlineText(buildUnescapedFinalUserReportReviewLine(
             reviewType,
             verdict,
             timingEntries,
             closeout
-        ));
+        )));
     }
     const lines = [
         'GARDA FINAL REPORT',
@@ -415,7 +453,10 @@ export function formatFinalUserReport(closeout: FinalCloseoutArtifact): string {
     ];
     lines.push(...formatFinalUserReportSectionEntries(reviewSection, 'review', 'none required'));
     const closurePolicy = closeout.review_findings_audit?.review_follow_up_task_closure_policy;
-    if (closurePolicy) {
+    // Print the F-task policy line only when it changed the outcome; all-zero counters are noise.
+    if (closurePolicy && (closurePolicy.ignored_low_findings_count > 0
+        || closurePolicy.retained_current_task_count > 0
+        || closurePolicy.prohibited_descendant_creation_count > 0)) {
         lines.push('');
         lines.push(
             `F-task closure policy: skip_low_findings=${closurePolicy.skip_low_findings}; `

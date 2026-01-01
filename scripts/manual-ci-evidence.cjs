@@ -4,8 +4,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const CI_WORKFLOW_SHA256 = 'ae6c9ec689175f147cf8f4fb7d0105fa5684064f9d7fb83b148b1d350e015f36';
-const SELECTOR_SHA256 = 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5';
+const CI_WORKFLOW_SHA256 = '319bf45de02cc311af50128241c8a0547077d03d021ace1bf8fc19ca5d5213c0';
+const SELECTOR_SHA256 = '3aee937f85155981782745e4f51263da6ea59420a95e9eba5b88d65fcacdc39a';
 // Accepted common-baseline scripts, including the current coverage commands and the packaging suite watchdog.
 const CI_SCRIPTS_SHA256 = '963a1d4f2d4336b431443916d69e12ce8ab701553effea378c7f3afad54d60a7';
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
@@ -14,7 +14,7 @@ const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const SKIPPED_MATRIX_FAMILIES = new Map([
     ...['Static Checks', 'Unit Tests', 'Gate Tests', 'CLI Tests', 'Lifecycle Tests', 'Binary Tests']
         .map(name => [name + ' / Node ${{ matrix.node-version }}', name]),
-    ...['Release Validation', 'Smoke']
+    ...['Release Validation', 'Smoke', 'Real Toolchains']
         .map(name => [name + ' / ${{ matrix.os }} / Node ${{ matrix.node-version }}', name])
 ]);
 
@@ -72,6 +72,9 @@ function requiredCiJobs() {
         for (const os of ['ubuntu-latest', 'windows-latest', 'macos-latest']) jobs.set('Smoke / ' + os + ' / Node ' + node, [
             'Install dependencies', 'Build', 'Build staged node-foundation test graph', 'Pack and install smoke test',
             'Lifecycle smoke (cross-platform E2E install → update → uninstall)'
+        ]);
+        for (const os of ['ubuntu-latest', 'windows-latest']) jobs.set('Real Toolchains / ' + os + ' / Node ' + node, [
+            'Install test runners', 'Install dependencies', 'Build node-foundation', 'Run real toolchain walks'
         ]);
     }
     return jobs;

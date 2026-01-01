@@ -3,7 +3,7 @@ import { currentProjectValidationAuthority, readProjectValidationAuthority } fro
 import type { ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
 import { resolveValidationSemanticReviewLanes, type EffectiveReviewSnapshot } from '../../policy/effective-review-snapshot';
 import { resolveAuthoritativeReviewValidationObligations } from '../review-context/review-context-coverage';
-import { parseReviewEvidenceLocation } from './review-coverage-ledger';
+import { parseReviewEvidenceLocation, type ReviewCoverageContract } from './review-coverage-ledger';
 import { toPlainRecord } from '../shared/helpers';
 import { getNativeCaseResolutionViolations } from './native-case-semantics';
 import type { QualityValidationObligation } from '../quality-checklist/quality-checklist-validation-phases';
@@ -15,6 +15,7 @@ import { taskRequiresExpectedRed } from '../test-first/expected-red-evidence';
 import { getCurrentNoOpEventSha256, getNoOpEvidence, resolveCurrentNoOpPreflightPath } from '../task-mode/no-op';
 import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../full-suite/full-suite-validation-results';
 import { readValidationFile, validationDigest } from '../../core/project-validation-identity';
+import { readReviewContextTrustBoundaryAnalysis, assertReviewContextTrustBoundaryAnalysisReady } from '../review-context/review-context-trust-boundary-analysis';
 
 interface TerminalReviewArtifact { content: string; receipt?: unknown }
 
@@ -28,6 +29,43 @@ function satisfiedDispositionIds(taskId: string, lane: string, kind: ReviewFindi
     // A satisfied finding disposition does not replace the separately required PASSED case resolution.
     return new Set(artifact.items.filter(item => item.kind === kind && !item.blocking
         && (item.action === 'create_follow_up' || item.action === 'ignore')).map(item => item.id));
+}
+
+/**
+ * The terminal lane's own case closure: GREEN cases must be PASSED, expected-red cases must show the
+ * assertion failure. The gates, reviewer self-check, record-review-result and next-step all read it here.
+ */
+function getTerminalCaseResolutionViolations(repoRoot: string, targets: readonly QualityValidationObligation[],
+    report: Record<string, unknown>): string[] {
+    const ledger = toPlainRecord(report.coverage_ledger);
+    const entries = (Array.isArray(ledger?.entries) ? ledger.entries : []).map(item => toPlainRecord(item))
+        .map(entry => ({ obligation_id: String(entry?.obligation_id ?? ''), case_resolution: entry?.case_resolution }));
+    const red = targets.filter(target => target.case_execution?.expected_failure);
+    return [...getNativeCaseResolutionViolations({ repoRoot,
+        obligations: targets.filter(target => !target.case_execution?.expected_failure), entries, requirePassed: true }),
+    ...(red.length ? getNativeCaseResolutionViolations({ repoRoot, obligations: red, entries, requireExpectedRed: true }) : [])];
+}
+
+/**
+ * The same terminal case closure for one review output against the case obligations its review context
+ * binds. Only the frozen terminal lane closes them; any other lane keeps the structural check.
+ */
+export function getReviewOutputTerminalCaseViolations(options: {
+    repoRoot: string; preflight: Record<string, unknown> | null | undefined; reviewType: string;
+    coverageContract: ReviewCoverageContract | null | undefined; content: string;
+}): string[] {
+    const targets = (Array.isArray(options.coverageContract?.obligations) ? options.coverageContract.obligations : [])
+        .flatMap(item => item?.validation_binding?.case_execution ? [item.validation_binding] : []);
+    if (targets.length === 0) return [];
+    try {
+        if (!resolveValidationSemanticReviewLanes(options.preflight?.effective_review_snapshot as EffectiveReviewSnapshot)
+            .some(lane => lane === options.reviewType)) return [];
+    } catch (error) {
+        return [`Declared validation terminal rejected: ${error instanceof Error ? error.message : String(error)}`];
+    }
+    let report: Record<string, unknown> | null = null;
+    try { report = toPlainRecord(JSON.parse(options.content)); } catch { /* The findings validator reports unreadable JSON. */ }
+    return report ? getTerminalCaseResolutionViolations(options.repoRoot, targets, report) : [];
 }
 
 function semanticViolations(options: {
@@ -48,14 +86,7 @@ function semanticViolations(options: {
     if (!report || coverage?.status !== 'PASS' || reportCoverageHash !== ledger?.coverage_contract_sha256)
         return [`${prefix}: independent semantic coverage is not accepted.`];
     const entries = Array.isArray(ledger?.entries) ? ledger.entries.map(toPlainRecord) : [];
-    const errors: string[] = [];
-    const resolutions = entries.map(entry => ({ obligation_id: String(entry?.obligation_id ?? ''),
-        case_resolution: entry?.case_resolution }));
-    const red = targets.filter(target => target.case_execution?.expected_failure);
-    errors.push(...getNativeCaseResolutionViolations({ repoRoot,
-        obligations: targets.filter(target => !target.case_execution?.expected_failure), entries: resolutions, requirePassed: true }));
-    if (red.length) errors.push(...getNativeCaseResolutionViolations({ repoRoot, obligations: red,
-        entries: resolutions, requireExpectedRed: true }));
+    const errors = getTerminalCaseResolutionViolations(repoRoot, targets, report);
     const satisfiedFindings = satisfiedDispositionIds(taskId, lane, 'finding', disposition);
     const satisfiedRisks = satisfiedDispositionIds(taskId, lane, 'residual_risk', disposition);
     for (const id of ids) {
@@ -99,6 +130,19 @@ export function getValidationTerminalViolations(options: {
                 const noOp = getNoOpEvidence(options.repoRoot, options.taskId, '', preflightPath);
                 if (getCurrentNoOpEventSha256(options.repoRoot, options.taskId, noOp)) return [];
             }
+        }
+        // A declared project recipe may be unrelated to this task. Authenticate the empty
+        // task projection before requiring a semantic lane; expected RED remains mandatory.
+        if (declaredOrMatrix && !expectedRed) {
+            const preflightPath = resolveCurrentNoOpPreflightPath(options.repoRoot, options.taskId, options.preflightPath);
+            const retained = readValidationFile(options.repoRoot,
+                path.relative(path.resolve(options.repoRoot), preflightPath).replace(/\\/gu, '/'));
+            if (validationDigest(JSON.parse(retained.bytes.toString('utf8'))) !== validationDigest(options.preflight))
+                throw new Error('Declared terminal preflight differs from current canonical projection.');
+            const analysis = readReviewContextTrustBoundaryAnalysis({ repoRoot: options.repoRoot, taskId: options.taskId,
+                preflight: options.preflight, preflightSha256: retained.identity.sha256, inspection: options.inspection });
+            assertReviewContextTrustBoundaryAnalysisReady(analysis);
+            if (analysis.validation_phases?.obligations.length === 0) return [];
         }
         const lanes = resolveValidationSemanticReviewLanes(options.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
         const targets = resolveAuthoritativeReviewValidationObligations({ ...options, preflight: options.preflight,

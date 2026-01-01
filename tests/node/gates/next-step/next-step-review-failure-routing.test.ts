@@ -1,3 +1,5 @@
+import { captureGroupedCompletionEvidence, groupedCompletionPaths, GROUPED_PUBLICATION_AUTHORIZED_EVENT } from '../../../../src/gates/completion/grouped-completion-evidence';
+import { resolveGroupedFollowUpMaterializationRoute } from '../../../../src/gates/next-step/next-step-post-review-routes';
 import { describe, it, before, after } from 'node:test';
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
 import assert from 'node:assert/strict';
@@ -26,6 +28,8 @@ import {
     seedAuthenticatedReviewerLaunchFixture
 } from './next-step-reviewer-launch-fixtures';
 import { runIntermediateCommandCommand } from '../../../../src/cli/commands/gates';
+import { syncTaskQueueStatusDetailed } from '../../../../src/cli/commands/gate-flows/task/task-queue-sync';
+import { runMaterializeReviewFollowUpTasksCommand } from '../../../../src/cli/commands/gate-flows/review/review-follow-up-task-flow';
 import { bindFixtureEffectiveReviewSnapshot } from '../../cli/commands/gate-test-helpers';
 import { resolveReviewContextLaneBinding } from '../../../../src/gates/review-context/review-context-lane';
 import { resolveCatalogReviewSkillBinding } from '../../../../src/gates/review-context/review-context-skill-binding';
@@ -76,6 +80,7 @@ import {
 } from '../../../../src/gates/review/review-output-correction';
 import { initGitRepo } from '../git-fixtures';
 import { runHandshakeForTask, runShellSmokeForTask } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 const DEFAULT_APP_SOURCE = 'export const value = 1;\n';
@@ -397,6 +402,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -426,6 +432,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -2242,7 +2249,15 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.match(result.title, /Stop unauthorized post-review source mutation/);
         assert.match(result.reason, /domain\(s\) implementation/);
         assert.match(result.reason, /Do not normalize these changes through classify-change/);
-        assert.deepEqual(result.commands, []);
+        // Never a dead end: the operator-confirmed intent change (every review repeats in FULL) or the restore route.
+        assert.equal(result.commands.length, 2);
+        assert.match(result.commands[0].command, /gate restart-coherent-cycle /u);
+        assert.match(result.commands[0].command, /--task-intent ["']<operator-stated task intent>["']/u);
+        assert.match(result.commands[0].command, /--operator-confirmed yes --operator-confirmed-at-utc ["']<ISO-8601 timestamp>["']/u);
+        assert.match(result.commands[0].command, /--changed-file ["']src\/app\.ts["']/u);
+        assert.match(result.commands[0].label, /Only after the operator approves/u);
+        assert.ok(result.commands.every((entry) => !entry.command.includes(' gate classify-change ')));
+        assert.match(result.commands[1].command, /next-step/u);
     });
 
     it('defers grouped follow-up materialization until every required review lane is satisfied', () => {
@@ -2284,10 +2299,207 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(afterFinalLane.status, 'BLOCKED');
         assert.equal(
             afterFinalLane.next_gate,
-            'materialize-review-follow-up-tasks',
+            'required-reviews-check',
             `${afterFinalLane.next_gate}: ${afterFinalLane.title} :: ${afterFinalLane.reason}`
         );
-        assert.match(afterFinalLane.reason, /All currently required review lanes are complete/);
+        assert.match(afterFinalLane.reason, /review gate has not validated/);
+    });
+
+    it('prescribes one grouped follow-up materialization for every lane with deferred items', () => {
+        const repoRoot = makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] });
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
+            reviewFindingPolicy: {
+                schema_version: 1,
+                policy_id: 'balanced',
+                findings: {
+                    critical: 'fix_now',
+                    high: 'fix_now',
+                    medium: 'create_follow_up',
+                    low: 'create_follow_up'
+                },
+                residual_risk: 'create_follow_up'
+            },
+            reviewFollowUpPolicy: {
+                schema_version: 1,
+                materialization_mode: 'grouped_by_parent'
+            }
+        });
+        seedCompilePass(repoRoot, TASK_ID);
+        writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'code', { currentSkillBinding: true });
+        writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'security', {
+            currentSkillBinding: true, followUpFindingCount: 2
+        });
+
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'required-reviews-check');
+        assert.doesNotMatch(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'), /review_follow_up_group_fingerprint=/u);
+        appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_FAILED', 'FAIL');
+        const refused = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+        assert.notEqual(refused.exitCode, 0);
+        assert.doesNotMatch(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'), /review_follow_up_group_fingerprint=/u);
+
+        appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS');
+        const unbound = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+        assert.notEqual(unbound.exitCode, 0);
+        assert.match(unbound.outputLines.join('\n'), /requires a current passing completion/u);
+        // Authenticate the two fixture receipts for the post-completion routing test.
+        for (const lane of ['code', 'security']) {
+            const receiptPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '-receipt.json');
+            const artifactPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '.md');
+            const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+            const receiptHash = fileSha256(receiptPath);
+            const artifactHash = fileSha256(artifactPath);
+            const receiptSnapshot = receiptPath.replace(/\.json$/u, '-' + receiptHash + '.json');
+            const artifactSnapshot = artifactPath.replace(/\.md$/u, '-artifact-' + artifactHash + '.md');
+            fs.copyFileSync(receiptPath, receiptSnapshot);
+            fs.copyFileSync(artifactPath, artifactSnapshot);
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                ...receipt, receipt_path: receiptPath, receipt_sha256: receiptHash,
+                receipt_snapshot_path: receiptSnapshot, receipt_snapshot_sha256: receiptHash,
+                review_artifact_path: artifactPath, review_artifact_sha256: artifactHash,
+                review_artifact_snapshot_path: artifactSnapshot, review_artifact_snapshot_sha256: artifactHash
+            });
+        }
+        // Model the queue state normally written by required-reviews-check before completion.
+        assert.equal(syncTaskQueueStatusDetailed(repoRoot, TASK_ID, 'IN_REVIEW').outcome, 'updated');
+        const { preflightPath, timelinePath } = groupedCompletionPaths(repoRoot, TASK_ID);
+        const groupedEvidence = captureGroupedCompletionEvidence(repoRoot, TASK_ID);
+        assert.ok(groupedEvidence);
+        const completion = appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', {
+            preflight_path: preflightPath, timeline_path: timelinePath,
+            grouped_follow_up_closeout: true, grouped_completion_evidence: groupedEvidence
+        });
+        appendEvent(repoRoot, TASK_ID, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS', {
+            task_id: TASK_ID, completion_event_sha256: completion.event_sha256, queue_status_before: 'IN_REVIEW'
+        });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        const beforeMaterialization = resolveGroupedFollowUpMaterializationRoute({
+            repoRoot, reviewsRoot: reviewsRoot(repoRoot), taskId: TASK_ID, cliPrefix: 'garda',
+            reviewStates: ['code', 'security'].map(lane => readReviewArtifactState(reviewsRoot(repoRoot), TASK_ID,
+                lane, preflightPath, fileSha256(preflightPath), preflight, repoRoot))
+        }, true)!;
+        assert.equal(beforeMaterialization.nextGate, 'materialize-review-follow-up-tasks', beforeMaterialization.reason);
+        assert.equal(beforeMaterialization.commands.length, 1);
+        const command = beforeMaterialization.commands[0].command;
+        assert.match(command, /--review-types "code,security"/u);
+        assert.doesNotMatch(command, /--review-type "/u);
+        assert.match(beforeMaterialization.reason, /Add 3 deferred item\(s\) from 'code', 'security'/u);
+
+        const materialized = runMaterializeReviewFollowUpTasksCommand({
+            taskId: TASK_ID, reviewTypes: 'code,security', repoRoot
+        });
+        assert.equal(materialized.exitCode, 0, materialized.outputLines.join('\n'));
+        const taskQueue = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
+        assert.equal((taskQueue.match(new RegExp(`\\| ${TASK_ID}-F[0-9]+ \\|`, 'gu')) || []).length, 1, taskQueue);
+        assert.match(taskQueue, /review_follow_up_lane_binding=code:1:/u);
+        assert.match(taskQueue, /review_follow_up_lane_binding=security:2:/u);
+
+        const afterMaterialization = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.notEqual(
+            afterMaterialization.next_gate,
+            'materialize-review-follow-up-tasks',
+            `${afterMaterialization.next_gate}: ${afterMaterialization.title} :: ${afterMaterialization.reason}`
+        );
+        assert.notEqual(afterMaterialization.status, 'FAILED', afterMaterialization.reason);
+    });
+
+    it('records a hand-written grouped follow-up row refusal only when removing the row changes the attempt fingerprint', () => {
+        const groupedRoute = (repoRoot: string) => {
+            const { preflightPath } = groupedCompletionPaths(repoRoot, TASK_ID);
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            return resolveGroupedFollowUpMaterializationRoute({
+                repoRoot, reviewsRoot: reviewsRoot(repoRoot), taskId: TASK_ID, cliPrefix: 'garda',
+                reviewStates: ['code', 'security'].map(lane => readReviewArtifactState(reviewsRoot(repoRoot), TASK_ID,
+                    lane, preflightPath, fileSha256(preflightPath), preflight, repoRoot))
+            }, true)!;
+        };
+        const seedGroupedCompletion = (): string => {
+            const repoRoot = makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] });
+            seedStartedTask(repoRoot, TASK_ID);
+            writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
+                reviewFindingPolicy: {
+                    schema_version: 1, policy_id: 'balanced',
+                    findings: { critical: 'fix_now', high: 'fix_now', medium: 'create_follow_up', low: 'create_follow_up' },
+                    residual_risk: 'create_follow_up'
+                },
+                reviewFollowUpPolicy: { schema_version: 1, materialization_mode: 'grouped_by_parent' }
+            });
+            seedCompilePass(repoRoot, TASK_ID);
+            writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'code', { currentSkillBinding: true });
+            writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'security', {
+                currentSkillBinding: true, followUpFindingCount: 2
+            });
+            for (const lane of ['code', 'security']) {
+                const receiptPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '-receipt.json');
+                const artifactPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '.md');
+                const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+                const receiptHash = fileSha256(receiptPath);
+                const artifactHash = fileSha256(artifactPath);
+                const receiptSnapshot = receiptPath.replace(/\.json$/u, '-' + receiptHash + '.json');
+                const artifactSnapshot = artifactPath.replace(/\.md$/u, '-artifact-' + artifactHash + '.md');
+                fs.copyFileSync(receiptPath, receiptSnapshot);
+                fs.copyFileSync(artifactPath, artifactSnapshot);
+                appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                    ...receipt, receipt_path: receiptPath, receipt_sha256: receiptHash,
+                    receipt_snapshot_path: receiptSnapshot, receipt_snapshot_sha256: receiptHash,
+                    review_artifact_path: artifactPath, review_artifact_sha256: artifactHash,
+                    review_artifact_snapshot_path: artifactSnapshot, review_artifact_snapshot_sha256: artifactHash
+                });
+            }
+            assert.equal(syncTaskQueueStatusDetailed(repoRoot, TASK_ID, 'IN_REVIEW').outcome, 'updated');
+            const { preflightPath, timelinePath } = groupedCompletionPaths(repoRoot, TASK_ID);
+            const groupedEvidence = captureGroupedCompletionEvidence(repoRoot, TASK_ID);
+            assert.ok(groupedEvidence);
+            const completion = appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', {
+                preflight_path: preflightPath, timeline_path: timelinePath,
+                grouped_follow_up_closeout: true, grouped_completion_evidence: groupedEvidence
+            });
+            appendEvent(repoRoot, TASK_ID, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS', {
+                task_id: TASK_ID, completion_event_sha256: completion.event_sha256, queue_status_before: 'IN_REVIEW'
+            });
+            return repoRoot;
+        };
+        const fields = '| TODO | P2 | workflow/review | Hand-written follow-up | operator | 2026-07-14 | balanced |';
+        // Every such row is refused with a recorded reason: malformed and case-mismatched rows are part of the attempt
+        // fingerprint too, so removing any of them prescribes the materialization again.
+        const cases: Array<[string, string, RegExp, RegExp]> = [
+            ['exact-case id', `| ${TASK_ID}-F1 ${fields} Written by hand. |`,
+                new RegExp(`row\\(s\\) ${TASK_ID}-F1 use this parent's follow-up id`, 'u'), /Only the operator may remove or rename them/u],
+            ['case-mismatched id', `| ${TASK_ID}-f1 ${fields} Written by hand. |`,
+                new RegExp(`row\\(s\\) ${TASK_ID}-f1 use this parent's follow-up id`, 'u'), /Only the operator may remove or rename them/u],
+            ['malformed row', `| ${TASK_ID}-F1 ${fields} Written | by hand. |`,
+                /TASK\.md line \d+ has 10 cells instead of 9\./u, /Only the operator may correct or remove those rows/u]
+        ];
+        for (const [label, row, rowReason, operatorReason] of cases) {
+            const repoRoot = seedGroupedCompletion();
+            const blockedAttemptPath = path.join(reviewsRoot(repoRoot),
+                `${TASK_ID}-review-follow-up-materialization-blocked-attempt.json`);
+            const command = groupedRoute(repoRoot).commands[0]?.command || '';
+            assert.match(command, /materialize-review-follow-up-tasks --task-id/u, label);
+            const taskPath = path.join(repoRoot, 'TASK.md');
+            const queue = fs.readFileSync(taskPath, 'utf8');
+            const lines = queue.split('\n');
+            lines.splice(lines.findIndex(line => line.startsWith(`| ${TASK_ID} |`)) + 1, 0, row);
+            fs.writeFileSync(taskPath, lines.join('\n'));
+
+            const refused = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+            const output = refused.outputLines.join('\n');
+            assert.notEqual(refused.exitCode, 0, label);
+            assert.match(output, /Existing follow-up child does not match the current grouped publication cycle/u, label);
+            assert.equal(fs.existsSync(blockedAttemptPath), true, `${label}: ${output}`);
+            const route = groupedRoute(repoRoot);
+            assert.equal(route.nextGate, 'operator-maintenance', label);
+            assert.match(route.reason, rowReason, label);
+            assert.match(route.reason, operatorReason, label);
+            assert.doesNotMatch(route.reason, /earlier review cycle/u, label);
+
+            // Once the operator removes the row, the materialization is prescribed again and publishes.
+            fs.writeFileSync(taskPath, queue);
+            const retryRoute = groupedRoute(repoRoot);
+            assert.equal(retryRoute.nextGate, 'materialize-review-follow-up-tasks', `${label}: ${retryRoute.reason}`);
+            const published = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+            assert.equal(published.exitCode, 0, `${label}: ${published.outputLines.join('\n')}`);
+        }
     });
 
     it('continues to downstream reviews after valid materialized follow-up tasks satisfy accepted dispositions', () => {
@@ -2345,7 +2557,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.match(result.title, /Prepare 'security' review context/);
     });
 
-    it('shares one TASK.md observation across review lanes while retaining native parent audit reads', () => {
+    it('shares one TASK.md observation across review lanes and native parent audit input', () => {
         const repoRoot = makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] });
         seedStartedTask(repoRoot, TASK_ID);
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
@@ -2392,9 +2604,11 @@ describe('gates/next-step', { concurrency: 2 }, () => {
             assert.notEqual(result.status, 'FAILED', `${result.next_gate}: ${result.title} :: ${result.reason}`);
             assert.ok(measurement);
             // Q2 hashes one shared queue observation regardless of lanes/fingerprints.
-            // Native parent-obligation qualification separately reads its input and
-            // lifecycle facts; retain and count both, rather than hiding descriptor I/O.
-            assert.equal(measurement.work['payload_read:' + taskPath], 3);
+            // Native parent-obligation input and lifecycle facts reuse those
+            // descriptor-verified bytes after a live transaction-path authority check;
+            // the invocation revalidates them at exit. Only a qualifying parent adds
+            // live transaction checkpoints (task-audit-parent-read-cost.test.ts).
+            assert.equal(measurement.work['payload_read:' + taskPath], 1);
             assert.equal(measurement.work['file_hash:' + taskPath], 1);
         }
     });
@@ -3474,9 +3688,9 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(result.next_gate, 'compile-gate');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Refresh validation evidence for 'code' review/);
-        assert.match(result.reason, /stale compile\/full-suite validation evidence/);
+        assert.match(result.reason, /stale compile\/task test validation evidence/);
         assert.match(result.reason, /do not make fake implementation changes/);
-        assert.match(result.reason, /configured full-suite validation/);
+        assert.match(result.reason, /configured task test validation/);
         assert.equal(result.commands[0].label, 'Run compile gate to refresh validation evidence');
         assert.ok(result.commands[0].command.includes('gate compile-gate'));
         assert.ok(!result.commands[0].command.includes('record-review-result'));
@@ -3534,7 +3748,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(result.status, 'BLOCKED');
         assert.equal(result.next_gate, 'compile-gate');
         assert.equal(result.review.next_review_type, 'code');
-        assert.match(result.reason, /stale compile\/full-suite validation evidence/);
+        assert.match(result.reason, /stale compile\/task test validation evidence/);
         assert.ok(result.commands[0].command.includes('gate compile-gate'));
         assert.ok(!result.commands[0].command.includes('record-review-result'));
     });
@@ -3816,7 +4030,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.ok(!result.commands[0].command.includes('restart-review-cycle'));
     });
 
-    it('routes T-004-2-style failed-review rework to restart-review-cycle before stale preflight refresh', () => {
+    it('routes failed-review rework to restart-review-cycle before stale preflight refresh', () => {
         const repoRoot = makeTempRepo();
         seedStartedTask(repoRoot, TASK_ID);
         markTaskInProgress(repoRoot, TASK_ID);
@@ -4008,7 +4222,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.ok(!command.includes('gate required-reviews-check'), command);
     });
 
-    it('routes T-004-3-style frontend code-review remediation to restart-review-cycle', () => {
+    it('routes frontend code-review remediation to restart-review-cycle', () => {
         const repoRoot = makeTempRepo();
         const frontendPath = path.join(repoRoot, 'frontend', 'src', 'App.tsx');
         fs.mkdirSync(path.dirname(frontendPath), { recursive: true });
@@ -4038,7 +4252,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.ok(!result.commands[0].command.includes('gate classify-change'));
     });
 
-    it('routes T-004-3-style db migration remediation to restart-review-cycle', () => {
+    it('routes db migration remediation to restart-review-cycle', () => {
         const repoRoot = makeTempRepo();
         const migrationPath = path.join(repoRoot, 'db', 'migrations', '001-init.sql');
         fs.mkdirSync(path.dirname(migrationPath), { recursive: true });

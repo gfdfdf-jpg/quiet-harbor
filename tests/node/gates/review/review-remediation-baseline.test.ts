@@ -5,9 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import assert from 'node:assert/strict';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 
 import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import * as redactionModule from '../../../../src/core/redaction';
 import { serializeRedactedJson, sha256RedactedJsonPayload } from '../../../../src/core/redaction';
 import { buildReviewCoverageContract } from '../../../../src/gates/review/review-coverage-ledger';
 import type { ReviewFindingsDispositionArtifact } from '../../../../src/gates/review/review-findings-disposition-artifact';
@@ -21,6 +22,7 @@ import {
 import {
     buildReviewRemediationDeltaBase,
     getReviewRemediationDeltaBaseViolations,
+    REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION,
     REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE,
     REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_BYTES,
     REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_FILES,
@@ -53,7 +55,7 @@ function writeJson(filePath: string, payload: unknown): string {
     return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
-function buildFixture(root: string) {
+function buildFixture(root: string, exampleTestContent = 'assert.equal(example, true);\n') {
     const taskId = 'T-979-35-fixture';
     const reviewType = 'code';
     const reviewArtifactPath = path.join(root, `${taskId}-code.md`);
@@ -237,7 +239,7 @@ function buildFixture(root: string) {
     fs.mkdirSync(path.join(root, 'template', 'config'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'example.ts'), 'export const example = true;\n', 'utf8');
     fs.writeFileSync(path.join(root, 'src', 'second.ts'), 'export const second = true;\n', 'utf8');
-    fs.writeFileSync(path.join(root, 'tests', 'node', 'example.test.ts'), 'assert.equal(example, true);\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'tests', 'node', 'example.test.ts'), exampleTestContent, 'utf8');
     fs.writeFileSync(path.join(root, 'tests', 'node', 'helpers', 'shared.ts'), 'export const fixture = true;\n', 'utf8');
     fs.writeFileSync(path.join(root, 'tests', 'node', 'snapshots', 'example.snap'), 'snapshot-v1\n', 'utf8');
     fs.writeFileSync(path.join(root, 'template', 'config', 'paths.json'), '{"version":1}\n', 'utf8');
@@ -825,16 +827,23 @@ describe('review remediation delta classification', () => {
             [...fixture.deltaBaseFiles, dataManifest], [], ['(^|/)tests?/']).allowedTestOnlyExpansionFiles, [dataManifest]);
     });
 
-    it('keeps redacted data in added tests inside the test lane', () => {
+    it('keeps ordinary added tests in the test lane and requires FULL security review for redacted changes', () => {
         const fixture = buildFixture(createTempRoot());
         const added = 'tests/credentials.test.ts';
-        fs.writeFileSync(path.join(fixture.root, added), 'const apiKey = "password_abcdefghijklmnop";\n');
-        const delta = classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
+        const addedPath = path.join(fixture.root, added);
+        const classify = () => classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
             reviewType: fixture.reviewType, baselineArtifactPath: fixture.baselinePath,
             baselineArtifactSha256: fixture.baselineSha256, currentChangedFiles: [...fixture.deltaBaseFiles, added],
             modePolicy: buildDefaultReviewRemediationModePolicy(), scopeReviewTypes: ['test'] });
-        assert.deepEqual(delta.mode_policy_assessment?.full_review_types, []);
-        assert.deepEqual(delta.mode_policy_assessment?.scope_review_types, ['test']);
+        fs.writeFileSync(addedPath, 'assert.equal(actual, expected);\n');
+        const ordinary = classify();
+        assert.deepEqual(ordinary.mode_policy_assessment?.full_review_types, []);
+        assert.deepEqual(ordinary.mode_policy_assessment?.scope_review_types, ['test']);
+
+        fs.writeFileSync(addedPath, 'const apiKey = "password_abcdefghijklmnop";\n');
+        const redacted = classify();
+        assert.deepEqual(redacted.mode_policy_assessment?.full_review_types, ['security']);
+        assert.deepEqual(redacted.mode_policy_assessment?.scope_review_types, ['security', 'test']);
     });
 
     for (const document of ['docs/guide.md', 'tests/README.md']) it('ignores safe text documents beside source without hiding unreadable changes: ' + document, () => {
@@ -862,6 +871,161 @@ describe('review remediation delta classification', () => {
         assert.deepEqual(unreadable.changed_files, [document, 'src/example.ts'].sort());
         assert.equal(unreadable.category, 'ambiguous');
         assert.equal(unreadable.full_review_required, true);
+    });
+
+    it('keeps a changed document beside source as context even when its redaction evidence is misaligned', () => {
+        const document = 'docs/guide.md';
+        const fixture = buildFixture(createTempRoot());
+        const documentPath = path.join(fixture.root, document);
+        fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+        fs.writeFileSync(documentPath, 'Original wording.\n'.repeat(3));
+        fixture.deltaBaseFiles.push(document);
+        fixture.baseline.delta_base = buildReviewRemediationDeltaBase({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, reviewTreeStateSha256: fixture.treeSha256, changedFiles: fixture.deltaBaseFiles });
+        fixture.baselineSha256 = writeJson(fixture.baselinePath, fixture.baseline);
+        fs.appendFileSync(path.join(fixture.root, 'src/example.ts'), 'export const fixed = true;\n');
+        fs.writeFileSync(documentPath, 'Updated wording.\n'.repeat(3));
+        const classify = () => classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, baselineArtifactPath: fixture.baselinePath,
+            baselineArtifactSha256: fixture.baselineSha256, currentChangedFiles: fixture.deltaBaseFiles,
+            isOrdinaryDocument: (file) => file === document, modePolicy: buildDefaultReviewRemediationModePolicy() });
+        assert.equal(classify().full_review_required, false, 'an aligned document beside source stays context');
+        const originalRedact = redactionModule.redactSecretText;
+        const merging = mock.method(redactionModule, 'redactSecretText',
+            (text: string, options?: { preserveLineCount?: boolean }) =>
+                text.startsWith('Updated wording') ? text.replace(/\n/gu, ' ') : originalRedact(text, options));
+        let result: ReturnType<typeof classify>;
+        try {
+            result = classify();
+        } finally {
+            merging.mock.restore();
+        }
+        // 1.4.4: a document never makes a change global; a FULL reviewer would read the same redacted text.
+        assert.equal(result.full_review_required, false, result.reason);
+        assert.deepEqual(result.changed_files, ['src/example.ts']);
+        assert.ok(result.unchanged_files.includes(document));
+        assert.deepEqual(getReviewRemediationDeltaClassificationViolations(result), []);
+    });
+
+    it('keeps a changed document beside source as context when its recorded line limit is not confirmed', () => {
+        const document = 'docs/guide.md';
+        const fixture = buildFixture(createTempRoot());
+        const documentPath = path.join(fixture.root, document);
+        fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+        fs.writeFileSync(documentPath, 'Original wording.\nSecond line.\n');
+        fixture.deltaBaseFiles.push(document);
+        const deltaBase = buildReviewRemediationDeltaBase({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, reviewTreeStateSha256: fixture.treeSha256, changedFiles: fixture.deltaBaseFiles });
+        // The earlier capture labelled every missing line evidence as over the line limit; the current file does not confirm it.
+        const entry = deltaBase.entries.find((candidate) => candidate.path === document);
+        assert.ok(entry);
+        Object.assign(entry, { line_hashes: null, redacted_lines: null, redacted_lines_sha256: null,
+            redaction_applied: false, line_count: null, line_analysis: 'line_count_limit_exceeded' });
+        deltaBase.entries_sha256 = sha256RedactedJsonPayload(deltaBase.entries);
+        const { snapshot_sha256: _snapshotSha256, ...snapshotPayload } = deltaBase;
+        deltaBase.snapshot_sha256 = sha256RedactedJsonPayload(snapshotPayload);
+        assert.deepEqual(getReviewRemediationDeltaBaseViolations(deltaBase), []);
+        fixture.baseline.delta_base = deltaBase;
+        fixture.baselineSha256 = writeJson(fixture.baselinePath, fixture.baseline);
+        fs.appendFileSync(path.join(fixture.root, 'src/example.ts'), 'export const fixed = true;\n');
+        fs.writeFileSync(documentPath, 'Updated wording.\nSecond line.\n');
+
+        const result = classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, baselineArtifactPath: fixture.baselinePath,
+            baselineArtifactSha256: fixture.baselineSha256, currentChangedFiles: fixture.deltaBaseFiles,
+            isOrdinaryDocument: (file) => file === document, modePolicy: buildDefaultReviewRemediationModePolicy() });
+
+        assert.equal(result.full_review_required, false, result.reason);
+        assert.deepEqual(result.changed_files, ['src/example.ts']);
+        assert.ok(result.unchanged_files.includes(document));
+    });
+
+    function captureDocumentBaseline(document: string, content: string,
+        forge?: (entry: ReturnType<typeof buildReviewRemediationDeltaBase>['entries'][number]) => void) {
+        const fixture = buildFixture(createTempRoot());
+        const documentPath = path.join(fixture.root, document);
+        fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+        fs.writeFileSync(documentPath, content);
+        fixture.deltaBaseFiles.push(document);
+        const deltaBase = buildReviewRemediationDeltaBase({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, reviewTreeStateSha256: fixture.treeSha256, changedFiles: fixture.deltaBaseFiles });
+        if (forge) {
+            const entry = deltaBase.entries.find((candidate) => candidate.path === document);
+            assert.ok(entry);
+            forge(entry);
+            deltaBase.entries_sha256 = sha256RedactedJsonPayload(deltaBase.entries);
+            const { snapshot_sha256: _snapshotSha256, ...snapshotPayload } = deltaBase;
+            deltaBase.snapshot_sha256 = sha256RedactedJsonPayload(snapshotPayload);
+            assert.deepEqual(getReviewRemediationDeltaBaseViolations(deltaBase), []);
+        }
+        fixture.baseline.delta_base = deltaBase;
+        fixture.baselineSha256 = writeJson(fixture.baselinePath, fixture.baseline);
+        fs.appendFileSync(path.join(fixture.root, 'src/example.ts'), 'export const fixed = true;\n');
+        const classify = () => classifyReviewRemediationDelta({ repoRoot: fixture.root, taskId: fixture.taskId,
+            reviewType: fixture.reviewType, baselineArtifactPath: fixture.baselinePath,
+            baselineArtifactSha256: fixture.baselineSha256, currentChangedFiles: fixture.deltaBaseFiles,
+            isOrdinaryDocument: (file) => file === document, modePolicy: buildDefaultReviewRemediationModePolicy() });
+        return { documentPath, classify };
+    }
+
+    it('keeps a document with an exec bit global', () => {
+        const document = 'docs/guide.md';
+        const { documentPath, classify } = captureDocumentBaseline(document, 'Original wording.\n',
+            (entry) => { entry.mode = (entry.mode ?? 0o100644) | 0o111; });
+        // Deleted, so no mode change applies: only the recorded exec bit can keep the document code-like.
+        fs.rmSync(documentPath);
+        const result = classify();
+        assert.equal(result.file_deltas.find((entry) => entry.path === document)?.category, 'global', result.reason);
+        assert.equal(result.full_review_required, true);
+    });
+
+    it('keeps a document with a mode change global', () => {
+        const document = 'docs/guide.md';
+        const { documentPath, classify } = captureDocumentBaseline(document, 'Original wording.\n',
+            (entry) => { entry.mode = (entry.mode ?? 0o100644) & ~0o222; });
+        fs.writeFileSync(documentPath, 'Updated wording.\n');
+        const result = classify();
+        const delta = result.file_deltas.find((entry) => entry.path === document);
+        assert.notEqual(delta?.baseline_mode, delta?.current_mode);
+        assert.equal(((delta?.baseline_mode ?? 0) | (delta?.current_mode ?? 0)) & 0o111, 0, 'no exec bit is involved');
+        assert.equal(delta?.category, 'global', result.reason);
+        assert.equal(result.full_review_required, true);
+    });
+
+    it('keeps a document whose first line is a shebang global when its redaction evidence is misaligned', () => {
+        const document = 'docs/guide.md';
+        const { documentPath, classify } = captureDocumentBaseline(document, 'Original wording.\n');
+        fs.writeFileSync(documentPath, '#!/bin/sh\nUpdated wording.\n');
+        const originalRedact = redactionModule.redactSecretText;
+        const merging = mock.method(redactionModule, 'redactSecretText',
+            (text: string, options?: { preserveLineCount?: boolean }) =>
+                text.startsWith('#!') ? text.replace(/\n/gu, ' ') : originalRedact(text, options));
+        let result: ReturnType<typeof classify>;
+        try {
+            result = classify();
+        } finally {
+            merging.mock.restore();
+        }
+        const delta = result.file_deltas.find((entry) => entry.path === document);
+        assert.equal(delta?.current_line_count, null, 'the current document has no line evidence');
+        assert.equal(delta?.category, 'global', result.reason);
+        assert.equal(result.full_review_required, true);
+    });
+
+    it('measures no delta against a delta base built before aligned line evidence, so the caller repeats FULL', () => {
+        const fixture = buildFixture(createTempRoot());
+        assert.equal(fixture.baseline.delta_base.line_evidence_version, REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION);
+        const legacy = fixture.baseline.delta_base;
+        delete legacy.line_evidence_version;
+        const { snapshot_sha256: _snapshotSha256, ...snapshotPayload } = legacy;
+        legacy.snapshot_sha256 = sha256RedactedJsonPayload(snapshotPayload);
+        assert.deepEqual(getReviewRemediationDeltaBaseViolations(legacy), [], 'a legacy base still validates');
+        fixture.baselineSha256 = writeJson(fixture.baselinePath, fixture.baseline);
+        fs.appendFileSync(path.join(fixture.root, 'tests/node/example.test.ts'), 'assert.equal(restored, true);\n');
+
+        assert.throws(() => classifyFixture(fixture), /predates aligned line evidence/u);
+        const forged = { ...legacy, line_evidence_version: 3 } as unknown;
+        assert.ok(getReviewRemediationDeltaBaseViolations(forged).some((violation) => /line_evidence_version must be/u.test(violation)));
     });
 
     it('forces FULL when non-text content snapshot budget or path identity is invalid', () => {
@@ -1016,6 +1180,79 @@ describe('review remediation delta classification', () => {
             assert.equal(result.category, testCase.category, testCase.file);
             assert.deepEqual(result.changed_files, [testCase.file], testCase.file);
         }
+    });
+
+    it('keeps line evidence when a quoted secret-named literal ends a line, so a small test fix stays leaf_test', () => {
+        const original = [
+            'it("rejects unknown ids", () => {',
+            '    mvc.perform(get("/not-found?token=" + SECRET))',
+            '        .andExpect(status().isNotFound())',
+            '        .andExpect(jsonPath("$.title").value("Not Found"));',
+            '});',
+            ''
+        ].join('\n');
+        const fixture = buildFixture(createTempRoot(), original);
+        const entry = fixture.baseline.delta_base.entries.find((candidate) => candidate.path === 'tests/node/example.test.ts');
+        assert.equal(entry?.line_analysis, 'available');
+        assert.equal(entry?.line_count, 5);
+        assert.equal(entry?.redaction_applied, true, 'the secret-named literal must actually be redacted');
+        assert.ok(entry?.redacted_lines?.some((line) => line.includes('<redacted>')));
+        fs.appendFileSync(path.join(fixture.root, 'tests/node/example.test.ts'), 'assert.equal(restored, true);\n');
+        const result = classifyFixture(fixture);
+        assert.equal(result.category, 'leaf_test');
+        assert.equal(result.full_review_required, false);
+        assert.deepEqual(getReviewRemediationDeltaClassificationViolations(result), []);
+    });
+
+    it('persists redaction_line_mismatch, accepts it in the validator and fails closed to full review', () => {
+        const fixture = buildFixture(createTempRoot(), 'assert.equal(first, true);\nassert.equal(second, true);\n');
+        const testFile = 'tests/node/example.test.ts';
+        const merging = mock.method(redactionModule, 'redactSecretText', (text: string) => text.replace(/\n/gu, ' '));
+        try {
+            fixture.baseline.delta_base = buildReviewRemediationDeltaBase({
+                repoRoot: fixture.root,
+                taskId: fixture.taskId,
+                reviewType: fixture.reviewType,
+                reviewTreeStateSha256: fixture.treeSha256,
+                changedFiles: fixture.deltaBaseFiles
+            });
+        } finally {
+            merging.mock.restore();
+        }
+        const entry = fixture.baseline.delta_base.entries.find((candidate) => candidate.path === testFile);
+        assert.equal(entry?.line_analysis, 'redaction_line_mismatch');
+        assert.equal(entry?.line_hashes, null);
+        assert.equal(entry?.redacted_lines, null);
+        assert.equal(entry?.line_count, null);
+        assert.equal(entry?.redaction_applied, false);
+        assert.deepEqual(getReviewRemediationDeltaBaseViolations(fixture.baseline.delta_base), []);
+        const serialized = serializeRedactedJson(fixture.baseline);
+        fs.writeFileSync(fixture.baselinePath, serialized, 'utf8');
+        fixture.baselineSha256 = hash(serialized);
+        fs.appendFileSync(path.join(fixture.root, testFile), 'assert.equal(restored, true);\n');
+
+        const result = classifyFixture(fixture);
+
+        assert.equal(result.full_review_required, true);
+        assert.equal(result.category, 'ambiguous');
+        assert.equal(
+            result.file_deltas.find((delta) => delta.path === testFile)?.reason,
+            'line evidence unavailable (baseline=redaction_line_mismatch, current=available)'
+        );
+        assert.deepEqual(getReviewRemediationDeltaClassificationViolations(result), []);
+    });
+
+    it('reports line_count_limit_exceeded only for files above the line limit', () => {
+        const root = createTempRoot();
+        fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'src/within.ts'), 'x\n'.repeat(REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE - 1));
+        fs.writeFileSync(path.join(root, 'src/beyond.ts'), 'x\n'.repeat(REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE + 1));
+        const deltaBase = buildReviewRemediationDeltaBase({
+            repoRoot: root, taskId: 'T-line-limit', reviewType: 'code', reviewTreeStateSha256: hash('line-limit'),
+            changedFiles: ['src/within.ts', 'src/beyond.ts']
+        });
+        assert.deepEqual(Object.fromEntries(deltaBase.entries.map((entry) => [entry.path, entry.line_analysis])),
+            { 'src/within.ts': 'available', 'src/beyond.ts': 'line_count_limit_exceeded' });
     });
 
     it('combines existing leaf corrections and added coverage without expanding production scope', () => {

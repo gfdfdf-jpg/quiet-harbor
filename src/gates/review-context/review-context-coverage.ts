@@ -16,7 +16,7 @@ import { getTaskModeEvidence } from '../task-mode/task-mode';
 import type { ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
 import type { TrustBoundarySourceEvidence } from '../../core/trust-boundary-analysis';
 import { assessTrustBoundaryAnalysisApplicability } from '../../core/trust-boundary-analysis';
-import { readNativeCaseObligations } from '../review/native-case-semantics';
+import { readNativeCaseObligations, retainDocumentRecipeObligations } from '../review/native-case-semantics';
 import { readExpectedRedReviewObligations, taskRequiresExpectedRed } from '../test-first/expected-red-evidence';
 import { resolveValidationSemanticReviewLanes, type EffectiveReviewSnapshot } from '../../policy/effective-review-snapshot';
 import { createInvocationReadMemoKey } from '../../core/invocation-read-observation';
@@ -112,18 +112,19 @@ export function resolveAuthoritativeReviewValidationObligations(options: Authori
     countNextStepWork('select:authoritative_validation_lane');
     const taskId = String(options.preflight.task_id ?? '');
     const expectedRed = taskRequiresExpectedRed(options.repoRoot, taskId);
-    const declaredOrMatrix = currentProjectValidationAuthority(options.repoRoot, options.preflight)
-        || assessTrustBoundaryAnalysisApplicability(options.preflight).required;
+    const declared = currentProjectValidationAuthority(options.repoRoot, options.preflight);
+    const declaredOrMatrix = declared || assessTrustBoundaryAnalysisApplicability(options.preflight).required;
     if (!declaredOrMatrix && !expectedRed) return undefined;
+    const lanes = resolveValidationSemanticReviewLanes(options.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
+    // Independent lanes do not bind case selection/execution. Trust-boundary
+    // evidence retains its separate security binding in the review context.
+    if (!lanes.some(lane => lane === options.reviewType)) return undefined;
     const preflightPath = resolveCurrentNoOpPreflightPath(options.repoRoot, taskId, options.preflightPath);
     const retained = readValidationFile(options.repoRoot,
         path.relative(path.resolve(options.repoRoot), preflightPath).replace(/\\/gu, '/'));
     if (validationDigest(JSON.parse(retained.bytes.toString('utf8'))) !== validationDigest(options.preflight))
         throw new Error('Declared review coverage preflight differs from current canonical projection.');
     if (!declaredOrMatrix) {
-        const lanes = resolveValidationSemanticReviewLanes(options.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
-        // The old expected-RED-only route never inspected retained RED for another lane.
-        if (!lanes.some(lane => lane === options.reviewType)) return undefined;
         const identity = taskValidationIdentity(options, preflightPath, retained.identity.sha256,
             options.taskModePath?.trim() ? path.resolve(options.repoRoot, options.taskModePath.trim()) : null);
         const red = readTaskExpectedRedObligations(options, taskId, preflightPath, retained.identity.sha256, identity);
@@ -145,11 +146,16 @@ export function resolveAuthoritativeReviewValidationObligations(options: Authori
         || validationDigest(JSON.parse(retained.bytes.toString('utf8'))) !== validationDigest(options.preflight))
         throw new Error('Declared review coverage preflight differs from current canonical projection.');
     const identity = taskValidationIdentity(options, preflightPath, retained.identity.sha256, path.resolve(mode.evidence_path));
+    const obligations = declared ? retainDocumentRecipeObligations({ ...options, taskId, preflightPath,
+        preflightSha256: retained.identity.sha256, obligations: projection.obligations,
+        scopeContentSha256: String((options.preflight.metrics as Record<string, unknown>)?.scope_content_sha256 ?? ''),
+        taskIntent: String((options.preflight.effective_review_snapshot as EffectiveReviewSnapshot)?.inputs.task_intent
+            ?? options.preflight.task_intent ?? '') }) : projection.obligations;
     const redGreen = expectedRed ? readTaskExpectedRedObligations(options, taskId, preflightPath,
         retained.identity.sha256, identity, projection.obligations) : [];
     const graph = readReviewValidationNode(TASK_VALIDATION_OBLIGATIONS,
-        () => ['declared', identity, projection, expectedRed, redGreen],
-        () => deriveTaskValidationObligations(projection.semantic_review_lanes, projection.obligations, redGreen));
+        () => ['declared', identity, projection, expectedRed, redGreen, obligations],
+        () => deriveTaskValidationObligations(projection.semantic_review_lanes, obligations, redGreen));
     return graph.semanticReviewLanes.some(lane => lane === options.reviewType) ? graph.obligations : undefined;
 }
 
@@ -159,7 +165,8 @@ interface DeclaredCoverageGraph extends AuthoritativeReviewCoverageContract {
 const DECLARED_COVERAGE_CONTRACT = createInvocationReadMemoKey<DeclaredCoverageGraph>('declared-review-coverage-contract');
 
 export function buildDeclaredReviewCoverageContract(options: Parameters<typeof resolveAuthoritativeReviewValidationObligations>[0]): DeclaredCoverageGraph {
-    const scope = resolveAuthoritativeReviewCoverageScope(options);
+    const { reviewType, preflight, repoRoot } = options;
+    const scope = resolveAuthoritativeReviewCoverageScope({ reviewType, preflight, repoRoot });
     // Keep the live validation facade and its registry synchronization before the pure node.
     const validationObligations = resolveAuthoritativeReviewValidationObligations(options);
     return readReviewValidationNode(DECLARED_COVERAGE_CONTRACT, () => [options, scope, validationObligations], () => {

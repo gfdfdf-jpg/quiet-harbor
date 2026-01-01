@@ -59,7 +59,8 @@ Do not independently load task-lifecycle rules, task state, commands or token-ec
 - Deduplicate findings that share one root cause. Include stable finding identifiers, severity, concrete file/line evidence, and impact in the fields supplied by the generated form; never invent or pad findings to reach a count.
 - On remediation reviews, re-sweep the complete current assigned scope instead of checking only previously reported findings.
 - Complete every coverage-ledger obligation exactly once with concrete assigned-scope evidence and the generated finding/no-finding result.
-- Do not widen the assigned scope. This is a process-completeness requirement, not a guarantee that every latent defect will be discovered.
+- Ledger evidence records the inspection; it is not a sample. Read every changed hunk of every in-scope file before returning, and check each new or changed validation, parsing, normalization, schema or mapping rule both ways: it must reject invalid input and must not reject, rewrite or drop valid input.
+- Do not widen the assigned scope. Within it, report in this pass every defect the current scope already shows; do not leave any for a later review round.
 
 ## Constraints
 
@@ -72,7 +73,7 @@ Do not independently load task-lifecycle rules, task state, commands or token-ec
 
 ## Validation Boundary
 - Missing prior focused execution evidence alone is not a finding or residual risk. Review actual test assertions and supplied evidence; do not claim an unrun local or hosted check passed.
-- When the generated handoff permits a safe focused check, use exactly one relevant authenticated repository target. Otherwise report reserved F-000 only with the exact evidence-only marker and target required by the generated handoff, when its narrow conditions actually apply.
+- Follow the generated focused-self-validation contract for relevant authenticated repository targets, their commands and unavailable-attempt markers. That contract owns the target mapping and evidence rules.
 - A concrete incorrect assertion, untested changed failure contract, or lost critical regression signal can be a finding; demand neither a new test nor another layer without that evidence.
 
 ## Standalone Advice

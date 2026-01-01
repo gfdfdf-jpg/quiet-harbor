@@ -106,7 +106,10 @@ describe('cli/commands/gates next-step', () => {
             assert.equal(payload.next_gate, 'enter-task-mode');
             const fullSuite = payload.full_suite_validation as Record<string, unknown>;
             assert.equal(fullSuite.enabled, true);
-            assert.equal(fullSuite.command, 'npm test');
+            // Before this task selects its tests, the shared command may belong to another task and is not shown.
+            assert.equal(fullSuite.command, '');
+            assert.equal(fullSuite.config_source, 'project_command_reference');
+            assert.ok(!result.stdout.includes('npm test'));
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
@@ -129,9 +132,9 @@ describe('cli/commands/gates next-step', () => {
             assert.ok(result.stdout.startsWith('Next action:\n'));
             assert.ok(result.stdout.includes('GARDA_NEXT_STEP'));
             assert.ok(result.stdout.includes('Navigator:'));
-            assert.ok(result.stdout.includes('Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.'));
+            assert.ok(result.stdout.includes('Loop: run the Navigator first and whenever the preceding output gives no current next action. Choose one command when the output offers alternatives.'));
             assert.ok(result.stdout.includes('NextGate: enter-task-mode'));
-            assert.ok(result.stdout.includes('FullSuite:'));
+            assert.ok(result.stdout.includes('TaskTestValidation:'));
             assert.ok(result.stdout.includes('Commands:'));
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });

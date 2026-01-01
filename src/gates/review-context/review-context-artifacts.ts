@@ -1,5 +1,7 @@
+import * as path from 'node:path';
 import {
     fileSha256,
+    isPathRealpathInsideRoot,
     normalizePath,
     toPlainRecord
 } from '../shared/helpers';
@@ -32,6 +34,12 @@ import {
     buildReviewRemediationReviewContract,
     type ReviewRemediationReviewContract
 } from '../review-remediation/review-remediation-review-contract';
+import {
+    buildExternalizedManifestValuesSection,
+    externalizeLongManifestStrings,
+    resolveExternalizedManifestValuesDirectory,
+    type ExternalizedManifestValueFile
+} from './review-evidence-manifest-externalization';
 
 export interface ReviewSkillReferenceBinding {
     schema_version: 1;
@@ -215,9 +223,10 @@ export function buildExhaustiveReviewContractLines(coverageContract?: ReviewCove
         '- On follow-up reviews, re-sweep the complete current assigned scope instead of checking only previously reported findings.',
         '- Validation Notes must name the files, behavior boundaries, tests, and checklist or rule categories actually reviewed.',
         '- Complete every generated coverage ledger obligation with concrete changed-file path:line evidence before returning findings. Generic full-scope assertions are not evidence.',
+        '- Ledger evidence records the inspection; it is not a sample. Read every changed hunk of every in-scope file before returning, and check each new or changed validation, parsing, normalization, schema or mapping rule both ways: it must reject invalid input and must not reject, rewrite or drop valid input.',
         '- Give every active finding exactly one identifier such as `[F-001]`, and reference that identifier from every ledger obligation that exposed it.',
         '- The sole canonical `[garda:evidence-only:missing-focused-validation]` finding keeps its exact marker syntax and uses reserved ledger finding id `F-000`; do not add `[F-000]` to the finding text.',
-        '- Do not widen the assigned scope. This is a process-completeness requirement, not a guarantee that every latent defect will be discovered.'
+        '- Do not widen the assigned scope. Within it, report in this pass every defect the current scope already shows; do not leave any for a later review round.'
     ];
 }
 
@@ -375,7 +384,7 @@ function buildReviewerOutputTemplateMarkdown(
         'Complete every coverage entry, including native case_resolution when present. An active finding belongs in exactly one severity array and must reference its coverage obligations.',
         'Return exactly one JSON object. Do not wrap it in Markdown fences or append prose outside the JSON object.',
         'Do not add review verdict, pass/fail, status, downstream disposition, profile strictness, or remediation policy fields.',
-        'Required last step: run the exact `record-review-result --check-only` command from the reviewer launch handoff against ReviewOutputPath. Fix its diagnostics and rerun until it passes before returning the JSON. This check records nothing.',
+        'Required last step: run the exact `record-review-result --check-only` command from the reviewer launch handoff using ReviewOutputPath when writable or piping the complete JSON to stdin otherwise. Fix its diagnostics and rerun until it passes before returning the JSON. This check records nothing.',
         '',
         buildReviewerFindingsOutputTemplateJson(
             buildFindingsOnlyTemplateOptions(reviewType, coverageContract, reviewExecutionContract)
@@ -639,6 +648,7 @@ export function buildReviewEvidenceManifest(options: {
     evidenceManifest: Record<string, unknown>;
     evidenceManifestText: string;
     evidenceManifestSha256: string;
+    externalizedValueFiles: ExternalizedManifestValueFile[];
 } {
     const reviewExecutionContract = resolveReviewExecutionContract(
         options.reviewType,
@@ -651,6 +661,17 @@ export function buildReviewEvidenceManifest(options: {
     const dirtyWorkspaceChangedFiles = Array.isArray(dirtyWorkspaceBaseline?.changed_files)
         ? dirtyWorkspaceBaseline.changed_files
         : [];
+    const valuesDirectory = resolveExternalizedManifestValuesDirectory(options.paths.evidenceManifestArtifactPath);
+    const externalized = externalizeLongManifestStrings({
+        compile_gate: options.compileGateEvidence,
+        full_suite_validation: options.fullSuiteValidationEvidence,
+        focused_intermediate_validation: options.focusedIntermediateValidationEvidence,
+        manual_validation: options.manualValidationEvidence,
+        trust_boundary_analysis: options.trustBoundaryAnalysis,
+        task_evidence: options.taskEvidence
+    }, '', valuesDirectory);
+    const externalizedSection = buildExternalizedManifestValuesSection(externalized, valuesDirectory);
+    const evidenceValues = externalized.value as Record<string, unknown>;
     const evidenceManifest = {
         schema_version: 1,
         task_id: options.taskId,
@@ -719,13 +740,14 @@ export function buildReviewEvidenceManifest(options: {
                 diff_content_sha256: stringSha256(options.gitDiff.diff || '') || null,
                 diff_sha256: stringSha256(options.gitDiff.diff || '') || null
             },
-            compile_gate: options.compileGateEvidence,
-            full_suite_validation: options.fullSuiteValidationEvidence,
-            focused_intermediate_validation: options.focusedIntermediateValidationEvidence,
-            manual_validation: options.manualValidationEvidence,
-            trust_boundary_analysis: options.trustBoundaryAnalysis
+            compile_gate: evidenceValues.compile_gate,
+            full_suite_validation: evidenceValues.full_suite_validation,
+            focused_intermediate_validation: evidenceValues.focused_intermediate_validation,
+            manual_validation: evidenceValues.manual_validation,
+            trust_boundary_analysis: evidenceValues.trust_boundary_analysis
         },
-        task_evidence: options.taskEvidence,
+        ...(externalizedSection.section ? { externalized_manifest_values: externalizedSection.section } : {}),
+        task_evidence: evidenceValues.task_evidence,
         ...(options.reviewLaneBinding ? { review_lane: options.reviewLaneBinding } : {}),
         review_execution: reviewExecutionContract,
         coverage_contract: options.coverageContract,
@@ -735,7 +757,8 @@ export function buildReviewEvidenceManifest(options: {
     return {
         evidenceManifest,
         evidenceManifestText,
-        evidenceManifestSha256: stringSha256(evidenceManifestText) || ''
+        evidenceManifestSha256: stringSha256(evidenceManifestText) || '',
+        externalizedValueFiles: externalizedSection.files
     };
 }
 
@@ -746,9 +769,26 @@ export function writeReviewContextArtifactFiles(options: {
     promptTemplateArtifactText: string;
     outputTemplateArtifactText: string;
     evidenceManifestText: string;
+    externalizedValueFiles?: readonly ExternalizedManifestValueFile[];
     outputPath: string;
     reviewContextPayload: Record<string, unknown>;
+    /** Required when sidecars are written: each one must resolve inside it, like the manifest itself. */
+    repoRoot?: string;
 }): void {
+    const sidecars = options.externalizedValueFiles ?? [];
+    if (sidecars.length > 0) {
+        const valuesDirectory = resolveExternalizedManifestValuesDirectory(options.paths.evidenceManifestArtifactPath);
+        for (const file of sidecars) {
+            // A junction or symlink on the sidecar directory must not redirect a write outside the repository.
+            if (!options.repoRoot || path.resolve(path.dirname(file.path)) !== path.resolve(valuesDirectory)
+                || !isPathRealpathInsideRoot(file.path, options.repoRoot, { allowMissing: true })) {
+                throw new Error('ExternalizedManifestValuePath must resolve inside repo root without symlink or junction '
+                    + `escape: ${normalizePath(file.path)}.`);
+            }
+        }
+    }
+    // Content-addressed sidecars are written before the manifest that references them.
+    for (const file of sidecars) writeArtifactFileAtomically(file.path, file.text);
     writeArtifactFileAtomically(options.paths.ruleContextArtifactPath, options.promptArtifactText);
     writeArtifactFileAtomically(options.paths.rolePromptArtifactPath, options.rolePromptArtifactText);
     writeArtifactFileAtomically(options.paths.promptTemplateArtifactPath, options.promptTemplateArtifactText);

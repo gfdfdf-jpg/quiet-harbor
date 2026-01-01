@@ -12,7 +12,7 @@ Compile first so `src/bin/garda.ts` is emitted as `bin/garda.js` and can launch 
 For a fresh source contribution, follow the [contributor workflow](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/contributor-workflow.md). It uses the checkout's own CLI, creates ignored local workflow files through setup, and completes real agent onboarding before task execution. Run `npm ci` before the initial build. The commands below illustrate a scripted workspace; completion flags must describe onboarding steps that actually occurred.
 
 ```text
-cd D:\Projects\garda-agent-orchestrator
+cd C:\path\to\garda-agent-orchestrator
 
 npm run build
 
@@ -58,7 +58,7 @@ cd C:\Temp\garda-folder-test
 npm init -y
 git init
 
-npm install D:\Projects\garda-agent-orchestrator
+npm install C:\path\to\garda-agent-orchestrator
 
 npx garda-agent-orchestrator
 npx garda-agent-orchestrator setup --target-root . --no-prompt --assistant-language English --assistant-brevity concise --source-of-truth Codex --enforce-no-auto-commit false --claude-orchestrator-full-access false --token-economy-enabled true
@@ -70,7 +70,7 @@ npx garda-agent-orchestrator status --target-root .
 This is the best pre-publish smoke test.
 
 ```text
-cd D:\Projects\garda-agent-orchestrator
+cd C:\path\to\garda-agent-orchestrator
 npm pack --dry-run
 npm pack
 
@@ -79,7 +79,7 @@ cd C:\Temp\garda-npm-test
 npm init -y
 git init
 
-npm install D:\Projects\garda-agent-orchestrator\garda-agent-orchestrator-<current-version>.tgz
+npm install C:\path\to\garda-agent-orchestrator\garda-agent-orchestrator-<current-version>.tgz
 
 npx garda-agent-orchestrator
 npx garda-agent-orchestrator setup --target-root . --no-prompt --assistant-language English --assistant-brevity concise --source-of-truth Codex --enforce-no-auto-commit false --claude-orchestrator-full-access false --token-economy-enabled true
@@ -101,7 +101,7 @@ Useful when you want to avoid `npx`.
 Use this to test the global CLI before publish.
 
 ```text
-cd D:\Projects\garda-agent-orchestrator
+cd C:\path\to\garda-agent-orchestrator
 npm pack
 npm install -g .\garda-agent-orchestrator-<current-version>.tgz
 
@@ -113,7 +113,7 @@ garda status --target-root .
 ## 8. Recommended Local Validation Before Publish
 
 ```text
-cd D:\Projects\garda-agent-orchestrator
+cd C:\path\to\garda-agent-orchestrator
 
 npm run release:preflight
 npm run test:release-smoke
@@ -151,7 +151,7 @@ Direct `npm pack` and `npm pack --dry-run` run the package `prepack` lifecycle, 
 
 Validation output retention: the guarded coverage entry runs the same canonical test scope and c8 thresholds, using a unique `garda-agent-orchestrator/runtime/validation-output/<run-id>/scratch` directory for raw V8 output. Default Node test shard logs use independently owned run directories there too. After a successful run finishes reporting, its scratch is removed. Final reports and a small result/ownership manifest remain; coverage also publishes the existing `coverage/lcov.info` surface. Concurrent runs keep separate raw data and report archives.
 
-Full-suite gates pass both `GARDA_VALIDATION_TASK_ID` and `GARDA_VALIDATION_REPO_ROOT` to bind these runs to the current task. Failed attempts keep their scratch until all mandatory child and parent completion steps succeed. That boundary records cleanup permission for each finished run; later task boundaries retry pending deletion after producer children exit. A mutable DONE entry alone never permits deletion. This cleanup works independently of general archive-purge dry-run settings and preserves reports, receipts, closeout, and audit evidence. An inherited context from another checkout is ignored. Explicit `--garda-shard-log-dir` or `GARDA_NODE_FOUNDATION_TEST_SHARD_LOG_DIR` destinations stay caller-owned and are preserved.
+Task test validation gates pass both `GARDA_VALIDATION_TASK_ID` and `GARDA_VALIDATION_REPO_ROOT` to bind these runs to the current task. Failed attempts keep their scratch until all mandatory child and parent completion steps succeed. That boundary records cleanup permission for each finished run; later task boundaries retry pending deletion after producer children exit. A mutable DONE entry alone never permits deletion. This cleanup works independently of general archive-purge dry-run settings and preserves reports, receipts, closeout, and audit evidence. An inherited context from another checkout is ignored. Explicit `--garda-shard-log-dir` or `GARDA_NODE_FOUNDATION_TEST_SHARD_LOG_DIR` destinations stay caller-owned and are preserved.
 
 Standalone failed runs, unfinished/crashed producers, foreign-host records, damaged manifests, unmarked historical failed runs, and old unregistered `coverage/tmp` or `.node-build/test-shard-logs` directories require ownership reconciliation; cleanup never guesses their task or follows links. Managed children are checked before deletion, including their POSIX process groups. Deliberately detached daemons that leave the managed process tree/group are outside this supervision contract and must use a caller-owned output directory. Coverage retains the existing unlimited outer test duration; normal per-test timeout and cancellation controls still apply.
 
@@ -168,7 +168,7 @@ Before an authorized release dispatch, complete these repository and registry ch
 2. Configure the GitHub repository Environment `npm-release` for release tags. Use selected deployment branches/tags so only tags matching `v*` can deploy to this environment. GitHub required reviewers are optional for the solo-maintainer flow and must not be treated as the release approval control when no second reviewer exists.
 3. On npmjs.com, open the `garda-agent-orchestrator` package settings and configure Trusted Publisher:
    - Publisher: GitHub Actions.
-   - Organization or user: `Shubchynskyi`.
+   - Organization or user: `Garda-Studio`.
    - Repository: `garda-agent-orchestrator`.
    - Workflow filename: `publish.yml`.
    - Environment name: `npm-release`.
@@ -186,7 +186,7 @@ supply these dispatch inputs:
 
 | Input | Value |
 | --- | --- |
-| `repository` | Exact current repository, `Shubchynskyi/garda-agent-orchestrator` |
+| `repository` | Exact current repository, `Garda-Studio/garda-agent-orchestrator` |
 | `commit` | Full lowercase 40-character SHA matching that tag and the run SHA |
 | `authorization` | `I authorize this selected run` |
 | `job` | `validate` by default; `stage-publish` only with staging authorization |
@@ -221,7 +221,7 @@ The validate job selects the latest manual CI run for the exact release commit,
 without filtering out failed or unfinished runs. `release-candidate.cjs verify-ci`
 accepts a positive run ID, not a saved success summary, and uses the reviewed
 `manual-ci-evidence.cjs` adapter to authenticate the repository/SHA, release lane,
-authorization, all 23 job identities and required steps, retained attempt chronology
+authorization, all 27 job identities and required steps, retained attempt chronology
 and 24-hour freshness. Partial, automatic, skipped, stale or unavailable evidence
 blocks validation; it never falls back to an older green summary. The step-level
 `GH_TOKEN` authorizes discovery and verification with read-only Actions access.

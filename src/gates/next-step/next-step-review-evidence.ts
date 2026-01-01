@@ -2,7 +2,11 @@ import { findLostReviewGateEvidence } from '../review/review-artifact-recovery';
 import { readInvocationVerifiedEventIndex, readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import { routePreparedAfter, routeLatestLane, routeLatestReuse, routeHasBoundedEvents, type TaskRouteQuery } from '../../gate-runtime/timeline/task-route-query';
 import { countNextStepWork } from '../../core/next-step-measurement';
+import type { CompiledReviewDependencyGraph } from '../../core/review-dependency-graph';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { getReviewOutputTerminalCaseViolations } from '../review/validation-terminal';
+import type { ReviewCoverageContract } from '../review/review-coverage-ledger';
 
 import {
     getReviewExecutionDependencies,
@@ -65,15 +69,7 @@ export function readCompleteReviewTimelineEvidence(eventsRoot: string, taskId: s
     const file = path.join(eventsRoot, `${taskId}.jsonl`);
     const indexed = readInvocationVerifiedEventIndex(file, taskId);
     if (indexed) {
-        let latestCompileSequence: number | null = null;
-        for (const event of indexed.byType.COMPILE_GATE_PASSED ?? []) {
-            countNextStepWork('visit:review_evidence_compile_candidate');
-            // The index coerces legacy event types; the original boundary requires a string.
-            if (event.event_type !== 'COMPILE_GATE_PASSED') continue;
-            const sequence = getTimelineEventTaskSequence(event);
-            if (sequence != null) latestCompileSequence = Math.max(latestCompileSequence ?? 0, sequence);
-        }
-        return { events: indexed.events, latestCompileSequence };
+        return { events: indexed.events, latestCompileSequence: indexed.latestCompileSequence };
     }
     const events: ReviewReuseTelemetryEventLike[] = [];
     let latestCompileSequence: number | null = null;
@@ -487,8 +483,11 @@ export function findReviewGateStaleUpstreamRecovery(params: {
     requiredReviews: Record<string, boolean>;
     policyMode: EffectiveReviewExecutionPolicyMode;
     reviewStates: readonly ReviewArtifactState[];
+    preflight?: Record<string, unknown> | null;
 }): ({ kind: 'dependency-order'; violation: string } | {
     kind: 'lost-review-evidence'; violation: string; reviewType: string | null;
+} | {
+    kind: 'review-output-terminal'; violation: string; reviewType: string;
 } | {
     kind: 'stale-upstream'; downstreamReviewType: string; upstreamState: ReviewArtifactState; upstreamReviewType: string;
     latestReviewGateFailureSequence: number;
@@ -550,6 +549,22 @@ export function findReviewGateStaleUpstreamRecovery(params: {
         latestReviewGateFailureSequence
     )) {
         return null;
+    }
+    // A recorded terminal review whose own output leaves its case obligations open cannot be repaired by
+    // rebinding another lane; read it with the gate's own check before guessing a stale upstream binding.
+    for (const state of params.preflight ? params.reviewStates : []) {
+        // A review whose scope is no longer current is repeated by its own stale-scope route, not named here.
+        if (!params.requiredReviewTypes.includes(state.reviewType) || !state.artifactExists || !state.contextExists
+            || !state.ready || !state.domainScopeCurrent) continue;
+        let violations: string[];
+        try {
+            const context = JSON.parse(fs.readFileSync(state.contextPath, 'utf8')) as Record<string, unknown>;
+            violations = getReviewOutputTerminalCaseViolations({ repoRoot: params.repoRoot, preflight: params.preflight,
+                reviewType: state.reviewType, coverageContract: context.coverage_contract as ReviewCoverageContract | undefined,
+                content: fs.readFileSync(state.artifactPath, 'utf8') });
+        } catch { continue; }
+        if (violations.length) return { kind: 'review-output-terminal', reviewType: state.reviewType,
+            violation: violations.join(' ') };
     }
     const timelineEvents = readTaskTimelineRouteQuery(path.join(params.eventsRoot, `${params.taskId}.jsonl`), params.taskId)
         ?? readImmutableTaskTimelineEventLikes(params.eventsRoot, params.taskId);
@@ -636,6 +651,7 @@ export function findDownstreamReviewNeedingDependencyRebind(params: {
     requiredReviews: Record<string, boolean>;
     policyMode: EffectiveReviewExecutionPolicyMode;
     reviewStates: readonly ReviewArtifactState[];
+    dependencyGraph?: CompiledReviewDependencyGraph | null;
 }): { downstreamState: ReviewArtifactState; upstreamReviewType: string } | null {
     return withNextStepReviewEvidenceSnapshot(params.eventsRoot, params.taskId, () => {
     const timelineEvents = readTaskTimelineRouteQuery(path.join(params.eventsRoot, `${params.taskId}.jsonl`), params.taskId)
@@ -657,7 +673,8 @@ export function findDownstreamReviewNeedingDependencyRebind(params: {
         const upstreamReviewTypes = getReviewExecutionDependencies(
             reviewType,
             params.requiredReviews,
-            params.policyMode
+            params.policyMode,
+            params.dependencyGraph
         );
         for (const upstreamReviewType of upstreamReviewTypes) {
             countNextStepWork('visit:next-step-review-evidence:600');
