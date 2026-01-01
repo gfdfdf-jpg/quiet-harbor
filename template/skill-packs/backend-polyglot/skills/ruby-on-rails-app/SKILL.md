@@ -21,7 +21,7 @@ metadata:
   role: specialist
   scope: implementation
   output-format: code-and-review
-  related-skills: orchestration, code-review, dependency-review
+  related-skills: code-review, dependency-review
 ---
 
 # Ruby on Rails App

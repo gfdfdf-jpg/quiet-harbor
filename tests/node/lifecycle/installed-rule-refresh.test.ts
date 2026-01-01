@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { runContractMigrations } from '../../../src/lifecycle/contract-migrations';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +24,7 @@ function findRoot(): string {
 const root = findRoot();
 const owned = ['00-core.md', '35-strict-coding-rules.md', '70-security.md', '80-task-workflow.md', '90-skill-catalog.md'];
 const mixed = ['40-commands.md', '50-structure-and-docs.md', '60-operating-rules.md'];
-const fixtureRoot = path.join(root, 'tests/node/fixtures/online-sample-installed-rules');
+const fixtureRoot = path.join(root, 'tests/node/fixtures/earlier-installed-rules');
 
 function workspace() {
     const targetRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-rule-refresh-'));
@@ -37,6 +38,7 @@ function workspace() {
     fs.mkdirSync(live, { recursive: true });
     for (const file of [...owned, ...mixed]) fs.copyFileSync(path.join(fixtureRoot, file), path.join(live, file));
     fs.mkdirSync(path.join(bundleRoot, 'runtime'), { recursive: true });
+    execFileSync('git', ['init', '-q', targetRoot]);
     fs.mkdirSync(path.join(targetRoot, '.git/hooks'), { recursive: true });
     fs.writeFileSync(path.join(bundleRoot, 'runtime/init-answers.json'), JSON.stringify({
         AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Codex',
@@ -100,13 +102,12 @@ describe('installed rule refresh through real lifecycle entrypoints', () => {
         for (const [file, bytes] of old) assert.deepEqual(fs.readFileSync(path.join(w.live, file)), bytes, file);
     });
 
-    it('keeps unrecognized structures intact and reports warnings in update and doctor', (t) => {
+    it('stops update on an unrecognized insertion point and still reports it in doctor', (t) => {
         const w = workspace(); t.after(() => fs.rmSync(w.targetRoot, { recursive: true, force: true }));
         const custom = Buffer.from('# Bespoke commands\r\n\r\nDo not replace my application procedures.\r\n');
         fs.writeFileSync(path.join(w.live, '40-commands.md'), custom);
-        const result = update(w);
+        assert.throws(() => update(w), /40-commands\.md.*Manual Validation Evidence Selector.*Project Commands \(Required\)/u);
         assert.deepEqual(fs.readFileSync(path.join(w.live, '40-commands.md')), custom);
-        assert.match(fs.readFileSync(path.join(w.targetRoot, result.updateReportPath), 'utf8'), /40-commands.md.*preserved.*unrecognized/iu);
         const doctor = runDoctor({ targetRoot: w.targetRoot, sourceOfTruth: 'Codex' });
         assert.match(formatDoctorResultCompact(doctor), /40-commands.md.*preserved.*unrecognized/iu);
     });

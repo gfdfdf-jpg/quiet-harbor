@@ -924,7 +924,7 @@ function mergeActionRequiredHistory(
 export function buildQualityGateEvidence(options: {
     repoRoot: string;
     reviewsRoot: string;
-    eventsRoot: string;
+    eventsRoot: string | null;
     workflowConfigTab: ReportWorkflowConfigTab;
     workspaceSnapshotRequest?: WorkspaceSnapshotRequest;
 }): {
@@ -936,10 +936,9 @@ export function buildQualityGateEvidence(options: {
         options.workspaceSnapshotRequest
     );
     const artifacts = readQualityChecklistArtifacts(options.reviewsRoot);
-    const timelineEvidence = readQualityChecklistTimelineEvidence({
-        repoRoot: options.repoRoot,
-        eventsRoot: options.eventsRoot
-    });
+    const timelineEvidence = options.eventsRoot === null
+        ? { summary: { count: 0, latestEventUtc: null }, actionRequiredHistory: [] }
+        : readQualityChecklistTimelineEvidence({ repoRoot: options.repoRoot, eventsRoot: options.eventsRoot });
     const currentContext = buildCurrentEvidenceContext(
         options.reviewsRoot,
         workspaceSnapshotRequest

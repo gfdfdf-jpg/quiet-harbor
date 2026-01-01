@@ -7,7 +7,10 @@ import { runGit } from '../../../src/core/git-helpers';
 import { classifyGitChanges } from '../../../src/core/git-change-classification';
 import { loadPathsConfig } from '../../../src/policy/profile-resolver';
 import { migrateLegacyManagedPathRegexes } from '../../../src/policy/default-path-regexes';
-import { filterBuildOutputScopePaths } from '../../../src/core/build-output-paths';
+import { collectUntrackedBuildOutputExclusions, filterBuildOutputScopePaths } from '../../../src/core/build-output-paths';
+import { captureWorkspacePlannedFiles, clearWorkspacePlannedFiles, publishWorkspacePlannedFiles } from '../../../src/core/workspace-planned-files';
+import { getWorkspaceSnapshot } from '../../../src/gates/compile/compile-gate';
+import { runClassifyChangeCommand } from '../../../src/cli/commands/gate-flows/compile/compile-flow-classify';
 
 const OUTPUTS = ['target', 'bin', 'obj', 'build', 'dist', 'out', '__pycache__', '.venv', 'venv',
     'node_modules', '.gradle', '.pytest_cache', '.mypy_cache', 'coverage', '_build', '.build', '.dart_tool',
@@ -29,7 +32,83 @@ function fixture() {
     return { root, write, clean: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
-test('T-404 ignores only untracked build output while retaining tracked and ordinary untracked files', () => {
+test('planned files inside build folders stay in scope and only other build output is reported as excluded', () => {
+    const f = fixture();
+    try {
+        const scripts = ['bin/release.sh', 'nested/build/generate.py', 'out/handwritten.ts', 'dist/publish.sh'];
+        const generated = ['bin/Debug/app.dll', 'target/bin/hidden.rs', 'bin/node_modules/hidden.js',
+            'build/__pycache__/main.pyc', 'bin/generated.pyc', '.gradle/out/hidden.class'];
+        for (const file of [...scripts, ...generated]) f.write(file);
+        publishWorkspacePlannedFiles(f.root, 'T-928', scripts);
+        assert.deepEqual(classifyGitChanges(f.root).untrackedFiles, [...scripts].sort());
+        assert.deepEqual(filterBuildOutputScopePaths(f.root, [...scripts, ...generated]), scripts);
+        assert.deepEqual(collectUntrackedBuildOutputExclusions(f.root), { count: generated.length, files: [...generated].sort() });
+        assert.deepEqual(classifyGitChanges(f.root, { explicitUntrackedPaths: ['bin/Debug/app.dll'] }).untrackedFiles,
+            [...scripts].sort(), 'ordinary explicit inputs must not create planned protection');
+    } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
+});
+
+for (const layout of ['directory', 'worktree'] as const) {
+    test(`a planned file of a nested project stays in scope with ${layout} Git metadata`, () => {
+        const f = fixture();
+        const gitRoot = layout === 'directory' ? f.root : path.join(f.root, 'linked');
+        const projectRoot = path.join(gitRoot, 'project');
+        try {
+            if (layout === 'worktree') runGit(f.root, ['worktree', 'add', '--detach', gitRoot, 'HEAD']);
+            fs.mkdirSync(path.join(projectRoot, 'bin/Debug'), { recursive: true });
+            fs.writeFileSync(path.join(projectRoot, 'bin/release.sh'), 'echo release\n');
+            fs.writeFileSync(path.join(projectRoot, 'bin/Debug/app.dll'), 'generated\n');
+            publishWorkspacePlannedFiles(projectRoot, 'T-928', ['bin/release.sh']);
+            assert.deepEqual(captureWorkspacePlannedFiles(projectRoot).paths, ['bin/release.sh']);
+            assert.deepEqual(filterBuildOutputScopePaths(projectRoot, ['bin/release.sh', 'bin/Debug/app.dll']),
+                ['bin/release.sh']);
+            assert.deepEqual(collectUntrackedBuildOutputExclusions(projectRoot),
+                { count: 1, files: ['bin/Debug/app.dll'] });
+            assert.deepEqual(captureWorkspacePlannedFiles(gitRoot).paths, [], 'enclosing workspace must not inherit project protection');
+        } finally { clearWorkspacePlannedFiles(projectRoot); f.clean(); }
+    });
+}
+
+test('unsafe planned paths are rejected and the earlier planned files stay in scope', () => {
+    const f = fixture();
+    try {
+        publishWorkspacePlannedFiles(f.root, 'T-928', ['bin/release.sh']);
+        for (const unsafe of ['../outside.sh', '/outside.sh', 'C:/outside.sh', './bin/release.sh', 'bin\\release.sh']) {
+            assert.throws(() => publishWorkspacePlannedFiles(f.root, 'T-928', [unsafe]), /Invalid native planned-source visibility/u);
+            assert.deepEqual(captureWorkspacePlannedFiles(f.root).paths, ['bin/release.sh']);
+        }
+    } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
+});
+
+test('the list of excluded build output is limited and does not count planned files', () => {
+    const f = fixture();
+    try {
+        publishWorkspacePlannedFiles(f.root, 'T-928', ['bin/release.sh']);
+        f.write('bin/release.sh');
+        const outputFiles = Array.from({ length: 25 }, (_, index) => `bin/Debug/result-${String(index).padStart(2, '0')}.dll`);
+        for (const file of outputFiles) f.write(file);
+        assert.deepEqual(collectUntrackedBuildOutputExclusions(f.root), { count: 25, files: outputFiles.slice(0, 20) });
+    } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
+});
+
+test('preflight and task audit see the same planned file and exclude build output', () => {
+    const f = fixture();
+    try {
+        fs.mkdirSync(path.join(f.root, 'garda-agent-orchestrator'));
+        f.write('.git/info/exclude', 'garda-agent-orchestrator/runtime/\n');
+        publishWorkspacePlannedFiles(f.root, 'T-928', ['bin/release.sh']);
+        f.write('bin/release.sh'); f.write('bin/Debug/app.dll');
+        const preflight = JSON.parse(runClassifyChangeCommand({ repoRoot: f.root, includeUntracked: true,
+            taskIntent: 'Write a release script', emitMetrics: false }).outputText);
+        assert.deepEqual(preflight.changed_files, ['bin/release.sh']);
+        assert.equal(preflight.build_output_excluded_untracked_count, 1);
+        assert.deepEqual(preflight.build_output_excluded_untracked_files, ['bin/Debug/app.dll']);
+        const compiledScope = getWorkspaceSnapshot(f.root, preflight.detection_source, true, []);
+        assert.deepEqual(compiledScope.changed_files, preflight.changed_files);
+    } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
+});
+
+test('only untracked build output is ignored; tracked and ordinary untracked files stay in scope', () => {
     const f = fixture();
     try {
         for (const directory of OUTPUTS) f.write(`nested/${directory}/результат.dat`);
@@ -44,7 +123,22 @@ test('T-404 ignores only untracked build output while retaining tracked and ordi
     } finally { f.clean(); }
 });
 
-test('T-404 configured untracked build patterns replace defaults and preserve explicit empty configuration', () => {
+test('build-output scope filtering selects tracked and staged-deleted output from 5000 candidates', () => {
+    const f = fixture();
+    try {
+        f.write('target/deleted.ts', 'old\n');
+        runGit(f.root, ['add', '.']);
+        runGit(f.root, ['commit', '-m', 'deleted fixture']);
+        runGit(f.root, ['rm', '--quiet', 'target/deleted.ts']);
+        const untracked = Array.from({ length: 5000 }, (_, index) => `target/generated/output-${String(index).padStart(4, '0')}.js`);
+        // Far beyond one Windows command line: the whole index is listed and filtered instead.
+        assert.ok(untracked.map(file => `:(literal)${file}`).join(' ').length > 4 * 32767);
+        assert.deepEqual(filterBuildOutputScopePaths(f.root, ['src/app.ts', ...untracked, 'target/tracked.ts', 'target/deleted.ts']),
+            ['src/app.ts', 'target/tracked.ts', 'target/deleted.ts']);
+    } finally { f.clean(); }
+});
+
+test('configured build output patterns replace the defaults, and an empty list turns the filter off', () => {
     const f = fixture();
     try {
         const config = 'garda-agent-orchestrator/live/config/paths.json';
@@ -60,7 +154,7 @@ test('T-404 configured untracked build patterns replace defaults and preserve ex
     } finally { f.clean(); }
 });
 
-test('T-419 keeps ignored explicit Garda executable runtime in scope while filtering ordinary build output', () => {
+test('the compiled Garda runtime stays in scope in the Garda source checkout while other build output is filtered', () => {
     const f = fixture();
     try {
         f.write('package.json', JSON.stringify({ name: 'garda-agent-orchestrator' }));
@@ -88,7 +182,7 @@ for (const [label, packageContents] of [
     ['missing', undefined], ['unrelated', '{"name":"ordinary-project"}'],
     ['lookalike', '{"name":"garda-agent-orchestrator-fork"}'], ['malformed', '{"name":']
 ] as const) {
-    test(`T-419 retains build filtering for ${label} Garda package identity`, () => {
+    test(`compiled runtime files are filtered as build output with a ${label} Garda package identity`, () => {
         const f = fixture();
         try {
             if (packageContents !== undefined) {
@@ -104,7 +198,7 @@ for (const [label, packageContents] of [
     });
 }
 
-test('T-404 legacy paths migration adds missing build defaults without rewriting project customization', () => {
+test('migrating an older paths config adds missing build output defaults and keeps project patterns', () => {
     const defaults = { untracked_build_output_regexes: ['(^|/)target/', '\\.py[co]$'] };
     const legacy: Record<string, unknown> = { runtime_roots: ['custom/'] };
     assert.ok(migrateLegacyManagedPathRegexes(legacy, defaults).includes('untracked_build_output_regexes'));
@@ -121,7 +215,7 @@ for (const [label, patterns, expected] of [
     ['custom', ['(^|/)generated/'], ['src/explicit.ts', 'target/generated.ts', 'target/tracked.ts']],
     ['empty', [], ['generated/output.ts', 'src/explicit.ts', 'target/generated.ts', 'target/tracked.ts']]
 ] as const) {
-    test(`T-404 normalizes explicit path aliases before ${label} build policy`, () => {
+    test(`explicit paths are normalized before the ${label} build output patterns apply`, () => {
         const f = fixture();
         try {
             if (patterns !== undefined) {

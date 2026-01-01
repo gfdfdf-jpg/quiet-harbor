@@ -14,6 +14,7 @@ interface ReviewerFocusedCommandHints {
     commands: {
         command: string;
         target: string;
+        targets?: string[];
         source_event_sequence: number;
         source_artifact_sha256: string;
     }[];
@@ -86,7 +87,7 @@ export function buildFocusedIntermediateValidationEvidence(options: {
             evidence_role: 'current_verification',
             replaces_mandatory_gates: false,
             implies_review_outcome: false,
-            instruction: 'Focused validation evidence supplements the current review context. It does not replace compile, full-suite validation, or required review gates and does not imply a review outcome.'
+            instruction: 'Focused validation evidence supplements the current review context. It does not replace compile, task-test validation, or required review gates and does not imply a review outcome.'
         },
         scope_binding: {
             current_task_mode_sequence: selection.latest_task_mode_sequence,
@@ -126,6 +127,7 @@ function buildReviewerFocusedCommandHints(
             commands.push({
                 command: entry.command,
                 target: inspection.target,
+                ...(inspection.targets ? { targets: inspection.targets } : {}),
                 source_event_sequence: entry.event_task_sequence,
                 source_artifact_sha256: entry.artifact_sha256
             });
@@ -180,11 +182,11 @@ export function buildFocusedIntermediateValidationEvidenceMarkdown(
         for (const hint of hints.commands) {
             lines.push(
                 `- Validator-compatible command: ${hint.command}`,
-                `  - Exact target: ${hint.target}; source event: ${hint.source_event_sequence}; source artifact sha256: ${hint.source_artifact_sha256}`
+                `  - Exact target: ${(hint.targets ?? [hint.target]).join(', ')}; source event: ${hint.source_event_sequence}; source artifact sha256: ${hint.source_artifact_sha256}`
             );
         }
         if (hints.commands.length === 0) {
-            lines.push('- No exact validator-compatible command can be supplied from current authenticated focused evidence. Use the project-configured invocation or record concrete unavailable/prohibited diagnostics without creating a substitute runner.');
+            lines.push('- No exact validator-compatible command can be supplied from current authenticated focused evidence. Consult the project configuration for the exact command to cite when reporting unavailable or prohibited execution. Do not run tests or create a substitute runner.');
         }
     }
     return lines;

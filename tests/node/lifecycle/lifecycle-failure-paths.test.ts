@@ -4,6 +4,7 @@
  * Tests assert filesystem state (not only error messages) to guarantee rollback
  * and recovery semantics are correct under failure conditions.
  */
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -80,6 +81,7 @@ function setupUpdateWorkspace(repoRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     const answers = {
@@ -112,6 +114,7 @@ function setupDeployedWorkspace(repoRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     const answers = {
@@ -158,10 +161,6 @@ function snapshotKeyFiles(projectRoot: string, fileList: string[]): Record<strin
     return snapshot;
 }
 
-// =========================================================================
-// 1. UPDATE FAILURE PATHS
-// =========================================================================
-
 describe('Update failure-path tests', () => {
     const repoRoot = findRepoRoot();
 
@@ -189,7 +188,6 @@ describe('Update failure-path tests', () => {
                 /rollback completed successfully.*VERIFY_GATE_FAIL/
             );
 
-            // Filesystem state must match pre-update snapshot
             const after = snapshotKeyFiles(projectRoot, keyFiles);
             assert.deepEqual(after, before, 'All key files must be restored after verify failure rollback');
             // Sentinel must not be left
@@ -393,12 +391,10 @@ describe('Update failure-path tests', () => {
                 /rollback completed successfully.*MAT_PARTIAL_FAIL/
             );
 
-            // CLAUDE.md must be restored
             assert.equal(
                 fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'),
                 'pre-mat-fail'
             );
-            // VERSION must be restored
             assert.equal(
                 fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8'),
                 versionFileBefore
@@ -435,10 +431,6 @@ describe('Update failure-path tests', () => {
     });
 });
 
-// =========================================================================
-// 2. CHECK-UPDATE / PARTIAL SYNC FAILURE PATHS
-// =========================================================================
-
 describe('Check-update partial sync failure paths', () => {
     const repoRoot = findRepoRoot();
 
@@ -465,7 +457,6 @@ describe('Check-update partial sync failure paths', () => {
                 /sync rollback completed.*LIFECYCLE_FAIL/
             );
 
-            // VERSION must be restored to original value
             assert.equal(
                 fs.readFileSync(path.join(bundle, 'VERSION'), 'utf8'),
                 versionBefore,
@@ -499,7 +490,6 @@ describe('Check-update partial sync failure paths', () => {
                     apply: true,
                     trustOverride: true,
                     updateRunner: () => {
-                        // During lifecycle, VERSION should still be old
                         versionReadDuringLifecycle = fs.readFileSync(
                             path.join(bundle, 'VERSION'), 'utf8'
                         ).trim();
@@ -522,17 +512,12 @@ describe('Check-update partial sync failure paths', () => {
     });
 });
 
-// =========================================================================
-// 3. ROLLBACK FAILURE PATHS
-// =========================================================================
-
 describe('Rollback safety snapshot and failure paths', () => {
     const repoRoot = findRepoRoot();
 
     it('safety snapshot is activated and restores state when snapshot-mode restore fails', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Do initial install
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -541,7 +526,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 skipManifestValidation: true
             });
 
-            // Do a proper update to create a rollback snapshot
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'NEWER_SNAP_TEST', '9.9.9');
@@ -618,7 +602,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 skipManifestValidation: true
             });
 
-            // Update to newer version
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'NEWER_DOUBLE', '9.9.9');
@@ -694,7 +677,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 skipManifestValidation: true
             });
 
-            // Update workspace to 9.9.9
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'MAT_FAIL_TEST', '9.9.9');
@@ -737,7 +719,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 /safety rollback completed successfully.*MATERIALIZATION_ROLLBACK_FAIL/
             );
 
-            // Safety rollback should restore 9.9.9
             assert.equal(
                 fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(),
                 preRollbackVersion,
@@ -747,7 +728,6 @@ describe('Rollback safety snapshot and failure paths', () => {
             const safetyName = fs.readdirSync(safetyRoot).filter((name) => name.startsWith('rollback-')).sort().at(-1)!;
             const safetySnapshot = path.join(safetyRoot, safetyName);
             verifyRestoredRollbackSnapshot(projectRoot, safetySnapshot, readRollbackRecords(safetySnapshot));
-            // Sentinel must be cleaned
             assert.ok(
                 !fs.existsSync(getUpdateSentinelPath(bundleRoot)),
                 'Update sentinel must be cleaned after safety rollback'
@@ -768,7 +748,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 skipManifestValidation: true
             });
 
-            // Create a proper update snapshot
             const newerSource = path.join(projectRoot, 'newer-source');
             copyDirRecursive(bundleRoot, newerSource);
             injectBundleUpdate(newerSource, 'DRY_SNAP_TEST', '9.9.9');
@@ -792,7 +771,6 @@ describe('Rollback safety snapshot and failure paths', () => {
             const versionBefore = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim();
             assert.equal(versionBefore, '9.9.9');
 
-            // Count snapshots before dry-run
             const rollbacksRoot = path.join(bundleRoot, 'runtime', 'update-rollbacks');
             const snapshotsBefore = fs.existsSync(rollbacksRoot)
                 ? fs.readdirSync(rollbacksRoot).filter((d) => d.startsWith('rollback-'))
@@ -812,7 +790,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 : [];
             assert.equal(snapshotsAfter.length, snapshotsBefore.length,
                 'Dry-run should not create new safety snapshots');
-            // VERSION unchanged
             assert.equal(
                 fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim(),
                 versionBefore
@@ -825,7 +802,6 @@ describe('Rollback safety snapshot and failure paths', () => {
     it('multiple snapshot selection: rollback uses latest snapshot by default', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // First materialization
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -834,7 +810,6 @@ describe('Rollback safety snapshot and failure paths', () => {
                 skipManifestValidation: true
             });
 
-            // Update to v8.0.0
             const source1 = path.join(projectRoot, 'source1');
             copyDirRecursive(bundleRoot, source1);
             injectBundleUpdate(source1, 'V8_MARKER', '8.0.0');
@@ -973,10 +948,6 @@ describe('Rollback safety snapshot and failure paths', () => {
     });
 });
 
-// =========================================================================
-// 4. UNINSTALL FAILURE / RECOVERY PATHS
-// =========================================================================
-
 describe('Uninstall failure and recovery paths', () => {
     const repoRoot = findRepoRoot();
 
@@ -1049,7 +1020,6 @@ describe('Uninstall failure and recovery paths', () => {
                 });
             }, /restored to pre-uninstall state/);
 
-            // All settings must be restored
             assert.equal(
                 fs.readFileSync(path.join(projectRoot, '.gitignore'), 'utf8'),
                 gitignoreBefore,
@@ -1223,7 +1193,6 @@ describe('Uninstall failure and recovery paths', () => {
                 });
             }, /restored to pre-uninstall state/);
 
-            // Hook must be restored
             assert.ok(fs.existsSync(hookPath), 'Hook file must be restored');
             assert.equal(
                 fs.readFileSync(hookPath, 'utf8'),

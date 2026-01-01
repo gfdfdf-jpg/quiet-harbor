@@ -18,6 +18,7 @@ import {
     handleValidate
 } from './workflow-command-readonly';
 import { handleSet } from './workflow-command-set';
+import { describeUnknownCommand } from '../cli-parsing';
 
 export function handleWorkflow(
     commandArgv: string[],
@@ -45,6 +46,6 @@ export function handleWorkflow(
         case 'explain':
             return handleExplain(options as ParsedOptionsRecord);
         default:
-            throw new Error(`Unknown workflow action: ${subcommand}. Allowed values: show, set, validate, explain.`);
+            throw new Error(describeUnknownCommand(subcommand, ['show', 'set', 'validate', 'explain'], 'garda workflow', 'Unknown workflow action'));
     }
 }

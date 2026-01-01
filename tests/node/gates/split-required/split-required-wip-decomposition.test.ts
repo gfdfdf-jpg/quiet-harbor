@@ -175,11 +175,21 @@ describe('retained WIP decomposition and selected restore', () => {
         assert.equal(decompose(fx).status, 'BLOCKED');
     });
 
-    it('rejects a changed HEAD instead of treating it as the original capture', (context) => {
+    it('reports a changed HEAD as a stale capture instead of reusing it', (context) => {
         const fx = partialFixture();
         context.after(() => cleanup(fx.repoRoot));
+        const base = git(fx.repoRoot, ['rev-parse', 'HEAD']).trim();
         git(fx.repoRoot, ['commit', '--allow-empty', '-m', 'head changed']);
-        assert.equal(decompose(fx).status, 'BLOCKED');
+        const before = fs.readFileSync(fx.manifestPath);
+        const result = decompose(fx);
+        assert.equal(result.status, 'STALE', result.violations.join('\n'));
+        assert.ok(result.status === 'STALE');
+        assert.equal(result.manifest_path, fx.manifestPath);
+        assert.equal(result.base_commit, base);
+        assert.equal(result.head_commit, git(fx.repoRoot, ['rev-parse', 'HEAD']).trim());
+        // Inspection alone neither retires nor restores the stale capture.
+        assert.deepEqual(fs.readFileSync(fx.manifestPath), before);
+        assert.equal(fs.readFileSync(path.join(fx.repoRoot, 'src/b.ts'), 'utf8'), 'export const b = 1;\n');
     });
 
     it('rejects an obstruction in a suspended private artifact path', (context) => {

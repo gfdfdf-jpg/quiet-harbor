@@ -29,19 +29,18 @@ function assertPhaseResumeContract(content: string): void {
 describe('runInstall — provider bridges and start-task router', () => {
     const repoRoot = findRepoRoot();
 
-    it('keeps the resume contract in the Windsurf and Junie generated profiles', () => {
-        for (const [label, bridge] of [['Windsurf', '.windsurf/agents/orchestrator.md'], ['Junie', '.junie/agents/orchestrator.md']]) {
-            assertPhaseResumeContract(buildProviderOrchestratorAgentContent(label, 'AGENTS.md', bridge));
-        }
+    it('keeps the resume contract in the Windsurf profile', () => {
+        assertPhaseResumeContract(buildProviderOrchestratorAgentContent('Windsurf', 'AGENTS.md', '.windsurf/agents/orchestrator.md'));
     });
 
-    it('creates provider bridges when GitHubCopilot is active', () => {
+    it('keeps Copilot instructions and reviewer profiles while omitting both retired orchestrator profiles', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
             const answersPath = writeInitAnswers(bundleRoot, {
                 AssistantLanguage: 'English',
                 AssistantBrevity: 'concise',
                 SourceOfTruth: 'GitHubCopilot',
+                ActiveAgentFiles: 'CLAUDE.md, .junie/guidelines.md, .github/copilot-instructions.md',
                 EnforceNoAutoCommit: 'false',
                 ClaudeOrchestratorFullAccess: 'false',
                 TokenEconomyEnabled: 'true',
@@ -58,22 +57,17 @@ describe('runInstall — provider bridges and start-task router', () => {
                 initAnswersPath: answersPath
             });
 
-            assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'orchestrator.md')));
+            assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8').trimEnd(), '@AGENTS.md');
+            assert.ok(fs.existsSync(path.join(projectRoot, 'AGENTS.md')));
+            assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'copilot-instructions.md')));
+            assert.ok(fs.existsSync(path.join(projectRoot, '.junie', 'guidelines.md')));
+            assert.equal(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'orchestrator.md')), false);
+            assert.equal(fs.existsSync(path.join(projectRoot, '.junie', 'agents', 'orchestrator.md')), false);
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'code-review.md')));
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'reviewer.md')));
-            const orchestratorBridge = fs.readFileSync(path.join(projectRoot, '.github', 'agents', 'orchestrator.md'), 'utf8');
-            assertPhaseResumeContract(orchestratorBridge);
             const apiBridge = fs.readFileSync(path.join(projectRoot, '.github', 'agents', 'api-review.md'), 'utf8');
             const infraBridge = fs.readFileSync(path.join(projectRoot, '.github', 'agents', 'infra-review.md'), 'utf8');
-            assert.ok(orchestratorBridge.includes('dependent downstream reviewer'));
-            assert.ok(orchestratorBridge.includes('upstream accepted findings receipt reports findings-satisfied'));
-            assert.ok(orchestratorBridge.includes('Parallel reviewer fan-out is allowed only between independent review types'));
-            assert.ok(orchestratorBridge.includes('ReviewLaunchableBatch'));
-            assert.ok(orchestratorBridge.includes('BlockedReviewLanes'));
-            assert.ok(orchestratorBridge.includes('live/config/review-catalog.json'));
-            assert.ok(orchestratorBridge.includes('absence remains legacy-compatible'));
-            assert.ok(orchestratorBridge.includes('immutable current-task catalog/policy snapshot'));
-            assert.ok(orchestratorBridge.includes('do not load the full catalog into agent context'));
+            assert.doesNotMatch(apiBridge, /\.github\/agents\/orchestrator\.md/u);
             assert.ok(apiBridge.includes('api-contract-review'));
             assert.ok(apiBridge.includes('current generated launch input and immutable task snapshot'));
             assert.ok(apiBridge.includes('do not load the full review catalog into reviewer context'));
@@ -226,7 +220,7 @@ describe('runInstall — provider bridges and start-task router', () => {
             const answersPath = writeInitAnswers(bundleRoot, {
                 AssistantLanguage: 'English',
                 AssistantBrevity: 'concise',
-                SourceOfTruth: 'GitHubCopilot',
+                SourceOfTruth: 'Windsurf',
                 EnforceNoAutoCommit: 'false',
                 ClaudeOrchestratorFullAccess: 'false',
                 TokenEconomyEnabled: 'true',
@@ -239,11 +233,11 @@ describe('runInstall — provider bridges and start-task router', () => {
                 runInit: false,
                 assistantLanguage: 'English',
                 assistantBrevity: 'concise',
-                sourceOfTruth: 'GitHubCopilot',
+                sourceOfTruth: 'Windsurf',
                 initAnswersPath: answersPath
             });
 
-            const bridgePath = path.join(projectRoot, '.github', 'agents', 'orchestrator.md');
+            const bridgePath = path.join(projectRoot, '.windsurf', 'agents', 'orchestrator.md');
             const workflowPath = path.join(projectRoot, '.agents', 'workflows', 'start-task.md');
             const staleBridge = fs.readFileSync(bridgePath, 'utf8')
                 .replace(
@@ -290,7 +284,7 @@ describe('runInstall — provider bridges and start-task router', () => {
                 runInit: false,
                 assistantLanguage: 'English',
                 assistantBrevity: 'concise',
-                sourceOfTruth: 'GitHubCopilot',
+                sourceOfTruth: 'Windsurf',
                 initAnswersPath: answersPath
             });
 

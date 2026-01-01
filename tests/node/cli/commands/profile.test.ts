@@ -881,11 +881,21 @@ test('ProfileEntry critical finding action type is fixed to fix_now', () => {
     assert.equal(disallowedCriticalAction, 'ignore');
 });
 
+test('profile policy can toggle fixing a blocked review together without changing severity actions', () => {
+    const bundleRoot = createTempBundleWithProfiles();
+    const args = ['policy', 'preview', 'balanced', '--bundle-root', bundleRoot, '--json'];
+    const original = captureJsonProfileCommand(args).policy as Record<string, unknown>;
+    for (const enabled of [false, true]) {
+        const updated = captureJsonProfileCommand([...args, '--fix-all-on-blocking', String(enabled)]);
+        assert.deepEqual(updated.policy, { ...original, fix_all_on_blocking: enabled });
+    }
+});
+
 test('profile policy preview and apply share normalized hashes and write bounded future-task audit evidence', () => {
     const bundleRoot = createTempBundleWithProfiles();
     const preview = captureJsonProfileCommand([
         'policy', 'preview', 'balanced',
-        '--preset', 'soft',
+        '--preset', 'soft', '--fix-all-on-blocking', 'false',
         '--bundle-root', bundleRoot,
         '--json'
     ]);
@@ -905,7 +915,7 @@ test('profile policy preview and apply share normalized hashes and write bounded
 
     const applied = captureJsonProfileCommand([
         'policy', 'apply', 'balanced',
-        '--preset', 'soft',
+        '--preset', 'soft', '--fix-all-on-blocking', 'false',
         '--expected-policy-sha256', String(preview.policy_sha256),
         '--expected-plan-sha256', String(preview.plan_sha256),
         '--expected-config-sha256', String(preview.before_config_sha256),
@@ -917,6 +927,7 @@ test('profile policy preview and apply share normalized hashes and write bounded
     assert.equal(applied.status, 'APPLIED');
     assert.equal(applied.policy_sha256, preview.policy_sha256);
     assert.equal((applied.policy as { policy_id: string }).policy_id, 'soft');
+    assert.equal((applied.policy as { fix_all_on_blocking: boolean }).fix_all_on_blocking, false);
     assert.equal((applied.task_effect as { active_task_snapshots_changed: boolean }).active_task_snapshots_changed, false);
     const data = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live', 'config', 'profiles.json'), 'utf8'));
     assert.equal(data.built_in_profiles.balanced.review_finding_policy.policy_id, 'soft');
@@ -1827,7 +1838,7 @@ test('UI profile writer rebuilds its plan under the shared lock before persistin
         const payload = await response.json();
         assert.equal(payload.status, 'state_conflict');
         assert.equal(payload.code, 'state_conflict');
-        assert.match(String(payload.error), /already exists/iu);
+        assert.equal(payload.error, 'Profile state changed. Refresh the preview before executing.');
         assert.equal(
             JSON.parse(fs.readFileSync(targetProfilesPath, 'utf8')).user_profiles['ui-race'].description,
             'competing-writer'
@@ -1913,7 +1924,7 @@ test('UI profile writer reports executed when only post-commit lock release fail
         assert.equal(response.status, 200);
         const payload = await response.json();
         assert.equal(payload.status, 'executed');
-        assert.match(String(payload.warning), /release failure/iu);
+        assert.equal(payload.warning, 'Profile applied. Check the local audit log for a lock release warning.');
         assert.ok(JSON.parse(fs.readFileSync(profilesPath, 'utf8')).user_profiles['committed-ui-profile']);
     } finally {
         fsModule.ftruncateSync = originalFtruncateSync;
@@ -2526,6 +2537,33 @@ test('profile policy reports and materializes legacy migration without changing 
     assert.equal((applied.migration as { required: boolean }).required, false);
     const updated = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
     assert.equal(updated.user_profiles.legacy.review_finding_policy.policy_id, 'strict');
+});
+
+test('profile policy apply soft reports current diagnostics for a legacy balanced profile', () => {
+    const bundleRoot = createTempBundleWithProfiles();
+    const profilesPath = path.join(bundleRoot, 'live', 'config', 'profiles.json');
+    const data = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
+    delete data.built_in_profiles.balanced.review_finding_policy;
+    fs.writeFileSync(profilesPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+
+    const preview = captureJsonProfileCommand([
+        'policy', 'preview', 'balanced', '--preset', 'soft', '--bundle-root', bundleRoot, '--json'
+    ]);
+    assert.match((preview.diagnostics as string[]).join(' '), /balanced.*missing review_finding_policy.*strict/iu);
+
+    const { lines } = captureConsole(() => handleProfile([
+        'policy', 'apply', 'balanced', '--preset', 'soft',
+        '--expected-policy-sha256', String(preview.policy_sha256),
+        '--expected-plan-sha256', String(preview.plan_sha256),
+        '--expected-config-sha256', String(preview.before_config_sha256),
+        '--bundle-root', bundleRoot,
+        ...freshOperatorConfirmationArgs()
+    ], PACKAGE_JSON));
+    const output = lines.join('\n');
+    assert.match(output, /^PolicyId: soft$/mu);
+    assert.match(output, /^MigrationRequired: false$/mu);
+    assert.match(output, /^Diagnostics: Profile 'balanced' review_finding_policy resolved: policy_id=soft\b/mu);
+    assert.doesNotMatch(output, /missing review_finding_policy|fail-closed to strict/u);
 });
 
 test('profile policy copy reports legacy source migration diagnostics', () => {

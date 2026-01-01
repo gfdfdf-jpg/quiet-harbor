@@ -1,6 +1,5 @@
 import * as fs from 'node:fs';
 import {
-    ALL_AGENT_ENTRYPOINT_FILES,
     BOOLEAN_FALSE_VALUES,
     BOOLEAN_TRUE_VALUES,
     BREVITY_VALUES,
@@ -8,7 +7,7 @@ import {
     SOURCE_OF_TRUTH_VALUES
 } from '../../core/constants';
 import {
-    getCanonicalEntrypointFile,
+    getActiveAgentEntrypointFiles,
     normalizeAgentEntrypointToken as normalizeCommonAgentEntrypointToken
 } from '../../materialization/common';
 import { normalizeProviderId } from '../../core/provider-registry';
@@ -16,7 +15,8 @@ import { validateParsedCliPathInputs } from '../../core/cli-path-input-policy';
 import { getAgentInitPromptPath, resolvePathInsideRoot } from './cli-bundle-helpers';
 
 type ParsedOptionValue = string | boolean | string[] | undefined;
-type OptionDefinitions = Record<string, { key: string; type: string }>;
+/** `values` lists the accepted values that command help prints; parsing still validates through the command. */
+export type OptionDefinitions = Readonly<Record<string, { key: string; type: string; values?: readonly string[] }>>;
 
 export interface GlobalFlags {
     noColor: boolean;
@@ -46,6 +46,11 @@ export function extractGlobalFlags(argv: string[]): GlobalFlags {
 }
 
 function editDistance(left: string, right: string): number {
+    if (left.length === right.length) {
+        const first = [...left].findIndex((character, index) => character !== right[index]);
+        if (first >= 0 && left[first] === right[first + 1] && left[first + 1] === right[first]
+            && left.slice(first + 2) === right.slice(first + 2)) return 1;
+    }
     const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
     for (let row = 1; row <= left.length; row += 1) {
         let diagonal = previous[0];
@@ -64,14 +69,22 @@ function editDistance(left: string, right: string): number {
 }
 
 /** Closest known option for typos such as `--action`, `-action` or a bare `action`. */
-function findClosestOption(argument: string, definitions: OptionDefinitions): string | null {
-    const typed = `--${argument.replace(/^-+/, '').split('=', 1)[0].toLowerCase()}`;
+function findClosestName(typed: string, names: Iterable<string>): string | null {
     let best: { name: string; distance: number } | null = null;
-    for (const name of Object.keys(definitions)) {
+    for (const name of names) {
         const distance = editDistance(typed, name.toLowerCase());
         if (distance <= 2 && (!best || distance < best.distance)) best = { name, distance };
     }
     return best ? best.name : null;
+}
+
+function findClosestOption(argument: string, definitions: OptionDefinitions): string | null {
+    return findClosestName(`--${argument.replace(/^-+/, '').split('=', 1)[0].toLowerCase()}`, Object.keys(definitions));
+}
+
+export function describeUnknownCommand(argument: string, names: Iterable<string>, command = 'garda', label = 'Unsupported command'): string {
+    const closest = findClosestName(argument.toLowerCase(), names);
+    return `${label}: ${argument}.${closest ? ` Did you mean ${closest}?` : ''} Run ${command} --help.`;
 }
 
 export function describeUnknownOption(argument: string, definitions: OptionDefinitions): string {
@@ -79,6 +92,9 @@ export function describeUnknownOption(argument: string, definitions: OptionDefin
     const suggestion = closest ? ` Did you mean ${closest}?` : '';
     return `Unknown option: ${argument}.${suggestion} Run the command with --help to see all options.`;
 }
+
+/** A correctable input error raised before executing a command. */
+export class CommandInputError extends Error {}
 
 export function parseOptions(
     argv: string[],
@@ -99,10 +115,10 @@ export function parseOptions(
         if (!argument.startsWith('-')) {
             if (!allowPositionals) {
                 const closest = findClosestOption(argument, definitions);
-                throw new Error(`Unexpected positional argument: ${argument}${closest ? `. Did you mean ${closest}?` : ''}`);
+                throw new CommandInputError(`Unexpected positional argument: ${argument}.${closest ? ` Did you mean ${closest}?` : ''} Run the command with --help to see all options.`);
             }
             positionals.push(argument);
-            if (positionals.length > maxPositionals) throw new Error('Too many positional arguments were provided.');
+            if (positionals.length > maxPositionals) throw new CommandInputError('Too many positional arguments were provided.');
             continue;
         }
 
@@ -110,7 +126,7 @@ export function parseOptions(
         const optionName = equalsIndex >= 0 ? argument.slice(0, equalsIndex) : argument;
         const inlineValue = equalsIndex >= 0 ? argument.slice(equalsIndex + 1) : undefined;
         const definition = definitions[optionName];
-        if (!definition) throw new Error(describeUnknownOption(argument, definitions));
+        if (!Object.hasOwn(definitions, optionName)) throw new CommandInputError(describeUnknownOption(argument, definitions));
 
         if (definition.type === 'boolean') {
             if (inlineValue !== undefined) {
@@ -126,19 +142,21 @@ export function parseOptions(
 
         let resolvedValue = inlineValue;
         if (resolvedValue === undefined) {
-            if (index + 1 >= argv.length) throw new Error(`${optionName} requires a value.`);
+            if (index + 1 >= argv.length) throw new CommandInputError(`${optionName} requires a value.`);
             resolvedValue = argv[index + 1];
             const nextOptionName = resolvedValue.split('=', 1)[0];
             if (Object.hasOwn(definitions, nextOptionName)
                 || ['-h', '--help', '-v', '--version'].includes(nextOptionName)) {
-                throw new Error(`${optionName} requires a value before ${nextOptionName}. To pass an option name literally, use ${optionName}=<value>.`);
+                throw new CommandInputError(`${optionName} requires a value before ${nextOptionName}. To pass an option name literally, use ${optionName}=<value>.`);
             }
             index += 1;
         }
         if (definition.type === 'string[]') {
             const existingValue = options[definition.key];
             const values = Array.isArray(existingValue) ? existingValue : [];
-            values.push(resolvedValue);
+            // Only the plural flag accepts a list. A single Git path may contain a comma.
+            if (optionName === '--changed-files') values.push(...resolvedValue.split(/[\r\n,;]+/u).map(item => item.trim()).filter(Boolean));
+            else values.push(resolvedValue);
             options[definition.key] = values;
         } else {
             options[definition.key] = resolvedValue;
@@ -238,14 +256,6 @@ export function tryNormalizeAssistantBrevity(value: unknown, fallback = 'concise
     }
 }
 
-export function convertSourceOfTruthToEntrypoint(sourceOfTruth: string): string | null {
-    try {
-        return getCanonicalEntrypointFile(sourceOfTruth);
-    } catch (_error) {
-        return null;
-    }
-}
-
 export function normalizeAgentEntrypointToken(value: unknown): string | null {
     try {
         return normalizeCommonAgentEntrypointToken(String(value || ''));
@@ -255,13 +265,10 @@ export function normalizeAgentEntrypointToken(value: unknown): string | null {
 }
 
 export function normalizeActiveAgentFiles(value: unknown, sourceOfTruth: string): string | null {
-    const canonicalEntrypoint = convertSourceOfTruthToEntrypoint(sourceOfTruth);
     const tokens = parseOptionalText(value)
         ? String(value).split(/[;,]+/).map(normalizeAgentEntrypointToken).filter((token): token is string => token !== null)
         : [];
-    const unique = new Set(tokens);
-    if (canonicalEntrypoint) unique.add(canonicalEntrypoint);
-    const ordered = ALL_AGENT_ENTRYPOINT_FILES.filter((entry) => unique.has(entry));
+    const ordered = getActiveAgentEntrypointFiles(tokens.join(', '), normalizeProviderId(sourceOfTruth));
     return ordered.length > 0 ? ordered.join(', ') : null;
 }
 
@@ -289,7 +296,11 @@ export function readInitAnswersArtifact(targetRoot: string, initAnswersPath: str
     }
     const assistantLanguage = parseRequiredText(getInitAnswerValue(answers, 'AssistantLanguage'), 'AssistantLanguage');
     const assistantBrevity = normalizeAssistantBrevity(getInitAnswerValue(answers, 'AssistantBrevity'));
-    const sotValue = normalizeSourceOfTruth(getInitAnswerValue(answers, 'SourceOfTruth'));
+    const hasLegacySelection = Object.keys(answers).some(key =>
+        ['sourceoftruth', 'activeagentfiles'].includes(normalizeLogicalKey(key)));
+    const sotValue = hasLegacySelection
+        ? normalizeSourceOfTruth(getInitAnswerValue(answers, 'SourceOfTruth'))
+        : DEFAULT_SOURCE_OF_TRUTH;
     const enforceNoAutoCommit = parseBooleanText(getInitAnswerValue(answers, 'EnforceNoAutoCommit') ?? false, 'EnforceNoAutoCommit');
     const claudeOrchestratorFullAccess = parseBooleanText(getInitAnswerValue(answers, 'ClaudeOrchestratorFullAccess'), 'ClaudeOrchestratorFullAccess');
     const tokenEconomyEnabled = parseBooleanText(getInitAnswerValue(answers, 'TokenEconomyEnabled') ?? false, 'TokenEconomyEnabled');

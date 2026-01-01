@@ -8,10 +8,10 @@ import { WALK_SCENARIOS } from '../../synthetic/engine/walk-scenarios';
 import type { SweepDisturbance } from '../../synthetic/engine/walk-sweep';
 
 // After REVIEW_GATE_PASSED an authenticated context copy is restored without a new review-phase write.
-// Other lost review evidence still takes the existing restart route.
+// Other lost evidence repeats only the review it belongs to.
 const REVIEWS = 'garda-agent-orchestrator/runtime/reviews/';
 
-test('lost review evidence after the review gate passed restarts the coherent cycle instead of a refused review write', { timeout: 1_800_000, concurrency: false }, async () => {
+test('lost review evidence after the review gate passed repeats that review instead of a refused review write', { timeout: 1_800_000, concurrency: false }, async () => {
     const template = await createWalkTemplate(path.resolve('.'));
     try {
         const clean = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass')!;
@@ -32,7 +32,8 @@ test('lost review evidence after the review gate passed restarts the coherent cy
                     && /Restore the authenticated code review context/u.test(step.reason)), file);
                 assert.equal(result.reviews.length, 2, file + ': the two recorded reviews are kept');
             } else {
-                assert.ok(result.steps.some(step => step.index > passed && step.gate === 'restart-coherent-cycle' && step.exitCode === 0), file);
+                assert.ok(result.steps.some(step => step.index > passed && step.gate === 'restart-review-cycle' && step.exitCode === 0), file);
+                assert.equal(result.reviews.length, 3, file + ': only the review with the lost evidence repeats');
             }
             assert.equal(result.outcome, 'done', file + ': ' + result.detail);
         }

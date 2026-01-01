@@ -1,4 +1,5 @@
-import { countNextStepWork } from '../../core/next-step-measurement';
+import { taskManualValidationDirectory } from '../../core/orchestrator-paths';
+import { readInvocationPathObservation, readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -16,13 +17,6 @@ import {
     jsonReviewFindingsArtifactHasActiveFindings,
     parseJsonReviewFindingsArtifact
 } from '../review/review-findings-artifact-verdict';
-
-export interface GuardedIgnoredRemediationTarget {
-    path: string;
-    sha256?: string | null;
-    reason?: string | null;
-    source?: string | null;
-}
 
 export interface IgnoredRemediationTargetEvidence {
     path: string;
@@ -181,19 +175,19 @@ function getTaskModePlannedChangedFiles(taskMode: Record<string, unknown> | null
         : [];
 }
 
-function isTaskManualValidationPath(taskId: string, relativePath: string): boolean {
+function isTaskManualValidationPath(repoRoot: string, taskId: string, relativePath: string): boolean {
     const normalizedTaskId = String(taskId || '').trim();
     if (!normalizedTaskId) {
         return false;
     }
     const normalizedPath = normalizePath(relativePath);
-    const bundledPrefix = normalizePath(`garda-agent-orchestrator/runtime/manual-validation/${normalizedTaskId}/`);
-    const deployedPrefix = normalizePath(`runtime/manual-validation/${normalizedTaskId}/`);
-    return normalizedPath.startsWith(bundledPrefix) || normalizedPath.startsWith(deployedPrefix);
+    const bundledPrefix = taskManualValidationDirectory(normalizedTaskId, repoRoot) + '/';
+    return normalizedPath.startsWith(bundledPrefix);
 }
 
 function readSmallTextFile(filePath: string): string {
     try {
+        readInvocationPathObservation(filePath);
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
             return '';
         }
@@ -201,7 +195,7 @@ function readSmallTextFile(filePath: string): string {
         if (stat.size > REVIEW_TEXT_MAX_BYTES) {
             return '';
         }
-        return fs.readFileSync(filePath, 'utf8');
+        return readInvocationTextFile(filePath);
     } catch {
         return '';
     }
@@ -209,10 +203,11 @@ function readSmallTextFile(filePath: string): string {
 
 function readJsonRecord(filePath: string): Record<string, unknown> | null {
     try {
+        readInvocationPathObservation(filePath);
         if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
             return null;
         }
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+        const parsed = JSON.parse(readInvocationTextFile(filePath)) as unknown;
         return isPlainRecord(parsed) ? parsed : null;
     } catch {
         return null;
@@ -335,7 +330,7 @@ function readGitIgnoredBatch(repoRoot: string, paths: string[]): Map<string, Git
     return new Map(paths.map((entry) => [entry, { ignored: !error && ignored.has(entry), error }]));
 }
 
-function readGitIgnoredCandidates(repoRoot: string, paths: string[]): Map<string, GitIgnoreResult> {
+export function readGitIgnoredCandidates(repoRoot: string, paths: string[]): Map<string, GitIgnoreResult> {
     const results = new Map<string, GitIgnoreResult>();
     let batch: string[] = [];
     let bytes = 0;
@@ -385,56 +380,6 @@ function normalizeSha256(value: unknown): string | null {
     return /^[0-9a-f]{64}$/u.test(text) ? text : null;
 }
 
-function resolveGuardedTargetSha256(record: Record<string, unknown>): string | null {
-    return normalizeSha256(record.sha256)
-        || normalizeSha256(record.file_sha256)
-        || normalizeSha256(record.content_sha256)
-        || normalizeSha256(record.current_sha256);
-}
-
-function resolveGuardedTargetPath(record: Record<string, unknown>): string {
-    return String(record.path || record.file || record.changed_file || record.changedFile || '').trim();
-}
-
-function extractGuardedTargetsFromValue(value: unknown, targets: GuardedIgnoredRemediationTarget[]): void {
-    if (!isPlainRecord(value)) {
-        return;
-    }
-    for (const key of [
-        'ignored_remediation_targets',
-        'ignoredRemediationTargets',
-        'ignored_remediation_files',
-        'ignoredRemediationFiles'
-    ]) {
-        const entries = value[key];
-        if (!Array.isArray(entries)) {
-            continue;
-        }
-        for (const entry of entries) {
-            countNextStepWork('visit:ignored-remediation-targets:event:412');
-            if (!isPlainRecord(entry)) {
-                continue;
-            }
-            const targetPath = resolveGuardedTargetPath(entry);
-            if (!targetPath) {
-                continue;
-            }
-            targets.push({
-                path: targetPath,
-                sha256: resolveGuardedTargetSha256(entry),
-                reason: typeof entry.reason === 'string' ? entry.reason.trim() || null : null,
-                source: typeof entry.source === 'string' ? entry.source.trim() || null : null
-            });
-        }
-    }
-}
-
-export function extractGuardedIgnoredRemediationTargets(value: unknown): GuardedIgnoredRemediationTarget[] {
-    const targets: GuardedIgnoredRemediationTarget[] = [];
-    extractGuardedTargetsFromValue(value, targets);
-    return targets;
-}
-
 export function readTaskReviewArtifactTexts(repoRoot: string, taskId: string): string[] {
     return collectReviewArtifactPaths(repoRoot, taskId)
         .map((artifactPath) => readSmallTextFile(artifactPath))
@@ -481,8 +426,6 @@ export function assessExplicitIgnoredRemediationTargets(params: {
     taskId: string;
     currentChangedFiles: readonly string[];
     explicitChangedFiles?: readonly string[];
-    guardedTargets?: readonly GuardedIgnoredRemediationTarget[];
-    impactAnalysisSummary?: string;
     reviewEvidenceTexts?: readonly string[];
     taskMode?: Record<string, unknown> | null;
 }): IgnoredRemediationTargetAssessment {
@@ -501,9 +444,6 @@ export function assessExplicitIgnoredRemediationTargets(params: {
     for (const plannedFile of taskModePlannedChangedFiles) {
         addCandidate(candidates, repoRoot, plannedFile, 'task_plan');
     }
-    for (const guardedTarget of params.guardedTargets || []) {
-        addCandidate(candidates, repoRoot, guardedTarget.path, 'guarded_remediation_evidence');
-    }
     for (const reviewText of reviewEvidenceTexts) {
         for (const candidatePath of extractCandidatePathsFromText(repoRoot, reviewText)) {
             if (reviewTextApprovesPath(reviewText, candidatePath)) {
@@ -512,31 +452,19 @@ export function assessExplicitIgnoredRemediationTargets(params: {
         }
     }
 
-    const guardedByPath = new Map<string, GuardedIgnoredRemediationTarget[]>();
-    for (const guardedTarget of params.guardedTargets || []) {
-        const normalizedPath = normalizeRepoRelativePath(repoRoot, guardedTarget.path);
-        if (!normalizedPath) {
-            continue;
-        }
-        const existing = guardedByPath.get(normalizedPath) || [];
-        existing.push(guardedTarget);
-        guardedByPath.set(normalizedPath, existing);
-    }
-
     const targets: IgnoredRemediationTargetEvidence[] = [];
     const violations: string[] = [];
     const ignoredCandidates = readGitIgnoredCandidates(repoRoot, [...candidates.keys()].filter((entry) => (
-        !isTaskManualValidationPath(params.taskId, entry) && isPathInsideRoot(path.resolve(repoRoot, entry), repoRoot)
+        !isTaskManualValidationPath(repoRoot, params.taskId, entry) && isPathInsideRoot(path.resolve(repoRoot, entry), repoRoot)
     )));
     for (const candidate of [...candidates.values()].sort((left, right) => left.path.localeCompare(right.path))) {
-        if (isTaskManualValidationPath(params.taskId, candidate.path)) {
+        if (isTaskManualValidationPath(repoRoot, params.taskId, candidate.path)) {
             continue;
         }
         const hardSource = [...candidate.sources].some((source) => (
             source === 'changed_file_flag'
             || source === 'current_changed_file'
             || source === 'task_plan'
-            || source === 'guarded_remediation_evidence'
         ));
         const resolvedPath = path.resolve(repoRoot, candidate.path);
         if (!isPathInsideRoot(resolvedPath, repoRoot)) {
@@ -561,28 +489,6 @@ export function assessExplicitIgnoredRemediationTargets(params: {
             continue;
         }
 
-        const guardedTargets = guardedByPath.get(candidate.path) || [];
-        let matchingGuardedHash = false;
-        for (const guardedTarget of guardedTargets) {
-            const expectedSha256 = normalizeSha256(guardedTarget.sha256);
-            if (!guardedTarget.sha256) {
-                violations.push(`ignored remediation target '${candidate.path}' guarded evidence must include current sha256.`);
-                continue;
-            }
-            if (!expectedSha256) {
-                violations.push(`ignored remediation target hash for '${candidate.path}' is not a valid sha256.`);
-                continue;
-            }
-            if (expectedSha256 !== hashableState.sha256) {
-                violations.push(
-                    `ignored remediation target hash mismatch for '${candidate.path}': ` +
-                    `expected ${expectedSha256}, current ${hashableState.sha256}.`
-                );
-                continue;
-            }
-            matchingGuardedHash = true;
-        }
-
         const approvedBy = new Set<string>();
         if (reviewEvidenceTexts.some((reviewText) => reviewTextApprovesPath(reviewText, candidate.path))) {
             approvedBy.add('review_finding');
@@ -590,13 +496,9 @@ export function assessExplicitIgnoredRemediationTargets(params: {
         if (candidate.sources.has('task_plan')) {
             approvedBy.add('task_plan');
         }
-        if (matchingGuardedHash) {
-            approvedBy.add('guarded_remediation_evidence');
-        }
         if (approvedBy.size === 0) {
             violations.push(
-                `ignored remediation target '${candidate.path}' is not approved by review finding, ` +
-                'task plan, or guarded hash evidence.'
+                `ignored remediation target '${candidate.path}' is not approved by review finding or task plan.`
             );
             continue;
         }

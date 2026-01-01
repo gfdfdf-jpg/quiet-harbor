@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { getUnexpectedPostDoneWorkspaceFiles } from '../../../../src/gates/task-audit/task-audit-summary-drift';
+import { ACCEPTED_CONTENT_GATE, buildAcceptedContentBlocker } from '../../../../src/gates/task-audit/task-audit-summary-drift';
 import { buildLifecycleGateOutcomes, hasCurrentCycleReviewProgress } from '../../../../src/gates/task-audit/task-audit-summary-lifecycle';
 
 import {
@@ -376,143 +376,61 @@ describe('gates/task-audit-summary', () => {
             assert.notEqual(result.final_closeout.implementation_summary.scope_content_sha256, worktreeSnapshot.scope_content_sha256);
         });
 
-        it('filters only a hash-identical authenticated dirty baseline after DONE', () => {
-            const baselinePath = seedProtectedDirtyBaselineCloseout(tmpDir, eventsDir, reviewsDir, TASK_ID);
+        it('refuses the content of a completed task once a protected Garda file modified before it started has changed; other files do not matter', () => {
+            const foreignPath = seedProtectedDirtyBaselineCloseout(tmpDir, eventsDir, reviewsDir, TASK_ID);
+            const protectedFile = 'garda-agent-orchestrator/live/docs/agent-rules/70-security.md';
+            const baselinePath = path.join(tmpDir, protectedFile);
+            fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
+            fs.writeFileSync(baselinePath, 'operator rule\n', 'utf8');
             const preflightPath = path.join(reviewsDir, `${TASK_ID}-preflight.json`);
-            const inspectUnexpectedFiles = () => {
-                const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-                const currentSnapshot = getWorkspaceSnapshot(tmpDir, 'git_auto', true, []);
-                return getUnexpectedPostDoneWorkspaceFiles(
-                    tmpDir,
-                    currentSnapshot.changed_files,
-                    ['src/app.ts'],
-                    preflight
-                );
-            };
+            const readPreflight = () => JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            const inspect = () => buildAcceptedContentBlocker(tmpDir, ['src/app.ts'], ['src/app.ts'], readPreflight(),
+                path.join(reviewsDir, `${TASK_ID}-final-closeout.json`))?.reason ?? null;
 
-            assert.deepEqual(inspectUnexpectedFiles(), {
-                unexpectedFiles: [],
-                protectedBaselineIntegrityError: false
-            });
-            fs.appendFileSync(baselinePath, 'export const postDoneDrift = 3;\n', 'utf8');
-
-            const changedResult = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            const blocker = changedResult.blockers.find((entry) => entry.gate === 'post-done-drift');
-            assert.ok(blocker);
-            assert.match(blocker.reason, /src\/local-baseline\.ts/);
-
-            fs.writeFileSync(baselinePath, 'export const localBaseline = 1;\n', 'utf8');
-            assert.deepEqual(inspectUnexpectedFiles().unexpectedFiles, ['src/local-baseline.ts']);
-
-            fs.writeFileSync(baselinePath, 'export const localBaseline = 2;\n', 'utf8');
-            fs.unlinkSync(baselinePath);
-            assert.deepEqual(inspectUnexpectedFiles().unexpectedFiles, ['src/local-baseline.ts']);
-
-            fs.writeFileSync(baselinePath, 'export const localBaseline = 2;\n', 'utf8');
-            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-            preflight.detection_source = 'git_staged_only';
-            preflight.include_untracked = false;
+            const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
+            const preflight = readPreflight();
             const triggers = preflight.triggers as Record<string, unknown>;
-            triggers.dirty_workspace_protected_files = ['src/local-baseline.ts', 'src/deleted-untracked.ts'];
-            triggers.dirty_workspace_protected_files_sha256 = createHash('sha256')
-                .update(['src/local-baseline.ts', 'src/deleted-untracked.ts'].sort().join('\n'), 'utf8')
-                .digest('hex');
-            triggers.dirty_workspace_protected_file_hashes = {
-                'src/local-baseline.ts': computeFileSha256(baselinePath)
-            };
+            triggers.dirty_workspace_protected_files = [protectedFile, 'src/local-baseline.ts'];
+            triggers.dirty_workspace_protected_files_sha256 = sha256(`${protectedFile}\nsrc/local-baseline.ts`);
+            Object.assign(triggers.dirty_workspace_protected_file_hashes as Record<string, string>, { [protectedFile]: computeFileSha256(baselinePath) });
             writeArtifact(reviewsDir, TASK_ID, '-preflight.json', preflight);
-            assert.deepEqual(inspectUnexpectedFiles().unexpectedFiles, ['src/deleted-untracked.ts']);
+            assert.equal(inspect(), null);
+            fs.appendFileSync(foreignPath, 'export const later = 3;\n', 'utf8');
+            assert.equal(inspect(), null, 'the commit takes only the files of the task');
+            fs.unlinkSync(foreignPath);
+            assert.equal(inspect(), null);
+
+            fs.appendFileSync(baselinePath, 'later rule\n', 'utf8');
+            assert.match(inspect() ?? '', /changed after completion: garda-agent-orchestrator\/live\/docs\/agent-rules\/70-security\.md\.$/u);
+            fs.unlinkSync(baselinePath);
+            assert.match(inspect() ?? '', /70-security\.md/u);
+            fs.writeFileSync(baselinePath, 'operator rule\n', 'utf8');
+            assert.equal(inspect(), null);
+
+            const missingRule = 'garda-agent-orchestrator/live/docs/agent-rules/90-missing.md';
+            triggers.dirty_workspace_protected_files = [protectedFile, missingRule];
+            triggers.dirty_workspace_protected_files_sha256 = sha256(`${protectedFile}\n${missingRule}`);
+            writeArtifact(reviewsDir, TASK_ID, '-preflight.json', preflight);
+            assert.match(inspect() ?? '', /changed after completion: garda-agent-orchestrator\/live\/docs\/agent-rules\/90-missing\.md\.$/u);
 
             triggers.dirty_workspace_protected_files = ['src/local-baseline.ts'];
-            triggers.dirty_workspace_protected_files_sha256 = createHash('sha256')
-                .update('src/local-baseline.ts', 'utf8')
-                .digest('hex');
-            fs.writeFileSync(path.join(tmpDir, 'src', 'post-done-untracked.ts'), 'export const drift = true;\n', 'utf8');
-            writeArtifact(reviewsDir, TASK_ID, '-preflight.json', preflight);
-            assert.deepEqual(inspectUnexpectedFiles().unexpectedFiles, ['src/post-done-untracked.ts']);
-
-            fs.unlinkSync(path.join(tmpDir, 'src', 'post-done-untracked.ts'));
             triggers.dirty_workspace_protected_files_sha256 = 'malformed';
             writeArtifact(reviewsDir, TASK_ID, '-preflight.json', preflight);
-            const malformedScopeHashResult = inspectUnexpectedFiles();
-            assert.equal(malformedScopeHashResult.protectedBaselineIntegrityError, true);
-            assert.deepEqual(malformedScopeHashResult.unexpectedFiles, ['src/local-baseline.ts']);
-
-            triggers.dirty_workspace_protected_files_sha256 = createHash('sha256')
-                .update('src/local-baseline.ts', 'utf8')
-                .digest('hex');
+            assert.match(inspect() ?? '', /protected-baseline authentication failed for: src\/local-baseline\.ts\./u);
+            triggers.dirty_workspace_protected_files_sha256 = sha256('src/local-baseline.ts');
             triggers.dirty_workspace_protected_files = [];
             writeArtifact(reviewsDir, TASK_ID, '-preflight.json', preflight);
-            assert.equal(inspectUnexpectedFiles().protectedBaselineIntegrityError, true);
+            assert.match(inspect() ?? '', /protected-baseline authentication failed/u);
         });
 
-        it('blocks final closeout when tracked post-DONE drift is outside audited scope', () => {
-            fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
-            fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
-            initGitRepo(tmpDir);
-            fs.appendFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const completedValue = 2;\n', 'utf8');
-            const now = new Date().toISOString();
-            writeEvent(eventsDir, TASK_ID, {
-                timestamp_utc: now,
-                task_id: TASK_ID,
-                event_type: 'COMPLETION_GATE_PASSED',
-                outcome: 'PASS',
-                actor: 'gate',
-                message: 'Completion gate passed.'
-            });
-            writePreflight(reviewsDir, TASK_ID, {
-                changed_files: ['src/app.ts'],
-                metrics: { changed_lines_total: 1 },
-                required_reviews: {}
-            });
-            writeArtifact(reviewsDir, TASK_ID, '-final-closeout.json', {
-                status: 'READY',
-                artifact_state: 'MATERIALIZED'
-            });
-            writeArtifact(reviewsDir, TASK_ID, '-final-closeout.md', '# Final Closeout\n');
-            fs.writeFileSync(path.join(tmpDir, 'src', 'post-done-drift.ts'), 'export const drift = true;\n', 'utf8');
-
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(result.status, 'BLOCKED');
-            assert.equal(result.final_report_contract.status, 'NOT_READY');
-            assert.ok(result.blockers.some((blocker) => blocker.gate === 'post-done-drift'));
-            assert.match(result.final_report_contract.blocker || '', /post-DONE workspace drift/i);
-
-            synchronizeFinalCloseoutArtifacts(result);
-
-            assert.equal(fs.existsSync(path.join(reviewsDir, `${TASK_ID}-final-closeout.json`)), true);
-            assert.equal(fs.existsSync(path.join(reviewsDir, `${TASK_ID}-final-closeout.md`)), true);
-            assert.equal(result.final_closeout.artifact_state, 'MATERIALIZED');
-            assert.equal(result.evidence.find((entry) => entry.kind === 'final-closeout-json')?.exists, true);
-        });
-
-        it('blocks final closeout when tracked post-DONE drift changes an audited file', () => {
+        for (const audited of [false, true]) it('keeps the published closeout of a completed task after a later change '
+            + (audited ? 'to its own file, which only its commit refuses' : 'outside its scope'), () => {
             fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
             fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
             initGitRepo(tmpDir);
             fs.appendFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const completedValue = 2;\n', 'utf8');
             const completedSnapshot = getWorkspaceSnapshot(tmpDir, 'git_auto', true, []);
-            const now = new Date().toISOString();
-            writeEvent(eventsDir, TASK_ID, {
-                timestamp_utc: now,
-                task_id: TASK_ID,
-                event_type: 'COMPLETION_GATE_PASSED',
-                outcome: 'PASS',
-                actor: 'gate',
-                message: 'Completion gate passed.'
-            });
+            writePassedLifecycle(eventsDir, TASK_ID);
             writePreflight(reviewsDir, TASK_ID, {
                 changed_files: completedSnapshot.changed_files,
                 metrics: {
@@ -522,31 +440,35 @@ describe('gates/task-audit-summary', () => {
                 },
                 required_reviews: {}
             });
-            writeArtifact(reviewsDir, TASK_ID, '-final-closeout.json', {
-                status: 'READY',
-                artifact_state: 'MATERIALIZED',
-                implementation_summary: {
-                    changed_files: completedSnapshot.changed_files,
-                    changed_files_sha256: completedSnapshot.changed_files_sha256,
-                    scope_content_sha256: completedSnapshot.scope_content_sha256
-                }
+            const audit = (isolatedTaskCommit = false) => buildTaskAuditSummary({
+                taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir, isolatedTaskCommit
             });
-            writeArtifact(reviewsDir, TASK_ID, '-final-closeout.md', '# Final Closeout\n');
-            fs.appendFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const drift = 3;\n', 'utf8');
+            synchronizeFinalCloseoutArtifacts(audit());
+            const published = () => ['-final-closeout.json', '-final-closeout.md', '-final-user-report.md']
+                .map(suffix => fs.readFileSync(path.join(reviewsDir, TASK_ID + suffix), 'utf8'));
+            const before = published();
+            if (audited) fs.appendFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const later = 3;\n', 'utf8');
+            else {
+                fs.writeFileSync(path.join(tmpDir, 'src', 'later.ts'), 'export const later = true;\n', 'utf8');
+                execFileSync('git', ['add', 'src/later.ts'], { cwd: tmpDir, stdio: 'ignore' });
+            }
 
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
+            const result = audit();
+            assert.equal(result.status, 'PASS', JSON.stringify(result.blockers));
+            assert.equal(result.final_report_contract.status, 'READY');
+            synchronizeFinalCloseoutArtifacts(result);
+            const [, ...reports] = before;
+            assert.deepEqual(published().slice(1).map(text => text.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/gu, '<time>')),
+                reports.map(text => text.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/gu, '<time>')));
+            const accepted = JSON.parse(before[0]).implementation_summary, kept = JSON.parse(published()[0]).implementation_summary;
+            assert.equal(kept.scope_content_sha256, accepted.scope_content_sha256, 'the accepted content stays on record');
+            if (audited) assert.deepEqual(published(), before);
 
-            assert.equal(result.status, 'BLOCKED');
-            assert.equal(result.final_report_contract.status, 'NOT_READY');
-            const blocker = result.blockers.find((entry) => entry.gate === 'post-done-drift');
-            assert.ok(blocker);
-            assert.match(blocker.reason, /changed audited closeout content/);
-            assert.match(blocker.reason, /src\/app\.ts/);
+            const commit = audit(true);
+            const blocker = commit.blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
+            assert.equal(commit.status, audited ? 'BLOCKED' : 'PASS', JSON.stringify(commit.blockers));
+            if (audited) assert.match(blocker?.reason ?? '', /changed audited closeout content.*src\/app\.ts/u);
+            else assert.equal(blocker, undefined);
         });
 
         it('keeps final closeout ready after the exact audited diff is committed', () => {
@@ -583,20 +505,16 @@ describe('gates/task-audit-summary', () => {
             });
 
             assert.equal(result.status, 'PASS');
-            assert.equal(result.blockers.some((entry) => entry.gate === 'post-done-drift'), false);
             assert.equal(result.final_report_contract.status, 'READY');
 
             fs.appendFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const laterValue = 3;\n', 'utf8');
             execFileSync('git', ['add', 'src/app.ts'], { cwd: tmpDir, stdio: 'ignore' });
             execFileSync('git', ['commit', '-m', 'change completed scope later'], { cwd: tmpDir, stdio: 'ignore' });
 
-            const drifted = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-            const blocker = drifted.blockers.find((entry) => entry.gate === 'post-done-drift');
+            const later = { taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir };
+            assert.equal(buildTaskAuditSummary(later).status, 'PASS');
+            const blocker = buildTaskAuditSummary({ ...later, isolatedTaskCommit: true })
+                .blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
             assert.ok(blocker);
             assert.match(blocker.reason, /scope_content_sha256/);
         });
@@ -636,12 +554,12 @@ describe('gates/task-audit-summary', () => {
                 reviewsRoot: reviewsDir
             });
 
-            const blocker = result.blockers.find((entry) => entry.gate === 'post-done-drift');
+            const blocker = result.blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
             assert.ok(blocker);
             assert.match(blocker.reason, /missing valid audited scope hashes/);
         });
 
-        it('blocks final closeout when tracked post-DONE drift changes a doc-impact audited file', () => {
+        it('refuses only the commit when a doc-impact audited file changes after completion', () => {
             fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
             fs.mkdirSync(path.join(tmpDir, 'docs'), { recursive: true });
             fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
@@ -678,23 +596,19 @@ describe('gates/task-audit-summary', () => {
                 reviewsRoot: reviewsDir
             });
             synchronizeFinalCloseoutArtifacts(ready);
-            fs.appendFileSync(path.join(tmpDir, 'docs', 'cli-reference.md'), '\nPost-DONE drift.\n', 'utf8');
+            fs.appendFileSync(path.join(tmpDir, 'docs', 'cli-reference.md'), '\nLater work.\n', 'utf8');
 
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(result.status, 'BLOCKED');
-            const blocker = result.blockers.find((entry) => entry.gate === 'post-done-drift');
+            const options = { taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir };
+            const readBlocker = (isolatedTaskCommit: boolean) => buildTaskAuditSummary({ ...options, isolatedTaskCommit })
+                .blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
+            assert.equal(readBlocker(false), undefined);
+            const blocker = readBlocker(true);
             assert.ok(blocker);
             assert.match(blocker.reason, /changed audited closeout content/);
             assert.match(blocker.reason, /docs\/cli-reference\.md/);
         });
 
-        it('blocks staged-scope final closeout when post-DONE drift changes a doc-impact audited file', () => {
+        it('refuses only the commit of a staged scope when a doc-impact audited file changes after completion', () => {
             fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
             fs.mkdirSync(path.join(tmpDir, 'docs'), { recursive: true });
             fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
@@ -742,23 +656,19 @@ describe('gates/task-audit-summary', () => {
                 reviewsRoot: reviewsDir
             });
             synchronizeFinalCloseoutArtifacts(ready);
-            fs.appendFileSync(path.join(tmpDir, 'docs', 'cli-reference.md'), '\nPost-DONE drift.\n', 'utf8');
+            fs.appendFileSync(path.join(tmpDir, 'docs', 'cli-reference.md'), '\nLater work.\n', 'utf8');
 
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(result.status, 'BLOCKED');
-            const blocker = result.blockers.find((entry) => entry.gate === 'post-done-drift');
+            const options = { taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir };
+            const readBlocker = (isolatedTaskCommit: boolean) => buildTaskAuditSummary({ ...options, isolatedTaskCommit })
+                .blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
+            assert.equal(readBlocker(false), undefined);
+            const blocker = readBlocker(true);
             assert.ok(blocker);
             assert.match(blocker.reason, /changed audited closeout extra scope/);
             assert.match(blocker.reason, /docs\/cli-reference\.md/);
         });
 
-        it('blocks final closeout when post-DONE doc-impact artifact changes the audited file list in a clean worktree', () => {
+        it('refuses only the commit when a later doc-impact artifact changes the audited file list in a clean worktree', () => {
             fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
             fs.mkdirSync(path.join(tmpDir, 'docs'), { recursive: true });
             fs.writeFileSync(path.join(tmpDir, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
@@ -807,21 +717,17 @@ describe('gates/task-audit-summary', () => {
                 docs_updated: ['docs/cli-reference.md', 'docs/extra.md']
             });
 
-            const result = buildTaskAuditSummary({
-                taskId: TASK_ID,
-                repoRoot: tmpDir,
-                eventsRoot: eventsDir,
-                reviewsRoot: reviewsDir
-            });
-
-            assert.equal(result.status, 'BLOCKED');
-            const blocker = result.blockers.find((entry) => entry.gate === 'post-done-drift');
+            const options = { taskId: TASK_ID, repoRoot: tmpDir, eventsRoot: eventsDir, reviewsRoot: reviewsDir };
+            const readBlocker = (isolatedTaskCommit: boolean) => buildTaskAuditSummary({ ...options, isolatedTaskCommit })
+                .blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
+            assert.equal(readBlocker(false), undefined);
+            const blocker = readBlocker(true);
             assert.ok(blocker);
             assert.match(blocker.reason, /changed audited closeout content/);
             assert.match(blocker.reason, /docs\/extra\.md/);
         });
 
-        it('blocks final closeout when post-DONE workspace inspection fails in a git worktree', () => {
+        it('blocks final closeout when the workspace of a completed task cannot be inspected', () => {
             fs.mkdirSync(path.join(tmpDir, '.git'), { recursive: true });
             const now = new Date().toISOString();
             writeEvent(eventsDir, TASK_ID, {
@@ -852,9 +758,9 @@ describe('gates/task-audit-summary', () => {
 
             assert.equal(result.status, 'BLOCKED');
             assert.equal(result.final_report_contract.status, 'NOT_READY');
-            const blocker = result.blockers.find((entry) => entry.gate === 'post-done-drift');
+            const blocker = result.blockers.find((entry) => entry.gate === ACCEPTED_CONTENT_GATE);
             assert.ok(blocker);
-            assert.match(blocker.reason, /Unable to inspect tracked post-DONE workspace drift/);
+            assert.match(blocker.reason, /Unable to inspect the workspace of the completed task closeout/);
             assert.match(result.final_report_contract.blocker || '', /final closeout is blocked/i);
         });
 

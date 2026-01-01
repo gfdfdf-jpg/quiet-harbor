@@ -164,7 +164,7 @@ test('collector failure cannot turn a native JSON value into a new integrity rej
     assert.throws(() => closed.accept({}), /closed/iu); assert.equal(closed.finish(true), first);
 });
 
-test('A1 rejects replacing the observed timeline after lifecycle selection', t => {
+test('rejects replacing the observed timeline after lifecycle selection', t => {
     const f = fixture(t, [event('TASK_MODE_ENTERED'), event('COMPILE_GATE_PASSED')]);
     let lifecycleSelected = false;
     assert.throws(() => withInvocationReadObservation(() => {

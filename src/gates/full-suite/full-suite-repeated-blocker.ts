@@ -45,7 +45,7 @@ function resolveScopeSha256(cycleBinding: FullSuiteValidationCycleBinding): stri
     return normalizeSha256(cycleBinding.scope_binding?.scope_sha256)
         || normalizeSha256(cycleBinding.scope_binding?.scope_content_sha256)
         || (() => {
-            throw new Error('Full-suite timeout blocker identity requires a current scope sha256.');
+            throw new Error('Task-test timeout blocker identity requires a current scope sha256.');
         })();
 }
 
@@ -60,7 +60,7 @@ export function buildFullSuiteTimeoutBlockerIdentity(options: {
     const baseCommit = normalizeGitObjectId(options.baseCommit);
     const scopeSha256 = normalizeSha256(options.scopeSha256);
     if (!sourceTaskId || !observedTaskId || !baseCommit || !scopeSha256) {
-        throw new Error('Full-suite timeout blocker identity requires task ids, a full base commit, and a scope sha256.');
+        throw new Error('Task-test timeout blocker identity requires task ids, a full base commit, and a scope sha256.');
     }
     const fingerprintSha256 = sha256Json({
         source_task_id: sourceTaskId,
@@ -133,7 +133,7 @@ function readAncestorBlockerIdentity(repoRoot: string, ancestor: RepairAncestor)
         const snapshot = readImmutableRegularFileSnapshot({
             repoRoot,
             filePath: ancestor.full_suite_artifact_path,
-            label: `Full-suite artifact for repair ancestor ${ancestor.task_id}`
+            label: `Task-test artifact for repair ancestor ${ancestor.task_id}`
         });
         const artifact = JSON.parse(snapshot.content.toString('utf8')) as unknown;
         if (!isPlainRecord(artifact)) {

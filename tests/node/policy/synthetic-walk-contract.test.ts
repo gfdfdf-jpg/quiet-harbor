@@ -1,26 +1,28 @@
+// The route observer must instrument next-step before any scenario module imports it.
+import '../synthetic/engine/walk-route-observer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { beginRouteObservation, extractRoutes, observeRouteConstruction, reachedRoutePoints, readRouteInventory, routeCoverage } from '../synthetic/engine/walk-routes';
-import { analyzeWalkMetrics, anomalyFindings, fittedGrowth, workCounters, type CounterBaseline } from '../synthetic/engine/walk-metrics';
+import { analyzeWalkMetrics, anomalyFindings, fittedGrowth, verdictResult, workCounters, type CounterBaseline } from '../synthetic/engine/walk-metrics';
 import { walkFixtureByteNormalizer } from '../synthetic/engine/walk-byte-normalization';
 import { buildWalkReport } from '../synthetic/engine/walk-report';
-import { applicableDisturbances, artifactKind, buildSweepScenarios, captureArtifactReads, hasHumanRecovery, isActionableIntegrityRefusal, isCompletedSweepReset,
-    isOutOfOrderRefusal, isUncaughtGateError, missingWalkMilestones, mutateSweepFile, sweepApplicability, walkMilestones, WRONG_GATES, wrongGateArgv,
+import { applicableDisturbances, artifactKind, buildSweepScenarios, captureArtifactReads, existingArtifactInputs, hasHumanRecovery, isActionableIntegrityRefusal, isCompletedSweepReset,
+    isOutOfOrderRefusal, isUncaughtGateError, addedWalkRestarts, missingWalkMilestones, mutateSweepFile, resolveSweepArtifact, sweepApplicability, walkMilestones, WRONG_GATES, wrongGateArgv,
     resetPlannedFiles, wrongGateCheckpoints } from '../synthetic/engine/walk-sweep';
 import { GATE_COMMANDS } from '../../../src/compat/shim-registry';
 import type { WalkResult, WalkScenario, WalkStep } from '../synthetic/engine/navigator-walk';
 import { restoreWalkCheckpoint } from '../synthetic/engine/walk-checkpoint';
 import { walkWorkspaceFingerprint, walkNonGitWorkspaceFingerprint, WalkProgressGuard } from '../synthetic/engine/walk-progress';
 import { admittedCounterState, compareWalk, fillProviderValues, inspectWalkTaskEvents, isExpectedWalkRefusal, isWalkEffectReinspection, scenarioDisturbanceLabels, WALK_PROVIDER } from '../synthetic/engine/navigator-walk';
-import { quoteProviderForCommand, usesPowerShellEnvironmentSyntax } from '../../../src/gates/next-step/next-step-lifecycle-command-builders';
-import { matchesDisturbanceSelection, SAMPLE_WALK_SCENARIOS, walkRunPlan } from '../synthetic/engine/walk-plan';
+import { quoteProviderForCommand } from '../../../src/gates/next-step/next-step-lifecycle-command-builders';
+import { matchesDisturbanceSelection, SAMPLE_WALK_SCENARIOS, STAND_SAMPLE_TIMEOUT_MS, walkRunPlan } from '../synthetic/engine/walk-plan';
 import { WALK_SCENARIOS } from '../synthetic/engine/walk-scenarios';
 import { captureWalkOutput } from '../synthetic/engine/walk-output';
-// Loaded after navigator-walk: the guard imports next-step, which the route observer must instrument first.
 import { formatOutOfOrderRefusal } from '../../../src/cli/commands/gate-flows/support/out-of-order-gate-guard';
 
 test('non-Git refusal progress hashes source changes but not runtime bookkeeping', () => {
@@ -56,9 +58,9 @@ test('route extraction handles executable assignments and conditional gates, ign
     assert.deepEqual(inventory.gates, ['alpha', 'beta', 'fallback', 'gamma']);
     assert.equal(inventory.points.length, 4);
     assert.equal(inventory.points.filter(entry => entry.blocked).length, 2);
-    const coverage = routeCoverage(inventory, [{ gate: 'alpha', status: 'BLOCKED', routes: [inventory.points[0].id] }], []);
+    const coverage = routeCoverage(inventory, [{ gate: 'alpha', status: 'READY', routes: [inventory.points[0].id] }], []);
     assert.equal(coverage.gates.find(entry => entry.id === 'gate:alpha')?.steps, 1);
-    const repeatedObservation = { gate: 'alpha', status: 'BLOCKED', routes: [inventory.points[0].id], stepId: 'same-step' };
+    const repeatedObservation = { gate: 'alpha', status: 'READY', routes: [inventory.points[0].id], stepId: 'same-step' };
     const deduplicated = routeCoverage(inventory, [repeatedObservation, repeatedObservation], []);
     assert.equal(deduplicated.gates.find(entry => entry.id === 'gate:alpha')?.steps, 1);
     assert.equal(deduplicated.blocked.find(entry => entry.id === inventory.points[0].id)?.steps, 1);
@@ -72,7 +74,7 @@ test('the real route inventory cannot silently shrink to the paths the walker al
     assert.ok(inventory.gates.length >= 69, 'Source inventory lost gates');
     assert.ok(inventory.points.filter(entry => entry.blocked).length >= 148, 'Source inventory lost BLOCKED routes');
     for (const gate of ['source-runtime-remediation', 'test-first-expected-red-stale', 'recover-task-mode-protected-manifest',
-        'full-suite-repair-child-handoff', 'strict-decomposition-wip-capture', 'post-done-drift', 'review-evidence-refresh', 'parent-audit', 'next-step']) {
+        'full-suite-repair-child-handoff', 'strict-decomposition-wip-capture', 'review-evidence-refresh', 'parent-audit', 'next-step']) {
         assert.ok(inventory.gates.includes(gate), gate);
     }
     assert.equal(new Set(inventory.points.map(entry => entry.id)).size, inventory.points.length);
@@ -168,16 +170,52 @@ test('timeline byte budgets normalize fixture paths while retaining actual paylo
         .some(entry => entry.metric === 'timeline_bytes_normalization_failed' && entry.kind === 'missing-baseline'));
 });
 
+test('per-file counters aggregate the same way under a Windows drive and a POSIX root, and the route counter set stays bounded', () => {
+    const work = (root: string) => ({ ['timeline_capture:' + root + '/runtime/task-events/T-WALK.jsonl']: 1,
+        ['timeline_payload_read:' + root + '/runtime/reviews/T-WALK-task-mode.json']: 2, ['file_hash:' + root + '/src/a.ts']: 3,
+        ['visit:verified_timeline_index_event']: 4, timeline_parse: 1 });
+    const windows = workCounters({ ...step(0), measurement: { phases_ms: {}, work: work('C:/Temp/garda-walk-AbC123') } });
+    const linux = workCounters({ ...step(0), measurement: { phases_ms: {}, work: work('/tmp/garda-walk-xYz789') } });
+    assert.deepEqual(linux, windows);
+    assert.deepEqual(Object.keys(linux).sort(), ['file_hash:file', 'timeline_capture:file', 'timeline_parse', 'timeline_payload_read:file',
+        'visit:verified_timeline_index_event']);
+    // Twenty scenarios on twenty Linux fixture roots measure one counter set, not twenty.
+    const results = Array.from({ length: 20 }, (_unused, index) => ({ ...result([{ ...step(0),
+        measurement: { phases_ms: {}, work: work('/tmp/garda-walk-' + index) } }]), scenarioId: 'linux-' + index }));
+    const [route] = analyzeWalkMetrics(results, BASELINE, false).routes;
+    assert.equal(Object.keys(route.counters).length, 5);
+    assert.ok(route.growthByScenario.every(entry => Object.keys(entry.counters).length === 5));
+});
+
+test('the merge projection keeps every work key a verdict reads and yields the identical report', () => {
+    const steps = [0, 1, 2].map(index => ({ ...step(index, 10 + index), measurement: { phases_ms: { total: 9 },
+        io: { lstatSync: { count: 12 }, existsSync: { count: 3 } }, work: {
+            ['payload_read:/tmp/garda-walk-a/TASK.md']: 1 + index, ['file_hash:/tmp/garda-walk-a/src/' + index + '.ts']: 2,
+            ['process:git:' + index]: 1, ['subprocess_timeout:git']: index === 2 ? 1 : 0, ['timeline_capture:/tmp/garda-walk-a/T.jsonl']: 1,
+            timeline_parse: 1, ['root_chain_probe:lstatSync:0/3']: 2, ['root_chain_probe:lstatSync:1/3']: 2, ['root_chain_probe:lstatSync:2/3']: 2,
+            ['visit:derivation_descriptor_value']: 4000 + index, ['native_realpath_observation:/tmp/garda-walk-a']: 1,
+            ['artifact_json_parse:/tmp/garda-walk-a/x.json']: index } } }) as unknown as WalkStep);
+    const raw = [result(steps)];
+    const projected = raw.map(verdictResult);
+    assert.deepEqual(Object.keys(projected[0].steps[0].measurement!.work).filter(key => /visit:derivation|native_realpath|artifact_json/u.test(key)), []);
+    assert.ok(Object.keys(raw[0].steps[0].measurement!.work).some(key => key.startsWith('visit:derivation')), 'The stored record is not mutated');
+    for (const baseline of [BASELINE, { ...BASELINE, routes: { 'BLOCKED/compile-gate': { payload_reads: { expected: 1, tolerance: 0, constantWithEvents: true },
+        'subprocess:git': { expected: 0, tolerance: 0, constantWithEvents: true }, 'file_probes:lstatSync': { expected: 1, tolerance: 0, constantWithEvents: false } } } }]) {
+        assert.deepEqual(analyzeWalkMetrics(projected, baseline, false), analyzeWalkMetrics(raw, baseline, false));
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(buildWalkReport(projected, []))), JSON.parse(JSON.stringify(buildWalkReport(raw, []))));
+});
+
 test('a declared handoff requires the exact terminal gate, status and guidance, even if a walk reaches DONE', () => {
     const scenario: WalkScenario = { id: 'handoff', edits: [], expectedReviews: {}, expectedModes: [],
         expectedBlockedGate: null, expectedGuidance: /Restore its original approved bytes/u };
-    const blocked: WalkResult = { ...result([{ ...step(0), gate: null, status: 'BLOCKED', command: null }]),
+    const blocked: WalkResult = { ...result([{ ...step(0), gate: null, status: 'WAITING_FOR_OPERATOR', command: null }]),
         outcome: 'blocked', detail: 'Restore its original approved bytes.' };
     assert.deepEqual(compareWalk(scenario, blocked), []);
     const effectHandoff: WalkResult = { ...blocked, steps: [{ ...step(0), gate: 'next-step-effect',
-        effectResult: { gate: null, status: 'BLOCKED', route: 'BLOCKED/(none)', routes: [], reason: blocked.detail } }] };
+        effectResult: { gate: null, status: 'WAITING_FOR_OPERATOR', route: 'WAITING_FOR_OPERATOR/(none)', routes: [], reason: blocked.detail } }] };
     assert.deepEqual(compareWalk(scenario, effectHandoff), [], 'The selected result of executed effects is the actual handoff');
-    assert.equal(buildWalkReport([effectHandoff], []).scenarios[0].terminalRoute, 'BLOCKED/(none)');
+    assert.equal(buildWalkReport([effectHandoff], []).scenarios[0].terminalRoute, 'WAITING_FOR_OPERATOR/(none)');
     const visited = { ...scenario, expectedBlockedGate: undefined, expectedGates: ['activate-optional-skill'] };
     assert.ok(compareWalk(visited, result([step(0)])).some(finding => finding.id === 'walk:missing-route:handoff:activate-optional-skill'));
     assert.deepEqual(compareWalk(visited, result([{ ...step(0), gate: 'activate-optional-skill' }])), []);
@@ -228,8 +266,170 @@ test('a timed-out subprocess retry is a timing observation, while any other extr
     assert.ok(twoExtra.some(entry => entry.kind === 'counter-budget' && entry.observed === 3), 'Only the timed-out attempt is set aside');
 });
 
-test('numeric and source-set envelopes stay finite and never permit constant-work growth', () => {
+interface SelectionCounterCalibration {
+    unchangedSubprocessBudgetSha256: string;
+    changes: Array<{ route: string; state?: string; metric: string; expected: number; tolerance: number;
+        previousExpected?: number; previousLimit?: number; observed: number; limit: number;
+        constantWithEvents: boolean; growthTolerance: number; reason: string; commits: string[] }>;
+    historyProbes: Array<{ historyAdded: number; before: Record<string, number>; after: Record<string, number> }>;
+}
+
+function readSelectionCounterCalibration(): SelectionCounterCalibration {
+    return JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-calibration-evidence.json', 'utf8'))
+        .release144SelectionCounterCalibration as SelectionCounterCalibration;
+}
+
+/** Historical ledger tests keep testing their original limits; the current ledger is tested separately below. */
+function preSelectionCounterBaseline(): CounterBaseline {
     const baseline = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-baseline.json', 'utf8')) as CounterBaseline;
+    for (const change of readSelectionCounterCalibration().changes) {
+        const counters = change.state ? baseline.states![change.state].routes[change.route] : baseline.routes[change.route];
+        if (change.previousExpected === undefined) delete counters[change.metric];
+        else counters[change.metric] = { ...counters[change.metric], expected: change.previousExpected,
+            tolerance: change.previousLimit! - change.previousExpected };
+    }
+    return baseline;
+}
+
+test('selection calibration retains subprocess limits and rejects work above each measured bound', () => {
+    const baseline = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-baseline.json', 'utf8')) as CounterBaseline;
+    const calibration = readSelectionCounterCalibration();
+    const nativeShapes = JSON.parse(fs.readFileSync('tests/node/synthetic/native-counter-input-shapes.json', 'utf8')) as { shapes: Array<{ id: string }> };
+    const laterProfiles = new Set(['stack-fixture-spring-maven-two-modules', 'native-api-selected-initial',
+        'native-api-selected-remediation', ...nativeShapes.shapes.map(shape => shape.id)]);
+    const sections: Record<string, { routes: CounterBaseline['routes'] }> = { ordinary: baseline, ...baseline.states };
+    // Preserve the original fingerprint: later sealed profiles and the newly observed PowerShell metric
+    // have their own calibrations. Every current subprocess ceiling is exercised by the test below.
+    const subprocessBudgets = Object.entries(sections).filter(([state]) => !laterProfiles.has(state))
+        .flatMap(([state, section]) => Object.entries(section.routes)
+        .flatMap(([route, metrics]) => Object.entries(metrics).filter(([metric]) => metric.startsWith('subprocess:') && metric !== 'subprocess:powershell.exe')
+            .map(([metric, budget]) => [state + '|' + route + '|' + metric, budget] as const)))
+        .sort(([a], [b]) => a.localeCompare(b));
+    assert.equal(createHash('sha256').update(JSON.stringify(subprocessBudgets)).digest('hex'), calibration.unchangedSubprocessBudgetSha256);
+    assert.ok(calibration.changes.some(change => change.metric === 'visit:verified_timeline_selected_event'
+        && change.route === 'BLOCKED/task-test-selection'));
+    for (const change of calibration.changes) {
+        assert.ok(!change.metric.startsWith('subprocess:'), change.metric);
+        assert.ok(change.reason.length > 0 && change.commits.length > 0);
+        assert.equal(change.expected + change.tolerance, change.limit);
+        assert.equal(change.limit, change.observed);
+        assert.equal(change.growthTolerance, 0);
+        if (change.previousExpected !== undefined && change.metric !== 'visit:timeline_cloned_event') {
+            if (change.metric === 'payload_reads') assert.ok(change.tolerance <= change.previousLimit! - change.previousExpected);
+            else assert.equal(change.previousLimit! - change.previousExpected, change.tolerance);
+        }
+        const budget = (change.state ? baseline.states![change.state].routes[change.route] : baseline.routes[change.route])[change.metric];
+        assert.deepEqual(budget, { expected: change.expected, tolerance: change.tolerance,
+            constantWithEvents: change.constantWithEvents, growthTolerance: change.growthTolerance });
+        const workKey = change.metric === 'payload_reads' ? 'payload_read:fixture'
+            : change.metric === 'file_hash:file' ? 'file_hash:fixture' : change.metric;
+        const measurement: NonNullable<WalkStep['measurement']> = change.metric.startsWith('file_probes:')
+            ? { phases_ms: {}, work: {}, io: { [change.metric.slice('file_probes:'.length)]: {
+                count: change.limit + 1, total_ms: 0, max_ms: 0, throws: 0 } } }
+            : { phases_ms: {}, work: { [workKey]: change.limit + 1 } };
+        const over = { ...step(0), route: change.route, counterState: change.state, measurement };
+        assert.ok(analyzeWalkMetrics([result([over])], baseline, false).anomalies
+            .some(entry => entry.kind === 'counter-budget' && entry.metric === change.metric), change.route + '/' + change.metric);
+    }
+    for (const probe of calibration.historyProbes) {
+        assert.equal(probe.after.timeline_events - probe.before.timeline_events, probe.historyAdded);
+        for (const metric of Object.keys(probe.before).filter(metric => metric.startsWith('subprocess:')
+            || metric.startsWith('file_probes:') || ['file_hash:file', 'payload_reads'].includes(metric))) {
+            assert.equal(probe.after[metric], probe.before[metric], metric);
+        }
+        assert.equal(probe.before['visit:timeline_cloned_event'] ?? 0, 0);
+        assert.equal(probe.after['visit:timeline_cloned_event'] ?? 0, 0);
+    }
+});
+
+test('all current subprocess calibration sections reject one extra call', () => {
+    const baseline = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-baseline.json', 'utf8')) as CounterBaseline;
+    const sections: Record<string, { routes: CounterBaseline['routes'] }> = { ordinary: baseline, ...baseline.states };
+    const currentBudgets = Object.entries(sections).flatMap(([state, section]) => Object.entries(section.routes)
+        .flatMap(([route, metrics]) => Object.entries(metrics).filter(([metric]) => metric.startsWith('subprocess:'))
+            .map(([metric, budget]) => [state + '|' + route + '|' + metric, budget] as const)))
+        .sort(([a], [b]) => a.localeCompare(b));
+    // Lock the complete separately accepted surface too; the original calibration hash above stays unchanged.
+    assert.equal(createHash('sha256').update(JSON.stringify(currentBudgets)).digest('hex'),
+        '4b09c41f314e7f5f80ebeccbf07dd0f3973889b83f3b3f77da64d1275afbb380');
+    const programs = new Set<string>();
+    for (const [state, section] of Object.entries(sections)) for (const [route, metrics] of Object.entries(section.routes)) {
+        for (const [metric, budget] of Object.entries(metrics)) {
+            if (!metric.startsWith('subprocess:')) continue;
+            const program = metric.slice('subprocess:'.length), limit = budget.expected + budget.tolerance;
+            programs.add(program);
+            for (const extra of [0, 1]) {
+                const current = { ...step(0), route, counterState: state === 'ordinary' ? undefined : state,
+                    measurement: { phases_ms: {}, work: { ['process:spawnSync:' + program + ':calibration-control']: limit + extra } } };
+                const failures = analyzeWalkMetrics([result([current])], baseline, false).anomalies
+                    .filter(entry => entry.kind === 'counter-budget' && entry.metric === metric);
+                assert.equal(failures.length, extra, state + '/' + route + '/' + metric);
+            }
+        }
+    }
+    assert.ok(programs.has('git'));
+    assert.ok(programs.has('icacls.exe'));
+    assert.ok(programs.has('powershell.exe'));
+});
+
+test('review fixes calibrate unique payload reads and the actual selection and native-ref routes', () => {
+    const calibration = readSelectionCounterCalibration() as SelectionCounterCalibration & { reviewFixes: {
+        payload: { before: number; after: number; namedInputs: Record<string, { before: number; after: number }>;
+            changes: Array<{ route: string; before: number; after: number; witnessId: string }> };
+        selectionRouteChanges: Array<{ metric: string; after: number; witnessId: string }>;
+        nativeRefCalibration: Array<{ route: string; referenceCommit: string; disposition: string;
+            acceptedNativeRefReads: Array<[string, number]>;
+            control: { route: string; nativeGit: number; commandGit: number; savedGit: number } }>;
+        freshnessRereads: Array<{ source: string; checks: string }>;
+        witnesses: Record<string, { route: string; command: string; counters: Record<string, number> }>;
+    } };
+    const fixes = calibration.reviewFixes;
+    assert.ok(fixes.payload.after < fixes.payload.before);
+    assert.equal(Object.keys(fixes.payload.namedInputs).length, 6);
+    for (const input of Object.values(fixes.payload.namedInputs)) {
+        assert.ok(input.before > 1);
+        assert.equal(input.after, 1);
+    }
+    assert.equal(fixes.payload.changes.length, 22);
+    for (const change of fixes.payload.changes) {
+        assert.ok(change.after < change.before, change.route);
+        const witness = fixes.witnesses[change.witnessId];
+        assert.equal(witness.route, change.route);
+        assert.equal(witness.counters.payload_reads, change.after);
+        const budget = calibration.changes.find(row => row.route === change.route && row.metric === 'payload_reads')!;
+        assert.equal(budget.limit, change.after);
+        assert.equal(budget.tolerance, 0);
+    }
+    assert.equal(fixes.selectionRouteChanges.length, 13);
+    for (const change of fixes.selectionRouteChanges) {
+        const witness = fixes.witnesses[change.witnessId];
+        assert.equal(witness.route, 'BLOCKED/task-test-selection');
+        assert.match(witness.command, /--full-suite-command/u);
+        assert.match(witness.command, /--focused-required-test-path/u);
+        assert.equal(witness.counters[change.metric], change.after);
+    }
+    assert.equal(fixes.nativeRefCalibration.length, 37);
+    for (const entry of fixes.nativeRefCalibration) {
+        assert.equal(entry.referenceCommit, '9cc56c65');
+        assert.equal(entry.control.route, entry.route);
+        assert.equal(entry.control.commandGit - entry.control.nativeGit, entry.control.savedGit);
+        assert.ok(entry.control.savedGit >= 0);
+        if (entry.control.savedGit) {
+            assert.equal(entry.disposition, 'accepted native-ref reads replacing Git subprocesses');
+            assert.ok(entry.acceptedNativeRefReads.some(([file, count]) => file.endsWith('/HEAD') && count === 1));
+        } else {
+            assert.equal(entry.disposition, 'retired native-ref attribution on this route');
+        }
+    }
+    assert.ok(fixes.freshnessRereads.length >= 5);
+    for (const reread of fixes.freshnessRereads) {
+        assert.ok(fs.existsSync(reread.source));
+        assert.ok(reread.checks.length > 0);
+    }
+});
+
+test('numeric and source-set envelopes stay finite and never permit constant-work growth', () => {
+    const baseline = preSelectionCounterBaseline();
     const evidence = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-calibration-evidence.json', 'utf8')) as {
         finishTolerance: { changes: Array<{ route: string; metric: string; previousLimit: number; additionalTolerance: number }> };
         round7CounterCalibration: {
@@ -318,7 +518,7 @@ test('numeric and source-set envelopes stay finite and never permit constant-wor
 });
 
 test('1.4.4 timeline calibrations are attributed and stop at the observed limit', () => {
-    const baseline = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-baseline.json', 'utf8')) as CounterBaseline;
+    const baseline = preSelectionCounterBaseline();
     const evidence = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-calibration-evidence.json', 'utf8')) as {
         release144TimelineCalibration: { changes: Array<{ route: string; state?: string; metric: string; previousExpected: number;
             expected: number; tolerance: number; previousLimit: number; observed: number; limit: number; commits: string[]; reason: string;
@@ -347,7 +547,7 @@ test('1.4.4 timeline calibrations are attributed and stop at the observed limit'
 });
 
 test('1.4.4 preflight snapshot ACL calibrations are attributed and bounded', () => {
-    const baseline = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-baseline.json', 'utf8')) as CounterBaseline;
+    const baseline = preSelectionCounterBaseline();
     const evidence = JSON.parse(fs.readFileSync('tests/node/synthetic/walk-counter-calibration-evidence.json', 'utf8')) as {
         release144SnapshotAclCalibration: { changes: Array<{ route: string; state?: string; metric: string;
             previousExpected: number; expected: number; tolerance: number; previousLimit: number; observed: number;
@@ -515,7 +715,7 @@ test('only a completed reset or an already-empty TODO task counts as reset', () 
 
 test('wrong gates run at each checkpoint as singles without changing other sweep variants', () => {
     const gates = ['implementation', 'quality-checklist', 'record-review-result', 'record-review-result', 'completion-gate', null];
-    const steps = gates.map((gate, index) => ({ ...step(index), gate, status: gate ? 'BLOCKED' : 'DONE', route: gate ? 'BLOCKED/' + gate : 'DONE/(done)' }));
+    const steps = gates.map((gate, index) => ({ ...step(index), gate, status: gate ? 'READY' : 'DONE', route: gate ? 'READY/' + gate : 'DONE/(done)' }));
     steps[1].reads = [{ path: 'bundle/runtime/T-preflight.json', kind: 'preflight' }];
     const baseline: WalkResult = { ...result(steps), reviewsByLane: { code: 1, test: 1 },
         events: ['IMPLEMENTATION_STARTED', 'COMPILE_GATE_PASSED', 'REVIEW_RECORDED', 'REVIEW_GATE_PASSED', 'COMPLETION_GATE_PASSED'].map(type => ({ type, details: {} })) };
@@ -530,10 +730,10 @@ test('wrong gates run at each checkpoint as singles without changing other sweep
     assert.ok(!wrong.some(entry => [1, 3].includes(entry.injection!.step)), 'Only checkpoints get wrong gates');
     assert.deepEqual(wrong.find(entry => entry.injection!.step === 2)?.injection!.undisturbed,
         { reviews: { code: 1, test: 1 }, milestones: ['COMPILE_GATE_PASSED', 'REVIEW_GATE_PASSED', 'COMPLETION_GATE_PASSED'],
-            restarts: {}, returnRoutes: ['BLOCKED/record-review-result'] });
+            restarts: {}, compiles: 1, returnRoutes: ['READY/record-review-result'] });
     const early = wrong.find(entry => entry.injection!.step === 2 && entry.injection!.disturbances[0].kind === 'wrong-gate'
         && entry.injection!.disturbances[0].gate === 'completion-gate');
-    assert.deepEqual(early?.injection!.undisturbed?.returnRoutes, ['BLOCKED/record-review-result', 'DONE/(done)'],
+    assert.deepEqual(early?.injection!.undisturbed?.returnRoutes, ['READY/record-review-result', 'DONE/(done)'],
         'Early legitimate work may advance to the step the baseline reaches after that gate');
     assert.ok(sweep.filter(entry => !wrong.includes(entry)).every(entry => !entry.injection!.undisturbed));
     // The same steps without checkpoint gates produce exactly the other variants, combinations and IDs included.
@@ -566,6 +766,20 @@ test('a wrong gate may refuse, but DONE after it must keep reviews and final-cyc
         'REVIEW_GATE_PASSED', 'COMPLETION_GATE_PASSED'), milestones), ['COMPILE_GATE_PASSED'], 'A compile before the implementation does not count');
     assert.deepEqual(missingWalkMilestones(events('IMPLEMENTATION_STARTED', 'COMPILE_GATE_PASSED', 'REVIEW_GATE_PASSED',
         'FULL_SUITE_VALIDATION_PASSED', 'COMPLETION_GATE_PASSED'), milestones), ['REVIEW_GATE_PASSED'], 'Order follows the baseline');
+    const restarted = (compiledPreflight: string) => [...events('IMPLEMENTATION_STARTED', 'COMPILE_GATE_PASSED', 'IMPLEMENTATION_STARTED'),
+        { type: 'COMPILE_GATE_PASSED', details: { preflight_hash_sha256: compiledPreflight } },
+        { type: 'COHERENT_CYCLE_RESTARTED', details: { preflight_sha256: 'new' } },
+        ...events('FULL_SUITE_VALIDATION_PASSED', 'REVIEW_GATE_PASSED', 'COMPLETION_GATE_PASSED')];
+    assert.deepEqual(missingWalkMilestones(restarted('new'), milestones), [], 'The restart compiled the new cycle itself');
+    assert.deepEqual(missingWalkMilestones(restarted('old'), milestones), ['COMPILE_GATE_PASSED'], 'A compile of another preflight does not count');
+    const refreshedOnce = { reviews: {}, milestones, restarts: {}, returnRoutes: [], compiles: 2 };
+    const early = { gate: 'build-review-context', eventsBefore: 1 }, restart = ['COHERENT_CYCLE_RESTARTED'];
+    assert.deepEqual(addedWalkRestarts(restarted('new'), refreshedOnce, early), [], 'The undisturbed task refreshes and compiles again as well');
+    assert.deepEqual(addedWalkRestarts(restarted('new'), { ...refreshedOnce, compiles: 1 }, early), restart);
+    assert.deepEqual(addedWalkRestarts(restarted('new'), refreshedOnce, { ...early, eventsBefore: 2 }), restart, 'A compile already passed before the wrong gate');
+    assert.deepEqual(addedWalkRestarts(restarted('new'), refreshedOnce, { ...early, gate: 'completion-gate' }), restart, 'Another wrong gate is not the examined cause');
+    assert.deepEqual(addedWalkRestarts([...restarted('new'), ...events('COHERENT_CYCLE_RESTARTED')], refreshedOnce, early), restart, 'Only one restart is the refresh');
+    assert.deepEqual(addedWalkRestarts(events('REVIEW_CYCLE_RESTARTED'), refreshedOnce, early), ['REVIEW_CYCLE_RESTARTED']);
 
     const scenario: WalkScenario = { id: 'wrong', edits: [], expectedReviews: {}, expectedModes: [],
         injection: { seed: 42, baseline: 'clean-pass', step: 0, gate: 'compile-gate', disturbances: [{ kind: 'wrong-gate', gate: 'completion-gate' }],
@@ -632,6 +846,60 @@ test('artifact discovery observes descriptor readers and excludes outputs; diges
         assert.equal(stale.task_id, 'T-WALK', 'Staleness must not become a foreign-task disturbance');
         assert.equal(stale.preflight_sha256, '0'.repeat(64));
         assert.throws(() => mutateSweepFile(root, { kind: 'delete-artifact', artifact: { kind: 'receipt', path: '../escape.json' } }), /escapes/);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('inputs of one random-named role map one to one by creation order; an input written inside the step is never planned', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-sweep-roles-'));
+    const runtime = path.join(root, 'garda-agent-orchestrator/runtime');
+    const write = (relative: string, seconds: number) => {
+        const file = path.join(runtime, relative);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '{}'); fs.utimesSync(file, seconds, seconds);
+        return file;
+    };
+    const proof = (digit: string, seconds: number) => {
+        const uuid = [8, 4, 4, 4, 12].map(length => digit.repeat(length)).join('-');
+        return write(`validation-output/task-test-proof-T-WALK-${uuid}/report-start-${uuid}.json`, seconds);
+    };
+    const output = 'tmp/reviews/T-WALK/code/review-output-' + 'a'.repeat(16) + '.md';
+    const plan = async (digits: string[]) => {
+        const files = digits.map((digit, index) => proof(digit, 1000 + index));
+        const before = existingArtifactInputs(root);
+        const reviewerOutput = write(output, 2000);
+        const { reads } = await captureArtifactReads(root, async () => {
+            for (const file of [...files, reviewerOutput]) { fs.readFileSync(file); fs.unlinkSync(file); }
+        }, before);
+        const walk = result([{ ...step(0), gate: 'completion-gate', reads }]);
+        return { reads, walk, sweep: buildSweepScenarios([{ scenario: { id: 'fixture', edits: [], expectedReviews: {}, expectedModes: [] }, result: walk }], 42) };
+    };
+    try {
+        const first = await plan(['f', '1']), second = await plan(['2', 'e']);
+        const roles = first.reads.map(read => [read.path.split('/').at(-2), read.ordinal, read.createdInStep]);
+        assert.deepEqual(roles.map(([, ordinal, inStep]) => [ordinal, inStep]), [[undefined, true], [0, undefined], [1, undefined]]);
+        assert.ok(String(roles[1][0]).endsWith('f'), 'The oldest input comes first, whatever its random name');
+        assert.deepEqual(first.sweep.map(entry => entry.id), second.sweep.map(entry => entry.id), 'Random names must not change replay IDs');
+        assert.ok(!first.sweep.some(entry => JSON.stringify(entry.injection).includes('review-output-')));
+        assert.ok(sweepApplicability(first.walk)[0].omitted.some(reason => reason.includes('review-output-<digest>.md: written by the agent inside this step')));
+        const replayed = [proof('9', 3000), proof('0', 3001)];
+        for (const read of first.reads.slice(1)) {
+            assert.equal(resolveSweepArtifact(root, read), path.resolve(replayed[read.ordinal!]));
+        }
+        assert.throws(() => resolveSweepArtifact(root, { ...first.reads[1], ordinal: undefined }), /uniquely/u);
+        const targets = first.reads.slice(1).map(read => resolveSweepArtifact(root, read));
+        mutateSweepFile(root, { kind: 'delete-artifact', artifact: first.reads[1] }, targets[0]);
+        mutateSweepFile(root, { kind: 'corrupt-artifact', artifact: first.reads[2] }, targets[1]);
+        assert.deepEqual(replayed.map(file => fs.existsSync(file) && fs.readFileSync(file, 'utf8')), [false, '{broken synthetic artifact\n'],
+            'A batch hits the files its inputs named before the first change');
+        proof('9', 3000);
+        fs.utimesSync(replayed[1], 3000, 3000);
+        assert.throws(() => resolveSweepArtifact(root, first.reads[1]), /no order of creation/u);
+        const tied = await captureArtifactReads(root, async () => { for (const file of replayed) fs.readFileSync(file); });
+        const tiedWalk = result([{ ...step(0), gate: 'completion-gate', reads: tied.reads }]);
+        const { applicable, omitted } = sweepApplicability(tiedWalk)[0];
+        assert.equal(tied.reads.length, 2);
+        assert.ok(!applicable.some(id => id.includes('report-start-')), 'Equal times give no order at discovery either');
+        assert.equal(omitted.filter(reason => reason.includes('has the same modification time')).length, 2);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -762,7 +1030,7 @@ test('a declared artifact loss accepts only its named refusal with a concrete op
     const scenario: WalkScenario = { id: 'fixture', edits: [], expectedReviews: {}, expectedModes: [],
         disturbanceReason: 'Delete the startup artifact after its native gate passed.',
         expectedBlockedGate: 'classify-change', expectedGuidance: /reset the task \(garda gate task-reset\), then enter it again/u };
-    const refusal = { ...step(0), gate: 'classify-change', status: 'BLOCKED', exitCode: 1,
+    const refusal = { ...step(0), gate: 'classify-change', status: 'WAITING_FOR_OPERATOR', exitCode: 1,
         output: 'Ask the operator to preserve the task evidence and source work, reset the task (garda gate task-reset), then enter it again.' };
     assert.equal(isExpectedWalkRefusal(scenario, refusal), true);
     for (const other of [
@@ -792,10 +1060,10 @@ test('a stale effect plan may name read-only inspection, while repeating rejecte
 test('a repeated gate may end in the out-of-order refusal only for itself and only when it changed nothing', () => {
     const scenario: WalkScenario = { id: 'fixture', edits: [], expectedReviews: {}, expectedModes: [],
         injection: { seed: 42, baseline: 'fixture', step: 0, gate: 'compile-gate', disturbances: [] } };
-    const route = { nextGate: 'full-suite-validation', status: 'BLOCKED', lane: '', commands: [],
+    const route = { nextGate: 'full-suite-validation', status: 'READY' as const, lane: '', commands: [],
         navigatorCommand: 'node garda-agent-orchestrator/bin/garda.js next-step --task-id "T-WALK" --repo-root "."' };
     const output = ['COMPILE_GATE_REFUSED', 'TaskId: T-WALK', formatOutOfOrderRefusal('compile-gate', 'T-WALK', route,
-        'The current compile pass is still valid; compiling again would invalidate the full-suite and review evidence bound to it.')].join('\n');
+        'The current compile pass is still valid; compiling again would invalidate the task-test and review evidence bound to it.')].join('\n');
     assert.equal(isOutOfOrderRefusal(output, 'compile-gate'), true);
     assert.equal(isOutOfOrderRefusal(output, 'build-review-context'), false, 'The refusal must name the gate that ran');
     assert.equal(isOutOfOrderRefusal(output.replace('COMPILE_GATE_REFUSED\n', ''), 'compile-gate'), false);
@@ -811,18 +1079,6 @@ test('a repeated gate may end in the out-of-order refusal only for itself and on
         assert.ok(compareWalk(scenario, { ...completed, steps: [{ ...step(0), repeatedCommand: rejected }] })
             .some(finding => finding.id === 'walk:repeated-command-failed:fixture:0'), JSON.stringify(rejected.stateUnchanged));
     }
-});
-
-test('post-DONE isolation is an explicit human handoff, without authorizing a stale lifecycle command', () => {
-    const reason = 'Post-DONE workspace drift detected. Do not reopen stale lifecycle gates automatically. Commit or isolate the already-completed task diff, or explicitly reopen/reset the task with operator confirmation.';
-    assert.equal(hasHumanRecovery(reason), true);
-    assert.equal(hasHumanRecovery('Post-DONE drift detected. Rerun completion-gate.', 'completion-gate'), false);
-    const scenario: WalkScenario = { id: 'fixture', edits: [], expectedReviews: {}, expectedModes: [],
-        injection: { seed: 42, baseline: 'fixture', step: 0, gate: 'post-done-drift', disturbances: [] } };
-    const legacy: WalkResult = { ...result([{ ...step(0), gate: 'post-done-drift', command: null, reason }]), outcome: 'agent_stuck',
-        sweep: { ...scenario.injection!, disturbances: [], applied: [] } };
-    assert.deepEqual(compareWalk(scenario, legacy).map(finding => finding.id), ['walk:ignored-instruction:fixture']);
-    assert.deepEqual(compareWalk(scenario, { ...legacy, outcome: 'blocked', detail: reason }), []);
 });
 
 test('pre-entry scope isolation and authenticated stdin transport are concrete refusals, not same-command retries', () => {
@@ -912,7 +1168,14 @@ test('a run without walk variables walks only the sample; full and sweep need an
     assert.deepEqual(discovery.scenarioIds, [...SAMPLE_WALK_SCENARIOS]);
     assert.equal(discovery.runSweep, false);
     assert.ok(discovery.timeoutMs <= 1_800_000, 'A normal run must stay inside a shard budget');
-    assert.equal(walkRunPlan({ GARDA_SYNTHETIC_WALK_LEVEL: 'full' }, ids).scenarioIds.length, ids.length);
+    // The stand gives its own sample walk a wider limit; explicit levels and selections stay unlimited.
+    assert.equal(walkRunPlan({ GARDA_SYNTHETIC_WALK_TIMEOUT_MS: String(STAND_SAMPLE_TIMEOUT_MS) }, ids).timeoutMs, 10_800_000);
+    assert.equal(walkRunPlan({ GARDA_SYNTHETIC_WALK_LEVEL: 'full', GARDA_SYNTHETIC_WALK_TIMEOUT_MS: '60000' }, ids).timeoutMs, Infinity);
+    for (const invalid of ['0', '-1', '1.5', 'soon']) {
+        assert.throws(() => walkRunPlan({ GARDA_SYNTHETIC_WALK_TIMEOUT_MS: invalid }, ids), /GARDA_SYNTHETIC_WALK_TIMEOUT_MS/u);
+    }
+    // Deep stack-review families rotate by seed and run only at the sweep level.
+    assert.deepEqual(walkRunPlan({ GARDA_SYNTHETIC_WALK_LEVEL: 'full' }, ids).scenarioIds, ids.filter(id => !id.startsWith('deep-stack-')));
     assert.equal(walkRunPlan({ GARDA_SYNTHETIC_WALK_LEVEL: 'sweep' }, ids).runSweep, true);
     assert.deepEqual(walkRunPlan({ GARDA_SYNTHETIC_WALK_ONLY: 'document-only' }, ids).scenarioIds, ['document-only']);
     assert.equal(walkRunPlan({ GARDA_SYNTHETIC_WALK_ONLY: 'sweep-clean-pass-s1-dabc-seed1' }, ids).runSweep, true);
@@ -932,15 +1195,13 @@ test('a run without walk variables walks only the sample; full and sweep need an
     for (const id of SAMPLE_WALK_SCENARIOS) assert.ok(ids.includes(id), id);
 });
 
-test('provider placeholders are filled in both the PowerShell and the POSIX shell form', () => {
-    // Linux CI has no provider marker, so next-step prints the POSIX environment reference.
-    assert.equal(usesPowerShellEnvironmentSyntax({}, 'win32'), true);
-    assert.equal(usesPowerShellEnvironmentSyntax({}, 'linux'), false);
+test('the provider placeholder is filled with the walk provider', () => {
     const command = (provider: string) => 'node garda.js gate enter-task-mode --task-id "T-WALK" --provider ' + provider + ' --repo-root "."';
-    for (const placeholder of ['"$env:GARDA_EXECUTION_PROVIDER"', '"$GARDA_EXECUTION_PROVIDER"', quoteProviderForCommand(null)]) {
-        assert.equal(fillProviderValues(command(placeholder), 'walk-task-0', ['src/app.ts']), command('"' + WALK_PROVIDER + '"'), placeholder);
+    // An entry command without a recorded provider asks for it with the placeholder.
+    for (const placeholder of [quoteProviderForCommand(null), '"<provider>"']) {
+        assert.equal(fillProviderValues(command(placeholder), 'walk-task-0'), command('"' + WALK_PROVIDER + '"'), placeholder);
     }
-    assert.equal(fillProviderValues(command('"Claude"'), 'walk-task-0', []), command('"Claude"'));
+    assert.equal(fillProviderValues(command('"Claude"'), 'walk-task-0'), command('"Claude"'));
 });
 
 
@@ -966,7 +1227,7 @@ test('unreadable event diagnostics preserve a native refusal but cannot admit ca
             expectedBlockedGate: 'task-events-summary', expectedGuidance: /repair original timeline/u };
         const result: WalkResult = { scenarioId: scenario.id, outcome: 'blocked', detail: 'repair original timeline',
             eventReadError: inspected.error, events: [], reviews: [], reviewsByLane: {}, steps: [{
-                index: 0, gate: 'task-events-summary', status: 'BLOCKED', command: null, reason: 'repair original timeline',
+                index: 0, gate: 'task-events-summary', status: 'WAITING_FOR_OPERATOR', command: null, reason: 'repair original timeline',
                 navigatorMs: 0, commandMs: 0, exitCode: null, output: '', taskEvents: 0, workspaceSha256: '', measurement: null,
                 eventReadError: inspected.error
             }] };

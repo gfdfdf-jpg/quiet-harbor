@@ -8,6 +8,7 @@ import {
     RuntimeMutationGenerationError,
     type RuntimeMutationGenerationSnapshot
 } from '../gate-runtime/runtime-mutation-generation';
+import { isLockFolderWriteDenied } from '../gate-runtime/timeline/lock-folder-permission';
 import { withFilesystemLock } from '../gate-runtime/timeline/task-events-locking';
 
 const CACHE_SCHEMA_VERSION = 1;
@@ -460,6 +461,33 @@ function persistCacheBestEffort(
 export function collectRuntimeToxinScanWithCache(
     options: CollectRuntimeToxinScanWithCacheOptions
 ): RuntimeToxinScanCacheValue {
+    try {
+        return collectScanThroughCache(options);
+    } catch (error: unknown) {
+        // Without write access the scan cannot be cached, but it can still be answered.
+        if (isLockFolderWriteDenied(error)) return collectStableScan(options).scan;
+        throw error;
+    }
+}
+
+/** Scan again while the runtime changes underneath; without a readable generation the scan cannot be confirmed or cached. */
+function collectStableScan(options: CollectRuntimeToxinScanWithCacheOptions): {
+    scan: RuntimeToxinScanCacheValue; generation: RuntimeMutationGenerationSnapshot | null;
+} {
+    for (let attempt = 0; attempt < MAX_STABLE_SCAN_ATTEMPTS; attempt += 1) {
+        const before = readGenerationForCache(options.orchestratorRoot);
+        const scan = options.collectFresh();
+        if (!before) return { scan, generation: null };
+        const after = readGenerationForCache(options.orchestratorRoot);
+        if (!after) return { scan: options.collectFresh(), generation: null };
+        if (generationMatches(before, after)) return { scan, generation: after };
+    }
+    throw new ToxinSnapshotCacheError(
+        `Runtime generation changed during ${MAX_STABLE_SCAN_ATTEMPTS} consecutive toxin scans.`
+    );
+}
+
+function collectScanThroughCache(options: CollectRuntimeToxinScanWithCacheOptions): RuntimeToxinScanCacheValue {
     if (!options.cacheEnabled) return options.collectFresh();
     const cachePath = resolveToxinSnapshotCachePath(options.runtimeRoot);
     const initialGeneration = readGenerationForCache(options.orchestratorRoot);
@@ -501,26 +529,18 @@ export function collectRuntimeToxinScanWithCache(
             const cacheAfterLock = readConfirmedCache(generationAfterLock);
             if (cacheAfterLock) return cacheAfterLock;
 
-            for (let attempt = 0; attempt < MAX_STABLE_SCAN_ATTEMPTS; attempt += 1) {
-                const generationBefore = readGenerationForCache(options.orchestratorRoot);
-                if (!generationBefore) return options.collectFresh();
-                const scan = options.collectFresh();
-                const generationAfter = readGenerationForCache(options.orchestratorRoot);
-                if (!generationAfter) return options.collectFresh();
-                if (!generationMatches(generationBefore, generationAfter)) continue;
+            const { scan, generation } = collectStableScan(options);
+            if (generation) {
                 persistCacheBestEffort(
                     cachePath,
                     options.orchestratorRoot,
-                    generationAfter,
+                    generation,
                     options.cleanupMaxAgeDays,
                     options.nowMs,
                     scan
                 );
-                return scan;
             }
-            throw new ToxinSnapshotCacheError(
-                `Runtime generation changed during ${MAX_STABLE_SCAN_ATTEMPTS} consecutive toxin scans.`
-            );
+            return scan;
         }
     ).result;
 }

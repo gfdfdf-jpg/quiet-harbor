@@ -1,22 +1,5 @@
 export type GateFlowPreflightPipelineValue<T> = T | Promise<T>;
 
-export const GATE_FLOW_PREFLIGHT_PIPELINE_STAGES = [
-    'parse',
-    'task-mode-evidence',
-    'preflight',
-    'timeline-readiness',
-    'emit'
-] as const;
-
-export type GateFlowPreflightPipelineStage = typeof GATE_FLOW_PREFLIGHT_PIPELINE_STAGES[number];
-
-export const GATE_FLOW_PREFLIGHT_PIPELINE_MIGRATION_CHECKLIST = {
-    compile: 'pilot-migrated',
-    review: 'migrated',
-    'full-suite': 'migrated',
-    recovery: 'migrated'
-} as const;
-
 export interface GateFlowParsedContext<TInput, TParsed> {
     readonly input: TInput;
     readonly parsed: TParsed;

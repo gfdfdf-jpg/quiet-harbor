@@ -1,7 +1,6 @@
 // Extracted from required-reviews-check.ts; keep behavior changes in the facade tests.
 export {
     REVIEW_CONTRACTS,
-    parseSkipReviews,
     resolveExpectedReviewVerdicts,
     testExpectedVerdict,
     validatePreflightForReview

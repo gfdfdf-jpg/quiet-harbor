@@ -3,6 +3,7 @@ import * as path from 'node:path';
 
 import { PRODUCT_NAME } from './launcher-constants';
 import { looksLikeSourceCheckout } from './root-discovery';
+import { BUNDLE_SOURCE_NAME, clearRuntimeBundle, loadRuntimeBundle } from './derivation-source-receipts';
 
 export interface CliMainModule {
     runCliMainWithHandling: (argv?: string[], packageRoot?: string) => Promise<void>;
@@ -102,6 +103,7 @@ function waitForRuntimeBuildLock(runtimeRoot: string, deadline: number): boolean
 }
 
 function clearRuntimeRequireCache(runtimeRoot: string): void {
+    clearRuntimeBundle(runtimeRoot);
     const normalizedRoot = path.resolve(runtimeRoot) + path.sep;
     for (const cachedPath of Object.keys(require.cache)) {
         if (path.resolve(cachedPath).startsWith(normalizedRoot)) {
@@ -130,7 +132,17 @@ function readJsonObject(filePath: string): Record<string, unknown> | null {
     }
 }
 
-function assessRuntimeManifest(runtimeRoot: string): string[] {
+/** The publication manifest, not file presence, decides bundle mode, so a removed bundle never runs leftover files. */
+function isBundledRuntime(runtimeRoot: string): boolean {
+    return isFile(path.join(runtimeRoot, BUNDLE_SOURCE_NAME))
+        || readJsonObject(getRuntimeManifestPath(runtimeRoot))?.bundle !== undefined;
+}
+
+function isUiTranslationAsset(relativePath: string): boolean {
+    return /^src\/reports\/ui\/(?:lang-packs\/garda-ui-|[a-z-]+-text\/lang\/)[a-z0-9_-]+\.json$/iu.test(relativePath);
+}
+
+function assessRuntimeManifest(runtimeRoot: string, validateUiLanguagePacks: boolean): string[] {
     const manifestPath = getRuntimeManifestPath(runtimeRoot);
     if (!fs.existsSync(manifestPath)) {
         return [];
@@ -144,6 +156,7 @@ function assessRuntimeManifest(runtimeRoot: string): string[] {
     const buildRoot = path.dirname(runtimeRoot);
     const missingFiles = manifest.files
         .filter((relativePath): relativePath is string => typeof relativePath === 'string')
+        .filter((relativePath) => validateUiLanguagePacks || !isUiTranslationAsset(relativePath))
         .filter((relativePath) => !isFile(path.join(buildRoot, ...relativePath.split('/'))));
 
     return missingFiles.slice(0, 8).map((relativePath) => (
@@ -222,14 +235,17 @@ function assessRuntimeLanguagePacks(runtimeRoot: string): string[] {
     return diagnostics;
 }
 
-export function assessRuntimeCandidate(runtimeRoot: string): RuntimeCandidateAssessment {
-    const missingRequiredFiles = SOURCE_CHECKOUT_RUNTIME_REQUIRED_FILES
+export function assessRuntimeCandidate(runtimeRoot: string, validateUiLanguagePacks = true): RuntimeCandidateAssessment {
+    const requiredFiles = isBundledRuntime(runtimeRoot)
+        ? ['index.js', path.join('cli', 'main.js'), BUNDLE_SOURCE_NAME]
+        : SOURCE_CHECKOUT_RUNTIME_REQUIRED_FILES;
+    const missingRequiredFiles = requiredFiles
         .filter((relativePath) => !isFile(path.join(runtimeRoot, relativePath)))
         .map((relativePath) => `Runtime required file is missing: ${relativePath}`);
     const diagnostics = [
         ...missingRequiredFiles,
-        ...assessRuntimeManifest(runtimeRoot),
-        ...assessRuntimeLanguagePacks(runtimeRoot)
+        ...assessRuntimeManifest(runtimeRoot, validateUiLanguagePacks),
+        ...(validateUiLanguagePacks ? assessRuntimeLanguagePacks(runtimeRoot) : [])
     ];
 
     return {
@@ -302,7 +318,83 @@ export function getRuntimeCandidates(packageRoot: string): string[] {
     return candidates;
 }
 
-export function loadCliMainModule(packageRoot: string): CliMainModule {
+function isNavigationRequest(argv: readonly string[]): boolean {
+    const [command, gate] = argv.filter(arg => arg !== '--no-color' && arg !== '--offline' && arg !== '--force-network');
+    return command?.trim() === 'next-step' || (command?.trim() === 'gate' && gate?.trim() === 'next-step');
+}
+
+function requireCliMainModule(runtimeRoot: string): CliMainModule {
+    if (isBundledRuntime(runtimeRoot)) {
+        return loadRuntimeBundle(runtimeRoot, 'cli/main.js') as CliMainModule;
+    }
+    return require(path.join(runtimeRoot, 'cli', 'main.js')) as CliMainModule;
+}
+
+/** Sleeps for the retry delay, or returns false when the deadline leaves no time for another attempt. */
+function pauseBeforeRetry(deadline: number): boolean {
+    const remainingMs = getRemainingMilliseconds(deadline);
+    if (remainingMs <= 0) {
+        return false;
+    }
+    sleepSync(Math.min(RUNTIME_LOAD_RETRY_DELAY_MS, remainingMs));
+    return true;
+}
+
+/**
+ * Loads one runtime candidate within its attempts and deadline. Returns null when the next candidate should be tried;
+ * a load error that no other candidate can answer is thrown. `sourceCheckoutAssessments` is null outside a source
+ * checkout, where candidates are loaded without an assessment.
+ */
+function loadRuntimeCandidate(
+    packageRoot: string,
+    runtimeRoot: string,
+    hasFallback: boolean,
+    validateUiLanguagePacks: boolean,
+    sourceCheckoutAssessments: RuntimeCandidateAssessment[] | null
+): CliMainModule | null {
+    const deadline = computeDeadline(
+        parsePositiveInteger(process.env[RUNTIME_LOAD_LOCK_TIMEOUT_ENV], 120_000)
+    );
+    for (let attempt = 1; attempt <= RUNTIME_LOAD_MAX_ATTEMPTS; attempt += 1) {
+        const isLastAttempt = attempt === RUNTIME_LOAD_MAX_ATTEMPTS;
+        waitForRuntimeBuildLock(runtimeRoot, deadline);
+        const assessment = sourceCheckoutAssessments && assessRuntimeCandidate(runtimeRoot, validateUiLanguagePacks);
+        if (assessment && !assessment.ready) {
+            sourceCheckoutAssessments.push(assessment);
+            clearRuntimeRequireCache(runtimeRoot);
+            if (isLastAttempt || !pauseBeforeRetry(deadline)) {
+                return null;
+            }
+            continue;
+        }
+        try {
+            return requireCliMainModule(runtimeRoot);
+        } catch (error: unknown) {
+            if (!isRecoverableLoadError(error)) {
+                throw error;
+            }
+            sourceCheckoutAssessments?.push(buildLoadErrorAssessment(runtimeRoot, error));
+            clearRuntimeRequireCache(runtimeRoot);
+            if (!isLastAttempt) {
+                waitForRuntimeBuildLock(runtimeRoot, deadline);
+                if (pauseBeforeRetry(deadline)) {
+                    continue;
+                }
+            }
+            if (hasFallback) {
+                return null;
+            }
+            if (isLastAttempt && sourceCheckoutAssessments) {
+                exitWithRuntimeBootstrapRemediation(packageRoot, sourceCheckoutAssessments);
+            }
+            throw error;
+        }
+    }
+    return null;
+}
+
+export function loadCliMainModule(packageRoot: string, argv: readonly string[] = []): CliMainModule {
+    const validateUiLanguagePacks = !isNavigationRequest(argv);
     const sourceCheckout = looksLikeSourceCheckout(packageRoot);
     const runtimeCandidates = getRuntimeCandidates(packageRoot);
     if (runtimeCandidates.length === 0) {
@@ -316,70 +408,17 @@ export function loadCliMainModule(packageRoot: string): CliMainModule {
         process.exit(1);
     }
 
-    let lastError: unknown = null;
-    const sourceCheckoutAssessments: RuntimeCandidateAssessment[] = [];
-
-    for (let index = 0; index < runtimeCandidates.length; index += 1) {
-        const runtimeRoot = runtimeCandidates[index];
-        const runtimeLoadDeadline = computeDeadline(
-            parsePositiveInteger(process.env[RUNTIME_LOAD_LOCK_TIMEOUT_ENV], 120_000)
+    const assessments: RuntimeCandidateAssessment[] = [];
+    for (const [index, runtimeRoot] of runtimeCandidates.entries()) {
+        const hasFallback = index < runtimeCandidates.length - 1;
+        const cliMainModule = loadRuntimeCandidate(
+            packageRoot, runtimeRoot, hasFallback, validateUiLanguagePacks, sourceCheckout ? assessments : null
         );
-        for (let attempt = 0; attempt < RUNTIME_LOAD_MAX_ATTEMPTS; attempt += 1) {
-            waitForRuntimeBuildLock(runtimeRoot, runtimeLoadDeadline);
-            if (sourceCheckout) {
-                const assessment = assessRuntimeCandidate(runtimeRoot);
-                if (!assessment.ready) {
-                    sourceCheckoutAssessments.push(assessment);
-                    clearRuntimeRequireCache(runtimeRoot);
-                    if (attempt < RUNTIME_LOAD_MAX_ATTEMPTS - 1) {
-                        const remainingMs = getRemainingMilliseconds(runtimeLoadDeadline);
-                        if (remainingMs <= 0) {
-                            break;
-                        }
-                        sleepSync(Math.min(RUNTIME_LOAD_RETRY_DELAY_MS, remainingMs));
-                        continue;
-                    }
-                    break;
-                }
-            }
-            try {
-                return require(path.join(runtimeRoot, 'cli', 'main.js')) as CliMainModule;
-            } catch (error: unknown) {
-                lastError = error;
-                const recoverable = isRecoverableLoadError(error);
-                const hasFallback = index < runtimeCandidates.length - 1;
-                if (!recoverable) {
-                    throw error;
-                }
-                if (sourceCheckout) {
-                    sourceCheckoutAssessments.push(buildLoadErrorAssessment(runtimeRoot, error));
-                }
-                clearRuntimeRequireCache(runtimeRoot);
-                if (attempt < RUNTIME_LOAD_MAX_ATTEMPTS - 1) {
-                    waitForRuntimeBuildLock(runtimeRoot, runtimeLoadDeadline);
-                    const remainingMs = getRemainingMilliseconds(runtimeLoadDeadline);
-                    if (remainingMs <= 0) {
-                        if (hasFallback) {
-                            break;
-                        }
-                        throw error;
-                    }
-                    sleepSync(Math.min(RUNTIME_LOAD_RETRY_DELAY_MS, remainingMs));
-                    continue;
-                }
-                if (!hasFallback) {
-                    if (sourceCheckout) {
-                        exitWithRuntimeBootstrapRemediation(packageRoot, sourceCheckoutAssessments);
-                    }
-                    throw error;
-                }
-                break;
-            }
+        if (cliMainModule) {
+            return cliMainModule;
         }
     }
 
-    if (sourceCheckout) {
-        exitWithRuntimeBootstrapRemediation(packageRoot, sourceCheckoutAssessments);
-    }
-    throw lastError;
+    // Outside a source checkout the last candidate either loads or throws, so only its assessments remain to report.
+    exitWithRuntimeBootstrapRemediation(packageRoot, assessments);
 }

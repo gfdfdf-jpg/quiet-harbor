@@ -448,6 +448,28 @@ test('runNodeFoundationTests applies a suite shard watchdog that the environment
     }
 });
 
+test('release readiness runs alone with at least thirty minutes of idle headroom', async context => {
+    const { buildResult, cleanup } = createBuildResultFixture();
+    context.after(cleanup);
+    const argv = process.argv;
+    context.after(() => { process.argv = argv; });
+    const file = toNodeTestFileArg(buildResult, addCompiledTestFile(buildResult, 'tests/node/repo/release-readiness.test.js'));
+    context.mock.method(mutableBuildModule, 'buildPublishRuntime', () => buildResult);
+    context.mock.method(mutableBuildModule, 'buildNodeFoundation', () => buildResult);
+    const calls: string[][] = [];
+    context.mock.method(mutableChildProcess, 'spawn', (_: string, args: string[]) => {
+        calls.push(args);
+        return createCompletingNodeTestChild();
+    });
+    const logs: string[] = [];
+    context.mock.method(console, 'log', (line: string) => logs.push(line));
+    process.argv = ['node', 'test.js', '--garda-shards', '2'];
+    assert.equal(await testModule.runNodeFoundationTests(), 0);
+    assert.deepEqual(calls.filter(args => args.includes(file)).map(args => args.filter(arg => arg.endsWith('.test.js'))), [[file]]);
+    const runtime = logs.find(line => line.includes('NODE_FOUNDATION_TEST_SHARD_RUNTIME')) ?? '';
+    assert.ok(Number(/timeout_ms=(\d+)/u.exec(runtime)?.[1]) >= 1_800_000, runtime);
+});
+
 test('explicit navigator walks keep heartbeats without a default shard deadline, with overrides respected', async (context) => {
     const { buildResult, cleanup } = createBuildResultFixture();
     context.after(cleanup);
@@ -2013,8 +2035,7 @@ test('duration fallback calibrates size in milliseconds and resists an outlier',
     assert.equal(uncalibrated[0].estimatedDurationMs, null);
 });
 
-test('forecast accuracy exposes the audited 6.42x underestimate and includes unknown work', () => {
-    // TASK.md preserves the audited ratio; normalized times retain it without inventing original wall times.
+test('forecast accuracy reports observed to estimated time and counts files without a measurement', () => {
     const fixture = { formerlyEstimatedMs: 1_000, observedMs: 6_420 };
     assert.match(formatDurationForecastAccuracy(fixture.formerlyEstimatedMs, fixture.observedMs),
         /estimated_wall_error_ms=5420 observed_to_estimated_ratio=6\.42$/);

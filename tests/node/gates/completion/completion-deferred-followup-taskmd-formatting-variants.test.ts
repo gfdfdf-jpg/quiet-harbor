@@ -5,11 +5,7 @@ import * as path from 'node:path';
 
 import { validateStrictDeferredReviewFollowups } from '../../../../src/gates/completion/completion-deferred-followups';
 
-// Tests for TASK.md formatting variants outside the canonical Active Queue contract.
-// These tests document current parser behavior (fail-closed for malformed inputs,
-// pass for accepted case-insensitive variants). No new formatting support is added;
-// no src/** files are modified. If a test exposes a desired behavior change, a
-// separate implementation task should be created.
+// TASK.md variants outside the canonical Active Queue format: malformed input fails closed.
 
 const FINDING_TEXT = 'Resolve the deferred formatting variant follow-up.';
 const ARTIFACT_REL = 'garda-agent-orchestrator/runtime/reviews/T-501-code.md';
@@ -75,8 +71,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // The regex /^##\s+Active Queue\s*$/i is case-insensitive: lowercase heading is treated
-            // as the Active Queue section and the follow-up row is found.
             assert.equal(result.status, 'PASS');
             assert.equal(result.matched_count, 1);
         } finally {
@@ -102,7 +96,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // ### is not matched by /^##\s+Active Queue\s*$/i; the section is never activated.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {
@@ -128,7 +121,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // The $ anchor in /^##\s+Active Queue\s*$/i rejects any non-whitespace suffix.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {
@@ -191,7 +183,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 '# TASK.md',
                 '',
                 '## Active Queue',
-                // Header has 10 columns — isTaskQueueHeader requires exactly 9.
                 '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes | Extra |',
                 '|---|---|---|---|---|---|---|---|---|---|',
                 '| T-501 | 🟨 IN_PROGRESS | P1 | tests | Parent task | gpt-5.4 | 2026-05-09 | strict | Active. | x |',
@@ -205,7 +196,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // isTaskQueueHeader rejects headers that don't have exactly 9 canonical cells.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {
@@ -222,7 +212,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 '',
                 '## Active Queue',
                 '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
-                // Separator has only 8 dashes — isTaskQueueSeparator requires exactly 9.
                 '|---|---|---|---|---|---|---|---|',
                 '| T-501 | 🟨 IN_PROGRESS | P1 | tests | Parent task | gpt-5.4 | 2026-05-09 | strict | Active. |',
                 `| T-502 | 🟦 TODO | P2 | tests | Deferred follow-up | gpt-5.4 | 2026-05-09 | balanced | Deferred from T-501 code review artifact ${ARTIFACT_REL}. Original finding: ${FINDING_TEXT} |`
@@ -248,7 +237,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
         const tempDir = fs.mkdtempSync(path.join(process.cwd(), 'tmp-taskmd-fmt-'));
         try {
             const artifactAbs = path.join(tempDir, ARTIFACT_REL);
-            // Row for T-502 has only 8 cells; the notes cell is absent.
             fs.writeFileSync(path.join(tempDir, 'TASK.md'), [
                 '# TASK.md',
                 '',
@@ -266,7 +254,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // Rows with cell count != 9 are skipped; no valid follow-up is found.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {
@@ -282,7 +269,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 '# TASK.md',
                 '',
                 '## Active Queue',
-                // "Description" replaces canonical "Notes" — isTaskQueueHeader rejects this.
                 '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Description |',
                 '|---|---|---|---|---|---|---|---|---|',
                 '| T-501 | 🟨 IN_PROGRESS | P1 | tests | Parent task | gpt-5.4 | 2026-05-09 | strict | Active. |',
@@ -296,7 +282,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // isTaskQueueHeader requires all 9 canonical cell names; a non-matching header is skipped.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {
@@ -320,7 +305,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // /^##\s+/ requires exactly two hashes; # Active Queue is not matched.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {
@@ -332,8 +316,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
         const tempDir = fs.mkdtempSync(path.join(process.cwd(), 'tmp-taskmd-fmt-'));
         try {
             const artifactAbs = path.join(tempDir, ARTIFACT_REL);
-            // The follow-up row T-502 appears AFTER the ## Backlog section header,
-            // so it should not be found.
             fs.writeFileSync(path.join(tempDir, 'TASK.md'), [
                 '# TASK.md',
                 '',
@@ -355,7 +337,6 @@ describe('validateStrictDeferredReviewFollowups — TASK.md formatting variants'
                 reviewFindings: makeFindings(artifactAbs)
             });
 
-            // A new ## heading exits the Active Queue; rows after it are not scanned.
             assert.equal(result.status, 'FAILED');
             assert.equal(result.matched_count, 0);
         } finally {

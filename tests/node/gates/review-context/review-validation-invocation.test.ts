@@ -8,8 +8,8 @@ import { readReviewContextTrustBoundaryAnalysis } from '../../../../src/gates/re
 import { inspectQualityValidationPhases } from '../../../../src/gates/quality-checklist/quality-checklist-validation-phases';
 import { readReviewValidationBytes } from '../../../../src/gates/review-context/review-validation-invocation';
 
-test('Q3 quality capture preserves the native byte reader above the retained Q2 bound', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-large-quality-'));
+test('a checklist file above 128 MiB is still read in full', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-large-quality-'));
     try {
         const file = path.join(root, 'quality.json');
         const size = 128 * 1024 * 1024 + 1;
@@ -27,8 +27,8 @@ test('Q3 quality capture preserves the native byte reader above the retained Q2 
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('Q3 quality capture preserves contained symbolic-link reads', t => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-linked-quality-'));
+test('a checklist file behind a link inside the workspace is read', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-linked-quality-'));
     try {
         const target = path.join(root, 'quality-target.json'), alias = path.join(root, 'quality.json');
         const bytes = Buffer.from('{"schema_version":1}\n');
@@ -46,8 +46,8 @@ test('Q3 quality capture preserves contained symbolic-link reads', t => {
 });
 
 
-test('Q3 quality analysis does not project accessor options into an ordinary memo key', t => {
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-quality-options-'));
+test('options with a changing property give the same trust-boundary analysis and do not affect later calls', t => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-quality-options-'));
     t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
     const applicable = { triggers: { security: true } }, plain = { repoRoot, taskId: null, preflightSha256: null, preflight: applicable };
     const native = readReviewContextTrustBoundaryAnalysis(plain);
@@ -64,8 +64,8 @@ test('Q3 quality analysis does not project accessor options into an ordinary mem
     });
 });
 
-test('Q3 quality phase options retain native accessor evaluation and cannot seed a false hit', t => {
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-phase-options-'));
+test('options with a changing property give the same validation-phase error and do not affect later calls', t => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-phase-options-'));
     t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
     const bound = { project_validation: { authority_sha256: 'a'.repeat(64) } };
     const plain = { repoRoot, taskId: 'T-Q3-PHASE', preflightSha256: null, preflight: bound, matrixRequired: false, matrix: null };

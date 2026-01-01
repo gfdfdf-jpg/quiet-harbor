@@ -37,8 +37,8 @@ function assertNativeAuthenticationIdentity(repoRoot: string, gitDirectory: stri
     });
 }
 
-test('Q3 migration authentication preserves native stat identity in an ordinary Git workspace', () => {
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-migration-native-'));
+test('a config migration record is bound to the file identity of an ordinary Git workspace', () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-migration-native-'));
     try {
         execFileSync('git', ['init', '--quiet', repoRoot]);
         const record = authenticateWorkflowMigration(repoRoot, {
@@ -49,8 +49,8 @@ test('Q3 migration authentication preserves native stat identity in an ordinary 
     } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
 });
 
-test('Q3 migration authentication retains the exact linked-worktree Git pointer', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-migration-pointer-'));
+test('checking a config migration record detects a changed .git pointer file of a linked worktree', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-migration-pointer-'));
     try {
         const repoRoot = path.join(root, 'worktree'), gitDirectory = path.join(root, 'git-metadata');
         fs.mkdirSync(repoRoot);
@@ -74,10 +74,10 @@ test('Q3 migration authentication retains the exact linked-worktree Git pointer'
 });
 
 
-test('Q3 native zero-device protocol identity is not replaced by descriptor-completed identity', {
+test('a config migration record stays valid when Windows reports device number zero for the workspace', {
     skip: process.platform !== 'win32'
 }, () => {
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q3-native-zero-'));
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-migration-zero-device-'));
     const native = require('node:fs') as { statSync: typeof fs.statSync };
     const original = native.statSync;
     try {

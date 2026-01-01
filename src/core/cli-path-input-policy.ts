@@ -67,17 +67,21 @@ export const CLI_PATH_INPUT_POLICIES: Readonly<Record<string, CliPathInputPolicy
     '--disposition-artifact-path': workspaceContained('Reads or writes task-owned findings disposition evidence.'),
     '--doc-impact-path': workspaceContained('Reads task-owned documentation impact evidence.'),
     '--events-root': workspaceContained('Reads repository-owned task timelines.'),
+    '--estimated-changed-files': nonFilesystem('Planned changed-file count of a decomposition decision, not a filesystem path.'),
     '--fast-path-max-changed-lines': nonFilesystem('Numeric preflight threshold.'),
     '--fast-path-max-files': nonFilesystem('Numeric preflight threshold.'),
     '--focused-required-test-path': workspaceContained('Names a focused repository test target.'),
     '--full-diff-path': workspaceContained('Reads or writes a repository-scoped diff artifact.'),
-    '--full-suite-artifact-path': workspaceContained('Reads or writes task-owned full-suite evidence.'),
+    '--full-suite-artifact-path': workspaceContained('Reads or writes task-owned task-test evidence.'),
     '--full-suite-report-files': {
         classification: 'workspace-expression',
         rationale: 'Bounded JSON report declarations; strict relative paths and byte limits are validated by the report contract and contained capture.'
     },
+    '--task-test-report-files': {
+        classification: 'workspace-expression',
+        rationale: 'Alias of --full-suite-report-files; the same contained report contract validates every declaration.'
+    },
     '--handshake-path': workspaceContained('Reads task-owned handshake evidence.'),
-    '--impact-analysis-path': workspaceContained('Reads task-owned remediation impact evidence.'),
     '--include-path': workspaceContained('Names a repository manifest member.'),
     '--include-paths': workspaceContained(
         'Names comma-, semicolon-, or newline-delimited repository manifest members.',
@@ -104,7 +108,6 @@ export const CLI_PATH_INPUT_POLICIES: Readonly<Record<string, CliPathInputPolicy
         classification: 'contextual',
         rationale: 'Gate outputs are repository-contained; html report output is explicitly operator-selected and may be external.'
     },
-    '--override-artifact-path': workspaceContained('Reads task-owned review override evidence.'),
     '--paths-config-path': workspaceContained('Reads repository-owned path classification policy.'),
     '--plan-path': workspaceContained('Reads a repository-owned task plan.'),
     '--planned-changed-file': workspaceContained('Names a planned repository scope file.'),

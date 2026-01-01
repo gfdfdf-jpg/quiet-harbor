@@ -200,8 +200,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
                 'Codex',
 
-                false,
-
                 'explicit_provider'
 
             );
@@ -435,8 +433,6 @@ describe('gates/completion — stage and evidence validation', () => {
                 'Codex',
 
                 'Codex',
-
-                false,
 
                 'explicit_provider'
 
@@ -674,8 +670,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
                 'Codex',
 
-                false,
-
                 'explicit_provider'
 
             );
@@ -907,8 +901,6 @@ describe('gates/completion — stage and evidence validation', () => {
                 'Codex',
 
                 'Codex',
-
-                false,
 
                 'explicit_provider'
 
@@ -1145,8 +1137,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
                 'Codex',
 
-                false,
-
                 'explicit_provider'
 
             );
@@ -1358,8 +1348,6 @@ describe('gates/completion — stage and evidence validation', () => {
                 'Codex',
 
                 'Codex',
-
-                false,
 
                 'explicit_provider'
 

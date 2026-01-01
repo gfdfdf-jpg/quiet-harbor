@@ -46,7 +46,7 @@ materializes the bundle into the project root.
 | Compromised npm package (supply-chain) | Arbitrary code execution at install or first run | Low | Lockfile pinning (`package-lock.json`), npm audit, CycloneDX SBOM generation ([docs/sbom.md](sbom.md)), gitleaks secret scanning ([docs/secret-scanning.md](secret-scanning.md)) |
 | Dependency confusion / typosquatting | Wrong package installed | Low | Scoped or unique package name, lockfile integrity, `npm install --prefer-offline` when possible |
 | Malicious post-install script | Code execution during `npm install` | Low | npm `ignore-scripts` option, code review of `package.json` scripts, CI reproducibility checks |
-| Materialization overwrites user files | Data loss or behavior change | Medium | Managed-block markers with sentinel comments, `upsertManagedBlock` preserves user content outside markers, preview/dry-run support for destructive operations |
+| Materialization overwrites user files | Data loss or behavior change | Medium | Managed-block markers with sentinel comments, managed-block writers preserve user content outside markers, preview/dry-run support for destructive operations |
 
 ### 2. Update / Rollback
 

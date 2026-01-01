@@ -5,6 +5,12 @@ import { EXIT_GATE_FAILURE } from '../../../exit-codes';
 import { getBundleCliCommand, getSourceCliCommand, resolveBundleNameForTarget } from '../../../../core/constants';
 import { PROJECT_MEMORY_MAP_WRITE_CONTRACT } from '../../../../core/project-memory';
 import {
+    canRenderProjectMemoryCommand,
+    PROJECT_MEMORY_MANUAL_COMMAND_GUIDANCE,
+    PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE,
+    PROJECT_MEMORY_WRITE_AUTHORIZATION_GUIDANCE
+} from '../../../../gates/project-memory-impact/project-memory-impact-next-step';
+import {
     PROJECT_MEMORY_IMPACT_ASSESSED_EVENT,
     PROJECT_MEMORY_IMPACT_BLOCKED_EVENT,
     assessProjectMemoryImpact
@@ -33,6 +39,10 @@ function quoteCliValue(value: string): string {
     return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+function formatInlineDiagnostic(value: string): string {
+    return value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ');
+}
+
 function toRepoDisplayPath(repoRoot: string, filePath: string): string {
     const resolvedRepoRoot = path.resolve(repoRoot);
     const resolvedPath = path.resolve(filePath);
@@ -53,33 +63,24 @@ function buildProjectMemoryRemediationCommand(
     const cliPrefix = isOrchestratorSourceCheckout(repoRoot)
         ? getSourceCliCommand()
         : getBundleCliCommand(resolveBundleNameForTarget(repoRoot));
-    const parts = [
-        `${cliPrefix} gate project-memory-impact`,
-        `--task-id ${quoteCliValue(artifact.task_id)}`,
-        `--mode ${quoteCliValue(artifact.mode)}`
-    ];
+    if (artifact.mode !== 'update' && artifact.mode !== 'strict') return null;
+    const inputs: Array<[string, string]> = [['--task-id', artifact.task_id], ['--mode', artifact.mode]];
     if (artifact.changed_files_source === 'preflight' && artifact.preflight_path) {
-        parts.push(`--preflight-path ${quoteCliValue(toRepoDisplayPath(repoRoot, artifact.preflight_path))}`);
+        inputs.push(['--preflight-path', toRepoDisplayPath(repoRoot, artifact.preflight_path)]);
     } else if (artifact.changed_files.length > 0) {
-        for (const changedFile of artifact.changed_files) {
-            parts.push(`--changed-file ${quoteCliValue(changedFile)}`);
-        }
+        for (const changedFile of artifact.changed_files) inputs.push(['--changed-file', changedFile]);
     } else if (artifact.preflight_path) {
-        parts.push(`--preflight-path ${quoteCliValue(toRepoDisplayPath(repoRoot, artifact.preflight_path))}`);
+        inputs.push(['--preflight-path', toRepoDisplayPath(repoRoot, artifact.preflight_path)]);
     }
+    if (!canRenderProjectMemoryCommand(cliPrefix, [...inputs.map(([, value]) => value), ...artifact.affected_memory_files])) return null;
+    const parts = [`${cliPrefix} gate project-memory-impact`,
+        ...inputs.map(([flag, value]) => `${flag} ${quoteCliValue(value)}`)];
+    // A blocked receipt is diagnostic, not a trusted source of command arguments.
     parts.push('--confirm-updated');
-    for (const file of artifact.update_evidence.updated_memory_files) {
-        parts.push(`--updated-memory-file ${quoteCliValue(file)}`);
-    }
-    const updated = new Set(artifact.update_evidence.updated_memory_files);
-    for (const file of artifact.affected_memory_files.filter((candidate) => !updated.has(candidate))) {
+    for (const file of artifact.affected_memory_files) {
         parts.push(`--skipped-memory-file ${quoteCliValue(file)}`);
     }
-    if (artifact.update_evidence.updated_memory_files.length === 0) {
-        parts.push('--skip-unchanged-candidates-rationale "Current project-memory content already covers these candidate files; no durable map change is needed for this task impact."');
-    } else {
-        parts.push('--skip-unchanged-candidates-rationale "Unedited candidate files already cover this task impact; only the listed project-memory files changed."');
-    }
+    parts.push(`--skip-unchanged-candidates-rationale ${quoteCliValue(PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE)}`);
     parts.push('--repo-root "."');
     return parts.join(' ');
 }
@@ -97,7 +98,7 @@ function formatProjectMemoryImpactOutput(input: {
         `Mode: ${artifact.mode}`,
         `Status: ${artifact.status}`,
         `UpdateNeeded: ${artifact.update_needed}`,
-        `WritesAllowed: ${artifact.writes_allowed}`,
+        `WritesAllowed: ${artifact.writes_allowed} (gate only: never edits project-memory files; not an agent permission verdict)`,
         `Artifact: ${normalizePath(input.artifactPath)}`
     ];
 
@@ -107,32 +108,39 @@ function formatProjectMemoryImpactOutput(input: {
             lines.push(`  - ${file}`);
         }
         lines.push(`MemoryWriteContract: ${PROJECT_MEMORY_MAP_WRITE_CONTRACT}`);
+        lines.push(`MemoryWriteAuthority: ${PROJECT_MEMORY_WRITE_AUTHORIZATION_GUIDANCE}`);
     }
     if (artifact.reasons.length > 0) {
         lines.push('Reasons:');
         for (const reason of artifact.reasons) {
-            lines.push(`  - ${reason.changed_file}: ${reason.reason}`);
+            lines.push(`  - ${formatInlineDiagnostic(reason.changed_file)}: ${formatInlineDiagnostic(reason.reason)}`);
         }
     }
     if (artifact.update_evidence.status !== 'NOT_REQUIRED') {
         lines.push(`UpdateEvidenceStatus: ${artifact.update_evidence.status}`);
         lines.push(`UpdateEvidence: ${normalizePath(input.updateArtifactPath)}`);
-        if (artifact.update_evidence.skipped_memory_files.length > 0) {
+        const skippedCandidates = artifact.update_evidence.skipped_memory_files
+            .filter(file => artifact.affected_memory_files.includes(file));
+        if (skippedCandidates.length > 0) {
             lines.push('SkippedCandidateMemoryFiles:');
-            for (const file of artifact.update_evidence.skipped_memory_files) {
-                lines.push(`  - ${file}`);
+            for (const file of skippedCandidates) {
+                lines.push(`  - ${formatInlineDiagnostic(file)}`);
             }
         }
     }
     if (artifact.violations.length > 0) {
         lines.push('Violations:');
         for (const violation of artifact.violations) {
-            lines.push(`- ${violation}`);
+            lines.push(`- ${formatInlineDiagnostic(violation)}`);
         }
     }
     const remediationCommand = buildProjectMemoryRemediationCommand(input.repoRoot, artifact);
     if (remediationCommand) {
+        lines.push('RemediationTemplate: verify every candidate before use. List actual edits with --updated-memory-file; keep only verified skips and replace the placeholder with concrete reasons.');
         lines.push(`RemediationCommand: ${remediationCommand}`);
+    } else if (artifact.status === 'BLOCKED' && (artifact.mode === 'update' || artifact.mode === 'strict')
+        && artifact.affected_memory_files.length > 0) {
+        lines.push(`RemediationTemplate: ${PROJECT_MEMORY_MANUAL_COMMAND_GUIDANCE}`);
     }
     lines.push(`Next: ${artifact.next_step}`);
     return lines;

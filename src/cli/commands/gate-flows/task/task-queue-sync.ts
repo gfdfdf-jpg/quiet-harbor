@@ -6,6 +6,7 @@ import { formatTaskQueueStatusCell, normalizeTaskQueueStatusCell, readTaskQueueS
 import { buildTaskQueueStatusContract, type TaskQueueStatusContract } from '../../../../core/task-queue-status-contract';
 import {
     formatActiveTaskQueueTable,
+    keepOriginalQueueFormatting,
     parseCanonicalActiveTaskQueue,
     parseTaskMdTableRow,
     replaceTaskMdTableCell,
@@ -75,6 +76,16 @@ function readTaskQueueStatusRows(content: string): TaskQueueStatusRow[] {
     return rows;
 }
 
+/** The rows of one task that a status change sees; duplicates are refused because only one could be changed. */
+export function findTaskQueueStatusRows(content: string, taskId: string): TaskQueueStatusRow[] {
+    const targetRows = readTaskQueueStatusRows(content).filter((row) => row.taskId === taskId);
+    if (targetRows.length > 1) {
+        throw new Error(`TASK.md has ${targetRows.length} rows for ${taskId} (lines `
+            + `${targetRows.map((row) => row.lineIndex + 1).join(', ')}); remove the duplicate before changing its status.`);
+    }
+    return targetRows;
+}
+
 export function readTaskQueueStatus(repoRoot: string, taskId: string): string | null {
     const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
     if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
@@ -126,6 +137,34 @@ export function withTaskQueueStatusSyncLock<T>(
     return withTaskQueueTransaction(taskPath, onLockFailure, operation);
 }
 
+/** Restore only the status changed by the failed closeout, under the same queue lock. */
+export function restoreTaskQueueStatusAfterFailedCloseout(
+    repoRoot: string, taskId: string, previousStatus: string, queueBeforeCloseout: string | null = null
+): string[] {
+    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
+    const restore = (): string[] => {
+        const originalContent = fs.readFileSync(taskPath, 'utf8');
+        const targetRows = readTaskQueueStatusRows(originalContent).filter(row => row.taskId === taskId);
+        if (targetRows.length !== 1 || !['DONE', previousStatus].includes(readTaskQueueStatusToken(targetRows[0].status) ?? '')) {
+            return ['TASK.md target status changed during finalization; preserve the current queue.'];
+        }
+        const row = targetRows[0];
+        const changedLine = replaceTaskMdTableCell(row.rawLine, 1, formatTaskQueueStatusCell(row.cells[1].raw, previousStatus));
+        if (!changedLine) return ['Could not restore the target TASK.md status.'];
+        const newline = originalContent.includes('\r\n') ? '\r\n' : '\n';
+        const lines = originalContent.split(/\r?\n/u);
+        lines[row.lineIndex] = changedLine;
+        const restored = lines.join(newline);
+        writeTaskQueueFile(taskPath, queueBeforeCloseout === null ? restored : keepOriginalQueueFormatting(restored, queueBeforeCloseout));
+        return [];
+    };
+    try {
+        return withTaskQueueStatusSyncLock(taskPath, message => [message], restore);
+    } catch (error: unknown) {
+        return [`TASK.md restore failed: ${getErrorMessage(error)}`];
+    }
+}
+
 export function syncTaskQueueStatusDetailed(repoRoot: string, taskId: string, nextStatus: string): TaskQueueStatusSyncResult {
     const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
     const statusContract = buildTaskQueueStatusContract(taskId);
@@ -159,21 +198,12 @@ export function syncTaskQueueStatusDetailed(repoRoot: string, taskId: string, ne
             const originalContent = fs.readFileSync(taskPath, 'utf8');
             const newline = originalContent.includes('\r\n') ? '\r\n' : '\n';
             const lines = originalContent.split(/\r?\n/);
-            const queueRows = readTaskQueueStatusRows(originalContent);
-            const targetRows = queueRows.filter((row) => row.taskId === taskId);
-            if (targetRows.length > 1) {
-                throw new Error(`TASK.md has ${targetRows.length} rows for ${taskId} (lines `
-                    + `${targetRows.map((row) => row.lineIndex + 1).join(', ')}); remove the duplicate before changing its status.`);
-            }
+            const targetRows = findTaskQueueStatusRows(originalContent, taskId);
             let changed = false;
             let taskFound = false;
             let previousStatus: string | null = null;
 
-            for (const row of queueRows) {
-                if (row.taskId !== taskId) {
-                    continue;
-                }
-
+            for (const row of targetRows) {
                 taskFound = true;
                 previousStatus = readTaskQueueStatusToken(row.status);
                 const updatedStatusCell = formatTaskQueueStatusCell(row.cells[1].raw, normalizedNextStatus);

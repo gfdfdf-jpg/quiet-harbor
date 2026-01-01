@@ -216,6 +216,9 @@ test('contained file previews reject foreign tokens and traversal without extens
         const allowed = await request(server, target, { referer: server.url });
         assert.equal(allowed.status, 200);
         assert.equal(allowed.body, 'contained preview');
+        const missing = await request(server, `/files?path=missing.preview&action_token=${token}`, { referer: server.url });
+        assert.equal(missing.status, 404);
+        assert.equal(missing.body, 'Requested file is unavailable.');
         assert.equal(allowed.headers['content-type'], 'text/plain; charset=utf-8');
         for (const headers of [{ referer: 'http://hostile.invalid/' }, {}, { origin: server.url.slice(0, -1), host: `rebind.invalid:${server.port}` }]) {
             assert.equal((await request(server, target, headers)).status, 403);

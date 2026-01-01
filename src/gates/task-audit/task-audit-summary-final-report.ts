@@ -1,4 +1,6 @@
 import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
+import { OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK } from '../../core/task-md-table';
+import { formatReviewerProviderModel } from '../../gate-runtime/review/reviewer-provider-model';
 import type { FinalCloseoutArtifact } from './task-audit-summary';
 import {
     getReviewIntegrityAttestation,
@@ -18,13 +20,15 @@ function createFinalUserReportSection(): FinalUserReportSection {
     return { preview: [], totalEntries: 0 };
 }
 
+/** Preview entries are stored escaped; `gardaSuffix` is Garda's own markup (e.g. ` -> <follow-up id>`) appended after escaping. */
 function appendFinalUserReportSectionEntry(
     section: FinalUserReportSection,
-    buildEntry: () => string
+    buildEntry: () => string,
+    gardaSuffix: () => string = () => ''
 ): void {
     section.totalEntries += 1;
     if (section.preview.length < MAX_FINAL_USER_REPORT_FINDING_PREVIEW) {
-        section.preview.push(buildEntry());
+        section.preview.push(formatFinalUserReportInlineText(buildEntry()) + gardaSuffix());
     }
 }
 
@@ -66,6 +70,39 @@ function formatFinalUserReportInlineText(value: unknown): string {
         .replace(/^(\d{1,9})([.)])(?=\s)/u, '$1\\$2');
 }
 
+/** A prelaunch wait shorter than this is ordinary launch overhead and stays out of the report line. */
+const MIN_REPORTED_PRELAUNCH_WAIT_MS = 60_000;
+
+// A blocking reviewer launch records delegation start only after the reviewer returned, so the
+// reviewer work time runs from the prepared launch (the same anchor as the output timing checks).
+function preparedLaunchDurationMs(entry: ReviewTimingAuditEntry): number | null | undefined {
+    const preparedMs = parseReviewTimingAuditTimestamp(entry.launch_prepared_at_utc);
+    const recordedMs = parseReviewTimingAuditTimestamp(entry.review_result_recorded_at_utc);
+    return preparedMs != null && recordedMs != null && recordedMs >= preparedMs
+        ? recordedMs - preparedMs
+        : entry.delegation_to_result_ms;
+}
+
+/**
+ * The active reviewer time runs from the recorded delegation start to the recorded launch completion when the
+ * reviewer output was not written before that delegation start. Time between the prepared launch and that
+ * delegation start (waiting, a failed earlier provider, a retry) is reported separately, never as review time.
+ */
+function formatReviewerWorkDuration(entry: ReviewTimingAuditEntry): string {
+    const delegatedMs = parseReviewTimingAuditTimestamp(entry.delegation_started_at_utc);
+    const completedMs = parseReviewTimingAuditTimestamp(entry.launch_completed_at_utc);
+    const outputMs = parseReviewTimingAuditTimestamp(entry.review_output_source_mtime_utc);
+    if (delegatedMs == null || completedMs == null || completedMs < delegatedMs || (outputMs != null && outputMs < delegatedMs)) {
+        return formatDurationMsAsMinutesSeconds(preparedLaunchDurationMs(entry));
+    }
+    const active = formatDurationMsAsMinutesSeconds(completedMs - delegatedMs);
+    const preparedMs = parseReviewTimingAuditTimestamp(entry.launch_prepared_at_utc);
+    const waitMs = preparedMs != null && delegatedMs >= preparedMs ? delegatedMs - preparedMs : null;
+    return waitMs != null && waitMs >= MIN_REPORTED_PRELAUNCH_WAIT_MS
+        ? `${active} active, ${formatDurationMsAsMinutesSeconds(waitMs)} waiting before delegation`
+        : active;
+}
+
 function formatDurationMsAsMinutesSeconds(durationMs: number | null | undefined): string {
     if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0) {
         return 'unknown';
@@ -100,9 +137,11 @@ function selectPreferredFinalUserReportTimingEntries(
     timingEntries: readonly ReviewTimingAuditEntry[],
     reviewType: string,
     limit: number
-): { entries: ReviewTimingAuditEntry[]; totalEligibleEntries: number } {
+): { entries: ReviewTimingAuditEntry[]; totalEligibleEntries: number; latest: ReviewTimingAuditEntry | null } {
     const selected: Array<{ entry: ReviewTimingAuditEntry; index: number }> = [];
     let totalEligibleEntries = 0;
+    // The newest fresh attempt is the review the lane accepted (a kept review stands for it).
+    let latest: ReviewTimingAuditEntry | null = null;
     for (let index = 0; index < timingEntries.length; index += 1) {
         countNextStepWork('visit:task-audit-summary-final-report:event:105');
         const entry = timingEntries[index];
@@ -110,6 +149,7 @@ function selectPreferredFinalUserReportTimingEntries(
             continue;
         }
         totalEligibleEntries += 1;
+        if (!latest || getReviewTimingAuditSortTimestamp(entry) >= getReviewTimingAuditSortTimestamp(latest)) latest = entry;
         if (limit <= 0) {
             continue;
         }
@@ -131,7 +171,8 @@ function selectPreferredFinalUserReportTimingEntries(
     }
     return {
         entries: selected.map(({ entry }) => entry),
-        totalEligibleEntries
+        totalEligibleEntries,
+        latest
     };
 }
 
@@ -205,7 +246,7 @@ function buildUnescapedFinalUserReportReviewLine(
     const authenticatedTimedCount = Math.min(attemptCount, timingSelection.totalEligibleEntries);
     const durations = countNextStepArrayCopy('visit:task-audit-summary-final-report:copy:204', timingSelection.entries
         .slice(0, attemptCount))
-        .map((entry) => (countNextStepWork('visit:task-audit-summary-final-report:event:204'), formatDurationMsAsMinutesSeconds(entry.delegation_to_result_ms)));
+        .map((entry) => (countNextStepWork('visit:task-audit-summary-final-report:event:204'), formatReviewerWorkDuration(entry)));
     const omittedDurationCount = Math.max(0, authenticatedTimedCount - durations.length);
     if (omittedDurationCount > 0) {
         durations.push(`${omittedDurationCount} more duration(s); see machine-readable closeout evidence`);
@@ -215,7 +256,33 @@ function buildUnescapedFinalUserReportReviewLine(
         durations.push(missingDurationCount === 1 ? 'unknown' : `unknown x${missingDurationCount}`);
     }
     const durationSuffix = durations.length > 0 ? ` (${durations.join(' / ')})` : '';
-    return `${boundedReviewType}(${attemptCount}): ${normalizedVerdict}${durationSuffix}`;
+    return `${boundedReviewType}(${attemptCount}): ${normalizedVerdict}${durationSuffix}`
+        + formatReviewerProviderModelSuffix(timingSelection.entries, timingSelection.latest);
+}
+
+/**
+ * Distinct declared reviewer provider/model values of the shown attempts in round order, always including the
+ * accepted (newest) attempt even when the preview of the oldest attempts leaves it out; none declared keeps the line
+ * unchanged. When only some rounds declared a reviewer, the other rounds stay visibly unrecorded instead of being
+ * attributed to a declared provider of another round.
+ */
+function formatReviewerProviderModelSuffix(entries: readonly ReviewTimingAuditEntry[],
+    accepted: ReviewTimingAuditEntry | null): string {
+    const shown = accepted && !entries.includes(accepted) ? [...entries, accepted] : entries;
+    if (!shown.some((entry) => formatReviewerProviderModel(entry))) return '';
+    const labels: string[] = [];
+    for (const entry of shown) {
+        const label = formatReviewerProviderModel(entry) || formatUnrecordedReviewerProvider(entry);
+        if (!labels.includes(label)) labels.push(label);
+    }
+    return `; reviewer: ${labels.map((label) => normalizeBoundedFinalUserReportInlineText(
+        label, MAX_FINAL_USER_REPORT_REVIEW_COMPONENT_CHARACTERS)).join(' / ')}`;
+}
+
+/** Names the reviewer agent of a round without declared provider metadata; the provider itself stays unknown. */
+function formatUnrecordedReviewerProvider(entry: ReviewTimingAuditEntry): string {
+    const agent = /^agent:([^:\s]+):/u.exec(String(entry.reviewer_identity || ''))?.[1];
+    return agent ? `provider unrecorded (agent ${agent})` : 'provider unrecorded';
 }
 
 function buildReviewTimingWarning(closeout: FinalCloseoutArtifact, attestation: ReviewIntegrityAttestation): string {
@@ -225,22 +292,94 @@ function buildReviewTimingWarning(closeout: FinalCloseoutArtifact, attestation: 
         return 'WARNING: review accepted, but timing looked unusual; operator may double-check.';
     }
     if (attestation.completion_allowed !== true || attestation.status === 'DEGRADED_OR_UNVERIFIABLE') {
+        if (isInapplicableAggregateParentReviewObservation(closeout, attestation)) {
+            return `Direct parent reviews: not applicable; ${attestation.observed_issues.length} observation(s) on earlier `
+                + 'parent review artifacts do not affect the child acceptance.';
+        }
         return `WARNING: review evidence is degraded or unverifiable. ${attestation.reason}`;
     }
     return 'none';
 }
 
+/**
+ * A decomposed parent requires no direct review: its acceptance rests on child SOURCE provenance. Observations on its
+ * own earlier review artifacts are then inapplicable, unless they report missing, corrupt or fabricated evidence.
+ */
+function isInapplicableAggregateParentReviewObservation(closeout: FinalCloseoutArtifact, attestation: ReviewIntegrityAttestation): boolean {
+    return Boolean(closeout.aggregate_acceptance)
+        && attestation.enforcement_mode === 'ADVISORY'
+        && attestation.required_review_count === 0
+        && attestation.completion_allowed === true
+        && attestation.missing_or_unverifiable_artifacts_observed !== true
+        && attestation.fabricated_artifacts_observed !== true;
+}
+
+function formatAggregateAcceptanceLines(closeout: FinalCloseoutArtifact): string[] {
+    const acceptance = closeout.aggregate_acceptance;
+    if (!acceptance) return [];
+    const accepted = acceptance.accepted_children.map((child) => child.basis === 'commit'
+        ? `${child.task_id} (commit ${child.commit_sha.slice(0, 12)})`
+        : `${child.task_id} (${child.basis === 'native-completion' ? 'native DONE' : 'audited no-op'})`);
+    const acceptedIds = new Set(acceptance.accepted_children.map((child) => child.task_id));
+    const pending = acceptance.child_task_ids.filter((taskId) => !acceptedIds.has(taskId));
+    const lines = [
+        '',
+        'Child acceptance:',
+        `Status: ${acceptance.status === 'ACCEPTED' ? 'accepted' : 'incomplete'}`,
+        `Accepted children: ${accepted.length > 0 ? accepted.join(', ') : 'none proven'}`
+    ];
+    if (acceptance.status !== 'ACCEPTED' && pending.length > 0) lines.push(`Not yet proven: ${pending.join(', ')}`);
+    const nativeCompletion = acceptance.accepted_children.some(child => child.basis === 'native-completion');
+    lines.push(nativeCompletion
+        ? 'Basis: authenticated native child closeouts; no SOURCE, direct parent review or parent test run is claimed.'
+        : 'Basis: each child\'s own completed task and SOURCE provenance; no direct parent review or parent test run is claimed.');
+    return lines.map((line) => (line ? formatFinalUserReportInlineText(line) : line));
+}
+
 function buildFullSuiteResult(closeout: FinalCloseoutArtifact): string {
     const status = String(closeout.workflow?.full_suite_timeout?.status || '').trim();
+    const gate = closeout.workflow?.check_results?.task_test_gate;
+    // A passing artifact without a current-cycle gate pass belongs to another file version: never report it as passed.
+    if (status.toUpperCase() === 'PASSED' && gate !== 'PASS') {
+        return 'latest passing run is not confirmed for the current files';
+    }
     if (status) {
         return status.toLowerCase();
     }
-    if (closeout.workflow?.mandatory_full_suite_enabled !== true) {
+    if (closeout.aggregate_acceptance) {
+        return 'no direct parent run; see child acceptance';
+    }
+    if (gate === 'PASS') return 'passed';
+    if (gate === 'FAIL') return 'failed';
+    if (closeout.workflow?.mandatory_full_suite_enabled === false) {
         return 'not required';
     }
-    return closeout.status === 'READY' && closeout.audit_status === 'PASS'
-        ? 'passed'
-        : 'result unavailable';
+    return 'result unavailable';
+}
+
+const CHECK_GATE_LABELS: Readonly<Record<string, string>> = {
+    PASS: 'passed', FAIL: 'failed', MISSING: 'not confirmed for the current files', NOT_REQUIRED: 'not required'
+};
+
+/**
+ * Build status and selected checks, apart from the task test run. A count appears only when the bounded read saw
+ * every confirmed run; distinct commands are counted once, so a repeated run never adds to the count.
+ */
+function formatCheckResultLines(closeout: FinalCloseoutArtifact): string[] {
+    const results = closeout.workflow?.check_results;
+    const label = closeout.workflow?.full_suite_timeout?.task_selection === true
+        ? 'Additional targeted tests (current files)'
+        : 'Targeted tests (current files)';
+    if (!results) return closeout.aggregate_acceptance ? [] : ['Build: result unavailable', `${label}: result unavailable`];
+    const selected = results.selected_checks;
+    const build = `Build: ${CHECK_GATE_LABELS[results.compile_gate] ?? 'unknown'}`;
+    if (closeout.workflow?.full_suite_timeout?.task_selection === true && selected.status === 'NONE') {
+        return [build];
+    }
+    const summary = selected.status === 'UNAVAILABLE' ? 'unavailable (no current authenticated binding)'
+        : selected.status === 'NONE' ? 'none confirmed for the current files'
+            : selected.count_complete ? `passed, ${selected.commands.length} distinct command(s)` : 'passed (count unavailable)';
+    return [build, `${label}: ${summary}`];
 }
 
 function appendExceptionalFullSuiteLines(
@@ -272,12 +411,14 @@ function appendExceptionalFullSuiteLines(
 }
 
 function buildReviewFindingSections(closeout: FinalCloseoutArtifact): {
+    deferred: number;
     nonBlocking: FinalUserReportSection;
     followUps: FinalUserReportSection;
     blockers: FinalUserReportSection;
     residualRisks: FinalUserReportSection;
 } {
     const sections = {
+        deferred: 0,
         nonBlocking: createFinalUserReportSection(),
         followUps: createFinalUserReportSection(),
         blockers: createFinalUserReportSection(),
@@ -289,29 +430,33 @@ function buildReviewFindingSections(closeout: FinalCloseoutArtifact): {
     }
     const materializedFollowUpTaskIds = new Set<string>();
     for (const lane of summary.lanes) {
-        for (const id of lane.remaining_blocker_ids) {
-            const retainedItem = lane.findings.find((item) => (
-                item.id === id
-                && item.source_rule === 'review_follow_up_task_closure_policy.forbid_child_tasks'
-            ));
-            appendFinalUserReportSectionEntry(sections.blockers, () => retainedItem
-                ? `${lane.review_type}/${id} retained in the current F task; descendant creation prohibited`
-                : `${lane.review_type}/${id}`);
-        }
+        const blockers = new Map<string, string>(lane.remaining_blocker_ids.map(id => [id, '']));
+        const recheckMark = lane.files_changed_since_review ? OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK : '';
         for (const item of lane.findings) {
             const requiresFollowUp = item.action === 'create_follow_up';
             const hasMaterializedFollowUp = requiresFollowUp
                 && !!item.follow_up_task_id
                 && item.materialization_status === 'MATERIALIZED';
             const missingRequiredFollowUp = requiresFollowUp && !hasMaterializedFollowUp;
-            if (item.kind === 'finding' && !item.blocking && !missingRequiredFollowUp) {
+            if (missingRequiredFollowUp) {
+                blockers.set(item.id, ' has no materialized follow-up');
+            } else if (item.blocking || blockers.has(item.id)) {
+                blockers.set(item.id, item.source_rule === 'review_follow_up_task_closure_policy.forbid_child_tasks'
+                    ? ' retained in the current F task; descendant creation prohibited'
+                    : '');
+            } else if (item.kind === 'finding') {
+                if (hasMaterializedFollowUp) sections.deferred += 1;
                 appendFinalUserReportSectionEntry(sections.nonBlocking, () => (
                     `${lane.review_type}/${item.id} (${item.severity}): ${item.title || item.description}`
                     + (item.source_rule === 'review_follow_up_task_closure_policy.skip_low_findings'
                         ? ' [ignored by F-task skip-low policy]'
                         : '')
-                    + (item.follow_up_task_id ? ` -> ${item.follow_up_task_id}` : '')
-                ));
+                ), () => (item.follow_up_task_id
+                    ? ` -> ${formatFinalUserReportInlineText(item.follow_up_task_id)}`
+                    : (summary.review_follow_up_task_closure_policy && item.severity === 'low'
+                        && item.source_rule === 'review_finding_policy.findings.low'
+                        ? ` -> TASK.md "Open LOW review findings"${recheckMark}`
+                        : '')));
             }
             if (
                 hasMaterializedFollowUp
@@ -320,21 +465,47 @@ function buildReviewFindingSections(closeout: FinalCloseoutArtifact): {
                 materializedFollowUpTaskIds.add(item.follow_up_task_id!);
                 appendFinalUserReportSectionEntry(sections.followUps, () => item.follow_up_task_id!);
             }
-            if (missingRequiredFollowUp) {
-                appendFinalUserReportSectionEntry(
-                    sections.blockers,
-                    () => `${lane.review_type}/${item.id} has no materialized follow-up`
-                );
-            }
             if (item.kind === 'residual_risk') {
                 appendFinalUserReportSectionEntry(
                     sections.residualRisks,
-                    () => `${lane.review_type}/${item.id}: ${item.description}`
+                    () => `${lane.review_type}/${item.id}: ${item.description}`,
+                    () => (item.action === 'ignore' ? recheckMark : '')
                 );
             }
         }
+        for (const [id, reason] of blockers) {
+            appendFinalUserReportSectionEntry(sections.blockers, () => `${lane.review_type}/${id}${reason}`);
+        }
     }
     return sections;
+}
+
+function appendReviewFindingTotals(
+    lines: string[],
+    closeout: FinalCloseoutArtifact,
+    sections: ReturnType<typeof buildReviewFindingSections>
+): void {
+    const attempts = closeout.review_attempt_summary;
+    const findings = attempts?.findings_by_severity;
+    const incompleteHistory = attempts?.review_types.some(type => type.missing_or_invalid_count > 0 || type.evidence_lost_count);
+    const audit = closeout.review_findings_audit;
+    if (findings) {
+        const { critical, high, medium, low } = findings;
+        const label = incompleteHistory ? 'Known findings (incomplete history)' : 'Findings across all rounds';
+        lines.push(`${label}: ${critical + high + medium + low} (${critical}C ${high}H ${medium}M ${low}L)`);
+    } else if (audit?.lanes.length) {
+        const clean = !incompleteHistory && attempts && attempts.total_attempts > 0
+            && audit.finding_count === 0 && audit.status === 'CLEAR'
+            && attempts.review_types.every(type => type.fail_count === 0);
+        lines.push(`Findings across all rounds: ${clean ? '0' : 'unavailable'}`);
+    }
+    if (audit?.lanes.length) {
+        const incomplete = audit.status === 'INCOMPLETE' ? ' (incomplete audit)' : '';
+        lines.push(`Current review items${incomplete}: blocking ${sections.blockers.totalEntries}, `
+            + `deferred ${sections.deferred}, residual risks ${sections.residualRisks.totalEntries}`);
+    } else if (findings) {
+        lines.push('Current review items: unavailable');
+    }
 }
 
 function formatFinalUserReportSectionEntries(
@@ -342,7 +513,7 @@ function formatFinalUserReportSectionEntries(
     entryLabel: string,
     emptyEntry: string = 'none'
 ): string[] {
-    const entries = section.preview.map((entry) => formatFinalUserReportInlineText(entry));
+    const entries = [...section.preview];
     if (section.totalEntries > section.preview.length) {
         entries.push(formatFinalUserReportInlineText(
             `${section.totalEntries - section.preview.length} more ${entryLabel}(s); `
@@ -398,24 +569,31 @@ export function formatFinalUserReport(closeout: FinalCloseoutArtifact): string {
     reviewSection.totalEntries = reviewEntries.totalEntries;
     for (const [reviewType, verdict] of reviewEntries.preview) {
         countNextStepWork('visit:task-audit-summary-final-report:event:397');
-        reviewSection.preview.push(buildUnescapedFinalUserReportReviewLine(
+        reviewSection.preview.push(formatFinalUserReportInlineText(buildUnescapedFinalUserReportReviewLine(
             reviewType,
             verdict,
             timingEntries,
             closeout
-        ));
+        )));
     }
     const lines = [
         'GARDA FINAL REPORT',
         '',
         `Task: ${formatFinalUserReportInlineText(closeout.task_id)}`,
         `Status: ${taskStatus}`,
+        ...(closeout.opened_by ? [`Opened by: ${formatFinalUserReportInlineText(closeout.opened_by)}`] : []),
         '',
         'Reviews:'
     ];
-    lines.push(...formatFinalUserReportSectionEntries(reviewSection, 'review', 'none required'));
+    lines.push(...formatFinalUserReportSectionEntries(reviewSection, 'review',
+        closeout.aggregate_acceptance ? 'none required on the parent' : 'none required'));
+    const findingSections = buildReviewFindingSections(closeout);
+    appendReviewFindingTotals(lines, closeout, findingSections);
     const closurePolicy = closeout.review_findings_audit?.review_follow_up_task_closure_policy;
-    if (closurePolicy) {
+    // Print the F-task policy line only when it changed the outcome; all-zero counters are noise.
+    if (closurePolicy && (closurePolicy.ignored_low_findings_count > 0
+        || closurePolicy.retained_current_task_count > 0
+        || closurePolicy.prohibited_descendant_creation_count > 0)) {
         lines.push('');
         lines.push(
             `F-task closure policy: skip_low_findings=${closurePolicy.skip_low_findings}; `
@@ -426,8 +604,12 @@ export function formatFinalUserReport(closeout: FinalCloseoutArtifact): string {
         );
     }
     lines.push('');
-    lines.push(`Full suite: ${formatFinalUserReportInlineText(buildFullSuiteResult(closeout))}`);
-    const findingSections = buildReviewFindingSections(closeout);
+    const testResult = formatFinalUserReportInlineText(buildFullSuiteResult(closeout));
+    if (closeout.workflow?.full_suite_timeout?.task_selection) {
+        lines.push('Selected task tests: ' + testResult, 'Full test suite: not confirmed by task selection');
+    } else lines.push('Full test suite: ' + testResult);
+    lines.push(...formatCheckResultLines(closeout));
+    lines.push(...formatAggregateAcceptanceLines(closeout));
     pushReportSection(lines, 'Non-blocking findings', findingSections.nonBlocking, 'finding');
     pushReportSection(lines, 'Follow-ups', findingSections.followUps, 'follow-up');
     if (closeout.blocker) {

@@ -16,7 +16,7 @@ function staleCompletionAfterDocsReentry(): WalkScenario {
         edits: [{ path: 'docs/guide.md', append: 'Clarify the existing behavior.\n' }],
         expectedReviews: {}, expectedModes: [],
         disturbanceReason: 'Explicit native re-entry after docs-only completion, followed by an ordinary docs-only scope extension.',
-        expectedBlockedGate: 'completion-gate', expectedGuidance: /previous completion gate pass exists, but it is older than the latest task-mode entry/u,
+        expectedBlockedGate: 'completion-gate', expectedTerminalStatus: 'READY', expectedGuidance: /previous completion gate pass exists, but it is older than the latest task-mode entry/u,
         prepare: async (root, steps) => {
             if (!steps.length) reentered = false;
             const last = steps.at(-1);
@@ -51,7 +51,7 @@ function compileRevertedProtectedDrift(): WalkScenario {
             manifest.name = 'garda-agent-orchestrator';
             fs.writeFileSync(file, JSON.stringify(manifest));
             fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
-            fs.writeFileSync(path.join(root, 'bin/garda.js'), 'require("../garda-agent-orchestrator/bin/garda.js");\n');
+            fs.writeFileSync(path.join(root, 'bin/garda.js'), 'void require("../garda-agent-orchestrator/bin/garda.js").main();\n');
             fs.mkdirSync(path.join(root, 'src/gates'), { recursive: true });
             fs.writeFileSync(path.join(root, 'src/gates/inherited.ts'), 'export {};\n');
             if (runGit(root, ['add', 'package.json', 'bin/garda.js', 'src/gates']).status !== 0

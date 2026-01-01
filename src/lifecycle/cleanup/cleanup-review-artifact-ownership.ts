@@ -2,7 +2,6 @@ import * as fs from 'node:fs';
 import * as zlib from 'node:zlib';
 import {
     isCanonicalTaskId,
-    parseStructuredTaskArtifactTaskId,
     taskIdsEqualCaseInsensitive
 } from '../../core/task-ids';
 
@@ -82,15 +81,4 @@ export function hasConsistentReviewArtifactTaskId(filePath: string, indexedTaskI
     }
     const identity = readJsonTaskIdentity(filePath);
     return !identity?.present || Boolean(identity.taskId && taskIdsEqualCaseInsensitive(identity.taskId, indexedTaskId));
-}
-
-export function resolveStructuredOrJsonReviewArtifactTaskId(filePath: string, fileName: string): string | null {
-    const structuredTaskId = parseStructuredTaskArtifactTaskId(fileName);
-    const identity = readJsonTaskIdentity(filePath);
-    if (identity?.present && !identity.taskId) return null;
-    const jsonTaskId = identity?.taskId ?? null;
-    if (jsonTaskId && structuredTaskId) {
-        return taskIdsEqualCaseInsensitive(jsonTaskId, structuredTaskId) ? structuredTaskId : null;
-    }
-    return jsonTaskId ?? structuredTaskId;
 }

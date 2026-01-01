@@ -206,6 +206,30 @@ describe('spawnStreamed', () => {
         }
     });
 
+    it('does not mutate a frozen replace-mode env object (NODE_V8_COVERAGE injection)', async () => {
+        const previous = process.env.NODE_V8_COVERAGE;
+        process.env.NODE_V8_COVERAGE = path.join(os.tmpdir(), 'garda-subprocess-coverage');
+        try {
+            const frozenEnv = Object.freeze({
+                ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+                GARDA_T582: 'x'
+            });
+            const before = JSON.stringify(frozenEnv);
+            const result = await spawnStreamed(process.execPath, ['-e', 'process.stdout.write(process.env.GARDA_T582)'], {
+                timeoutMs: 5000,
+                env: frozenEnv,
+                envMode: 'replace'
+            });
+            assert.equal(result.exitCode, 0);
+            assert.equal(result.stdout, 'x');
+            assert.equal(JSON.stringify(frozenEnv), before);
+            assert.equal(Object.prototype.hasOwnProperty.call(frozenEnv, 'NODE_V8_COVERAGE'), false);
+        } finally {
+            if (previous === undefined) delete process.env.NODE_V8_COVERAGE;
+            else process.env.NODE_V8_COVERAGE = previous;
+        }
+    });
+
     it('captures stdout from a successful process', async () => {
         const result = await spawnStreamed(process.execPath, ['-e', 'console.log("hello")'], {
             timeoutMs: 5000
@@ -240,7 +264,6 @@ describe('spawnStreamed', () => {
             signal: ac.signal,
             timeoutMs: 30000
         });
-        // Cancel quickly
         setTimeout(() => ac.abort(), 200);
         const result = await promise;
         assert.equal(result.cancelled, true);
@@ -1313,7 +1336,7 @@ describe('shell-surface hardening', () => {
 
     it('buildWindowsBatchCommandLine quotes absolute batch paths and literal args', () => {
         const commandLine = buildWindowsBatchCommandLine('C:\\Program Files\\Tools\\npm.cmd', ['run', 'build script']);
-        assert.equal(commandLine, 'call "C:\\Program Files\\Tools\\npm.cmd" run "build script"');
+        assert.equal(commandLine, '""C:\\Program Files\\Tools\\npm.cmd" run "build script""');
     });
 
     it('buildWindowsBatchCommandLine rejects unsafe cmd.exe expansion literals', () => {

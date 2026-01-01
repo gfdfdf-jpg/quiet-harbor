@@ -3,12 +3,11 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { canonicalFilePathSync, lstatFileIdentitySync, statFileIdentitySync } from './file-stat';
 import { countNextStepWork, measureNextStepPhase } from './next-step-measurement';
-import { observeDerivationInput, fingerprintObservationData, markDerivationNonCacheable } from './derivation-observation-recorder';
+import { withDerivationIoPermit } from './derivation-observation-recorder';
 import {
     createInvocationReadMemoKey, isInvocationReadObservationActive,
     memoizeInvocationRead, registerInvocationDependency
 } from './invocation-read-observation';
-
 
 export type InvocationObservedValue<T> = { readonly value: T } | { readonly error: unknown };
 
@@ -86,50 +85,60 @@ function capturePath(filePath: string): InvocationPathObservation {
         const linkTarget = attempt(() => observedInvocationValue(stat).isSymbolicLink() ? fs.readlinkSync(filePath) : null);
         const targetStat = attempt(() => {
             observedInvocationValue(realPath);
-            return Object.freeze(fs.statSync(filePath));
+            const entry = observedInvocationValue(stat);
+            // Without a link, the directory entry is also the followed target. Keep
+            // symlink probes separate and recheck both identities at invocation exit.
+            return entry.isSymbolicLink() ? Object.freeze(fs.statSync(filePath)) : entry;
         });
         const completeTargetStat = attempt(() => {
             const target = observedInvocationValue(targetStat);
             return process.platform === 'win32' && target.dev === 0 && (target.isFile() || target.isDirectory())
-                ? Object.freeze(statFileIdentitySync(filePath)) : target;
+                ? Object.freeze(observedInvocationValue(stat).isSymbolicLink()
+                    ? statFileIdentitySync(filePath) : lstatFileIdentitySync(filePath)) : target;
         });
         const targetIdentity = attempt(() => {
             observedInvocationValue(targetStat);
-            return Object.freeze(statFileIdentitySync(filePath, { bigint: true }));
+            return observedInvocationValue(stat).isSymbolicLink()
+                ? Object.freeze(statFileIdentitySync(filePath, { bigint: true })) : observedInvocationValue(identity);
         });
         return Object.freeze({ path: filePath, stat, identity, realPath, linkTarget, targetStat, completeTargetStat, targetIdentity });
     });
 }
 
-function observationErrorData(error: unknown): unknown {
-    const code = error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'code') : null;
-    if (code && 'value' in code && typeof code.value === 'string') return { code: code.value };
-    markDerivationNonCacheable('opaque-native-path-error');
-    return { code: null };
+// Only use a single precise recheck when both initial stat formats describe the
+// same direct entry. Links, incomplete Windows identities and errors keep the full probe.
+function directEntryMatches(stat: fs.Stats, precise: fs.BigIntStats): boolean {
+    const ms = (ns: bigint) => Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1_000_000;
+    return typeof precise.birthtimeNs === 'bigint' && (stat.isFile() || stat.isDirectory()) && !stat.isSymbolicLink()
+        && stat.dev === Number(precise.dev) && stat.ino === Number(precise.ino)
+        && stat.mode === Number(precise.mode) && stat.uid === Number(precise.uid)
+        && stat.gid === Number(precise.gid) && stat.rdev === Number(precise.rdev)
+        && stat.birthtimeMs === ms(precise.birthtimeNs)
+        && (stat.isDirectory() || (stat.size === Number(precise.size) && stat.nlink === Number(precise.nlink)
+            && stat.mtimeMs === ms(precise.mtimeNs) && stat.ctimeMs === ms(precise.ctimeNs)));
 }
-function statObservationData(result: InvocationObservedValue<fs.Stats | fs.BigIntStats>): unknown {
-    if ('error' in result) return { error: observationErrorData(result.error) };
-    const stat = result.value;
-    const directory = stat.isDirectory();
-    return { dev: String(stat.dev), ino: String(stat.ino), mode: String(stat.mode), uid: String(stat.uid),
-        gid: String(stat.gid), rdev: String(stat.rdev), birthtime: String('birthtimeNs' in stat ? stat.birthtimeNs : stat.birthtimeMs),
-        directory, file: stat.isFile(), link: stat.isSymbolicLink(),
-        ...(!directory ? { nlink: String(stat.nlink), size: String(stat.size),
-            mtime: String('mtimeNs' in stat ? stat.mtimeNs : stat.mtimeMs),
-            ctime: String('ctimeNs' in stat ? stat.ctimeNs : stat.ctimeMs) } : {}) };
-}
-function pathObservationFingerprint(observation: InvocationPathObservation): string {
-    const text = (value: InvocationObservedValue<string | null>): unknown => 'error' in value
-        ? { error: observationErrorData(value.error) } : { value: value.value };
-    return fingerprintObservationData({ path: observation.path,
-        stat: statObservationData(observation.stat), identity: statObservationData(observation.identity),
-        realPath: text(observation.realPath), linkTarget: text(observation.linkTarget),
-        targetStat: statObservationData(observation.targetStat), completeTargetStat: statObservationData(observation.completeTargetStat),
-        targetIdentity: statObservationData(observation.targetIdentity) });
+
+
+/** A precise retained-path mismatch (not arbitrary errors from observations or another gate). */
+export class InvocationFileObservationChangedError extends Error {
+    constructor(readonly filePath: string) { super('Invocation file observation changed: ' + filePath); }
 }
 
 function assertPathCurrent(original: InvocationPathObservation): void {
     return measureNextStepPhase('file.path_validation', () => {
+        const { stat, identity, completeTargetStat, realPath } = original;
+        if ('value' in stat && 'value' in identity && 'value' in realPath
+            && 'value' in completeTargetStat && completeTargetStat.value === stat.value
+            && directEntryMatches(stat.value, identity.value)) {
+            return measureNextStepPhase('file.path_probe', () => {
+                const precise = attempt(() => lstatFileIdentitySync(original.path, { bigint: true }));
+                const canonical = attempt(() => stat.value.isFile()
+                    ? canonicalFilePathSync(original.path) : fs.realpathSync(original.path));
+                if (!sameResult(identity, precise, sameStat) || !sameResult(realPath, canonical, (a, b) => a === b)) {
+                    throw new InvocationFileObservationChangedError(original.path);
+                }
+            });
+        }
         const current = capturePath(original.path);
         if (!sameResult(original.stat, current.stat, sameStat)
             || !sameResult(original.identity, current.identity, sameStat)
@@ -138,7 +147,7 @@ function assertPathCurrent(original: InvocationPathObservation): void {
             || !sameResult(original.targetStat, current.targetStat, sameStat)
             || !sameResult(original.completeTargetStat, current.completeTargetStat, sameStat)
             || !sameResult(original.targetIdentity, current.targetIdentity, sameStat)) {
-            throw new Error('Invocation file observation changed: ' + original.path);
+            throw new InvocationFileObservationChangedError(original.path);
         }
     });
 }
@@ -150,11 +159,27 @@ export function readInvocationPathObservation(filePath: string): InvocationPathO
     return memoizeInvocationRead(PATH_OBSERVATIONS, absolute, () => {
         const parent = path.dirname(absolute);
         if (parent !== absolute) readInvocationPathObservation(parent);
-        const observation = observeDerivationInput('path-state', 1, { path: absolute },
-            () => capturePath(absolute), pathObservationFingerprint);
+        const observation = withDerivationIoPermit(() => capturePath(absolute));
         registerInvocationDependency(observation, () => assertPathCurrent(observation));
         return observation;
     }).value;
+}
+
+/** Presence for inputs whose contents or metadata are also observed in this command. */
+export function invocationPathExists(filePath: string): boolean {
+    const observation = readInvocationPathObservation(filePath);
+    if (!observation) return fs.existsSync(filePath);
+    if ('value' in observation.targetStat) return true;
+    if (['ENOENT', 'ENOTDIR'].includes(errorCode(observation.targetStat.error))) return false;
+    return fs.existsSync(filePath);
+}
+
+/** Use the same followed file identity as the subsequent content read, including the exit recheck. */
+export function invocationFileExists(filePath: string): boolean {
+    const observation = readInvocationPathObservation(filePath);
+    if (!observation) return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    if ('error' in observation.targetStat && ['ENOENT', 'ENOTDIR'].includes(errorCode(observation.targetStat.error))) return false;
+    return observedInvocationValue(observation.targetStat).isFile();
 }
 
 function sameExpectedIdentity(left: fs.Stats, right: fs.Stats): boolean {
@@ -175,9 +200,8 @@ function captureContent(observation: InvocationPathObservation): InvocationFileC
         const filePath = observation.path;
         const before = observedInvocationValue(observation.targetIdentity);
         if (!before.isFile()) throw new Error('Invocation input is not a regular file: ' + filePath);
-        const currentPath = statFileIdentitySync(filePath, { bigint: true });
-        if (!sameStat(before, currentPath)) throw new Error('Invocation file changed before read: ' + filePath);
-        const descriptor = fs.openSync(filePath, 'r');
+        const descriptor = fs.openSync(filePath,
+            fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0));
         try {
             const descriptorBefore = fs.fstatSync(descriptor, { bigint: true });
             if (!descriptorBefore.isFile() || !sameStat(before, descriptorBefore)) {
@@ -187,6 +211,7 @@ function captureContent(observation: InvocationPathObservation): InvocationFileC
             const digest = createHash('sha256'), buffer = Buffer.allocUnsafe(FILE_HASH_BUFFER_BYTES);
             let total = 0n;
             while (true) {
+                countNextStepWork('visit:invocation_file_read_chunk:' + filePath);
                 const count = fs.readSync(descriptor, buffer, 0, buffer.length, null);
                 if (count === 0) break;
                 if (retained) {
@@ -229,6 +254,23 @@ export function readInvocationFileContent(filePath: string, maximumBytes = Infin
     return readInvocationFileContentWithObservation(filePath, maximumBytes)?.content ?? null;
 }
 
+/** Ordinary read-only consumers share bytes with hash/contained readers. Action/transaction
+ * readers keep their native reads; the observation still validates every alias at invocation exit. */
+export function readInvocationFileBytes(filePath: string): Buffer {
+    const content = readInvocationFileContent(filePath);
+    if (!content) return fs.readFileSync(filePath);
+    if (content.size <= MAX_RETAINED_FILE_BYTES) return content.copyBytes();
+    // Preserve the original reader's size contract without retaining unbounded payloads.
+    const bytes = fs.readFileSync(filePath);
+    if (createHash('sha256').update(bytes).digest('hex') !== content.sha256)
+        throw new Error('Invocation file changed after observation: ' + filePath);
+    return bytes;
+}
+
+export function readInvocationTextFile(filePath: string): string {
+    return readInvocationFileBytes(filePath).toString('utf8');
+}
+
 export function readInvocationFileContentWithObservation(filePath: string, maximumBytes = Infinity): InvocationFileContentRead | null {
     const alias = readInvocationPathObservation(filePath);
     if (!alias) return null;
@@ -245,9 +287,7 @@ export function readInvocationFileContentWithObservation(filePath: string, maxim
     let capturedNow = false;
     const content = memoizeInvocationRead(FILE_CONTENTS, memoId, () => {
         capturedNow = true;
-        return observeDerivationInput('file-bytes', 1,
-            { path: canonical.path }, () => captureContent(canonical),
-            value => fingerprintObservationData({ sha256: value.sha256, size: value.size }));
+        return withDerivationIoPermit(() => captureContent(canonical));
     }).value;
     if (!sameStat(identity, content.identity)) {
         throw new Error('Invocation alias does not match retained content: ' + alias.path);

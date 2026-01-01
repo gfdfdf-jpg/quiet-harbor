@@ -2,12 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { withInvocationGitReadObservation } from '../../../../src/core/invocation-git-observation';
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { observedIndexHasNoChanges } from '../../../../src/core/git-change-classification';
 import { reviewRemediationDeltaInternals, classifyReviewRemediationDelta, type ReviewRemediationFileDelta } from '../../../../src/gates/review-remediation/review-remediation-delta';
 import { DEFAULT_REVIEW_TRIGGER_POLICY } from '../../../../src/policy/review-trigger-policy';
 import { collectRestartRequiredReviewTypes } from '../../../../src/cli/commands/gate-flows/compile/compile-flow-classify';
 import { compileReviewDependencyGraph } from '../../../../src/core/review-dependency-graph';
-import { resolveRuntimeReviewRemediationModeGuards } from '../../../../src/cli/commands/gate-flows/recovery/recovery-flow-review-cycle';
+import { resolveRemediationDeltaReviewTriggers, resolveRuntimeReviewRemediationModeGuards } from '../../../../src/cli/commands/gate-flows/recovery/recovery-flow-review-cycle';
 import { createTempRepo } from '../../cli/commands/gate-test-helpers';
+import { initializeGitRepo, runGit } from '../../cli/commands/gate-test-repo-bootstrap';
 import { buildLeafTestDeltaClassification } from '../next-step/next-step-benchmark-remediation-fixture';
 import { sha256RedactedJsonPayload } from '../../../../src/core/redaction';
 import { buildDefaultReviewRemediationModePolicy, evaluateReviewRemediationMode } from '../../../../src/policy/review-remediation-mode-policy';
@@ -20,6 +25,7 @@ import { bindAuthoritativeRemediationDecisionToPreflight, resolvePersistedRemedi
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { writeReviewClassificationSnapshot } from '../../../../src/gates/review-remediation/review-remediation-classification-evidence';
 import { buildDefaultReviewRemediationRerunPolicy } from '../../../../src/policy/review-remediation-rerun-policy';
+import { buildReviewRemediationDeltaBase, REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE } from '../../../../src/gates/review-remediation/review-remediation-delta-contract';
 
 for (const boundary of ['linked', 'unlinked', 'missing-classification', 'unauthenticated', 'reached-lane', 'older-unusable'] as const) test(
     'kept review crosses consecutive decisions only with preserved authenticated tree links: ' + boundary, () => {
@@ -140,6 +146,9 @@ for (const signal of ['path:app', 'paths:app', 'trigger:runtime-code-changed', '
             triggers: { runtime_code_changed: reached }, securityWord: false });
         assert.ok(collect(true).includes('custom-quality'));
         if (signal.startsWith('trigger:')) assert.equal(collect(false).includes('custom-quality'), false);
+        const testDelta: ReviewRemediationFileDelta = { ...delta.file_deltas[0], path: 'tests/app.test.ts', category: 'leaf_test' };
+        assert.ok(collectReviewRemediationScopeReviewTypes({ repoRoot, fileDeltas: [testDelta],
+            triggers: { runtime_code_changed: true }, securityWord: false }).includes('custom-quality'));
         delta.mode_policy_assessment!.scope_review_types = ['code', 'custom-quality', 'test'];
         delta.mode_policy_assessment!.full_review_types = [];
         assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({ repoRoot, delta, profilePolicySnapshot }), []);
@@ -322,6 +331,361 @@ test('file categories keep source-root test helpers and declared tests out of co
         securityWord: false, fileDeltas: [] }), ['code', 'test']);
 });
 
+test('security and database names in leaf test fixes do not reach domain reviewers', () => {
+    for (const [file, lane] of [['tests/security/guard.test.ts', 'security'],
+        ['src/test/java/example/repositories/OrderRepositoryTest.java', 'db']]) {
+        const check = (changedFile: string, category: 'leaf_test' | 'production', operation: 'modified' | 'added', securityWord = false) =>
+            resolveRuntimeReviewRemediationModeGuards({ remediationDeltaFiles: [changedFile], remediationDeltaClassified: true,
+                remediationDeltaTriggers: { triggers: { [lane]: category === 'production' || lane === 'db', test: true } },
+                remediationDeltaSecurityWord: securityWord,
+                remediationFileDeltas: [{ path: changedFile, category, operation, reason: 'One-line edit',
+                    baseline_status: operation === 'added' ? 'missing' : 'text', current_status: 'text',
+                    baseline_mode: operation === 'added' ? null : 0o100644, current_mode: 0o100644,
+                    baseline_content_sha256: null, current_content_sha256: null, baseline_line_count: 0, current_line_count: 1,
+                    additions: 1, deletions: 0, changed_lines: 1 }] });
+        for (const operation of ['modified', 'added'] as const) {
+            const testFix = check(file, 'leaf_test', operation);
+            assert.deepEqual(testFix.protectedBoundarySignals, [], file);
+            assert.deepEqual(testFix.scopeReviewTypes, ['test'], file);
+            assert.deepEqual(check(file, 'leaf_test', operation, true).scopeReviewTypes, ['security', 'test'], file);
+            assert.deepEqual(check('tests/secrets/guard.test.ts', 'leaf_test', operation).protectedBoundarySignals, ['secret']);
+        }
+        const productionFix = check(lane === 'db' ? 'src/db/orders.ts' : 'src/security/guard.ts', 'production', 'modified');
+        assert.ok(productionFix.protectedBoundarySignals.includes(lane === 'db' ? 'database' : 'security'));
+        assert.ok(productionFix.scopeReviewTypes?.includes(lane));
+    }
+    const ambiguous = 'tests/db/repository.ts';
+    const fix = collectReviewRemediationScopeReviewTypes({ triggers: { db: true, test: true }, securityWord: false,
+        fileDeltas: [{ path: ambiguous, category: 'leaf_test', operation: 'modified', baseline_status: 'text',
+            current_status: 'text', baseline_mode: 0o100644, current_mode: 0o100644 } as ReviewRemediationFileDelta] });
+    assert.deepEqual(fix, ['db', 'test']);
+});
+
+test('45 new lines in a schema test repeat only test, including when its periodic FULL is due', () => {
+    const repoRoot = createTempRepo();
+    try {
+        const taskId = 'T-SCHEMA-TEST';
+        const file = 'tests/node/schemas/task-plan.test.ts';
+        const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', taskId + '-preflight.json');
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, '{}\n');
+        const modePolicy = buildDefaultReviewRemediationModePolicy();
+        const profilePolicySnapshot = { review_remediation_mode_policy: modePolicy,
+            review_remediation_rerun_policy: buildDefaultReviewRemediationRerunPolicy() };
+        const { baseline } = buildLeafTestDeltaClassification({ repoRoot, taskId, reviewType: 'test', changedFile: file,
+            preflightPath, preflightSha256: fileSha256(preflightPath)!, profilePolicySnapshot,
+            currentContent: 'assert.equal(actual, expected);\n' + 'verifyPlan(plan);\n'.repeat(45) });
+        const guards = (files: readonly string[], fileDeltas: readonly ReviewRemediationFileDelta[]) => {
+            const triggers = resolveRemediationDeltaReviewTriggers({ repoRoot, remediationDeltaFiles: files, profilePolicySnapshot });
+            return resolveRuntimeReviewRemediationModeGuards({ repoRoot, remediationDeltaFiles: files,
+                remediationFileDeltas: fileDeltas, remediationDeltaTriggers: triggers.triggersPayload,
+                remediationDeltaClassified: triggers.classified });
+        };
+        for (const consecutiveDeltaReviews of [0, modePolicy.max_consecutive_delta_reviews]) {
+            const delta = classifyReviewRemediationDelta({ repoRoot, taskId, reviewType: 'test', modePolicy, consecutiveDeltaReviews,
+                baselineArtifactPath: baseline.artifact_path, baselineArtifactSha256: baseline.artifact_sha256,
+                currentChangedFiles: [file], resolveModeGuards: (files, _lines, entries) => guards(files, entries) });
+            assert.equal(delta.changed_lines_total, 45);
+            assert.equal(delta.category, 'leaf_test');
+            assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({ repoRoot, delta, profilePolicySnapshot }), []);
+            const decision = resolveAuthoritativeReviewRemediationDecision({ taskId, currentReviewType: 'test',
+                classification: { source: 'delta', delta, profilePolicySnapshot,
+                    baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+                modePolicyValidationInputs: { ...guards(delta.changed_files, delta.file_deltas), consecutiveDeltaReviews },
+                requiredReviews: { db: true, refactor: true, test: true }, reviewExecutionPolicyMode: 'parallel_all',
+                reusableReceipts: ['db', 'refactor'].map(review_type => ({
+                    review_type, reuse_status: 'ACCEPTED' as const, findings_satisfied: true
+                })) });
+            assert.equal(decision.status, 'READY', decision.blocked_reasons.join(' '));
+            assert.deepEqual(decision.invalidated_review_types, ['test']);
+            assert.equal(decision.lane_decisions.find(lane => lane.review_type === 'test')?.mode,
+                consecutiveDeltaReviews ? 'FULL' : 'DELTA');
+            for (const path of ['tests/migrations/order.test.ts', 'src/schemas/order.sql']) {
+                assert.ok(guards([path], [{ ...delta.file_deltas[0], path }]).protectedBoundarySignals.includes('schema_or_migration'));
+            }
+        }
+    } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+});
+
+test('fixture data alone bypasses refactor review while shared helper code retains it', () => {
+    const fixture = { path: 'tests/fixtures/cases.yaml', category: 'leaf_test' } as ReviewRemediationFileDelta;
+    const helper = { path: 'tests/fixtures/load-cases.py', category: 'shared_test_helper_or_harness' } as ReviewRemediationFileDelta;
+    const route = (fileDeltas: ReviewRemediationFileDelta[]) => collectReviewRemediationScopeReviewTypes({
+        triggers: { refactor: true }, securityWord: false, fileDeltas
+    });
+    assert.deepEqual(route([fixture]), ['test']);
+    assert.deepEqual(route([fixture, helper]), ['refactor', 'test']);
+});
+
+test('a redacted changed line keeps security review required in a newly added test', () => {
+    const repoRoot = createTempRepo();
+    try {
+        const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews/T-NEW-SECRET-preflight.json');
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, '{}\n');
+        const modePolicy = buildDefaultReviewRemediationModePolicy();
+        const existing = 'tests/existing.test.ts';
+        const added = 'tests/added.test.ts';
+        const baseline = buildLeafTestDeltaClassification({ repoRoot, taskId: 'T-NEW-SECRET', reviewType: 'test', changedFile: existing,
+            preflightPath, preflightSha256: fileSha256(preflightPath)!, profilePolicySnapshot: { review_remediation_mode_policy: modePolicy } });
+        fs.writeFileSync(path.join(repoRoot, existing), 'assert.equal(actual, expected);\n');
+        fs.writeFileSync(path.join(repoRoot, added), 'const password = "test-password-fixture";\n');
+        const delta = classifyReviewRemediationDelta({ repoRoot, taskId: 'T-NEW-SECRET', reviewType: 'test', modePolicy,
+            baselineArtifactPath: baseline.baseline.artifact_path, baselineArtifactSha256: baseline.baseline.artifact_sha256,
+            currentChangedFiles: [existing, added] });
+        assert.deepEqual(delta.changed_files, [added]);
+        assert.deepEqual(delta.mode_policy_assessment?.protected_boundary_signals, ['secret']);
+        assert.deepEqual(delta.mode_policy_assessment?.full_review_types, ['security']);
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+});
+
+for (const contractFile of [null, 'catalog/src/main/java/catalog/api/PublicationController.java',
+    'catalog/src/test/resources/openapi.json']) test('authenticated API scope for Java test repair with ' + (contractFile ?? 'tests only'), () => {
+    const repoRoot = createTempRepo();
+    try {
+        const taskId = 'T-API-TEST-REPAIR';
+        const apiTestFile = 'catalog/src/test/java/catalog/api/CatalogRevisionApiTest.java';
+        const structuralTestFile = 'catalog/src/test/java/catalog/ProductPublicationPostgresIntegrationTest.java';
+        const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', taskId + '-preflight.json');
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, '{}\n');
+        const policy = buildDefaultReviewRemediationModePolicy();
+        const profilePolicySnapshot = { review_remediation_mode_policy: policy,
+            review_remediation_rerun_policy: buildDefaultReviewRemediationRerunPolicy() };
+        const unchangedScopeFiles = { [structuralTestFile]: 'class ProductPublicationPostgresIntegrationTest {}\n',
+            ...(contractFile ? { [contractFile]: 'before\n' } : {}) };
+        const baseline = buildLeafTestDeltaClassification({ repoRoot, taskId, reviewType: 'test', changedFile: apiTestFile,
+            preflightPath, preflightSha256: fileSha256(preflightPath)!, profilePolicySnapshot, unchangedScopeFiles });
+        fs.writeFileSync(path.join(repoRoot, structuralTestFile), '// coverage\n'.repeat(65));
+        if (contractFile) fs.writeFileSync(path.join(repoRoot, contractFile), 'after\n');
+        const currentChangedFiles = [apiTestFile, ...Object.keys(unchangedScopeFiles)];
+        const guards = (files: readonly string[], fileDeltas: readonly ReviewRemediationFileDelta[]) => {
+            const triggers = resolveRemediationDeltaReviewTriggers({ repoRoot, remediationDeltaFiles: files, profilePolicySnapshot });
+            assert.equal(triggers.classified, true);
+            return resolveRuntimeReviewRemediationModeGuards({ repoRoot, remediationDeltaFiles: files,
+                remediationFileDeltas: fileDeltas, remediationDeltaTriggers: triggers.triggersPayload,
+                remediationDeltaClassified: triggers.classified });
+        };
+        const delta = classifyReviewRemediationDelta({ repoRoot, taskId, reviewType: 'test', modePolicy: policy,
+            baselineArtifactPath: baseline.baseline.artifact_path, baselineArtifactSha256: baseline.baseline.artifact_sha256,
+            currentChangedFiles, resolveModeGuards: (files, _lines, fileDeltas) => guards(files, fileDeltas) });
+        assert.equal(delta.scope.membership_unchanged, true);
+        assert.equal(delta.mode_policy_assessment?.protected_boundary_signals.includes('api_contract'), contractFile !== null);
+        assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({ repoRoot, delta, profilePolicySnapshot }), []);
+        const inputs = { ...guards(delta.changed_files, delta.file_deltas), consecutiveDeltaReviews: 0 };
+        const decision = resolveAuthoritativeReviewRemediationDecision({ taskId, currentReviewType: 'test',
+            classification: { source: 'delta', delta, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            modePolicyValidationInputs: inputs, requiredReviews: { api: true, refactor: true, test: true },
+            reviewExecutionPolicyMode: 'strict_sequential' });
+        assert.equal(decision.status, 'READY', decision.blocked_reasons.join(' '));
+        assert.equal(decision.invalidated_review_types.includes('api'), contractFile !== null);
+        if (!contractFile) {
+            const testOnlyAssessment = delta.mode_policy_assessment!;
+            // The same tree could have been classified by an earlier installed build.
+            delta.mode_policy_assessment = evaluateReviewRemediationMode({ policy, reviewType: 'test', category: delta.category,
+                changedFilesCount: delta.changed_files.length, changedLinesTotal: delta.changed_lines_total, ...inputs,
+                protectedBoundarySignals: [...inputs.protectedBoundarySignals, 'api_contract'] });
+            assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({ repoRoot, delta, profilePolicySnapshot }), []);
+            assert.equal(testOnlyAssessment.scope_review_types?.includes('api'), false);
+        }
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 3 });
+    }
+});
+
+test('keeps code and performance reviews when unchanged tests exceed the shared line budget', () => {
+    const repoRoot = createTempRepo();
+    try {
+        const taskId = 'T-530';
+        const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', taskId + '-preflight.json');
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, '{}\n');
+        const modePolicy = buildDefaultReviewRemediationModePolicy();
+        const profilePolicySnapshot = { review_remediation_mode_policy: modePolicy,
+            review_remediation_rerun_policy: buildDefaultReviewRemediationRerunPolicy() };
+        const first = 'tests/node/cli/commands/gates/compile/gates-classify-change-rule-pack-rebind.test.ts';
+        const second = 'tests/node/cli/commands/task-composite-start.test.ts';
+        const late = 'tests/node/gates/next-step/next-step-post-preflight-binding.test.ts';
+        const assertion = 'assert.equal(actual, expected);\n';
+        // The sixteenth file crosses the shared limit. The last two tests are unchanged.
+        const unchangedScopeFiles: Record<string, string> = {
+            'tests/node/cli/commands/gates/review-cycle/gates-review-cycle-restart.test.ts': '// a\n'.repeat(3000),
+            'tests/node/cli/commands/gates/task-mode/gates-task-start.test.ts': '// b\n'.repeat(2000),
+            [second]: assertion,
+            'tests/node/gate-runtime/reviews-index.test.ts': '// c\n'.repeat(250),
+            [late]: '// d\n'.repeat(1119),
+            'tests/node/gates/rule-pack/rule-pack-artifact-build.test.ts': '// e\n'.repeat(245)
+        };
+        for (let i = 0; i < 11; i++) unchangedScopeFiles[`src/module${i}.ts`] = '// module\n'.repeat(1024);
+        const baseline = buildLeafTestDeltaClassification({ repoRoot, taskId, reviewType: 'test',
+            changedFile: first, currentContent: assertion.repeat(14), unchangedScopeFiles,
+            preflightPath, preflightSha256: fileSha256(preflightPath)!, profilePolicySnapshot });
+        fs.writeFileSync(path.join(repoRoot, second), assertion.repeat(10));
+        const guards = (files: readonly string[], fileDeltas: readonly ReviewRemediationFileDelta[]) => {
+            const triggers = resolveRemediationDeltaReviewTriggers({ repoRoot, remediationDeltaFiles: files, profilePolicySnapshot });
+            return resolveRuntimeReviewRemediationModeGuards({ repoRoot, remediationDeltaFiles: files,
+                remediationFileDeltas: fileDeltas, remediationDeltaTriggers: triggers.triggersPayload,
+                remediationDeltaClassified: triggers.classified });
+        };
+        const classify = () => classifyReviewRemediationDelta({ repoRoot, taskId, reviewType: 'test', modePolicy,
+            baselineArtifactPath: baseline.baseline.artifact_path, baselineArtifactSha256: baseline.baseline.artifact_sha256,
+            currentChangedFiles: [first, ...Object.keys(unchangedScopeFiles)],
+            resolveModeGuards: (files, _lines, fileDeltas) => guards(files, fileDeltas) });
+        const delta = classify();
+        assert.deepEqual(delta.changed_files, [first, second]);
+        assert.equal(delta.changed_lines_total, 22);
+        const decision = resolveAuthoritativeReviewRemediationDecision({ taskId, currentReviewType: 'test',
+            classification: { source: 'delta', delta, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            modePolicyValidationInputs: { ...guards(delta.changed_files, delta.file_deltas), consecutiveDeltaReviews: 0 },
+            requiredReviews: { code: true, performance: true, test: true }, reviewExecutionPolicyMode: 'parallel_all',
+            reusableReceipts: ['code', 'performance'].map(review_type => ({
+                review_type, reuse_status: 'ACCEPTED', findings_satisfied: true
+            })) });
+        assert.equal(decision.status, 'READY', decision.blocked_reasons.join(' '));
+        assert.deepEqual(decision.preserved_review_types, ['code', 'performance']);
+        assert.deepEqual(decision.invalidated_review_types, ['test']);
+        assert.equal(decision.lane_decisions.find(lane => lane.review_type === 'test')?.mode, 'DELTA');
+
+        fs.appendFileSync(path.join(repoRoot, late), assertion);
+        const changed = classify();
+        assert.ok(changed.changed_files.includes(late));
+        assert.equal(changed.full_review_required, true);
+    } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+});
+
+test('keeps accepted non-test lanes after a private test edit hits the per-file line limit', () => {
+    const repoRoot = createTempRepo();
+    try {
+        const taskId = 'T-571';
+        const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', `${taskId}-preflight.json`);
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, '{}\n');
+        const modePolicy = buildDefaultReviewRemediationModePolicy();
+        const profilePolicySnapshot = { review_remediation_mode_policy: modePolicy,
+            review_remediation_rerun_policy: buildDefaultReviewRemediationRerunPolicy() };
+        const testFile = 'tests/node/gates/review/review-findings-follow-up-tasks.test.ts';
+        const sourceFile = 'src/review.ts';
+        const files = [sourceFile, testFile];
+        const seed = buildLeafTestDeltaClassification({ repoRoot, taskId, reviewType: 'test', changedFile: testFile,
+            unchangedScopeFiles: { [sourceFile]: 'export const original = 1;\n' },
+            preflightPath, preflightSha256: fileSha256(preflightPath)!, profilePolicySnapshot, modePolicy });
+        const baselineArtifactPath = seed.baseline.artifact_path;
+        const baseline = JSON.parse(fs.readFileSync(baselineArtifactPath, 'utf8'));
+        const testPath = path.join(repoRoot, testFile);
+        const longTest = '// retained test line\n'.repeat(REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE + 1);
+        const saveBaseline = () => {
+            baseline.delta_base = buildReviewRemediationDeltaBase({ repoRoot, taskId, reviewType: 'test',
+                reviewTreeStateSha256: seed.baseline.review_tree_state_sha256, changedFiles: files });
+            fs.writeFileSync(baselineArtifactPath, `${JSON.stringify(baseline, null, 2)}\n`);
+        };
+        fs.writeFileSync(testPath, longTest + 'assert.equal(actual, 1);\n');
+        saveBaseline();
+        assert.equal(baseline.delta_base.entries.find((entry: { path: string }) => entry.path === testFile).line_analysis,
+            'line_count_limit_exceeded');
+        fs.writeFileSync(testPath, longTest + 'assert.equal(actual, 2);\n');
+        const guards = (changedFiles: readonly string[], fileDeltas: readonly ReviewRemediationFileDelta[]) => {
+            const triggers = resolveRemediationDeltaReviewTriggers({ repoRoot, remediationDeltaFiles: changedFiles, profilePolicySnapshot });
+            return resolveRuntimeReviewRemediationModeGuards({ repoRoot, remediationDeltaFiles: changedFiles,
+                remediationFileDeltas: fileDeltas, remediationDeltaTriggers: triggers.triggersPayload,
+                remediationDeltaClassified: triggers.classified });
+        };
+        const classify = (allowPrivateTestLineLimit: boolean) => classifyReviewRemediationDelta({
+            repoRoot, taskId, reviewType: 'test', modePolicy, allowPrivateTestLineLimit, baselineArtifactPath,
+            baselineArtifactSha256: fileSha256(baselineArtifactPath)!, currentChangedFiles: files,
+            resolveModeGuards: (changedFiles, _lines, fileDeltas) => guards(changedFiles, fileDeltas)
+        });
+        const reusableReceipts = ['code', 'api', 'performance'].map(review_type => ({
+            review_type, reuse_status: 'ACCEPTED' as const, findings_satisfied: true
+        }));
+        const decide = (delta: ReturnType<typeof classify>, specialists = false) => resolveAuthoritativeReviewRemediationDecision({
+            taskId, currentReviewType: 'test', requiredReviews: {
+                code: true, api: true, performance: true, security: specialists, refactor: specialists, test: true
+            },
+            reviewExecutionPolicyMode: 'parallel_all', reusableReceipts,
+            classification: { source: 'delta', delta, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            modePolicyValidationInputs: { ...guards(delta.changed_files, delta.file_deltas), consecutiveDeltaReviews: 0 }
+        });
+
+        const scoped = classify(true);
+        assert.deepEqual(scoped.changed_files, [testFile]);
+        assert.deepEqual(scoped.unchanged_files, [sourceFile]);
+        assert.equal(scoped.changed_lines_total, null, 'the per-file evidence limit remains enforced');
+        const scopeViolations = (delta: typeof scoped) => getReviewRemediationScopeReviewTypesViolations({
+            repoRoot, delta, profilePolicySnapshot, verifyCurrentLineLimit: true
+        });
+        assert.deepEqual(scopeViolations(scoped), []);
+        const decision = decide(scoped);
+        assert.equal(decision.status, 'READY', decision.blocked_reasons.join(' '));
+        assert.deepEqual(decision.preserved_review_types, ['code', 'api', 'performance']);
+        assert.deepEqual(decision.invalidated_review_types, ['test']);
+        assert.equal(decision.lane_decisions.find(lane => lane.review_type === 'test')?.mode, 'FULL');
+        const preservedTree = () => resolveFixPreservedTreeStateSha256s({
+            taskId, reviewType: 'code',
+            authoritativeDecision: bindAuthoritativeRemediationDecisionToPreflight(decision, fileSha256(preflightPath)!),
+            authoritativeClassification: { source: 'delta', delta: scoped, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) }
+        });
+        assert.deepEqual(preservedTree(), [scoped.baseline.review_tree_state_sha256]);
+        const specialistDecision = decide(scoped, true);
+        assert.deepEqual([...specialistDecision.invalidated_review_types].sort(), ['refactor', 'security', 'test']);
+        assert.deepEqual(specialistDecision.preserved_review_types, ['code', 'api', 'performance']);
+        fs.appendFileSync(testPath, 'assert.equal(actual, 3);\n');
+        assert.match(scopeViolations(scoped).join(' '), /does not match the recorded decision/u);
+        assert.deepEqual(preservedTree(), [], 'receipt tree reuse rejects a post-decision edit');
+        fs.writeFileSync(testPath, longTest + 'assert.equal(actual, 2);\n');
+
+        assert.deepEqual(decide(classify(false)).preserved_review_types, [], 'a policy without the exception keeps FULL fallback');
+        fs.appendFileSync(path.join(repoRoot, sourceFile), 'export const changed = true;\n');
+        assert.deepEqual(decide(classify(true)).preserved_review_types, [], 'a source change keeps FULL fallback');
+
+        fs.writeFileSync(path.join(repoRoot, sourceFile), longTest + 'export const original = 1;\n');
+        saveBaseline();
+        fs.appendFileSync(path.join(repoRoot, sourceFile), 'export const changed = true;\n');
+        const cappedSource = classify(true);
+        assert.deepEqual(cappedSource.changed_files, [sourceFile]);
+        assert.equal(cappedSource.category, 'ambiguous');
+        assert.deepEqual(decide(cappedSource).preserved_review_types, []);
+        const rolePreflight = JSON.stringify({ task_id: taskId, declared_test_paths: [testFile] });
+        assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({
+            repoRoot, delta: { ...cappedSource, task_role_preflight_text: rolePreflight }, profilePolicySnapshot,
+            authenticatedPreflightSha256: createHash('sha256').update(rolePreflight).digest('hex')
+        }), []);
+        fs.writeFileSync(path.join(repoRoot, sourceFile), 'export const original = 1;\n');
+
+        fs.writeFileSync(testPath, 'assert.equal(actual, 1);\n');
+        saveBaseline();
+        fs.writeFileSync(testPath, longTest + 'assert.equal(actual, 2);\n');
+        const crossedLimit = classify(true);
+        assert.deepEqual(crossedLimit.file_deltas[0].line_limit_evidence, {
+            baseline: 'available', current: 'line_count_limit_exceeded'
+        });
+        assert.deepEqual(scopeViolations(crossedLimit), []);
+        assert.deepEqual(decide(crossedLimit).preserved_review_types, ['code', 'api', 'performance']);
+        // Leave the remaining shared budget below the smaller baseline test's line count.
+        // The current test still exceeds the per-file cap.
+        for (let index = 0; index < 4; index += 1) {
+            const filler = `src/budget-${index}.ts`;
+            fs.writeFileSync(path.join(repoRoot, filler), '// unchanged\n'.repeat(REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE - 6));
+            files.push(filler);
+        }
+        fs.writeFileSync(testPath, 'assert.equal(actual, 1);\n'.repeat(30));
+        saveBaseline();
+        assert.equal(baseline.delta_base.entries.find((entry: { path: string }) => entry.path === testFile).line_analysis,
+            'snapshot_line_budget_exceeded');
+        fs.writeFileSync(testPath, longTest + 'assert.equal(actual, 2);\n');
+        const budgetLimited = classify(true);
+        assert.match(budgetLimited.full_review_reasons.join(' '),
+            /baseline=snapshot_line_budget_exceeded, current=line_count_limit_exceeded/u);
+        assert.deepEqual(decide(budgetLimited).preserved_review_types, []);
+        assert.match(scopeViolations({ ...scoped, baseline: budgetLimited.baseline }).join(' '), /authenticated baseline/u);
+    } finally { fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
 test('new large documents cannot spend the source delta snapshot budget', () => {
     const repoRoot = createTempRepo();
     try {
@@ -442,6 +806,70 @@ for (const name of ['another-project', 'garda-agent-orchestrator']) test(
             fullReviewScope: delta.scope.full_review_scope, authoritativeDecision: decision, classification });
         assert.equal(contract.mode, 'FULL');
         assert.deepEqual(getRemediationContractClassificationBindingViolations(contract, decision, classification), []);
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 3 });
+    }
+});
+
+test('a code file renamed into a test-data path keeps the refactor review and the recorded scope', () => {
+    const repoRoot = createTempRepo();
+    try {
+        initializeGitRepo(repoRoot);
+        const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews');
+        fs.mkdirSync(reviewsRoot, { recursive: true });
+        fs.copyFileSync(path.resolve('template/config/paths.json'), path.join(repoRoot, 'garda-agent-orchestrator/live/config/paths.json'));
+        fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, 'src/orders.ts'), 'export const orders = [1, 2, 3];\n');
+        runGit(repoRoot, ['add', 'src/orders.ts']);
+        runGit(repoRoot, ['commit', '-m', 'seed', '--no-verify']);
+        const preflightPath = path.join(reviewsRoot, 'T-RENAME-preflight.json');
+        fs.writeFileSync(preflightPath, '{}\n');
+        const policy = buildDefaultReviewRemediationModePolicy();
+        const profilePolicySnapshot = { review_remediation_mode_policy: policy };
+        const failed = buildLeafTestDeltaClassification({ repoRoot, taskId: 'T-RENAME', reviewType: 'test',
+            changedFile: 'tests/app.test.ts', preflightPath, preflightSha256: sha256RedactedJsonPayload({}), profilePolicySnapshot });
+        const classify = (dataFile: string) => classifyReviewRemediationDelta({ repoRoot, taskId: 'T-RENAME', reviewType: 'test',
+            baselineArtifactPath: failed.baseline.artifact_path, baselineArtifactSha256: failed.baseline.artifact_sha256,
+            currentChangedFiles: ['tests/app.test.ts', dataFile], structuralTestChangedLinesThreshold: 20 });
+        // New data written as an ordinary file stays test data.
+        fs.mkdirSync(path.join(repoRoot, 'tests/fixtures'), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, 'tests/fixtures/new.json'), '[1]\n');
+        const observed = (file: string, cleanIndex: boolean) => withInvocationGitReadObservation(() =>
+            withInvocationReadObservation(() => {
+                assert.equal(observedIndexHasNoChanges(repoRoot), cleanIndex);
+                return classify(file);
+            }));
+        const added = observed('tests/fixtures/new.json', true).file_deltas.find((entry) => entry.path === 'tests/fixtures/new.json')!;
+        assert.equal(added.category, 'leaf_test');
+        assert.equal(added.previous_path, undefined);
+        fs.rmSync(path.join(repoRoot, 'tests/fixtures/new.json'));
+        // A test file renamed within test paths stays a leaf test: only code moved into a test path keeps refactor.
+        fs.writeFileSync(path.join(repoRoot, 'tests/fixtures/old.json'), '[2]\n');
+        runGit(repoRoot, ['add', 'tests/fixtures/old.json']);
+        runGit(repoRoot, ['commit', '-m', 'data', '--no-verify']);
+        runGit(repoRoot, ['mv', 'tests/fixtures/old.json', 'tests/fixtures/moved.json']);
+        const moved = classify('tests/fixtures/moved.json').file_deltas.find((entry) => entry.path === 'tests/fixtures/moved.json')!;
+        assert.equal(moved.previous_path, undefined);
+        assert.equal(moved.category, 'leaf_test');
+        runGit(repoRoot, ['mv', 'tests/fixtures/moved.json', 'tests/fixtures/old.json']);
+        // The changed files show only the new side of the staged rename; its old path still decides the category.
+        runGit(repoRoot, ['mv', 'src/orders.ts', 'tests/fixtures/orders.json']);
+        const delta = observed('tests/fixtures/orders.json', false);
+        const renamed = delta.file_deltas.find((entry) => entry.path === 'tests/fixtures/orders.json')!;
+        assert.equal(renamed.previous_path, 'src/orders.ts');
+        assert.equal(renamed.category, 'shared_test_helper_or_harness');
+        const lanes = collectReviewRemediationScopeReviewTypes({ fileDeltas: delta.file_deltas, triggers: {}, securityWord: false });
+        assert.ok(lanes.includes('refactor'), lanes.join(','));
+        // The scope check recomputes the same category from the recorded old path.
+        delta.mode_policy_assessment = evaluateReviewRemediationMode({ policy, reviewType: 'test', category: delta.category,
+            changedFilesCount: delta.changed_files.length, changedLinesTotal: delta.changed_lines_total, consecutiveDeltaReviews: 0,
+            scopeReviewTypes: ['refactor', 'test'] });
+        assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({ repoRoot, delta, profilePolicySnapshot }), []);
+        // A failed rename query (a timeout or an unreadable index) is no empty answer: the review repeats in FULL.
+        fs.writeFileSync(path.join(repoRoot, '.git/index'), 'not an index');
+        const unknown = classify('tests/fixtures/orders.json');
+        assert.equal(unknown.full_review_required, true);
+        assert.ok(unknown.full_review_reasons.some((reason) => reason.includes('staged rename')), unknown.full_review_reasons.join('; '));
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true, maxRetries: 3 });
     }

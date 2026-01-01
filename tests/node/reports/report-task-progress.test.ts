@@ -8,13 +8,15 @@ import { buildTaskProgress } from '../../../src/reports/report-data/task-progres
 import { buildTaskAuditSummary } from '../../../src/gates/task-audit/task-audit-summary';
 import { resolveNextStep } from '../../../src/gates/next-step';
 import {
+    ALL_REVIEW_FLAGS,
     TASK_ID,
     makeTempRepo,
     reviewsRoot,
     eventsRoot,
     seedStartedTask,
     seedCompletedTaskWithIndependentCodeReview,
-    materializeFinalCloseout
+    materializeFinalCloseout,
+    writePreflight
 } from '../gates/next-step/next-step-completion-fixtures';
 
 function snapshot(root: string): Record<string, string> {
@@ -59,15 +61,32 @@ test('task progress exposes one canonical start action and repeated reads preser
     assert.ok(detail.full_suite_validation);
 });
 
-test('task progress keeps completed startup stages and the current blocker from validated evidence', () => {
+test('task progress distinguishes a damaged timeline from a missing one when neither has counted events', () => {
+    const root = makeTempRepo();
+    const missing = progressOptions(root);
+    assert.equal(missing.audit.events_count, 0);
+    assert.equal(missing.audit.integrity_status, 'MISSING');
+    assert.equal(buildTaskProgress(missing).state, 'incomplete');
+
+    fs.writeFileSync(path.join(eventsRoot(root), `${TASK_ID}.jsonl`), '{broken\n');
+    const damaged = progressOptions(root);
+    assert.equal(damaged.audit.events_count, 0);
+    assert.equal(damaged.audit.integrity_status, 'FAILED');
+    assert.equal(buildTaskProgress(damaged).state, 'unknown');
+});
+
+test('task progress keeps completed startup stages and the current runnable step from validated evidence', () => {
     const root = makeTempRepo();
     seedStartedTask(root, TASK_ID);
     const before = snapshot(root);
     const detail = buildReportTaskDetail({ repoRoot: root, taskId: TASK_ID });
     const next = resolveNextStep({ repoRoot: root, taskId: TASK_ID });
-    assert.equal(detail.progress?.state, 'blocked');
+    // The navigator hands the agent a runnable command, so the task is active, not blocked.
+    assert.equal(next.status, 'READY', next.reason);
+    assert.equal(detail.progress?.state, 'active');
     assert.equal(detail.progress.current_stage, next.next_gate);
-    assert.equal(detail.progress.blocker?.reason, next.reason.slice(0, 2048));
+    assert.equal(detail.progress.blocker, null);
+    assert.equal(detail.progress.next_action?.gate, next.next_gate);
     assert.ok(detail.progress.completed_stages.some(stage => stage.gate === 'enter-task-mode'));
     assert.ok(detail.progress.remaining_stages.some(stage => stage.gate === 'completion-gate'));
     assert.ok(detail.progress.timing.first_event_utc);
@@ -110,10 +129,24 @@ test('task progress exposes completed state and a validated report reference wit
     assert.deepEqual(snapshot(root), before);
 });
 
-test('task progress rejects stale completed evidence after source drift and preserves the existing report', () => {
+test('task progress keeps a finished task completed when its files change later', () => {
     const root = makeTempRepo();
     seedCompletedTaskWithIndependentCodeReview(root, TASK_ID);
     materializeFinalCloseout(root, TASK_ID);
+    const finished = buildReportTaskDetail({ repoRoot: root, taskId: TASK_ID }).progress;
+    fs.appendFileSync(path.join(root, 'src', 'app.ts'), 'export const drift = true;\n');
+    const before = snapshot(root);
+    const progress = buildReportTaskDetail({ repoRoot: root, taskId: TASK_ID }).progress;
+    assert.equal(progress?.state, 'completed');
+    assert.deepEqual(progress.final_report, finished?.final_report);
+    assert.deepEqual(snapshot(root), before);
+});
+
+test('task progress rejects stale evidence of an unfinished task and an earlier report beside it', () => {
+    const root = makeTempRepo();
+    seedStartedTask(root, TASK_ID);
+    writePreflight(root, TASK_ID, { ...ALL_REVIEW_FLAGS });
+    fs.writeFileSync(path.join(reviewsRoot(root), `${TASK_ID}-final-user-report.md`), 'An earlier report.\n');
     fs.appendFileSync(path.join(root, 'src', 'app.ts'), 'export const drift = true;\n');
     const before = snapshot(root);
     const detail = buildReportTaskDetail({ repoRoot: root, taskId: TASK_ID });

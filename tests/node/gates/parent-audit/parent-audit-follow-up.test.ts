@@ -123,6 +123,30 @@ test('final parent stability rejects a changed clean HEAD after child SOURCE qua
     assert.equal(captures, 2);
 });
 
+test('one grouped F-task can advance restored parent SOURCE without allowing an unrelated commit', async context => {
+    const { root, bundle } = await parentFixture({ enabled: true });
+    registerParentCompletionContract(root, PARENT_ID);
+    // Isolate the archive reader. The restore event, parent and correction SOURCE, audit and Git chain are real.
+    context.mock.method(require('../../../../src/gates/parent-audit/parent-audit-full-suite-wip'),
+        'assertFullSuiteRepairParentWipPreserved', () => true);
+    appendMandatoryTaskEvent(bundle, PARENT_ID, 'FULL_SUITE_REPAIR_WIP_RESTORED', 'PASS', 'Restored fixture archive.', {});
+    await publishChild(root, PARENT_ID, 'first.ts', 'export const first = 2;\n');
+    const input = prepareParentAuditReview(root, PARENT_ID);
+    recordParentReviewerStarted(root, PARENT_ID, 'agent:restored-parent', parentRecordDigest(input), 'collaboration.spawn_agent');
+    fs.writeFileSync(input.output_path, JSON.stringify(outputFor(input, true)));
+    const followUp = completeParentAuditReview(root, PARENT_ID, 'agent:restored-parent').follow_up_task_id!;
+    const queue = path.join(root, 'TASK.md');
+    fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').split('\n').map(line => {
+        if (!line.startsWith('| ' + followUp + ' ')) return line;
+        const cells = line.split('|'); cells[2] = ' DONE '; return cells.join('|');
+    }).join('\n'));
+    await publishChild(root, followUp, 'first.ts', 'export const first = 3;\n');
+    const accepted = inspectParentCompletion(root, PARENT_ID)!;
+    assert.equal(accepted.ready, true, accepted.violations.join('\n'));
+    git(root, ['commit', '--allow-empty', '-m', 'unrelated source advance']);
+    assert.equal(inspectParentCompletion(root, PARENT_ID)!.ready, false);
+});
+
 test('one grouped F-task covers every finding and accepted SOURCE closes the parent without another audit', async () => {
     const fixture = await parentFixture({ enabled: true }); registerParentCompletionContract(fixture.root, PARENT_ID);
     const input = prepareParentAuditReview(fixture.root, PARENT_ID);

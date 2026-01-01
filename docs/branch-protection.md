@@ -28,7 +28,7 @@ These are recommendations for repository owners, not assertions that protection 
 
 CI must be started manually, with explicit owner authorization for this repository and the selected checks. A request to finish a task, verify a patch, push a branch, or open a PR does not authorize a cloud run. Prefer relevant local Windows/Linux checks and state unavailable platforms honestly. Keep all required checks; select them according to the task or release contract rather than removing checks to save time.
 
-Before pushing or creating a PR, inspect triggers in the source and target repositories. This checkout still contains automatic push/PR triggers in [ci.yml](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/dev/.github/workflows/ci.yml); they conflict with the manual-only policy. Reconcile that conflict with the owner before proceeding. This documentation change does not modify triggers or authorize a run, and skip markers are not a substitute for resolving the policy.
+Before pushing or creating a PR, inspect triggers in the source and target repositories. The current [CI workflow](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/dev/.github/workflows/ci.yml), security scans and SBOM generation accept only explicitly authorized `workflow_dispatch` runs. Pushes, pull requests, tags and schedules start no repository workflows. Any automatic triggers introduced in a fork or later revision must be reconciled with the owner before proceeding; skip markers are not a substitute for a consistent trigger policy.
 
 Before an authorized GitHub-hosted run, the owner checks the shared allowance and estimates the selected jobs' consumption, including OS accounting. If the allowance cannot be verified, disclose it and obtain approval before consuming minutes. Do not register runners, enable paid usage, change budgets, or publish private source as a workaround without separate authorization.
 
@@ -48,16 +48,16 @@ The job names below come from [ci.yml](https://github.com/Garda-Studio/garda-age
 
 | Job check pattern | Required matrix values |
 |---|---|
-| `Static Checks / Node {node}` | `22.13.0`, `24` |
-| `Unit Tests / Node {node}` | `22.13.0`, `24` |
-| `Gate Tests / Node {node}` | `22.13.0`, `24` |
-| `CLI Tests / Node {node}` | `22.13.0`, `24` |
-| `Lifecycle Tests / Node {node}` | `22.13.0`, `24` |
-| `Binary Tests / Node {node}` | `22.13.0`, `24` |
-| `Release Validation / {os} / Node {node}` | `ubuntu-latest`, `windows-latest`, each on `22.13.0` and `24` |
-| `Smoke / {os} / Node {node}` | `ubuntu-latest`, `windows-latest`, `macos-latest`, each on `22.13.0` and `24` |
+| `Static Checks / Node {node}` | `24`, `26` |
+| `Unit Tests / Node {node}` | `24`, `26` |
+| `Gate Tests / Node {node}` | `24`, `26` |
+| `CLI Tests / Node {node}` | `24`, `26` |
+| `Lifecycle Tests / Node {node}` | `24`, `26` |
+| `Binary Tests / Node {node}` | `24`, `26` |
+| `Release Validation / {os} / Node {node}` | `ubuntu-latest`, `windows-latest`, each on `24` and `26` |
+| `Smoke / {os} / Node {node}` | `ubuntu-latest`, `windows-latest`, `macos-latest`, each on `24` and `26` |
 
-For example, select `Static Checks / Node 24` and `Release Validation / windows-latest / Node 22.13.0`. GitHub may group these beneath the `CI` workflow in its display. Recheck the actual emitted check names after a matrix or reusable-workflow change; this document does not assert that repository settings already require them.
+For example, select `Static Checks / Node 24` and `Release Validation / windows-latest / Node 26`. GitHub may group these beneath the `CI` workflow in its display. Recheck the actual emitted check names after a matrix or reusable-workflow change; this document does not assert that repository settings already require them.
 
 ### Release Security Required Checks
 
@@ -70,7 +70,7 @@ protection and release-readiness diagnostics stay explicit.
 |---|---|---|---|
 | `CI` / release validation matrix | `blocking` | Required | Proves build, test shards, package smoke, release readiness, and lifecycle smoke. |
 | `Security / npm audit` | `blocking` | Required | Fails on high or critical dependency advisories, including devDependencies; the workflow does not omit dev dependencies. |
-| `Secret Scanning / Gitleaks` | `blocking` | Required | Prevents committed secrets from reaching protected branches. |
+| `Secret Scanning / Gitleaks` | `blocking` | Required | Fails the manually selected scan when a leak is found; require its result before merging to a protected branch. |
 | `Security / OSV Vulnerability Scan` | `informational` | Optional required check | Keeps SARIF-backed vulnerability visibility; make it required only when the team accepts upstream advisory noise as merge-blocking. |
 | `SBOM / Generate SBOM` | `informational` | Optional required check | Produces the CycloneDX artifact for release evidence; artifact absence is still surfaced by the workflow itself. |
 
@@ -195,7 +195,7 @@ bypasses or post-dates the local gate.
    checkout or your fork's maintainers.
 3. [ ] Enable **Require pull request reviews before merging** on target branches.
 4. [ ] Enable **Require review from Code Owners**.
-5. [ ] Resolve automatic triggers under the manual CI policy before publishing changes. Select the expanded CI job checks above, plus the chosen security checks, as **required status checks**; verify their names and commit on an authorized run without dispatching an unapproved matrix.
+5. [ ] Confirm the manual-only triggers in both source and target repositories before publishing changes. Select the expanded CI job checks above, plus the chosen security checks, as **required status checks**; verify their names and commit on an authorized run without dispatching an unapproved matrix.
 6. [ ] Enable **Dismiss stale approvals when new commits are pushed**.
 7. [ ] Enable **Include administrators** to prevent bypass.
 8. [ ] Disable **Allow force pushes** and **Allow deletions**.

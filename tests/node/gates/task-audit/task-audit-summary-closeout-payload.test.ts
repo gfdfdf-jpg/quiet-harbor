@@ -445,10 +445,11 @@ describe('gates/task-audit-summary', () => {
             assert.equal(timeout?.warning_only_continuation, true);
             assert.equal(timeout?.forecast_excluded_sample_reasons.timed_out, 1);
             assert.ok(timeout?.visible_summary_line.includes('warning_only=true'));
-            assert.ok(finalUserReport.includes('Full suite: warned'));
+            assert.ok(finalUserReport.includes('Full test suite: warned'));
             assert.ok(finalUserReport.includes('Process warnings:'));
             assert.ok(finalUserReport.includes('workflow-config.full\\_suite\\_validation.timeout\\_blocker=false'));
             assert.ok(finalMarkdown.includes('Full-suite timeout: status=WARNED'));
+            assert.ok(finalMarkdown.includes('Full-suite timeout warnings: Full suite validation timed out,'));
             assert.ok(summaryText.includes('Full-suite timeout: status=WARNED'));
         });
 
@@ -482,7 +483,7 @@ describe('gates/task-audit-summary', () => {
                 reviewsRoot: reviewsDir
             });
 
-            assert.equal(result.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(orchestration): review context canonicalization"');
+            assert.equal(result.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(orchestration): <describe the actual change in plain words, without task numbers>"');
         });
 
         it('keeps scope inference deterministic when changed_files order differs', () => {
@@ -528,10 +529,10 @@ describe('gates/task-audit-summary', () => {
             });
 
             assert.equal(first.final_report_contract.commit_command_suggestion, second.final_report_contract.commit_command_suggestion);
-            assert.equal(first.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "fix(materialization): deterministic commit scope"');
+            assert.equal(first.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(materialization): <describe the actual change in plain words, without task numbers>"');
         });
 
-        it('falls back to the conventional commit template when task metadata is unavailable', () => {
+        it('suggests the scope of the changed files when task metadata is unavailable', () => {
             const now = new Date().toISOString();
             writeEvent(eventsDir, TASK_ID, {
                 timestamp_utc: now,
@@ -555,10 +556,11 @@ describe('gates/task-audit-summary', () => {
             });
 
             assert.equal(result.final_report_contract.commit_command_template, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(<scope>): <summary>"');
-            assert.equal(result.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(<scope>): <summary>"');
+            assert.equal(result.final_report_contract.commit_command_suggestion, 'node garda-agent-orchestrator/bin/garda.js gate human-commit --task-id "T-AUDIT-1" --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" --message "<type>(orchestration): <describe the actual change in plain words, without task numbers>"');
             assert.deepEqual(result.final_report_contract.required_order, [
-                'short agent-authored summary of what changed',
                 'verbatim Garda final user report',
+                'short agent-authored summary of what changed',
+                'git add -- "src/gates/task-audit-summary.ts"',
                 'Do you want me to commit now? (yes/no)'
             ]);
         });

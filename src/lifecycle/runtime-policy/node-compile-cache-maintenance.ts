@@ -80,6 +80,32 @@ function claimWeek(root: ContainedDestination, week: string): boolean {
     }
 }
 
+function resetCacheEntry(root: ContainedDestination, name: string, week: string, result: CompileCachePruneResult): void {
+    assertContainedDestination(root);
+    const candidate = path.join(root.path, name);
+    const stat = fs.lstatSync(candidate);
+    if (MARKER_PATTERN.test(name)) {
+        if (name < `${MARKER_PREFIX}${week}` && stat.isFile()) {
+            removeBoundContainedPath(bindContainedDestination(root.root, candidate));
+        }
+        return;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+    const binding = bindContainedDestination(root.root, candidate);
+    assertBoundContainedRemovalBoundary(binding);
+    const trash = bindContainedDestination(root.root, path.join(root.path, `${TRASH_PREFIX}${randomUUID()}`));
+    assertContainedDestination(binding);
+    assertContainedDestination(trash);
+    try {
+        fs.renameSync(binding.path, trash.path);
+    } catch (error: unknown) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        recordError(result, error, code === 'EPERM' || code === 'EBUSY' || code === 'EACCES');
+        return;
+    }
+    result.renamed_directory_count++;
+}
+
 function resetBuilds(root: ContainedDestination, week: string, result: CompileCachePruneResult): void {
     assertContainedDestination(root);
     const directory = fs.opendirSync(root.path);
@@ -87,29 +113,7 @@ function resetBuilds(root: ContainedDestination, week: string, result: CompileCa
         for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
             if (entry.name.startsWith(TRASH_PREFIX)) continue;
             try {
-                assertContainedDestination(root);
-                const candidate = path.join(root.path, entry.name);
-                const stat = fs.lstatSync(candidate);
-                if (MARKER_PATTERN.test(entry.name)) {
-                    if (entry.name < `${MARKER_PREFIX}${week}` && stat.isFile()) {
-                        removeBoundContainedPath(bindContainedDestination(root.root, candidate));
-                    }
-                    continue;
-                }
-                if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
-                const binding = bindContainedDestination(root.root, candidate);
-                assertBoundContainedRemovalBoundary(binding);
-                const trash = bindContainedDestination(root.root, path.join(root.path, `${TRASH_PREFIX}${randomUUID()}`));
-                assertContainedDestination(binding);
-                assertContainedDestination(trash);
-                try {
-                    fs.renameSync(binding.path, trash.path);
-                } catch (error: unknown) {
-                    const code = (error as NodeJS.ErrnoException | null)?.code;
-                    recordError(result, error, code === 'EPERM' || code === 'EBUSY' || code === 'EACCES');
-                    continue;
-                }
-                result.renamed_directory_count++;
+                resetCacheEntry(root, entry.name, week, result);
             } catch (error: unknown) {
                 recordError(result, error);
             }
@@ -134,6 +138,18 @@ function removalFailed(pass: RemovalPass, error: unknown): void {
     recordError(pass.result, error);
 }
 
+function removeTrashEntry(parent: ContainedDestination, name: string, pass: RemovalPass, depth: number): boolean {
+    const child = bindContainedDestination(parent.root, path.join(parent.path, name));
+    assertBoundContainedRemovalBoundary(child);
+    const stat = fs.lstatSync(child.path);
+    if (stat.isDirectory()) return sweepTrashDirectory(child, pass, depth);
+    removeBoundContainedPath(child);
+    pass.result.removed_entry_count++;
+    pass.result.removed_logical_bytes += stat.size;
+    pass.consecutiveFailures = 0;
+    return true;
+}
+
 // Keep one handle open per directory for this pass: failed entries are visited
 // once, while successful removals disappear before the next call reopens it.
 function sweepTrashDirectory(binding: ContainedDestination, pass: RemovalPass, depth = 0): boolean {
@@ -152,17 +168,7 @@ function sweepTrashDirectory(binding: ContainedDestination, pass: RemovalPass, d
                 break;
             }
             try {
-                const child = bindContainedDestination(binding.root, path.join(binding.path, entry.name));
-                assertBoundContainedRemovalBoundary(child);
-                const stat = fs.lstatSync(child.path);
-                if (stat.isDirectory()) {
-                    if (!sweepTrashDirectory(child, pass, depth + 1)) allRemoved = false;
-                } else {
-                    removeBoundContainedPath(child);
-                    pass.result.removed_entry_count++;
-                    pass.result.removed_logical_bytes += stat.size;
-                    pass.consecutiveFailures = 0;
-                }
+                if (!removeTrashEntry(binding, entry.name, pass, depth + 1)) allRemoved = false;
             } catch (error: unknown) {
                 allRemoved = false;
                 removalFailed(pass, error);

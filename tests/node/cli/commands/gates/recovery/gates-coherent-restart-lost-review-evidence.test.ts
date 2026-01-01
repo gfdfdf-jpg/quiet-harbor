@@ -42,7 +42,7 @@ test('a review whose receipt or report was lost after the review gate repeats in
         } finally { removeWalkDirectory(template); }
     });
 
-// Operator answer 3: an edit together with lost evidence of one review repeats only that review in FULL; the edit follows
+// An edit together with lost evidence of one review repeats only that review in FULL; the edit follows
 // the ordinary rules for every other review. The economy judgment of compareWalk reports both a review launched beyond
 // those rules and a review the rules require but the run kept.
 test('an edit together with one deleted or damaged review receipt repeats that review in FULL and follows the edit rules for the others',

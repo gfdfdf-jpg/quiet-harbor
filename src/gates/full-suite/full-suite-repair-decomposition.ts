@@ -64,7 +64,7 @@ export function resolveFullSuiteRepairDecompositionState(
     const violations: string[] = [];
     if (state.linkedChildTaskIds.length < 1) {
         violations.push(
-            'full-suite repair handoff requires at least one meaningful linked child task; '
+            'task-test repair handoff requires at least one meaningful linked child task; '
             + 'repair_task_proposal.suggested_task_id alone does not declare or link a repair row.'
         );
     }
@@ -167,7 +167,8 @@ export function isRepairQualifiedFullSuiteArtifact(
     const timeoutPolicy = isPlainRecord(artifact.timeout_policy)
         ? artifact.timeout_policy
         : null;
-    return isBlockingOutOfScopeFullSuiteFailure(artifact)
+    return (artifact.status === 'FAILED' && artifact.timed_out !== true)
+        || isBlockingOutOfScopeFullSuiteFailure(artifact)
         || (artifact.timed_out === true && isRepairQualifiedTimeoutPolicy(timeoutPolicy));
 }
 
@@ -189,7 +190,8 @@ function latestFullSuiteLifecycleRequiresRepair(eventsRoot: string, parentTaskId
         const timeoutPolicy = details && isPlainRecord(details.timeout_policy)
             ? details.timeout_policy
             : null;
-        return isBlockingOutOfScopeFullSuiteFailure(details)
+        return (event.event_type === 'FULL_SUITE_VALIDATION_FAILED' && event.outcome === 'FAIL' && details?.timed_out !== true)
+            || isBlockingOutOfScopeFullSuiteFailure(details)
             || (details?.timed_out === true && isRepairQualifiedTimeoutPolicy(timeoutPolicy));
     }
     return false;
@@ -237,7 +239,7 @@ export function findFullSuiteRepairChildHandoffState(
                             child_task_ids: linkedChildTaskIds,
                             child_scopes: [],
                             violations: [
-                                `full-suite artifact for repair parent ${parentTaskId} is missing despite `
+                                `task-test artifact for repair parent ${parentTaskId} is missing despite `
                                 + 'durable timeout repair lifecycle evidence.'
                             ]
                         }
@@ -254,7 +256,7 @@ export function findFullSuiteRepairChildHandoffState(
                     child_task_ids: linkedChildTaskIds,
                     child_scopes: [],
                     violations: [
-                        `full-suite artifact for repair parent ${parentTaskId} cannot be inspected: ${message}`
+                        `task-test artifact for repair parent ${parentTaskId} cannot be inspected: ${message}`
                     ]
                 }
             };
@@ -264,7 +266,7 @@ export function findFullSuiteRepairChildHandoffState(
             const fullSuiteArtifactSnapshot = readImmutableRegularFileSnapshot({
                 repoRoot,
                 filePath: fullSuiteArtifactPath,
-                label: `Full-suite artifact for repair parent ${parentTaskId}`
+                label: `Task-test artifact for repair parent ${parentTaskId}`
             });
             fullSuiteArtifact = JSON.parse(fullSuiteArtifactSnapshot.content.toString('utf8')) as unknown;
         } catch (error: unknown) {
@@ -277,7 +279,7 @@ export function findFullSuiteRepairChildHandoffState(
                     child_task_ids: linkedChildTaskIds,
                     child_scopes: [],
                     violations: [
-                        `full-suite artifact for repair parent ${parentTaskId} is not trusted: ${message}`
+                        `task-test artifact for repair parent ${parentTaskId} is not trusted: ${message}`
                     ]
                 }
             };
@@ -295,7 +297,7 @@ export function findFullSuiteRepairChildHandoffState(
                     child_task_ids: linkedChildTaskIds,
                     child_scopes: [],
                     violations: [
-                        `full-suite artifact for repair parent ${parentTaskId} no longer matches `
+                        `task-test artifact for repair parent ${parentTaskId} no longer matches `
                         + 'durable timeout repair lifecycle evidence.'
                     ]
                 }

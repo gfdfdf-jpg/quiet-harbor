@@ -6,10 +6,11 @@ import {
     BOOLEAN_FALSE_VALUES,
     BOOLEAN_TRUE_VALUES
 } from '../../core/constants';
-import { getProviderBridgeRelativePaths } from '../../core/provider-registry';
+import { getProviderBridgeRelativePaths, getProviderEntryById, normalizeProviderId } from '../../core/provider-registry';
 import { pathExists, readTextFile } from '../../core/filesystem';
 import { detectLineEnding } from '../../core/line-endings';
 import { readJsonFile } from '../../core/json';
+import { CLAUDE_AGENTS_IMPORT } from '../../materialization/content-builders';
 import {
     getActiveAgentEntrypointFiles,
     getCanonicalEntrypointFile,
@@ -91,6 +92,16 @@ export function tryGetCanonicalEntrypointFromJsonFile(filePath: string, preferCa
         return getCanonicalEntrypointFromSourceOfTruth(String(config.SourceOfTruth));
     }
     return null;
+}
+
+/** The selected provider's own file when it imports the canonical rules file (Claude: CLAUDE.md imports AGENTS.md). */
+export function tryGetImportingEntrypointFromJsonFile(filePath: string): string | null {
+    if (!pathExists(filePath)) return null;
+    let payload: unknown;
+    try { payload = readJsonFile(filePath); } catch { return null; }
+    if (!isJsonObject(payload) || !payload.SourceOfTruth) return null;
+    const entry = getProviderEntryById(normalizeProviderId(String(payload.SourceOfTruth)) ?? '');
+    return entry?.canonicalEntrypointFile ? entry.entrypointFile : null;
 }
 
 export function tryGetActiveAgentFilesFromJsonFile(filePath: string, fallbackSourceOfTruth: string | null): string[] {
@@ -237,6 +248,7 @@ export function looksLikeManagedFileWithoutMarkers(relativePath: string, content
     if (!text.trim()) return false;
 
     if (arrayContainsPath(ENTRYPOINT_FILES, relativePath)) {
+        if (relativePath === 'CLAUDE.md' && text.trim() === CLAUDE_AGENTS_IMPORT) return true;
         if (text.includes('Garda Agent Orchestrator Rule Index') && text.includes('## Rule Routing')) {
             return true;
         }

@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LOCAL_UI_LANGUAGES, LOCAL_UI_SETTING_TEXT } from '../../../src/reports/ui';
-import { buildWorkflowSettingTextCatalog, listWorkflowSettingTextCatalogIds } from '../../../src/reports/ui/workflow-setting-text/catalog';
+import { buildWorkflowSettingTextCatalog } from '../../../src/reports/ui/workflow-setting-text/catalog';
 import { loadWorkflowSettingTextTranslations } from '../../../src/reports/ui/workflow-setting-text/load-translations';
-import { assertWorkflowSettingTextPackComplete, validateWorkflowSettingTextPack } from '../../../src/reports/ui/workflow-setting-text/validate';
+import {
+    assertWorkflowSettingTextPackComplete,
+    listWorkflowSettingTextCatalogIds,
+    validateWorkflowSettingTextPack
+} from './workflow-setting-text-validation';
 
 const WORKFLOW_SETTING_TEXT_CATALOG = buildWorkflowSettingTextCatalog();
 const EXPECTED_SETTING_IDS = listWorkflowSettingTextCatalogIds(WORKFLOW_SETTING_TEXT_CATALOG);
 
 test('workflow setting text catalog covers every workflow setting definition plus compile-gate fallback', () => {
-    assert.equal(EXPECTED_SETTING_IDS.length, 65);
+    assert.equal(EXPECTED_SETTING_IDS.length, 66);
     assert.ok(EXPECTED_SETTING_IDS.includes('parent-audit-enabled'));
+    assert.ok(EXPECTED_SETTING_IDS.includes('review-delegation-no-delegate'));
     assert.ok(EXPECTED_SETTING_IDS.includes('task-test-selection-require-operator-confirmation'));
     assert.ok(EXPECTED_SETTING_IDS.includes('local-commit-enabled'));
     assert.ok(EXPECTED_SETTING_IDS.includes('compact-enabled'));
@@ -44,7 +49,7 @@ test('LOCAL_UI_SETTING_TEXT exposes English catalog and imported translations', 
     assert.deepEqual(Object.keys(LOCAL_UI_SETTING_TEXT.en).sort(), EXPECTED_SETTING_IDS);
     assert.equal(
         LOCAL_UI_SETTING_TEXT.ru['full-suite-enabled'].options?.true?.description,
-        'Настроенная команда полной проверки обязательна в жизненном цикле задачи.'
+        'Настроенная команда тестов задачи обязательна в жизненном цикле задачи.'
     );
     assert.equal(
         LOCAL_UI_SETTING_TEXT.de['full-suite-enabled'].options?.false?.label,
@@ -52,8 +57,21 @@ test('LOCAL_UI_SETTING_TEXT exposes English catalog and imported translations', 
     );
     assert.doesNotMatch(
         LOCAL_UI_SETTING_TEXT.uk['full-suite-enabled'].description || '',
-        /Controls whether the configured full-suite/u
+        /Controls whether the configured task-test/u
     );
+});
+
+test('translated workflow settings refer to task tests', () => {
+    const text = LOCAL_UI_SETTING_TEXT;
+    assert.match(text.es['optional-checks-enabled'].options?.false?.description ?? '', /pruebas de la tarea/u);
+    assert.match(text.fr['optional-checks-enabled'].options?.false?.description ?? '', /tests de la tâche/u);
+    assert.match(text.ar['full-suite-green-summary-max-lines'].label ?? '', /اختبارات المهمة/u);
+    for (const locale of ['ja', 'zh-CN'] as const) {
+        const blocker = text[locale]['full-suite-timeout-blocker'];
+        for (const copy of [blocker.description, blocker.options?.true?.description, blocker.options?.false?.description]) {
+            assert.doesNotMatch(copy ?? '', /繰り返しの タスクのテスト|重复 任务测试超时/u);
+        }
+    }
 });
 
 test('excluded review type options are translated with human-readable labels', () => {

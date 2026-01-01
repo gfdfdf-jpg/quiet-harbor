@@ -161,7 +161,7 @@ describe('native final-source composition proof', () => {
         assert.throws(() => read(f.root, f.options));
     });
 
-    describe('security review regressions', () => {
+    describe('tampered source and replayed success', () => {
         for (const flag of ['--assume-unchanged', '--skip-worktree']) it('rejects source hidden by ' + flag, async () => {
             const read = compositionReader(), f = await compositionFixture();
             proofGit(f.root, ['update-index', flag, '--', f.script]);
@@ -230,7 +230,6 @@ async function acceptedChildFixture() {
     const config = path.join(root, 'garda-agent-orchestrator/live/config/workflow-config.json');
     fs.mkdirSync(path.dirname(config), { recursive: true });
     fs.writeFileSync(config, JSON.stringify(buildDefaultWorkflowConfig(), null, 2) + '\n');
-    // Isolated publication fixture only: no approval or PASS for this real workspace.
     handleSet({ targetRoot: root, localCommitEnabled: 'true', json: true,
         operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
     fs.writeFileSync(path.join(root, 'accepted.txt'), 'child source\n');
@@ -255,7 +254,7 @@ async function acceptedChildFixture() {
     return { root, eventFile, event, file, bytes: fs.readFileSync(file), commit: event.details.commit_sha as string };
 }
 
-function rewriteAdversarialFixture(
+function rewriteAcceptedProof(
     fixture: Awaited<ReturnType<typeof acceptedChildFixture>>,
     alter: (proof: Record<string, unknown>) => void, resign = true
 ) {
@@ -268,7 +267,6 @@ function rewriteAdversarialFixture(
     for (const key of ['repo_root', 'tree_sha', 'parent_commit_sha']) event.details[key] = proof[key];
     event.details.artifact_sha256 = digest(bytes);
     event.integrity.event_sha256 = buildEventIntegrityHash(event);
-    // Adversarial fixture reconstruction, never a real task timeline modification.
     fs.writeFileSync(fixture.eventFile, JSON.stringify(event) + '\n');
 }
 
@@ -391,7 +389,7 @@ describe('native audited no-op child source qualification', () => {
     });
 });
 
-describe('forward-only native child source acceptance', () => {
+describe('native child source acceptance', () => {
     it('distinguishes missing source acceptance from an invalid timeline without accepting no-op claims', async () => {
         const read = childReader(), f = await acceptedChildFixture();
         fs.renameSync(f.eventFile, f.eventFile + '.preserved');
@@ -445,13 +443,13 @@ describe('forward-only native child source acceptance', () => {
     ];
     for (const [name, alter, reason] of invalidProofs) it('rejects consistently rebound proof with ' + name, async () => {
         const read = childReader(), f = await acceptedChildFixture();
-        rewriteAdversarialFixture(f, alter);
+        rewriteAcceptedProof(f, alter);
         assert.throws(() => read(f.root, childTaskId), reason);
     });
 
     it('rejects forged signature and genuinely revoked workspace authority', async () => {
         const read = childReader(), f = await acceptedChildFixture();
-        rewriteAdversarialFixture(f, p => { p.accepted_at_utc = '2000-01-01T00:00:00.000Z'; }, false);
+        rewriteAcceptedProof(f, p => { p.accepted_at_utc = '2000-01-01T00:00:00.000Z'; }, false);
         assert.throws(() => read(f.root, childTaskId), /authentication/iu);
         fs.writeFileSync(f.file, f.bytes);
         handleSet({ targetRoot: f.root, localCommitEnabled: 'false', json: true,

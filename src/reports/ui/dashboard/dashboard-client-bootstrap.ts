@@ -1,5 +1,39 @@
 /** Browser-side dashboard script fragment (bootstrap). */
-export const UI_DASHBOARD_CLIENT_BOOTSTRAP = `for (const tabButton of document.querySelectorAll('nav button[data-tab]')) {
+export const UI_DASHBOARD_CLIENT_BOOTSTRAP = `const systemStateCheckButton = document.getElementById('system-state-check');
+const systemStateStage = document.getElementById('system-state-stage');
+const systemStateError = document.getElementById('system-state-error');
+function setSystemStateText(node, key) {
+  node.setAttribute('data-i18n', key);
+  node.textContent = t(key);
+}
+async function loadSystemState() {
+  if (systemStateCheckButton.disabled) return;
+  systemStateCheckButton.disabled = true;
+  systemStateError.hidden = true;
+  systemStateStage.hidden = false;
+  setSystemStateText(systemStateStage, 'systemStateCollecting');
+  currentSystemState = null;
+  renderSystemState();
+  const stageTimer = setTimeout(() => setSystemStateText(systemStateStage, 'systemStateCheckingIntegrity'), 1000);
+  try {
+    const response = await fetch('/api/report/system-state');
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    currentSystemState = await response.json();
+    renderSystemState();
+    setSystemStateText(systemStateCheckButton, 'systemStateCheck');
+  } catch {
+    currentSystemState = null;
+    renderSystemState();
+    systemStateError.hidden = false;
+    setSystemStateText(systemStateCheckButton, 'systemStateRetry');
+  } finally {
+    clearTimeout(stageTimer);
+    systemStateStage.hidden = true;
+    systemStateCheckButton.disabled = false;
+  }
+}
+systemStateCheckButton.addEventListener('click', loadSystemState);
+for (const tabButton of document.querySelectorAll('nav button[data-tab]')) {
   tabButton.addEventListener('click', () => {
     if (tabButton.dataset.settingGroup) {
       currentWorkflowSettingGroup = tabButton.dataset.settingGroup;

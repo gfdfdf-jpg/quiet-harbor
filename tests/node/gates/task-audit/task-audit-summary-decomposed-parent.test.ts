@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DecomposedParentAuditRequirements } from '../../../../src/gates/task-audit/task-audit-summary-types';
 
-// The test-first cycle can exercise the new API before its module exists.
+// A missing module fails the assertion below instead of the load.
 function planner(): (facts: Record<string, unknown>) => DecomposedParentAuditRequirements {
     let module: Record<string, unknown> = {};
     try {

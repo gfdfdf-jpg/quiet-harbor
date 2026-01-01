@@ -44,7 +44,6 @@ describe('cli/commands/gate-flows/review-flow-support', () => {
                 taskId,
                 { code: true },
                 { code: 'REVIEW PASSED' },
-                [],
                 reviewsRoot
             );
 
@@ -71,7 +70,6 @@ describe('cli/commands/gate-flows/review-flow-support', () => {
                 taskId,
                 { code: true },
                 { code: 'REVIEW PASSED' },
-                [],
                 reviewsRoot
             );
 

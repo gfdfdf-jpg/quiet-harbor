@@ -89,7 +89,7 @@ function assertJobMatrix(raw: string, jobId: string, expectedOperatingSystems: s
     });
     assert.equal(selection.jobs[selectionId].enabled, true);
     assert.deepEqual(selection.jobs[selectionId].matrix.include,
-        expectedOperatingSystems.flatMap(os => ['22.13.0', '24'].map(runtime => ({ os, 'node-version': runtime }))));
+        expectedOperatingSystems.flatMap(os => ['24', '26'].map(runtime => ({ os, 'node-version': runtime }))));
     return jobBlock;
 }
 
@@ -260,7 +260,6 @@ test('package.json exposes focused test shard scripts for targeted validation', 
     // test:packaging must exercise the compiled pack-smoke directly, not via npm test
     assert.match(scripts['test:packaging'], /pack-smoke\.test\.ts/);
     assert.doesNotMatch(scripts.test, /tests\/node\/packaging/);
-    assert.doesNotMatch(scripts['test:node-foundation'], /tests\/node\/packaging/);
     assert.match(scripts['test:sharded'], /--garda-shards 2/);
     assert.match(scripts['test:sharded'], /--garda-shard-concurrency 2/);
     assert.doesNotMatch(scripts['test:sharded'], /tests\/node\/packaging/);

@@ -88,7 +88,7 @@ export const REVIEW_CYCLE_SETTING_REGISTRY = createWorkflowSettingRegistry([
         'Review-cycle pressure is not checked by this guard.'),
     actionEntry,
     limitEntry('max_failed_non_test_reviews', 'Failed non-test review limit',
-        'Maximum failed non-test review attempts before the review-cycle guard reacts.'),
+        'Maximum failed non-test review attempts before the review-cycle guard reacts. Under parallel review modes (all except strict_sequential) the effective limit is this value × 1.5, rounded up.'),
     limitEntry('max_total_non_test_reviews', 'Total non-test review limit',
         'Maximum total non-test review attempts before the review-cycle guard reacts.'),
     excludedTypesEntry,

@@ -99,6 +99,8 @@ export interface TaskRuntimeBatchPurgeResult {
     candidateTaskIds: string[];
     matchedTaskIds: string[];
     selectedTaskIds: string[];
+    /** Selected tasks whose runtime still looked active but whose row is no longer in TASK.md. */
+    unqueuedTaskIds: string[];
     activeTaskSkips: string[];
     protectedNewestTaskIds: string[];
     selectedByAgeTaskIds: string[];

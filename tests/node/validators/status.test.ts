@@ -1,13 +1,17 @@
-import test from 'node:test';
+import { withPublishedFollowUp } from './follow-up-publication-fixture';
+import { readTaskEntryInitializationRefusal } from '../../../src/validators/status';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { readGroupedFollowUpEntryRefusal } from '../../../src/gates/review/review-follow-up-lineage';
 import { seedCompiledRuntimeLayout } from '../bundle-source-fixtures';
 
 import {
     getStatusSnapshot,
     getTaskCycleStatusSnapshot,
+    readTaskCommitGuard,
     formatStatusSnapshot,
     formatStatusSnapshotCompact,
     resolveInitAnswersPath
@@ -394,7 +398,7 @@ test('getStatusSnapshot reads init answers when present', () => {
         assert.equal(snapshot.initAnswersError, null);
         assert.equal(snapshot.assistantLanguage, 'English');
         assert.equal(snapshot.sourceOfTruth, 'Claude');
-        assert.equal(snapshot.canonicalEntrypoint, 'CLAUDE.md');
+        assert.equal(snapshot.canonicalEntrypoint, 'AGENTS.md');
         assert.equal(snapshot.collectedVia, 'CLI_INTERACTIVE');
     } finally {
         cleanupStatusTempDir(tmpDir);
@@ -691,6 +695,44 @@ test('getStatusSnapshot blocks ready state when workflow config is missing compi
     }
 });
 
+test('task entry leaves an unconfigured shared compile command to the task declaration', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-test-'));
+    const agentInitState = {
+        Version: 1,
+        AssistantLanguage: 'English',
+        SourceOfTruth: 'Codex',
+        AssistantLanguageConfirmed: true,
+        ActiveAgentFilesConfirmed: true,
+        ProjectRulesUpdated: true,
+        SkillsPromptCompleted: true,
+        VerificationPassed: true,
+        ManifestValidationPassed: true,
+        ActiveAgentFiles: ['AGENTS.md']
+    };
+    const configPath = path.join(tmpDir, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+    const unconfigured = JSON.stringify({ compile_gate: { command: '__COMPILE_GATE_COMMAND_UNCONFIGURED__' } });
+    try {
+        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md', { agentInitState });
+        writeStatusFixtureFile(configPath, unconfigured);
+        assert.equal(readTaskEntryInitializationRefusal(tmpDir), null);
+
+        // The exemption covers only that command, not another pending checkpoint or a malformed config.
+        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md', { agentInitState: { ...agentInitState, SkillsPromptCompleted: false } });
+        writeStatusFixtureFile(configPath, unconfigured);
+        const refusal = readTaskEntryInitializationRefusal(tmpDir) || '';
+        assert.match(refusal, /Specialist skills: ask/);
+        assert.doesNotMatch(refusal, /compile_gate\.command/);
+        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md', { agentInitState });
+        for (const malformed of ['{broken', '{"compile_gate":{}}', '{"compile_gate":{"command":false}}', '{"compile_gate":{"command":"  "}}']) {
+            writeStatusFixtureFile(configPath, malformed);
+            assert.match(readTaskEntryInitializationRefusal(tmpDir) || '',
+                /missing command checkpoint\(s\): compile_gate\.command/, malformed);
+        }
+    } finally {
+        cleanupStatusTempDir(tmpDir);
+    }
+});
+
 test('getStatusSnapshot recommends the first executable task from TASK.md active queue', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-test-'));
     try {
@@ -724,35 +766,24 @@ test('getStatusSnapshot recommends the first executable task from TASK.md active
     }
 });
 
-test('getStatusSnapshot recommends an in-progress task before a later todo task', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-test-'));
-    try {
-        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md', {
-            taskMdContent: makeActiveQueueTaskMd([
-                '| T-722-F1 | 🟨 IN_PROGRESS | P2 | tests | Resume current recommendation test | codex | 2026-06-05 | balanced | first executable row |',
-                '| T-723 | 🟦 TODO | P1 | release | Later task | codex | 2026-06-05 | strict | later TODO row |'
-            ]),
-            agentInitState: {
-                Version: 1,
-                AssistantLanguage: 'English',
-                SourceOfTruth: 'Codex',
-                AssistantLanguageConfirmed: true,
-                ActiveAgentFilesConfirmed: true,
-                ProjectRulesUpdated: true,
-                SkillsPromptCompleted: true,
-                VerificationPassed: true,
-                ManifestValidationPassed: true,
-                ActiveAgentFiles: ['AGENTS.md']
-            }
-        });
-
+test('getStatusSnapshot recommends an in-progress task before a later todo task', async (t: TestContext) => {
+    t.plan(1);
+    await withPublishedFollowUp('T-722', (tmpDir, published) => {
+        const queue = path.join(tmpDir, 'TASK.md');
+        const text = fs.readFileSync(queue, 'utf8');
+        const childRow = text.split(/\r?\n/u).find(row => row.startsWith('| ' + published.id + ' |'));
+        assert.ok(childRow && childRow.includes('TODO'), 'The real publisher must create an open follow-up.');
+        const activeRow = childRow.replace(/^(\|[^|]+\|)[^|]+\|/u, '$1 IN_PROGRESS |');
+        const later = '| T-723 | TODO | P1 | release | Later task | codex | 2026-06-05 | strict | later TODO row |';
+        fs.writeFileSync(queue, text.replace(childRow, activeRow + '\n' + later));
+        assert.equal(readGroupedFollowUpEntryRefusal(tmpDir, published.id, published.notes), null);
         const snapshot = getStatusSnapshot(tmpDir);
         assert.equal(snapshot.readyForTasks, true);
         assert.equal(snapshot.recommendedNextCommand, 'Execute task T-722-F1 from TASK.md strictly through the orchestrator. Use `next-step` as the navigator; when independent review is required, launch a sub-agent using your internal tools.');
         assert.ok(!snapshot.recommendedNextCommand.includes('T-723'));
-    } finally {
-        cleanupStatusTempDir(tmpDir);
-    }
+        fs.unlinkSync(published.report);
+        t.assert.ok(readGroupedFollowUpEntryRefusal(tmpDir, published.id, published.notes));
+    });
 });
 
 test('getStatusSnapshot ignores T-001 outside the active queue ID column', () => {
@@ -963,13 +994,13 @@ test('getStatusSnapshot lists incomplete agent-init checkpoints even when verify
         });
 
         const snapshot = getStatusSnapshot(tmpDir);
-        assert.equal(snapshot.agentInitializationPendingReason, 'ACTIVE_AGENT_FILES_PENDING');
+        assert.equal(snapshot.agentInitializationPendingReason, 'PROJECT_MEMORY_PENDING');
         assert.deepEqual(snapshot.agentInitializationPendingReasons, [
+            'PROJECT_MEMORY_PENDING',
             'ACTIVE_AGENT_FILES_PENDING',
             'PROJECT_RULES_PENDING',
             'SKILLS_PROMPT_PENDING',
-            'ORDINARY_DOC_PATHS_PENDING',
-            'PROJECT_MEMORY_PENDING'
+            'ORDINARY_DOC_PATHS_PENDING'
         ]);
         assert.equal(snapshot.agentInitializationComplete, false);
         assert.equal(snapshot.readyForTasks, false);
@@ -978,10 +1009,10 @@ test('getStatusSnapshot lists incomplete agent-init checkpoints even when verify
         assert.ok(output.includes('AgentInitPendingCheckpoints: 5'));
         assert.ok(output.includes('VerifyCheckpoint: PASS'));
         assert.ok(output.includes('ManifestValidationCheckpoint: PASS'));
-        assert.ok(output.includes('Active agent files: confirm active provider entrypoint files'));
-        assert.ok(output.includes('Project rules: update or accept project-specific live rules'));
-        assert.ok(output.includes('Specialist skills: ask the optional specialist-skills question'));
-        assert.ok(output.includes('Ordinary docs: confirm ordinary document paths'));
+        const refusal = readTaskEntryInitializationRefusal(tmpDir);
+        assert.match(refusal || '', /refresh project memory first/);
+        assert.doesNotMatch(refusal || '', /Ordinary docs: confirm|Specialist skills: ask/);
+        assert.doesNotMatch(output, /Ordinary docs: confirm|Specialist skills: ask|Project rules: update/);
         assert.ok(output.includes('Project memory: run agent-init to refresh project-memory checkpoints'));
         assert.ok(output.includes('ProjectMemoryInitRefreshPrompt: Initialize or refresh Garda project memory.'));
     } finally {
@@ -1253,6 +1284,28 @@ test('getStatusSnapshot summarizes toxin metrics without creating metrics.jsonl'
     }
 });
 
+test('commit presentation reads the same live/answers precedence without scanning runtime catalogs', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-commit-guard-'));
+    const fsModule = require('node:fs') as typeof import('node:fs');
+    const originalReaddirSync = fsModule.readdirSync;
+    try {
+        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md');
+        const liveVersion = path.join(tmpDir, 'garda-agent-orchestrator/live/version.json');
+        const expected = getTaskCycleStatusSnapshot(tmpDir, 'T-001').enforceNoAutoCommit;
+        fsModule.readdirSync = (() => { throw new Error('Commit setting must not enumerate catalogs'); }) as typeof fsModule.readdirSync;
+        assert.equal(readTaskCommitGuard(tmpDir), expected);
+        for (const value of [true, false]) {
+            writeStatusFixtureFile(liveVersion, JSON.stringify({ EnforceNoAutoCommit: value }));
+            assert.equal(readTaskCommitGuard(tmpDir), value);
+        }
+        writeStatusFixtureFile(liveVersion, '{broken');
+        assert.equal(readTaskCommitGuard(tmpDir), expected);
+    } finally {
+        fsModule.readdirSync = originalReaddirSync;
+        cleanupStatusTempDir(tmpDir);
+    }
+});
+
 test('getTaskCycleStatusSnapshot preserves routing fields and skips toxin traversal on cold and warm reads', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-cycle-status-'));
     const fsModule = require('node:fs') as typeof import('node:fs');
@@ -1446,9 +1499,9 @@ test('formatStatusSnapshot prints mandatory full-suite performance guidance when
         const snapshot = getStatusSnapshot(tmpDir);
         const output = formatStatusSnapshot(snapshot);
 
-        assert.ok(output.includes('MandatoryFullSuite: enabled'));
-        assert.ok(output.includes('MandatoryFullSuiteCommand: npm run test:sharded'));
-        assert.ok(output.includes('MandatoryFullSuitePerformance: mode=optimized_sharded; optimized=true; boundary=mandatory_full_suite_not_smoke_or_fast; optimized_command="npm run test:sharded"'));
+        assert.ok(output.includes("Task tests: enabled (only this task's tests, full suite not required)"));
+        assert.ok(output.includes('Task tests command: npm run test:sharded'));
+        assert.ok(output.includes('Task tests performance: mode=optimized_sharded; optimized=true; boundary=mandatory_full_suite_not_smoke_or_fast; optimized_command="npm run test:sharded"'));
         assert.ok(!output.includes('fallback_command='));
     } finally {
         cleanupStatusTempDir(tmpDir);
@@ -1891,27 +1944,13 @@ test('getStatusSnapshot surfaces protected-manifest DRIFT and blocks readyForTas
 
         const bundlePath = path.join(tmpDir, 'garda-agent-orchestrator');
 
-        // Create a protected file and a manifest referencing a stale hash
+        // Record the protected file before changing its bytes.
         const protectedDir = path.join(bundlePath, 'dist');
         fs.mkdirSync(protectedDir, { recursive: true });
         fs.writeFileSync(path.join(protectedDir, 'index.js'), 'console.log("hello");', 'utf8');
 
-        fs.writeFileSync(
-            path.join(bundlePath, 'runtime', 'protected-control-plane-manifest.json'),
-            JSON.stringify({
-                schema_version: 1,
-                event_source: 'refresh-protected-control-plane-manifest',
-                timestamp_utc: new Date().toISOString(),
-                workspace_root: tmpDir.replace(/\\/g, '/'),
-                orchestrator_root: bundlePath.replace(/\\/g, '/'),
-                protected_roots: ['garda-agent-orchestrator/dist'],
-                protected_snapshot: {
-                    'garda-agent-orchestrator/dist/index.js': 'stale-hash-does-not-match'
-                },
-                is_source_checkout: false
-            }, null, 2),
-            'utf8'
-        );
+        writeProtectedControlPlaneManifest(tmpDir);
+        fs.writeFileSync(path.join(protectedDir, 'index.js'), 'console.log("updated");', 'utf8');
 
         const snapshot = getStatusSnapshot(tmpDir);
         assert.ok(snapshot.protectedManifestEvidence !== null);
@@ -2030,10 +2069,6 @@ test('getStatusSnapshot surfaces protected-manifest INVALID and blocks readyForT
         cleanupStatusTempDir(tmpDir);
     }
 });
-
-/* ------------------------------------------------------------------ */
-/*  formatStatusSnapshotCompact (T-019)                               */
-/* ------------------------------------------------------------------ */
 
 test('formatStatusSnapshotCompact emits single line when ready', () => {
     const snapshot = {

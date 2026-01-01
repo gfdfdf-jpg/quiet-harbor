@@ -1,3 +1,4 @@
+import { buildTaskTestsLine } from '../../core/onboarding-contract';
 import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../core/project-memory-rollout';
 import {
     formatProviderComplianceSummary
@@ -128,7 +129,7 @@ function buildPendingCheckpointLine(snapshot: StatusSnapshot): string | null {
         case 'LANGUAGE_CONFIRMATION_PENDING':
             return '  Pending checkpoint: Confirm assistant language during AGENT_INIT_PROMPT flow';
         case 'ACTIVE_AGENT_FILES_PENDING':
-            return '  Pending checkpoint: Confirm active agent files during AGENT_INIT_PROMPT flow';
+            return '  Pending checkpoint: Run agent-init to register the workspace rules file';
         case 'AGENT_STATE_STALE':
             return '  Pending checkpoint: Agent-init state no longer matches current init answers; rerun AGENT_INIT_PROMPT flow';
         case 'PROJECT_RULES_PENDING':
@@ -136,7 +137,7 @@ function buildPendingCheckpointLine(snapshot: StatusSnapshot): string | null {
         case 'SKILLS_PROMPT_PENDING':
             return '  Pending checkpoint: Ask the optional specialist-skills yes/no question before finalizing agent init; user decline is allowed';
         case 'ORDINARY_DOC_PATHS_PENDING':
-            return '  Pending checkpoint: Confirm ordinary document paths during AGENT_INIT_PROMPT flow';
+            return '  Pending checkpoint: Confirm ordinary document paths after inspecting all project documentation, including nested modules';
         case 'PROJECT_MEMORY_PENDING':
             return '  Pending checkpoint: Initialize or refresh Garda project memory during AGENT_INIT_PROMPT flow';
         case 'PROJECT_COMMANDS_PENDING':
@@ -167,9 +168,9 @@ function formatCheckpointState(value: boolean | null | undefined): string {
     return 'UNKNOWN';
 }
 
-function formatPendingCheckpointDetail(
+export function formatPendingCheckpointDetail(
     reason: AgentInitializationPendingCheckpoint,
-    snapshot: StatusSnapshot
+    snapshot: Pick<StatusSnapshot, 'missingProjectCommands'>
 ): string {
     switch (reason) {
         case 'AGENT_HANDOFF_REQUIRED':
@@ -177,7 +178,7 @@ function formatPendingCheckpointDetail(
         case 'LANGUAGE_CONFIRMATION_PENDING':
             return 'Assistant language: confirm the assistant language during AGENT_INIT_PROMPT flow.';
         case 'ACTIVE_AGENT_FILES_PENDING':
-            return 'Active agent files: confirm active provider entrypoint files during AGENT_INIT_PROMPT flow.';
+            return 'Run agent-init to register the workspace rules file automatically.';
         case 'AGENT_STATE_STALE':
             return 'Agent-init state: rerun AGENT_INIT_PROMPT flow because state no longer matches init answers.';
         case 'PROJECT_RULES_PENDING':
@@ -185,7 +186,7 @@ function formatPendingCheckpointDetail(
         case 'SKILLS_PROMPT_PENDING':
             return 'Specialist skills: ask the optional specialist-skills question; user decline is allowed.';
         case 'ORDINARY_DOC_PATHS_PENDING':
-            return 'Ordinary docs: confirm ordinary document paths during AGENT_INIT_PROMPT flow.';
+            return 'Ordinary docs: confirm ordinary document paths after classifying the complete documentation inventory. Show exclusions and retained checks with reasons.';
         case 'PROJECT_MEMORY_PENDING':
             return `Project memory: run agent-init to refresh project-memory checkpoints. ${PROJECT_MEMORY_INIT_REFRESH_PROMPT}`;
         case 'PROJECT_COMMANDS_PENDING':
@@ -209,6 +210,13 @@ function appendAgentInitCheckpointLines(lines: string[], snapshot: StatusSnapsho
     lines.push(`VerifyCheckpoint: ${formatCheckpointState(snapshot.agentInitState?.VerificationPassed)}`);
     lines.push(`ManifestValidationCheckpoint: ${formatCheckpointState(snapshot.agentInitState?.ManifestValidationPassed)}`);
     lines.push('Pending agent-init checkpoints:');
+    if (pendingReasons.includes('PROJECT_MEMORY_PENDING')) {
+        lines.push(`  - ${formatPendingCheckpointDetail('PROJECT_MEMORY_PENDING', snapshot)}`);
+        const deferred = pendingReasons.filter(reason => reason !== 'PROJECT_MEMORY_PENDING');
+        if (deferred.length) lines.push(`  Deferred until memory validation: ${deferred.join(', ')}`);
+        lines.push('  Inspect the project and refresh memory first. Defer all remaining setup questions until memory validation passes.');
+        return;
+    }
     for (const reason of pendingReasons) {
         lines.push(`  - ${formatPendingCheckpointDetail(reason, snapshot)}`);
     }
@@ -277,8 +285,7 @@ export function formatStatusSnapshot(snapshot: StatusSnapshot, options?: { headi
         lines.push(`ActiveAgentFiles: ${snapshot.activeAgentFiles}`);
     }
     lines.push(
-        `SourceOfTruth: ${snapshot.sourceOfTruth || 'n/a'}`
-        + `${snapshot.canonicalEntrypoint ? ` -> ${snapshot.canonicalEntrypoint}` : ''}`
+        `Rules: ${snapshot.canonicalEntrypoint || 'n/a'}`
     );
     if (snapshot.activeProfile) {
         lines.push(`ActiveProfile: ${snapshot.activeProfile}`);
@@ -291,15 +298,16 @@ export function formatStatusSnapshot(snapshot: StatusSnapshot, options?: { headi
             `policy_id=${remediation.policyId || 'invalid'}, ` +
             `delta_eligible=[${remediation.deltaEligibleReviewTypes.join(',') || 'none'}]`
         );
+        if (remediation.legacyFullOnly) lines.push(...remediation.diagnostics.map(warning => 'Warning: ' + warning));
     }
     if (snapshot.mandatoryFullSuiteEnabled !== null) {
-        lines.push(`MandatoryFullSuite: ${snapshot.mandatoryFullSuiteEnabled ? 'enabled' : 'disabled'}`);
+        lines.push(buildTaskTestsLine(snapshot.mandatoryFullSuiteEnabled));
     }
     if (snapshot.mandatoryFullSuiteCommand) {
-        lines.push(`MandatoryFullSuiteCommand: ${snapshot.mandatoryFullSuiteCommand}`);
+        lines.push(`Task tests command: ${snapshot.mandatoryFullSuiteCommand}`);
     }
     if (snapshot.mandatoryFullSuitePerformance) {
-        lines.push(`MandatoryFullSuitePerformance: ${snapshot.mandatoryFullSuitePerformance}`);
+        lines.push(`Task tests performance: ${snapshot.mandatoryFullSuitePerformance}`);
     }
 
     lines.push('');
@@ -353,7 +361,9 @@ export function formatStatusSnapshotCompact(snapshot: StatusSnapshot): string {
     const toxinSuffix = snapshot.toxinMetricsSummary && snapshot.toxinMetricsSummary.warnings.length > 0
         ? ` | toxin_warnings=${snapshot.toxinMetricsSummary.warnings.length}`
         : '';
-    return `GARDA_STATUS: ready | source=${snapshot.sourceOfTruth || 'n/a'}${profileSuffix}${remediationSuffix}${toxinSuffix}`;
+    const remediation = snapshot.reviewRemediationModePolicy;
+    return [`GARDA_STATUS: ready | source=${snapshot.sourceOfTruth || 'n/a'}${profileSuffix}${remediationSuffix}${toxinSuffix}`,
+        ...(remediation?.legacyFullOnly ? remediation.diagnostics.map(warning => 'Warning: ' + warning) : [])].join('\n');
 }
 
 export function formatStatusSnapshotJson(snapshot: StatusSnapshot): string {

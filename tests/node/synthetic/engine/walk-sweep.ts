@@ -8,7 +8,15 @@ import { BUILT_IN_REVIEW_TYPE_IDS } from '../../../../src/core/review-catalog';
 import { economyFacts, SWEEP_EDITS, type EconomyFacts } from './walk-economy';
 
 export type ArtifactKind = 'preflight' | 'context' | 'report' | 'receipt' | 'launch' | 'checklist';
-export interface ArtifactRead { path: string; kind: ArtifactKind }
+export interface ArtifactRead {
+    path: string; kind: ArtifactKind;
+    /** Position by creation time among inputs whose names differ only in their random part; absent for a unique input. */
+    ordinal?: number;
+    /** The agent writes this input inside the step, after the injection point: no disturbance of that step can reach it. */
+    createdInStep?: true;
+    /** Another input of this role has the same modification time, so a replay could not tell which one was meant. */
+    unordered?: true;
+}
 /** Real gates a confused agent runs instead of the command next-step named. */
 export const WRONG_GATES = ['compile-gate', 'build-review-context', 'required-reviews-check', 'completion-gate', 'restart-coherent-cycle'] as const;
 export type WrongGate = typeof WRONG_GATES[number];
@@ -35,7 +43,7 @@ export interface SweepInjection {
      * What the undisturbed baseline did. A wrong-gate variant must not review more or restart more, must not reach
      * DONE with less, and its next navigation must name one of `returnRoutes`.
      */
-    undisturbed?: { reviews: Record<string, number>; milestones: string[]; restarts: Record<string, number>; returnRoutes: string[] };
+    undisturbed?: { reviews: Record<string, number>; milestones: string[]; restarts: Record<string, number>; returnRoutes: string[]; compiles?: number };
     /** Baseline facts the review-economy bound is computed from; absent when the baseline had a failed review. */
     economy?: EconomyFacts;
     /** Independent scenario expectation, when criteria or reset actually change which lanes remain required. */
@@ -64,13 +72,13 @@ export function artifactKind(file: string): ArtifactKind | null {
     return null;
 }
 
-/** Observe the real command's existing artifact inputs; outputs created by that command are excluded. */
-export async function captureArtifactReads<T>(root: string, action: () => Promise<T>): Promise<{ value: T; reads: ArtifactRead[] }> {
-    const native = require('node:fs') as typeof fs;
-    const original = native.readFileSync;
-    const open = native.openSync, read = native.readSync, close = native.closeSync, rename = native.renameSync;
-    const descriptors = new Map<number, string>();
-    const reads = new Map<string, ArtifactRead>();
+/** Launch nonces, content digests and proof UUIDs are fresh in every run; the rest of a path is its role. */
+function artifactShape(file: string): string {
+    return file.replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/gu, '<uuid>').replace(/[a-f0-9]{16,64}/gu, '<digest>');
+}
+
+/** Absolute paths of the disturbable runtime inputs that exist now. */
+export function existingArtifactInputs(root: string): Set<string> {
     const existing = new Set<string>();
     const scan = (directory: string) => {
         if (!fs.existsSync(directory)) return;
@@ -81,12 +89,52 @@ export async function captureArtifactReads<T>(root: string, action: () => Promis
         }
     };
     scan(path.join(root, 'garda-agent-orchestrator/runtime'));
+    return existing;
+}
+
+function artifactRoleShape(root: string, file: string): string {
+    return artifactShape(path.relative(root, file).replace(/\\/gu, '/'));
+}
+
+/** Checkpoint copies keep modification times, not birth times. */
+function oldestFirst(files: readonly string[]): Array<{ file: string; mtimeMs: number }> {
+    return files.map(file => ({ file, mtimeMs: fs.statSync(file).mtimeMs })).sort((a, b) => a.mtimeMs - b.mtimeMs);
+}
+
+/**
+ * Observe the real command's existing artifact inputs; outputs created by that command are excluded.
+ * `beforeStep` holds the inputs that existed when the step was injected; anything newer is marked `createdInStep`.
+ */
+export async function captureArtifactReads<T>(root: string, action: () => Promise<T>,
+    beforeStep?: ReadonlySet<string>): Promise<{ value: T; reads: ArtifactRead[] }> {
+    const native = require('node:fs') as typeof fs;
+    const original = native.readFileSync;
+    const open = native.openSync, read = native.readSync, close = native.closeSync, rename = native.renameSync;
+    const descriptors = new Map<number, string>();
+    const reads = new Map<string, ArtifactRead>();
+    const existing = existingArtifactInputs(root);
+    // The command may delete its inputs, so their order is taken before it runs.
+    const ordinals = new Map<string, number>(), unordered = new Set<string>();
+    const roles = new Map<string, string[]>();
+    for (const file of existing) {
+        const shape = artifactRoleShape(root, file);
+        roles.set(shape, [...roles.get(shape) ?? [], file]);
+    }
+    for (const files of roles.values()) if (files.length > 1) oldestFirst(files).forEach((entry, index, ordered) => {
+        ordinals.set(entry.file, index);
+        if (ordered.some((other, position) => position !== index && other.mtimeMs === entry.mtimeMs)) unordered.add(entry.file);
+    });
     // Track writes as well, so reading an output later in the command does not call it an input.
     const write = native.writeFileSync, written = new Set<string>();
     const observe = (file: string) => {
         const absolute = path.resolve(file), relative = path.relative(root, absolute).replace(/\\/gu, '/');
         const kind = artifactKind(relative);
-        if (kind && existing.has(absolute) && !relative.startsWith('../') && relative.includes('/runtime/') && !written.has(absolute)) reads.set(relative, { path: relative, kind });
+        if (kind && existing.has(absolute) && !relative.startsWith('../') && relative.includes('/runtime/') && !written.has(absolute)) {
+            const ordinal = ordinals.get(absolute);
+            reads.set(relative, { path: relative, kind, ...(ordinal === undefined ? {} : { ordinal }),
+                ...(unordered.has(absolute) ? { unordered: true as const } : {}),
+                ...(beforeStep && !beforeStep.has(absolute) ? { createdInStep: true as const } : {}) });
+        }
     };
     const probes = (['existsSync', 'statSync', 'lstatSync'] as const).map(name => ({ name, original: native[name] }));
     for (const probe of probes) Reflect.set(native, probe.name, (file: unknown, ...args: unknown[]) => {
@@ -120,7 +168,8 @@ export async function captureArtifactReads<T>(root: string, action: () => Promis
         if (name) observe(name);
         return Reflect.apply(original, native, [file, ...args]);
     }) as typeof original;
-    try { return { value: await action(), reads: [...reads.values()].sort((a, b) => a.path.localeCompare(b.path)) }; }
+    try { return { value: await action(), reads: [...reads.values()].sort((a, b) =>
+        artifactShape(a.path).localeCompare(artifactShape(b.path)) || (a.ordinal ?? 0) - (b.ordinal ?? 0)) }; }
     finally {
         native.readFileSync = original; native.writeFileSync = write; native.openSync = open;
         native.readSync = read; native.closeSync = close; native.renameSync = rename;
@@ -163,8 +212,8 @@ export function walkRestarts(events: WalkResult['events']): Record<string, numbe
 }
 
 /** The lane a wrong gate acts on, so its route matches the baseline's own run of that gate. */
-function wrongGateRoute(gate: WrongGate): string {
-    return 'BLOCKED/' + gate + (gate === 'build-review-context' ? '/code' : '');
+function wrongGateRoute(gate: WrongGate, status: 'READY' | 'WAITING_FOR_OPERATOR'): string {
+    return status + '/' + gate + (gate === 'build-review-context' ? '/code' : '');
 }
 
 /**
@@ -176,7 +225,9 @@ export function wrongGateReturnRoutes(result: Pick<WalkResult, 'steps'>, index: 
     const routes = new Set<string>(named ? [named] : []);
     for (const step of result.steps.slice(index)) {
         const following = result.steps[step.index + 1];
-        if (step.route === wrongGateRoute(gate) && following?.route) routes.add(following.route);
+        if (following?.route && (step.route === wrongGateRoute(gate, 'READY') || step.route === wrongGateRoute(gate, 'WAITING_FOR_OPERATOR'))) {
+            routes.add(following.route);
+        }
     }
     return [...routes];
 }
@@ -186,13 +237,34 @@ export function walkMilestones(events: WalkResult['events']): string[] {
     return [...new Set(events.map(event => event.type).filter(type => WALK_MILESTONES.includes(type)))];
 }
 
+function isCompiledByRestart(restart: WalkResult['events'][number] | undefined, compile: WalkResult['events'][number] | undefined): boolean {
+    return restart?.type === 'COHERENT_CYCLE_RESTARTED' && compile?.type === 'COMPILE_GATE_PASSED'
+        && !!restart.details.preflight_sha256 && compile.details.preflight_hash_sha256 === restart.details.preflight_sha256;
+}
+
+/**
+ * Restarts the undisturbed task does not have. One examined cause is accepted: a review context built before the first compile.
+ * Some tasks refresh their classification once after the test selection. With a review context the same refresh, with the
+ * same number of compiles, is one coherent restart instead of single steps. `eventsBefore` counts the events before the wrong gate.
+ */
+export function addedWalkRestarts(events: WalkResult['events'], undisturbed: NonNullable<SweepInjection['undisturbed']>,
+    wrong: { gate: string; eventsBefore: number }): string[] {
+    const restarts = walkRestarts(events);
+    const compiles = (list: WalkResult['events']) => list.filter(event => event.type === 'COMPILE_GATE_PASSED').length;
+    const examined = wrong.gate === 'build-review-context' && compiles(events.slice(0, wrong.eventsBefore)) === 0
+        && undisturbed.compiles !== undefined && undisturbed.compiles > 1 && compiles(events) <= undisturbed.compiles;
+    const accepted = (type: string) => Number(examined && type === 'COHERENT_CYCLE_RESTARTED');
+    return Object.keys(restarts).filter(type => restarts[type] > (undisturbed.restarts[type] ?? 0) + accepted(type));
+}
+
 /**
  * Milestones a DONE run lacks after its latest implementation or coherent restart, in the baseline's order.
- * Evidence recorded before a restart or before the implementation does not count for the final cycle.
+ * Evidence recorded before a restart or before the implementation does not count for the final cycle. A coherent restart
+ * compiles on its own and is recorded right after that compile pass: the pass counts when both name the same preflight.
  */
 export function missingWalkMilestones(events: WalkResult['events'], expected: readonly string[]): string[] {
     const cycle = Math.max(...events.map((event, index) => ['COHERENT_CYCLE_RESTARTED', 'IMPLEMENTATION_STARTED'].includes(event.type) ? index : -1), -1);
-    let cursor = cycle + 1;
+    let cursor = isCompiledByRestart(events[cycle], events[cycle - 1]) ? cycle - 1 : cycle + 1;
     const missing: string[] = [];
     for (const milestone of expected) {
         const found = events.findIndex((event, index) => index >= cursor && event.type === milestone);
@@ -219,7 +291,7 @@ export function applicableDisturbances(step: WalkStep, previous?: WalkStep, wron
     // The fixture has executable failure flags for these gates. Other gates have no generic safe failure injection;
     // their real artifact rejection paths are enumerated independently below, never simulated with a fake result.
     if (['compile-gate', 'full-suite-validation'].includes(step.gate ?? '')) disturbances.push({ kind: 'fail-gate' });
-    for (const artifact of step.reads ?? []) for (const kind of ['delete-artifact', 'corrupt-artifact', 'stale-artifact'] as const) disturbances.push({ kind, artifact });
+    for (const artifact of step.reads ?? []) if (!artifact.createdInStep && !artifact.unordered) for (const kind of ['delete-artifact', 'corrupt-artifact', 'stale-artifact'] as const) disturbances.push({ kind, artifact });
     // Running the gate next-step named is not a wrong gate.
     if (wrongGateCheckpoint) for (const gate of WRONG_GATES) if (gate !== step.gate) disturbances.push({ kind: 'wrong-gate', gate });
     return disturbances;
@@ -231,8 +303,9 @@ export function disturbanceId(disturbance: SweepDisturbance): string {
 
 /** Stable replay identity, independent of fresh digest-named artifacts. */
 function sweepScenarioId(baseline: string, step: number, disturbances: readonly SweepDisturbance[], seed: number): string {
-    const digest = createHash('sha256').update(JSON.stringify(disturbances.map(disturbanceId)
-        .map(id => id.replace(/[a-f0-9]{16,64}/gu, '<digest>')))).digest('hex').slice(0, 12);
+    const digest = createHash('sha256').update(JSON.stringify(disturbances.map(disturbance =>
+        artifactShape(disturbanceId(disturbance)) + ('artifact' in disturbance && disturbance.artifact.ordinal
+            ? '#' + disturbance.artifact.ordinal : '')))).digest('hex').slice(0, 12);
     return 'sweep-' + baseline + '-s' + step + '-d' + digest + '-seed' + seed;
 }
 
@@ -285,6 +358,10 @@ export function sweepApplicability(result: WalkResult): Array<{ step: number; ga
         const applicable = applicableDisturbances(step, result.steps[step.index - 1], checkpoints.includes(step.index), scoped).map(disturbanceId);
         const omitted = (['preflight', 'context', 'report', 'receipt', 'launch', 'checklist'] as const)
             .filter(kind => !step.reads?.some(read => read.kind === kind)).map(kind => kind + ': no existing input of this kind observed in the next action');
+        for (const read of step.reads ?? []) if (read.createdInStep) omitted.push(artifactShape(read.path)
+            + ': written by the agent inside this step, after the injection point; a later step that reads it is disturbed instead');
+        for (const read of step.reads ?? []) if (read.unordered && !read.createdInStep) omitted.push(artifactShape(read.path)
+            + ': another input of this role has the same modification time, so a replay could not tell which one was meant');
         if (!applicable.includes('fail-gate')) omitted.push('fail-gate: no failing external-command fixture for this gate; artifact rejection variants are enumerated separately');
         if (!applicable.includes('repeat-last')) omitted.push('repeat-last: no preceding executed command');
         if (!applicable.some(id => id.startsWith('wrong-gate:')) && step.status !== 'DONE') omitted.push('wrong-gate: not a wrong-gate checkpoint (first step of ' + WRONG_GATE_CHECKPOINTS.join(', ') + ')');
@@ -328,7 +405,7 @@ export function buildSweepScenarios(baselines: readonly { scenario: WalkScenario
             injection: { seed, baseline: scenario.id, step: step.index, gate: step.gate, disturbances, ...(economy ? { economy } : {}),
                 ...(disturbances.length === 1 && disturbances[0].kind === 'wrong-gate'
                     ? { undisturbed: { reviews: { ...result.reviewsByLane }, milestones: walkMilestones(result.events),
-                        restarts: walkRestarts(result.events), returnRoutes: wrongGateReturnRoutes(result, step.index, disturbances[0].gate) } } : {}) },
+                        restarts: walkRestarts(result.events), compiles: result.events.filter(event => event.type === 'COMPILE_GATE_PASSED').length, returnRoutes: wrongGateReturnRoutes(result, step.index, disturbances[0].gate) } } : {}) },
             // Exact review counts belong to the baseline and scenario families: a mutation can legitimately change
             // them. A disturbed variant is judged against the rule-derived bound of walk-economy.ts instead.
             expectedReviews: {}, expectedModes: []
@@ -338,24 +415,27 @@ export function buildSweepScenarios(baselines: readonly { scenario: WalkScenario
     return scenarios;
 }
 
-/** Resolve a recreated artifact by its exact role, including a fresh digest where applicable. */
+/** Resolve a recreated artifact by its exact role; several files of one role keep their order of creation. */
 export function resolveSweepArtifact(root: string, artifact: ArtifactRead): string | null {
     const file = path.resolve(root, artifact.path);
     const relative = path.relative(root, file);
     if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Sweep artifact escapes fixture');
     if (fs.existsSync(file)) return file;
-    // Launch output nonces and receipt content hashes are intentionally fresh on each prefix replay.
-    const shape = (name: string) => name.replace(/[a-f0-9]{16,64}/gu, '<digest>');
-    const directory = path.dirname(file);
-    const matches = fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => shape(name) === shape(path.basename(file))) : [];
-    if (matches.length > 1) throw new Error('Sweep input cannot be resolved uniquely: ' + artifact.path);
-    return matches.length ? path.join(directory, matches[0]) : null;
+    const matches = oldestFirst([...existingArtifactInputs(root)].filter(entry => artifactRoleShape(root, entry) === artifactRoleShape(root, file)));
+    if (artifact.ordinal === undefined && matches.length > 1) throw new Error('Sweep input cannot be resolved uniquely: ' + artifact.path);
+    const index = artifact.ordinal ?? 0;
+    const match = matches[index];
+    if (match && matches.some((entry, other) => other !== index && entry.mtimeMs === match.mtimeMs)) {
+        throw new Error('Sweep inputs of one role have no order of creation: ' + artifact.path);
+    }
+    return match?.file ?? null;
 }
 
-export function mutateSweepFile(root: string, disturbance: SweepDisturbance): void {
+/** `target` is the file resolved before a batch of disturbances: deleting or aging one input reorders its role. */
+export function mutateSweepFile(root: string, disturbance: SweepDisturbance, target?: string | null): void {
     if ('artifact' in disturbance) {
-        const file = resolveSweepArtifact(root, disturbance.artifact);
-        if (!file) throw new Error('Sweep input cannot be resolved uniquely: ' + disturbance.artifact.path);
+        const file = target ?? resolveSweepArtifact(root, disturbance.artifact);
+        if (!file) throw new Error('Sweep input does not exist at the injection point: ' + disturbance.artifact.path);
         if (disturbance.kind === 'delete-artifact') fs.unlinkSync(file);
         else if (disturbance.kind === 'corrupt-artifact') fs.writeFileSync(file, '{broken synthetic artifact\n');
         else {
@@ -393,8 +473,11 @@ export function mutateSweepFile(root: string, disturbance: SweepDisturbance): vo
         const now = new Date();
         fs.utimesSync(path.join(root, edit.path), now, now);
     } else if (disturbance.kind === 'change-criteria') {
-        const file = path.join(root, 'TASK.md');
-        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('Change the status renderer', 'Change the status renderer and reject empty status'));
+        const file = path.join(root, 'TASK.md'), queue = fs.readFileSync(file, 'utf8');
+        // Every fixture has its own task title; the added requirement goes to the end of whichever title the row holds.
+        const changed = queue.replace(/^(\|\s*T-WALK\s*\|(?:[^|\n]*\|){3}[^|\n]*?)(\s*\|)/mu, '$1 and reject empty status$2');
+        if (changed === queue) throw new Error('The criteria change did not reach the task row');
+        fs.writeFileSync(file, changed);
     } else if (disturbance.kind === 'change-policy') {
         const file = path.join(root, 'garda-agent-orchestrator/live/config/profiles.json');
         const profiles = JSON.parse(fs.readFileSync(file, 'utf8')) as { built_in_profiles: Record<string, { review_policy: Record<string, unknown> }> };
@@ -429,7 +512,6 @@ function hasRecoveryInstruction(reason: string, rejectedGate?: string): boolean 
         .some(match => GATE_COMMANDS.includes(match[1].toLowerCase()) && match[1].toLowerCase() !== rejectedGate);
     const contextRepair = /\bRebuild (?:the )?review context\b/iu.test(reason)
         && GATE_COMMANDS.includes('build-review-context') && rejectedGate !== 'build-review-context';
-    const completedScopeIsolation = /\bCommit or isolate the already-completed task diff\b/iu.test(reason);
     const preEntryIsolation = /Workspace already contained modified files before task-mode entry:/u.test(reason)
         && /Clean\/stash unrelated changes, or rerun classify-change with --use-staged or explicit --changed-file scope after entering task mode\./u.test(reason);
     // Same gate, different authenticated transport: the timing guard explicitly requires stdin after
@@ -438,7 +520,7 @@ function hasRecoveryInstruction(reason: string, rejectedGate?: string): boolean 
         && /Review output path-mode timing is impossible/u.test(reason)
         && /Safe recovery: rerun record-review-result by piping the same delegated reviewer output through stdin after\s+delegation evidence exists\./u.test(reason)
         && /--review-output-stdin\b/u.test(reason);
-    return !!(action && object || command || reviewInstruction || directGate || contextRepair || completedScopeIsolation
+    return !!(action && object || command || reviewInstruction || directGate || contextRepair
         || preEntryIsolation || delegatedStdinRecovery);
 }
 
@@ -456,10 +538,9 @@ export function hasHumanRecovery(reason: string, _rejectedGate?: string): boolea
         || /\b(?:user|operator|human)\s+(?:must|should|repairs|resets|selects|confirms)\b/iu.test(reason);
     const manualEvidence = /(?:^|[.!?:]\s+)(?:repair|restore)\s+(?:the\s+)?(?:task\s+)?(?:artifact|evidence|workspace|manifest|lock)\b/iu.test(reason)
         && /\b(?:authenticated|immutable|protected|original|trusted)\b/iu.test(reason);
-    const completedScopeIsolation = /\bCommit or isolate the already-completed task diff\b/iu.test(reason);
     const preEntryIsolation = /Workspace already contained modified files before task-mode entry:/u.test(reason)
         && /Clean\/stash unrelated changes, or rerun classify-change with --use-staged or explicit --changed-file scope after entering task mode\./u.test(reason);
-    return person || manualEvidence || completedScopeIsolation || preEntryIsolation;
+    return person || manualEvidence || preEntryIsolation;
 }
 
 /**
@@ -479,6 +560,7 @@ export function isActionableIntegrityRefusal(output: string, rejectedGate?: stri
     const closedCycleRestart = rejectedGate === 'restart-review-cycle'
         && /restart-review-cycle cannot continue after the current task-mode cycle already reached '(?:REVIEW_GATE_PASSED(?:_WITH_OVERRIDE)?|COMPLETION_GATE_PASSED)'/u.test(output)
         && /Run restart-coherent-cycle to begin a fresh coherent cycle from task entry before rebuilding review contexts\./u.test(output);
-    return (closedReviewStage || closedCycleRestart || /integrity|authentic|stale|immutable|corrupt|missing|mismatch|not found|ENOENT|unreadable|malformed|invalid JSON|requires a readable|must contain valid/iu.test(output))
+    return (closedReviewStage || closedCycleRestart || output.includes('is not the artifact its TASK_MODE_ENTERED event recorded')
+        || /integrity|authentic|stale|immutable|corrupt|missing|mismatch|not found|ENOENT|unreadable|malformed|invalid JSON|requires a readable|must contain valid/iu.test(output))
         && hasRecoveryInstruction(output, rejectedGate);
 }

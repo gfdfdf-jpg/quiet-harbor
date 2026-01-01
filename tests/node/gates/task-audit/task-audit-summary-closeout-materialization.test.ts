@@ -1,13 +1,20 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { resolveTaskHistoryLedgerPath } from '../../../../src/gate-runtime/timeline/task-history-ledger-reader';
+import { runTaskAuditSummaryCommand } from '../../../../src/cli/commands/gate-flows/task/task-summary-flow';
 
 import {
     fs,
     path,
     buildTaskAuditSummary,
+    execFileSync,
+    initGitRepo,
+    getWorkspaceSnapshot,
     formatTaskAuditSummaryText,
     formatFinalCloseoutMarkdown,
     synchronizeFinalCloseoutArtifacts,
+    writeActiveCompletionLock,
+    writePassedLifecycle,
     writeEvent,
     writePreflight,
     writeArtifact,
@@ -238,6 +245,9 @@ describe('gates/task-audit-summary', () => {
             const markdownPath = path.join(reviewsDir, `${TASK_ID}-final-closeout.md`);
             fs.writeFileSync(jsonPath, '{}\n', 'utf8');
             fs.writeFileSync(markdownPath, 'stale\n', 'utf8');
+            const staleLedger = resolveTaskHistoryLedgerPath(path.join(tmpDir, 'garda-agent-orchestrator'), TASK_ID);
+            fs.mkdirSync(path.dirname(staleLedger), { recursive: true });
+            fs.writeFileSync(staleLedger, '{}\n');
             fs.writeFileSync(path.join(eventsDir, `${TASK_ID}.jsonl`), '', 'utf8');
             writePreflight(reviewsDir, TASK_ID, {
                 mode: 'FULL_PATH',
@@ -258,7 +268,75 @@ describe('gates/task-audit-summary', () => {
             assert.equal(fs.existsSync(jsonPath), false);
             assert.equal(fs.existsSync(markdownPath), false);
             assert.equal(result.final_closeout.artifact_state, 'REMOVED');
+            assert.equal(fs.existsSync(staleLedger), false);
             assert.equal(result.evidence.find((entry) => entry.kind === 'final-closeout-json')?.exists, false);
+        });
+
+        it('invalidates a stale ledger for a current diagnostic with a foreign task record', () => {
+            const ledger = resolveTaskHistoryLedgerPath(path.join(tmpDir, 'garda-agent-orchestrator'), TASK_ID);
+            fs.mkdirSync(path.dirname(ledger), { recursive: true });
+            fs.writeFileSync(ledger, '{}\n');
+            const timeline = path.join(eventsDir, TASK_ID + '.jsonl');
+            fs.writeFileSync(timeline, JSON.stringify({ task_id: 'other', event_type: 'TASK_MODE_ENTERED',
+                timestamp_utc: '2025-01-01T00:00:00Z' }) + '\n');
+            const summary = buildTaskAuditSummary({ taskId: TASK_ID, repoRoot: tmpDir });
+            assert.equal(summary.status, 'BLOCKED');
+            assert.equal(summary.events_count, 1);
+            synchronizeFinalCloseoutArtifacts(summary);
+            assert.equal(JSON.parse(fs.readFileSync(ledger, 'utf8')).audit_status, 'BLOCKED');
+        });
+
+        for (const detectionSource of ['explicit_changed_files', 'git_staged_only'] as const) it('keeps the completed preflight binding on commit after losing the closeout files: ' + detectionSource, () => {
+            initGitRepo(tmpDir);
+            const file = 'work.ts';
+            const source = path.join(tmpDir, file);
+            const write = (value: string) => {
+                fs.writeFileSync(source, value);
+                if (detectionSource === 'git_staged_only') execFileSync('git', ['add', '--', file], { cwd: tmpDir });
+            };
+            write('approved\n');
+            writePreflight(reviewsDir, TASK_ID, {
+                task_id: TASK_ID, changed_files: [file], detection_source: detectionSource,
+                metrics: getWorkspaceSnapshot(tmpDir, detectionSource, detectionSource !== 'git_staged_only', [file]),
+                required_reviews: { code: false, test: false }
+            });
+            writePassedLifecycle(eventsDir, TASK_ID);
+            const options = { repoRoot: tmpDir, taskId: TASK_ID };
+            const completed = synchronizeFinalCloseoutArtifacts(buildTaskAuditSummary(options));
+            const paths = completed.final_closeout.artifact_paths;
+            assert.ok(paths.final_user_report);
+            for (const artifact of [paths.json, paths.markdown, paths.final_user_report]) fs.unlinkSync(artifact);
+            const audit = () => buildTaskAuditSummary({ ...options, isolatedTaskCommit: true });
+            assert.equal(audit().status, 'PASS');
+            write('modified\n');
+            const changed = audit();
+            assert.equal(changed.status, 'BLOCKED');
+            assert.ok(changed.blockers.some(item => item.reason.includes('differs from completed preflight')));
+            write('approved\n');
+            assert.equal(audit().status, 'PASS');
+        });
+
+        it('preserves the published task ledger when a second audit sees finalization in flight', () => {
+            writePreflight(reviewsDir, TASK_ID, {
+                task_id: TASK_ID, changed_files: [], required_reviews: { code: false, test: false }
+            });
+            const stale = buildTaskAuditSummary({ repoRoot: tmpDir, taskId: TASK_ID });
+            assert.equal(stale.status, 'INCOMPLETE');
+            writePassedLifecycle(eventsDir, TASK_ID);
+            const audit = () => runTaskAuditSummaryCommand({ repoRoot: tmpDir, taskId: TASK_ID, asJson: true });
+            assert.equal(audit().exitCode, 0);
+            const ledger = resolveTaskHistoryLedgerPath(path.join(tmpDir, 'garda-agent-orchestrator'), TASK_ID);
+            const published = fs.readFileSync(ledger);
+            const closeout = fs.readFileSync(stale.final_closeout.artifact_paths.json);
+            synchronizeFinalCloseoutArtifacts(stale);
+            synchronizeFinalCloseoutArtifacts({ ...stale, status: 'BLOCKED' });
+            assert.deepEqual(fs.readFileSync(ledger), published);
+            assert.deepEqual(fs.readFileSync(stale.final_closeout.artifact_paths.json), closeout);
+            writeActiveCompletionLock(reviewsDir, TASK_ID);
+            const observed = audit();
+            assert.notEqual(observed.exitCode, 0);
+            assert.equal(JSON.parse(observed.rendered).point_in_time_snapshot.status, 'FINALIZATION_IN_FLIGHT');
+            assert.deepEqual(fs.readFileSync(ledger), published);
         });
 
         it('preserves existing final closeout artifacts when an in-flight snapshot becomes stale before sync', () => {

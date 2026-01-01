@@ -10,6 +10,8 @@ import {
     buildAuthenticatedRemediationReviewExecution
 } from '../../../../src/cli/commands/gate-flows/review-context/review-context-flow';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { missingDeltaCoverage } from '../../../../src/gates/task-audit/delta-review-coverage';
+import type { ReviewRemediationDeltaBaseEntry } from '../../../../src/gates/review-remediation/review-remediation-delta-contract';
 import {
     buildReviewCoverageAuditSummary,
     resolveAuditedReviewCoverageScope
@@ -60,6 +62,36 @@ test('review coverage audit uses authenticated DELTA targets and rejects unauthe
         reviewExecution: { ...deltaExecution, mode: 'FULL' },
         executionAuthorityValid: true
     }), fullChangedFiles);
+});
+
+test('DELTA counts unchanged prior targets once and reports a never-reviewed file despite colliding ledger IDs', () => {
+    const contract = (...changedFiles: string[]) => buildReviewCoverageContract({ reviewType: 'code', changedFiles });
+    const [a, b, c] = ['src/a.ts', 'src/b.ts', 'src/c.ts'];
+    const entries = [a, b, c].map((path, index): ReviewRemediationDeltaBaseEntry => ({
+        path, status: 'text', mode: 33188, content_sha256: String(index).repeat(64), link_sha256: null,
+        line_hashes: [], redacted_lines: [], redacted_lines_sha256: null, redaction_applied: false,
+        line_count: 0, line_analysis: 'available'
+    }));
+    const history = [{ contract: contract(a), entries }, { contract: contract(b), entries }];
+    const full = contract(a, b, c);
+    assert.deepEqual(missingDeltaCoverage(full, contract(c), entries, history), []);
+    assert.deepEqual(missingDeltaCoverage(full, contract(c), entries, history.slice(0, 1)), ['FILE-002']);
+    const changed = entries.map(file => file.path === a ? { ...file, content_sha256: 'f'.repeat(64) } : file);
+    assert.deepEqual(missingDeltaCoverage(full, contract(c), changed, history), ['FILE-001']);
+    const foreign = buildReviewCoverageContract({ reviewType: 'test', changedFiles: [a, b] });
+    assert.deepEqual(missingDeltaCoverage(full, contract(c), entries, [{ contract: foreign, entries }]), ['FILE-001', 'FILE-002']);
+});
+
+test('DELTA can inherit a behavior boundary but never old categories, criteria or validation bindings', () => {
+    const current = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/app.ts'] });
+    const prior = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['tests/app.test.ts'],
+        categoryIds: ['prior-only'], acceptanceCriteria: [{ source: 'card', text: 'Complete', section_sha256: 'a'.repeat(64) }] });
+    const validation = { id: 'VALIDATION-OLD', kind: 'validation' as const, target: 'prior check' };
+    const obligations = [...prior.obligations.filter(item => item.kind !== 'file'), validation];
+    assert.deepEqual(missingDeltaCoverage({ ...prior, obligations }, current, [],
+        [{ contract: { ...prior, obligations }, entries: [] }]),
+    ['CATEGORY-PRIOR-ONLY', 'ACCEPTANCE-001', 'VALIDATION-OLD']);
+    assert.ok(missingDeltaCoverage({ ...prior, obligations }, current, [], []).includes('BOUNDARY-TEST-BEHAVIOR'));
 });
 
 test('review coverage audit exposes complete and omitted obligation diagnostics', () => {

@@ -184,6 +184,22 @@ describe('project-memory builder', () => {
         }
     });
 
+    it('plans the seed before the first install without creating the live directory', () => {
+        const ws = setupBundleSkeleton();
+        try {
+            const options = { templateRoot: ws.templateRoot, liveRoot: path.join(ws.bundleRoot, 'absent-live') };
+            const planned = seedProjectMemoryFromTemplate({ ...options, dryRun: true });
+            assert.equal(planned.seededDirectory, true);
+            assert.deepEqual(planned.preservedFiles, []);
+            assert.equal(planned.copiedFiles.length + planned.missingTemplateFiles.length, PROJECT_MEMORY_REQUIRED_FILE_NAMES.length);
+            assert.equal(fs.existsSync(options.liveRoot), false);
+            assert.throws(() => seedProjectMemoryFromTemplate(options), /Destination root does not exist/u);
+            assert.equal(fs.existsSync(options.liveRoot), false);
+        } finally {
+            fs.rmSync(ws.bundleRoot, { recursive: true, force: true });
+        }
+    });
+
     it('reports missing templates during dry run without creating live memory', () => {
         const ws = setupBundleSkeleton();
         try {

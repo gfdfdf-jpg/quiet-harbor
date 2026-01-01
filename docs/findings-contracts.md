@@ -22,6 +22,19 @@ the canonical filename but preserves unrelated user-owned files under
 
 ## Reviewer Output
 
+### Mandatory categories
+
+Every mandatory category is judged by reading the changed code and its tests, and
+the reviewer's prompt says what to read for it. Missing external data is a
+residual risk, not a reason to leave a category out. A report that leaves one out
+is invalid: `record-review-result` and its `--check-only` name each missing
+category with its question, and the same, still open reviewer completes the report.
+
+Reviews finished before the categories were renamed keep the names they were
+recorded with (`security-input-validation`, `trust-boundaries` and
+`adversarial-paths` are now `input-validation`, `external-data-checks` and
+`wrong-input-handling`). They stay readable for completion, reuse, audit and report.
+
 ### Raw output preservation
 
 Path input must resolve inside the repository and remain in the task-owned review
@@ -348,11 +361,43 @@ Built-in finding actions are:
   residual risks;
 - `strict`: fix every finding and residual risk in the current task.
 
+The shipped balanced profile uses custom actions that defer MEDIUM and LOW.
+For new ordinary tasks, `fix_all_on_blocking` defaults to true. If a finding requires
+an immediate fix, all findings in that report join the same correction, even those
+normally deferred or ignored. Other reports and residual risks retain their own
+actions. An evidence-only F-000 never counts as a finding. Disable this option
+in the profile to apply each severity's action independently.
+
 `fix_now` items keep the lane findings-unsatisfied. `create_follow_up` items are
 materialized only from accepted validation/disposition evidence. With
-`grouped_by_parent`, Garda waits for all required lanes and creates one pending
-F-task for the parent; with `per_finding`, it creates one F-task per item.
+`grouped_by_parent`, Garda validates every required disposition, passes completion, then creates one pending
+F-task for the parent before final report publication; with `per_finding`, it creates one F-task per item.
 Repeated materialization is idempotent, and warning text never creates work.
+
+A confirmed review follow-up F-task only closes deferred items of its parent.
+It is confirmed when its row carries the `review_follow_up_` provenance
+marker, a single canonical `Child of` binding, and its parent records the
+materialization (a valid closure-policy snapshot). Other tasks with an `-F<n>`
+suffix (full-suite repair children, parent-audit corrections, auto-split or
+manual rows) keep every required review and the strict `fix_now` floor.
+For a confirmed F-task:
+
+- Required reviews: the code review always, and the test review when the
+  change would require it anyway. Domain lanes (security, api, db and the
+  others) stay with the parent, also when the F-task row declares them.
+- Without a configured closure policy, critical, high and medium findings are
+  `fix_now`. Low findings are fixed in the same round when the same review
+  result has any `fix_now` item. Residual risks do not block. A review result
+  with only low findings or residual risks passes without a restart: Garda
+  keeps them in the disposition artifact and adds one line per task and review
+  type to the `## Open LOW review findings` section of the managed TASK.md
+  block. When Garda later reuses that review although task files changed after
+  it, the line and the final report say "files changed since the review;
+  recheck". `update` keeps that section; `task-reset` of the task removes its
+  lines. F-tasks never create nested follow-up tasks.
+- A configured closure policy (dashboard action) still overrides this default
+  and clears the task's open LOW line on the next review receipt.
+  A grouped F-task created from several parent lanes can be configured.
 
 Use the path and command printed by `next-step`. A representative explicit
 ingestion command is:
@@ -405,10 +450,10 @@ while building a DELTA context.
 
 After a `fix_now` finding, change only the required implementation/test scope
 and rerun `garda next-step <task-id>`. When recovery is eligible, the navigator
-prints one `restart-review-cycle` command. Its impact analysis classifies the
-remediation as `test_coverage_only`, `test_hook_isolation`, `api_surface`,
-`runtime_behavior`, `security_sensitive`, `refactor_structure`, or fail-closed
-`unknown`.
+prints one complete `restart-review-cycle` command. Garda compares the changed
+files with the baseline of the previous review and decides from that comparison
+which reviews repeat. Without a usable baseline every required review repeats in
+FULL.
 
 The remediation baseline binds the prior validation/disposition inventory,
 receipt, tree state, and changed-file groups. Garda may preserve a prior
@@ -423,7 +468,6 @@ garda gate restart-review-cycle \
   --task-id "T-001" \
   --task-intent "Fix the accepted code-review finding" \
   --changed-file "src/example.ts" \
-  --impact-analysis "Changed the reported branch only; related tests remain in scope; no unrelated blocker or follow-up decision changed." \
   --repo-root "."
 ```
 

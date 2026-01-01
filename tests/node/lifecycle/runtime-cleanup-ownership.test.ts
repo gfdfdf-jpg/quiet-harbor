@@ -1,14 +1,21 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { joinOrchestratorPath } from '../../../src/core/orchestrator-paths';
+import { isTaskOwnedRuntimeTmpPath, resolveRuntimeTmpTaskId } from '../../../src/lifecycle/cleanup/runtime-cleanup-ownership';
+import { recordTaskCompositeRecommendationStop } from '../../../src/gates/next-step/next-step-composite-recommendation-context';
+import type { NextStepResult } from '../../../src/gates/next-step';
 
 import {
-    findRuntimeCleanupOwnershipEntry,
+    RUNTIME_CLEANUP_OWNERSHIP_ENTRIES,
+    type RuntimeCleanupOwnershipEntry,
+    TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES,
     getRuntimeCleanupTaskPurgeModeForCandidateCategory,
     isRuntimeCleanupTaskPurgeDeletionCategory,
     listRuntimeCleanupCollectorContracts,
     listRuntimeCleanupSideEffectActionsForRemovedCategories,
-    listRuntimeCleanupOwnershipEntries,
-    listTaskPurgeableRuntimeCandidateCategories,
     resolveRuntimeCleanupStandardPaths
 } from '../../../src/lifecycle/cleanup';
 
@@ -17,19 +24,39 @@ function tailPathSegment(value: string): string {
 }
 
 describe('runtime cleanup ownership contract', () => {
-    it('keeps WIP packages outside automatic task purge and retention collectors', () => {
-        const entry = findRuntimeCleanupOwnershipEntry('wip-task-packages');
+    const entries: readonly RuntimeCleanupOwnershipEntry[] = RUNTIME_CLEANUP_OWNERSHIP_ENTRIES;
+    for (const taskId of ['T-991-1-F1', 'T-CLEANUP-ART']) {
+        for (const materialized of [false, true]) {
+            it(`owns the actual composite stall record for ${taskId} in ${materialized ? 'a bundle' : 'a workspace'}`, (t) => {
+                const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-composite-cleanup-'));
+                t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+                if (materialized) fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator'));
+                const operation = { operation_id: 'handshake-diagnostics' as const, arguments: { task_id: taskId } };
+                const result = { task_id: taskId, status: 'READY', next_gate: 'handshake-diagnostics', reason: 'Same state.',
+                    commands: [{ label: 'Run handshake diagnostics', command: 'handshake' }] } as NextStepResult;
+                assert.equal(recordTaskCompositeRecommendationStop(repoRoot, taskId, result, operation, 'repeated-state'), null);
+                const runtime = joinOrchestratorPath(repoRoot, 'runtime');
+                const file = path.join(runtime, 'tmp', `${taskId}-composite-recommendation-stop.json`);
+                assert.ok(fs.existsSync(file), 'the actual writer must use the task-prefixed tmp file');
+                assert.equal(isTaskOwnedRuntimeTmpPath(runtime, file), true);
+                assert.equal(resolveRuntimeTmpTaskId(path.basename(file)), taskId, 'the complete task id owns the file');
+                assert.equal(isTaskOwnedRuntimeTmpPath(runtime,
+                    path.join(runtime, 'tmp', 'task-composite', `${taskId}-recommendation-stop.json`)), false);
+            });
+        }
+    }
+    it('limits WIP packages to explicit task purge', () => {
+        const entry = entries.find(item => item.id === 'wip-task-packages');
         assert.ok(entry);
-        assert.equal(entry.ownership, 'mixed');
-        assert.equal(entry.taskPurgeMode, 'exclude-from-task-purge');
+        assert.equal(entry.ownership, 'task-scoped');
+        assert.equal(entry.taskPurgeMode, 'delete-owned-artifacts');
         assert.equal(entry.retentionMode, 'operator-managed');
-        assert.equal(entry.collectorKey, undefined);
-        assert.equal(entry.candidateCategory, undefined);
-        assert.ok(entry.notes.some(note => /retired.*orphan/iu.test(note)));
+        assert.equal(entry.collectorKey, 'wip-task-packages');
+        assert.equal(entry.candidateCategory, 'wip');
+        assert.ok(entry.notes.some(note => /DONE.*absent.*TASK.md/u.test(note)));
     });
 
     it('defines each required runtime cleanup area exactly once', () => {
-        const entries = listRuntimeCleanupOwnershipEntries();
         const ids = entries.map((entry) => entry.id);
 
         assert.deepEqual(ids, [...new Set(ids)], 'ownership entry ids must be unique');
@@ -53,12 +80,11 @@ describe('runtime cleanup ownership contract', () => {
             'metrics-jsonl',
             'general-runtime-cleanup-zones'
         ]) {
-            assert.ok(findRuntimeCleanupOwnershipEntry(requiredId), `missing ownership entry '${requiredId}'`);
+            assert.ok(entries.find(item => item.id === requiredId), `missing ownership entry '${requiredId}'`);
         }
     });
 
     it('keeps task-scoped purgeable entries separate from shared aggregates and generated zones', () => {
-        const entries = listRuntimeCleanupOwnershipEntries();
         const taskScoped = entries.filter((entry) => entry.ownership === 'task-scoped');
         const sharedState = entries.filter((entry) => entry.ownership !== 'task-scoped');
 
@@ -66,14 +92,14 @@ describe('runtime cleanup ownership contract', () => {
         assert.ok(sharedState.length > 0, 'expected shared or mixed ownership entries');
 
         for (const entry of taskScoped) {
-            assert.notEqual(
-                entry.taskPurgeMode,
-                'exclude-from-task-purge',
-                `task-scoped entry '${entry.id}' must be purgeable`
+            assert.equal(
+                entry.taskPurgeMode === 'exclude-from-task-purge',
+                entry.id === 'task-ledger-files',
+                `task-scoped purge exclusion for '${entry.id}'`
             );
             assert.match(
                 entry.retentionMode,
-                /task-age-or-count/,
+                entry.id === 'wip-task-packages' ? /^operator-managed$/ : /task-age-or-count/,
                 `task-scoped entry '${entry.id}' must follow task retention`
             );
         }
@@ -99,7 +125,7 @@ describe('runtime cleanup ownership contract', () => {
         ];
 
         for (const id of aggregateIds) {
-            const entry = findRuntimeCleanupOwnershipEntry(id);
+            const entry = entries.find(item => item.id === id);
             assert.ok(entry, `missing entry '${id}'`);
             assert.ok(
                 entry.sharedSideEffects.length > 0 || entry.taskPurgeMode === 'prune-or-rebuild-shared-state-only',
@@ -109,7 +135,7 @@ describe('runtime cleanup ownership contract', () => {
     });
 
     it('classifies authenticated remediation cycle and baseline snapshots as task-owned review evidence', () => {
-        const entry = findRuntimeCleanupOwnershipEntry('reviews-task-artifacts');
+        const entry = entries.find(item => item.id === 'reviews-task-artifacts');
         assert.ok(entry);
         assert.equal(entry.candidateCategory, 'reviews');
         assert.ok(entry.examples.includes('runtime/reviews/<task-id>-review-remediation-cycle.json'));
@@ -118,14 +144,14 @@ describe('runtime cleanup ownership contract', () => {
     });
 
     it('drives task purge category and side-effect decisions from the ownership map', () => {
-        assert.deepEqual(listTaskPurgeableRuntimeCandidateCategories(), [
+        assert.deepEqual(TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES.filter(isRuntimeCleanupTaskPurgeDeletionCategory), [
+            'wip',
             'manual-validation',
             'compact',
             'reviews',
             'task-events',
             'plans',
             'project-memory',
-            'task-ledger',
             'tmp'
         ]);
         assert.deepEqual(
@@ -152,6 +178,7 @@ describe('runtime cleanup ownership contract', () => {
         const byKey = new Map(contracts.map((contract) => [contract.key, contract]));
 
         assert.deepEqual(contracts.map((contract) => contract.key), [
+            'wip-task-packages',
             'manual-validation-task-root',
             'compact-task-root',
             'plans-task-markdown',
@@ -173,8 +200,8 @@ describe('runtime cleanup ownership contract', () => {
     });
 
     it('marks generic tmp scratch as non-task-purgeable and task-prefixed tmp artifacts as ownership-aware', () => {
-        const taskPrefixed = findRuntimeCleanupOwnershipEntry('tmp-task-prefixed-root-artifacts');
-        const genericScratch = findRuntimeCleanupOwnershipEntry('tmp-generic-shared-scratch');
+        const taskPrefixed = entries.find(item => item.id === 'tmp-task-prefixed-root-artifacts');
+        const genericScratch = entries.find(item => item.id === 'tmp-generic-shared-scratch');
 
         assert.equal(taskPrefixed?.ownership, 'mixed');
         assert.equal(taskPrefixed?.taskPurgeMode, 'delete-owned-artifacts');
@@ -184,12 +211,13 @@ describe('runtime cleanup ownership contract', () => {
 
     it('keeps standard cleanup paths aligned with the canonical ownership map', () => {
         const standardPaths = resolveRuntimeCleanupStandardPaths('C:\\repo\\garda-agent-orchestrator\\runtime');
-        const sharedZones = findRuntimeCleanupOwnershipEntry('general-runtime-cleanup-zones');
+        const sharedZones = entries.find(item => item.id === 'general-runtime-cleanup-zones');
 
         assert.ok(sharedZones);
         assert.match(sharedZones.location, /\.test-scratch/);
         assert.equal(tailPathSegment(standardPaths.testScratchDir), '.test-scratch');
         assert.equal(tailPathSegment(standardPaths.manualValidationDir), 'manual-validation');
+        assert.equal(tailPathSegment(standardPaths.wipDir), 'wip');
         assert.equal(tailPathSegment(standardPaths.reviewsDir), 'reviews');
         assert.equal(tailPathSegment(standardPaths.taskEventsDir), 'task-events');
         assert.equal(tailPathSegment(standardPaths.projectMemoryDir), 'project-memory');

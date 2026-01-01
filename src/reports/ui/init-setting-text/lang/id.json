@@ -68,7 +68,7 @@
     "description": "Perintah kompilasi, build, atau type-check yang disematkan ke konfigurasi workflow saat inisialisasi."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Perintah full-suite yang disematkan",
+    "label": "Perintah pengujian tugas yang ditetapkan saat inisialisasi",
     "description": "Perintah uji yang disematkan ke konfigurasi workflow saat inisialisasi."
   },
   "reinit": {

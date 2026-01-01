@@ -10,18 +10,6 @@ export interface OutputTelemetrySummary extends Record<string, unknown> {
     parser_strategy: string | null;
 }
 
-export function toOutputTelemetrySummary<T extends object>(telemetry: T): T & OutputTelemetrySummary {
-    const record = telemetry as T & Partial<OutputTelemetrySummary>;
-    return {
-        ...telemetry,
-        filter_mode: typeof record.filter_mode === 'string' ? record.filter_mode : 'passthrough',
-        fallback_mode: typeof record.fallback_mode === 'string' ? record.fallback_mode : 'none',
-        parser_mode: typeof record.parser_mode === 'string' ? record.parser_mode : 'NONE',
-        parser_name: typeof record.parser_name === 'string' ? record.parser_name : null,
-        parser_strategy: typeof record.parser_strategy === 'string' ? record.parser_strategy : null
-    };
-}
-
 export function toReviewCompactionAuditSummary<T extends object>(audit: T & { warning_count?: unknown; warnings?: unknown }): T & { warning_count: number; warnings: string[] } {
     return {
         ...audit,

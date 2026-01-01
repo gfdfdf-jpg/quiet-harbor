@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 
 import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../../src/core/constants';
+import { FOREIGN_CHANGES_RULE } from '../../../src/core/onboarding-contract';
 import { listSkillPacks, validateSkillPacks } from '../../../src/runtime/skills';
 import { getManagedGitignoreEntries } from '../../../src/materialization/common';
 import { detectGitignoreViolations } from '../../../src/validators/workspace-layout';
@@ -376,7 +377,7 @@ test('detectTaskModeRuleContractViolations rejects duplicated snippets outside t
         'Honest execution and strict workflow compliance outrank speed, autonomy, context preservation, and token economy.',
         '',
         '## Appendix',
-        'Mandatory gate failure means stop or `BLOCKED`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
+        'Mandatory gate failure means fix its stated cause and rerun `next-step`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
         'Agent-authored scripts may automate ordinary repository work, but they must not batch, loop over, or green-light orchestrator gates or write review, receipt, routing, telemetry, status, or commit-readiness evidence unless the task itself is to change orchestrator code.',
         'Fabricated review artifacts, receipts, routing metadata, telemetry, task statuses, or commit-readiness claims are critical workflow violations.',
         'If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.'
@@ -395,7 +396,7 @@ test('detectTaskModeRuleContractViolations rejects duplicated snippets outside t
 
     try {
         const violations = detectTaskModeRuleContractViolations(tmpDir);
-        assert.ok(violations.some(v => v.includes("80-task-workflow.md must include task-mode contract snippet 'Mandatory gate failure means stop or `BLOCKED`; never workaround the gate, script around it, or claim progress that depends on missing evidence.'")));
+        assert.ok(violations.some(v => v.includes("80-task-workflow.md must include task-mode contract snippet 'Mandatory gate failure means fix its stated cause and rerun `next-step`; never workaround the gate, script around it, or claim progress that depends on missing evidence.'")));
         assert.ok(violations.some(v => v.includes("90-skill-catalog.md must include task-mode contract snippet 'Skill routing, optional skills, and token-economy settings never authorize skipping mandatory gates or synthesizing workflow evidence.'")));
     } finally {
         cleanupVerifyTempDir(tmpDir);
@@ -422,7 +423,7 @@ test('detectTaskModeRuleContractViolations rejects exact section drift when temp
         '',
         '## Integrity Priority Rules',
         'Honest execution and strict workflow compliance outrank speed, autonomy, context preservation, and token economy.',
-        'Mandatory gate failure means stop or `BLOCKED`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
+        'Mandatory gate failure means fix its stated cause and rerun `next-step`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
         'Agent-authored scripts may automate ordinary repository work, but they must not batch, loop over, or green-light orchestrator gates or write review, receipt, routing, telemetry, status, or commit-readiness evidence unless the task itself is to change orchestrator code.',
         'Fabricated review artifacts, receipts, routing metadata, telemetry, task statuses, or commit-readiness claims are critical workflow violations.',
         'If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.',
@@ -513,7 +514,7 @@ test('detectTaskModeRuleContractViolations accepts current task-mode contract sn
         'At fresh main-agent task start, show one English start marker from the repo-owned list once in the first relevant reply; this UX marker is not gate evidence.',
         'Do not use start-marker presence or exact text as hard evidence for task-mode, compile, review, completion, or task-audit gates.',
         'Reviewer agents, sub-agents, sidecars, and resumed cycles that already passed the start-banner step must not repeat it.',
-        'If the workspace already contains modified files before task-mode entry and the run is not isolated through staged or explicit scope, stop and treat the start as invalid.',
+        FOREIGN_CHANGES_RULE,
         '',
         '## Review Catalog Context Contract',
         'Built-in review lanes and their canonical verdict tokens remain compatibility-owned.',
@@ -524,7 +525,7 @@ test('detectTaskModeRuleContractViolations accepts current task-mode contract sn
         '',
         '## Integrity Priority Rules',
         'Honest execution and strict workflow compliance outrank speed, autonomy, context preservation, and token economy.',
-        'Mandatory gate failure means stop or `BLOCKED`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
+        'Mandatory gate failure means fix its stated cause and rerun `next-step`; never workaround the gate, script around it, or claim progress that depends on missing evidence.',
         'Agent-authored scripts may automate ordinary repository work, but they must not batch, loop over, or green-light orchestrator gates or write review, receipt, routing, telemetry, status, or commit-readiness evidence unless the task itself is to change orchestrator code.',
         'Fabricated review artifacts, receipts, routing metadata, telemetry, task statuses, or commit-readiness claims are critical workflow violations.',
         'If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.',
@@ -548,7 +549,7 @@ test('detectTaskModeRuleContractViolations accepts current task-mode contract sn
         'Review gate command validates task-mode entry evidence (`TASK_MODE_ENTERED`) for the same task id.',
         'Review gate command validates post-preflight rule-pack evidence (`RULE_PACK_LOADED`)',
         'node garda-agent-orchestrator/bin/garda.js gate task-audit-summary --task-id "<task-id>" --as-json',
-        'Final user report order is mandatory: short agent-authored summary of what changed -> verbatim Garda final user report',
+        'Final user report order is mandatory: verbatim Garda final user report first -> short agent-authored summary of what changed',
         'The Garda final user report artifact is generated by `task-audit-summary`; do not reinterpret, summarize, reorder, or rewrite it.',
         'paste `CopyPasteFinalUserReport` exactly as printed, without code fences, wrappers, paraphrase, interpretation, summarization, or reformatting',
         'final delivery must not add commit readiness or extra review-integrity prose outside the generated artifact.',
@@ -591,6 +592,13 @@ test('detectTaskModeRuleContractViolations accepts current task-mode contract sn
     try {
         const violations = detectTaskModeRuleContractViolations(tmpDir);
         assert.deepEqual(violations, []);
+        const commandsPath = path.join(rulesDir, '40-commands.md');
+        const legacy = fs.readFileSync(commandsPath, 'utf8');
+        fs.writeFileSync(commandsPath, legacy.replace('Do not use full-suite test commands here', 'Do not use test commands here'));
+        assert.deepEqual(detectTaskModeRuleContractViolations(tmpDir), [], 'T-457: current wording has the same compile/test separation contract');
+        fs.writeFileSync(commandsPath, legacy.replace('Do not use full-suite test commands here', 'Use test commands here'));
+        assert.ok(detectTaskModeRuleContractViolations(tmpDir).some(violation => violation.includes('Do not use test commands here')),
+            'accepting the wording alias must not waive compile/test separation');
     } finally {
         cleanupVerifyTempDir(tmpDir);
     }
@@ -778,7 +786,7 @@ test('runVerify returns failed result for empty workspace', () => {
         assert.equal(result.passed, false);
         assert.ok(result.totalViolationCount > 0);
         assert.equal(result.sourceOfTruth, 'Claude');
-        assert.equal(result.canonicalEntrypoint, 'CLAUDE.md');
+        assert.equal(result.canonicalEntrypoint, 'AGENTS.md');
         assert.ok(result.violations.gitignoreMissing.includes('.qwen/'));
         assert.ok(!result.violations.gitignoreMissing.includes('.review-temp/'));
         assert.ok(result.violations.gitignoreMissing.includes('AGENTS.md'));
@@ -1010,10 +1018,6 @@ test('formatVerifyResult shows PASS when all checks pass', () => {
         'BundleVersion must stay before version violation count'
     );
 });
-
-/* ------------------------------------------------------------------ */
-/*  formatVerifyResultCompact (T-019)                                 */
-/* ------------------------------------------------------------------ */
 
 test('formatVerifyResultCompact emits single line on success', () => {
     const fakeResult = {

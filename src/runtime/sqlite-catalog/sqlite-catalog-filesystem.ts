@@ -7,7 +7,7 @@ export type SqliteWalFilesystemAssessment =
     | { readonly status: 'unsafe'; readonly diagnostic: string }
     | { readonly status: 'unavailable'; readonly diagnostic: string };
 
-type WindowsDriveMapping = 'local' | 'network' | 'unknown';
+type WindowsDriveMapping = 'local' | 'network' | 'unknown' | 'timeout' | 'launch-failed';
 
 interface WindowsDriveMappingCommandResult {
     readonly error?: unknown;
@@ -81,7 +81,11 @@ function runWindowsDriveTypeCommand(drive: string): WindowsDriveMappingCommandRe
 }
 
 function classifyWindowsDriveType(result: WindowsDriveMappingCommandResult): WindowsDriveMapping {
-    if (result.error || result.status !== 0) return 'unknown';
+    if (result.error) {
+        const code = (result.error as NodeJS.ErrnoException).code;
+        return code === 'ETIMEDOUT' ? 'timeout' : 'launch-failed';
+    }
+    if (result.status !== 0) return 'unknown';
     const driveType = Number(String(result.stdout || '').trim());
     if (driveType === 4) return 'network';
     if ([2, 3, 6].includes(driveType)) return 'local';
@@ -177,8 +181,10 @@ export function assessSqliteWalFilesystem(
         if (mapping === 'network') {
             return { status: 'unsafe', diagnostic: `SQLite catalog is disabled for mapped network drive ${drive}.` };
         }
-        if (mapping === 'unknown') {
-            return { status: 'unavailable', diagnostic: `Cannot verify whether Windows drive ${drive} is local.` };
+        if (mapping !== 'local') {
+            const reason = mapping === 'timeout' ? ' Drive type probe timed out.'
+                : mapping === 'launch-failed' ? ' Drive type probe could not start.' : '';
+            return { status: 'unavailable', diagnostic: 'Cannot verify whether Windows drive ' + drive + ' is local.' + reason };
         }
         return { status: 'safe' };
     }

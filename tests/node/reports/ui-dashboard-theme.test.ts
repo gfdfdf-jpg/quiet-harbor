@@ -81,7 +81,7 @@ test('local UI renders the theme selector and applies the theme before the body'
     assert.match(head, /:root\[data-theme="dark"\] \{ color-scheme: dark;/u);
     assert.match(head, /@media \(prefers-color-scheme: dark\) \{\n:root:not\(\[data-theme="light"\]\) \{ color-scheme: dark;/u);
     assert.match(head, /<script data-garda-theme-boot>\s*\(function \(\) \{[\s\S]*data-theme-mode/u);
-    assert.doesNotMatch(head, /<script>/u);
+    assert.doesNotMatch(head, /<script>/iu);
     assert.match(html, /<select id="theme-select" data-i18n-aria-label="themeTitle">/u);
     assert.match(html, /<option value="system" data-i18n="themeSystem">Match system<\/option>/u);
     assert.match(html, /<option value="light" data-i18n="themeLight">Light<\/option>/u);

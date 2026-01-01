@@ -13,7 +13,8 @@ import {
     getCycleBindingSnapshotFromPayload,
     normalizeCycleBindingPath,
     resolveTaskCycleBindingSnapshot,
-    shouldIncludeTelemetryForCurrentCycle
+    shouldIncludeTelemetryForCurrentCycle,
+    type TaskCycleBindingSnapshot
 } from './task-events-summary-cycle-binding';
 import { resolveEffectiveReviewLaneSetOrLegacy } from '../../policy/effective-review-lane-set';
 
@@ -31,6 +32,9 @@ interface TokenContributionEntry {
     source_event_type?: string | null;
     source_index?: number | null;
 }
+
+/** Keyed by source: a later contribution of the same source replaces the earlier one in its place. */
+type TokenContributions = Map<string, TokenContributionEntry>;
 
 export function getOutputTelemetryFromPayload(payload: Record<string, unknown> | null | undefined) {
     if (!payload || typeof payload !== 'object') {
@@ -94,8 +98,7 @@ function getReviewContextSummary(payload: Record<string, unknown> | null | undef
 }
 
 function addTokenEconomyContribution(
-    breakdown: TokenContributionEntry[],
-    sourceIndexByKey: Map<string, number>,
+    contributions: TokenContributions,
     contribution: Partial<TokenContributionEntry> & {
         estimated_saved_tokens?: number;
         estimated_saved_chars?: number;
@@ -113,7 +116,7 @@ function addTokenEconomyContribution(
     if (!sourceKey) {
         return;
     }
-    const normalizedContribution = {
+    contributions.set(sourceKey, {
         label: contribution.label || '',
         estimated_saved_chars: contribution.estimated_saved_chars || 0,
         estimated_saved_tokens: contribution.estimated_saved_tokens || 0,
@@ -126,21 +129,32 @@ function addTokenEconomyContribution(
         source_path: contribution.source_path || null,
         source_event_type: contribution.source_event_type || null,
         source_index: contribution.source_index || null
-    };
-    const existingIndex = sourceIndexByKey.get(sourceKey);
-    if (existingIndex != null) {
-        breakdown[existingIndex] = normalizedContribution;
+    });
+}
+
+function addReviewContextContribution(
+    contributions: TokenContributions,
+    payload: Record<string, unknown>,
+    fallbackReviewType: unknown,
+    contextPath: string
+): void {
+    const summary = getReviewContextSummary(payload);
+    if (!summary) {
         return;
     }
-    sourceIndexByKey.set(sourceKey, breakdown.length);
-    breakdown.push(normalizedContribution);
+    addTokenEconomyContribution(contributions, {
+        label: getReviewContextOutputLabel(String(payload.review_type || fallbackReviewType || '')),
+        ...summary,
+        source_kind: 'review_context',
+        source_key: `review-context:${contextPath}`,
+        source_path: contextPath
+    });
 }
 
 function collectReviewContextContributions(
     container: Record<string, unknown>,
     repoRoot: string | null,
-    breakdown: TokenContributionEntry[],
-    sourceIndexByKey: Map<string, number>
+    contributions: TokenContributions
 ): void {
     if (!container || typeof container !== 'object') {
         return;
@@ -157,22 +171,7 @@ function collectReviewContextContributions(
         if (!reviewContextArtifact) {
             continue;
         }
-        const summary = getReviewContextSummary(reviewContextArtifact.payload);
-        if (!summary) {
-            continue;
-        }
-        addTokenEconomyContribution(breakdown, sourceIndexByKey, {
-            label: getReviewContextOutputLabel(String(reviewContextArtifact.payload.review_type || entry.review || '')),
-            estimated_saved_chars: summary.estimated_saved_chars,
-            estimated_saved_tokens: summary.estimated_saved_tokens,
-            raw_char_count: summary.raw_char_count,
-            output_char_count: summary.output_char_count,
-            raw_token_count_estimate: summary.raw_token_count_estimate,
-            output_token_count_estimate: summary.output_token_count_estimate,
-            source_kind: 'review_context',
-            source_key: `review-context:${reviewContextArtifact.path}`,
-            source_path: reviewContextArtifact.path
-        });
+        addReviewContextContribution(contributions, reviewContextArtifact.payload, entry.review, reviewContextArtifact.path);
     }
 }
 
@@ -198,97 +197,59 @@ function getCommandOutputSourceKey(
     return `command-output:event:${index}:${eventType}`;
 }
 
-export function buildTokenEconomySummary(
+function addEventContributions(
+    contributions: TokenContributions,
+    event: Record<string, unknown>,
+    eventNumber: number,
+    currentCycle: TaskCycleBindingSnapshot | null,
+    repoRoot: string | null
+): void {
+    const rawDetails = event && typeof event === 'object' ? event.details : null;
+    if (!rawDetails || typeof rawDetails !== 'object') {
+        return;
+    }
+    const details = rawDetails as Record<string, unknown>;
+    const eventType = String(event.event_type || 'UNKNOWN');
+    const reviewEvidence = typeof details.review_evidence_path === 'string' && details.review_evidence_path.trim()
+        ? readJsonArtifactForSummary(details.review_evidence_path, repoRoot)
+        : null;
+    // Missing or empty review evidence leaves the telemetry that the event itself carries.
+    const evidencePath = reviewEvidence?.payload ? reviewEvidence.path : null;
+    const payload = reviewEvidence?.payload || details;
+    const telemetry = getOutputTelemetryFromPayload(payload);
+    if (!shouldIncludeTelemetryForCurrentCycle(eventType, event.timestamp_utc, payload, currentCycle, repoRoot)) {
+        return;
+    }
+    if (telemetry) {
+        addTokenEconomyContribution(contributions, {
+            label: getGateOutputCompactionLabel(eventType),
+            ...telemetry,
+            source_kind: 'command_output',
+            source_key: evidencePath
+                ? `command-output:${evidencePath}`
+                : getCommandOutputSourceKey(eventType, details, eventNumber, repoRoot),
+            source_path: evidencePath,
+            source_event_type: eventType,
+            source_index: eventNumber
+        });
+    }
+    collectReviewContextContributions(payload, repoRoot, contributions);
+}
+
+/** Before a compile gate no recorded cycle names the contexts, so the selected review lanes do. */
+function resolveReviewContextPaths(
     taskId: string,
     events: Record<string, unknown>[],
+    currentCycle: TaskCycleBindingSnapshot | null,
     repoRoot: string | null,
     reviewsRootOverride?: string | null
-) {
-    const breakdown: TokenContributionEntry[] = [];
-    const sourceIndexByKey = new Map<string, number>();
-    const currentCycle = resolveTaskCycleBindingSnapshot(taskId, events, repoRoot, reviewsRootOverride);
-
-    for (let index = 0; index < events.length; index += 1) {
-        const event = events[index];
-        const rawDetails = event && typeof event === 'object' ? event.details : null;
-        if (!rawDetails || typeof rawDetails !== 'object') {
-            continue;
-        }
-        const details = rawDetails as Record<string, unknown>;
-
-        const eventType = String(event.event_type || 'UNKNOWN');
-        let reviewEvidencePayload: Record<string, unknown> | null = null;
-
-        if (typeof details.review_evidence_path === 'string' && details.review_evidence_path.trim()) {
-            const reviewEvidence = readJsonArtifactForSummary(details.review_evidence_path, repoRoot);
-            if (reviewEvidence) {
-                reviewEvidencePayload = reviewEvidence.payload;
-                const reviewTelemetry = getOutputTelemetryFromPayload(reviewEvidence.payload);
-                const includeCurrentCycleTelemetry = shouldIncludeTelemetryForCurrentCycle(
-                    eventType,
-                    event.timestamp_utc,
-                    reviewEvidence.payload,
-                    currentCycle,
-                    repoRoot
-                );
-                if (reviewTelemetry && includeCurrentCycleTelemetry) {
-                    addTokenEconomyContribution(breakdown, sourceIndexByKey, {
-                        label: getGateOutputCompactionLabel(eventType),
-                        estimated_saved_chars: reviewTelemetry.estimated_saved_chars,
-                        estimated_saved_tokens: reviewTelemetry.estimated_saved_tokens,
-                        raw_char_count: reviewTelemetry.raw_char_count,
-                        output_char_count: reviewTelemetry.output_char_count,
-                        raw_token_count_estimate: reviewTelemetry.raw_token_count_estimate,
-                        output_token_count_estimate: reviewTelemetry.output_token_count_estimate,
-                        source_kind: 'command_output',
-                        source_key: `command-output:${reviewEvidence.path}`,
-                        source_path: reviewEvidence.path,
-                        source_event_type: eventType,
-                        source_index: index + 1
-                    });
-                }
-                if (includeCurrentCycleTelemetry) {
-                    collectReviewContextContributions(reviewEvidence.payload, repoRoot, breakdown, sourceIndexByKey);
-                }
-            }
-        }
-
-        if (!reviewEvidencePayload) {
-            const directTelemetry = getOutputTelemetryFromPayload(details);
-            const includeCurrentCycleTelemetry = shouldIncludeTelemetryForCurrentCycle(
-                eventType,
-                event.timestamp_utc,
-                details,
-                currentCycle,
-                repoRoot
-            );
-            if (directTelemetry && includeCurrentCycleTelemetry) {
-                addTokenEconomyContribution(breakdown, sourceIndexByKey, {
-                    label: getGateOutputCompactionLabel(eventType),
-                    estimated_saved_chars: directTelemetry.estimated_saved_chars,
-                    estimated_saved_tokens: directTelemetry.estimated_saved_tokens,
-                    raw_char_count: directTelemetry.raw_char_count,
-                    output_char_count: directTelemetry.output_char_count,
-                    raw_token_count_estimate: directTelemetry.raw_token_count_estimate,
-                    output_token_count_estimate: directTelemetry.output_token_count_estimate,
-                    source_kind: 'command_output',
-                    source_key: getCommandOutputSourceKey(eventType, details, index + 1, repoRoot),
-                    source_event_type: eventType,
-                    source_index: index + 1
-                });
-            }
-            if (includeCurrentCycleTelemetry) {
-                collectReviewContextContributions(details, repoRoot, breakdown, sourceIndexByKey);
-            }
-        }
-    }
-
+): Map<string, string> {
     const resolvedReviewsRoot = reviewsRootOverride
         ? path.resolve(String(reviewsRootOverride))
         : repoRoot
             ? joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'))
             : null;
-    const currentCycleReviewContextPaths = currentCycle?.compile_gate_timestamp && repoRoot
+    const contextPaths = currentCycle?.compile_gate_timestamp && repoRoot
         ? getCurrentCycleReviewContextPaths(events, currentCycle, repoRoot)
         : new Map<string, string>();
     if (!currentCycle?.compile_gate_timestamp && resolvedReviewsRoot) {
@@ -301,43 +262,37 @@ export function buildTokenEconomySummary(
             reviewTypeIds = [];
         }
         for (const reviewType of reviewTypeIds) {
-            currentCycleReviewContextPaths.set(
-                reviewType,
-                path.join(resolvedReviewsRoot, `${taskId}-${reviewType}-review-context.json`)
-            );
+            contextPaths.set(reviewType, path.join(resolvedReviewsRoot, `${taskId}-${reviewType}-review-context.json`));
         }
     }
-    for (const [reviewType, contextPath] of currentCycleReviewContextPaths.entries()) {
+    return contextPaths;
+}
+
+export function buildTokenEconomySummary(
+    taskId: string,
+    events: Record<string, unknown>[],
+    repoRoot: string | null,
+    reviewsRootOverride?: string | null
+) {
+    const contributions: TokenContributions = new Map();
+    const currentCycle = resolveTaskCycleBindingSnapshot(taskId, events, repoRoot, reviewsRootOverride);
+    for (let index = 0; index < events.length; index += 1) {
+        addEventContributions(contributions, events[index], index + 1, currentCycle, repoRoot);
+    }
+
+    const reviewContextPaths = resolveReviewContextPaths(taskId, events, currentCycle, repoRoot, reviewsRootOverride);
+    for (const [reviewType, contextPath] of reviewContextPaths.entries()) {
         const resolvedPath = resolveArtifactPathForRead(contextPath, repoRoot);
-        if (!resolvedPath) {
-            continue;
-        }
-        const contextKey = `review-context:${toPosix(resolvedPath)}`;
-        if (sourceIndexByKey.has(contextKey)) {
+        if (!resolvedPath || contributions.has(`review-context:${toPosix(resolvedPath)}`)) {
             continue;
         }
         const payload = safeReadJson(resolvedPath);
-        if (!payload) {
-            continue;
+        if (payload) {
+            addReviewContextContribution(contributions, payload, reviewType, toPosix(resolvedPath));
         }
-        const summary = getReviewContextSummary(payload);
-        if (!summary) {
-            continue;
-        }
-        addTokenEconomyContribution(breakdown, sourceIndexByKey, {
-            label: getReviewContextOutputLabel(String(payload.review_type || reviewType || '')),
-            estimated_saved_chars: summary.estimated_saved_chars,
-            estimated_saved_tokens: summary.estimated_saved_tokens,
-            raw_char_count: summary.raw_char_count,
-            output_char_count: summary.output_char_count,
-            raw_token_count_estimate: summary.raw_token_count_estimate,
-            output_token_count_estimate: summary.output_token_count_estimate,
-            source_kind: 'review_context',
-            source_key: contextKey,
-            source_path: toPosix(resolvedPath)
-        });
     }
 
+    const breakdown = [...contributions.values()];
     const aggregateSummary = summarizeOutputCompactionBreakdown(breakdown);
 
     return {

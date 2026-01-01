@@ -8,6 +8,7 @@ import { CompactCapture, readCompactOutput, withCompactStore } from '../../../sr
 import { runCompactInspection } from '../../../src/core/compact/inspection';
 import { handleCompact, parseCompactArguments } from '../../../src/cli/commands/compact-command';
 import { applyCompactSettingOptions, compactSettingsFromConfig } from '../../../src/core/compact/setting-definitions';
+import { parseBooleanText } from '../../../src/cli/commands/workflow/workflow-command-parsing';
 
 function workspace(t: { after(fn: () => void): void }): string {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-usability-'));
@@ -129,7 +130,8 @@ test('subcommand help needs no task, workspace or cache and query flags remain l
 });
 
 test('UI settings distinguish defaults from maxima without increasing cache caps', () => {
-    const updated = applyCompactSettingOptions({}, { 'compact-preview-chars': '5000', 'compact-read-bytes': '8192', 'compact-search-context': '0' });
+    const updated = applyCompactSettingOptions({}, { 'compact-preview-chars': '5000', 'compact-read-bytes': '8192', 'compact-search-context': '0' },
+        parseBooleanText);
     const settings = compactSettingsFromConfig(updated.config);
     assert.equal(settings.previewChars, 5000);
     assert.equal(settings.readBytes, 8192);

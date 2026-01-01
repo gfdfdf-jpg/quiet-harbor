@@ -1,5 +1,3 @@
-import { randomInt } from 'node:crypto';
-
 export const ORCHESTRATOR_START_BANNERS = Object.freeze([
     'Garda captures my mind',
     'Garda rewrites my code',
@@ -38,10 +36,6 @@ export const START_BANNER_EXEMPTION_RULE =
 export function normalizeOrchestratorStartBanner(value: unknown): OrchestratorStartBanner | null {
     const normalized = String(value || '').trim();
     return ORCHESTRATOR_START_BANNERS.find((banner) => banner === normalized) || null;
-}
-
-export function selectRandomOrchestratorStartBanner(): OrchestratorStartBanner {
-    return ORCHESTRATOR_START_BANNERS[randomInt(ORCHESTRATOR_START_BANNERS.length)];
 }
 
 export function buildFreshMainAgentStartBannerSentence(): string {

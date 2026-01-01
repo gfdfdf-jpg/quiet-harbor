@@ -33,7 +33,6 @@ export {
 export {
     isTrivialReview,
     getReviewArtifactFindingsEvidence,
-    getReviewFindingsValidationArtifactEvidence,
     getReviewFindingsEvidenceFromValidationArtifact
 } from './completion-verdict-findings';
 

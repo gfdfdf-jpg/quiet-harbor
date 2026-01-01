@@ -1,11 +1,12 @@
 import {
     ALL_AGENT_ENTRYPOINT_FILES,
     BREVITY_VALUES,
+    DEFAULT_SOURCE_OF_TRUTH,
     COLLECTED_VIA_VALUES,
     SOURCE_OF_TRUTH_VALUES,
     SOURCE_TO_ENTRYPOINT_MAP
 } from '../core/constants';
-import { normalizeProviderId } from '../core/provider-registry';
+import { getProviderEntryById, normalizeProviderId } from '../core/provider-registry';
 import {
     ensurePlainObject,
     normalizeBooleanLike,
@@ -27,7 +28,7 @@ function normalizeActiveAgentFiles(value: unknown): string[] {
         const trimmed = normalizeNonEmptyString(part, 'ActiveAgentFiles');
         const providerMatch = normalizeProviderId(trimmed);
         const match = providerMatch
-            ? SOURCE_TO_ENTRYPOINT_MAP[providerMatch as keyof typeof SOURCE_TO_ENTRYPOINT_MAP]
+            ? getProviderEntryById(providerMatch)?.entrypointFile
             : ALL_AGENT_ENTRYPOINT_FILES.find((candidate) => candidate.toLowerCase() === trimmed.toLowerCase());
         if (!match) {
             throw new Error(`ActiveAgentFiles entry '${trimmed}' is not a canonical entrypoint.`);
@@ -67,7 +68,8 @@ export function validateInitAnswers(input: unknown): NormalizedInitAnswers {
     const normalized: NormalizedInitAnswers = {
         AssistantLanguage: normalizeNonEmptyString(raw.AssistantLanguage, 'AssistantLanguage'),
         AssistantBrevity: normalizeEnum(raw.AssistantBrevity, BREVITY_VALUES, 'AssistantBrevity'),
-        SourceOfTruth: normalizeSourceOfTruth(raw.SourceOfTruth),
+        SourceOfTruth: raw.SourceOfTruth === undefined && raw.ActiveAgentFiles === undefined
+            ? DEFAULT_SOURCE_OF_TRUTH : normalizeSourceOfTruth(raw.SourceOfTruth),
         EnforceNoAutoCommit: normalizeBooleanLike(raw.EnforceNoAutoCommit, 'EnforceNoAutoCommit'),
         ClaudeOrchestratorFullAccess: normalizeBooleanLike(raw.ClaudeOrchestratorFullAccess, 'ClaudeOrchestratorFullAccess'),
         TokenEconomyEnabled: normalizeBooleanLike(raw.TokenEconomyEnabled, 'TokenEconomyEnabled'),
@@ -95,6 +97,18 @@ interface SerializedInitAnswers {
     ProviderMinimalism: string;
     CollectedVia: string;
     ActiveAgentFiles?: string;
+}
+
+// Keep legacy fields only while a workspace still routes through a legacy entrypoint.
+export function persistedInitAnswers(answers: SerializedInitAnswers): Partial<SerializedInitAnswers> {
+    if (answers.SourceOfTruth !== DEFAULT_SOURCE_OF_TRUTH
+        || (answers.ActiveAgentFiles && answers.ActiveAgentFiles !== 'AGENTS.md')
+        || answers.ProviderMinimalism !== 'true') return answers;
+    const saved: Partial<SerializedInitAnswers> = { ...answers };
+    delete saved.SourceOfTruth;
+    delete saved.ActiveAgentFiles;
+    delete saved.ProviderMinimalism;
+    return saved;
 }
 
 export function serializeInitAnswers(input: unknown): SerializedInitAnswers {

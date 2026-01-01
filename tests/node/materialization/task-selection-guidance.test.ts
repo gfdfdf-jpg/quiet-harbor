@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getRepoRoot } from '../../../scripts/node-foundation/build';
 import { migrateLegacyTaskTestSelectionGuidance } from '../../../src/materialization/rule-materialization';
+import { assertGenericTaskEventAdmission } from '../../../src/gate-runtime/timeline/task-event-generic-admission';
 
 const legacy = '- `garda workflow set` is a guarded workflow-config mutation surface and requires separate explicit operator approval with `--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"`; agents must not approve workflow-config mutations for themselves.';
 const template = fs.readFileSync(path.join(getRepoRoot(), 'template/docs/agent-rules/80-task-workflow.md'), 'utf8');
@@ -22,10 +23,12 @@ test('task-selection guidance migrates only the exact legacy sentence and preser
     }
 });
 
-test('shipped orchestration directs blocked work through the navigator instead of reserved event logging', () => {
-    const skill = fs.readFileSync(path.join(getRepoRoot(), 'template/skills/orchestration/SKILL.md'), 'utf8');
-    assert.doesNotMatch(skill, /Log terminal event:/);
-    assert.match(skill, /Do not call `log-task-event` for reserved events/);
-    assert.match(skill, /actual failure evidence/);
-    assert.match(skill, /task_test_selection.require_operator_confirmation/);
+test('shipped workflow rules direct blocked work through the navigator instead of reserved event logging', () => {
+    assert.doesNotMatch(template, /Log terminal event:/);
+    assert.match(template, /run it before the first gate and whenever the preceding output gives no current next action/);
+    assert.match(template, /task_test_selection.require_operator_confirmation/);
+    // Terminal lifecycle events are gate-owned: log-task-event refuses them instead of relying on prose.
+    for (const eventType of ['TASK_DONE', 'TASK_BLOCKED']) {
+        assert.throws(() => assertGenericTaskEventAdmission(eventType), /is reserved and cannot be emitted via log-task-event/);
+    }
 });

@@ -1,194 +1,31 @@
-import { countNextStepWork, countNextStepArrayCopy } from '../../core/next-step-measurement';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { createHash } from 'node:crypto';
-import { resolveBundleRootForTarget } from '../../core/constants';
-import { isPlainRecord } from '../../core/records';
-import { inspectTaskEventFile, readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
-import { evaluateProtectedControlPlaneManifest, normalizePath } from '../shared/helpers';
-import { getTaskModeEvidence, getTaskModeEvidenceViolations } from '../task-mode/task-mode-evidence';
+import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { normalizePath } from '../shared/helpers';
 import type {
     NextStepCommand,
-    NextStepStatus
+    NextStepRouteStatus
 } from './';
-import { buildCommand, quoteCommandValue } from './next-step-command-formatters';
+import { buildCommand, formatExecutionProviderHint, quoteCommandValue, taskResetRootArguments } from './next-step-command-formatters';
+import type { NextStepResolutionContext } from './next-step-resolution-context';
+import {
+    attachNextStepCommandExecution,
+    type NextStepCommandBoundaryKind,
+    type NextStepEnterTaskModeArguments
+} from './next-step-command-execution';
+import type { EntryBesideTasks } from './next-step-task-mode-entry-commands';
+import type { ProtectedManifestRecoveryRoute } from './next-step-task-mode-entry-recovery';
 
-function readJsonRecord(filePath: string): Record<string, unknown> | null {
-    try {
-        return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-    } catch {
-        return null;
-    }
+export {
+    readFailedTaskModePublicationRecoveryRoute,
+    readLostTaskModePolicyRecoveryRoute,
+    readTaskModeProtectedManifestRecoveryRoute
+} from './next-step-task-mode-entry-recovery';
+
+/** Sentence start naming where a fresh entry's protected scope comes from, with its verb. */
+function describeProtectedScopeSource(scopeSource: string | undefined): string {
+    const source = scopeSource || 'the attached task plan';
+    return `${source.charAt(0).toUpperCase()}${source.slice(1)} ${source.includes(' and ') ? 'include' : 'includes'}`;
 }
 
-function fileSha256(filePath: string): string {
-    return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-}
-
-function readPathList(value: unknown): string[] {
-    return Array.isArray(value) ? value.map((entry) => normalizePath(entry)).filter(Boolean) : [];
-}
-
-function formatFailureReason(value: unknown): string {
-    return String(value || 'unavailable').replace(/[\u0000-\u001f\u007f]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 1000) || 'unavailable';
-}
-
-function latestEventDetails(eventsRoot: string, taskId: string, eventType: string, outcome: string): Record<string, unknown> | null {
-    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
-    const inspection = inspectTaskEventFile(timelinePath, taskId);
-    if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return null;
-    const entries = readTaskTimelineJsonlEntries(timelinePath);
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-        countNextStepWork('visit:next-step-startup-routing:event:39');
-        const event = entries[index].record;
-        if (event?.event_type === eventType && event.outcome === outcome) {
-            return event.details && typeof event.details === 'object' && !Array.isArray(event.details)
-                ? event.details as Record<string, unknown> : null;
-        }
-    }
-    return null;
-}
-
-function recoveryEventDetails(eventsRoot: string, taskId: string): Record<string, unknown> | null {
-    return latestEventDetails(eventsRoot, taskId, 'TASK_MODE_PROTECTED_MANIFEST_RECOVERED', 'PASS');
-}
-
-function trustedFailureArtifact(eventsRoot: string, taskId: string, failurePath: string, failure: Record<string, unknown>): boolean {
-    const details = latestEventDetails(eventsRoot, taskId, 'TASK_MODE_ENTRY_FAILED', 'FAIL');
-    const attemptPath = path.resolve(String(details?.artifact_path || ''));
-    const reviewsRoot = path.dirname(failurePath);
-    const expectedAttemptName = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-task-mode-entry-failure-[0-9a-f-]{36}\\.json$`, 'iu');
-    return failure.schema_version === 1
-        && failure.task_id === taskId && failure.status === 'BLOCKED'
-        && /^[0-9a-f-]{36}$/iu.test(String(failure.attempt_id || ''))
-        && !!details && path.dirname(attemptPath) === reviewsRoot && expectedAttemptName.test(path.basename(attemptPath))
-        && normalizePath(String(details.current_artifact_path || '')) === normalizePath(failurePath)
-        && String(details.current_artifact_sha256 || '') === fileSha256(failurePath)
-        && fs.existsSync(attemptPath)
-        && String(details.artifact_sha256 || '') === fileSha256(attemptPath)
-        && fileSha256(attemptPath) === fileSha256(failurePath)
-        && String(details.attempt_id || '') === String(failure.attempt_id || '')
-        && String(details.timestamp_utc || '') === String(failure.timestamp_utc || '')
-        && String(details.manifest_status || '') === String(failure.manifest_status || '')
-        && normalizePath(String(details.manifest_path || '')) === normalizePath(String(failure.manifest_path || ''))
-        && String(details.observed_protected_snapshot_sha256 || '') === String(failure.observed_protected_snapshot_sha256 || '')
-        && JSON.stringify(details.requested_entry) === JSON.stringify(failure.requested_entry);
-}
-
-function buildValidatedFreshEntryCommand(cliPrefix: string, taskId: string, value: unknown): string | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    const input = value as Record<string, unknown>;
-    if (String(input.taskId || '') !== taskId) return null;
-    const parts = [
-        `${cliPrefix} gate enter-task-mode`, `--task-id ${quoteCommandValue(taskId)}`,
-        `--entry-mode ${quoteCommandValue(String(input.entryMode || 'EXPLICIT_TASK_EXECUTION'))}`,
-        `--requested-depth ${quoteCommandValue(String(input.requestedDepth || '2'))}`,
-        `--task-summary ${quoteCommandValue(String(input.taskSummary || ''))}`,
-        `--provider ${quoteCommandValue(String(input.provider || ''))}`
-    ];
-    for (const [flag, key] of [
-        ['--effective-depth', 'effectiveDepth'], ['--start-banner', 'startBanner'], ['--routed-to', 'routedTo'],
-        ['--actor', 'actor'], ['--plan-path', 'planPath'], ['--artifact-path', 'artifactPath'],
-        ['--metrics-path', 'metricsPath']
-    ] as const) {
-        const field = String(input[key] || '').trim();
-        if (field) parts.push(`${flag} ${quoteCommandValue(field)}`);
-    }
-    if (input.orchestratorWork === true) parts.push('--orchestrator-work');
-    if (input.workflowConfigWork === true) parts.push('--workflow-config-work');
-    if (input.orchestratorWork === true || input.workflowConfigWork === true) {
-        parts.push('--operator-confirmed yes', '--operator-confirmed-at-utc "<ISO-8601 timestamp>"');
-    }
-    if (input.emitMetrics === false || String(input.emitMetrics || '').trim().toLowerCase() === 'false') {
-        parts.push('--emit-metrics false');
-    }
-    for (const file of readPathList(input.plannedChangedFiles)) parts.push(`--planned-changed-file ${quoteCommandValue(file)}`);
-    parts.push('--repo-root "."');
-    return parts.join(' ');
-}
-
-export function readTaskModeProtectedManifestRecoveryRoute(
-    repoRoot: string,
-    eventsRoot: string,
-    taskId: string,
-    cliPrefix: string
-): {
-    recovered: boolean; reason: string; command: string;
-} | null {
-    const reviewsRoot = path.join(resolveBundleRootForTarget(repoRoot), 'runtime', 'reviews');
-    const failurePath = path.join(reviewsRoot, `${taskId}-task-mode-entry-failure.json`);
-    const failure = readJsonRecord(failurePath);
-    if (!failure) return null;
-    if (!trustedFailureArtifact(eventsRoot, taskId, failurePath, failure)) return null;
-    const taskMode = readJsonRecord(path.join(reviewsRoot, `${taskId}-task-mode.json`));
-    if (taskMode && Date.parse(String(taskMode.timestamp_utc || '')) > Date.parse(String(failure.timestamp_utc || ''))) return null;
-    const recoveryPath = path.join(reviewsRoot, `${taskId}-task-mode-entry-recovery.json`);
-    const recovery = readJsonRecord(recoveryPath);
-    const eventDetails = recoveryEventDetails(eventsRoot, taskId);
-    const requestedEntry = failure.requested_entry;
-    const freshEntryCommand = buildValidatedFreshEntryCommand(cliPrefix, taskId, requestedEntry);
-    const recoveryMatchesFailure = recovery
-        && recovery.schema_version === 1
-        && String(recovery.task_id || '') === taskId
-        && recovery.status === 'RECOVERED'
-        && recovery.status_after === 'MATCH'
-        && normalizePath(String(recovery.failure_artifact_path || '')) === normalizePath(failurePath)
-        && String(recovery.failure_artifact_sha256 || '') === fileSha256(failurePath)
-        && eventDetails
-        && normalizePath(String(eventDetails.artifact_path || '')) === normalizePath(recoveryPath)
-        && String(eventDetails.artifact_sha256 || '') === fileSha256(recoveryPath)
-        && String(eventDetails.failure_artifact_sha256 || '') === String(recovery.failure_artifact_sha256 || '')
-        && String(eventDetails.inspected_protected_snapshot_sha256 || '') === String(recovery.inspected_protected_snapshot_sha256 || '')
-        && String(eventDetails.operator_confirmed_at_utc || '') === String(recovery.operator_confirmed_at_utc || '')
-        && JSON.stringify(eventDetails.requested_entry) === JSON.stringify(requestedEntry)
-        && JSON.stringify(recovery.requested_entry) === JSON.stringify(requestedEntry)
-        && Date.parse(String(recovery.timestamp_utc || '')) >= Date.parse(String(failure.timestamp_utc || ''))
-        && evaluateProtectedControlPlaneManifest(repoRoot, null, true).status === 'MATCH'
-        && freshEntryCommand;
-    if (recoveryMatchesFailure) {
-        return { recovered: true, reason: 'Confirmed protected-manifest recovery is recorded; retry task-mode entry with fresh authorization.', command: freshEntryCommand };
-    }
-    const affected = readPathList(failure.affected_protected_paths);
-    return {
-        recovered: false,
-        reason: `Task-mode entry failed because protected manifest status is ${String(failure.manifest_status || 'unknown')}. Failure reason: ${formatFailureReason(failure.reason)}. Manifest: ${String(failure.manifest_path || 'unknown')}. Affected paths: ${affected.join(', ') || 'unavailable'}. Inspect read-only with: ${String(failure.inspection_command || '')}. Explicit operator confirmation is required before mutation.`,
-        command: `${cliPrefix} gate recover-task-mode-protected-manifest --task-id ${quoteCommandValue(taskId)} --inspected-protected-snapshot-sha256 ${quoteCommandValue(String(failure.observed_protected_snapshot_sha256 || '<sha256-from-failure>'))} --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --repo-root "."`
-    };
-}
-
-export function readFailedTaskModePublicationRecoveryRoute(
-    repoRoot: string, eventsRoot: string, taskId: string, cliPrefix: string, reviewsRoot: string, taskModePath: string
-): { reason: string; command: string } | null {
-    const runtimeRoot = path.join(resolveBundleRootForTarget(repoRoot), 'runtime');
-    const canonicalTaskModePath = path.join(runtimeRoot, 'reviews', `${taskId}-task-mode.json`);
-    if (path.resolve(eventsRoot) !== path.resolve(runtimeRoot, 'task-events')
-        || path.resolve(reviewsRoot) !== path.resolve(runtimeRoot, 'reviews')
-        || path.resolve(taskModePath) !== path.resolve(canonicalTaskModePath) || fs.existsSync(taskModePath)) return null;
-    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
-    const inspection = inspectTaskEventFile(timelinePath, taskId);
-    if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return null;
-    const events = countNextStepArrayCopy('visit:next-step-startup-routing:copy:167', readTaskTimelineJsonlEntries(timelinePath).map(entry => (countNextStepWork('visit:next-step-startup-routing:event:167'), entry.record)).reverse());
-    const entryIndex = events.findIndex(event => (countNextStepWork('visit:next-step-startup-routing:event:168'), event?.event_type === 'TASK_MODE_ENTERED' && event.outcome === 'PASS'));
-    const entryDetails = events[entryIndex]?.details;
-    if (entryIndex < 0 || !isPlainRecord(events[entryIndex]?.integrity) || !isPlainRecord(entryDetails)
-        || path.resolve(String(entryDetails.artifact_path || '')) !== path.resolve(taskModePath)) return null;
-    const failure = countNextStepArrayCopy('visit:next-step-startup-routing:copy:172', events.slice(0, entryIndex)).find(event => (countNextStepWork('visit:next-step-startup-routing:event:172'), event?.event_type === 'TASK_MODE_ENTRY_FAILED' && event.outcome === 'FAIL'));
-    if (!failure || !isPlainRecord(failure.integrity)) return null;
-    const failureDetails = isPlainRecord(failure.details) ? failure.details : null;
-    return {
-        reason: 'Task-mode publication failed after TASK_MODE_ENTERED and invalidated its artifact. '
-            + `Failure: ${formatFailureReason(failureDetails?.reason)}. `
-            + 'Startup gates and ordinary re-entry cannot recover the missing frozen policy snapshot. '
-            + 'Preserve the task evidence and source work, preview the explicit operator reset, then reopen and enter the task again.',
-        command: `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run --repo-root "."`
-    };
-}
-
-/**
- * TASK_MODE_ENTERED pinned a profile policy snapshot, but its artifact is now missing, unreadable or no longer
- * matches the recorded evidence. A frozen policy is never regenerated and enter-task-mode refuses to replace it,
- * so recommending re-entry would recommend a command that refuses. The way out is an operator reset and re-entry.
- */
 const UNPARSEABLE_TIMELINE_LINE = /^Task timeline contains invalid JSON at line (\d+)\.$/u;
 
 /**
@@ -201,14 +38,15 @@ const UNPARSEABLE_TIMELINE_LINE = /^Task timeline contains invalid JSON at line 
  * memoized read.
  */
 export function readTaskTimelineIntegrityRoute(
-    timelinePath: string, taskId: string, cliPrefix: string
+    context: Pick<NextStepResolutionContext, 'repoRoot' | 'eventsRoot' | 'reviewsRoot' | 'taskEventsPath' | 'taskId' | 'cliPrefix'>
 ): { status: 'BLOCKED'; nextGate: string; title: string; reason: string; commands: NextStepCommand[] } | null {
+    const { taskEventsPath: timelinePath, taskId, cliPrefix } = context;
     const inspection = inspectTaskEventFile(timelinePath, taskId);
+    const commands = [buildCommand('Preview task reset after preserving evidence',
+        `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run ${taskResetRootArguments(context)}`)];
     // A read failure or a concurrent change is no evidence about content; its gate reports it on the next read.
     if (inspection.status !== 'FAILED' || inspection.violations.length === 0
         || inspection.violations.some(violation => /^Task timeline (?:read failed|snapshot changed)/u.test(violation))) return null;
-    const commands = [buildCommand('Preview task reset after preserving evidence',
-        `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run --repo-root "."`)];
     const lines = inspection.violations.map(violation => UNPARSEABLE_TIMELINE_LINE.exec(violation)?.[1] ?? null);
     if (inspection.parse_errors > 0 && lines.every(line => line !== null)) {
         return {
@@ -218,7 +56,7 @@ export function readTaskTimelineIntegrityRoute(
             reason: `Task timeline ${normalizePath(timelinePath)} has ${lines.length} unparseable line(s): ${lines.join(', ')}. `
                 + 'They are no authenticated event and every authenticated event still verifies, but no gate can append to a timeline '
                 + 'that fails integrity, so the task cannot continue. Ask the operator to keep a copy of the timeline, remove exactly '
-                + `these lines, run ${cliPrefix} repair rebuild-indexes --confirm --repo-root ".", then run next-step: every passed `
+                + `these lines, run ${cliPrefix} repair rebuild-indexes --confirm --target-root ".", then run next-step: every passed `
                 + 'review is kept. Garda never edits task history itself. If the operator does not repair it, the alternative is an '
                 + 'audited task reset, which repeats the reviews; the command below only previews it.',
             commands
@@ -231,39 +69,10 @@ export function readTaskTimelineIntegrityRoute(
         reason: `Task timeline ${normalizePath(timelinePath)} fails integrity: ${inspection.violations.slice(0, 3).join(' ')} `
             + 'Authenticated task history changed, so no gate can append and Garda trusts none of it. Ask the operator to '
             + 'restore the authentic timeline from a preserved copy, run '
-            + `${cliPrefix} repair rebuild-indexes --confirm --repo-root ".", then run next-step: reviews whose evidence `
+            + `${cliPrefix} repair rebuild-indexes --confirm --target-root ".", then run next-step: reviews whose evidence `
             + 'is intact are kept. Without an authentic copy, preserve the evidence and source work and reset the task, which '
             + 'repeats the reviews; the command below only previews it.',
         commands
-    };
-}
-
-export function readLostTaskModePolicyRecoveryRoute(
-    repoRoot: string, eventsRoot: string, taskId: string, cliPrefix: string, reviewsRoot: string, taskModePath: string
-): { reason: string; command: string } | null {
-    const runtimeRoot = path.join(resolveBundleRootForTarget(repoRoot), 'runtime');
-    if (path.resolve(eventsRoot) !== path.resolve(runtimeRoot, 'task-events')
-        || path.resolve(reviewsRoot) !== path.resolve(runtimeRoot, 'reviews')
-        || path.resolve(taskModePath) !== path.resolve(runtimeRoot, 'reviews', `${taskId}-task-mode.json`)) return null;
-    const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
-    const inspection = inspectTaskEventFile(timelinePath, taskId);
-    if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return null;
-    const entry = readTaskTimelineJsonlEntries(timelinePath).map(item => item.record).reverse()
-        .find(event => event?.event_type === 'TASK_MODE_ENTERED' && event.outcome === 'PASS');
-    if (!entry || !isPlainRecord(entry.integrity) || !isPlainRecord(entry.details)
-        || path.resolve(String(entry.details.artifact_path || '')) !== path.resolve(taskModePath)) return null;
-    const evidence = getTaskModeEvidence(repoRoot, taskId, taskModePath);
-    if (!evidence.timeline_declares_profile_policy_snapshot
-        || evidence.evidence_status === 'PASS' && evidence.profile_policy_snapshot_status === 'PASS') return null;
-    const state = !fs.existsSync(taskModePath) ? 'missing'
-        : evidence.profile_policy_snapshot_status === 'PASS' ? 'no longer authentic' : 'unreadable or invalid';
-    const violations = [...new Set([...evidence.profile_policy_snapshot_violations, ...getTaskModeEvidenceViolations(evidence)])];
-    return {
-        reason: `The task-mode artifact that pins this task's profile policy is ${state}: ${normalizePath(taskModePath)}. `
-            + (violations.length ? `Evidence: ${violations.join(' ').slice(0, 600)} ` : '')
-            + 'Garda never regenerates a frozen task policy, and enter-task-mode refuses to replace it. '
-            + 'Ask the operator to preserve the task evidence and source work, reset the task, then enter it again.',
-        command: `${cliPrefix} gate task-reset --task-id ${quoteCommandValue(taskId)} --reopen --dry-run --repo-root "."`
     };
 }
 
@@ -275,18 +84,55 @@ export interface NextStepStartupCycleReadiness {
 }
 
 export interface NextStepStartupRoute {
-    status: NextStepStatus;
+    status: NextStepRouteStatus;
     nextGate: string;
     title: string;
     reason: string;
     commands: NextStepCommand[];
 }
 
+export interface FreshEntryProtectedPlan {
+    protectedFiles: string[];
+    workflowConfigFiles: string[];
+    command: string;
+    /** The same entry when other unfinished tasks are handled differently; absent when `command` is no entry. */
+    buildEntryCommand?: (beside: EntryBesideTasks, files?: readonly string[]) => string;
+    manifestDrift?: boolean;
+    manifestInvalid?: boolean;
+    /** Where the protected scope comes from, for example 'the attached task plan'; that source by default. */
+    scopeSource?: string;
+    /**
+     * Set under the Garda self-guard: entry refuses agent-declared orchestrator work, so `command` inspects the
+     * installation and this text explains the operator maintenance path instead.
+     */
+    selfGuardGuidance?: string;
+}
+
 export interface NextStepStartupRouteOptions {
+    /** Binds typed execution descriptors to startup commands; without it commands carry no descriptor. */
+    taskId?: string;
+    /**
+     * Structured fresh-entry inputs, evaluated only on the entry route; null when a prior task-mode artifact must
+     * be preserved, so re-entry stays an agent-run command.
+     */
+    enterTaskModeArguments?: () => NextStepEnterTaskModeArguments | null;
     enterTaskModePassed: boolean;
-    unapprovedActiveTaskOwners?: string[];
+    /** Set beside other unfinished tasks: a sentence for the entry, and the route that replaces a plain first entry. */
+    unfinishedTasks?: {
+        note: (protectedWork: boolean) => string;
+        /** Another task holds files of this one, so no entry command is accepted before that is settled. */
+        conflict: boolean;
+        route: (protectedPlan: FreshEntryProtectedPlan | null) => NextStepStartupRoute | null;
+    } | null;
     defaultExecutionProvider: string | null;
+    /** Providers whose session markers are all present; the runtime provider is then left undetected. */
+    ambiguousExecutionProviders?: readonly string[];
     enterTaskModeCommand: string;
+    /**
+     * Fresh entry whose attached task plan names protected orchestrator files: the files and the entry command
+     * that declares orchestrator work. Evaluated only on the first-entry route; null when the plan has none.
+     */
+    freshEntryProtectedPlan?: () => FreshEntryProtectedPlan | null;
     startupCycleReadiness: NextStepStartupCycleReadiness;
     loadRulePackPassed: boolean;
     rulePackStage: string | null;
@@ -294,23 +140,56 @@ export interface NextStepStartupRouteOptions {
     taskEntryRulePackCommand: string;
     handshakeDiagnosticsPassed: boolean;
     handshakeDiagnosticsCommand: string;
+    diagnosticTaskModePath?: string | null;
     shellSmokePreflightPassed: boolean;
     shellSmokePreflightCommand: string;
     /** Built only when lost startup evidence after preflight routes the coherent-cycle restart. */
     coherentCycleRestartCommand?: () => string;
-    protectedManifestRecovery?: { recovered: boolean; reason: string; command: string } | null;
+    protectedManifestRecovery?: ProtectedManifestRecoveryRoute | null;
     failedPublicationRecovery?: { reason: string; command: string } | null;
     /** Evaluated only where re-entry would otherwise be recommended, so ordinary routing does no extra work. */
-    lostTaskModePolicyRecovery?: () => { reason: string; command: string } | null;
+    lostTaskModePolicyRecovery?: () => { title?: string; reason: string; command: string } | null;
     /**
-     * A still-current POST_PREFLIGHT refusal for changed task profile policy, with what adopting it would change.
-     * Only reverting the change or operator-approved adoption (task-mode re-entry) resolves it.
+     * The current review policy proposal, including its changes and operator-approved re-entry command.
      */
-    profilePolicyAdoption?: { reason: string; laneChanges: string[]; unadoptableChanges: string[]; command: string } | null;
+    profilePolicyAdoption?: { reason: string; changes: string[]; unadoptableChanges: string[]; command: string | null } | null;
     /** Side-effect-free preview of the operator reset an unadoptable policy change leaves as the Garda way out. */
     taskResetPreviewCommand?: string;
     /** Finish only an already-started review on the frozen policy before considering adoption. */
     pendingPolicyReview?: () => NextStepStartupRoute | null;
+}
+
+function startupBoundaryCommand(
+    options: NextStepStartupRouteOptions,
+    label: string,
+    command: string,
+    boundary: NextStepCommandBoundaryKind
+): NextStepCommand {
+    const built = buildCommand(label, command);
+    return options.taskId ? attachNextStepCommandExecution(built, boundary) : built;
+}
+
+function startupDiagnosticCommand(
+    options: NextStepStartupRouteOptions,
+    gate: 'handshake-diagnostics' | 'shell-smoke-preflight'
+): NextStepCommand {
+    const built = gate === 'handshake-diagnostics'
+        ? buildCommand('Run handshake diagnostics', options.handshakeDiagnosticsCommand)
+        : buildCommand('Run shell smoke preflight', options.shellSmokePreflightCommand);
+    return options.taskId
+        ? attachNextStepCommandExecution(built, 'mechanical', { operation_id: gate, arguments: {
+            task_id: options.taskId, ...(options.diagnosticTaskModePath ? { task_mode_path: options.diagnosticTaskModePath } : {})
+        } })
+        : built;
+}
+
+function enterTaskModeCommand(options: NextStepStartupRouteOptions): NextStepCommand {
+    const built = buildCommand('Enter task mode', options.enterTaskModeCommand);
+    if (!options.taskId) return built;
+    const entry = options.enterTaskModeArguments?.() ?? null;
+    return entry && entry.task_id === options.taskId
+        ? attachNextStepCommandExecution(built, 'agent', { operation_id: 'enter-task-mode', arguments: entry })
+        : attachNextStepCommandExecution(built, 'agent');
 }
 
 function commandForStartupCycleGate(
@@ -318,82 +197,129 @@ function commandForStartupCycleGate(
     options: NextStepStartupRouteOptions
 ): NextStepCommand {
     if (readiness.nextGate === 'load-rule-pack') {
-        return buildCommand('Load TASK_ENTRY rules', options.taskEntryRulePackCommand);
+        return startupBoundaryCommand(options, 'Load TASK_ENTRY rules', options.taskEntryRulePackCommand, 'agent');
     }
     if (readiness.nextGate === 'handshake-diagnostics') {
-        return buildCommand('Run handshake diagnostics', options.handshakeDiagnosticsCommand);
+        return startupDiagnosticCommand(options, 'handshake-diagnostics');
     }
     if (readiness.nextGate === 'restart-coherent-cycle' && options.coherentCycleRestartCommand) {
         return buildCommand('Restart coherent cycle', options.coherentCycleRestartCommand());
     }
-    return buildCommand('Run shell smoke preflight', options.shellSmokePreflightCommand);
+    return startupDiagnosticCommand(options, 'shell-smoke-preflight');
 }
 
-export function resolveNextStepStartupRoute(
-    options: NextStepStartupRouteOptions
-): NextStepStartupRoute | null {
-    if (options.protectedManifestRecovery) {
-        return {
-            status: 'BLOCKED',
-            nextGate: options.protectedManifestRecovery.recovered ? 'enter-task-mode' : 'recover-task-mode-protected-manifest',
-            title: options.protectedManifestRecovery.recovered
-                ? 'Retry task mode after confirmed protected-manifest recovery.'
-                : 'Protected-manifest task-mode recovery requires operator confirmation.',
-            reason: options.protectedManifestRecovery.reason,
-            commands: [buildCommand(
-                options.protectedManifestRecovery.recovered ? 'Enter task mode' : 'Recover protected manifest after operator confirmation',
-                options.protectedManifestRecovery.command
-            )]
-        };
-    }
-    if (options.unapprovedActiveTaskOwners?.length) {
-        return {
-            status: 'BLOCKED',
-            nextGate: 'enter-task-mode',
-            title: 'Confirm work alongside unfinished tasks.',
-            reason: `Unfinished tasks in this worktree: ${options.unapprovedActiveTaskOwners.join(', ')}. `
-                + 'Ask the operator to confirm working in this workspace while preserving existing changes. '
-                + 'After confirmation, use the task-mode command below with an explicit planned file scope; '
-                + 'the approval is recorded for this task and reused by later gates.',
-            commands: [buildCommand('Enter task mode after operator confirmation', options.enterTaskModeCommand)]
-        };
-    }
+function resolveProtectedManifestRoute(
+    options: NextStepStartupRouteOptions,
+    recovery: Exclude<ProtectedManifestRecoveryRoute, { kind: 'restored' }>
+): NextStepStartupRoute {
+    const { kind, reason, command } = recovery;
+    const repair = kind === 'repair';
+    const title = {
+        repair: 'Protected-manifest task-mode recovery requires operator confirmation.',
+        recovered: 'Retry task mode after confirmed protected-manifest recovery.',
+        'retry-entry': 'Make the protected tree readable, then retry task mode.',
+        approval: 'Enter task mode for protected orchestrator work after operator confirmation.'
+    }[kind];
+    return {
+        status: 'BLOCKED',
+        nextGate: repair ? 'recover-task-mode-protected-manifest' : 'enter-task-mode',
+        title,
+        reason,
+        commands: [startupBoundaryCommand(
+            options,
+            repair ? 'Recover protected manifest after operator confirmation'
+                : kind === 'retry-entry' ? 'Operator retry after restoring protected tree access' : 'Enter task mode',
+            command, 'operator'
+        ), ...(kind === 'approval' ? [startupBoundaryCommand(
+            options, 'Enter task mode after restoring the protected baseline', recovery.entryAfterRestore, 'operator'
+        )] : [])]
+    };
+}
+
+function resolveTaskResetRoute(options: NextStepStartupRouteOptions): NextStepStartupRoute | null {
     if (options.failedPublicationRecovery) {
         return {
             status: 'BLOCKED',
             nextGate: 'task-reset',
             title: 'Preview recovery of failed task-mode publication.',
             reason: options.failedPublicationRecovery.reason,
-            commands: [buildCommand('Preview task reset after preserving evidence', options.failedPublicationRecovery.command)]
+            commands: [startupBoundaryCommand(
+                options, 'Preview task reset after preserving evidence', options.failedPublicationRecovery.command, 'operator'
+            )]
         };
     }
-    const lostTaskModePolicy = options.enterTaskModePassed ? null : options.lostTaskModePolicyRecovery?.() ?? null;
+    const lostTaskModePolicy = options.lostTaskModePolicyRecovery?.() ?? null;
     if (lostTaskModePolicy) {
         return {
             status: 'BLOCKED',
             nextGate: 'task-reset',
-            title: 'Ask the operator to reset the task: its pinned task-mode policy is lost.',
+            title: lostTaskModePolicy.title ?? 'Ask the operator to reset the task: its pinned task-mode policy is lost.',
             reason: lostTaskModePolicy.reason,
-            commands: [buildCommand('Preview task reset after preserving evidence', lostTaskModePolicy.command)]
+            commands: [startupBoundaryCommand(
+                options, 'Preview task reset after preserving evidence', lostTaskModePolicy.command, 'operator'
+            )]
         };
     }
-    if (!options.enterTaskModePassed) {
+    return null;
+}
+
+/** The operator's part of a first entry whose scope is protected. */
+function resolveProtectedFirstEntryRoute(
+    options: NextStepStartupRouteOptions,
+    protectedPlan: FreshEntryProtectedPlan,
+    reason: string
+): NextStepStartupRoute {
+    if (protectedPlan.selfGuardGuidance) {
+        // Entry refuses this plan under the self-guard whatever the flags: never print an entry command here.
         return {
             status: 'BLOCKED',
-            nextGate: 'enter-task-mode',
-            title: 'Enter task mode first.',
-            reason: options.defaultExecutionProvider
-                ? 'No TASK_MODE_ENTERED event exists for this task.'
-                : 'No TASK_MODE_ENTERED event exists for this task, and runtime provider could not be detected from GARDA_EXECUTION_PROVIDER or known provider environment markers. Set GARDA_EXECUTION_PROVIDER to the current execution provider before running the command; do not use SourceOfTruth as a runtime-provider fallback.',
-            commands: [
-                buildCommand('Enter task mode', options.enterTaskModeCommand)
-            ]
+            nextGate: 'operator-maintenance',
+            title: 'Inspect protected Garda control-plane evidence before task entry.',
+            reason: (protectedPlan.manifestInvalid ? 'The trusted protected control-plane manifest is invalid. '
+                : `${protectedPlan.manifestDrift ? 'Protected control-plane manifest drift' : `${describeProtectedScopeSource(protectedPlan.scopeSource)} protected Garda control-plane files`}: ${protectedPlan.protectedFiles.join(', ')}. `)
+                + protectedPlan.selfGuardGuidance,
+            commands: [startupBoundaryCommand(options, 'Inspect Garda installation', protectedPlan.command, 'operator')]
         };
     }
+    const flags = protectedPlan.workflowConfigFiles.length > 0 ? '--orchestrator-work --workflow-config-work' : '--orchestrator-work';
+    const approvedEntry = protectedPlan.manifestDrift ? options.enterTaskModeArguments?.() : null;
+    return {
+        status: 'BLOCKED',
+        nextGate: 'enter-task-mode',
+        title: 'Enter task mode for protected orchestrator work after operator confirmation.',
+        reason: `${reason} ${protectedPlan.manifestDrift ? 'Protected control-plane manifest drift' : `${describeProtectedScopeSource(protectedPlan.scopeSource)} protected orchestrator files`}: ${protectedPlan.protectedFiles.join(', ')}. `
+            + `Task-mode entry must declare ${flags} with fresh operator confirmation: ask the operator, then run the `
+            + 'command with the confirmation time. Never supply the confirmation without the operator answer.',
+        // The operator's confirmation is an input the agent cannot supply, so a composite run stops here.
+        commands: [approvedEntry
+            ? attachNextStepCommandExecution(buildCommand('Enter task mode after operator confirmation', protectedPlan.command),
+                'operator', { operation_id: 'enter-task-mode', arguments: approvedEntry })
+            : startupBoundaryCommand(
+            options, 'Enter task mode after operator confirmation', protectedPlan.command, 'operator'
+        )]
+    };
+}
 
-    const pendingPolicyReview = options.pendingPolicyReview?.();
-    if (pendingPolicyReview) return pendingPolicyReview;
+function resolveFirstEntryRoute(
+    options: NextStepStartupRouteOptions,
+    protectedPlan: FreshEntryProtectedPlan | null
+): NextStepStartupRoute {
+    const reason = 'No TASK_MODE_ENTERED event exists for this task. ' + formatExecutionProviderHint() + '.'
+        + (options.unfinishedTasks ? ` ${options.unfinishedTasks.note(!!protectedPlan)}` : '');
+    if (protectedPlan) return resolveProtectedFirstEntryRoute(options, protectedPlan, reason);
+    const recovery = options.protectedManifestRecovery;
+    return {
+        status: 'BLOCKED',
+        nextGate: 'enter-task-mode',
+        title: 'Enter task mode first.',
+        reason: `${recovery?.kind === 'restored' ? recovery.reason : reason} The entry gate verifies the protected workspace before publishing task-mode evidence.`,
+        commands: [recovery?.kind === 'restored'
+            ? startupBoundaryCommand(options, 'Enter task mode', recovery.command, recovery.boundary)
+            : enterTaskModeCommand(options)]
+    };
+}
 
+function resolvePolicyAdoptionRoute(options: NextStepStartupRouteOptions): NextStepStartupRoute | null {
     const adoption = options.profilePolicyAdoption;
     if (adoption && adoption.unadoptableChanges.length > 0) {
         return {
@@ -404,23 +330,32 @@ export function resolveNextStepStartupRoute(
                 + 'cannot adopt. Reloading rules or refreshing preflight keeps refusing: revert the change to the profile '
                 + 'configuration and rerun the navigator, or ask the operator to reset the task.',
             commands: options.taskResetPreviewCommand
-                ? [buildCommand('Preview task reset after preserving evidence', options.taskResetPreviewCommand)] : []
+                ? [startupBoundaryCommand(
+                    options, 'Preview task reset after preserving evidence', options.taskResetPreviewCommand, 'operator'
+                )] : []
         };
     }
-    if (adoption) {
+    if (adoption?.command) {
         return {
             status: 'BLOCKED',
             nextGate: 'enter-task-mode',
             title: 'Ask the operator to approve the changed review policy, or revert it.',
-            reason: `${adoption.reason} Review lanes would change: ${adoption.laneChanges.join('; ')}. `
-                + 'Reloading rules or refreshing preflight keeps refusing. Revert the change and rerun the navigator, '
-                + 'or show the operator these lane changes and, after a yes, run the command below with the time of that approval. '
+            reason: `${adoption.reason} `
+                + (adoption.changes.length ? `Proposed review policy changes include ${adoption.changes.join('; ')}. `
+                    : 'The task keeps its entry depth. ')
+                + 'Revert the change and rerun the navigator, or show the operator the proposal and, after a yes, '
+                + 'run the command below with the time of that approval. '
                 + 'The command carries the digest of exactly these changes and is refused if the policy changes again; '
-                + 'the navigator then refreshes rules, preflight and reviews.',
-            commands: [buildCommand('Adopt the changed review lanes after operator confirmation', adoption.command)]
+                + 'the navigator then refreshes rules and preflight.',
+            commands: [startupBoundaryCommand(
+                options, 'Adopt the changed review policy after operator confirmation', adoption.command, 'operator'
+            )]
         };
     }
+    return null;
+}
 
+function resolveStartupGateRoute(options: NextStepStartupRouteOptions): NextStepStartupRoute | null {
     if (!options.startupCycleReadiness.ready) {
         return {
             status: 'BLOCKED',
@@ -442,7 +377,7 @@ export function resolveNextStepStartupRoute(
             title: 'Record TASK_ENTRY rule files.',
             reason: 'Task execution must record the loaded core workflow rule pack before preflight.',
             commands: [
-                buildCommand('Load TASK_ENTRY rules', options.taskEntryRulePackCommand)
+                startupBoundaryCommand(options, 'Load TASK_ENTRY rules', options.taskEntryRulePackCommand, 'agent')
             ]
         };
     }
@@ -452,10 +387,8 @@ export function resolveNextStepStartupRoute(
             status: 'BLOCKED',
             nextGate: 'handshake-diagnostics',
             title: 'Run handshake diagnostics.',
-            reason: 'Runtime identity and reviewer launchability have not been recorded.',
-            commands: [
-                buildCommand('Run handshake diagnostics', options.handshakeDiagnosticsCommand)
-            ]
+            reason: 'Confirm whether this session can launch a fresh isolated subagent. Replace <yes|no> with your answer.',
+            commands: [startupDiagnosticCommand(options, 'handshake-diagnostics')]
         };
     }
 
@@ -465,11 +398,35 @@ export function resolveNextStepStartupRoute(
             nextGate: 'shell-smoke-preflight',
             title: 'Run shell smoke preflight.',
             reason: 'CLI launchability and filesystem probes have not been recorded.',
-            commands: [
-                buildCommand('Run shell smoke preflight', options.shellSmokePreflightCommand)
-            ]
+            commands: [startupDiagnosticCommand(options, 'shell-smoke-preflight')]
         };
     }
 
     return null;
+}
+
+export function resolveNextStepStartupRoute(
+    options: NextStepStartupRouteOptions
+): NextStepStartupRoute | null {
+    const recovery = options.protectedManifestRecovery;
+    // The protected fresh-entry scope is read once and decides the first entry command on every route below.
+    let protectedPlan: FreshEntryProtectedPlan | null | undefined;
+    const readProtectedPlan = () => protectedPlan === undefined
+        ? protectedPlan = options.enterTaskModePassed ? null : options.freshEntryProtectedPlan?.() ?? null
+        : protectedPlan;
+    if (recovery && recovery.kind !== 'restored') {
+        // A repair changes no task; every other route here ends in an entry, which files of another task would refuse.
+        return (recovery.kind !== 'repair' && options.unfinishedTasks?.conflict ? options.unfinishedTasks.route(null) : null)
+            ?? resolveProtectedManifestRoute(options, recovery);
+    }
+    // Under the self-guard, entry is refused whatever the flags: the operator-maintenance route below wins the overlap.
+    const unfinishedTasksRoute = options.unfinishedTasks && !readProtectedPlan()?.selfGuardGuidance
+        ? options.unfinishedTasks.route(readProtectedPlan()) : null;
+    if (unfinishedTasksRoute) return unfinishedTasksRoute;
+    const taskReset = resolveTaskResetRoute(options);
+    if (taskReset) return taskReset;
+    if (!options.enterTaskModePassed) return resolveFirstEntryRoute(options, readProtectedPlan());
+    return options.pendingPolicyReview?.()
+        ?? resolvePolicyAdoptionRoute(options)
+        ?? resolveStartupGateRoute(options);
 }

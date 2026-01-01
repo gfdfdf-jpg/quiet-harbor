@@ -68,7 +68,7 @@
     "description": "Compile-/Build-/Type-Check-Befehl, der während der Initialisierung in die Workflow-Konfiguration geschrieben wurde."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Gesetzter Volltest-Befehl",
+    "label": "Bei der Einrichtung gesetzter Aufgabentest-Befehl",
     "description": "Testbefehl, der während der Initialisierung in die Workflow-Konfiguration geschrieben wurde."
   },
   "reinit": {

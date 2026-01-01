@@ -1,4 +1,5 @@
 import { runGit } from '../../../src/core/git-helpers';
+import { buildDefaultWorkflowConfig } from '../../../src/core/workflow-config';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -385,24 +386,8 @@ test('runDoctor surfaces protected-manifest DRIFT and fails overall', () => {
     fs.mkdirSync(distDir, { recursive: true });
     fs.writeFileSync(path.join(distDir, 'index.js'), 'console.log("hi");', 'utf8');
 
-    const runtimeDir = path.join(ws.bundlePath, 'runtime');
-    fs.mkdirSync(runtimeDir, { recursive: true });
-    fs.writeFileSync(
-        path.join(runtimeDir, 'protected-control-plane-manifest.json'),
-        JSON.stringify({
-            schema_version: 1,
-            event_source: 'refresh-protected-control-plane-manifest',
-            timestamp_utc: new Date().toISOString(),
-            workspace_root: ws.tmpDir.replace(/\\/g, '/'),
-            orchestrator_root: ws.bundlePath.replace(/\\/g, '/'),
-            protected_roots: ['garda-agent-orchestrator/dist'],
-            protected_snapshot: {
-                'garda-agent-orchestrator/dist/index.js': 'stale-hash-does-not-match'
-            },
-            is_source_checkout: false
-        }, null, 2),
-        'utf8'
-    );
+    writeProtectedControlPlaneManifest(ws.tmpDir);
+    fs.writeFileSync(path.join(distDir, 'index.js'), 'console.log("updated");', 'utf8');
 
     try {
         const result = runDoctor({
@@ -580,7 +565,31 @@ test('runDoctor fails when profiles.json has dangling active_profile', () => {
 });
 
 
-test('G1 doctor warns on tracked bundle and provides a disk-preserving untrack command', () => {
+test('runDoctor reports effective task reset and warns when its audited grant is missing', () => {
+    const ws = createDoctorWorkspace();
+    const configPath = path.join(ws.bundlePath, 'live', 'config', 'workflow-config.json');
+    const config = buildDefaultWorkflowConfig();
+    try {
+        writeDoctorFixtureFile(configPath, JSON.stringify(config, null, 2));
+        const disabled = runDoctor({ targetRoot: ws.tmpDir, sourceOfTruth: 'Claude' });
+        assert.equal(disabled.taskResetEvidence?.configured, 'disabled');
+        assert.equal(disabled.taskResetEvidence?.effective, 'disabled');
+        assert.equal(disabled.taskResetEvidence?.warning, null);
+
+        config.task_reset.enabled = true;
+        writeDoctorFixtureFile(configPath, JSON.stringify(config, null, 2));
+        const grantMissing = runDoctor({ targetRoot: ws.tmpDir, sourceOfTruth: 'Claude' });
+        assert.equal(grantMissing.taskResetEvidence?.configured, 'enabled');
+        assert.equal(grantMissing.taskResetEvidence?.effective, 'disabled');
+        const output = formatDoctorResult(grantMissing);
+        assert.match(output, /Task Reset\n {2}Configured: enabled\n {2}Effective: disabled\n {2}Warning: Task reset is configured but not effective/u);
+        assert.match(output, /renew the grant with: garda workflow set .*--task-reset-enabled true/u);
+    } finally {
+        ws.cleanup();
+    }
+});
+
+test('doctor warns about a tracked bundle and shows the command that untracks it without deleting files', () => {
     const ws = createDoctorWorkspace();
     try {
         runGit(ws.tmpDir, ['init']);

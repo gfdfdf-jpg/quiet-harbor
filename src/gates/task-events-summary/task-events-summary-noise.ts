@@ -225,8 +225,6 @@ const NODE_BUILD_DIRECT_CONSUMER_PATTERN = /\bnode(?:\.exe)?\b(?=.*\s--test\b)(?
 function appendValidationChainWarnings(
     commandText: string,
     mode: string,
-    _justification: string,
-    _suppressWarningsWithJustification: boolean,
     warnings: string[],
     matchedCategories: string[]
 ): void {
@@ -274,8 +272,6 @@ export function auditCommandCompactness(commandText: string, options: AuditComma
     appendValidationChainWarnings(
         commandText,
         mode,
-        justification,
-        suppressWarningsWithJustification,
         warnings,
         matchedCategories
     );

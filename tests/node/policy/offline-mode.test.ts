@@ -297,4 +297,114 @@ describe('offline-mode', () => {
             await runCliMain(['--offline', 'help']);
         });
     });
+
+    describe('offline install preview', () => {
+        function snapshotTree(root: string): Record<string, string> {
+            const snapshot: Record<string, string> = {};
+            const walk = (directory: string) => {
+                for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+                    const absolute = path.join(directory, entry.name);
+                    const relative = path.relative(root, absolute);
+                    if (entry.isDirectory()) {
+                        snapshot[relative] = '<dir>';
+                        walk(absolute);
+                    } else {
+                        snapshot[relative] = fs.readFileSync(absolute, 'utf8');
+                    }
+                }
+            };
+            walk(root);
+            return snapshot;
+        }
+
+        it('previews from the local package with the network off and leaves remote or missing sources blocked', async () => {
+            const { dispatchCliCommand } = await import('../../../src/cli/commands/command-dispatch');
+            const { findRepoRoot, setupTestWorkspace, writeInitAnswers } = await import('../materialization/install-workspace-builder');
+            const { projectRoot, bundleRoot } = setupTestWorkspace(findRepoRoot());
+            const emptyPackageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-offline-package-'));
+            const savedEnv = process.env.GARDA_OFFLINE;
+            const savedFetch = globalThis.fetch;
+            let networkCalls = 0;
+            globalThis.fetch = (async () => {
+                networkCalls++;
+                throw new Error('network is disabled');
+            }) as typeof fetch;
+            process.env.GARDA_OFFLINE = '1';
+            try {
+                writeInitAnswers(bundleRoot, {
+                    AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                    EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false',
+                    TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE'
+                });
+                const before = snapshotTree(projectRoot);
+                const install = (argv: string[], packageRoot = bundleRoot) => dispatchCliCommand({
+                    commandName: 'install',
+                    commandArgv: ['--target-root', projectRoot, ...argv],
+                    packageJson: { name: 'garda-agent-orchestrator', version: '1.0.0' },
+                    packageRoot,
+                    globalFlags: { offline: true, forceNetwork: false }
+                });
+
+                await install(['--dry-run']);
+                assert.deepEqual(snapshotTree(projectRoot), before);
+
+                const blocked: Array<[string[], string, string?]> = [
+                    [['--dry-run', '--repo-url', 'https://example.invalid/garda.git'], 'cannot fetch a --repo-url or --branch source'],
+                    [['--dry-run', '--branch', 'main'], 'cannot fetch a --repo-url or --branch source'],
+                    [['--dry-run'], 'local package is missing VERSION, template', emptyPackageRoot],
+                    [[], 'runs only as --dry-run']
+                ];
+                for (const [argv, expected, packageRoot] of blocked) {
+                    await assert.rejects(() => install(argv, packageRoot), (error: Error) => {
+                        assert.ok(error.message.includes('offline mode is active'), error.message);
+                        assert.ok(error.message.includes(expected), error.message);
+                        return true;
+                    });
+                    assert.deepEqual(snapshotTree(projectRoot), before);
+                }
+                assert.equal(networkCalls, 0);
+            } finally {
+                globalThis.fetch = savedFetch;
+                if (savedEnv === undefined) { delete process.env.GARDA_OFFLINE; } else { process.env.GARDA_OFFLINE = savedEnv; }
+                fs.rmSync(projectRoot, { recursive: true, force: true });
+                fs.rmSync(emptyPackageRoot, { recursive: true, force: true });
+            }
+        });
+
+        it('previews a first install without creating the workspace or runtime in an empty project', async () => {
+            const { dispatchCliCommand } = await import('../../../src/cli/commands/command-dispatch');
+            const { findRepoRoot, setupTestWorkspace } = await import('../materialization/install-workspace-builder');
+            const localPackage = setupTestWorkspace(findRepoRoot());
+            const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-offline-empty-'));
+            const answersPath = path.join(projectRoot, 'init-answers.json');
+            fs.writeFileSync(answersPath, JSON.stringify({
+                AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE'
+            }));
+            const savedFetch = globalThis.fetch;
+            let networkCalls = 0;
+            globalThis.fetch = (async () => {
+                networkCalls++;
+                throw new Error('network is disabled');
+            }) as typeof fetch;
+            try {
+                const before = snapshotTree(projectRoot);
+                await dispatchCliCommand({
+                    commandName: 'install',
+                    commandArgv: ['--target-root', projectRoot, '--init-answers-path', answersPath, '--dry-run'],
+                    packageJson: { name: 'garda-agent-orchestrator', version: '1.0.0' },
+                    packageRoot: localPackage.bundleRoot,
+                    globalFlags: { offline: true, forceNetwork: false }
+                });
+                assert.deepEqual(snapshotTree(projectRoot), before);
+                assert.equal(fs.existsSync(path.join(projectRoot, 'garda-agent-orchestrator')), false);
+                assert.equal(networkCalls, 0);
+            } finally {
+                globalThis.fetch = savedFetch;
+                fs.rmSync(projectRoot, { recursive: true, force: true });
+                fs.rmSync(localPackage.projectRoot, { recursive: true, force: true });
+            }
+        });
+    });
 });

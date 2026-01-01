@@ -68,7 +68,7 @@
     "description": "Başlatma sırasında workflow yapılandırmasına eklenen derleme, build veya type-check komutu."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Eklenen tam paket komutu",
+    "label": "Başlatma sırasında ayarlanan görev testi komutu",
     "description": "Başlatma sırasında workflow yapılandırmasına eklenen test komutu."
   },
   "reinit": {

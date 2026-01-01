@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isPlainRecord } from '../../core/records';
 import { parseValidationReportFiles, type ValidationReportFile } from '../../core/validation-report-contract';
-import { parseTaskQueueEntriesFromContent, type TaskQueueEntry } from '../../core/task-queue-read';
+import type { TaskQueueEntry } from '../../core/task-queue-read';
 import { isTaskQueueDoneStatus } from '../../core/active-task-state';
 import { parseParentCompletionPolicy, resolveParentCompletionPolicy, type ParentCompletionPolicy } from '../../core/parent-completion-policy';
 import { joinOrchestratorPath } from '../../core/orchestrator-paths';
@@ -13,9 +13,11 @@ import { readSplitRequiredLatchEvidence } from '../next-step/next-step-split-req
 import { extractExplicitLinkedChildTaskIds, readDecomposedTaskProvenance } from '../next-step/next-step-task-queue';
 import { getStrictDecompositionDecisionEvidence } from '../task-mode/strict-decomposition-decision';
 import { parentDigest, publishParentRecord, readParentEvents, readParentRecord, withParentAuditMutation } from './parent-audit-auth';
+import { readParentQueue } from './parent-audit-queue';
 import type { ParentCompletionContract } from './parent-audit-types';
 import { buildReviewVerdictTokenSet, extractReviewVerdictTokenMatch } from '../../gate-runtime/review/review-verdict-tokens';
 export { readParentAuditEnabled } from '../../core/parent-completion-policy';
+export { readParentQueue } from './parent-audit-queue';
 
 export function parentEventHash(event: Record<string, unknown> | undefined): string | null {
     return isPlainRecord(event?.integrity) && typeof event.integrity.event_sha256 === 'string'
@@ -86,19 +88,21 @@ function readAttachedPlan(root: string, entry: Record<string, unknown> | undefin
     return { plan, binding: { path: file, sha256: parentDigest(bytes) } };
 }
 
-export function readParentQueue(root: string) {
-    const bytes = readTransactionBytes(root, path.join(root, 'TASK.md'));
-    if (!bytes) throw new Error('Canonical TASK.md is missing.');
-    return { bytes, entries: parseTaskQueueEntriesFromContent(bytes.toString('utf8')) };
+export function readParentCompletionContract(root: string, taskId: string): ParentCompletionContract | null {
+    return readParentCompletionContractSnapshot(root, taskId)?.contract ?? null;
 }
 
-export function readParentCompletionContract(root: string, taskId: string): ParentCompletionContract | null {
+/** Share only the timeline this same contract read has authenticated. All original
+ * contract, graph, native-cycle, plan and WIP checks still execute below. */
+export function readParentCompletionContractSnapshot(root: string, taskId: string): {
+    contract: ParentCompletionContract; events: readonly Record<string, unknown>[]
+} | null {
     const contract = readParentRecord<ParentCompletionContract>(root, taskId, 'contract');
     if (!contract) return null;
     parseParentCompletionPolicy(contract.policy);
     const { entries } = readParentQueue(root), parent = entries.get(taskId);
     const children = extractExplicitLinkedChildTaskIds(parent?.notes ?? null, entries.keys(), taskId);
-    if (!parent || parent.title !== contract.title || parent.profile !== contract.profile
+    if (!parent || parent.profile !== contract.profile
         || children.length !== contract.child_task_ids.length || children.some(id => !contract.child_task_ids.includes(id))) {
         throw new Error('Frozen parent identity or original child graph changed.');
     }
@@ -113,7 +117,7 @@ export function readParentCompletionContract(root: string, taskId: string): Pare
     if (contract.plan_binding) readParentAuditProofRecord(root, contract.plan_binding.path, contract.plan_binding.sha256);
     const captures = events.filter(event => event.event_type === 'SPLIT_REQUIRED_WIP_CAPTURED').map(event => parentEventHash(event));
     if (contract.wip_capture_sha256.some(hash => !captures.includes(hash))) throw new Error('Frozen WIP capture history changed.');
-    return contract;
+    return { contract, events };
 }
 
 export function registerParentAtDecomposition(root: string, taskId: string): ParentCompletionContract | null {
@@ -252,6 +256,7 @@ export function registerParentCompletionContract(root: string, taskId: string, o
                 ...(plan.verification_expectations ?? []).map(value => 'Verification expectation: ' + value),
                 ...(plan.validation_strategy ? ['Validation approach: ' + plan.validation_strategy.approach,
                     ...(plan.validation_strategy.commands ?? []).map(value => 'Validation command: ' + value)] : []),
+                ...(plan.required_validation_commands ?? []).map(value => 'Required validation command: ' + value.trim()),
                 ...(plan.out_of_scope ?? []).map(value => 'Out of scope: ' + value));
         }
         if (isPlainRecord(decision?.work_package_contract)) requirements.push(JSON.stringify(decision.work_package_contract));

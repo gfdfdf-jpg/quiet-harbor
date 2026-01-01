@@ -6,7 +6,9 @@ import * as childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 import { EXIT_GATE_FAILURE } from '../../../../src/cli/exit-codes';
+import { resolveOptionalSkillPreviewPhaseInput } from '../../../../src/cli/commands/preprompt/preprompt-optional-skill-phase';
 import {
+    buildOptionalSkillSelectionArtifact,
     computeOptionalSkillSelectionFingerprint,
     computeOptionalSkillTaskTextSha256
 } from '../../../../src/runtime/optional-skill-selection';
@@ -270,6 +272,37 @@ function appendOptionalSkillDeclineEvent(repoRoot: string, taskId: string, skill
         'utf8'
     );
 }
+
+test('preprompt uses the target package framework evidence in its optional skill preview', async () => {
+    const repoRoot = createTempRepo();
+    const taskId = 'T-149';
+    const changedPaths = ['app/page.tsx'];
+    try {
+        seedTaskQueue(repoRoot, taskId, '🟨 IN_PROGRESS');
+        seedInitAnswers(repoRoot, 'Codex');
+        writePreflight(repoRoot, taskId, { changed_files: changedPaths });
+        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({ dependencies: { next: '1' } }));
+        const bundleRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+        seedNodeBackendOptionalSkillFixture(bundleRoot);
+        fs.writeFileSync(path.join(bundleRoot, 'live', 'config', 'skill-packs.json'),
+            JSON.stringify({ version: 1, installed_packs: ['frontend-web'] }));
+        fs.cpSync(path.join(process.cwd(), 'template', 'skill-packs', 'frontend-web', 'skills', 'nextjs-app'),
+            path.join(bundleRoot, 'live', 'skills', 'nextjs-app'), { recursive: true });
+
+        const result = await runCliWithCapturedOutput(['preprompt', 'task', '--task-id', taskId, '--json'], { cwd: repoRoot });
+        assert.equal(result.exitCode, 0, result.logs.join('\n'));
+        const preview = JSON.parse(result.logs.join('\n')).diagnostics.optional_skills;
+        assert.equal(preview.artifact_present, false);
+        const selection = buildOptionalSkillSelectionArtifact(bundleRoot, taskId, {
+            targetRoot: repoRoot, taskText: 'Update app flow', changedPaths
+        });
+        const expected = selection.payload.selected_installed_skills.map(skill => skill.id);
+        assert.deepEqual(expected, ['nextjs-app']);
+        assert.deepEqual(preview.selected_installed_skills, expected);
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+});
 
 test('preprompt task --json shows optional skill selection preview from headlines-based selection', async () => {
     const repoRoot = createTempRepo();
@@ -1169,9 +1202,14 @@ test('preprompt task --json derives optional-skill phase from approved task-plan
         const optionalSkills = diagnostics.optional_skills as Record<string, unknown>;
         assert.equal(optionalSkills.decision, 'selected_installed_skills');
         assert.equal(optionalSkills.selection_phase, 'pre_implementation');
-        assert.equal(optionalSkills.path_evidence_source, 'task_plan_scope');
+        assert.equal(optionalSkills.path_evidence_source, 'planned_changed_files');
         assert.deepEqual(optionalSkills.selected_installed_skills, ['node-backend']);
-        assert.equal(preflightPath.endsWith(`${taskId}-preflight.json`), true);
+        const mode = JSON.parse(fs.readFileSync(path.join(path.dirname(planPath), `${taskId}-task-mode.json`), 'utf8'));
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+        assert.deepEqual(mode.planned_changed_files, ['src/api/orders.ts']);
+        assert.deepEqual(resolveOptionalSkillPreviewPhaseInput(
+            repoRoot, taskId, preflight, { ...mode, planned_changed_files: [] }, preflight.changed_files
+        ), { selectionPhase: 'pre_implementation', pathEvidenceSource: 'task_plan_scope' });
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     }

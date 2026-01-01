@@ -138,7 +138,6 @@ describe('gates/task-audit-summary', () => {
 
     describe('buildTaskAuditSummary', () => {
         it('returns INCOMPLETE for task with no events', () => {
-            // Create an empty events file
             fs.writeFileSync(path.join(eventsDir, `${TASK_ID}.jsonl`), '', 'utf8');
 
             const result = buildTaskAuditSummary({

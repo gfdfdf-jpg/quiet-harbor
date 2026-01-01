@@ -3,16 +3,25 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { compareWalk, createWalkTemplate, walkTask, type WalkResult } from '../../synthetic/engine/navigator-walk';
+import { compareWalk, createWalkTemplate, walkTask, type WalkResult, type WalkScenario } from '../../synthetic/engine/navigator-walk';
 import { WALK_SCENARIOS } from '../../synthetic/engine/walk-scenarios';
+import { routeNamesGate } from '../../../../src/cli/commands/gate-flows/support/out-of-order-gate-guard';
 
-// Operator decision 3: a write after REVIEW_GATE_PASSED does not start a new review cycle by itself. next-step
-// asks the agent to revert and keep closing; a restart runs a new review cycle only with the user's approval
-// (--review-restart-approved), never with the task-mode --operator-confirmed consent. Operator decision 5: the
-// approved cycle follows the rules of a change before the gate, through restart-review-cycle and the passed baseline.
+// A write after REVIEW_GATE_PASSED does not start a new review cycle by itself: next-step asks the agent to revert it
+// and keep closing. A new cycle needs the user's approval (--review-restart-approved); the task-mode
+// --operator-confirmed consent is not enough. The approved cycle follows the rules of a change before the gate.
+
+test('a route names a gate by its command verb, not by the words of a quoted value', () => {
+    const route = (command: string) => ({ nextGate: 'restart-review-cycle', status: 'READY' as const, lane: '', navigatorCommand: '', commands: [command] });
+    const restart = 'node bin/garda.js gate restart-review-cycle --task-id "T-1" --review-restart-approved yes --task-intent ';
+    for (const intent of ['"Improve gate classify-change output"', "'Improve gate classify-change output'"]) {
+        assert.equal(routeNamesGate(route(restart + intent), 'classify-change'), false, intent);
+    }
+    assert.equal(routeNamesGate(route('node bin/garda.js gate classify-change --task-intent "Improve output"'), 'classify-change'), true);
+});
 
 function approvalRequest(result: WalkResult) {
-    return result.steps.find(step => step.status === 'BLOCKED' && step.gate === 'restart-review-cycle'
+    return result.steps.find(step => step.status === 'READY' && step.gate === 'restart-review-cycle'
         && /--review-restart-approved yes/u.test(step.command ?? ''));
 }
 
@@ -20,11 +29,29 @@ test('a write after the review gate passed is reverted and the task closes witho
     const template = await createWalkTemplate(path.resolve('.'));
     try {
         const base = WALK_SCENARIOS.find(entry => entry.id === 'source-edit-before-completion')!;
-        const scenario = { ...base, id: base.id + '-unapproved-try', tryRestartWithoutApproval: true };
+        const preflight = 'garda-agent-orchestrator/runtime/reviews/T-WALK-preflight.json';
+        const lateEdit = base.disturbances!.find(entry => entry.kind === 'late-edit')!.edit;
+        let byHand = 0;
+        const scenario: WalkScenario = { ...base, id: base.id + '-unapproved-try', tryRestartWithoutApproval: true,
+            // The agent classifies the late change by hand instead of asking the user, with the preflight in place and after losing it.
+            prepare: async (root, _steps, run) => {
+                if (byHand || !fs.readFileSync(path.join(root, lateEdit.path), 'utf8').includes(lateEdit.append!)) return;
+                const reviewed = fs.readFileSync(path.join(root, preflight), 'utf8');
+                const classify = () => run(['classify-change', '--task-id', 'T-WALK', '--task-intent', 'Change the status renderer',
+                    '--changed-file', 'src/app.ts', '--changed-file', 'tests/app.test.ts', '--output-path', preflight, '--repo-root', '.']);
+                const refused = /CLASSIFY_CHANGE_REFUSED[\s\S]*restart-review-cycle[\s\S]*Run next-step/u;
+                await assert.rejects(classify, refused);
+                fs.unlinkSync(path.join(root, preflight));
+                await classify();
+                await assert.rejects(classify, refused);
+                assert.equal(fs.readFileSync(path.join(root, preflight), 'utf8'), reviewed, 'the reviewed classification stays');
+                byHand += 1;
+            } };
         const result = await walkTask(template, scenario);
         assert.deepEqual(compareWalk(scenario, result).map(finding => finding.id + ': ' + finding.summary), []);
         assert.equal(result.outcome, 'done', result.detail);
         assert.deepEqual(result.reviewsByLane, { code: 1, test: 1 });
+        assert.equal(byHand, 1);
 
         const request = approvalRequest(result);
         assert.ok(request, 'next-step must stop on the write after REVIEW_GATE_PASSED');

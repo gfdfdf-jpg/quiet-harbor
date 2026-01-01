@@ -10,6 +10,7 @@ const SHIMMED_GATE_NAME_VALUES = [
     'record-review-cycle-continuation',
     'record-review-cycle-split-decision',
     'record-strict-decomposition-decision',
+    'materialize-decomposition-children',
     'list-split-required-wip',
     'restore-split-required-wip',
     'retire-split-required-wip',
@@ -29,7 +30,6 @@ const SHIMMED_GATE_NAME_VALUES = [
     'record-review-result',
     'record-review-output-correction-transport',
     'record-review-output-correction-response',
-    'record-review-output-correction-invocation',
     'materialize-review-follow-up-tasks',
     'record-review-routing',
     'prepare-reviewer-launch',
@@ -55,8 +55,6 @@ const SHIMMED_GATE_NAME_VALUES = [
     'task-reset',
     'validate-config'
 ] as const;
-
-export type ShimmedGateName = (typeof SHIMMED_GATE_NAME_VALUES)[number];
 
 export const GATE_COMMANDS = Object.freeze<readonly string[]>([...SHIMMED_GATE_NAME_VALUES]);
 

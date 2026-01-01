@@ -13,13 +13,14 @@ import {
     resolveWorkspaceContext
 } from './workspace-helpers';
 
+export const verifyDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--source-of-truth': { key: 'sourceOfTruth', type: 'string' },
+    '--compact': { key: 'compact', type: 'boolean' }
+};
+
 export function handleVerify(commandArgv: string[], packageJson: PackageJsonLike): void {
-    const verifyDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--source-of-truth': { key: 'sourceOfTruth', type: 'string' },
-        '--compact': { key: 'compact', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, verifyDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 

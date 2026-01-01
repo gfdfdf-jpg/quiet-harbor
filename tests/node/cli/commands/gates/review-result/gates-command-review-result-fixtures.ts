@@ -5,30 +5,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import {
-    EXIT_GATE_FAILURE,
-    EXIT_GENERAL_FAILURE
-} from '../../../../../../src/cli/exit-codes';
-import {
-    buildGateHelpText
-} from '../../../../../../src/cli/commands/gate-command-help';
-import {
-    getNodeHumanCommitCommand
-} from '../../../../../../src/materialization/command-constants';
 import * as gateReviewHandlers from '../../../../../../src/cli/commands/gate-review-handlers';
 import {
     runCompileGateCommand,
     runDocImpactGateCommand,
-    runHumanCommitCommand,
-    runLogTaskEventCommand,
     runRequiredReviewsCheckCommand as runLegacyRequiredReviewsCheckCommand,
-    executeCommand,
     executeCommandAsync
 } from '../../../../../../src/cli/commands/gates';
 import {
     runCliMainWithHandling
 } from '../../../../../../src/cli/main';
-import { formatCompileOutputEntry } from '../../../../../../src/cli/gate-cli/gates-formatter';
 import { runCompletionGate } from '../../../../../../src/gates/completion';
 import { buildReviewContext } from '../../../../../../src/gates/review-context/build-review-context';
 import { getWorkspaceSnapshot } from '../../../../../../src/gates/compile/compile-gate';
@@ -48,45 +34,32 @@ import { readReviewCatalogConfigFile } from '../../../../../../src/core/review-c
 import { buildEffectiveReviewSnapshot } from '../../../../../../src/policy/effective-review-snapshot';
 import { resolveProfileReviewCatalogPolicy } from '../../../../../../src/policy/profile-review-catalog-policy';
 import { type TaskProfilePolicySnapshot } from '../../../../../../src/policy/task-profile-policy-snapshot';
-import { writeOptionalSkillSelectionArtifact } from '../../../../../../src/runtime/optional-skill-selection';
-import * as childProcess from 'node:child_process';
 
 import {
     createTempRepo,
-    createWindowsBatchNodeFixture,
-    createDependentValidationFixture,
     writeReviewCapabilitiesConfig,
     writeBudgetOutputFilters,
     seedTaskQueue,
     seedInitAnswers,
     writeBalancedProfilesConfig,
-    writeNodeFoundationManifest,
     getReviewsRoot,
     getOrchestratorRoot,
     runEnterTaskMode,
     createReviewerRoutingFixture,
     writePreflight as writeLegacyPreflight,
-    prepareReviewDiffFixture,
     writeCompilePassEvidence,
     writeReceiptBackedReviewArtifact,
-    writeCleanReviewArtifact,
-    seedReusableReviewEvidence,
     loadTaskEntryRulePack,
     loadPostPreflightRulePack as loadLegacyPostPreflightRulePack,
     runHandshakeForTask,
     runShellSmokeForTask,
     PROVIDER_BRIDGE_BY_SOURCE,
     PROVIDER_ENTRYPOINT_BY_SOURCE,
-    runExplicitPreflight,
     runGit,
     initializeGitRepo,
     readTaskTimelineEvents,
     findLastTimelineEventIndex,
-    readTaskQueueStatusFromTaskFile,
-    captureExpectedAsyncError,
-    runCliWithCapturedOutput,
-    assertGateChainDecision,
-    ageFixturePath
+    runCliWithCapturedOutput
 } from '../../gate-test-helpers';
 
 function ensureCurrentReviewFixtureConfiguration(repoRoot: string): void {
@@ -350,62 +323,39 @@ export {
     fs,
     os,
     path,
-    createHash,
-    EXIT_GATE_FAILURE,
-    EXIT_GENERAL_FAILURE,
-    buildGateHelpText,
-    getNodeHumanCommitCommand,
     gateReviewHandlers,
     runCompileGateCommand,
     runDocImpactGateCommand,
-    runHumanCommitCommand,
-    runLogTaskEventCommand,
     runRequiredReviewsCheckCommand,
-    executeCommand,
     executeCommandAsync,
     runCliMainWithHandling,
-    formatCompileOutputEntry,
     runCompletionGate,
     buildReviewContext,
     getWorkspaceSnapshot,
-    buildReviewTreeState,
     applyReviewerRoutingMetadata,
     appendTaskEvent,
-    writeOptionalSkillSelectionArtifact,
-    childProcess,
     createTempRepo,
-    createWindowsBatchNodeFixture,
-    createDependentValidationFixture,
     writeReviewCapabilitiesConfig,
     writeBudgetOutputFilters,
     seedTaskQueue,
     seedInitAnswers,
-    writeNodeFoundationManifest,
     getReviewsRoot,
     getOrchestratorRoot,
     runEnterTaskMode,
     createReviewerRoutingFixture,
     writePreflight,
-    prepareReviewDiffFixture,
     writeCompilePassEvidence,
     writeReceiptBackedReviewArtifact,
-    writeCleanReviewArtifact,
-    seedReusableReviewEvidence,
     loadTaskEntryRulePack,
     loadPostPreflightRulePack,
     runHandshakeForTask,
     runShellSmokeForTask,
     prepareCurrentReviewPhase,
-    runExplicitPreflight,
     runGit,
     initializeGitRepo,
     readTaskTimelineEvents,
     findLastTimelineEventIndex,
-    readTaskQueueStatusFromTaskFile,
-    captureExpectedAsyncError,
-    runCliWithCapturedOutput,
-    assertGateChainDecision,
-    ageFixturePath
+    runCliWithCapturedOutput
 };
 
 export const TEST_REVIEW_LAUNCH_PREPARED_AT_UTC = '2026-04-28T00:00:00.000Z';
@@ -541,10 +491,6 @@ function seedCompletedReviewerLaunchFixture(options: {
         launchTool,
         attestationSource
     };
-}
-
-export function stripAnsi(value: string): string {
-    return value.replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
 
 export function fileSha256(pathToFile: string): string {
@@ -701,7 +647,7 @@ export function manualReviewContextBindingFixture(repoRoot: string, taskId: stri
     };
 }
 
-export function manualReviewContextRuleContextFixture(repoRoot: string, taskId: string, reviewType: string): Record<string, unknown> {
+function manualReviewContextRuleContextFixture(repoRoot: string, taskId: string, reviewType: string): Record<string, unknown> {
     const reviewsRoot = getReviewsRoot(repoRoot);
     fs.mkdirSync(reviewsRoot, { recursive: true });
     const artifactPath = path.join(reviewsRoot, `${taskId}-${reviewType}-review-context.md`);
@@ -777,7 +723,7 @@ export function writeManualReviewerHandoffFixture(repoRoot: string, taskId: stri
     };
 }
 
-export function manualReviewContextTreeStateFixture(repoRoot: string, taskId: string): Record<string, unknown> | null {
+function manualReviewContextTreeStateFixture(repoRoot: string, taskId: string): Record<string, unknown> | null {
     const preflightPath = path.join(getReviewsRoot(repoRoot), `${taskId}-preflight.json`);
     if (!fs.existsSync(preflightPath) || !fs.statSync(preflightPath).isFile()) {
         return null;
@@ -802,7 +748,7 @@ export function manualReviewContextTreeStateFixture(repoRoot: string, taskId: st
     }
 }
 
-export function readReviewTreeStateSha256FromContextPath(reviewContextPath: string): string | null {
+function readReviewTreeStateSha256FromContextPath(reviewContextPath: string): string | null {
     if (!fs.existsSync(reviewContextPath) || !fs.statSync(reviewContextPath).isFile()) {
         return null;
     }
@@ -944,95 +890,6 @@ export function attestReviewerInvocationForTest(options: {
     });
 }
 
-export async function seedRoutedReviewerLaunchFixture(options: {
-    repoRoot: string;
-    taskId: string;
-    provider?: string;
-    reviewerIdentity?: string;
-}) {
-    const provider = options.provider || 'Antigravity';
-    const reviewerIdentity = options.reviewerIdentity || 'agent:test-reviewer';
-    const reviewType = 'code';
-    seedTaskQueue(options.repoRoot, options.taskId);
-    seedInitAnswers(options.repoRoot, provider);
-    const preflightPath = writePreflight(options.repoRoot, options.taskId);
-    prepareCurrentReviewPhase(options.repoRoot, options.taskId, preflightPath, provider);
-    const reviewsRoot = getReviewsRoot(options.repoRoot);
-    fs.mkdirSync(reviewsRoot, { recursive: true });
-    const reviewerPromptPath = path.join(reviewsRoot, `${options.taskId}-${reviewType}-review-context.md`);
-    const reviewerPromptContent = 'reviewer prompt payload\n';
-    fs.writeFileSync(reviewerPromptPath, reviewerPromptContent, 'utf8');
-    const reviewContextPath = path.join(reviewsRoot, `${options.taskId}-${reviewType}-review-context.json`);
-    const reviewSnapshot = getWorkspaceSnapshot(options.repoRoot, 'explicit_changed_files', true, ['src/app.ts']);
-    const reviewerHandoff = writeManualReviewerHandoffFixture(options.repoRoot, options.taskId, reviewType);
-    const reviewTreeState = buildReviewTreeState({
-        repoRoot: options.repoRoot,
-        detectionSource: 'explicit_changed_files',
-        includeUntracked: true,
-        changedFiles: ['src/app.ts'],
-        metrics: {
-            changed_files_sha256: reviewSnapshot.changed_files_sha256,
-            scope_content_sha256: reviewSnapshot.scope_content_sha256,
-            scope_sha256: reviewSnapshot.scope_sha256
-        }
-    });
-    fs.writeFileSync(reviewContextPath, JSON.stringify({
-        ...manualReviewContextBindingFixture(options.repoRoot, options.taskId, reviewType),
-        task_scope: manualReviewContextTaskScopeFixture(options.repoRoot, options.taskId),
-        tree_state: reviewTreeState,
-        scoped_diff: reviewContextScopedDiffFixture(options.repoRoot, options.taskId, reviewType),
-        rule_context: {
-            artifact_path: reviewerPromptPath.replace(/\\/g, '/'),
-            artifact_sha256: createHash('sha256').update(reviewerPromptContent, 'utf8').digest('hex'),
-            preferred_prompt_artifact: reviewerPromptPath.replace(/\\/g, '/')
-        },
-        reviewer_handoff: reviewerHandoff,
-        reviewer_routing: createReviewerRoutingFixture(provider, {
-            capability_level: 'delegation_capable'
-        })
-    }, null, 2) + '\n', 'utf8');
-
-    const previousExitCode = process.exitCode;
-    const previousCwd = process.cwd();
-    process.exitCode = 0;
-    try {
-        process.chdir(options.repoRoot);
-        await runCliMainWithHandling([
-            'gate',
-            'record-review-routing',
-            '--task-id', options.taskId,
-            '--review-type', reviewType,
-            '--repo-root', options.repoRoot,
-            '--reviewer-execution-mode', 'delegated_subagent',
-            '--reviewer-identity', reviewerIdentity
-        ]);
-        assert.equal(process.exitCode ?? 0, 0);
-    } finally {
-        process.chdir(previousCwd);
-        process.exitCode = previousExitCode;
-    }
-
-    const events = readTaskTimelineEvents(options.repoRoot, options.taskId);
-    const routingEvent = [...events].reverse().find((event) => event.event_type === 'REVIEWER_DELEGATION_ROUTED');
-    const routingIntegrity = routingEvent?.integrity as Record<string, unknown> | undefined;
-    assert.ok(routingIntegrity?.event_sha256);
-    const reviewContextSha256 = createHash('sha256').update(fs.readFileSync(reviewContextPath)).digest('hex');
-    return {
-        preflightPath,
-        reviewsRoot,
-        reviewType,
-        reviewerIdentity,
-        reviewerPromptPath,
-        promptTemplatePath: String((reviewerHandoff.prompt_template as Record<string, unknown>).artifact_path),
-        outputTemplatePath: String((reviewerHandoff.output_template as Record<string, unknown>).artifact_path),
-        evidenceManifestPath: String((reviewerHandoff.evidence_manifest as Record<string, unknown>).artifact_path),
-        reviewContextPath,
-        reviewContextSha256,
-        reviewTreeStateSha256: reviewTreeState.tree_state_sha256,
-        routingEventSha256: String(routingIntegrity.event_sha256)
-    };
-}
-
 export async function seedPromptBoundReviewFixture(options: {
     repoRoot: string;
     taskId: string;
@@ -1049,6 +906,9 @@ export async function seedPromptBoundReviewFixture(options: {
     const reviewerIdentity = options.reviewerIdentity || `agent:${options.taskId}-reviewer`;
     seedTaskQueue(options.repoRoot, options.taskId);
     if (options.parentTask) {
+        // A per-finding child needs a verifiable parent timeline even without a grouped publication.
+        appendTaskEvent(getOrchestratorRoot(options.repoRoot), options.parentTask.taskId,
+            'COMPLETION_GATE_PASSED', 'PASS', 'Parent review completed.', {}, { actor: 'gate' });
         const taskPath = path.join(options.repoRoot, 'TASK.md');
         const taskContent = fs.readFileSync(taskPath, 'utf8');
         const separator = '| --- | --- | --- | --- | --- | --- | --- | --- | --- |';
@@ -1157,86 +1017,4 @@ export async function seedPromptBoundReviewFixture(options: {
         reviewContextPath,
         launchArtifactPath: path.join(options.repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp', 'reviews', options.taskId, 'code', 'reviewer-launch.json')
     };
-}
-
-export async function prepareReviewerLaunchForTest(options: {
-    repoRoot: string;
-    taskId: string;
-    reviewerIdentity: string;
-    launchArtifactPath: string;
-}): Promise<void> {
-    const prepare = await runCliWithCapturedOutput([
-        'gate',
-        'prepare-reviewer-launch',
-        '--task-id', options.taskId,
-        '--review-type', 'code',
-        '--repo-root', options.repoRoot,
-        '--reviewer-execution-mode', 'delegated_subagent',
-        '--reviewer-identity', options.reviewerIdentity,
-        '--reviewer-launch-artifact-path', options.launchArtifactPath
-    ], { cwd: options.repoRoot });
-    assert.equal(prepare.exitCode, 0, prepare.errors.join('\n'));
-}
-
-export function completeReviewerLaunchArtifactForTest(launchArtifactPath: string): void {
-    const preparedArtifact = JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')) as Record<string, unknown>;
-    fs.writeFileSync(launchArtifactPath, JSON.stringify({
-        ...preparedArtifact,
-        evidence_type: 'delegated_reviewer_launch',
-        attestation_state: 'launched',
-        attestation_source: 'test_provider_controller',
-        launch_tool: 'test-subagent-spawn',
-        provider_invocation_id: 'test-invocation-265',
-        launched_at_utc: '2026-04-28T00:00:00.000Z',
-        fork_context: false
-    }, null, 2) + '\n', 'utf8');
-}
-
-export function seedNodeBackendOptionalSkillFixture(repoRoot: string, policyMode: 'advisory' | 'required' | 'strict' | 'off' = 'advisory') {
-    const orchestratorRoot = getOrchestratorRoot(repoRoot);
-    const configDir = path.join(orchestratorRoot, 'live', 'config');
-    const skillRoot = path.join(orchestratorRoot, 'live', 'skills', 'node-backend');
-    fs.mkdirSync(configDir, { recursive: true });
-    fs.mkdirSync(skillRoot, { recursive: true });
-    fs.writeFileSync(
-        path.join(configDir, 'garda.config.json'),
-        JSON.stringify({
-            version: 1,
-            configs: {
-                'optional-skill-selection-policy': 'optional-skill-selection-policy.json',
-                'skill-packs': 'skill-packs.json'
-            }
-        }, null, 2),
-        'utf8'
-    );
-    fs.writeFileSync(
-        path.join(configDir, 'skill-packs.json'),
-        JSON.stringify({ version: 1, installed_packs: ['node-backend'] }, null, 2),
-        'utf8'
-    );
-    fs.writeFileSync(
-        path.join(configDir, 'optional-skill-selection-policy.json'),
-        JSON.stringify({ version: 1, mode: policyMode }, null, 2),
-        'utf8'
-    );
-    fs.writeFileSync(
-        path.join(skillRoot, 'skill.json'),
-        JSON.stringify({
-            id: 'node-backend',
-            pack: 'node-backend',
-            name: 'Node Backend',
-            summary: 'Node backend API implementation helper.',
-            tags: ['node', 'backend', 'api'],
-            aliases: ['node-backend', 'node'],
-            task_signals: ['request validation', 'api endpoint', 'node-backend'],
-            changed_path_signals: ['src/api/', 'orders.ts'],
-            references: [],
-            cost_hint: 'low',
-            priority: 50,
-            autoload: 'suggest'
-        }, null, 2),
-        'utf8'
-    );
-    fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), '# Node Backend\n', 'utf8');
-    return path.join(skillRoot, 'SKILL.md');
 }

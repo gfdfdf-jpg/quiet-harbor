@@ -585,7 +585,7 @@ test('build input fingerprint changes when source or config inputs change', () =
         writeTextFile(path.join(repoRoot, 'package.json'), JSON.stringify({
             name: 'fixture',
             version: '1.0.0',
-            engines: { node: '^22.13.0 || >=24.0.0' }
+            engines: { node: '>=24.0.0' }
         }));
         writeTextFile(path.join(repoRoot, 'package-lock.json'), '{}\n');
         writeTextFile(path.join(repoRoot, 'tsconfig.json'), '{}\n');
@@ -616,7 +616,7 @@ test('publish-runtime fingerprint changes when build-prep scripts change', () =>
         writeTextFile(path.join(repoRoot, 'package.json'), JSON.stringify({
             name: 'fixture',
             version: '1.0.0',
-            engines: { node: '^22.13.0 || >=24.0.0' }
+            engines: { node: '>=24.0.0' }
         }));
         writeTextFile(path.join(repoRoot, 'package-lock.json'), '{}\n');
         writeTextFile(path.join(repoRoot, 'VERSION'), '1.0.0\n');
@@ -758,7 +758,7 @@ function createReusableBuildFixture(kind: BuildInputFingerprint['kind']): {
     writeTextFile(path.join(repoRoot, 'package.json'), JSON.stringify({
         name: 'fixture',
         version: '1.0.0',
-        engines: { node: '^22.13.0 || >=24.0.0' }
+        engines: { node: '>=24.0.0' }
     }));
     writeTextFile(path.join(repoRoot, 'package-lock.json'), '{}\n');
     writeTextFile(path.join(repoRoot, 'VERSION'), '1.0.0\n');
@@ -786,7 +786,7 @@ function createReusableBuildFixture(kind: BuildInputFingerprint['kind']): {
         ? 'node-foundation-manifest.json'
         : 'publish-runtime-manifest.json');
     writeTextFile(manifestPath, JSON.stringify({
-        nodeEngineRange: '^22.13.0 || >=24.0.0',
+        nodeEngineRange: '>=24.0.0',
         sourceRoots: kind === 'node-foundation' ? ['src', 'tests/node', 'scripts/node-foundation'] : ['src'],
         files: [
             'src/bin/garda.js',
@@ -880,7 +880,7 @@ test('published runtime manifest excludes host-specific build-cache fingerprints
     const repoRoot = getRepoRoot();
     const manifestPath = path.join(repoRoot, 'dist', 'publish-runtime-manifest.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(manifest).sort(), ['files', 'nodeEngineRange', 'sourceRoots']);
+    assert.deepEqual(Object.keys(manifest).sort(), ['bundle', 'files', 'nodeEngineRange', 'sourceRoots']);
     assert.deepEqual(manifest.sourceRoots, ['src']);
     assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0);
     const cachePath = path.join(repoRoot, '.scripts-build', 'publish-runtime-build-cache.json');
@@ -1005,15 +1005,19 @@ test('build-scripts wrapper reclaims orphaned lock directory without owner metad
 
 test('build-scripts wrapper fails hung child processes with timeout diagnostics', () => {
     assert.equal(buildScriptsWrapper.DEFAULT_SCRIPTS_BUILD_PROCESS_TIMEOUT_MS, 15 * 60 * 1000);
+    const childScript = 'const started = Date.now(); while (Date.now() - started < 10000) {}';
 
     assert.throws(
         () => buildScriptsWrapper.runProcess(
             process.execPath,
-            ['-e', 'const started = Date.now(); while (Date.now() - started < 10000) {}'],
+            ['-e', childScript],
             getRepoRoot(),
             { timeoutMs: 100 }
         ),
-        /node(?:\.exe)? timed out after 100 ms: .* -e /u
+        {
+            name: 'Error',
+            message: `${path.basename(process.execPath)} timed out after 100 ms: ${process.execPath} -e ${childScript}`
+        }
     );
 });
 

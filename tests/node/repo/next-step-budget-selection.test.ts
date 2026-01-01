@@ -16,12 +16,12 @@ function assertBudgetSelected(root: string): void {
     const buildRoot = path.resolve(__dirname, '../../..');
     const build: BuildResult = { repoRoot: root, buildRoot, copiedFiles: [], generatedCliPath: '', manifestPath: '' };
     const expected = path.join(buildRoot, guard);
-    assert.ok(fs.existsSync(expected), 'The real compiled Q1 guard must exist');
+    assert.ok(fs.existsSync(expected), 'The compiled task history cost test must exist');
     const commands = parseCommandChain(scripts.test);
     assert.equal(commands.length, 1);
     assert.deepEqual(commands[0].slice(0, 3), ['node', 'scripts/node-foundation/build-scripts.cjs', 'test.js']);
     const targets = commands[0].slice(3);
-    assert.ok(targets.every(value => !value.startsWith('-')), 'Default selection must not filter out individual Q1 tests');
+    assert.ok(targets.every(value => !value.startsWith('-')), 'Default selection must not filter out individual cost tests');
     assert.ok(resolveSelectedTestFiles(build, [expected], targets).includes(expected), 'Default npm test must select Q1');
     const runs = (script: string, dependency: string) => parseCommandChain(scripts[script]).some(command =>
         command.length === 3 && command[0] === 'npm' && command[1] === 'run' && command[2] === dependency);
@@ -29,15 +29,15 @@ function assertBudgetSelected(root: string): void {
     assert.ok(runs('quality', 'coverage'), 'Release quality must execute coverage');
     assert.deepEqual(parseCommandChain(scripts.coverage), [['node', 'scripts/node-foundation/build-scripts.cjs', 'coverage.js', 'test']]);
     const releaseTargets = resolveCoverageTestArgs(root, 'test', []).slice(2);
-    assert.ok(resolveSelectedTestFiles(build, [expected], releaseTargets).includes(expected), 'Release coverage must select Q1');
+    assert.ok(resolveSelectedTestFiles(build, [expected], releaseTargets).includes(expected), 'Release coverage must select the task history cost test');
 }
 
-test('Q1 real history regression remains in default test and release validation selections', () => {
+test('the task history cost test is part of the default test run and of release validation', () => {
     assertBudgetSelected(getRepoRoot());
 });
 
-test('Q1 selection guard fails when navigation tests or the release coverage edge are removed', t => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-q1-selection-'));
+test('the selection check fails when the gate tests or the release coverage step are removed', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-cost-test-selection-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const original = JSON.parse(fs.readFileSync(path.join(getRepoRoot(), 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     for (const change of [

@@ -12,7 +12,8 @@ import {
     MAX_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL,
     OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION,
     buildDefaultWorkflowConfig,
-    isGardaSelfGuardDenyAgentEntryForBundle
+    isGardaSelfGuardDenyAgentEntryForBundle,
+    mergeWorkflowConfigWithTemplate
 } from '../../../../src/core/workflow-config';
 import { OPERATOR_CONFIRMATION_MAX_AGE_MS } from '../../../../src/core/operator-confirmation';
 import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../../../src/core/constants';
@@ -173,7 +174,30 @@ test('workflow set persists compact settings through the audited transaction', (
     } finally { fs.rmSync(bundleRoot, { recursive: true, force: true }); }
 });
 
-test('workflow show prints repo-local full-suite settings', () => {
+test('workflow set accepts every boolean spelling for compact switches and refuses values outside the UI range', () => {
+    const bundleRoot = createBundleRoot();
+    try {
+        captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--compact-git', 'off', '--compact-rg', 'no',
+            ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        const config = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live/config/workflow-config.json'), 'utf8'));
+        assert.equal(config.compact.git, false);
+        assert.equal(config.compact.rg, false);
+        for (const [flag, value, message] of [
+            ['--full-suite-green-summary-max-lines', '201', /--full-suite-green-summary-max-lines must be <= 200/u],
+            ['--task-test-timeout-ms', '86400001', /--full-suite-timeout-ms must be <= 86400000/u],
+            ['--scope-budget-block-files', '1', /--scope-budget-block-files must be >= 2/u],
+            ['--auto-backup-keep-latest', '1001', /--auto-backup-keep-latest must be <= 1000/u],
+            ['--compact-git', 'maybe', /--compact-git must be one of/u]
+        ] as const) {
+            assert.throws(() => handleWorkflow(['set', '--bundle-root', bundleRoot, flag, value, ...buildOperatorConfirmationArgs()],
+                PACKAGE_JSON), message, flag);
+        }
+    } finally { fs.rmSync(bundleRoot, { recursive: true, force: true }); }
+});
+
+test('workflow show prints repo-local task-test settings', () => {
     const bundleRoot = createBundleRoot();
 
     try {
@@ -182,6 +206,7 @@ test('workflow show prints repo-local full-suite settings', () => {
         assert.ok(output.includes('GARDA_WORKFLOW'));
         assert.ok(output.includes('Action: show'));
         assert.ok(output.includes('Scope: repo-local'));
+        assert.ok(output.split('\n').includes('Task-test validation'));
         assert.ok(output.includes('Compile gate command: unconfigured (fail-closed)'));
         assert.ok(output.includes(`CompileGateCommand: ${UNCONFIGURED_COMPILE_GATE_COMMAND}`));
         assert.ok(output.includes('CompileGateCommandSource: unconfigured-fail-closed'));
@@ -192,7 +217,7 @@ test('workflow show prints repo-local full-suite settings', () => {
         for (const hint of mutationHints) {
             assert.ok(hint.includes('--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"'), hint);
         }
-        assert.ok(output.includes('Mandatory full-suite: false'));
+        assert.ok(output.includes('Mandatory task test validation: false'));
         assert.ok(output.includes('Review execution policy: code_first_optional'));
         assert.ok(output.includes('FullSuiteCommand: npm test'));
         assert.ok(output.includes('FullSuitePerformance: mode=standard; optimized=false; boundary=mandatory_full_suite_not_smoke_or_fast'));
@@ -341,7 +366,7 @@ test('workflow set updates compile-gate command and validates full-suite separat
                 '--full-suite-command', 'npm run typecheck',
                 ...buildOperatorConfirmationArgs()
             ], PACKAGE_JSON),
-            /matches the configured full-suite validation command/i
+            /matches the configured task-test validation command/i
         );
         const neutral = captureConsole(() => handleWorkflow([
             'set', '--bundle-root', bundleRoot, '--compile-gate-command', 'gradle build',
@@ -1091,7 +1116,8 @@ test('workflow set maps short on off aliases to existing boolean settings', () =
 
 test('workflow set rejects conflicting short alias and long boolean flag values', () => {
     const pairs = [
-        ['--full-suite', '--full-suite-enabled'],
+        ['--full-suite', '--full-suite-enabled', '--task-tests conflicts with --task-test-enabled'],
+        ['--task-tests', '--task-test-enabled'],
         ['--scope-budget', '--scope-budget-enabled'],
         ['--review-cycle', '--review-cycle-enabled'],
         ['--review-cycle-auto-split', '--review-cycle-auto-split-enabled'],
@@ -1100,7 +1126,7 @@ test('workflow set rejects conflicting short alias and long boolean flag values'
         ['--auto-backup', '--auto-backup-enabled']
     ] as const;
 
-    for (const [aliasFlag, canonicalFlag] of pairs) {
+    for (const [aliasFlag, canonicalFlag, conflictMessage] of pairs) {
         const bundleRoot = createBundleRoot();
         try {
             assert.throws(
@@ -1111,7 +1137,7 @@ test('workflow set rejects conflicting short alias and long boolean flag values'
                     canonicalFlag, 'false',
                     ...buildOperatorConfirmationArgs()
                 ], PACKAGE_JSON),
-                new RegExp(`${aliasFlag} conflicts with ${canonicalFlag}`)
+                { message: `${conflictMessage ?? `${aliasFlag} conflicts with ${canonicalFlag}`}; pass only one value or make both values match.` }
             );
         } finally {
             fs.rmSync(bundleRoot, { recursive: true, force: true });
@@ -1120,8 +1146,13 @@ test('workflow set rejects conflicting short alias and long boolean flag values'
 });
 
 test('workflow set rejects invalid boolean tokens for short aliases and canonical flags', () => {
+    const renamedFlags: Readonly<Record<string, string>> = {
+        '--full-suite': '--task-tests',
+        '--full-suite-enabled': '--task-test-enabled'
+    };
     const pairs = [
         ['--full-suite', '--full-suite-enabled'],
+        ['--task-tests', '--task-test-enabled'],
         ['--scope-budget', '--scope-budget-enabled'],
         ['--review-cycle', '--review-cycle-enabled'],
         ['--review-cycle-auto-split', '--review-cycle-auto-split-enabled'],
@@ -1141,7 +1172,7 @@ test('workflow set rejects invalid boolean tokens for short aliases and canonica
                         flag, 'maybe',
                         ...buildOperatorConfirmationArgs()
                     ], PACKAGE_JSON),
-                    new RegExp(`${flag} must be one of: true, false, yes, no, 1, 0, on, off`)
+                    new RegExp(`${renamedFlags[flag] ?? flag} must be one of: true, false, yes, no, 1, 0, on, off`)
                 );
             } finally {
                 fs.rmSync(bundleRoot, { recursive: true, force: true });
@@ -1160,7 +1191,7 @@ test('workflow set rejects invalid full-suite placement values', () => {
                 '--full-suite-placement', 'after lunch',
                 ...buildOperatorConfirmationArgs()
             ], PACKAGE_JSON),
-            /--full-suite-placement must be one of: after_compile_before_reviews, before_test_review, before_completion/
+            /--task-test-placement must be one of: after_compile_before_reviews, before_test_review, before_completion/
         );
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
@@ -1402,21 +1433,32 @@ test('workflow help describes project-memory update as the default policy', () =
     assert.ok(helpText.includes('compile_gate.command is the executable compile-gate source'));
     assert.ok(helpText.includes('unconfigured workspaces fail closed instead of falling back to 40-commands.md'));
     assert.ok(helpText.includes('workflow set --review-cycle-enabled true --review-cycle-max-total-non-test-reviews 30'));
-    assert.ok(helpText.includes('workflow set --full-suite on --operator-confirmed yes --operator-confirmed-at-utc'));
-    assert.ok(helpText.includes('workflow set --full-suite-timeout-blocker true --full-suite-timeout-retry-count 1'));
-    assert.ok(helpText.includes('workflow set --full-suite-placement before_test_review'));
-    assert.ok(helpText.includes('--full-suite-timeout-blocker true|false'));
-    assert.ok(helpText.includes('--scope-budget on|off|--scope-budget-enabled true|false'));
-    assert.ok(helpText.includes('--review-cycle on|off|--review-cycle-enabled true|false'));
-    assert.ok(helpText.includes('--review-cycle-auto-split on|off|--review-cycle-auto-split-enabled true|false'));
+    assert.ok(helpText.includes('workflow set --task-tests on --operator-confirmed yes --operator-confirmed-at-utc'));
+    assert.ok(helpText.includes('workflow set --task-test-timeout-blocker true --task-test-timeout-retry-count 1'));
+    assert.ok(helpText.includes('workflow set --task-test-placement before_test_review'));
+    const optionLines = new Set(helpText.split(/\r?\n/u).map(line => line.trim()));
+    assert.ok(optionLines.has('--task-test-timeout-blocker true|false'));
+    assert.ok(optionLines.has('--task-tests on|off') && optionLines.has('--task-test-enabled true|false'));
+    assert.ok(optionLines.has('--task-test-placement after_compile_before_reviews|before_test_review|before_completion'));
+    assert.ok(optionLines.has('--task-test-out-of-scope-failure-policy AUDIT_AND_BLOCK|AUDIT_AND_WARN'));
+    assert.ok(optionLines.has('--review-execution-policy parallel_all|test_after_code|code_first_optional|strict_sequential'));
+    assert.ok(optionLines.has('--no-delegate true|false') && optionLines.has('--review-delegation-no-delegate true|false'));
+    assert.ok(optionLines.has('--scope-budget on|off') && optionLines.has('--scope-budget-enabled true|false'));
+    assert.ok(optionLines.has('--scope-budget-action BLOCK_FOR_SPLIT|WARN_ONLY'));
+    assert.ok(optionLines.has('--review-cycle on|off') && optionLines.has('--review-cycle-enabled true|false'));
+    assert.ok(optionLines.has('--review-cycle-action BLOCK_FOR_OPERATOR_DECISION|WARN_ONLY'));
+    assert.ok(optionLines.has('--review-cycle-auto-split on|off') && optionLines.has('--review-cycle-auto-split-enabled true|false'));
     assert.ok(helpText.includes('workflow set --no-delegate true|false'));
-    assert.ok(helpText.includes('--project-memory on|off|--project-memory-enabled true|false'));
+    assert.ok(optionLines.has('--project-memory on|off') && optionLines.has('--project-memory-enabled true|false'));
+    assert.ok(optionLines.has('--project-memory-mode off|check|update|strict'));
     assert.ok(helpText.includes('workflow set --project-memory on --project-memory-mode update'));
     assert.ok(helpText.includes('workflow set --task-reset on --operator-confirmed yes --operator-confirmed-at-utc'));
-    assert.ok(helpText.includes('--task-reset on|off|--task-reset-enabled true|false'));
-    assert.ok(helpText.includes('--auto-backup on|off|--auto-backup-enabled true|false'));
-    assert.ok(helpText.includes('--optional-checks on|off|--optional-checks-enabled true|false'));
-    assert.ok(helpText.includes('--optional-checks-review-failure-cadence-interval N'));
+    assert.ok(optionLines.has('--task-reset on|off') && optionLines.has('--task-reset-enabled true|false'));
+    assert.ok(optionLines.has('--auto-backup on|off') && optionLines.has('--auto-backup-enabled true|false'));
+    assert.ok(optionLines.has('--optional-checks on|off') && optionLines.has('--optional-checks-enabled true|false'));
+    assert.ok(optionLines.has('--optional-checks-review-failure-cadence-interval <value>'));
+    assert.ok(optionLines.has('--garda-self-guard on|off'));
+    assert.ok(optionLines.has('--optional-skill-selection-mode off|optional|mandatory'));
     assert.ok(helpText.includes('Short aliases map exactly to existing boolean settings'));
     assert.ok(helpText.includes('workflow set --optional-checks on --operator-confirmed yes --operator-confirmed-at-utc'));
     assert.ok(helpText.includes('workflow set --optional-checks-review-failure-cadence-interval 3'));
@@ -1425,7 +1467,7 @@ test('workflow help describes project-memory update as the default policy', () =
     assert.ok(helpText.includes('workflow set changes require --operator-confirmed yes and --operator-confirmed-at-utc'));
     assert.ok(helpText.includes('Task reset mutations are disabled by default'));
     assert.ok(helpText.includes('Optional quality checks are advisory, default-enabled'));
-    assert.ok(helpText.includes('Full-suite timeout blocker controls whether repeated timeout evidence blocks task progress'));
+    assert.ok(helpText.includes('Task test timeout blocker controls whether repeated timeout evidence blocks task progress'));
     assert.ok(!helpText.includes('Project memory maintenance is disabled by default'));
 });
 
@@ -1451,7 +1493,7 @@ test('workflow validate and explain include workflow guard diagnostics', () => {
         assert.ok(explainOutput.includes('before compile/review loops'));
         assert.ok(explainOutput.includes('Review cycle guard: stops runaway non-test review cycles'));
         assert.ok(explainOutput.includes('40-commands.md is human guidance only'));
-        assert.ok(explainOutput.includes('15 failed non-test reviews and 30 total non-test reviews'));
+        assert.ok(explainOutput.includes('10 failed non-test reviews (× 1.5, rounded up, in parallel review modes: all except strict_sequential) and 30 total non-test reviews'));
         assert.ok(explainOutput.includes('BLOCK_FOR_OPERATOR_DECISION'));
         assert.ok(explainOutput.includes('auto_split_enabled is true'));
         assert.ok(explainOutput.includes('WARN_ONLY'));
@@ -1470,7 +1512,7 @@ test('workflow defaults to show when the subcommand is omitted', () => {
         const { result, output } = captureConsole(() => handleWorkflow(['--bundle-root', bundleRoot], PACKAGE_JSON));
         assert.ok(result && result.action === 'show');
         assert.ok(output.includes('Action: show'));
-        assert.ok(output.includes('Mandatory full-suite: true'));
+        assert.ok(output.includes('Mandatory task test validation: true'));
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
@@ -1509,10 +1551,10 @@ test('workflow show --json returns valid JSON with compact full-suite line', () 
         assert.equal(parsed.optional_skill_selection_policy.mode, 'optional');
         assert.equal(parsed.optional_skill_selection_policy.effective_mode, 'optional');
         assert.equal(parsed.optional_skill_selection_policy.status, 'missing');
-        assert.equal(parsed.visible_summary_line, 'Mandatory full-suite: true placement=before_test_review mode=standard');
+        assert.equal(parsed.visible_summary_line, 'Mandatory task test validation: true placement=before_test_review mode=standard');
         assert.equal(parsed.review_execution_policy_summary_line, 'Review execution policy: code_first_optional');
         assert.equal(parsed.review_cycle_guard_summary_line, 'Review cycle guard: BLOCK_FOR_OPERATOR_DECISION max_failed_non_test_reviews=10 max_total_non_test_reviews=30 excluded=test auto_split_enabled=true');
-        assert.equal(parsed.project_memory_maintenance_summary_line, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=true');
+        assert.equal(parsed.project_memory_maintenance_summary_line, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=false');
         assert.equal(parsed.task_reset_summary_line, 'Task reset: disabled');
         assert.equal(parsed.optional_quality_checks_summary_line, `Optional quality checks: enabled baseline=${OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION} rules=${DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.length} enabled_rules=${DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.length} cadence_interval=${DEFAULT_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL}`);
         assert.equal(parsed.optional_skill_selection_policy_summary_line, 'Specialist-skill selection: optional status=missing');
@@ -1542,7 +1584,7 @@ test('workflow set --json returns valid JSON for machine-readable automation', (
         assert.equal(parsed.full_suite_validation.placement, 'before_test_review');
         assert.equal(parsed.review_execution_policy.mode, 'strict_sequential');
         assert.equal(parsed.task_reset.enabled, false);
-        assert.equal(parsed.visible_summary_line, 'Mandatory full-suite: true placement=before_test_review mode=standard');
+        assert.equal(parsed.visible_summary_line, 'Mandatory task test validation: true placement=before_test_review mode=standard');
         assert.equal(parsed.review_execution_policy_summary_line, 'Review execution policy: strict_sequential');
         assert.ok(parsed.changed_fields.includes('full_suite_validation.enabled'));
         assert.ok(parsed.changed_fields.includes('review_execution_policy.mode'));
@@ -1584,7 +1626,7 @@ test('workflow set updates repo-local full-suite config deterministically', () =
         assert.ok(result && result.action === 'set');
         assert.equal(result.status, 'CHANGED');
         assert.ok(output.includes('Status: CHANGED'));
-        assert.ok(output.includes('Mandatory full-suite: true'));
+        assert.ok(output.includes('Mandatory task test validation: true'));
         assert.ok(output.includes('Review execution policy: parallel_all'));
 
         const parsedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
@@ -1669,7 +1711,7 @@ test('workflow show keeps legacy compatibility mode when review_execution_policy
     }
 });
 
-test('workflow show uses strict_sequential as the implicit mode for a fresh bundle path without workflow-config', () => {
+test('workflow show uses code_first_optional as the implicit mode for a fresh bundle path without workflow-config', () => {
     const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-workflow-fresh-show-'));
     const bundleRoot = path.join(workspaceRoot, 'custom-bundle');
     fs.mkdirSync(bundleRoot, { recursive: true });
@@ -1678,7 +1720,7 @@ test('workflow show uses strict_sequential as the implicit mode for a fresh bund
         const { result } = captureConsole(() => handleWorkflow(['show', '--bundle-root', bundleRoot, '--json'], PACKAGE_JSON));
         assert.ok(result && result.action === 'show');
         assert.equal(result.config_exists, false);
-        assert.equal(result.review_execution_policy.mode, 'strict_sequential');
+        assert.equal(result.review_execution_policy.mode, 'code_first_optional');
         assert.equal(result.review_execution_policy.configured, false);
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
@@ -1783,7 +1825,7 @@ test('workflow set with explicit --bundle-root materializes the current review_e
         ], PACKAGE_JSON));
 
         assert.ok(result && result.action === 'set');
-        assert.equal(result.review_execution_policy.mode, 'strict_sequential');
+        assert.equal(result.review_execution_policy.mode, 'code_first_optional');
         assert.equal(result.review_execution_policy.configured, true);
         const explicitConfigPath = path.join(explicitBundleRoot, 'live', 'config', 'workflow-config.json');
         assert.equal(fs.existsSync(explicitConfigPath), true);
@@ -1791,7 +1833,7 @@ test('workflow set with explicit --bundle-root materializes the current review_e
         assert.equal(parsed.full_suite_validation.enabled, true);
         assert.notEqual(parsed.full_suite_validation.command, 'npm run wrong-default');
         assert.deepEqual(parsed.review_execution_policy, {
-            mode: 'strict_sequential'
+            mode: 'code_first_optional'
         });
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
@@ -1893,6 +1935,171 @@ test('workflow show rejects likely typo top-level workflow-config keys', () => {
             () => handleWorkflow(['show', '--bundle-root', bundleRoot], PACKAGE_JSON),
             /did you mean 'review_execution_policy'/
         );
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
+function createSourceCheckoutRoot(): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-workflow-source-'));
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'index.ts'), 'export {};\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'bin', 'garda.js'), '\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'package.json'), '{}\n', 'utf8');
+    return root;
+}
+
+/** An earlier baseline that still holds the moved Garda rule `classifier_intent_edge_cases`; no version means unversioned. */
+function staleQualityChecksWithMovedRule(movedRuleEnabled = true, baselineVersion: string | null = '2026-06-25.t839'): Record<string, unknown> {
+    return {
+        optional_quality_checks: {
+            enabled: true,
+            ...(baselineVersion === null ? {} : { baseline_version: baselineVersion }),
+            rules: [
+                { id: 'classifier_intent_edge_cases', title: 'Classifier intent edge cases', prompt: 'Old baseline prompt.',
+                    enabled: movedRuleEnabled },
+                ...DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => ({ ...rule }))
+            ]
+        }
+    };
+}
+
+/** What update writes for the same file: the template merge over the file as parsed. */
+function updateMergedQualityChecks(configPath: string, sourceCheckout: boolean): Record<string, unknown> {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    return mergeWorkflowConfigWithTemplate(buildDefaultWorkflowConfig(), parsed, {
+        preserveLegacyReviewExecutionPolicyOmission: true, preserveMovedProjectQualityRulesAsCustom: sourceCheckout
+    }).optional_quality_checks as Record<string, unknown>;
+}
+
+test('workflow set migrates a stale optional quality baseline exactly as update does (source checkout, disabled moved rule)', () => {
+    const sourceRoot = createSourceCheckoutRoot();
+    const bundleRoot = createBundleRoot({}, staleQualityChecksWithMovedRule(false));
+    const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+    try {
+        const expected = updateMergedQualityChecks(configPath, true);
+        const { result } = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--target-root', sourceRoot,
+            '--task-reset-enabled', 'true', ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        assert.ok(result && result.action === 'set');
+        const written = JSON.parse(fs.readFileSync(configPath, 'utf8')).optional_quality_checks;
+        assert.equal(written.baseline_version, OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION);
+        assert.deepEqual(written.rules, expected.rules, 'set and update write the same rules from the same file');
+        // The moved Garda rule survives as its custom rule and keeps the operator's disabled state, as update keeps it.
+        const custom = written.rules.find((rule: { id: string }) => rule.id === 'custom_garda_classifier_intent_edge_cases');
+        assert.equal(custom?.enabled, false, JSON.stringify(written.rules.map((rule: { id: string }) => rule.id)));
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+        fs.rmSync(sourceRoot, { recursive: true, force: true });
+    }
+});
+
+test('workflow set treats an unversioned legacy block as stale: hardening needs confirmation and writes the update merge', () => {
+    const bundleRoot = createBundleRoot({}, staleQualityChecksWithMovedRule(true, null));
+    const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+    try {
+        const before = fs.readFileSync(configPath, 'utf8');
+        const expected = updateMergedQualityChecks(configPath, false);
+        // The write would also migrate the quality rules, which only the operator confirms.
+        assert.throws(() => handleWorkflow(['set', '--bundle-root', bundleRoot, '--garda-self-guard', 'on'], PACKAGE_JSON),
+            /workflow set requires explicit operator confirmation/u);
+        assert.equal(fs.readFileSync(configPath, 'utf8'), before, 'nothing is written without the confirmation');
+        const { result } = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--garda-self-guard', 'on', ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        assert.ok(result && result.action === 'set');
+        assert.equal(result.orchestrator_work_policy.mode, 'deny_agent_entry');
+        const written = JSON.parse(fs.readFileSync(configPath, 'utf8')).optional_quality_checks;
+        assert.equal(written.baseline_version, OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION);
+        assert.deepEqual(written.rules, expected.rules);
+        assert.ok(!written.rules.some((rule: { id: string }) => rule.id === 'classifier_intent_edge_cases'), 'the deprecated rule is removed');
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
+test('workflow set audits every field its baseline migration writes and labels it automatic, not requested', () => {
+    const bundleRoot = createBundleRoot({}, staleQualityChecksWithMovedRule());
+    const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+    try {
+        const { result, output } = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--task-reset-enabled', 'true', ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        assert.ok(result && result.action === 'set');
+        // Consumer checkout: the deprecated rule is deleted by the migration, so the rules change is recorded too.
+        const written = JSON.parse(fs.readFileSync(configPath, 'utf8')).optional_quality_checks;
+        assert.ok(!written.rules.some((rule: { id: string }) => rule.id === 'classifier_intent_edge_cases'));
+        assert.deepEqual(result.requested_fields, ['task_reset.enabled']);
+        for (const field of ['optional_quality_checks.baseline_version', 'optional_quality_checks.rules']) {
+            assert.ok(result.changed_fields.includes(field), `${field} in ${JSON.stringify(result.changed_fields)}`);
+            assert.ok(result.automatic_fields.includes(field), `${field} in ${JSON.stringify(result.automatic_fields)}`);
+        }
+        assert.ok(!result.automatic_fields.includes('task_reset.enabled'));
+        const audit = fs.readFileSync(String(result.audit_path), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).pop();
+        assert.ok(audit.changed_fields.includes('optional_quality_checks.rules'), JSON.stringify(audit.changed_fields));
+        assert.ok(audit.changed_fields.includes('task_reset.enabled'));
+        const lines = stripAnsi(output).split('\n');
+        assert.ok(lines.includes('RequestedFields: task_reset.enabled'), output);
+        assert.ok(lines.some((line) => line.startsWith('AutomaticFields: ') && line.includes('optional_quality_checks.rules')), output);
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
+/** Current-version block holding only the shipped rules: a source checkout still lacks the moved Garda custom rules. */
+function currentQualityChecksWithoutMovedCustomRules(): Record<string, unknown> {
+    return { optional_quality_checks: { enabled: true, baseline_version: OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION,
+        rules: DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => ({ ...rule })) } };
+}
+
+test('workflow set writes the update merge of the quality block in every layout and baseline state', () => {
+    const states: Array<[string, () => Record<string, unknown>]> = [
+        ['stale', () => staleQualityChecksWithMovedRule(false)],
+        ['unversioned', () => staleQualityChecksWithMovedRule(true, null)],
+        ['current without moved custom rules', currentQualityChecksWithoutMovedCustomRules],
+        ['missing', () => ({})]
+    ];
+    for (const sourceCheckout of [true, false]) for (const [label, build] of states) {
+        const sourceRoot = sourceCheckout ? createSourceCheckoutRoot() : null;
+        const bundleRoot = createBundleRoot({}, build());
+        const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+        try {
+            const expected = updateMergedQualityChecks(configPath, sourceCheckout);
+            const { result } = captureConsole(() => handleWorkflow([
+                'set', '--bundle-root', bundleRoot, ...(sourceRoot ? ['--target-root', sourceRoot] : []),
+                '--task-reset-enabled', 'true', ...buildOperatorConfirmationArgs()
+            ], PACKAGE_JSON));
+            assert.ok(result && result.action === 'set');
+            const written = JSON.parse(fs.readFileSync(configPath, 'utf8')).optional_quality_checks;
+            assert.deepEqual(written, expected, `${label}, ${sourceCheckout ? 'source' : 'consumer'} checkout`);
+        } finally {
+            fs.rmSync(bundleRoot, { recursive: true, force: true });
+            if (sourceRoot) fs.rmSync(sourceRoot, { recursive: true, force: true });
+        }
+    }
+});
+
+test('workflow set records a migration rule deletion beside a requested no-op rule edit and persists the automatic fields', () => {
+    const bundleRoot = createBundleRoot({}, staleQualityChecksWithMovedRule());
+    const configPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+    try {
+        const { result } = captureConsole(() => handleWorkflow([
+            'set', '--bundle-root', bundleRoot, '--optional-check-rule-id', DEFAULT_OPTIONAL_QUALITY_CHECK_RULES[0].id,
+            '--optional-check-rule-enabled', 'true', ...buildOperatorConfirmationArgs()
+        ], PACKAGE_JSON));
+        assert.ok(result && result.action === 'set');
+        const written = JSON.parse(fs.readFileSync(configPath, 'utf8')).optional_quality_checks;
+        assert.ok(!written.rules.some((rule: { id: string }) => rule.id === 'classifier_intent_edge_cases'));
+        // The requested edit is a no-op on its own rule, but the written rules differ from the file: the key changed.
+        assert.deepEqual(result.requested_fields, ['optional_quality_checks.rules']);
+        assert.ok(result.changed_fields.includes('optional_quality_checks.rules'), JSON.stringify(result.changed_fields));
+        assert.ok(!result.automatic_fields.includes('optional_quality_checks.rules'), 'a requested key stays requested');
+        assert.ok(result.automatic_fields.includes('optional_quality_checks.baseline_version'));
+        const audit = fs.readFileSync(String(result.audit_path), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).pop();
+        assert.ok(audit.changed_fields.includes('optional_quality_checks.rules'), JSON.stringify(audit.changed_fields));
+        assert.deepEqual(audit.automatic_fields, result.automatic_fields);
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }

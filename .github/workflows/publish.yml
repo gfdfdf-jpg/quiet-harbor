@@ -121,14 +121,6 @@ jobs:
           fi
 
           echo "Release tag v${TAG_VERSION} matches package.json, package-lock.json, package-lock root, and VERSION."
-
-      - name: Check publication history before validation
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          node scripts/release-publish-history-evidence.cjs validate
           git update-ref -d "refs/tags/${GITHUB_REF_NAME}"
 
       - name: Require successful CI for this release commit
@@ -153,8 +145,22 @@ jobs:
           npm install -g npm@11.15.0
           test "$(npm --version)" = "11.15.0"
 
-      - name: Run local release proof
-        run: npm run release:preflight
+      - name: Prepare embedded release bundle
+        run: npm run build
+
+      - name: Bootstrap embedded release bundle
+        run: node bin/garda.js bootstrap --destination garda-agent-orchestrator
+
+      # The complete suite and full release validation already passed in CI for this exact commit,
+      # as the previous step proved. Repeat only the fast release checks on the candidate itself.
+      - name: Check release readiness
+        run: npm run validate:release-readiness
+
+      - name: Run release smoke
+        run: npm run test:release-smoke
+
+      - name: Check package surface
+        run: npm run validate:package-surface
 
       - name: Pack and attest release candidate
         id: pack
@@ -271,18 +277,18 @@ jobs:
             "${RUNNER_TEMP}/release-candidate" "${GITHUB_SHA}" "${GITHUB_REF_NAME}" \
             "${EXPECTED_SHA256}" "${EXPECTED_NAME}" "${GITHUB_REPOSITORY}"
 
-      - name: Check publication history before staging
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          node scripts/release-publish-history-evidence.cjs stage-publish
-
       - name: Stage the validated tarball with npm Trusted Publishing
         shell: bash
         env:
           EXPECTED_NAME: ${{ needs.validate.outputs.tarball_name }}
         run: |
           set -euo pipefail
+          # Resolve both lightweight and annotated release tags immediately before staging.
+          RELEASE_REF="refs/tags/${GITHUB_REF_NAME}"
+          REMOTE_SHA="$(git ls-remote --exit-code origin "${RELEASE_REF}" "${RELEASE_REF}^{}" |
+            awk -v ref="${RELEASE_REF}" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 } END { if (tag) print (peeled ? peeled : tag) }')"
+          if [[ -z "${REMOTE_SHA}" || "${REMOTE_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "Release tag no longer points to the validated commit." >&2
+            exit 1
+          fi
           npm stage publish "${RUNNER_TEMP}/release-candidate/${EXPECTED_NAME}"

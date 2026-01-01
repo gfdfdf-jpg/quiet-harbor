@@ -48,22 +48,24 @@ test('aggregate coverage preserves unexecuted verification requirements from the
     const verification = 'Verify both child changes together on the final source.';
     const approach = 'Inspect integration evidence and record any missing check as a finding.';
     const command = 'node parent-check.cjs';
+    const required = 'node required-check.cjs';
     const fixture = await parentFixture({ enabled: true, plan: {
         acceptance_criteria: ['Both original child requirements are satisfied.'],
         verification_expectations: [verification], validation_strategy: { approach, commands: [command] },
+        required_validation_commands: [required],
         out_of_scope: ['Do not add a new runtime.']
     } });
     const contract = registerParentCompletionContract(fixture.root, PARENT_ID);
     assert.deepEqual(contract.original_commands, [], 'no command ran before the split');
     const input = prepareParentAuditReview(fixture.root, PARENT_ID);
     const descriptions = input.obligations.map(row => row.description);
-    for (const requirement of [verification, approach, command]) {
+    for (const requirement of [verification, approach, command, required]) {
         assert.ok(contract.requirements.some(value => value.includes(requirement)), `frozen requirement: ${requirement}`);
         assert.ok(descriptions.some(value => value.includes(requirement)), `aggregate coverage: ${requirement}`);
     }
     assert.ok(descriptions.every(value => !value.includes('node unrelated-previous-task.js')));
     recordParentReviewerStarted(fixture.root, PARENT_ID, 'agent:explicit-plan-reviewer', parentRecordDigest(input), 'collaboration.spawn_agent');
-    for (const requirement of [verification, approach, command]) {
+    for (const requirement of [verification, approach, command, required]) {
         const omitted = input.obligations.find(row => row.description.includes(requirement))!;
         const output = outputFor(input);
         output.requirements = output.requirements.filter(row => row.id !== omitted.id);

@@ -21,20 +21,26 @@ import {
     resolveWorkspaceContext
 } from './workspace-helpers';
 
+export const installDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--repo-url': { key: 'repoUrl', type: 'string' },
+    '--branch': { key: 'branch', type: 'string' },
+    '--dry-run': { key: 'dryRun', type: 'boolean' }
+};
+
 export async function handleInstall(commandArgv: string[], packageJson: PackageJsonLike, packageRoot: string): Promise<void> {
-    const installDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--repo-url': { key: 'repoUrl', type: 'string' },
-        '--branch': { key: 'branch', type: 'string' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, installDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 
     if (handleStandardFlags(options, packageJson)) return;
 
     const targetRoot = resolveTargetRoot(options.targetRoot);
+    const dryRun = options.dryRun === true;
+    // A preview only reads the project; the lifecycle lock would create runtime folders in it.
+    const runLocked = (callback: () => Promise<void>) => dryRun
+        ? callback()
+        : withLifecycleOperationLockAsync(targetRoot, 'install', callback);
 
     const source = await acquireSourceRoot(
         typeof options.repoUrl === 'string' ? options.repoUrl : undefined,
@@ -42,7 +48,7 @@ export async function handleInstall(commandArgv: string[], packageJson: PackageJ
         packageRoot
     );
     try {
-        await withLifecycleOperationLockAsync(targetRoot, 'install', async () => {
+        await runLocked(async () => {
             const bundlePath = getBundlePath(targetRoot);
             const bundleHadMaterializedLiveBeforeInstall = hasMaterializedWorkflowConfigBaseline(bundlePath);
             const preservedCompileGateCommand = options.dryRun
@@ -70,7 +76,7 @@ export async function handleInstall(commandArgv: string[], packageJson: PackageJ
                 assistantBrevity: answers.assistantBrevity,
                 sourceOfTruth: answers.sourceOfTruth,
                 initAnswersPath: answers.resolvedPath,
-                dryRun: options.dryRun === true,
+                dryRun,
                 initRunner(initOptions) {
                     return runInit({
                         ...initOptions,
@@ -93,12 +99,13 @@ export async function handleInstall(commandArgv: string[], packageJson: PackageJ
     }
 }
 
+export const initDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--dry-run': { key: 'dryRun', type: 'boolean' }
+};
+
 export function handleInit(commandArgv: string[], packageJson: PackageJsonLike): void {
-    const initDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, initDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 
@@ -130,7 +137,7 @@ export function handleInit(commandArgv: string[], packageJson: PackageJsonLike):
         preservedCompileGateCommand,
         dryRun: options.dryRun === true
     }) as Record<string, unknown>;
-    console.log('Init: PASSED');
+    console.log(`Init: ${options.dryRun ? 'DRY_RUN' : 'PASSED'}`);
     formatKeyValueOutput(initResult, [
         'targetRoot', 'sourceOfTruth', 'assistantLanguage',
         'ruleFilesMaterialized', 'projectDiscoveryPath', 'usagePath'

@@ -4,6 +4,14 @@ import { inspectValidationProgramBoundary } from './project-validation-command';
 import { parseValidationRunnerCommandText, resolveValidationCommandDispatch, VALIDATION_POSIX_SHELL_EXECUTABLES } from './validation-command-dispatch';
 
 export type ValidationCommandPurpose = 'compile' | 'test' | 'validation';
+
+/** Exact argv elements, option values and comma-list items; never substring matching. */
+export function literalValidationValues(tokens: readonly string[]): string[] {
+    return tokens.flatMap(token => {
+        const value = token.includes('=') ? token.slice(token.indexOf('=') + 1) : token;
+        return [...new Set([token, value, ...value.split(',')])];
+    });
+}
 export interface ValidationCommandDescriptor {
     schema_version: 1;
     purpose: ValidationCommandPurpose;
@@ -50,6 +58,21 @@ function assertLiteralInvocation(tokens: string[], remaining: { count: number })
     if (['cmd', 'command.com'].includes(tool) || !program || program === '-') {
         throw new Error(`Unsupported executable command dispatch through '${tool}'. Use a source-file runner or trusted wrapper script.`);
     }
+}
+
+/** Built-ins that only change their own shell: run alone they prove nothing for the next part. */
+const SHELL_STATE_BUILTINS = new Set(['cd', 'chdir', 'pushd', 'popd', 'export', 'set', 'unset', 'source', '.', 'alias', 'umask', 'ulimit', 'eval', 'exec']);
+
+/** The separately runnable parts of `a && b`. A command without a conjunction, or one that cannot be split safely, stays whole. */
+export function splitValidationConjunction(command: string): string[] {
+    const invocations = inspectValidationCommand(command, 'validation', { allowConjunction: true }).descriptor?.invocations ?? [];
+    const parts = command.split('&&').map(part => part.trim());
+    // A quoted `&&` gives more parts than invocations.
+    return invocations.length > 1 && parts.length === invocations.length
+        // The journal keeps one result per command, so a repeated part could not be proven twice.
+        && new Set(parts).size === parts.length
+        && !invocations.some(({ executable }) => SHELL_STATE_BUILTINS.has(executable.toLowerCase()))
+        && parts.every(part => inspectValidationCommand(part, 'validation').supported) ? parts : [command];
 }
 
 // Existing command slots declare purpose. This projection grants no execution authority.

@@ -477,7 +477,6 @@ describe('gates/completion review trust', () => {
                 review_checks: {
                     code: {
                         required: true,
-                        skipped_by_override: false,
                         verdict: 'REVIEW PASSED',
                         pass_token: 'REVIEW PASSED',
                         receipt_valid: true,
@@ -577,7 +576,6 @@ describe('gates/completion review trust', () => {
                 review_checks: {
                     code: {
                         required: true,
-                        skipped_by_override: false,
                         verdict: 'REVIEW PASSED',
                         pass_token: 'REVIEW PASSED',
                         receipt_valid: true,
@@ -679,7 +677,6 @@ describe('gates/completion review trust', () => {
                 review_checks: {
                     code: {
                         required: true,
-                        skipped_by_override: false,
                         verdict: 'REVIEW PASSED',
                         pass_token: 'REVIEW PASSED',
                         receipt_valid: true,
@@ -779,7 +776,6 @@ describe('gates/completion review trust', () => {
                 review_checks: {
                     test: {
                         required: true,
-                        skipped_by_override: false,
                         verdict: 'REVIEW PASSED',
                         pass_token: 'REVIEW PASSED',
                         receipt_valid: true,
@@ -878,7 +874,6 @@ describe('gates/completion review trust', () => {
                 review_checks: {
                     test: {
                         required: true,
-                        skipped_by_override: false,
                         verdict: 'REVIEW PASSED',
                         pass_token: 'REVIEW PASSED',
                         receipt_valid: true,
@@ -979,7 +974,6 @@ describe('gates/completion review trust', () => {
                 review_checks: {
                     code: {
                         required: true,
-                        skipped_by_override: false,
                         verdict: 'REVIEW PASSED',
                         pass_token: 'REVIEW PASSED',
                         receipt_valid: true,

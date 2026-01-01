@@ -1,16 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import * as os from 'node:os';
 
 import {
     explainFailure,
     formatExplainResult,
     listExplainIds
 } from '../../../src/validators/explain';
-
-// ── explainFailure ────────────────────────────────────────────────────────────
 
 test('explainFailure returns found=true for known ID', () => {
     const result = explainFailure('BUNDLE_MISSING');
@@ -100,14 +95,12 @@ test('explainFailure renders executable project memory remediation command shape
     assert.equal(result.found, true);
     assert.equal(result.failureId, 'PROJECT_MEMORY_PENDING');
     assert.ok(output.includes('Initialize or refresh Garda project memory.'));
-    assert.ok(output.includes('--active-agent-files'));
+    assert.ok(!output.includes('--active-agent-files'));
     assert.ok(output.includes('--project-rules-updated'));
     assert.ok(output.includes('--skills-prompted'));
     assert.ok(output.includes('--ordinary-doc-paths'));
     assert.ok(!output.includes("'garda agent-init' to seed"));
 });
-
-// ── listExplainIds ────────────────────────────────────────────────────────────
 
 test('listExplainIds returns non-empty array of strings', () => {
     const ids = listExplainIds();
@@ -126,8 +119,6 @@ test('listExplainIds has no duplicates', () => {
     const unique = new Set(ids);
     assert.equal(unique.size, ids.length, 'Duplicate failure IDs found in database');
 });
-
-// ── formatExplainResult ───────────────────────────────────────────────────────
 
 test('formatExplainResult renders title and remediation steps for found entry', () => {
     const result = explainFailure('COMPILE_GATE_FAILED');
@@ -171,33 +162,4 @@ test('formatExplainResult for TASK_MODE_NOT_ENTERED mentions enter-task-mode', (
     const output = formatExplainResult(result);
     assert.ok(output.includes('enter-task-mode'));
     assert.equal(output.includes('--start-banner "<repo-owned-banner>"'), false);
-});
-
-// ── scanRuntimeForKnownFailures ───────────────────────────────────────────────
-
-test('scanRuntimeForKnownFailures returns empty array for non-existent bundle', () => {
-    const { scanRuntimeForKnownFailures } = require('../../../src/validators/explain');
-    const result: string[] = scanRuntimeForKnownFailures('/tmp/non-existent-bundle-xyz');
-    assert.ok(Array.isArray(result));
-    assert.equal(result.length, 0);
-});
-
-test('scanRuntimeForKnownFailures detects failed compile gate artifact', () => {
-    const { scanRuntimeForKnownFailures } = require('../../../src/validators/explain');
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'explain-test-'));
-    const reviewsDir = path.join(tmpDir, 'runtime', 'reviews');
-
-    try {
-        fs.mkdirSync(reviewsDir, { recursive: true });
-        fs.writeFileSync(
-            path.join(reviewsDir, 'T-099-compile-gate.json'),
-            JSON.stringify({ status: 'FAILED', outcome: 'FAIL', task_id: 'T-099' }),
-            'utf8'
-        );
-
-        const result: string[] = scanRuntimeForKnownFailures(tmpDir);
-        assert.ok(result.includes('COMPILE_GATE_FAILED'));
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
 });

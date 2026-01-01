@@ -189,26 +189,53 @@ test('buildTaskQueueStatusContract blocks agent-authored lifecycle status edits 
     assert.match(contract.reason, /instead of manually editing TASK\.md status cells/);
 });
 
-const T200_HEAD = '## Active Queue\n\n| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n|---|---|---|---|---|---|---|---|---|\n';
-const t200Row = (id: string, status: string) => `| ${id} | ${status} | P2 | a | t | o | 2026-01-01 | balanced | n |`;
+const QUEUE_HEAD = '## Active Queue\n\n| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n|---|---|---|---|---|---|---|---|---|\n';
+const queueRow = (id: string, status: string) => `| ${id} | ${status} | P2 | a | t | o | 2026-01-01 | balanced | n |`;
 
-test('trailing whitespace after the closing pipe keeps every queue row (T-200)', () => {
-    const content = T200_HEAD + t200Row('T-1', 'TODO') + '   \n' + t200Row('T-2', 'TODO') + '\t\n';
+test('trailing whitespace after the closing pipe keeps every queue row', () => {
+    const content = QUEUE_HEAD + queueRow('T-1', 'TODO') + '   \n' + queueRow('T-2', 'TODO') + '\t\n';
     const queue = parseCanonicalActiveTaskQueue(content);
     assert.deepEqual(queue.rows.map(row => row.taskId), ['T-1', 'T-2']);
-    assert.equal(queue.rows[0].rawLine, t200Row('T-1', 'TODO') + '   ');
+    assert.equal(queue.rows[0].rawLine, queueRow('T-1', 'TODO') + '   ');
     assert.deepEqual(queue.diagnostics, []);
     assert.equal(parseTaskMdTableRow('| a | b |  ').length, 2);
     assert.equal(parseTaskMdTableRow('| a | b | tail').length, 3);
 });
 
-test('duplicate IDs and malformed rows are reported with line numbers instead of silently disappearing (T-200)', () => {
-    const content = T200_HEAD + t200Row('T-1', 'TODO') + '\n| T-2 | TODO | P2 |\n' + t200Row('T-1', 'DONE') + '\n';
+test('duplicate IDs and malformed rows are reported with line numbers instead of silently disappearing', () => {
+    const content = QUEUE_HEAD + queueRow('T-1', 'TODO') + '\n| T-2 | TODO | P2 |\n' + queueRow('T-1', 'DONE') + '\n';
     const queue = parseCanonicalActiveTaskQueue(content);
     assert.deepEqual(queue.rows.map(row => `${row.taskId}:${row.status}`), ['T-1:TODO', 'T-1:DONE']);
     assert.deepEqual(queue.diagnostics?.map(item => `${item.kind}@${item.lineIndex + 1}`), ['malformed_row@6', 'duplicate_id@7']);
     assert.throws(() => assertCanonicalActiveTaskQueueIntegrity(queue), /line 6 has 3 cells[\s\S]*line 7 repeats task ID T-1 from line 5/u);
-    assert.doesNotThrow(() => assertCanonicalActiveTaskQueueIntegrity(parseCanonicalActiveTaskQueue(T200_HEAD + t200Row('T-3', 'TODO'))));
+    assert.doesNotThrow(() => assertCanonicalActiveTaskQueueIntegrity(parseCanonicalActiveTaskQueue(QUEUE_HEAD + queueRow('T-3', 'TODO'))));
+});
+
+test('a second table under Active Queue is named by line instead of hiding its rows', () => {
+    const second = QUEUE_HEAD + queueRow('T-1', 'DONE') + '\n\n' + QUEUE_HEAD.split('\n').slice(2).join('\n') + queueRow('T-2', '🟨 IN_PROGRESS') + '\n';
+    const queue = parseCanonicalActiveTaskQueue(second);
+    assert.deepEqual(queue.rows.map(row => row.taskId), ['T-1']);
+    assert.deepEqual(queue.diagnostics?.map(item => `${item.kind}@${item.lineIndex + 1}`), ['second_table@7']);
+    assert.throws(() => assertCanonicalActiveTaskQueueIntegrity(queue),
+        /TASK\.md line 7 starts a second table under ## Active Queue[\s\S]*Move them into the first Active Queue table/u);
+    // Tables after the next section heading (Task Candidates, summaries) stay outside the queue.
+    const later = QUEUE_HEAD + queueRow('T-1', 'DONE') + '\n\n## Task Candidates\n\n| Candidate | Source |\n|---|---|\n| c | T-1 |\n';
+    assert.deepEqual(parseCanonicalActiveTaskQueue(later).diagnostics, []);
+    // Below a ### subheading only queue rows with a closed status (and non-queue tables) stay outside the queue.
+    const archive = QUEUE_HEAD + queueRow('T-1', 'TODO') + '\n\n### Archive\n\n' + QUEUE_HEAD.split('\n').slice(2).join('\n')
+        + queueRow('T-0', '🟩 DONE') + '\n\n### Notes\n\n| Name | Value |\n|---|---|\n| a | b |\n';
+    assert.deepEqual(parseCanonicalActiveTaskQueue(archive).diagnostics, []);
+    const hidden = archive + '\n### Later\n\n' + queueRow('T-2', '🟨 IN_PROGRESS') + '\n';
+    assert.deepEqual(parseCanonicalActiveTaskQueue(hidden).diagnostics?.map(item => `${item.kind}@${item.lineIndex + 1}`),
+        [`second_table@${hidden.split('\n').length - 1}`]);
+    const todo = archive + '\n### Later\n\n' + queueRow('T-3', 'TODO') + '\n';
+    assert.equal(parseCanonicalActiveTaskQueue(todo).diagnostics?.[0]?.kind, 'second_table');
+    // An unreadable status is not known to be closed, and a SPLIT_REQUIRED hold may keep saved work in progress.
+    for (const status of ['⬜ DRAFT', 'in progress', 'x', '🟫 SPLIT_REQUIRED']) {
+        const unreadable = QUEUE_HEAD + queueRow('T-1', 'TODO') + '\n\n### Archive\n\n' + queueRow('T-4', status) + '\n';
+        assert.deepEqual(parseCanonicalActiveTaskQueue(unreadable).diagnostics?.map(item => `${item.kind}@${item.lineIndex + 1}`),
+            ['second_table@9'], status);
+    }
 });
 
 

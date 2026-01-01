@@ -18,7 +18,6 @@ import {
     getSkillsIndexConfigPath,
     hasDistinctSignalCoverage,
     listSkillPacks,
-    readSkillsHeadlines,
     readSkillsHeadlinesIfPresent,
     removeSkillPack,
     suggestSkills,
@@ -36,17 +35,14 @@ import {
     emitSkillTelemetryEvent,
     emitSkillTelemetryEventAsync,
     emitSkillSuggestedEvent,
-    emitSkillSelectedEvent,
     emitSkillSelectedEventAsync,
-    emitSkillReferenceLoadedEvent,
     emitSkillReferenceLoadedEventAsync
 } from '../../../src/runtime/skills';
 import { getBuiltinSkillPackDefinition } from '../../../src/runtime/skill-manifest';
 import {
     buildSkillsHeadlines,
     computeCurrentSkillsHeadlinesSourceState,
-    computeSkillsHeadlinesSourceStateHintSha256,
-    computeSkillsHeadlinesSourceStateSha256
+    ensureSkillsHeadlinesCurrent
 } from '../../../src/runtime/skill-headlines';
 
 import {
@@ -134,7 +130,7 @@ test('built-in skill pack lifecycle installs, validates, lists, and removes pack
         assert.ok(fs.existsSync(getSkillsIndexConfigPath(bundleRoot)));
         assert.ok(fs.existsSync(getSkillsHeadlinesConfigPath(bundleRoot)));
 
-        const headlines = readSkillsHeadlines(bundleRoot);
+        const headlines = ensureSkillsHeadlinesCurrent(bundleRoot);
         assert.ok(headlines.payload.skills.some((skill) => skill.id === 'node-backend'));
         assert.ok(headlines.payload.installed_pack_ids.includes('node-backend'));
         assert.ok(headlines.payload.installed_optional_skill_ids.includes('node-backend'));
@@ -149,7 +145,7 @@ test('built-in skill pack lifecycle installs, validates, lists, and removes pack
     }
 });
 
-test('addSkillPack synchronizes optional review capabilities for installed specialist skills', () => {
+test('built-in reviews remain available across pack changes and preserve workspace opt-outs', () => {
     const repoRoot = findRepoRoot();
     const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skills-'));
 
@@ -163,6 +159,9 @@ test('addSkillPack synchronizes optional review capabilities for installed speci
         fs.copyFileSync(path.join(repoRoot, 'template', 'config', 'review-capabilities.json'), getReviewCapabilitiesConfigPath(bundleRoot));
         writeSkillsIndex(bundleRoot);
 
+        const defaults = syncReviewCapabilities(bundleRoot).capabilities;
+        assert.equal(Object.keys(defaults).length, 9);
+        assert.ok(Object.values(defaults).every(value => value === true));
         const qualityResult = addSkillPack(bundleRoot, 'quality-architecture');
         assert.equal(qualityResult.reviewCapabilities!.api, true);
         assert.equal(qualityResult.reviewCapabilities!.test, true);
@@ -179,10 +178,16 @@ test('addSkillPack synchronizes optional review capabilities for installed speci
         assert.equal(persistedCapabilities.dependency, true);
 
         const removeResult = removeSkillPack(bundleRoot, 'quality-architecture');
-        assert.equal(removeResult.reviewCapabilities!.api, false);
+        assert.equal(removeResult.reviewCapabilities!.api, true);
         // The baseline test-review skill keeps the test lane available without the optional pack.
         assert.equal(removeResult.reviewCapabilities!.test, true);
-        assert.equal(removeResult.reviewCapabilities!.performance, false);
+        assert.equal(removeResult.reviewCapabilities!.performance, true);
+        assert.equal(removeSkillPack(bundleRoot, 'devops-k8s').reviewCapabilities!.infra, true);
+        fs.writeFileSync(getReviewCapabilitiesConfigPath(bundleRoot), JSON.stringify({
+            ...defaults, performance: false, infra: false
+        }));
+        assert.equal(addSkillPack(bundleRoot, 'quality-architecture').reviewCapabilities!.performance, false);
+        assert.equal(addSkillPack(bundleRoot, 'devops-k8s').reviewCapabilities!.infra, false);
         assert.equal(removeResult.reviewCapabilities!.dependency, true);
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
@@ -383,10 +388,38 @@ test('suggestSkills recommends packs and skills from index, project stack, task 
         assert.ok(!result.suggestedSkills.some((skill) => skill.id === 'python-service'));
         assert.deepEqual(result.availableRelevantSkills, []);
         assert.ok(fs.existsSync(getSkillsIndexConfigPath(bundleRoot)));
+
+        fs.writeFileSync(path.join(workspaceRoot, 'prisma.config.ts'), 'export default {};\n', 'utf8');
+        const prismaResult = suggestSkills(bundleRoot, workspaceRoot, {
+            taskText: 'Review a schema change',
+            changedPaths: ['prisma.config.ts']
+        });
+        assert.ok(prismaResult.suggestedSkills.some(skill => skill.id === 'prisma-review'));
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
 });
+
+const frameworkGuidance = [
+    { pack: 'frontend-web', id: 'nextjs-app', current: /proxy\.ts.*Node\.js/u, stale: /every fetch must declare|force-cache` \(default/iu },
+    { pack: 'data-database', id: 'prisma-review', current: /prisma\.config\.ts/u, stale: /package\.json` → `prisma\.schema/u },
+    { pack: 'frontend-web', id: 'sveltekit-app', current: /devalue.*\bDate\b/u, stale: /non-serialisable data.*Dates/u },
+    { pack: 'backend-polyglot', id: 'dotnet-webapi', current: /Routing.*CORS.*[Aa]uthentication.*[Aa]uthorization/u, stale: /rate.limit(?:ing)?.*(?:endpoint routing|-> routing)/iu },
+    { pack: 'frontend-web', id: 'angular-app', current: /provideZonelessChangeDetection/u, stale: /provideExperimentalZonelessChangeDetection/u },
+    { pack: 'backend-polyglot', id: 'php-laravel-app', current: /Gate::policy/u, stale: /register them in `AuthServiceProvider`/u },
+    { pack: 'frontend-web', id: 'vue-app', current: /Vue 3/u, stale: /@vue\/composition-api|VUE_APP_|If Vuex is present/u }
+];
+
+for (const { pack, id, current, stale } of frameworkGuidance) {
+    test(`${id} ships current framework guidance without the stale recipe`, () => {
+        const skillRoot = path.join(findRepoRoot(), 'template', 'skill-packs', pack, 'skills', id);
+        const instructions = fs.readFileSync(path.join(skillRoot, 'SKILL.md'), 'utf8');
+        const checklist = fs.readFileSync(path.join(skillRoot, 'references', 'checklist.md'), 'utf8');
+        assert.match(instructions, current);
+        assert.doesNotMatch(instructions, stale);
+        assert.doesNotMatch(checklist, stale);
+    });
+}
 
 test('suggestSkills separates already-available skills from optional additions', () => {
     const repoRoot = findRepoRoot();
@@ -501,7 +534,7 @@ test('skills headlines include baseline, installed optional, and custom live ski
         assert.ok(listing.customSkillDirectories.includes('custom-helper'));
         assert.ok(listing.customSkillDirectories.includes('architecture-review'));
 
-        const headlines = readSkillsHeadlines(bundleRoot).payload;
+        const headlines = ensureSkillsHeadlinesCurrent(bundleRoot).payload;
         const sourceState = computeCurrentSkillsHeadlinesSourceState(bundleRoot);
         assert.equal(sourceState.sourceStateSha256, headlines.source_state_sha256);
         assert.equal(sourceState.sourceStateHintSha256, headlines.source_state_hint_sha256);
@@ -511,7 +544,8 @@ test('skills headlines include baseline, installed optional, and custom live ski
         assert.ok(headlines.skills.some((skill) => skill.id === 'architecture-review' && skill.source === 'custom_live'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'code-review' && skill.review_binding === 'review_bound'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'architecture-review' && skill.review_binding === 'review_bound'));
-        assert.ok(headlines.skills.some((skill) => skill.id === 'orchestration' && skill.review_binding === 'general_purpose'));
+        assert.ok(headlines.skills.some((skill) => skill.id === 'skill-builder' && skill.review_binding === 'general_purpose'));
+        assert.ok(!headlines.skills.some((skill) => skill.id === 'orchestration' || skill.id === 'orchestration-depth1'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'node-backend' && skill.review_binding === 'general_purpose'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'custom-helper' && skill.review_binding === 'general_purpose'));
         assert.ok(headlines.custom_skill_ids.includes('custom-helper'));
@@ -536,7 +570,7 @@ test('skills headlines preserve custom directory ids when a live skill manifest 
 
         fs.mkdirSync(path.join(bundleRoot, 'live', 'skills', 'custom-missing-manifest'), { recursive: true });
 
-        const persistedHeadlines = readSkillsHeadlines(bundleRoot).payload;
+        const persistedHeadlines = ensureSkillsHeadlinesCurrent(bundleRoot).payload;
         assert.ok(persistedHeadlines.custom_skill_ids.includes('custom-missing-manifest'));
         assert.ok(!persistedHeadlines.skills.some((skill) => skill.id === 'custom-missing-manifest'));
 
@@ -574,7 +608,7 @@ test('current skills headline source-state hashing does not validate manifest co
     }
 });
 
-test('computeSkillsHeadlinesSourceStateSha256 changes when manifest content changes even if size and mtime are preserved', () => {
+test('current skills headline source state changes when manifest content changes even if size and mtime are preserved', () => {
     const repoRoot = findRepoRoot();
     const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skills-headlines-state-'));
 
@@ -591,7 +625,7 @@ test('computeSkillsHeadlinesSourceStateSha256 changes when manifest content chan
         const manifestPath = path.join(bundleRoot, 'live', 'skills', 'node-backend', 'skill.json');
         const originalText = fs.readFileSync(manifestPath, 'utf8');
         const originalStats = fs.statSync(manifestPath);
-        const before = computeSkillsHeadlinesSourceStateSha256(bundleRoot);
+        const before = computeCurrentSkillsHeadlinesSourceState(bundleRoot);
 
         const mutatedText = originalText.replace('a', 'b');
         assert.notEqual(mutatedText, originalText);
@@ -599,46 +633,15 @@ test('computeSkillsHeadlinesSourceStateSha256 changes when manifest content chan
         fs.writeFileSync(manifestPath, mutatedText, 'utf8');
         fs.utimesSync(manifestPath, originalStats.atime, originalStats.mtime);
 
-        const after = computeSkillsHeadlinesSourceStateSha256(bundleRoot);
-        assert.notEqual(after, before);
+        const after = computeCurrentSkillsHeadlinesSourceState(bundleRoot);
+        assert.notEqual(after.sourceStateSha256, before.sourceStateSha256);
+        assert.notEqual(after.sourceStateHintSha256, before.sourceStateHintSha256);
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
 });
 
-test('computeSkillsHeadlinesSourceStateHintSha256 changes when manifest content changes even if size and mtime are preserved', () => {
-    const repoRoot = findRepoRoot();
-    const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skills-headlines-hint-'));
-
-    try {
-        fs.mkdirSync(path.join(bundleRoot, 'template'), { recursive: true });
-        fs.mkdirSync(path.join(bundleRoot, 'live', 'skills'), { recursive: true });
-        fs.mkdirSync(path.join(bundleRoot, 'live', 'config'), { recursive: true });
-        seedBaselineSkills(repoRoot, bundleRoot);
-        fs.cpSync(path.join(repoRoot, 'template', 'skill-packs'), path.join(bundleRoot, 'template', 'skill-packs'), { recursive: true });
-        fs.copyFileSync(path.join(repoRoot, 'template', 'config', 'skill-packs.json'), getSkillPacksConfigPath(bundleRoot));
-        writeSkillsIndex(bundleRoot);
-        addSkillPack(bundleRoot, 'node-backend');
-
-        const manifestPath = path.join(bundleRoot, 'live', 'skills', 'node-backend', 'skill.json');
-        const originalText = fs.readFileSync(manifestPath, 'utf8');
-        const originalStats = fs.statSync(manifestPath);
-        const before = computeSkillsHeadlinesSourceStateHintSha256(bundleRoot);
-
-        const mutatedText = originalText.replace('a', 'b');
-        assert.notEqual(mutatedText, originalText);
-        assert.equal(mutatedText.length, originalText.length);
-        fs.writeFileSync(manifestPath, mutatedText, 'utf8');
-        fs.utimesSync(manifestPath, originalStats.atime, originalStats.mtime);
-
-        const after = computeSkillsHeadlinesSourceStateHintSha256(bundleRoot);
-        assert.notEqual(after, before);
-    } finally {
-        fs.rmSync(bundleRoot, { recursive: true, force: true });
-    }
-});
-
-test('readSkillsHeadlines refreshes persisted headlines when manifest content changes with the same size and mtime', () => {
+test('ensureSkillsHeadlinesCurrent refreshes persisted headlines when manifest content changes with the same size and mtime', () => {
     const repoRoot = findRepoRoot();
     const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skills-headlines-refresh-'));
 
@@ -652,7 +655,7 @@ test('readSkillsHeadlines refreshes persisted headlines when manifest content ch
         writeSkillsIndex(bundleRoot);
         addSkillPack(bundleRoot, 'node-backend');
 
-        const before = readSkillsHeadlines(bundleRoot);
+        const before = ensureSkillsHeadlinesCurrent(bundleRoot);
         const manifestPath = path.join(bundleRoot, 'live', 'skills', 'node-backend', 'skill.json');
         const originalText = fs.readFileSync(manifestPath, 'utf8');
         const originalStats = fs.statSync(manifestPath);
@@ -662,7 +665,7 @@ test('readSkillsHeadlines refreshes persisted headlines when manifest content ch
         fs.writeFileSync(manifestPath, mutatedText, 'utf8');
         fs.utimesSync(manifestPath, originalStats.atime, originalStats.mtime);
 
-        const after = readSkillsHeadlines(bundleRoot);
+        const after = ensureSkillsHeadlinesCurrent(bundleRoot);
         const beforeSummary = before.payload.skills.find((skill) => skill.id === 'node-backend')?.summary;
         const afterSummary = after.payload.skills.find((skill) => skill.id === 'node-backend')?.summary;
         assert.notEqual(after.payload.source_state_hint_sha256, before.payload.source_state_hint_sha256);
@@ -673,7 +676,7 @@ test('readSkillsHeadlines refreshes persisted headlines when manifest content ch
     }
 });
 
-test('readSkillsHeadlines refreshes a forged but shape-valid persisted headlines file even when source-state hashes still match', () => {
+test('ensureSkillsHeadlinesCurrent refreshes a forged but shape-valid persisted headlines file even when source-state hashes still match', () => {
     const repoRoot = findRepoRoot();
     const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skills-headlines-forged-'));
 
@@ -687,7 +690,7 @@ test('readSkillsHeadlines refreshes a forged but shape-valid persisted headlines
         writeSkillsIndex(bundleRoot);
         addSkillPack(bundleRoot, 'node-backend');
 
-        const current = readSkillsHeadlines(bundleRoot);
+        const current = ensureSkillsHeadlinesCurrent(bundleRoot);
         const forgedPayload = {
             ...current.payload,
             skills: [
@@ -713,7 +716,7 @@ test('readSkillsHeadlines refreshes a forged but shape-valid persisted headlines
             'utf8'
         );
 
-        const refreshed = readSkillsHeadlines(bundleRoot);
+        const refreshed = ensureSkillsHeadlinesCurrent(bundleRoot);
         assert.ok(refreshed.payload.skills.some((skill) => skill.id === 'node-backend'));
         assert.ok(!refreshed.payload.skills.some((skill) => skill.id === 'forged-skill'));
         assert.equal(
@@ -812,7 +815,7 @@ test('skills headlines classify tag-only and special-case review bindings correc
         }, null, 2), 'utf8');
         fs.writeFileSync(path.join(devopsK8sRoot, 'SKILL.md'), '# DevOps K8s\n', 'utf8');
 
-        const headlines = readSkillsHeadlines(bundleRoot).payload;
+        const headlines = ensureSkillsHeadlinesCurrent(bundleRoot).payload;
         assert.ok(headlines.skills.some((skill) => skill.id === 'tagged-audit' && skill.review_binding === 'review_bound'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'testing-strategy' && skill.review_binding === 'review_bound'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'devops-k8s' && skill.review_binding === 'review_bound'));
@@ -1045,12 +1048,12 @@ test('validateSkillPacks reports missing baseline skill files and README', () =>
         writeSkillsIndex(bundleRoot);
 
         fs.rmSync(path.join(bundleRoot, 'live', 'skills', 'README.md'));
-        fs.rmSync(path.join(bundleRoot, 'live', 'skills', 'orchestration', 'skill.json'));
+        fs.rmSync(path.join(bundleRoot, 'live', 'skills', 'code-review', 'skill.json'));
 
         const validation = validateSkillPacks(bundleRoot);
         assert.equal(validation.passed, false);
         assert.ok(validation.issues.some((issue) => issue.includes('Live skills README is missing')));
-        assert.ok(validation.issues.some((issue) => issue.includes("Baseline skill 'orchestration' is missing 'orchestration/skill.json'.")));
+        assert.ok(validation.issues.some((issue) => issue.includes("Baseline skill 'code-review' is missing 'code-review/skill.json'.")));
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
@@ -1226,8 +1229,6 @@ function makeSuggestion(id: string, pack: string, score: number, matches?: Parti
     };
 }
 
-// -- hasDistinctSignalCoverage ------------------------------------------------
-
 test('hasDistinctSignalCoverage returns false when candidate covers same categories', () => {
     const primary = makeSuggestion('a', 'p', 100, { stack_signals: ['react'] });
     const candidate = makeSuggestion('b', 'p', 80, { stack_signals: ['vue'] });
@@ -1258,8 +1259,6 @@ test('hasDistinctSignalCoverage handles missing matches object gracefully', () =
     assert.equal(hasDistinctSignalCoverage(primary, candidate), true);
 });
 
-// -- dedupeSkillsByPack: multi-match packs ------------------------------------
-
 test('dedupeSkillsByPack collapses redundant same-pack skills', () => {
     const skills = [
         makeSuggestion('skill-a', 'pack-x', 100, { stack_signals: ['react'] }),
@@ -1287,8 +1286,6 @@ test('dedupeSkillsByPack preserves cross-pack diversity', () => {
     assert.equal(collapsed[0].id, 'a2');
 });
 
-// -- dedupeSkillsByPack: distinct-signal preservation -------------------------
-
 test('dedupeSkillsByPack keeps same-pack skill with genuinely different signals', () => {
     const skills = [
         makeSuggestion('skill-a', 'pack-x', 100, { stack_signals: ['react'] }),
@@ -1312,8 +1309,6 @@ test('dedupeSkillsByPack collapses third same-pack skill when first two cover al
     assert.equal(collapsed[0].id, 'c');
 });
 
-// -- dedupeSkillsByPack: tie handling -----------------------------------------
-
 test('dedupeSkillsByPack is deterministic with tied scores (stable input order)', () => {
     const skills = [
         makeSuggestion('alpha', 'pack-x', 100, { stack_signals: ['react'] }),
@@ -1334,8 +1329,6 @@ test('dedupeSkillsByPack tie with distinct categories keeps both', () => {
     assert.equal(primary.length, 2, 'both kept because signals differ');
     assert.equal(collapsed.length, 0);
 });
-
-// -- dedupeSkillsByPack: edge cases -------------------------------------------
 
 test('dedupeSkillsByPack handles empty input', () => {
     const { primary, collapsed } = dedupeSkillsByPack([]);
@@ -1361,16 +1354,12 @@ test('dedupeSkillsByPack does not collapse skills from different packs with same
     assert.equal(collapsed.length, 0);
 });
 
-// -- MATCH_CATEGORIES integrity -----------------------------------------------
-
 test('MATCH_CATEGORIES contains the expected signal categories', () => {
     assert.deepEqual([...MATCH_CATEGORIES], [
         'stack_signals', 'task_signals', 'changed_path_signals',
         'project_path_signals', 'aliases_or_tags'
     ]);
 });
-
-// -- Barrel re-export: skill-telemetry ----------------------------------------
 
 test('barrel re-exports SKILL_TELEMETRY_EVENT_TYPES from skill-telemetry', () => {
     assert.ok(SKILL_TELEMETRY_EVENT_TYPES);
@@ -1409,22 +1398,10 @@ test('barrel re-exports emitSkillSuggestedEvent from skill-telemetry', () => {
     assert.equal(result, null);
 });
 
-test('barrel re-exports emitSkillSelectedEvent from skill-telemetry', () => {
-    assert.equal(typeof emitSkillSelectedEvent, 'function');
-    const result = emitSkillSelectedEvent(null, null, 'test-skill');
-    assert.equal(result, null);
-});
-
 test('barrel re-exports emitSkillSelectedEventAsync from skill-telemetry', async () => {
     assert.equal(typeof emitSkillSelectedEventAsync, 'function');
     assert.equal(emitSkillSelectedEventAsync, directEmitSkillSelectedEventAsync);
     const result = await emitSkillSelectedEventAsync(null, null, 'test-skill');
-    assert.equal(result, null);
-});
-
-test('barrel re-exports emitSkillReferenceLoadedEvent from skill-telemetry', () => {
-    assert.equal(typeof emitSkillReferenceLoadedEvent, 'function');
-    const result = emitSkillReferenceLoadedEvent(null, null, 'ref.md');
     assert.equal(result, null);
 });
 
@@ -1433,4 +1410,35 @@ test('barrel re-exports emitSkillReferenceLoadedEventAsync from skill-telemetry'
     assert.equal(emitSkillReferenceLoadedEventAsync, directEmitSkillReferenceLoadedEventAsync);
     const result = await emitSkillReferenceLoadedEventAsync(null, null, 'ref.md');
     assert.equal(result, null);
+});
+
+test('broad permissions and install hooks in skill.json are reported with their line, also when written with JSON escapes', () => {
+    const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-content-metadata-'));
+    try {
+        fs.mkdirSync(path.join(bundleRoot, 'live', 'config'), { recursive: true });
+        seedBaselineSkills(findRepoRoot(), bundleRoot);
+        writeCustomTelegramSkill(bundleRoot);
+        const metadataPath = path.join(bundleRoot, 'live', 'skills', 'telegram-tdlight', 'skill.json');
+        const original = JSON.stringify(JSON.parse(fs.readFileSync(metadataPath, 'utf8'))).slice(0, -1);
+        const variants = [
+            ['"allowed_tools":["Read","*"]', ['S-012']],
+            ['"permissions":["Read","*","Write"]', ['S-012']],
+            ['"t\\u006fols":"\\u0061ll","scripts":{"post\\u0069nstall":"setup"}', ['S-012', 'S-016']],
+            ['"allowed\\u005ftools":"un\\u0072estricted","scripts":{"\\u0069nstall":"setup"}', ['S-012', 'S-016']],
+            ['"allowed_tools":["Read","Write"],"scripts":{"build":"setup"}', []]
+        ] as const;
+        for (const [fields, expectedIds] of variants) {
+            fs.writeFileSync(metadataPath, original + ',\n' + fields + '\n}');
+            writeSkillsIndex(bundleRoot);
+            writeSkillsHeadlines(bundleRoot);
+            const result = validateSkillPacks(bundleRoot);
+            assert.equal(result.passed, true, JSON.stringify(result.issues));
+            const findings = result.contentFindings.filter((finding) => finding.file === 'telegram-tdlight/skill.json'
+                && (finding.rule_id === 'S-012' || finding.rule_id === 'S-016'));
+            assert.deepEqual(new Set(findings.map((finding) => finding.rule_id)), new Set(expectedIds), fields);
+            assert.ok(findings.every((finding) => finding.severity === 'MEDIUM' && finding.line === 2), fields);
+        }
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
 });

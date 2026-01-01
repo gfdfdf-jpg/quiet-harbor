@@ -7,7 +7,7 @@ function taskProgressText(key) {
     || taskProgressTextPacks[fallbackLanguage][key] || key;
 }
 function taskProgressStateLabel(state) {
-  const states = ['active', 'blocked', 'stale', 'unknown', 'incomplete', 'completed', 'unavailable', 'available', 'missing', 'pending', 'failed'];
+  const states = ['active', 'waiting', 'blocked', 'stale', 'unknown', 'incomplete', 'completed', 'unavailable', 'available', 'missing', 'pending', 'failed'];
   return taskProgressText(states.includes(state) ? state : 'unknown');
 }
 function taskProgressStages(stages, emptyKey, variant) {

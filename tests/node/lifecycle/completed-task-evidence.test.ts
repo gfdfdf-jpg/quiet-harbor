@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import * as retention from '../../../src/lifecycle/runtime-policy/runtime-retention-policy';
+import { inspectCompletedTaskEvidenceBatch } from '../../../src/lifecycle/cleanup/completed-task-evidence';
 import {
     appendIntegrityEvent,
     buildTaskAuditSummary,
@@ -23,13 +24,9 @@ const TASK_ID = 'T-RETIRE-1';
 type Eligibility = { eligible: boolean; reasons: string[]; commit_sha: string | null };
 
 function inspect(root: string, requireCommittedScope = true): Eligibility {
-    const inspectEvidence = (retention as unknown as {
-        inspectCompletedTaskEvidence?: (input: {
-            repoRoot: string; taskId: string; requireCommittedScope: boolean;
-        }) => Eligibility;
-    }).inspectCompletedTaskEvidence;
-    assert.ok(inspectEvidence, 'canonical completed-task eligibility must be available');
-    return inspectEvidence({ repoRoot: root, taskId: TASK_ID, requireCommittedScope });
+    const proof = inspectCompletedTaskEvidenceBatch({ repoRoot: root, taskIds: [TASK_ID], requireCommittedScope }).get(TASK_ID);
+    assert.ok(proof, 'canonical completed-task eligibility must be available');
+    return proof;
 }
 
 function completedFixture(

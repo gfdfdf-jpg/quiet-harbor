@@ -61,6 +61,19 @@ describe('cli/gates record-strict-decomposition-decision', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
+    it('retries an atomic decision when task event append fails', t => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-strict-decomposition-retry-'));
+        t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        const record = () => runRecordStrictDecompositionDecisionCommand(baseOptions(repoRoot));
+        const writer = require('../../../../../../src/gate-runtime/timeline/task-events-io-write');
+        const failure = t.mock.method(writer, 'appendTaskEventLineSync', () => { throw new Error('event file busy'); });
+        assert.throws(record, /Mandatory lifecycle event 'STRICT_DECOMPOSITION_DECISION_RECORDED' append failed/);
+        failure.mock.restore();
+        assert.equal(record().exitCode, 0);
+        const events = fs.readFileSync(path.join(repoRoot, 'runtime', 'task-events', 'T-200.jsonl'), 'utf8');
+        assert.equal(events.trim().split('\n').filter(line => JSON.parse(line).event_type === 'STRICT_DECOMPOSITION_DECISION_RECORDED').length, 1);
+    });
+
     it('records the actual profile for a decomposition-enabled balanced parent', () => {
         const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-balanced-decomposition-cli-'));
         const result = runRecordStrictDecompositionDecisionCommand({

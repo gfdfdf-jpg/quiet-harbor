@@ -16,10 +16,6 @@ import {
     type ManifestDiagnosticCode
 } from '../../../src/validators/validate-manifest';
 
-/* ------------------------------------------------------------------ */
-/*  Helper                                                            */
-/* ------------------------------------------------------------------ */
-
 function writeTempManifest(entries: string[]): { tmpDir: string; manifestPath: string } {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manifest-test-'));
     const manifestPath = path.join(tmpDir, 'MANIFEST.md');
@@ -30,10 +26,6 @@ function writeTempManifest(entries: string[]): { tmpDir: string; manifestPath: s
 function hasDiagCode(diags: ManifestEntryDiagnostic[], code: ManifestDiagnosticCode): boolean {
     return diags.some(d => d.code === code);
 }
-
-/* ------------------------------------------------------------------ */
-/*  parseManifestItems (unchanged)                                    */
-/* ------------------------------------------------------------------ */
 
 test('parseManifestItems extracts list items from markdown', () => {
     const content = [
@@ -61,10 +53,6 @@ test('parseManifestItems returns empty array for no list items', () => {
     assert.deepEqual(items, []);
 });
 
-/* ------------------------------------------------------------------ */
-/*  normalizeManifestEntry                                            */
-/* ------------------------------------------------------------------ */
-
 test('normalizeManifestEntry lowercases and unifies separators', () => {
     assert.equal(normalizeManifestEntry('Src\\Index.ts'), 'src/index.ts');
 });
@@ -86,10 +74,6 @@ test('normalizeManifestEntry produces identical keys for equivalent paths', () =
     const b = normalizeManifestEntry('src/validators/verify.ts');
     assert.equal(a, b);
 });
-
-/* ------------------------------------------------------------------ */
-/*  validateManifestEntry — individual entry checks                   */
-/* ------------------------------------------------------------------ */
 
 test('validateManifestEntry clean entry produces no diagnostics', () => {
     const diags = validateManifestEntry('src/validators/verify.ts');
@@ -178,10 +162,6 @@ test('validateManifestEntry does not flag dotfiles as dot segments', () => {
     assert.ok(!hasDiagCode(diags, 'DOT_SEGMENT'));
 });
 
-/* ------------------------------------------------------------------ */
-/*  checkEntryOutsideRoot                                             */
-/* ------------------------------------------------------------------ */
-
 test('checkEntryOutsideRoot returns null for entry inside root', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manifest-root-'));
     try {
@@ -202,10 +182,6 @@ test('checkEntryOutsideRoot flags entry that escapes root', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-/* ------------------------------------------------------------------ */
-/*  validateManifest — full validation                                */
-/* ------------------------------------------------------------------ */
 
 test('validateManifest passes for unique safe entries', () => {
     const { tmpDir, manifestPath } = writeTempManifest(['file-a.txt', 'file-b.txt', 'file-c.txt']);
@@ -460,10 +436,6 @@ test('validateManifest flags entries that escape manifest directory when targetR
     }
 });
 
-/* ------------------------------------------------------------------ */
-/*  formatManifestResult                                              */
-/* ------------------------------------------------------------------ */
-
 test('formatManifestResult for passing result', () => {
     const result = {
         passed: true,
@@ -527,10 +499,6 @@ test('validateManifest produces stable Node CLI markers', () => {
     }
 });
 
-/* ------------------------------------------------------------------ */
-/*  Integration: real repo MANIFEST.md                                */
-/* ------------------------------------------------------------------ */
-
 test('validateManifest works against the real repo MANIFEST.md', () => {
     const repoRoot = path.resolve(__dirname, '..', '..', '..');
     const manifestPath = path.join(repoRoot, 'MANIFEST.md');
@@ -543,10 +511,6 @@ test('validateManifest works against the real repo MANIFEST.md', () => {
     assert.equal(result.passed, true, `Real MANIFEST.md failed validation: duplicates=[${result.duplicates.join(', ')}] diagnostics=[${result.diagnostics.map(d => d.code + ':' + d.entry).join(', ')}]`);
     assert.ok(result.entriesChecked > 0, 'Real MANIFEST.md should have entries');
 });
-
-/* ------------------------------------------------------------------ */
-/*  formatManifestResultCompact (T-019)                               */
-/* ------------------------------------------------------------------ */
 
 test('formatManifestResultCompact emits single line on success', () => {
     const result = {

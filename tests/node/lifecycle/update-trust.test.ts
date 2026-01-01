@@ -25,8 +25,6 @@ import {
 import { runCheckUpdate } from '../../../src/lifecycle/check-update';
 import { removePathRecursive } from '../../../src/lifecycle/common';
 
-// ── Helpers ────────────────────────────────────────────────────────────
-
 function findRepoRoot() {
     let dir = __dirname;
     while (dir !== path.dirname(dir)) {
@@ -46,8 +44,6 @@ function setupCheckUpdateWorkspace(deployedVersion: string) {
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
     return { projectRoot: tmpDir, bundleRoot: bundle };
 }
-
-// ── normalizeGitUrl ────────────────────────────────────────────────────
 
 describe('normalizeGitUrl', () => {
     it('strips trailing slashes and .git suffix, lowercases', () => {
@@ -71,8 +67,6 @@ describe('normalizeGitUrl', () => {
         );
     });
 });
-
-// ── parseNpmPackageSpec ────────────────────────────────────────────────
 
 describe('parseNpmPackageSpec', () => {
     it('parses bare package name', () => {
@@ -144,8 +138,6 @@ describe('parseNpmPackageSpec', () => {
     });
 });
 
-// ── isGitRepoUrlTrusted ────────────────────────────────────────────────
-
 describe('isGitRepoUrlTrusted', () => {
     it('accepts the canonical trusted URL with .git suffix', () => {
         assert.equal(isGitRepoUrlTrusted('https://github.com/Garda-Studio/garda-agent-orchestrator.git'), true);
@@ -180,8 +172,6 @@ describe('isGitRepoUrlTrusted', () => {
     });
 });
 
-// ── isNpmPackageSpecTrusted ────────────────────────────────────────────
-
 describe('isNpmPackageSpecTrusted', () => {
     it('accepts the trusted package name', () => {
         assert.equal(isNpmPackageSpecTrusted('garda-agent-orchestrator'), true);
@@ -215,8 +205,6 @@ describe('isNpmPackageSpecTrusted', () => {
         assert.equal(isNpmPackageSpecTrusted('evil-1.0.0.tgz'), false);
     });
 });
-
-// ── isTrustOverrideActive ──────────────────────────────────────────────
 
 describe('isTrustOverrideActive', () => {
     const savedEnv = process.env[TRUST_OVERRIDE_ENV_VAR];
@@ -386,8 +374,6 @@ describe('buildReleaseUpdateProvenance', () => {
     });
 });
 
-// ── validateGitSourceTrust ─────────────────────────────────────────────
-
 describe('validateGitSourceTrust', () => {
     it('returns enforced policy for trusted repo URL', () => {
         const result = validateGitSourceTrust(
@@ -426,8 +412,6 @@ describe('validateGitSourceTrust', () => {
         }
     });
 });
-
-// ── validateNpmSourceTrust ─────────────────────────────────────────────
 
 describe('validateNpmSourceTrust', () => {
     it('returns enforced policy for trusted package spec', () => {
@@ -471,8 +455,6 @@ describe('validateNpmSourceTrust', () => {
     });
 });
 
-// ── validatePathSourceTrust ────────────────────────────────────────────
-
 describe('validatePathSourceTrust', () => {
     it('always rejects without override', () => {
         assert.throws(
@@ -500,8 +482,6 @@ describe('validatePathSourceTrust', () => {
         }
     });
 });
-
-// ── Integration: runCheckUpdate trust enforcement ──────────────────────
 
 describe('runCheckUpdate trust integration', () => {
     const repoRoot = findRepoRoot();
@@ -595,8 +575,6 @@ describe('runCheckUpdate trust integration', () => {
         }
     });
 });
-
-// ── Allowlist contents ─────────────────────────────────────────────────
 
 describe('trust allowlist contents', () => {
     it('TRUSTED_GIT_REPO_URLS is non-empty and frozen', () => {

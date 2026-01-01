@@ -59,7 +59,7 @@ describe('gates/task-audit-summary', () => {
         assert.ok(split && completion);
         const requiredProofs = ['authenticated-decomposition', 'source-qualified-child-acceptance', 'preserved-parent-wip',
             'full-suite-composition', 'parent-memory-impact', 'historical-failure-resolution'];
-        // The accepted resolver owns real signed source and original proof qualification; this fixture checks its audit consumer.
+        // Real signed sources and proofs are tested with the resolver; this fixture checks its audit consumer.
         const proof = { status: 'QUALIFIED', qualifiedProofs: requiredProofs, violations: [] as string[], native: {
             facts: { taskId: TASK_ID, taskStatus: 'DONE', childTaskIds: [child], historicalFailures: ['full-suite-validation'],
                 decomposition: { taskId: TASK_ID, sequence: split.task_sequence, sha256: split.event_sha256 },
@@ -155,7 +155,7 @@ describe('gates/task-audit-summary', () => {
         add('FULL_SUITE_VALIDATION_FAILED', {}, 'FAIL');
         add('DECOMPOSED_PARENT_COMPLETED', { previous_status: 'DECOMPOSED', new_status: 'DONE', reason: 'explicit_children_done' });
         const calls: string[] = [];
-        // This unit checks selection; the existing proof-reader suite owns real signed Git acceptance.
+        // Signed Git acceptance is tested with the proof reader; this test checks the selection.
         mock.method(nativeChildApi, 'readNativeChildSourceAcceptance', (_root: string, id: string) => {
             calls.push(id);
             return { taskId: id, commitSha: 'a'.repeat(40), treeSha: 'b'.repeat(40), parentCommitSha: null,
@@ -562,7 +562,6 @@ describe('gates/task-audit-summary', () => {
         });
 
         it('handles missing events file gracefully', () => {
-            // No events file created at all
             const result = buildTaskAuditSummary({
                 taskId: TASK_ID,
                 repoRoot: tmpDir,
@@ -586,7 +585,6 @@ describe('gates/task-audit-summary', () => {
                 reviewsRoot: reviewsDir
             });
 
-            // Should parse the one valid line
             assert.equal(result.events_count, 1);
         });
 
@@ -705,7 +703,6 @@ describe('gates/task-audit-summary', () => {
             const early = '2026-01-01T00:00:00.000Z';
             const late = '2026-01-01T00:01:00.000Z';
 
-            // Early pass, later fail
             writeEvent(eventsDir, TASK_ID, {
                 timestamp_utc: early,
                 task_id: TASK_ID,
@@ -740,7 +737,6 @@ describe('gates/task-audit-summary', () => {
             const early = '2026-01-01T00:00:00.000Z';
             const late = '2026-01-01T00:01:00.000Z';
 
-            // Early fail, later pass (successful rerun)
             writeEvent(eventsDir, TASK_ID, {
                 timestamp_utc: early,
                 task_id: TASK_ID,

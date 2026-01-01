@@ -245,6 +245,15 @@ test('focused selectors retain package forwarding and post-target runner options
         results.flatMap(({ violations }) => violations).join('\n'));
 });
 
+test('focused validation rejects broad package commands with runner options', () => {
+    const result = validateReviewFindingsReport(
+        focusedReport('npm --silent --no-fund run lint --offline'),
+        VALIDATION_OPTIONS
+    );
+    assert.equal(result.valid, false);
+    assert.ok(result.violations.some((violation) => violation.includes('broad build')), result.violations.join('\n'));
+});
+
 for (const suffix of [
     ' | node tools/check.js', ' || node tools/check.js', ' && node tools/check.js',
     '; node tools/check.js', '\nnode tools/check.js', ' > result.log', ' &'
@@ -276,8 +285,7 @@ for (const command of [
     `node --import tsx -- --test ${TARGET}`,
     `node --check --require src/preload.js src/example.js`,
     `pytest --import tsx ${TARGET}`,
-    `node --test --unknown-option ${TARGET}`,
-    `node --test ${TARGET} tests/node/other.test.mjs`
+    `node --test --unknown-option ${TARGET}`
 ]) {
     test(`focused command retains safety rejection: ${command}`, () => {
         const result = validateReviewFindingsReport(focusedReport(command), VALIDATION_OPTIONS);

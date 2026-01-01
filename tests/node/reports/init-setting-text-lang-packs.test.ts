@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LOCAL_UI_INIT_SETTING_TEXT, LOCAL_UI_LANGUAGES } from '../../../src/reports/ui';
-import { buildInitSettingTextCatalog, listInitSettingTextCatalogIds } from '../../../src/reports/ui/init-setting-text/catalog';
+import { buildInitSettingTextCatalog } from '../../../src/reports/ui/init-setting-text/catalog';
 import { loadInitSettingTextTranslations } from '../../../src/reports/ui/init-setting-text/load-translations';
-import { assertInitSettingTextPackComplete, validateInitSettingTextPack } from '../../../src/reports/ui/init-setting-text/validate';
+import {
+    assertInitSettingTextPackComplete,
+    listInitSettingTextCatalogIds,
+    validateInitSettingTextPack
+} from './init-setting-text-validation';
 
 const INIT_SETTING_TEXT_CATALOG = buildInitSettingTextCatalog();
 const EXPECTED_SETTING_IDS = listInitSettingTextCatalogIds(INIT_SETTING_TEXT_CATALOG);

@@ -160,7 +160,7 @@ function rewriteIntentOwner(root: string, rewrite: (intent: Record<string, unkno
 }
 
 function assertLegacyMutationSlotsReadable(root: string): void {
-    // The e240215 updater accepts exactly these intent keys in both journal slots.
+    // Older updaters accept exactly these intent keys in both journal slots.
     for (const slot of ['a', 'b']) {
         const state = JSON.parse(fs.readFileSync(path.join(generationDirectory(root), `state-${slot}.json`), 'utf8'));
         for (const intent of state.active_mutations) {
@@ -589,6 +589,49 @@ test('runtime mutation generation rejects foreign, opposite and stale settlement
     }
 });
 
+test('runtime mutation generation retries interrupted publication before the first head or anchor', t => {
+    const root = createTempRoot('garda-runtime-generation-first-write-');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const write = mutableFilesystem.writeFileAtomically;
+    const headFailure = t.mock.method(mutableFilesystem, 'writeFileAtomically', (...args: Parameters<typeof write>) => {
+        if (path.basename(args[0]) === 'head.json') throw new Error('head unavailable');
+        return write(...args);
+    });
+    const publish = () => withRuntimeMutationGeneration(root, 'first write', () => undefined);
+    assert.throws(publish, /head unavailable/);
+    assert.equal(fs.existsSync(generationDirectory(root)), false);
+    assert.equal(fs.existsSync(generationAnchorPath(root)), false);
+    headFailure.mock.restore();
+
+    const rename = fs.renameSync;
+    const anchorFailure = t.mock.method(require('node:fs') as typeof fs, 'renameSync', (from: string, to: string) => {
+        if (to === generationAnchorPath(root)) throw new Error('anchor unavailable');
+        rename(from, to);
+    });
+    assert.throws(publish, /anchor unavailable/);
+    assert.equal(fs.existsSync(generationHeadPath(root)), true);
+    assert.equal(fs.existsSync(generationAnchorPath(root)), false);
+    assert.equal(readRuntimeMutationGeneration(root).transition_sequence, 0);
+    assert.equal(fs.existsSync(generationAnchorPath(root)), false);
+    const pendingAnchor = path.join(generationDirectory(root), path.basename(generationAnchorPath(root)));
+    const contents = fs.readFileSync(pendingAnchor);
+    fs.rmSync(pendingAnchor);
+    assert.throws(() => readRuntimeMutationGeneration(root), /missing/);
+    assert.throws(publish, /missing/);
+    fs.writeFileSync(pendingAnchor, contents);
+    anchorFailure.mock.restore();
+    const lstat = fs.lstatSync;
+    const race = t.mock.method(require('node:fs') as typeof fs, 'lstatSync', (file: string) => {
+        if (file === pendingAnchor) rename(pendingAnchor, generationAnchorPath(root));
+        return lstat(file);
+    });
+    assert.equal(readRuntimeMutationGeneration(root).transition_sequence, 0);
+    race.mock.restore();
+    assert.equal(fs.existsSync(generationAnchorPath(root)), true);
+    publish();
+    assert.equal(readRuntimeMutationGeneration(root).generation, 1);
+});
+
 test('runtime mutation generation fails closed after all journal files are removed', () => {
     const root = createTempRoot('garda-runtime-generation-removed-');
     try {
@@ -942,6 +985,30 @@ test('a required review-index failure restores the artifact and aborts its gener
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('review settlement retries interrupted publication after the event without repeating it', async t => {
+    const root = createTempRoot('garda-review-settlement-retry-');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const artifactPath = path.join(root, 'runtime', 'reviews', 'T-018-code.md');
+    let recorded = 0;
+    let interrupted = false;
+    const write = mutableFilesystem.writeFileAtomically;
+    t.mock.method(mutableFilesystem, 'writeFileAtomically', (...args: Parameters<typeof write>) => {
+        if (recorded && !interrupted && args[0] === generationAnchorPath(root)) {
+            interrupted = true;
+            throw new Error('anchor unavailable');
+        }
+        return write(...args);
+    });
+    const result = await writeReviewArtifactsWithRollback([
+        { artifactPath, contentType: 'text', content: 'REVIEW PASSED\n' }
+    ], async () => ++recorded, { indexBeforeEvent: true });
+    assert.equal(interrupted, true);
+    assert.equal(recorded, 1);
+    assert.equal(result, 1);
+    assert.equal(readRuntimeMutationGeneration(root).generation, 1);
+    assert.equal(fs.readFileSync(artifactPath, 'utf8'), 'REVIEW PASSED\n');
 });
 
 test('review-artifact transactions commit one generation and abort cleanly after rollback', async () => {

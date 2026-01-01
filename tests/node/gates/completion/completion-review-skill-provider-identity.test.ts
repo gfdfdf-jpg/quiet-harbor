@@ -300,8 +300,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
                 'Codex',
 
-                false,
-
                 'provider_entrypoint'
 
             );

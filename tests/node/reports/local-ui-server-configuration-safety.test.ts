@@ -17,7 +17,7 @@ function createFixture(): { root: string; config: string } {
     fs.writeFileSync(config, JSON.stringify(buildDefaultWorkflowConfig(), null, 2) + '\n');
     fs.writeFileSync(path.join(root, 'TASK.md'), [
         '# Tasks', '## Active Queue',
-        '| Task | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+        '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
         '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
         `| ${TASK_ID} | TODO | P1 | fixture | Reset fixture | test | 2026-10-07 | balanced | |`, ''
     ].join('\n'));

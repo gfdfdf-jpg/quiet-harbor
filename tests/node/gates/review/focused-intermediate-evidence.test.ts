@@ -8,16 +8,87 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { validationDigest } from '../../../../src/core/project-validation-identity';
+import { readValidationEventSnapshot } from '../../../../src/gates/project-validation/attempt-evidence';
 import { readTaskOwnedFocusedIntermediateEvidence } from '../../../../src/gates/review/focused-intermediate-evidence';
 import * as intermediateEvidence from '../../../../src/gates/review/focused-intermediate-evidence';
+import { readFinalCloseoutCheckResults } from '../../../../src/gates/task-audit/task-audit-summary';
 import { runClassifyChangeCommand, runIntermediateCommandCommand } from '../../../../src/cli/commands/gates';
 import { inspectReviewerFocusedValidationCommand } from '../../../../src/gates/review/review-findings-schema';
 import { readNativeCaseObligations } from '../../../../src/gates/review/native-case-semantics';
+import { buildReviewCoverageContract } from '../../../../src/gates/review/review-coverage-ledger';
+import { buildFocusedIntermediateValidationEvidence } from '../../../../src/gates/review-context/review-context-focused-intermediate-evidence';
 import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode,
     runHandshakeForTask, runShellSmokeForTask, seedInitAnswers, seedTaskQueue } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 
 const TASK_ID = 'T-979-4';
 const TEST_PATH = 'tests/node/gates/review/focused-intermediate-evidence.test.ts';
+
+it('finding the current focused run does not visit runs of earlier review cycles', async () => {
+    const visits: number[] = [];
+    for (const cycles of [2, 16]) {
+        const f = await symbolicFixture();
+        try {
+            for (let cycle = 0; cycle < cycles; cycle++) {
+                appendTaskEvent(path.join(f.repoRoot, 'garda-agent-orchestrator'), TASK_ID,
+                    'REVIEW_GATE_FAILED', 'FAIL', 'Close the prior native execution epoch.', {});
+                const run = await f.run();
+                assert.equal(run.exitCode, 0, run.outputLines.join('\n'));
+            }
+            const current = f.selected().entries[0];
+            assert.ok(current, 'The current native execution must be admitted.');
+            const laterReview = f.selected('a'.repeat(64));
+            assert.equal(laterReview.entries[0]?.execution_id, current.execution_id, laterReview.warnings.join('\n'));
+            assert.equal(laterReview.entries[0].coverage_contract_sha256, null);
+            const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+            let measured: NextStepMeasurement | undefined;
+            withNextStepMeasurement(() => withInvocationReadObservation(() => {
+                const selected = intermediateEvidence.readTaskOwnedIntermediateExecutionEvidence({
+                    repoRoot: f.repoRoot, taskId: TASK_ID, reviewsRoot: f.reviewsRoot, eventsRoot: f.eventsRoot,
+                    expectedPreflightPath: f.preflightPath, expectedPreflightSha256: sha256(f.preflightPath),
+                    expectedScopeContentSha256: preflight.metrics.scope_content_sha256
+                });
+                assert.equal(selected.entries.length, 1, selected.warnings.join('\n'));
+                assert.equal(selected.entries[0].execution_id, current.execution_id);
+                assert.equal(selected.entries[0].semantic_status, 'PENDING_INDEPENDENT_REVIEW');
+            }), value => { measured = value; });
+            assert.equal(measured!.work.timeline_verify, 1);
+            visits.push(measured!.work['visit:focused_intermediate_event'] || 0);
+        } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+    }
+    assert.deepEqual(visits, [1, 1], 'Old native executions cannot add current selection work.');
+});
+
+it('finding the current run costs the same after 2 and 16 changed classifications in one review cycle', async () => {
+    const visits: number[][] = [];
+    for (const cycles of [2, 16]) {
+        const f = await symbolicFixture();
+        try {
+            for (let cycle = 0; cycle < cycles; cycle++) {
+                fs.appendFileSync(path.join(f.repoRoot, f.source), `// classification ${cycle}\n`);
+                runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                    taskIntent: 'Ordinary symbolic focused evidence', changedFiles: [f.source], outputPath: f.preflightPath });
+                const run = await f.run();
+                assert.equal(run.exitCode, 0, run.outputLines.join('\n'));
+            }
+            const current = f.selected().entries[0]; assert.ok(current);
+            const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+            const source = current.selected_case_binding!.before.sources.find(item => item.path === f.source)!;
+            let measured: NextStepMeasurement | undefined;
+            withNextStepMeasurement(() => withInvocationReadObservation(() => {
+                const obligations = readNativeCaseObligations({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                    preflightPath: f.preflightPath, preflightSha256: sha256(f.preflightPath),
+                    scopeContentSha256: preflight.metrics.scope_content_sha256,
+                    sources: [{ source_identity: source, case_id: 'refund-empty', selector: 'refund-empty', syntax_status: 'UNRESOLVED' }] });
+                assert.equal(obligations.length, 1);
+                assert.equal(obligations[0].case_execution?.event_task_sequence, current.event_task_sequence);
+            }), value => { measured = value; });
+            visits.push([measured!.work['visit:focused_intermediate_event'] || 0,
+                measured!.work['visit:native_case_attempt_candidate'] || 0]);
+        } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+    }
+    assert.deepEqual(visits, [[1, 2], [1, 2]], 'Only the current contiguous classification can supply native evidence.');
+});
 
 async function symbolicFixture(options: { bare?: boolean; bareExecutable?: string; sourceSpelling?: string } = {}) {
     const bare = options.bare === true;
@@ -30,8 +101,9 @@ async function symbolicFixture(options: { bare?: boolean; bareExecutable?: strin
     loadTaskEntryRulePack(repoRoot, TASK_ID); runHandshakeForTask(repoRoot, TASK_ID); runShellSmokeForTask(repoRoot, TASK_ID);
     const source = 'checks/Возврат.case', selector = 'refund-empty';
     fs.mkdirSync(path.join(repoRoot, 'checks'));
-    fs.writeFileSync(path.join(repoRoot, source), "require('node:assert/strict').throws(() => { throw Error('refund empty'); }, /refund empty/);\n");
-    fs.writeFileSync(path.join(repoRoot, 'checks/driver'), "require('./Возврат.case'); console.log('<case id=refund-empty>passed</case>'); if (process.argv.includes('--fail')) process.exitCode = 7;\n");
+    // Use the case ID in the assertion so the source remains a valid control for helper evidence checks.
+    fs.writeFileSync(path.join(repoRoot, source), "require('node:assert/strict').throws(() => { throw Error('refund-empty'); }, /refund-empty/);\n");
+    fs.writeFileSync(path.join(repoRoot, 'checks/driver'), "require('./Возврат.case'); console.log('<case id=refund-empty>passed</case>'); if (process.argv.includes('--fail')) process.exitCode = 7; if (process.argv.includes('--hold')) { require('node:fs').writeFileSync('checks/ready', 'ready'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); }\n");
     const tools = path.join(repoRoot, 'tools');
     if (bare) {
         fs.mkdirSync(tools); fs.copyFileSync(process.execPath, path.join(tools, process.platform === 'win32' ? `${executable}.exe` : executable));
@@ -54,7 +126,8 @@ async function symbolicFixture(options: { bare?: boolean; bareExecutable?: strin
         } finally { if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath; }
     };
     const execution = await run(); assert.equal(execution.exitCode, 0, execution.outputLines.join('\n'));
-    const selected = () => readTaskOwnedFocusedIntermediateEvidence({ repoRoot, reviewsRoot, eventsRoot,
+    const selected = (expectedCoverageContractSha256?: string) => readTaskOwnedFocusedIntermediateEvidence({
+        repoRoot, reviewsRoot, eventsRoot, expectedCoverageContractSha256,
         taskId: TASK_ID, changedFiles: [source], requiredTestPath: source,
         expectedPreflightPath: preflightPath, expectedPreflightSha256: sha256(preflightPath) });
     return { repoRoot, reviewsRoot, eventsRoot, source, command, preflightPath, selected, run };
@@ -93,7 +166,7 @@ it('rejects superseded symbolic focused success and modified retained source or 
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
 
-it('projects actual symbolic focused execution from the shared source relation without runner grammar', async () => {
+it('accepts a focused run of a case by its bound source without knowing the test runner', async () => {
     const f = await symbolicFixture();
     try {
         assert.deepEqual(inspectReviewerFocusedValidationCommand(f.command, f.repoRoot, TASK_ID),
@@ -105,6 +178,126 @@ it('projects actual symbolic focused execution from the shared source relation w
         assert.ok(fs.readFileSync(selected.entries[0].output_artifact_path, 'utf8').includes('<case id=refund-empty>passed</case>'));
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
+
+it('keeps a focused run after a preflight refresh that changes only its timestamp', async () => {
+    const f = await symbolicFixture();
+    try {
+        const original = f.selected().entries[0];
+        assert.ok(original, 'The original current native execution must be admitted before refreshing.');
+        const record = fs.readFileSync(original.artifact_path);
+        const output = fs.readFileSync(original.output_artifact_path);
+        const before = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+        const previousSha256 = sha256(f.preflightPath);
+        runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+            taskIntent: 'Ordinary symbolic focused evidence', changedFiles: [f.source], outputPath: f.preflightPath });
+        const after = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+        assert.notEqual(sha256(f.preflightPath), previousSha256);
+        delete before.budget_forecast.timestamp_utc;
+        delete after.budget_forecast.timestamp_utc;
+        assert.deepEqual(after, before, 'Only the allowed forecast timestamp changes in this native refresh.');
+        const selected = f.selected();
+        assert.equal(selected.entries.length, 1, selected.warnings.join('\n'));
+        assert.equal(selected.entries[0].artifact_sha256, original.artifact_sha256);
+        assert.deepEqual(fs.readFileSync(original.artifact_path), record);
+        assert.deepEqual(fs.readFileSync(original.output_artifact_path), output);
+        assert.deepEqual(inspectReviewerFocusedValidationCommand(f.command, f.repoRoot, TASK_ID),
+            { syntax_supported: true, target: f.source, violations: [] });
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+});
+
+it('refuses an earlier focused run after rework, a failed preflight or a failed review', async () => {
+    const f = await symbolicFixture();
+    try {
+        const original = f.selected().entries[0];
+        const record = fs.readFileSync(original.artifact_path), output = fs.readFileSync(original.output_artifact_path);
+        const snapshot = () => readValidationEventSnapshot(f.repoRoot, TASK_ID) as unknown as {
+            events: unknown[]; preflight_sha256: string; scope_content_sha256: string;
+            execution_preflight_identity?: { epoch_sha256: string; task_mode_sha256: string };
+        };
+        for (const eventType of ['REWORK_STARTED', 'PREFLIGHT_FAILED', 'REVIEW_GATE_FAILED',
+            'REVIEW_CYCLE_RESTART_FAILED', 'REVIEW_RECORDED']) {
+            const before = snapshot();
+            assert.ok(before.execution_preflight_identity, 'Native execution must capture its epoch identity.');
+            appendTaskEvent(path.join(f.repoRoot, 'garda-agent-orchestrator'), TASK_ID, eventType,
+                eventType === 'REVIEW_RECORDED' ? 'PASS' : eventType === 'REWORK_STARTED' ? 'INFO' : 'FAIL',
+                'Exercise the native recovery boundary.', eventType === 'REVIEW_RECORDED'
+                    ? { review_type: 'test', verdict: 'TEST REVIEW FAILED' } : {});
+            if (eventType === 'PREFLIGHT_FAILED') {
+                assert.throws(snapshot, /superseded by a failed or unfinished classification/u);
+                runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                    taskIntent: 'Ordinary symbolic focused evidence', changedFiles: [f.source], outputPath: f.preflightPath });
+            }
+            const after = snapshot();
+            assert.ok(after.execution_preflight_identity);
+            if (eventType === 'PREFLIGHT_FAILED') assert.notEqual(after.preflight_sha256, before.preflight_sha256);
+            else assert.equal(after.preflight_sha256, before.preflight_sha256);
+            assert.equal(after.scope_content_sha256, before.scope_content_sha256);
+            assert.equal(after.execution_preflight_identity.task_mode_sha256, before.execution_preflight_identity.task_mode_sha256);
+            assert.notEqual(after.execution_preflight_identity.epoch_sha256, before.execution_preflight_identity.epoch_sha256, eventType);
+            assert.equal(after.execution_preflight_identity.epoch_sha256, validationDigest(after.events[before.events.length]), eventType);
+            assert.equal(f.selected().entries.length, 0, `${eventType} must invalidate the previous native success.`);
+            assert.equal(inspectReviewerFocusedValidationCommand(f.command, f.repoRoot, TASK_ID).syntax_supported, false);
+            const fresh = await f.run();
+            assert.equal(fresh.exitCode, 0, fresh.outputLines.join('\n'));
+            assert.equal(f.selected().entries.length, 1, 'Fresh execution in the new epoch establishes current evidence.');
+        }
+        assert.deepEqual(fs.readFileSync(original.artifact_path), record);
+        assert.deepEqual(fs.readFileSync(original.output_artifact_path), output);
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+});
+
+it('does not accept an old focused run again when the file scope changes and then changes back', async () => {
+    const f = await symbolicFixture();
+    try {
+        assert.equal(f.selected().entries.length, 1);
+        for (const changedFiles of [[f.source, 'checks/driver'], [f.source]]) {
+            runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                taskIntent: 'Ordinary symbolic focused evidence', changedFiles, outputPath: f.preflightPath });
+            assert.equal(f.selected().entries.length, 0, 'A changed intermediate classification must not revive older GREEN.');
+        }
+        const fresh = await f.run();
+        assert.equal(fresh.exitCode, 0, fresh.outputLines.join('\n'));
+        assert.equal(f.selected().entries.length, 1, 'Actual execution in the new current context can establish new evidence.');
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+});
+
+for (const state of ['failed', 'cancelled', 'unfinished'] as const)
+    it(`rejects older focused success when a newer ${state} attempt follows an equivalent refresh`, async () => {
+        const f = await symbolicFixture();
+        const controller = new AbortController();
+        let pending: ReturnType<typeof runIntermediateCommandCommand> | undefined;
+        try {
+            const originalHash = sha256(f.preflightPath);
+            runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                taskIntent: 'Ordinary symbolic focused evidence', changedFiles: [f.source], outputPath: f.preflightPath });
+            assert.notEqual(sha256(f.preflightPath), originalHash);
+            assert.equal(f.selected().entries.length, 1, 'The equivalent refresh alone must preserve the original success.');
+            if (state === 'failed') {
+                const failed = await f.run(`${f.command} --fail`);
+                assert.notEqual(failed.exitCode, 0);
+            } else {
+                if (state === 'cancelled') controller.abort();
+                pending = runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                    commandSource: 'targeted-test', command: state === 'unfinished' ? `${f.command} --hold` : f.command,
+                    preflightPath: f.preflightPath, signal: controller.signal,
+                    ...(state === 'unfinished' ? { selectedCases: [{ source: f.source,
+                        case_id: 'refund-empty', selector: 'refund-empty' }] } : {}) });
+                if (state === 'cancelled') assert.notEqual((await pending).exitCode, 0);
+                else {
+                    const deadline = Date.now() + 10000;
+                    while (!fs.existsSync(path.join(f.repoRoot, 'checks/ready')) && Date.now() < deadline)
+                        await new Promise(resolve => setTimeout(resolve, 20));
+                    assert.equal(fs.existsSync(path.join(f.repoRoot, 'checks/ready')), true, 'Actual held child must start.');
+                }
+            }
+            assert.equal(f.selected().entries.length, 0, `The newer ${state} attempt must veto the older success.`);
+            assert.equal(inspectReviewerFocusedValidationCommand(f.command, f.repoRoot, TASK_ID).syntax_supported, false);
+        } finally {
+            controller.abort();
+            await pending;
+            fs.rmSync(f.repoRoot, { recursive: true, force: true });
+        }
+    });
 for (const duringExecution of [false, true]) it(`rejects captured helper changes ${duringExecution ? 'during' : 'after'} native execution`, async () => {
     const f = await symbolicFixture();
     try {
@@ -127,7 +320,7 @@ for (const duringExecution of [false, true]) it(`rejects captured helper changes
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
 
-it('admits a source-bound runner whose name overlaps legacy grammar', async () => {
+it('accepts a focused run bound to its source even when the runner has the name of a known tool', async () => {
     const f = await symbolicFixture({ bare: true, bareExecutable: 'mvn' });
     try {
         assert.equal(f.selected().entries.length, 1);
@@ -176,7 +369,40 @@ function nativeFixture(options: { source?: string; content?: string; baselineFil
     return { repoRoot, bundleRoot, reviewsRoot, eventsRoot, preflightPath, preflightSha256: sha256(preflightPath), scopeContentSha256 };
 }
 
-it('rejects native multi-target focused authority before filtering to changed source scope', async () => {
+it('projects an authenticated run into a fresh review context and retains it after canonical completion', async () => {
+    const source = 'tests/current.test.cjs';
+    const f = nativeFixture({ source, content: "require('node:test')('current', () => require('node:assert/strict').equal(1, 1));\n" });
+    const command = `node --test ${source}`;
+    const coverageContract = buildReviewCoverageContract({ reviewType: 'test', changedFiles: [source] });
+    const review = () => buildFocusedIntermediateValidationEvidence({ ...f, taskId: TASK_ID,
+        reviewType: 'test', changedFiles: [source], coverageContract });
+    const checks = () => readFinalCloseoutCheckResults({ ...f, taskId: TASK_ID, gates: [] }).selected_checks;
+    try {
+        const before = review();
+        assert.equal(before.status, 'NOT_AVAILABLE');
+        const result = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+            commandSource: 'targeted-test', command, preflightPath: f.preflightPath });
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        const after = review();
+        assert.equal(after.status, 'AVAILABLE', after.warnings.join('\n'));
+        assert.deepEqual(after.entries.map(entry => entry.command), [command]);
+        assert.equal(after.entries[0].coverage_contract_sha256, null);
+        assert.equal(after.scope_binding.coverage_contract_sha256, coverageContract.contract_sha256);
+        assert.deepEqual(before.entries, []);
+        const confirmed = checks();
+        assert.deepEqual(confirmed, { status: 'CONFIRMED', commands: [command], count_complete: true });
+        seedTaskQueue(f.repoRoot, TASK_ID, 'DONE');
+        assert.equal(checks().status, 'UNAVAILABLE', 'A DONE row alone cannot authenticate retained evidence.');
+        appendTaskEvent(f.bundleRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', 'Task completed.',
+            { status: 'PASSED', outcome: 'PASS', preflight_path: f.preflightPath });
+        assert.deepEqual(checks(), confirmed);
+        assert.deepEqual(withInvocationReadObservation(checks), confirmed);
+        fs.appendFileSync(path.join(f.repoRoot, source), '// changed after completion\n');
+        assert.equal(checks().status, 'UNAVAILABLE');
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+});
+
+it('keeps every native focused target visible beyond the changed source scope', async () => {
     const source = 'tests/changed.test.cjs', unrelated = 'tests/unrelated.test.cjs';
     const testBody = (name: string) => `require('node:test')(${JSON.stringify(name)}, () => require('node:assert/strict').equal(1, 1));\n`;
     const f = nativeFixture({ source, content: testBody('changed assertion'),
@@ -189,14 +415,83 @@ it('rejects native multi-target focused authority before filtering to changed so
             assert.equal(run.exitCode, 0, run.outputLines.join('\n'));
             const observations = readTaskOwnedFocusedIntermediateEvidence({ ...f, taskId: TASK_ID,
                 changedFiles: [source], expectedPreflightPath: f.preflightPath, expectedPreflightSha256: f.preflightSha256 });
-            const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
-            assert.equal(inspectReviewerFocusedValidationCommand(command, f.repoRoot, TASK_ID).syntax_supported, false,
-                JSON.stringify({ explicitCases: selectedCases?.length ?? 0,
-                    policy: preflight.profile_policy_snapshot?.review_trigger_policy ?? null,
-                    captured: observations.entries[0]?.selected_case_binding?.before.sources.map(item => item.path) }));
+            const inspection = inspectReviewerFocusedValidationCommand(command, f.repoRoot, TASK_ID);
+            assert.equal(inspection.syntax_supported, true, inspection.violations.join('\n'));
+            assert.deepEqual(inspection.targets, [source, unrelated]);
+            assert.ok(observations.entries[0]?.selected_case_binding?.before.sources.some(item => item.path === unrelated));
         }
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
+
+for (const refresh of [false, true])
+    it(`keeps historical RED raw-preflight admission strict ${refresh ? 'during refresh' : 'without refresh'}`, async () => {
+        const source = 'tests/raw-red.test.cjs', caseId = 'strict raw RED';
+        const root = 'garda-agent-orchestrator/runtime/tmp/raw-red/';
+        const f = nativeFixture({ source, baselineFiles: { 'red-runner.cjs': [
+            "const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;",
+            "const result = require('node:child_process').spawnSync(process.execPath,",
+            "  ['--test', '--test-reporter=tap', process.argv[2]], { env, stdio: 'inherit' });",
+            'process.exitCode = result.status ?? 1;', ''
+        ].join('\n') }, content: [
+            "const fs = require('node:fs');",
+            `require('node:test')(${JSON.stringify(caseId)}, () => {`,
+            `  fs.writeFileSync('${root}ready', 'ready');`,
+            '  const deadline = Date.now() + 15000;',
+            `  while (!fs.existsSync('${root}release')) {`,
+            "    if (Date.now() > deadline) throw new Error('release timeout');",
+            '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);',
+            '  }', "  require('node:assert/strict').equal(1, 2);", '});', ''
+        ].join('\n') });
+        const controller = new AbortController();
+        let pending: ReturnType<typeof runIntermediateCommandCommand> | undefined;
+        try {
+            seedTaskQueue(f.repoRoot, TASK_ID, 'IN_PROGRESS', 'default', 'Test-first: expected-red.');
+            fs.mkdirSync(path.join(f.repoRoot, root), { recursive: true });
+            const classify = () => runClassifyChangeCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                taskIntent: 'Native execution evidence', changedFiles: [source], outputPath: f.preflightPath });
+            classify();
+            const originalHash = sha256(f.preflightPath);
+            const before = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+            pending = runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+                commandSource: 'targeted-test', command: `node red-runner.cjs ${source}`,
+                expectFailure: true, preflightPath: f.preflightPath, signal: controller.signal,
+                selectedCases: [{ source, case_id: caseId, selector: source }] });
+            const deadline = Date.now() + 10000;
+            while (!fs.existsSync(path.join(f.repoRoot, root, 'ready')) && Date.now() < deadline)
+                await new Promise(resolve => setTimeout(resolve, 20));
+            if (!fs.existsSync(path.join(f.repoRoot, root, 'ready'))) {
+                controller.abort();
+                assert.fail((await pending).outputLines.join('\n'));
+            }
+            if (refresh) {
+                classify();
+                const after = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
+                assert.notEqual(sha256(f.preflightPath), originalHash);
+                delete before.budget_forecast.timestamp_utc; delete after.budget_forecast.timestamp_utc;
+                assert.deepEqual(after, before, 'Only the forecast timestamp changes during the failing child.');
+            }
+            fs.writeFileSync(path.join(f.repoRoot, root, 'release'), 'release');
+            const result = await pending;
+            // A RED counts only when its preflight stayed unchanged for the whole run. One observed across a refresh is
+            // refused at execution; its record is still retained and must fail the strict historical check below.
+            if (refresh) assert.match(result.outputLines.join('\n'), /INTERMEDIATE_COMMAND_FAILED/u);
+            assert.equal(result.exitCode === 0, !refresh, result.outputLines.join('\n'));
+            const event = readValidationEventSnapshot(f.repoRoot, TASK_ID).events
+                .filter(item => item.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED').at(-1);
+            assert.ok(event);
+            const admitted = intermediateEvidence.readBoundIntermediateCommandEvidence({ ...f,
+                taskId: TASK_ID, event, expectedFailure: true, executionOnly: true,
+                expectedPreflightPath: f.preflightPath, expectedPreflightSha256: originalHash,
+                expectedScopeContentSha256: f.scopeContentSha256 });
+            assert.equal(Boolean(admitted.entry), !refresh, 'Historical RED must retain its strict original raw-preflight boundary.');
+            const record = JSON.parse(fs.readFileSync(String(event.details?.artifact_path), 'utf8'));
+            assert.equal(record.scope_content_sha256_after, refresh ? null : f.scopeContentSha256);
+        } finally {
+            controller.abort();
+            await pending;
+            fs.rmSync(f.repoRoot, { recursive: true, force: true });
+        }
+    });
 
 it('retains current selected typecheck observations for focused validation', async () => {
     const source = 'tests/changed.test.cjs';
@@ -210,6 +505,7 @@ it('retains current selected typecheck observations for focused validation', asy
             changedFiles: [source], expectedPreflightPath: f.preflightPath,
             expectedPreflightSha256: f.preflightSha256 });
         assert.equal(observed.entries.length, 1, observed.warnings.join('\n'));
+        assert.equal(readFinalCloseoutCheckResults({ ...f, taskId: TASK_ID, gates: [] }).selected_checks.status, 'NONE');
         assert.deepEqual(inspectReviewerFocusedValidationCommand(command, f.repoRoot, TASK_ID),
             { syntax_supported: true, target: source, violations: [] });
         const failed = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
@@ -221,7 +517,7 @@ it('retains current selected typecheck observations for focused validation', asy
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
 
-it('rejects a directory suite operand hidden beside one selected test file', async () => {
+it('retains directory operands for semantic review without guessing the runner scope', async () => {
     const source = 'tests/changed.test.cjs', directory = 'tests/extra';
     const body = (name: string) => `require('node:test')(${JSON.stringify(name)}, () => require('node:assert/strict').equal(1, 1));\n`;
     const f = nativeFixture({ source, content: body('changed assertion'),
@@ -233,7 +529,11 @@ it('rejects a directory suite operand hidden beside one selected test file', asy
             const run = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
                 commandSource: 'targeted-test', command, preflightPath: f.preflightPath, selectedCases });
             assert.equal(run.exitCode, 0, run.outputLines.join('\n'));
-            assert.equal(inspectReviewerFocusedValidationCommand(command, f.repoRoot, TASK_ID).syntax_supported, false);
+            const proof = readTaskOwnedFocusedIntermediateEvidence({ ...f, taskId: TASK_ID, changedFiles: [source],
+                expectedPreflightPath: f.preflightPath, expectedPreflightSha256: f.preflightSha256 });
+            assert.equal(inspectReviewerFocusedValidationCommand(command, f.repoRoot, TASK_ID).syntax_supported, true);
+            assert.ok(proof.entries[0].selected_case_binding?.before.scope_operands?.includes(directory));
+            assert.equal(proof.entries[0].semantic_status, 'PENDING_INDEPENDENT_REVIEW');
         }
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
@@ -417,6 +717,38 @@ describe('task-owned focused intermediate evidence', () => {
         } finally { fs.rmSync(fixture.repoRoot, { recursive: true, force: true }); }
     });
 
+    it('summarizes final-report selected checks once per module command and never counts failed or stale runs', () => {
+        const fixture = nativeFixture();
+        const { preflightPath, preflightSha256, scopeContentSha256 } = fixture;
+        const bound = { preflightPath, preflightSha256, scopeContentSha256 };
+        const read = () => readFinalCloseoutCheckResults({ ...fixture, ...bound, taskId: TASK_ID,
+            gates: [{ gate: 'compile-gate', status: 'PASS' }] });
+        try {
+            // No checks yet: nothing is claimed.
+            assert.deepEqual(read().selected_checks, { status: 'NONE', commands: [], count_complete: true });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module billing', status: 'FAILED' });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module billing' }); // rerun after the fix
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module orders' });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module orders' }); // repeated run
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module stale',
+                afterScopeContentSha256: 'c'.repeat(64) }); // another file version
+            const results = read();
+            assert.equal(results.compile_gate, 'PASS');
+            assert.equal(results.task_test_gate, 'NOT_REQUIRED');
+            assert.deepEqual(results.selected_checks, { status: 'CONFIRMED',
+                commands: ['custom-runner --module orders', 'custom-runner --module billing'], count_complete: true });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module billing', status: 'FAILED' });
+            assert.deepEqual(read().selected_checks.commands, ['custom-runner --module orders']);
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module orders', status: 'FAILED' });
+            assert.equal(read().selected_checks.status, 'NONE');
+            // Without the current binding no run is confirmed and no count is reported.
+            const unbound = readFinalCloseoutCheckResults({ ...fixture, ...bound, preflightSha256: 'd'.repeat(64),
+                taskId: TASK_ID, gates: [] });
+            assert.deepEqual(unbound.selected_checks, { status: 'UNAVAILABLE', commands: [], count_complete: false });
+            assert.equal(unbound.compile_gate, 'NOT_REQUIRED');
+        } finally { fs.rmSync(fixture.repoRoot, { recursive: true, force: true }); }
+    });
+
     it('rejects altered output and changed native source scope for opaque command evidence', () => {
         const fixture = nativeFixture();
         const { preflightPath, preflightSha256, scopeContentSha256 } = fixture;
@@ -477,6 +809,38 @@ describe('task-owned focused intermediate evidence', () => {
         }
     });
 
+    it('keeps a successful command result apart from full, incomplete and stale evidence bindings', () => {
+        const fixture = makeFixture();
+        try {
+            appendEvidence(fixture); // stale: recorded before the current task cycle
+            appendTaskEvent(fixture.bundleRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Current cycle.', {});
+            appendEvidence(fixture); // full binding
+            appendEvidence({ ...fixture, omitEventOutputArtifactPath: true }); // incomplete output binding
+            appendTaskEvent(fixture.bundleRoot, TASK_ID, 'INTERMEDIATE_COMMAND_RUN', 'PASSED', 'Focused command.', {
+                command_source: 'targeted-test', command: `node scripts/node-foundation/build-scripts.cjs test.js ${TEST_PATH}`,
+                artifact_path: path.join(fixture.reviewsRoot, 'missing.json'), exit_code: 0 }); // incomplete event binding
+
+            const selection = readTaskOwnedFocusedIntermediateEvidence({ ...fixture, taskId: TASK_ID, changedFiles: [TEST_PATH] });
+
+            // Only the fully bound run is a confirmed PASS.
+            assert.equal(selection.entries.length, 1, selection.warnings.join('\n'));
+            assert.equal(selection.entries[0].status, 'PASSED');
+            assert.equal(selection.entries[0].exit_code, 0);
+            assert.equal(selection.rejected_candidate_count, 3);
+            const unconfirmed = '(recorded run outcome=PASSED, exit_code=0; result not confirmed) rejected: ';
+            const stale = selection.warnings.find(warning => warning.includes(unconfirmed + 'stale or foreign task/cycle binding'));
+            assert.ok(stale, selection.warnings.join('\n'));
+            const missingOutput = selection.warnings.find(warning => warning.includes(unconfirmed)
+                && warning.includes('missing or invalid field(s) output_artifact_path'));
+            assert.ok(missingOutput, selection.warnings.join('\n'));
+            const missingHash = selection.warnings.find(warning => warning.includes(unconfirmed
+                + 'evidence incomplete: missing or invalid event field(s) artifact_sha256'));
+            assert.ok(missingHash, selection.warnings.join('\n'));
+        } finally {
+            fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
+        }
+    });
+
     it('rejects failed, foreign, scope-mismatched, and tampered evidence with actionable warnings', () => {
         const fixture = makeFixture();
         try {
@@ -517,6 +881,8 @@ describe('task-owned focused intermediate evidence', () => {
         const coverageContractSha256 = 'b'.repeat(64);
         try {
             appendTaskEvent(fixture.bundleRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Current cycle.', {});
+            appendEvidence({ ...fixture, preflightPath, preflightSha256 });
+            appendEvidence({ ...fixture, preflightPath, preflightSha256, coverageContractSha256: 'd'.repeat(64) });
             appendEvidence({
                 ...fixture,
                 preflightPath,
@@ -545,8 +911,10 @@ describe('task-owned focused intermediate evidence', () => {
             assert.equal(selection.entries.length, 1);
             assert.equal(selection.entries[0].preflight_sha256, preflightSha256);
             assert.equal(selection.entries[0].coverage_contract_sha256, coverageContractSha256);
-            assert.equal(selection.rejected_candidate_count, 1);
-            assert.ok(selection.warnings.some((warning) => warning.includes('does not match the current review context')));
+            assert.equal(selection.rejected_candidate_count, 3);
+            assert.ok(selection.warnings.some(warning => warning.includes('preflight binding does not match')));
+            assert.ok(selection.warnings.some(warning => warning.includes('coverage binding does not match')));
+            assert.ok(selection.warnings.some(warning => warning.includes('lacks a coverage binding')));
         } finally {
             fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
         }
@@ -699,7 +1067,7 @@ describe('task-owned focused intermediate evidence', () => {
     });
 });
 
-it('Q5 focused evidence shares the verified immutable navigation timeline', () => {
+it('focused evidence uses the verified task history without copying it', () => {
     const f = makeFixture();
     try {
         appendEvidence(f);
@@ -713,7 +1081,7 @@ it('Q5 focused evidence shares the verified immutable navigation timeline', () =
     } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
 });
 
-it('indexed selected-case validation avoids reparsing history across real focused evidence consumers', async () => {
+it('repeated reads of selected-case evidence parse the task history once', async () => {
     const f = await symbolicFixture();
     try {
         const native = f.selected(); assert.ok(native.entries.length > 0);

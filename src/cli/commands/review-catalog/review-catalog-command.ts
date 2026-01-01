@@ -14,7 +14,7 @@ import {
     readReviewCatalogMigrationContext,
     REVIEW_CATALOG_MIGRATION_OPERATION
 } from './review-catalog-migration';
-import { buildReviewCatalogManagementPlan } from './review-catalog-plan';
+import { bindReviewCatalogSkillRiskPlan, buildReviewCatalogManagementPlan } from './review-catalog-plan';
 import {
     readReviewCatalogManagedState,
     resolveReviewCatalogRoots
@@ -48,6 +48,7 @@ const INSPECTION_OPTIONS = {
 
 const GUARDED_PHASE_OPTIONS = {
     ...SHARED_OPTIONS,
+    '--accept-risk': { key: 'acceptRisk', type: 'string[]' },
     '--confirm': { key: 'confirm', type: 'boolean' },
     '--apply': { key: 'apply', type: 'boolean' },
     '--expected-state-sha256': { key: 'expectedStateSha256', type: 'string' },
@@ -229,10 +230,14 @@ function handleInspection(
 
 function executeGuardedPlan(
     roots: ReviewCatalogCommandRoots,
-    plan: ReviewCatalogManagementPlan,
+    basePlan: ReviewCatalogManagementPlan,
     options: ParsedOptionsRecord,
     readCurrentStateSha256: () => string
 ): Record<string, unknown> {
+    const plan = bindReviewCatalogSkillRiskPlan(roots, basePlan, stringArrayOption(options, 'acceptRisk') ?? []);
+    const result = (transaction: Parameters<typeof buildMutationCommandResult>[1]) => ({
+        ...buildMutationCommandResult(plan, transaction), skill_content_bindings: plan.skill_content_bindings
+    });
     const confirm = options.confirm === true;
     const apply = options.apply === true;
     if (confirm && apply) {
@@ -240,7 +245,7 @@ function executeGuardedPlan(
     }
     if (!confirm && !apply) {
         assertPreviewOnlyOptionsAbsent(options);
-        return printResult(buildMutationCommandResult(plan, null), options);
+        return printResult(result(null), options);
     }
     if (confirm) {
         if (options.confirmationReceiptSha256 !== undefined) {
@@ -257,7 +262,7 @@ function executeGuardedPlan(
             readCurrentStateSha256
         });
         return printResult({
-            ...buildMutationCommandResult(plan, null),
+            ...result(null),
             mode: 'confirmation',
             status: confirmation.status,
             confirmation_receipt_sha256: confirmation.confirmation_receipt_sha256,
@@ -284,7 +289,7 @@ function executeGuardedPlan(
         confirmationReceiptSha256: stringOption(options, 'confirmationReceiptSha256') || '',
         readCurrentStateSha256
     });
-    return printResult(buildMutationCommandResult(plan, transaction), options);
+    return printResult(result(transaction), options);
 }
 
 function handleMutation(

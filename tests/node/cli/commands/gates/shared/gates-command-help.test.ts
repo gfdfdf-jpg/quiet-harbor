@@ -11,7 +11,6 @@ import {
     buildTaskIdSyntaxRemediationMessage
 } from '../../../../../../src/cli/commands/gate-command-help';
 import { getAllShimmedGateNames } from '../../../../../../src/compat/shim-registry';
-import { REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE } from '../../../../../../src/gates/review-remediation/review-remediation-impact-template';
 import { splitCommandLine } from '../../../../../../src/cli/commands/gates';
 
 import {
@@ -117,7 +116,11 @@ describe('cli/commands/gates command help and syntax remediation', () => {
             },
             {
                 argv: ['gate', 'full-suite-validation', '--help'],
-                expectedSnippets: ['gate full-suite-validation', '--task-id "<task-id>"', '--preflight-path']
+                expectedSnippets: ['gate task-test-validation', '--task-id "<task-id>"', '--preflight-path']
+            },
+            {
+                argv: ['gate', 'task-test-validation', '--help'],
+                expectedSnippets: ['gate task-test-validation', '--task-id "<task-id>"', '--preflight-path']
             },
             {
                 argv: ['gate', 'restart-coherent-cycle', '--help'],
@@ -131,7 +134,7 @@ describe('cli/commands/gates command help and syntax remediation', () => {
                 expectedSnippets: [
                     'gate record-review-result',
                     'close or release the delegated reviewer after the receipt persists',
-                    'With --check-only, validate the draft against the current launch and findings contract',
+                    'With --check-only, print the draft validation diagnostics or derived verdict',
                     '--reviewer-execution-mode "delegated_subagent"'
                 ]
             },
@@ -156,6 +159,26 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         }
     });
 
+    it('prints gate help for a lone help argument after the gate name, like task help', async () => {
+        const { handleGate } = await import('../../../../../../src/cli/commands/gate-command');
+        const logs: string[] = [];
+        const originalLog = console.log;
+        console.log = (...values: unknown[]) => { logs.push(values.map(String).join(' ')); };
+        try {
+            await handleGate(['next-step', 'help']);
+            await handleGate(['task-reset', 'HELP']);
+        } finally {
+            console.log = originalLog;
+        }
+        assert.equal(logs.length, 2);
+        // Colored help styles every flag separately.
+        const [nextStepHelp, taskResetHelp] = logs.map(stripAnsi);
+        assert.ok(nextStepHelp.includes('gate next-step') && nextStepHelp.includes('Usage'), nextStepHelp);
+        assert.ok(taskResetHelp.includes('gate task-reset') && taskResetHelp.includes('Usage'), taskResetHelp);
+        assert.match(taskResetHelp, /fresh operator approval/u);
+        assert.match(taskResetHelp, /--reopen --one-action --confirm --operator-confirmed yes --operator-confirmed-at-utc/u);
+    });
+
     it('documents a single full-suite repair child and the authorized materialization command', () => {
         const help = buildGateHelpText('materialize-full-suite-repair-task');
         assert.match(help, /one or more meaningful linked children/u);
@@ -171,7 +194,7 @@ describe('cli/commands/gates command help and syntax remediation', () => {
             assert.equal(result.exitCode, 0, gateName);
             assert.equal(result.errors.length, 0, gateName);
             const combinedOutput = result.logs.join('\n');
-            assert.ok(combinedOutput.includes(`gate ${gateName}`), gateName);
+            assert.ok(combinedOutput.includes(`gate ${gateName === 'full-suite-validation' ? 'task-test-validation' : gateName}`), gateName);
             assert.ok(combinedOutput.includes('Usage'), gateName);
             assert.ok(!combinedOutput.includes('TaskId must not be empty'), gateName);
             assert.ok(!combinedOutput.includes('ReviewType must not be empty'), gateName);
@@ -189,7 +212,7 @@ describe('cli/commands/gates command help and syntax remediation', () => {
             .map(match => match[1]);
         assert.deepEqual(
             documentedGates.sort(),
-            getAllShimmedGateNames().sort(),
+            getAllShimmedGateNames().map(name => name === 'full-suite-validation' ? 'task-test-validation' : name).sort(),
             'the reference inventory must contain every dispatched gate exactly once and no unknown gates'
         );
         assert.ok(inventory[1].includes('`garda gate --help`'));
@@ -255,7 +278,7 @@ describe('cli/commands/gates command help and syntax remediation', () => {
             assert.ok(errorOutput.includes(`Canonical task-id syntax for '${gateName}'`), gateName);
             const expectedSuggestedCommand = gateName === 'next-step'
                 ? 'Suggested command: node bin/garda.js next-step "T-008" --repo-root "."'
-                : `Suggested command: node bin/garda.js gate ${gateName} --task-id "T-008"`;
+                : `Suggested command: node bin/garda.js gate ${gateName === 'full-suite-validation' ? 'task-test-validation' : gateName} --task-id "T-008"`;
             assert.ok(errorOutput.includes(expectedSuggestedCommand), gateName);
             const suggestedLine = errorOutput
                 .split('\n')
@@ -359,8 +382,7 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         const helpOutput = stripAnsi(buildGateHelpText('record-reviewer-delegation-started', path.resolve('.')));
 
         assert.ok(helpOutput.includes('Launch a real subagent using built-in tools'));
-        assert.ok(helpOutput.includes('if for some reason that is impossible right now, you must stop and report this to the user'));
-        assert.ok(helpOutput.includes('this is expected behavior in this repository'));
+        assert.ok(helpOutput.includes('only when this client cannot start any reviewer at all, stop and report this to the user'));
         assert.ok(helpOutput.includes('Provider-owned placeholders are --reviewer-identity, --provider-invocation-id, and --attestation-source'));
         assert.ok(helpOutput.includes('--reviewer-identity "<agent:resolved-provider-reviewer-id-from-delegated-agent>"'));
         assert.ok(helpOutput.includes('--provider-invocation-id "<provider-owned invocation id from delegated reviewer launch result>"'));
@@ -373,10 +395,11 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         assertNoDefaultReviewerReservationGuidance(helpOutput);
     });
 
-    it('shows every impact analysis field in the restart help and the CLI reference', () => {
+    it('describes the review restart without any form for the agent to fill in', () => {
         const helpOutput = stripAnsi(buildGateHelpText('restart-review-cycle', path.resolve('.')));
-        assert.ok(helpOutput.includes(REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE));
-        assert.ok(fs.readFileSync('docs/cli-reference.md', 'utf8').includes(REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE));
+        assert.match(helpOutput, /comparing the changed files with the previous review/u);
+        assert.doesNotMatch(helpOutput, /--impact-analysis|<analysis>/u);
+        assert.doesNotMatch(fs.readFileSync('docs/cli-reference.md', 'utf8'), /--impact-analysis|<analysis>/u);
     });
 
     it('explains one-shot reviewer launch as the default in prepare launch help', () => {
@@ -495,7 +518,8 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         assert.ok(combinedOutput.includes('--expect-failure'));
         assert.ok(combinedOutput.includes('Test-first: expected-red'));
         assert.ok(combinedOutput.includes('unexpected pass'));
-        assert.ok(combinedOutput.includes('test-only preflight'));
+        assert.ok(combinedOutput.includes('build, compile, dependency or timeout failure'));
+        assert.ok(combinedOutput.includes('same --command and --command-source'));
     });
 
     it('advertises recipe execution without raw command or budget overrides', async () => {

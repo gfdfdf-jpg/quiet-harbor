@@ -113,7 +113,6 @@ describe('gates/task-audit-summary', () => {
 
     describe('integrity failure blocking', () => {
         it('reports BLOCKED when integrity_status is FAILED despite completion gate pass', () => {
-            // Write events with a COMPLETION_GATE_PASSED but corrupt the integrity
             writeEvent(eventsDir, TASK_ID, {
                 timestamp_utc: '2026-01-01T00:00:01.000Z',
                 task_id: TASK_ID,
@@ -121,7 +120,6 @@ describe('gates/task-audit-summary', () => {
                 outcome: 'PASS',
                 integrity: { schema_version: 1, task_sequence: 0, prev_event_sha256: 'x', event_sha256: 'y' }
             });
-            // Write a second event with a deliberately broken chain
             writeEvent(eventsDir, TASK_ID, {
                 timestamp_utc: '2026-01-01T00:00:02.000Z',
                 task_id: TASK_ID,

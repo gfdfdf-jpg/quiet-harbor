@@ -74,9 +74,3 @@ export function buildProjectMemoryStatusTextCatalog(): Readonly<Record<ProjectMe
         }
     });
 }
-
-export function listProjectMemoryStatusTextCatalogIds(
-    catalog: Readonly<Record<string, LocalUiLocalizedText>> = buildProjectMemoryStatusTextCatalog()
-): string[] {
-    return Object.keys(catalog).sort();
-}

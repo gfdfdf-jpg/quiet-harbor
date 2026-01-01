@@ -30,11 +30,11 @@ const CASES: Case[] = [
     { kind: 'edit-test', step: 27, gate: 'required-reviews-check', reviews: ['code:FULL', 'test:FULL', 'test:DELTA'] },
     // The code reviewer finished, unrecorded: a document change records it and repeats nothing.
     { kind: 'edit-document', step: 20, gate: 'record-review-result', reviews: ['code:FULL', 'test:FULL'] },
-    // Operator answer 1: the finished code review is recorded against its tree, then the small fix repeats it in DELTA.
+    // The finished code review is recorded against its tree, then the small fix repeats it in DELTA.
     { kind: 'edit-production', step: 20, gate: 'record-review-result', reviews: ['code:FULL', 'code:DELTA', 'test:FULL'] },
-    // Operator answer 1: the finished test review is recorded; the small fix repeats code and test in DELTA.
+    // The finished test review is recorded; the small fix repeats code and test in DELTA.
     { kind: 'edit-production', step: 26, gate: 'record-review-result', reviews: ['code:FULL', 'test:FULL', 'code:DELTA', 'test:DELTA'] },
-    // Operator answer 1 for a test fix: the finished test review is recorded against its tree (its upstream code
+    // For a test fix, the finished test review is recorded against its tree (its upstream code
     // review counts on that tree); the small test fix repeats only the test review, in DELTA.
     { kind: 'edit-test', step: 26, gate: 'record-review-result', reviews: ['code:FULL', 'test:FULL', 'test:DELTA'] }
 ];

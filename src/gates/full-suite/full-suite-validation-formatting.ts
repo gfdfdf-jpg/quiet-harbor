@@ -4,10 +4,35 @@ import {
     formatFullSuitePerformanceGuidance,
     formatFullSuiteTimeoutForecast
 } from './full-suite-validation-config';
-import type { FullSuiteValidationResult } from './full-suite-validation-types';
+import type { FullSuiteFailureEvidence, FullSuiteValidationResult } from './full-suite-validation-types';
 
 function formatNullableDurationMs(value: number | null): string {
     return typeof value === 'number' && Number.isFinite(value) ? String(value) : 'null';
+}
+
+function formatFailureEvidence(evidence: FullSuiteFailureEvidence): string[] {
+    const lines = [
+        'FailureEvidence: '
+        + `summary=${evidence.summary_artifact_path}; `
+        + `copied_logs=${evidence.copied_logs_count}; `
+        + `kind=${evidence.failure_kind}; `
+        + `top_failures=${evidence.top_failures.length}`
+    ];
+    if (evidence.top_failures.length > 0) {
+        lines.push('TopFailures:');
+        for (const failure of evidence.top_failures.slice(0, 5)) {
+            const detailParts = [
+                `kind=${failure.kind}`,
+                failure.test_name ? `test=${failure.test_name}` : null,
+                failure.file_path ? `file=${failure.line ? `${failure.file_path}:${failure.line}` : failure.file_path}` : null,
+                failure.artifact_path ? `artifact=${failure.artifact_path}` : null,
+                failure.source_path && failure.source_path !== failure.artifact_path ? `source=${failure.source_path}` : null,
+                `summary=${failure.summary}`
+            ].filter((part): part is string => part !== null);
+            lines.push(`  - ${detailParts.join('; ')}`);
+        }
+    }
+    return lines;
 }
 
 function buildFullSuiteValidationOutputLines(result: FullSuiteValidationResult): string[] {
@@ -45,27 +70,7 @@ function buildFullSuiteValidationOutputLines(result: FullSuiteValidationResult):
         );
     }
     if (result.failure_evidence) {
-        lines.push(
-            'FailureEvidence: '
-            + `summary=${result.failure_evidence.summary_artifact_path}; `
-            + `copied_logs=${result.failure_evidence.copied_logs_count}; `
-            + `kind=${result.failure_evidence.failure_kind}; `
-            + `top_failures=${result.failure_evidence.top_failures.length}`
-        );
-        if (result.failure_evidence.top_failures.length > 0) {
-            lines.push('TopFailures:');
-            for (const failure of result.failure_evidence.top_failures.slice(0, 5)) {
-                const detailParts = [
-                    `kind=${failure.kind}`,
-                    failure.test_name ? `test=${failure.test_name}` : null,
-                    failure.file_path ? `file=${failure.line ? `${failure.file_path}:${failure.line}` : failure.file_path}` : null,
-                    failure.artifact_path ? `artifact=${failure.artifact_path}` : null,
-                    failure.source_path && failure.source_path !== failure.artifact_path ? `source=${failure.source_path}` : null,
-                    `summary=${failure.summary}`
-                ].filter((part): part is string => part !== null);
-                lines.push(`  - ${detailParts.join('; ')}`);
-            }
-        }
+        lines.push(...formatFailureEvidence(result.failure_evidence));
     }
     if (typeof result.duration_ms === 'number') {
         lines.push(`DurationMs: ${result.duration_ms}`);
@@ -142,7 +147,7 @@ function buildFullSuiteValidationOutputLines(result: FullSuiteValidationResult):
     }
 
     const visibleSavingsLine = formatVisibleSavingsLine(result.output_telemetry, {
-        label: 'full-suite-validation'
+        label: 'task-test-validation'
     });
     if (visibleSavingsLine) {
         lines.push(visibleSavingsLine);
@@ -177,7 +182,7 @@ export function buildFullSuiteValidationOutputTelemetry(
             }
         );
         const nextVisibleLine = formatVisibleSavingsLine(nextTelemetry, {
-            label: 'full-suite-validation'
+            label: 'task-test-validation'
         });
         telemetry = nextTelemetry;
         if (nextVisibleLine === previousVisibleLine) {

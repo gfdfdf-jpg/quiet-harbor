@@ -5,6 +5,13 @@
     "nativeLabel": "Tiếng Việt"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Kiểm tra trạng thái hệ thống",
+    "systemStateCheckHelp": "Quá trình kiểm tra đọc tất cả tác vụ và có thể mất một lúc.",
+    "systemStateCollecting": "Đang thu thập thông tin…",
+    "systemStateCheckingIntegrity": "Đang kiểm tra tính toàn vẹn của hệ thống…",
+    "systemStateCheckError": "Không thể kiểm tra trạng thái hệ thống.",
+    "systemStateRetry": "Thử lại",
+    "taskDetailLoadError": "Không thể tải chi tiết nhiệm vụ.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Đang tải báo cáo không gian làm việc...",
     "tasksTab": "Nhiệm vụ",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Trung bình",
     "profileFindingLow": "Thấp",
     "profileFindingResidualRisk": "Rủi ro còn lại",
+    "profileFindingFixTogether": "Nếu một phát hiện chặn quá trình đánh giá, hãy sửa tất cả phát hiện trong lần đánh giá đó",
     "profileFollowUpTaskProfileTitle": "Hồ sơ tác vụ theo dõi",
     "profileFollowUpTaskProfileHelp": "Chọn hồ sơ cho các tác vụ F được tạo. Nhẹ hơn một mức theo thứ tự nghiêm ngặt → cân bằng → nhanh; nhanh vẫn giữ nguyên. Hồ sơ tùy chỉnh và chỉ tài liệu sẽ kế thừa hồ sơ cha một cách an toàn.",
     "profileFollowUpTaskProfileMode": "Chế độ chọn",
@@ -252,9 +260,13 @@
     "events": "Sự kiện",
     "gatePass": "Gate đạt",
     "gateFail": "Gate lỗi",
-    "fullSuiteState": "Trạng thái kiểm tra đầy đủ",
-    "fullSuiteDuration": "Thời lượng kiểm tra đầy đủ",
-    "fullSuiteTitle": "Kiểm tra đầy đủ",
+    "fullSuiteState": "Trạng thái kiểm thử tác vụ",
+    "fullSuiteDuration": "Thời lượng kiểm thử tác vụ",
+    "fullSuiteTitle": "Xác thực kiểm thử tác vụ",
+    "fullSuiteTimelinePassed": "Các kiểm thử của tác vụ đã đạt.",
+    "fullSuiteTimelineFailed": "Các kiểm thử của tác vụ đã thất bại.",
+    "fullSuiteTimelineWarned": "Quá trình xác thực kiểm thử tác vụ đã ghi nhận một cảnh báo.",
+    "fullSuiteTimelineSkipped": "Đã bỏ qua xác thực kiểm thử tác vụ.",
     "fullSuiteCommand": "Lệnh",
     "fullSuitePlacement": "Vị trí",
     "fullSuiteFreshness": "Độ mới",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Cách sửa:",
     "taskCommandDiscard": "Đóng không thực thi",
     "taskCommandDiscardDescription": "Đóng tác vụ này thành DONE qua gate task-reset được bảo vệ sau khi xóa runtime artifacts. Nếu cần, UI cục bộ chuẩn bị trạng thái sẵn sàng task-reset đã kiểm toán cho hành động đã xác nhận này và khôi phục setting tắt trước đó.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Thoi gian cho lenh full-suite duoc de xuat:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Thời gian chờ đề xuất cho lệnh kiểm thử tác vụ:",
     "fullSuiteTimeoutForecastRecentRuns": "gan nhat",
     "fullSuiteTimeoutForecastRunsAverage": "lan chay trung binh",
     "fullSuiteTimeoutForecastMaximum": "toi da",
     "fullSuiteTimeoutForecastSafetyMargin": "bien an toan vuot muc toi da",
     "fullSuiteTimeoutForecastMinimum": "20%, nhung toi thieu 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "khong co lich su thoi luong full-suite gan day phu hop; dung thoi gian cho da cau hinh",
+    "fullSuiteTimeoutForecastConfiguredReason": "Không có lịch sử thời lượng kiểm thử tác vụ gần đây phù hợp; dùng thời gian chờ đã cấu hình",
     "fullSuiteTimeoutBlocker": "Hết thời gian sẽ chặn tác vụ",
     "fullSuiteTimeoutRetryCount": "Số lần thử lại khi hết thời gian",
     "fullSuiteTimeoutMaxAttempts": "Số lần thử tối đa khi hết thời gian",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "Tệp đã đổi",
     "qualityGateAnswers": "Câu trả lời quy tắc",
     "qualityGateTimelineEvents": "Sự kiện timeline"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Các lần hết thời gian kiểm thử tác vụ lặp lại được báo cáo như cảnh báo và không chặn hoàn tất."
+        },
+        "false": {
+          "description": "Các lần hết thời gian kiểm thử tác vụ lặp lại chặn hoàn tất tác vụ và đề xuất tác vụ sửa lỗi."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

@@ -1,11 +1,15 @@
 import { selectConfiguredTaskTests, runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../task-test-selection-fixtures';
 import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { resolveNextStep as inspectNextStep } from '../../../../src/gates/next-step/next-step';
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { taskCadenceHeadPath } from '../../../../src/gate-runtime/timeline/task-cadence-runtime';
 import { admitNativeReviewCadence } from '../../../../src/gates/review-attempts/review-cadence-admission';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import * as os from 'node:os';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -40,8 +44,10 @@ import {
     assessQualityChecklistAnswersTemplateFile
 } from '../../../../src/gates/quality-checklist';
 import {
-    readQualityChecklistReadiness
+    readQualityChecklistReadiness,
+    TRUST_BOUNDARY_CITED_CASE_RUN_NOTE
 } from '../../../../src/gates/next-step/next-step-quality-checklist-readiness';
+import { TRUST_BOUNDARY_ANALYSIS_RULE_ID, TRUST_BOUNDARY_NEGATIVE_PATH_KINDS } from '../../../../src/core/trust-boundary-analysis';
 import {
     createNextStepEffectExecutor,
     createNextStepEffectPlanner
@@ -67,15 +73,22 @@ import { readReviewArtifactState } from '../../../../src/gates/next-step/next-st
 import { validationDigest } from '../../../../src/core/project-validation-identity';
 import { retainedNativeCaseOutput } from '../../../../src/gates/review/native-case-semantics';
 import type { QualityValidationObligation } from '../../../../src/gates/quality-checklist/quality-checklist-validation-phases';
-import { readValidationEvents } from '../../../../src/gates/project-validation/attempt-evidence';
+import { readValidationEvents, recordValidationEvent } from '../../../../src/gates/project-validation/attempt-evidence';
+import { freezeValidationRecipe } from '../../../../src/gates/project-validation/authority';
 import { inspectFullSuiteReports, startFullSuiteReports } from '../../../../src/gates/full-suite/full-suite-report-evidence';
 import { collectFullSuiteValidationEvidence } from '../../../../src/gates/completion/completion-full-suite-evidence';
+import { buildFullSuiteValidationEvidence } from '../../../../src/gates/review-context/review-context-validation-evidence';
 import { collectOrderedTimelineEvents } from '../../../../src/gates/completion/completion-evidence';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
+import { splitCommandLine } from '../../../../src/core/command-line';
+import { NativeWalkOwner, waitForOwner } from '../../synthetic/engine/walk-native-owner';
+import { readValidationRecipeRuns } from '../../../../src/gates/project-validation/recipe-runs';
+import { interruptPublication } from '../../synthetic/engine/walk-publication-interrupt';
 import { createTempRepo, loadTaskEntryRulePack, runEnterTaskMode, runHandshakeForTask,
     runShellSmokeForTask, seedInitAnswers, seedTaskQueue } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 
-function declaredNavigationFixture(disabled = false, delayed = false, twoRecipes = false,
-    reportMode?: 'fresh' | 'stale' | 'missing', passingCase = false) {
+function declaredNavigationFixture(disabled = false, waitForRelease = false, twoRecipes = false,
+    reportMode?: 'fresh' | 'stale' | 'missing', passingCase = false, bundleIgnored = false) {
     const repoRoot = createTempRepo(), taskId = 'T-declared-navigation';
     const bundle = path.join(repoRoot, 'garda-agent-orchestrator');
     const configPath = path.join(bundle, 'live/config/workflow-config.json');
@@ -108,21 +121,23 @@ function declaredNavigationFixture(disabled = false, delayed = false, twoRecipes
     fs.writeFileSync(path.join(repoRoot, 'driver'), passingCase
         ? "require('node:assert/strict').match(require('node:fs').readFileSync('src/domain/catalog.ts','utf8'), /changed = 1/);"
             + "process.stdout.write('TAP version 13\\n1..1\\nok 1 - declared case\\n');"
-        : delayed
-        ? 'setTimeout(() => process.stdout.write("opaque output"), 1500);'
+        : waitForRelease
+        ? 'const fs = require("node:fs"); const poll = setInterval(() => {'
+            + 'if (fs.existsSync(".git/release-validation")) { clearInterval(poll); process.stdout.write("opaque output"); }'
+            + '}, 10);'
         : 'process.stdout.write("opaque output");');
     const manifest = { schema_version: 1, recipes: [{
         id: 'neutral', purpose: 'test', executable: process.execPath, argv: ['driver', { target: 'opaque-1' }],
         cwd: '.', environment: {}, inputs: [{ path: 'src/domain/catalog.ts', role: 'source' },
             { path: 'RootSuite', role: 'test' }, { path: 'driver', role: 'helper' }],
         targets: [{ id: 'opaque-1', source: 'RootSuite', selector: 'declared case' }],
-        timeout_ms: 5000, max_attempts: 3, max_output_bytes: 1024, max_input_bytes: 65536,
+        timeout_ms: waitForRelease ? 120_000 : 5000, max_attempts: 3, max_output_bytes: 1024, max_input_bytes: 65536,
         required_capabilities: [], result_format: 'tap'
     }] };
     if (twoRecipes) manifest.recipes.push({ ...manifest.recipes[0], id: 'second' });
     fs.writeFileSync(path.join(repoRoot, 'recipes.json'), JSON.stringify(manifest));
     seedInitAnswers(repoRoot); seedTaskQueue(repoRoot, taskId, 'TODO', 'default', '', 'Declared validation navigation');
-    fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/runtime/\nreports/\n');
+    fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/' + (bundleIgnored ? '' : 'runtime/') + '\nreports/\n');
     initializeGitRepo(repoRoot);
     handleWorkflow(['set', '--target-root', repoRoot, '--project-validation-contract', 'recipes.json',
         ...(reportMode ? ['--full-suite-report-files', JSON.stringify([{ path: 'reports/suite.xml', max_bytes: 4096 }])] : []),
@@ -147,6 +162,7 @@ function declaredNavigationFixture(disabled = false, delayed = false, twoRecipes
     fs.writeFileSync(answersPath, JSON.stringify({ ...answerTemplate, answers }));
     const starts = () => readValidationEvents(repoRoot, taskId).filter(e => e.event_type === 'PROJECT_VALIDATION_STARTED');
     return { repoRoot, taskId, starts, preflightPath, cleanup: () => removeTempRepoWithRetry(repoRoot),
+        release: () => fs.writeFileSync(path.join(repoRoot, '.git/release-validation'), ''),
         publish: () => runQualityChecklistCommand({ repoRoot, taskId, preflightPath, answersPath, emitMetrics: false }),
         next: () => resolveNextStep({ repoRoot, taskId }),
         compile: async () => {
@@ -283,15 +299,20 @@ describe('native full-suite declared report channel', () => {
             };
             assert.equal(artifact.exit_code, 0, 'The actual test process completed successfully in every report scenario.');
             assert.equal(artifact.report_attempts.length, 1);
-            if (mode !== 'fresh') {
-                assert.notEqual(suite.exitCode, 0, suite.outputText);
-                assert.equal(artifact.status, 'FAILED');
-                assert.equal(inspect().attempts[0].violations.length, 1);
-                return;
-            }
             assert.equal(suite.exitCode, 0, suite.outputText);
             assert.equal(artifact.status, 'PASSED');
             assert.deepEqual(completionErrors(), []);
+            const projected = () => buildFullSuiteValidationEvidence({ repoRoot: f.repoRoot, taskId: f.taskId,
+                reviewType: 'code', preflightPath: f.preflightPath, preflightSha256: fileSha256(f.preflightPath) });
+            if (mode !== 'fresh') {
+                assert.equal(artifact.report_attempts[0].violations.length, 1);
+                assert.throws(inspect, /Failed declared reports cannot become accepted full-suite evidence/u);
+                assert.ok(projected()?.warnings.some(warning => warning.includes(artifact.report_attempts[0].violations[0])),
+                    'The existing reviewer receives the concrete optional report observation.');
+                assert.equal(f.next().next_gate, 'build-review-context', f.next().reason);
+                assert.ok(fs.existsSync((await f.review()).outputPath));
+                return;
+            }
             assert.equal(artifact.output_artifact_path, null, 'Clean stdout retention policy remains unchanged.');
             const proof = inspect();
             assert.match(proof.texts[0], /<case id="declared case">passed<\/case>/);
@@ -301,8 +322,10 @@ describe('native full-suite declared report channel', () => {
             assert.deepEqual(inspect().texts, proof.texts);
             fs.appendFileSync(path.join(f.repoRoot, proof.attempts[0].output_path), 'tampered');
             assert.throws(inspect, /output changed/);
-            assert.match(completionErrors().join('\n'), /report evidence rejected/);
-            assert.equal(f.next().next_gate, 'full-suite-validation', f.next().reason);
+            assert.deepEqual(completionErrors(), []);
+            assert.match(projected()?.warnings.join('\n') ?? '',
+                /Optional report adapter finding: Error: Retained full-suite report output changed\./u);
+            assert.ok(['build-review-context', 'record-review-routing'].includes(f.next().next_gate ?? ''), f.next().reason);
             await startFullSuiteReports({ repoRoot: f.repoRoot, taskId: f.taskId, reviewsRoot: directory,
                 eventsRoot: path.join(directory, '../task-events'), command: artifact.command,
                 declarations: [{ path: 'reports/suite.xml', max_bytes: 4096 }], attempt: 1,
@@ -339,7 +362,14 @@ describe('declared validation phase navigation', () => {
             const rejected = await f.execute(cancelled.signal); await f.evaluate(rejected.attempt_id); f.publish();
             const blocked = f.next();
             assert.equal(blocked.next_gate, 'project-validation-evidence', blocked.reason);
-            assert.equal(blocked.commands.length, 0);
+            // The cancelled run does not count; the route states the fresh run of the admitted recipe, not the reopen preview.
+            assert.equal(blocked.commands.length, 1, blocked.reason);
+            assert.ok(blocked.commands[0].command.endsWith(
+                ` gate run-intermediate-command --task-id "${f.taskId}" --recipe-id "neutral" --repo-root "."`), blocked.commands[0].command);
+            assert.ok(!blocked.commands.some(entry => entry.label === SAFE_EXIT_LABEL), blocked.reason);
+            assert.equal(blocked.route_decision, undefined);
+            const fresh = await f.execute(); await f.evaluate(fresh.attempt_id); f.publish();
+            assert.notEqual(f.next().next_gate, 'project-validation-evidence', f.next().reason);
         } finally { await f.cleanup(); }
     });
 
@@ -369,6 +399,150 @@ describe('declared validation phase navigation', () => {
         } finally { await f.cleanup(); }
     });
 
+    const recipeArgv = (taskId: string) => ['run-intermediate-command', '--task-id', taskId, '--recipe-id', 'neutral', '--repo-root', '.'];
+    const runPrinted = async (repoRoot: string, command: string) => {
+        const argv = splitCommandLine(command);
+        const run = await runCliWithCapturedOutput(argv.slice(argv.indexOf('gate')), { cwd: repoRoot });
+        assert.equal(run.exitCode, 0, [...run.errors, ...run.logs].join('\n'));
+    };
+
+    it('awaits a declared recipe while its owner lives and continues after the owner was killed', async () => {
+        const f = declaredNavigationFixture(false, true);
+        const owner = new NativeWalkOwner(f.repoRoot, recipeArgv(f.taskId));
+        const timeline = path.join(f.repoRoot, 'garda-agent-orchestrator/runtime/task-events', f.taskId + '.jsonl');
+        try {
+            await waitForOwner('declared recipe start', () => {
+                owner.assertRunning();
+                return fs.readFileSync(timeline, 'utf8').includes('PROJECT_VALIDATION_STARTED');
+            });
+            f.publish(); const waiting = f.next();
+            assert.equal(waiting.next_gate, 'await-project-validation', waiting.reason);
+            assert.deepEqual(waiting.commands, []);
+            const recorded = path.join(f.repoRoot, 'garda-agent-orchestrator/runtime/reviews/project-validation', f.taskId,
+                String(f.starts()[0].details?.attempt_id), 'process.json');
+            await waitForOwner('recorded check process', () => fs.existsSync(recorded));
+            const check = JSON.parse(fs.readFileSync(recorded, 'utf8')) as { pid: number };
+            assert.ok(process.kill(check.pid, 0), 'The recorded process is the running check.');
+            // Only the Garda process dies here: the check it started keeps running and may still write reports.
+            await owner.killTree();
+            if (process.platform === 'win32') {
+                // Windows ends the direct child with its Node.js parent, so the same check runs detached in its place.
+                await waitForOwner('check exit', () => { try { return !process.kill(check.pid, 0); } catch { return true; } });
+                const survivor = spawn(process.execPath, ['driver'], { cwd: f.repoRoot, detached: true, stdio: 'ignore', windowsHide: true });
+                survivor.unref();
+                fs.writeFileSync(recorded, JSON.stringify({ ...check, pid: survivor.pid }));
+            }
+            const orphaned = f.next();
+            assert.equal(orphaned.next_gate, 'await-project-validation', orphaned.reason);
+            assert.match(orphaned.reason, /check process \d+ is still running/u);
+            assert.deepEqual(orphaned.commands, []);
+            await assert.rejects(f.execute(), /check process \d+ is still running/u);
+            assert.equal(f.starts().length, 1);
+            f.release();
+            await waitForOwner('orphaned check exit', () => readValidationRecipeRuns({ repoRoot: f.repoRoot, taskId: f.taskId,
+                recipeIds: ['neutral'] })?.ownerGone === true);
+            const abandoned = f.next();
+            assert.equal(abandoned.next_gate, 'run-intermediate-command', abandoned.reason);
+            assert.match(abandoned.reason, /ended without a recorded result/u);
+            await runPrinted(f.repoRoot, abandoned.commands[0].command);
+            assert.equal(f.starts().length, 2, 'The killed run stays in the attempt budget.');
+            f.publish(); assert.equal(f.next().next_gate, 'compile-gate', f.next().reason);
+        } finally { f.release(); await owner.killTree(); await f.cleanup(); }
+    });
+
+    it('waits for a surviving check process only until the time limit of its recipe', async () => {
+        const f = declaredNavigationFixture();
+        try {
+            // The process number of a dead check now belongs to another running program: this test.
+            const attemptId = randomUUID();
+            const directory = path.join(f.repoRoot, 'garda-agent-orchestrator/runtime/reviews/project-validation', f.taskId, attemptId);
+            const record = (offsetMs: number) => fs.writeFileSync(path.join(directory, 'process.json'), JSON.stringify({ schema_version: 1,
+                pid: process.pid, hostname: os.hostname(), deadline_utc: new Date(Date.now() + offsetMs).toISOString() }));
+            fs.mkdirSync(directory, { recursive: true });
+            await recordValidationEvent(f.repoRoot, f.taskId, 'PROJECT_VALIDATION_STARTED', { attempt_id: attemptId, recipe_id: 'neutral',
+                snapshot_sha256: freezeValidationRecipe(f.repoRoot, f.taskId, 'neutral').snapshot_sha256 });
+            record(3_600_000); f.publish();
+            assert.equal(f.next().next_gate, 'await-project-validation');
+            await assert.rejects(f.execute(), /is still running/u);
+            record(-1);
+            const expired = f.next();
+            assert.equal(expired.next_gate, 'run-intermediate-command', expired.reason);
+            await runPrinted(f.repoRoot, expired.commands[0].command);
+            f.publish(); assert.equal(f.next().next_gate, 'compile-gate', f.next().reason);
+        } finally { await f.cleanup(); }
+    });
+
+    it('evaluates the finished run of an owner killed before its result event instead of repeating it', async () => {
+        const f = declaredNavigationFixture();
+        const owner = new NativeWalkOwner(f.repoRoot, recipeArgv(f.taskId), true);
+        try {
+            await interruptPublication(owner, require.resolve('../../../../src/gates/project-validation/result-evaluation'),
+                "taskId, 'PROJECT_VALIDATION_RESULTS_EVALUATED', {");
+            f.publish(); const abandoned = f.next();
+            assert.equal(abandoned.next_gate, 'run-intermediate-command', abandoned.reason);
+            await runPrinted(f.repoRoot, abandoned.commands[0].command);
+            assert.equal(f.starts().length, 1, 'A finished run is evaluated, not repeated.');
+            f.publish(); assert.equal(f.next().next_gate, 'compile-gate', f.next().reason);
+        } finally { await owner.killTree(); await f.cleanup(); }
+    });
+
+    const damageEvidence = (f: ReturnType<typeof declaredNavigationFixture>, attemptId: string, damage: 'output' | 'result') => {
+        const directory = path.join(f.repoRoot, 'garda-agent-orchestrator/runtime/reviews/project-validation', f.taskId, attemptId);
+        if (damage === 'output') fs.rmSync(path.join(directory, 'output.json'));
+        else fs.writeFileSync(path.join(directory, 'result.json'), JSON.stringify({ expected_failure: false }));
+    };
+
+    it('repeats a finished run whose retained evidence cannot be used', async () => {
+        const f = declaredNavigationFixture();
+        try {
+            damageEvidence(f, (await f.execute()).attempt_id, 'result');
+            f.publish(); const unusable = f.next();
+            assert.equal(unusable.next_gate, 'run-intermediate-command', unusable.reason);
+            await runPrinted(f.repoRoot, unusable.commands[0].command);
+            assert.equal(f.starts().length, 2);
+            f.publish(); assert.equal(f.next().next_gate, 'compile-gate', f.next().reason);
+        } finally { await f.cleanup(); }
+    });
+
+    it('stops for the operator when the last approved run left unusable evidence', async () => {
+        const f = declaredNavigationFixture();
+        try {
+            for (const damage of ['output', 'result', 'output'] as const) damageEvidence(f, (await f.execute()).attempt_id, damage);
+            f.publish(); const spent = f.next();
+            assert.equal(spent.route_decision, 'operator', spent.reason);
+            assert.match(spent.reason, /has used all 3 of its 3 approved attempts/u);
+        } finally { await f.cleanup(); }
+    });
+
+    it('stops for the operator when the recipe attempts are used up and continues after the limit is raised', async () => {
+        const f = declaredNavigationFixture(false, false, false, undefined, false, true);
+        try {
+            for (let used = 0; used < 3; used += 1) {
+                const cancelled = new AbortController(); cancelled.abort();
+                await f.evaluate((await f.execute(cancelled.signal)).attempt_id);
+            }
+            f.publish(); const spent = f.next();
+            assert.equal(spent.next_gate, 'project-validation-evidence', spent.reason);
+            assert.ok(spent.commands.every(entry => !entry.command.includes('--recipe-id')), JSON.stringify(spent.commands));
+            assert.equal(spent.route_decision, 'operator');
+            assert.match(spent.reason, /"neutral" has used all 3 of its 3 approved attempts[\s\S]*max_attempts/u);
+            await assert.rejects(f.execute(), /budget/u);
+            // The operator changes the approved limit; nothing else grants another run.
+            const contract = JSON.parse(fs.readFileSync(path.join(f.repoRoot, 'recipes.json'), 'utf8'));
+            contract.recipes[0].max_attempts = 4;
+            fs.mkdirSync(path.join(f.repoRoot, 'reports'), { recursive: true });
+            fs.writeFileSync(path.join(f.repoRoot, 'reports/recipes.json'), JSON.stringify(contract));
+            handleWorkflow(['set', '--target-root', f.repoRoot, '--project-validation-contract', 'reports/recipes.json',
+                '--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString()],
+            { name: 'garda-agent-orchestrator', version: '1.0.0' });
+            const refresh = f.next();
+            assert.equal(refresh.next_gate, 'classify-change', refresh.reason);
+            await runPrinted(f.repoRoot, refresh.commands[0].command);
+            assert.equal((await f.execute()).exit_code, 0);
+            await assert.rejects(f.execute(), /budget/u);
+        } finally { await f.cleanup(); }
+    });
+
     it('rejects duplicate execution while collecting an existing native attempt', async () => {
         const f = declaredNavigationFixture(false, true, true);
         let running: ReturnType<typeof f.execute> | undefined;
@@ -382,6 +556,7 @@ describe('declared validation phase navigation', () => {
             assert.equal(collecting.next_gate, 'await-project-validation', collecting.reason);
             assert.ok(collecting.reason.includes(attemptId));
             assert.equal(collecting.commands.length, 0);
+            f.release();
             const attempt = await running; await f.evaluate(attempt.attempt_id);
             assert.equal(f.next().next_gate, 'quality-checklist', f.next().reason);
             f.publish(); const remaining = f.next();
@@ -392,14 +567,17 @@ describe('declared validation phase navigation', () => {
             assert.equal(f.next().next_gate, 'quality-checklist', f.next().reason);
             f.publish(); assert.equal(f.next().next_gate, 'compile-gate', f.next().reason);
             assert.equal(f.starts().length, 2);
-        } finally { if (running) await running; await f.cleanup(); }
+        } finally {
+            f.release();
+            try { if (running) await running; } finally { await f.cleanup(); }
+        }
     });
 });
 
 type QualityChecklistStatus = 'PASS' | 'WARN' | 'ACTION_REQUIRED' | 'SKIPPED_DISABLED' | 'SKIPPED_CADENCE' | 'CONFIG_ERROR';
 type WorkflowConfig = ReturnType<typeof buildDefaultWorkflowConfig>;
 
-const T839_DERIVED_QUALITY_ACTIONS = Object.freeze([
+const UNRESOLVED_QUALITY_ACTIONS = Object.freeze([
     'Add tests/** regression files to the current preflight and review scope.',
     'Cover classifier wording, separator variants, standalone forms, and OAuth2-style suffixes.',
     'Validate trust artifact identity persistence, stale rejection, forged rejection, and legacy fallback.',
@@ -736,6 +914,43 @@ describe('gates/next-step quality checklist routing', () => {
         assert.ok(readiness.activeRuleCount > 0);
     });
 
+    it('tells the agent before it answers that every cited trust-boundary case must run through run-intermediate-command', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const sensitivePath = 'src/gates/review-context/trust-fix.ts';
+        initializeWorkspaceBaseline(repoRoot, [sensitivePath]);
+        writeWorkspaceChange(repoRoot, sensitivePath);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, { changedFiles: [sensitivePath] });
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'quality-checklist', result.reason);
+        const questionReference = fs.readFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp',
+            `${TASK_ID}-quality-checklist-questions.md`), 'utf8');
+        const lines = questionReference.split('\n');
+        const trustLine = lines.findIndex(line => line.startsWith(`- ${TRUST_BOUNDARY_ANALYSIS_RULE_ID}:`));
+        assert.ok(trustLine >= 0, questionReference);
+        assert.equal(lines[trustLine + 1], `  ${TRUST_BOUNDARY_CITED_CASE_RUN_NOTE}`);
+        assert.match(TRUST_BOUNDARY_CITED_CASE_RUN_NOTE, /gate run-intermediate-command/u);
+        assert.ok(TRUST_BOUNDARY_CITED_CASE_RUN_NOTE.includes(`negative_paths[].kind — ${TRUST_BOUNDARY_NEGATIVE_PATH_KINDS.join(', ')}`));
+        assert.match(TRUST_BOUNDARY_CITED_CASE_RUN_NOTE, /--selected-case.*--report-file/u);
+    });
+
+    it('skips ordinary checklist questions only for built-in free without required reviews', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: false });
+        const options = currentQualityChecklistReadinessOptions(repoRoot);
+        options.preflight.profile_selection = { effective_profile: 'free', effective_profile_source: 'built_in' };
+        const free = readQualityChecklistReadiness(options);
+        assert.equal(free.evidenceStatus, 'disabled');
+        assert.equal(free.ready, true);
+        options.preflight.required_reviews = { ...ALL_REVIEW_FLAGS, code: true };
+        assert.equal(readQualityChecklistReadiness(options).evidenceStatus, 'missing');
+    });
+
     it('keeps direct quality-checklist readiness inspection side-effect free without an executor', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot);
@@ -881,6 +1096,55 @@ describe('gates/next-step quality checklist routing', () => {
         });
     }
 
+    it('names the written active-question reference once when the reviews root is custom', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        const customRoot = path.join(repoRoot, 'custom', 'reviews');
+        fs.mkdirSync(customRoot, { recursive: true });
+        const referencePath = `garda-agent-orchestrator/runtime/tmp/${TASK_ID}-quality-checklist-questions.md`;
+        const read = () => {
+            const options = { ...currentQualityChecklistReadinessOptions(repoRoot), reviewsRoot: customRoot };
+            const planner = createNextStepEffectPlanner();
+            const preview = readQualityChecklistReadiness({ ...options, effects: planner });
+            const plan = planner.pendingPlan();
+            return plan ? readQualityChecklistReadiness({ ...options, effects: createNextStepEffectExecutor(plan) }) : preview;
+        };
+        const assertReference = (evidenceStatus: string) => {
+            const readiness = read();
+            assert.equal(readiness.evidenceStatus, evidenceStatus, readiness.reason);
+            assert.deepEqual(readiness.reason.match(/Complete active-question reference: .*?\.md\./gu),
+                [`Complete active-question reference: ${referencePath}.`], readiness.reason);
+            assert.ok(fs.existsSync(path.join(repoRoot, referencePath)));
+        };
+
+        assertReference('missing');
+        fs.writeFileSync(path.join(customRoot, `${TASK_ID}-quality-checklist.json`), '{invalid json', 'utf8');
+        assertReference('invalid');
+    });
+
+    it('marks the project test command as reference while quality effects are pending', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot, { fullSuiteEnabled: true });
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        let measurement: NextStepMeasurement | undefined;
+        const result = withNextStepMeasurement(() => inspectNextStep({ taskId: TASK_ID, repoRoot }), value => { measurement = value; });
+        assert.equal(result.status, 'READY');
+        assert.equal(result.next_gate, 'next-step-effect', result.reason);
+        assert.equal(result.full_suite_validation.config_source, 'project_command_reference');
+        assert.match(result.full_suite_validation.note, /No task test selection is current for this task.*not shown/iu);
+        assert.equal(result.full_suite_validation.command, '');
+        assert.ok(result.commands.every(command => command.command !== result.full_suite_validation.command));
+        const configs = ['profiles.json', 'paths.json', 'isolation-mode.json', 'package.json', 'review-capabilities.json', 'workflow-config.json'];
+        for (const name of configs) {
+            const reads = Object.entries(measurement!.work).filter(([key]) => key.startsWith('payload_read:') && path.basename(key) === name);
+            if (['profiles.json', 'workflow-config.json'].includes(name)) assert.ok(reads.length > 0, name);
+            for (const [key, count] of reads) assert.equal(count, 1, key);
+        }
+    });
+
     it('withholds the quality checklist command until the materialized answers are complete', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot);
@@ -906,7 +1170,8 @@ describe('gates/next-step quality checklist routing', () => {
             'tmp',
             `${TASK_ID}-quality-checklist-questions.md`
         );
-        assert.match(result.reason, /Complete active-question reference:/u);
+        assert.deepEqual(result.reason.match(/Complete active-question reference: .*?\.md\./gu),
+            [`Complete active-question reference: garda-agent-orchestrator/runtime/tmp/${TASK_ID}-quality-checklist-questions.md.`]);
         const questionReference = fs.readFileSync(questionReferencePath, 'utf8');
         const activeRuleIds = buildDefaultWorkflowConfig().optional_quality_checks.rules
             .filter((rule) => rule.enabled && isOptionalQualityCheckRuleActiveForScope(rule, 'mixed', ['src/app.ts']))
@@ -973,6 +1238,45 @@ describe('gates/next-step quality checklist routing', () => {
         assert.match(result.reason, /Correct the answers template and rerun next-step/u);
     });
 
+    it('retains previous answers as drafts when a refreshed scope adds a trust boundary', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const sensitivePath = 'src/gates/review-context/trust-fix.ts';
+        initializeWorkspaceBaseline(repoRoot, [sensitivePath]);
+        writeWorkspaceChange(repoRoot, 'src/app.ts');
+        const flags = { ...ALL_REVIEW_FLAGS, code: true };
+        const preflightPath = writePreflight(repoRoot, TASK_ID, flags);
+        resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const answersPath = qualityChecklistAnswersPath(repoRoot);
+        const readTemplate = () => JSON.parse(fs.readFileSync(answersPath, 'utf8')) as ReturnType<typeof buildQualityChecklistAnswersTemplate>;
+        const initial = readTemplate();
+        for (const answer of initial.answers) {
+            answer.status = 'PASS';
+            answer.answer = `Checked ${answer.rule_id}.`;
+        }
+        writeJson(answersPath, initial);
+        assert.equal(runQualityChecklistCommand({ repoRoot, taskId: TASK_ID, preflightPath, answersPath, emitMetrics: false }).exitCode, 0);
+
+        writeWorkspaceChange(repoRoot, sensitivePath);
+        writePreflight(repoRoot, TASK_ID, flags, { changedFiles: ['src/app.ts', sensitivePath] });
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const refreshed = readTemplate();
+        assert.equal(result.next_gate, 'quality-checklist', result.reason);
+        assert.equal(result.quality_checklist?.evidence_status, 'stale');
+        assert.equal(result.commands.length, 0);
+        assert.notEqual(refreshed.preflight_sha256, initial.preflight_sha256);
+        const pending = refreshed.answers.filter(answer => !answer.status).map(answer => answer.rule_id);
+        assert.ok(pending.includes(TRUST_BOUNDARY_ANALYSIS_RULE_ID));
+        assert.equal(pending.length, refreshed.answers.length);
+        assert.match(result.reason, /Complete every active answer/u);
+        for (const answer of initial.answers) {
+            const draft = refreshed.answers.find(entry => entry.rule_id === answer.rule_id);
+            assert.equal(draft?.answer, answer.answer);
+            assert.ok(!draft?.status);
+        }
+    });
+
     it('surfaces replacement answer validation failures when prior checklist evidence is stale', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot);
@@ -1001,7 +1305,13 @@ describe('gates/next-step quality checklist routing', () => {
         const refreshedPreflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
         refreshedPreflight.timestamp_utc = '2026-01-02T00:00:00.000Z';
         writeJson(preflightPath, refreshedPreflight);
-        resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const refreshed = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(refreshed.quality_checklist?.evidence_status, 'stale');
+        assert.equal(refreshed.next_gate, 'quality-checklist', refreshed.reason);
+        assert.equal(refreshed.commands.length, 0);
+        const drafts = JSON.parse(fs.readFileSync(answersPath, 'utf8')).answers as Array<Record<string, unknown>>;
+        assert.ok(drafts.every((answer) => !answer.status));
+        assert.deepEqual(drafts.map(answer => answer.answer), template.answers.map(answer => answer.answer));
         const answerCount = completeChecklistAnswersWithInvalidFirstStatus(repoRoot);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
@@ -1149,12 +1459,18 @@ describe('gates/next-step quality checklist routing', () => {
         const repeated = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(refreshed.next_gate, 'quality-checklist', refreshed.reason);
-        assert.ok(refreshed.commands[0].command.includes(`--answers-path "${qualityChecklistRepairAnswersCommandPath()}"`));
+        assert.equal(refreshed.commands.length, 0);
         assert.notEqual(reboundTemplate.preflight_sha256, repairTemplate.preflight_sha256);
-        assert.ok(reboundTemplate.answers.every((answer) => answer.status === 'PASS'));
+        assert.ok(reboundTemplate.answers.every((answer) => !answer.status));
         assert.ok(reboundTemplate.answers.every((answer) => String(answer.answer).startsWith('Restart-safe repair answer for ')));
         assert.equal(fs.readFileSync(repairPath, 'utf8'), reboundBytes);
-        assert.ok(repeated.commands[0].command.includes(`--answers-path "${qualityChecklistRepairAnswersCommandPath()}"`));
+        assert.equal(repeated.commands.length, 0);
+        for (const answer of reboundTemplate.answers) {
+            answer.status = 'PASS';
+        }
+        fs.writeFileSync(repairPath, JSON.stringify(reboundTemplate, null, 2) + '\n', 'utf8');
+        const rechecked = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.ok(rechecked.commands[0].command.includes(`--answers-path "${qualityChecklistRepairAnswersCommandPath()}"`));
     });
 
     it('preserves an invalid repair draft and routes repeated navigation to a separate recovery draft', () => {
@@ -1310,7 +1626,7 @@ describe('gates/next-step quality checklist routing', () => {
         };
         assert.notEqual(refreshedTemplate.preflight_sha256, template.preflight_sha256);
         assert.ok(refreshedTemplate.answers.length > 0);
-        assert.ok(refreshedTemplate.answers.every((answer) => answer.status === 'PASS'));
+        assert.ok(refreshedTemplate.answers.every((answer) => !answer.status));
         assert.ok(refreshedTemplate.answers.every((answer) => (
             String(answer.answer || '').startsWith('Filled cadence answer for ')
         )));
@@ -1525,7 +1841,7 @@ describe('gates/next-step quality checklist routing', () => {
             code: true,
             test: true
         }, { reviewPolicyMode: 'parallel_all' });
-        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false });
+        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false, testSelection: false });
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
@@ -1919,7 +2235,7 @@ describe('gates/next-step quality checklist routing', () => {
         assert.ok(!result.commands[0].command.includes('gate quality-checklist'));
     });
 
-    it('continues through after-compile full-suite after accepted WARN evidence', () => {
+    it('continues to mandatory task-test selection after accepted WARN evidence', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot, {
             fullSuiteEnabled: true,
@@ -1931,13 +2247,13 @@ describe('gates/next-step quality checklist routing', () => {
             code: true,
             test: true
         }, { reviewPolicyMode: 'parallel_all' });
-        seedCompilePass(repoRoot, TASK_ID);
+        seedCompilePass(repoRoot, TASK_ID, undefined, { testSelection: false });
         writeQualityChecklistArtifact(repoRoot, TASK_ID, 'WARN');
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.next_gate, 'full-suite-validation', result.reason);
-        assert.ok(result.commands[0].command.includes('gate full-suite-validation'));
+        assert.equal(result.next_gate, 'task-test-selection', result.reason);
+        assert.ok(result.commands[0].command.includes('workflow set'));
     });
 
     it('routes ACTION_REQUIRED quality checklist evidence back to implementation', () => {
@@ -2060,7 +2376,7 @@ describe('gates/next-step quality checklist routing', () => {
         assert.deepEqual(fs.readFileSync(artifactPath), refreshedArtifact);
     });
 
-    it('keeps T-839-derived ACTION_REQUIRED checklist findings ahead of full-suite and review routing', () => {
+    it('keeps unresolved checklist actions ahead of full-suite and review routing', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot, {
             fullSuiteEnabled: true,
@@ -2072,16 +2388,16 @@ describe('gates/next-step quality checklist routing', () => {
             code: true,
             test: true
         }, { reviewPolicyMode: 'parallel_all' });
-        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false });
+        seedCompilePass(repoRoot, TASK_ID, undefined, { qualityChecklist: false, testSelection: false });
         writeQualityChecklistArtifact(repoRoot, TASK_ID, 'ACTION_REQUIRED', {
-            actionsRequired: [...T839_DERIVED_QUALITY_ACTIONS]
+            actionsRequired: [...UNRESOLVED_QUALITY_ACTIONS]
         });
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(result.next_gate, 'implementation', result.reason);
         assert.equal(result.quality_checklist?.effect, 'required_rework');
-        assert.equal(result.quality_checklist?.actions_required_count, T839_DERIVED_QUALITY_ACTIONS.length);
+        assert.equal(result.quality_checklist?.actions_required_count, UNRESOLVED_QUALITY_ACTIONS.length);
         assert.equal(result.commands.length, 0);
         assert.ok(!result.reason.includes('full-suite-validation'));
         assert.ok(!result.reason.includes('build-review-context'));
@@ -2364,8 +2680,86 @@ describe('gates/next-step quality checklist routing', () => {
 
 
 describe('authenticated cadence navigation selection', () => {
+    it('finds the current answers binding without reading 2 or 16 earlier ones', () => {
+        for (const repaired of [false, true]) {
+            const lookups: number[] = [];
+            const repairLookups: number[] = [];
+            for (const cycles of [2, 16]) {
+                const repoRoot = makeTempRepo();
+                writeWorkflowConfig(repoRoot);
+                seedStartedTask(repoRoot, TASK_ID);
+                initializeWorkspaceBaseline(repoRoot, ['src/quality-current.ts']);
+                writeWorkspaceChange(repoRoot, 'src/quality-current.ts');
+                writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, {
+                    changedFiles: ['src/quality-current.ts']
+                });
+                for (let cycle = 0; cycle < cycles; cycle++) appendEvent(repoRoot, TASK_ID,
+                    'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED', 'PASS', {
+                        answers_path: `earlier-${cycle}.json`, binding_path: `earlier-${cycle}.binding.json`,
+                        binding_sha256: 'a'.repeat(64), answers_template_policy_sha256: 'b'.repeat(64)
+                    });
+                if (repaired) {
+                    const canonicalPath = qualityChecklistAnswersPath(repoRoot);
+                    fs.mkdirSync(path.dirname(canonicalPath), { recursive: true });
+                    fs.writeFileSync(canonicalPath, '{unsafe canonical answers', 'utf8');
+                }
+                readCurrentQualityChecklistReadiness(repoRoot);
+                const answersPath = repaired ? qualityChecklistRepairAnswersPath(repoRoot) : qualityChecklistAnswersPath(repoRoot);
+                assert.equal(fs.existsSync(`${answersPath}.binding.json`), true);
+                const options = currentQualityChecklistReadinessOptions(repoRoot);
+                const planner = createNextStepEffectPlanner();
+                let measured: NextStepMeasurement | undefined;
+                const readiness = withNextStepMeasurement(() => withInvocationReadObservation(() =>
+                    readQualityChecklistReadiness({ ...options, effects: planner })), value => { measured = value; });
+                assert.equal(normalizeTestPath(readiness.answersTemplatePath), normalizeTestPath(answersPath));
+                assert.equal(planner.pendingPlan(), null, 'The genuine current binding must still be accepted.');
+                assert.equal(measured!.work.timeline_verify, 1);
+                assert.equal(measured!.work['visit:next-step-quality-checklist-readiness:210'] || 0, 0,
+                    'Current binding selection must not replay historical binding candidates.');
+                assert.equal(measured!.work['visit:verified_timeline_selected_event'] || 0, 0);
+                assert.equal(measured!.work['visit:next-step-quality-checklist-readiness:239'] || 0, 0);
+                lookups.push(measured!.work.verified_quality_binding_lookup || 0);
+                repairLookups.push(measured!.work.verified_quality_repair_lookup || 0);
+            }
+            assert.ok(lookups[0] > 0, 'The resource assertion must exercise the current binding lookup.');
+            assert.equal(lookups[1], lookups[0]);
+            assert.equal(repairLookups[1], repairLookups[0]);
+            assert.equal(repairLookups[0] > 0, repaired, 'The repair case must exercise the actual indexed candidate route.');
+        }
+    });
+
+    it('preserves the current repair binding when a later indexed candidate is missing and rejects stale older bytes', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        initializeWorkspaceBaseline(repoRoot, ['src/quality-current.ts']);
+        writeWorkspaceChange(repoRoot, 'src/quality-current.ts');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, {
+            changedFiles: ['src/quality-current.ts']
+        });
+        const canonicalPath = qualityChecklistAnswersPath(repoRoot);
+        fs.mkdirSync(path.dirname(canonicalPath), { recursive: true });
+        fs.writeFileSync(canonicalPath, '{unsafe canonical answers', 'utf8');
+        readCurrentQualityChecklistReadiness(repoRoot);
+        const repairPath = qualityChecklistRepairAnswersPath(repoRoot);
+        const missing = repairPath + '.recovery.99.json';
+        appendEvent(repoRoot, TASK_ID, 'QUALITY_CHECKLIST_ANSWERS_TEMPLATE_BINDING_RECORDED', 'PASS', {
+            answers_path: normalizeForTimeline(missing), binding_path: normalizeForTimeline(missing + '.binding.json'),
+            binding_sha256: 'f'.repeat(64), answers_template_policy_sha256: 'e'.repeat(64)
+        });
+        const options = currentQualityChecklistReadinessOptions(repoRoot);
+        const planner = createNextStepEffectPlanner();
+        const current = withInvocationReadObservation(() => readQualityChecklistReadiness({ ...options, effects: planner }));
+        assert.equal(normalizeTestPath(current.answersTemplatePath), normalizeTestPath(repairPath));
+        assert.equal(planner.pendingPlan(), null, 'A missing newer candidate must not hide a valid current older binding.');
+        fs.appendFileSync(repairPath + '.binding.json', ' ');
+        const stale = createNextStepEffectPlanner();
+        withInvocationReadObservation(() => readQualityChecklistReadiness({ ...options, effects: stale }));
+        assert.ok(stale.pendingPlan(), 'Selecting a candidate does not attest its actual current binding bytes.');
+    });
+
     for (const unavailable of ['missing', 'invalid'] as const) {
-        it(`uses the native admitted cadence projection and preserves readiness with a ${unavailable} certificate`, t => {
+        it(`gives the same cadence answer with a ${unavailable} certificate`, t => {
             const repoRoot = makeTempRepo();
             writeWorkflowConfig(repoRoot);
             seedStartedTask(repoRoot, TASK_ID);

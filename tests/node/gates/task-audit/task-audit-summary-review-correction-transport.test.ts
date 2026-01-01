@@ -7,7 +7,6 @@ import { afterEach, describe, it } from 'node:test';
 import {
     buildReviewOutputCorrectionArtifact,
     buildReviewOutputCorrectionApiContinuationAcceptance,
-    buildReviewOutputCorrectionCorrectionOnlyAcceptance,
     buildReviewOutputCorrectionHandoff,
     buildReviewOutputCorrectionLiveContinuationAcceptance,
     buildReviewOutputCorrectionTransportSelection,
@@ -126,6 +125,49 @@ function toLegacyCorrectionPackage(
     };
     delete unhashed.artifact_sha256;
     return { ...unhashed, artifact_sha256: sha256RedactedJsonPayload(unhashed) } as unknown as ReviewOutputCorrectionArtifact;
+}
+
+/** The accepted package that a finished older task recorded for a separate correction-only reviewer. */
+function acceptLegacyCorrectionOnlyPackage(options: {
+    artifactPath: string;
+    artifact: ReviewOutputCorrectionArtifact;
+    reviewerIdentity: string;
+    providerInvocationId: string;
+    providerInvocationEventSha256: string;
+    providerResponseEventSha256: string;
+    providerResponseSha256: string;
+    attestationSource: string;
+    reason: string;
+    now: string;
+}): ReviewOutputCorrectionArtifact {
+    assert.equal(options.artifact.recovery.selected_transport, 'correction_only_invocation');
+    const unhashed: ReviewOutputCorrectionArtifact = {
+        ...options.artifact,
+        state: 'CORRECTION_ACCEPTED',
+        updated_at_utc: options.now,
+        producer_response_attestation: {
+            reviewer_identity: options.reviewerIdentity,
+            provider_invocation_id: options.providerInvocationId,
+            provider_invocation_event_sha256: options.providerInvocationEventSha256,
+            provider_response_event_sha256: options.providerResponseEventSha256,
+            provider_response_sha256: options.providerResponseSha256,
+            attestation_source: options.attestationSource,
+            evidence_type: 'provider_native_session_receipt',
+            recorded_at_utc: options.now
+        },
+        recovery: {
+            ...options.artifact.recovery,
+            reason: options.reason,
+            handoff: buildReviewOutputCorrectionHandoff({
+                transport: 'correction_only_invocation',
+                reviewerIdentity: options.artifact.binding.reviewer_identity,
+                correctionArtifactPath: options.artifactPath,
+                correctionAttempt: options.artifact.recovery.correction_attempt
+            })
+        }
+    };
+    delete unhashed.artifact_sha256;
+    return { ...unhashed, artifact_sha256: sha256RedactedJsonPayload(unhashed) };
 }
 
 function writeSelectedCorrectionFixture(options: {
@@ -510,7 +552,7 @@ describe('gates/task-audit-summary review correction transport', () => {
         });
         const selectedBytes = fs.readFileSync(persisted.artifactPath);
         const selected = readReviewOutputCorrectionArtifact(persisted.artifactPath).artifact!;
-        const accepted = buildReviewOutputCorrectionCorrectionOnlyAcceptance({
+        const accepted = acceptLegacyCorrectionOnlyPackage({
             artifactPath: persisted.artifactPath, artifact: selected,
             reviewerIdentity: 'agent:correction-reviewer', providerInvocationId: '/root/correction-reviewer',
             providerInvocationEventSha256: 'a'.repeat(64), providerResponseEventSha256: 'b'.repeat(64),
@@ -2571,7 +2613,7 @@ describe('gates/task-audit-summary review correction transport', () => {
             sessionAvailability: 'closed',
             legacyTransport: true
         });
-        const acceptedSecurity = buildReviewOutputCorrectionCorrectionOnlyAcceptance({
+        const acceptedSecurity = acceptLegacyCorrectionOnlyPackage({
             artifactPath: persistedSecurity.artifactPath,
             artifact: readReviewOutputCorrectionArtifact(persistedSecurity.artifactPath).artifact!,
             reviewerIdentity: 'agent:security-correction-reviewer',

@@ -42,7 +42,6 @@ describe('Bundle invariants', () => {
         bundle = path.join(tmpDir, 'garda-agent-orchestrator');
         fs.mkdirSync(bundle, { recursive: true });
 
-        // Minimal source setup
         fs.writeFileSync(path.join(tmpDir, 'VERSION'), '1.0.0');
         fs.writeFileSync(path.join(tmpDir, 'package.json'), '{}');
         fs.mkdirSync(path.join(tmpDir, 'bin'), { recursive: true });
@@ -51,7 +50,6 @@ describe('Bundle invariants', () => {
         fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
         fs.writeFileSync(path.join(tmpDir, 'src', 'index.ts'), 'export {}');
 
-        // Create valid bundle
         fs.writeFileSync(path.join(bundle, 'VERSION'), '1.0.0');
         fs.mkdirSync(path.join(bundle, 'bin'), { recursive: true });
         fs.copyFileSync(path.join(tmpDir, 'bin', 'garda.js'), path.join(bundle, 'bin', 'garda.js'));
@@ -60,10 +58,8 @@ describe('Bundle invariants', () => {
         fs.writeFileSync(path.join(bundle, 'dist', 'src', 'index.js'), 'module.exports = {}');
         fs.writeFileSync(path.join(bundle, 'package.json'), '{}');
         
-        // Copy template using fs.cpSync (stable since Node 16.7)
         fs.cpSync(path.join(repoRoot, 'template'), path.join(bundle, 'template'), { recursive: true });
 
-        // Create runtime and answers
         fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
         const answers = {
             AssistantLanguage: 'English',
@@ -83,7 +79,6 @@ describe('Bundle invariants', () => {
             }
         }
 
-        // Create .git dir
         fs.mkdirSync(path.join(tmpDir, '.git'), { recursive: true });
     }
 

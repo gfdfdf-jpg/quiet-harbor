@@ -217,3 +217,43 @@ test('without a restart the shared rule keeps refusing a downstream phase that s
     assert.equal(sharedValid(events), false);
     assert.equal(getReviewDependencyTimelineOrderViolations(graph, events, { verifiedTimeline: true })[0]?.code, 'downstream_started_early');
 });
+
+test('only an authenticated equivalent rebuild can rebind a prior PASS before an unrelated restart', () => {
+    const [compile, code, phase, result, restart] = preservedEvents();
+    const rebound = event('REVIEW_RECORDED', 5, { ...code.details, reused_existing_review: true });
+    const retained = event('REVIEW_CYCLE_RESTARTED', 7, { ...restart.details,
+        invalidated_review_types: ['security'], preserved_review_types: ['code', 'test'] });
+    const events = [compile, code, phase, event('COMPILE_GATE_PASSED', 4), rebound,
+        event('REVIEW_RECORDED', 6, result.details!), retained];
+    const check = (floor: number | null, verifiedTimeline = true) => getReviewDependencyTimelineOrderViolations(
+        graph, events, { verifiedTimeline, replayFloor: () => floor });
+    assert.deepEqual(check(1), []);
+    const declared = compileReviewDependencyGraph({ catalogLaneIds: ['code', 'test'], activeLaneIds: ['code', 'test'],
+        requiredReviewIds: ['code', 'test'], mode: 'parallel_all',
+        declaration: { preparation_order: ['code', 'test'], dependencies: { test: ['code'] } } });
+    const checkDeclared = () => getReviewDependencyTimelineOrderViolations(declared, events,
+        { verifiedTimeline: true, replayFloor: () => 1 });
+    assert.deepEqual(checkDeclared(), []);
+    const afterRestart = event('REVIEW_RECORDED', 8, result.details!);
+    events.splice(5, 2, retained, afterRestart);
+    assert.deepEqual(check(1), []);
+    retained.details!.invalidated_review_types = ['code'];
+    assert.equal(checkDeclared()[0]?.code, 'downstream_started_early');
+    retained.details!.invalidated_review_types = ['security'];
+    events.splice(5, 2, event('REVIEW_RECORDED', 6, result.details!), retained);
+    assert.equal(check(1, false)[0]?.code, 'downstream_started_early');
+    assert.equal(check(null)[0]?.code, 'downstream_started_early');
+    assert.equal(check(4)[0]?.code, 'downstream_started_early');
+    rebound.details!.review_tree_state_sha256 = hash('c');
+    assert.equal(check(1)[0]?.code, 'downstream_started_early');
+    rebound.details!.review_tree_state_sha256 = hash('e');
+    events.push(event('REVIEW_CYCLE_RESTARTED', 8, { ...retained.details, invalidated_review_types: ['docs'] }));
+    assert.deepEqual(check(1), []);
+    events[7].details!.invalidated_review_types = ['test'];
+    assert.equal(check(1)[0]?.code, 'downstream_started_early');
+    events.pop();
+    events.unshift(event('COMPILE_GATE_PASSED', 0));
+    assert.deepEqual(check(0), []);
+    retained.details!.invalidated_review_types = ['code'];
+    assert.equal(check(1)[0]?.code, 'downstream_started_early');
+});

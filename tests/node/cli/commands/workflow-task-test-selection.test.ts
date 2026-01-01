@@ -1,18 +1,24 @@
-import { readRecordedOutOfScopeFailures, recordedOutOfScopeNotice } from '../../../../src/gates/full-suite/recorded-out-of-scope-failures';
-import { materializeRecordedOutOfScopeFollowUps, recordedOutOfScopeFollowUpViolations } from '../../../../src/gates/full-suite/recorded-out-of-scope-follow-ups';
+import { fullSuiteFailureExecuted, OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED, readRecordedOutOfScopeFailures, readSupersededRecordedFailures, recordedFailureAwaitsCorrectedRun, recordedFailureTestNames, recordedOutOfScopeNotice } from '../../../../src/gates/full-suite/recorded-out-of-scope-failures';
+import { materializeRecordedOutOfScopeFollowUps, readRecordedFailureRecheck, recordedOutOfScopeFollowUpViolations } from '../../../../src/gates/full-suite/recorded-out-of-scope-follow-ups';
+import * as followUps from '../../../../src/gates/full-suite/recorded-out-of-scope-follow-ups';
 import { formatCompletionGateResult } from '../../../../src/gates/completion/completion-reporting';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { buildGuardedCommandHelpText } from '../../../../src/cli/commands/cli-help-output';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { clearWorkspacePlannedFiles, captureWorkspacePlannedFiles } from '../../../../src/core/workspace-planned-files';
+import { readNativeRealpath } from '../../../../src/core/paths';
 import { withInvocationGitReadObservation } from '../../../../src/core/invocation-git-observation';
+import { withNextStepMeasurement } from '../../../../src/core/next-step-measurement';
 import { buildDefaultWorkflowConfig, normalizeOptionalQualityChecksConfig } from '../../../../src/core/workflow-config';
 import { resolveWorkflowRoots } from '../../../../src/cli/commands/workflow/workflow-command-state';
-import { assertTaskTestSelectionCurrent, resolveTaskTestSelectionAuthority } from '../../../../src/cli/commands/workflow/workflow-command-task-test-selection';
+import { assertTaskTestSelectionCurrent, publishTaskTestSelection, readDeclaredTaskTestSelection, resolveTaskTestSelectionAuthority } from '../../../../src/cli/commands/workflow/workflow-command-task-test-selection';
+import { readEntries } from '../../gates/workspace/unfinished-tasks-fixtures';
 import { writeWorkflowConfigAuditRecord } from '../../../../src/cli/commands/workflow/workflow-command-mutation';
-import { appendMandatoryTaskEvent, readTaskTimelineJsonlEntries } from '../../../../src/gate-runtime/task-events';
+import { appendMandatoryTaskEvent, inspectTaskEventFile, readTaskTimelineJsonlEntries } from '../../../../src/gate-runtime/task-events';
 import { getTaskModeEvidence } from '../../../../src/gates/task-mode';
 import { getCurrentWorkflowConfigChanges, getWorkflowConfigWorkViolations } from '../../../../src/gates/workflow-config/workflow-config-work';
 import { writeProtectedControlPlaneManifest } from '../../../../src/gates/shared/helpers';
@@ -23,15 +29,25 @@ import { runCompileGateCommand, runFullSuiteValidationCommand } from '../../../.
 import { getFullSuiteTestSelectionViolations } from '../../../../src/gates/full-suite/full-suite-test-selection';
 import { buildTaskTestSelectionCommand } from '../../../../src/gates/next-step/next-step-full-suite-routing';
 import { parseCommandChain } from '../../../../src/core/command-line';
+import { buildTaskValidationPlan, type TaskValidationPlan } from '../../../../src/core/task-validation-plan';
+import { validationDigest } from '../../../../src/core/project-validation-identity';
 import { loadTaskFullSuiteConfig } from '../../../../src/gates/full-suite/task-full-suite-config';
 import { taskTestExecutionProofSatisfied } from '../../../../src/gates/full-suite/task-test-execution-proof';
 import { resolveNextStep } from '../../../../src/gates/next-step/next-step';
+import { resolvePostReviewLifecycleDecisionRouteFromState } from '../../../../src/gates/next-step/next-step-post-review-routes';
 import { buildFullSuiteValidationEvidence } from '../../../../src/gates/review-context/review-context-validation-evidence';
-import { fileSha256 } from '../../../../src/gate-runtime/hash';
+import { fileSha256, stringSha256 } from '../../../../src/gate-runtime/hash';
+import { assertGenericTaskEventAdmission } from '../../../../src/gate-runtime/timeline/task-event-generic-admission';
+import { fullSuiteArtifactSnapshotPath } from '../../../../src/gates/full-suite/full-suite-report-evidence';
 import { collectFullSuiteValidationEvidence } from '../../../../src/gates/completion/completion-full-suite-evidence';
 import { collectOrderedTimelineEvents } from '../../../../src/gates/completion/completion-evidence';
 import { buildReportTaskDetail } from '../../../../src/reports/report-data/task-detail';
 import { parseCanonicalActiveTaskQueue, replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
+import { buildFullSuiteTimeoutRepairTaskProposal, reportsZeroTests } from '../../../../src/gates/full-suite/full-suite-validation-results';
+import { checkRequiredReviews, validatePreflightForReview } from '../../../../src/gates/required-reviews/required-reviews-check';
+import { runCompletionGate } from '../../../../src/gates/completion';
+import { describeReasonProblem } from '../../../../src/cli/commands/workflow/workflow-command-test-selection-declaration';
+import { testBasenameConflict } from '../../../../src/cli/commands/workflow/workflow-command-test-selection-targets';
 
 const TASK_ID = 'T-TEST-SELECTION-1';
 const TARGET = 'tests/widget.test.js';
@@ -48,20 +64,31 @@ function capture<T>(run: () => T): T {
     try { return run(); } finally { console.log = log; }
 }
 
-function fixture(options: { prompt?: boolean; legacy?: boolean; enabled?: boolean; heldOwner?: boolean; noPlanned?: boolean; disableQuality?: boolean; unrelatedFailure?: boolean; afterCompile?: boolean } = {}) {
+function fixture(options: { compileSource?: boolean; prompt?: boolean; legacy?: boolean; enabled?: boolean; heldOwner?: boolean; noPlanned?: boolean; disableQuality?: boolean; unrelatedFailure?: boolean; flakyUnrelated?: boolean; mutateSelectionDuringFailure?: boolean; afterCompile?: boolean; broadConfigured?: boolean; suppressTestReview?: boolean; baselineVersion?: string; unsignedHistoryPrefix?: boolean; regression?: string } = {}) {
     const root = createTempRepo();
     const bundle = path.join(root, 'garda-agent-orchestrator');
     const configPath = path.join(bundle, 'live/config/workflow-config.json');
     const originalCwd = process.cwd();
     fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(root, SOURCE), 'export const widget = 1;\n');
+    fs.writeFileSync(path.join(root, SOURCE), options.regression ? 'exports.widget = 1;\n' : 'export const widget = 1;\n');
     fs.writeFileSync(path.join(root, HELD_SOURCE), 'export const heldWidget = 2;\n');
     fs.writeFileSync(path.join(root, HELD_TARGET), "require('node:test').test('held widget', () => {});\n");
     for (const target of [TARGET, SECOND_TARGET]) {
         fs.writeFileSync(path.join(root, target), "const test = require('node:test'); const assert = require('node:assert/strict'); test('widget', () => assert.equal(1, 1));\n");
     }
-    if (options.unrelatedFailure) fs.writeFileSync(path.join(root, SECOND_TARGET), "require('node:test').test('ModuleBoundaryTest', () => { throw new Error('module debt'); });\n");
+    if (options.regression) {
+        fs.writeFileSync(path.join(root, SECOND_TARGET), options.regression);
+    } else if (options.flakyUnrelated) {
+        // Fails only while the flag exists and removes it: the unrelated failure happens once.
+        fs.writeFileSync(path.join(root, SECOND_TARGET), "const fs = require('node:fs'); require('node:test').test('ModuleBoundaryTest', () => { "
+            + "if (fs.existsSync('.git/flaky-once')) { fs.unlinkSync('.git/flaky-once'); throw new Error('module debt'); } });\n");
+    } else if (options.unrelatedFailure) {
+        const mutation = options.mutateSelectionDuringFailure
+            ? `require('node:fs').appendFileSync('${TARGET}', '// edited during suite\\n');` : '';
+        fs.writeFileSync(path.join(root, SECOND_TARGET),
+            `require('node:test').test('ModuleBoundaryTest', () => { ${mutation} throw new Error('module debt'); });\n`);
+    }
     fs.writeFileSync(path.join(root, 'TASK.md'), '# Tasks\n\n## Active Queue\n\n'
         + '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |\n'
         + '| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
@@ -70,21 +97,35 @@ function fixture(options: { prompt?: boolean; legacy?: boolean; enabled?: boolea
     fs.writeFileSync(path.join(root, 'AGENTS.md'), '# routed workflow fixture\n');
     seedInitAnswers(root);
     writeBalancedProfilesConfig(root);
+    if (options.suppressTestReview) {
+        const profilesPath = path.join(bundle, 'live/config/profiles.json');
+        const profiles = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
+        profiles.built_in_profiles.balanced.review_policy.test = false;
+        fs.writeFileSync(profilesPath, JSON.stringify(profiles));
+    }
     const config = buildDefaultWorkflowConfig();
     config.optional_quality_checks = normalizeOptionalQualityChecksConfig(config.optional_quality_checks);
     if (options.disableQuality) config.optional_quality_checks.enabled = false;
+    if (options.baselineVersion) config.optional_quality_checks.baseline_version = options.baselineVersion;
     config.full_suite_validation.enabled = options.enabled !== false;
     if (options.afterCompile) config.full_suite_validation.placement = 'after_compile_before_reviews';
-    if (options.noPlanned) {
-        config.compile_gate.command = `node --check ${TARGET}`;
+    if (options.noPlanned || options.regression) {
+        config.compile_gate.command = `node --check ${options.compileSource ? SOURCE : TARGET}`;
         config.full_suite_validation.command = `node --test ${SECOND_TARGET}`;
     }
+    if (options.broadConfigured) config.full_suite_validation.command = `node --test ${TARGET} ${SECOND_TARGET}`;
     config.task_test_selection.require_operator_confirmation = options.prompt === true;
     const input: Record<string, unknown> = { ...config };
     if (options.legacy) delete input.task_test_selection;
     fs.writeFileSync(configPath, JSON.stringify(input, null, 2) + '\n');
     initializeGitRepo(root);
     writeProtectedControlPlaneManifest(root);
+    if (options.unsignedHistoryPrefix) {
+        const eventsRoot = path.join(bundle, 'runtime/task-events');
+        fs.mkdirSync(eventsRoot, { recursive: true });
+        fs.writeFileSync(path.join(eventsRoot, `${TASK_ID}.jsonl`),
+            JSON.stringify({ task_id: TASK_ID, event_type: 'legacy' }) + '\n');
+    }
     process.chdir(root);
     try {
         if (options.heldOwner) {
@@ -121,13 +162,25 @@ function prepareChangedTestPreflight(f: ReturnType<typeof fixture>, newTarget?: 
     return classifyCurrent(f);
 }
 
-function classifyCurrent(f: ReturnType<typeof fixture>): string {
+function classifyCurrent(f: ReturnType<typeof fixture>, options: { expectRefreshTarget?: string; changedFiles?: string[] } = {}): string {
     assert.equal(capture(() => loadTaskEntryRulePack(f.root, TASK_ID)).exitCode, 0);
     capture(() => runHandshakeForTask(f.root, TASK_ID));
     capture(() => runShellSmokeForTask(f.root, TASK_ID));
+    let { changedFiles } = options;
+    const { expectRefreshTarget } = options;
+    if (expectRefreshTarget) {
+        const other = path.join(f.root, HELD_TARGET);
+        const original = fs.readFileSync(other);
+        fs.appendFileSync(other, '// unrelated edit\n');
+        const refresh = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        fs.writeFileSync(other, original);
+        assert.equal(refresh.next_gate, 'classify-change', refresh.reason);
+        changedFiles = [...refresh.commands[0].command.matchAll(/--changed-file "([^"]+)"/gu)].map(match => match[1]);
+        assert.deepEqual(changedFiles.sort(), [SOURCE, TARGET, expectRefreshTarget].sort());
+    }
     const preflightPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`);
     capture(() => runClassifyChangeCommand({ repoRoot: f.root, taskId: TASK_ID,
-        taskIntent: 'Update widget behavior and its owning tests.', includeUntracked: true,
+        taskIntent: 'Update widget behavior and its owning tests.', includeUntracked: true, changedFiles,
         outputPath: preflightPath, emitMetrics: false }));
     return preflightPath;
 }
@@ -144,6 +197,228 @@ function select(root: string, options?: Parameters<typeof selector>[1]) {
     return capture(() => handleWorkflow(selector(root, options), PACKAGE_JSON));
 }
 
+test('a recorded selection answers with its command, test files and the next command only', () => {
+    const f = fixture();
+    const printed: string[] = [];
+    const log = console.log;
+    console.log = (...args: unknown[]) => { printed.push(args.map(String).join(' ')); };
+    try {
+        handleWorkflow(selector(f.root), PACKAGE_JSON);
+        assert.deepEqual(printed.join('\n').split('\n'), [
+            `Task tests recorded for ${TASK_ID}.`,
+            `Command: node --test ${TARGET}`,
+            `Test files: ${TARGET}`,
+            `Next command: node garda-agent-orchestrator/bin/garda.js task "${TASK_ID}" advance --repo-root "."`
+        ]);
+    } finally { console.log = log; f.cleanup(); }
+});
+
+test('a cold selection reader hydrates native planned visibility before retaining its workspace generation', () => {
+    const f = fixture();
+    try {
+        select(f.root);
+        const before = [TARGET, 'TASK.md'].map(file => fs.readFileSync(path.join(f.root, file)));
+        clearWorkspacePlannedFiles(f.root, TASK_ID);
+        withInvocationReadObservation(() => {
+            assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+            const selected = captureWorkspacePlannedFiles(f.root);
+            const mode = getTaskModeEvidence(f.root, TASK_ID);
+            assert.equal(mode.evidence_status, 'PASS');
+            assert.equal(selected.entry_sha256, mode.evidence_hash);
+            assert.deepEqual(selected.paths, [SOURCE, TARGET]);
+        });
+        assert.deepEqual([TARGET, 'TASK.md'].map(file => fs.readFileSync(path.join(f.root, file))), before);
+        fs.appendFileSync(path.join(f.root, TARGET), '// changed after selection\n');
+        clearWorkspacePlannedFiles(f.root, TASK_ID);
+        assert.equal(withInvocationReadObservation(() => loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status), 'stale');
+    } finally { f.cleanup(); }
+});
+
+for (const [label, changedFiles, next] of [
+    ['is asked only to select again when the refreshed preflight covers the edit', undefined, 'Select current own tests again.'],
+    ['is asked to refresh when the refreshed preflight does not list the edited test', [SOURCE],
+        'Refresh preflight and select current own tests again.']
+] as const) test(`a selected test edited after selection ${label}`, () => {
+    const f = fixture();
+    try {
+        select(f.root);
+        const read = () => loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
+        const changed = `Selected target '${TARGET}' changed after selection. `;
+        fs.appendFileSync(path.join(f.root, SOURCE), '// task source change\n');
+        fs.appendFileSync(path.join(f.root, TARGET), '// changed after selection\n');
+        assert.equal(read().reason, `${changed}Refresh preflight and select current own tests again.`);
+        classifyCurrent(f, changedFiles ? { changedFiles: [...changedFiles] } : {});
+        const selection = read();
+        assert.equal(selection.status, 'stale');
+        assert.equal(selection.reason, `${changed}${next}`);
+    } finally { f.cleanup(); }
+});
+
+for (const file of ['test', 'source']) test(`an expired selection that still covers the changed tests is offered for one-step re-confirmation after a ${file} edit`, async () => {
+    const editsTest = file === 'test';
+    const f = fixture({ disableQuality: true, afterCompile: true });
+    try {
+        const reason = `${TASK_ID} ${TARGET} covers ${SOURCE} behavior`;
+        select(f.root, { reason });
+        // A remediation edit after review changes a task file; the refreshed preflight expires the selection.
+        fs.appendFileSync(path.join(f.root, editsTest ? TARGET : SOURCE), '// remediation edit after review\n');
+        const preflightPath = classifyCurrent(f);
+        const expired = loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
+        assert.equal(expired.status, 'stale');
+        assert.equal(expired.command, null, 'an expired selection is never reused silently');
+        assert.equal(expired.previousSelection?.reason, reason);
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
+            compileNotApplicableReason: 'The JavaScript fixture has no separate compile phase.', emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'task-test-selection', JSON.stringify(route));
+        assert.ok(route.commands[0].command.includes(`--task-test-command "node --test ${TARGET}"`), route.commands[0].command);
+        // The changed test file may no longer match its earlier description, so the agent writes a new one.
+        assert.equal(route.commands[0].command.includes(`--reason "${reason}"`), !editsTest, route.commands[0].command);
+        assert.equal(/--reason "\S+ verifies <new description of what the changed tests check/u.test(route.commands[0].command), editsTest);
+        assert.ok(route.commands[0].command.includes(`--focused-required-test-path "${TARGET}"`));
+        assert.match(route.reason, editsTest ? /previous selection still covers every changed test, but its test files changed since then/u
+            : /previous selection still covers every changed test: the command re-confirms its test command, targets and reason/u);
+
+        // Running the offered values records a new audited selection for the current preflight.
+        assert.ok(select(f.root, { reason })?.action === 'set');
+        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+    } finally { f.cleanup(); }
+});
+
+test('next-step offered selection progresses while the live quality baseline is older than shipped', async () => {
+    // The automatic baseline stamp must not count as a second requested setting.
+    const staleBaseline = '2026-07-21.t969';
+    const f = fixture({ disableQuality: true, afterCompile: true, baselineVersion: staleBaseline });
+    try {
+        const preflightPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`);
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
+            compileNotApplicableReason: 'The JavaScript fixture has no separate compile phase.', emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'task-test-selection', JSON.stringify(route));
+        const offered = route.commands[0].command
+            .replace('<command that runs only this task\'s tests and required regressions>', `node --test ${TARGET}`)
+            .replace('<task behavior and regression relationships>', `${TASK_ID} ${TARGET} covers ${SOURCE} behavior`);
+        const tokens = parseCommandChain(offered)[0];
+        const args = tokens.slice(tokens.indexOf('set'));
+        const before = fs.readFileSync(f.configPath, 'utf8');
+        const result = capture(() => handleWorkflow(args, PACKAGE_JSON));
+        assert.ok(result && result.action === 'set' && result.audit_path, JSON.stringify(result));
+        assert.deepEqual(result.requested_fields, ['full_suite_validation.command']);
+        assert.deepEqual(result.changed_fields, ['task_test_selection.command']);
+        assert.equal(fs.readFileSync(f.configPath, 'utf8'), before, 'a selection never rewrites the live config or its baseline');
+        assert.equal(JSON.parse(before).optional_quality_checks.baseline_version, staleBaseline);
+        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+        const progressed = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.notEqual(progressed.next_gate, 'task-test-selection', JSON.stringify(progressed));
+        // A real second operator-requested setting is still refused by the single-setting rule.
+        assert.throws(() => select(f.root, { extra: ['--compile-gate-command', 'node --check src/widget.js'] }),
+            /only full_suite_validation\.command may be requested/u);
+    } finally { f.cleanup(); }
+});
+
+test('product targets are refused as tests while unknown-stack test targets remain selectable', () => {
+    const f = fixture();
+    try {
+        for (const product of [SOURCE, 'src/engine.qz']) {
+            fs.appendFileSync(path.join(f.root, product), '// changed product\n');
+            classifyCurrent(f);
+            assert.throws(() => select(f.root, { command: `quartz-run ${product} ${TARGET}`, targets: [product, TARGET],
+                reason: `${TASK_ID} verifies ${product} behavior` }), /product code.*test target.*focused-required-test-path/isu);
+        }
+        // A refused command gets its own diagnostic, not a mapping. A plan kept in a file stays in that file.
+        const piped = { command: `node ${SOURCE} | cat`, targets: [SOURCE, TARGET], reason: `${TASK_ID} verifies ${SOURCE} behavior` };
+        assert.throws(() => select(f.root, piped), (error: Error) => !(error instanceof TypeError) && /pipe|shell|argv/iu.test(error.message));
+        fs.writeFileSync(path.join(f.root, 'garda-agent-orchestrator/plan.json'), '{}');
+        assert.throws(() => select(f.root, { ...piped, command: `node ${SOURCE} ${TARGET}`, extra: ['--task-test-plan', '@garda-agent-orchestrator/plan.json'] }),
+            /First save this plan in garda-agent-orchestrator\/plan\.json: \{"targets".*--task-test-plan "?@garda-agent-orchestrator\/plan\.json/su);
+        fs.mkdirSync(path.join(f.root, 'qa'), { recursive: true });
+        const target = 'qa/engine.qt';
+        fs.writeFileSync(path.join(f.root, target), 'assert engine behavior\n');
+        classifyCurrent(f);
+        const accepted = select(f.root, { command: `quartz-run ${target} ${TARGET}`, targets: [target, TARGET],
+            reason: `${TASK_ID} verifies ${SOURCE} behavior` });
+        assert.ok(accepted && accepted.action === 'set');
+    } finally { f.cleanup(); }
+});
+
+for (const mapping of ['symbolic', 'support'] as const) {
+    test(`${mapping} mapping requires test review at classification, review gate and completion`, () => {
+        const f = fixture({ noPlanned: true, suppressTestReview: true });
+        try {
+            fs.appendFileSync(path.join(f.root, SOURCE), '// changed product behavior\n');
+            if (mapping === 'support') fs.appendFileSync(path.join(f.root, SECOND_TARGET), '// changed runnable test claimed as fixture\n');
+            const preflightPath = classifyCurrent(f);
+            const plan = mapping === 'symbolic'
+                ? { targets: [{ path: TARGET, entrypoint: 'check', reason: 'Runs unchanged widget regression.' }] }
+                : { support: [{ path: SECOND_TARGET, role: 'fixture', targets: [TARGET] }] };
+            const selected = select(f.root, { command: mapping === 'symbolic' ? 'make check' : `node --test ${TARGET}`,
+                reason: `${TASK_ID} ${TARGET} verifies ${SOURCE} behavior`, extra: ['--task-test-plan', JSON.stringify(plan)] });
+            assert.ok(selected && selected.action === 'set');
+            if (mapping === 'support') assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.plan?.support.map(item => item.path), [SECOND_TARGET]);
+            // Old preflights (or policies suppressing the lane) cannot bypass either consumer.
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+            assert.equal(preflight.required_reviews.test, false);
+            const validated = validatePreflightForReview(preflightPath, TASK_ID);
+            const review = checkRequiredReviews({ repoRoot: f.root, validatedPreflight: { ...validated,
+                required_reviews: { ...validated.required_reviews, test: false } }, preflightPayload: preflight });
+            assert.match(review.violations.join('\n'), /semantic.*test review.*restart-coherent-cycle/isu);
+            const completion = runCompletionGate({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+            assert.match(completion.violations.join('\n'), /semantic.*test review.*restart-coherent-cycle/isu);
+            // A native refresh incorporates the requirement into the frozen review snapshot.
+            classifyCurrent(f);
+            const refreshed = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+            assert.equal(refreshed.required_reviews.test, true);
+            assert.equal(refreshed.effective_review_snapshot.required_reviews.test, true);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('native compile gate runs the configured mandatory build and an additional task build', async () => {
+    const f = fixture({ noPlanned: true });
+    try {
+        const preflightPath = prepareChangedTestPreflight(f);
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const additional = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
+            compileCommand: `node --check ${SOURCE}`, emitMetrics: false });
+        assert.equal(additional.exitCode, 0, additional.outputLines.join('\n'));
+        const evidencePath = path.join(f.root, 'garda-agent-orchestrator/runtime/reviews', `${TASK_ID}-compile-gate.json`);
+        assert.deepEqual(JSON.parse(fs.readFileSync(evidencePath, 'utf8')).compile_commands,
+            [f.config.compile_gate.command, `node --check ${SOURCE}`]);
+        const accepted = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
+            compileCommand: f.config.compile_gate.command, emitMetrics: false });
+        assert.equal(accepted.exitCode, 0, accepted.outputLines.join('\n'));
+        assert.deepEqual(JSON.parse(fs.readFileSync(evidencePath, 'utf8')).compile_commands, [f.config.compile_gate.command]);
+    } finally { f.cleanup(); }
+});
+
+test('renamed test selection drops the stale path and old command', async () => {
+    const f = fixture({ compileSource: true, noPlanned: true, disableQuality: true, afterCompile: true });
+    try {
+        prepareChangedTestPreflight(f);
+        select(f.root);
+        const renamed = 'tests/renamed.test.js';
+        fs.renameSync(path.join(f.root, TARGET), path.join(f.root, renamed));
+        const preflightPath = classifyCurrent(f);
+        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'stale');
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
+            compileCommand: f.config.compile_gate.command, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'task-test-selection', JSON.stringify(route));
+        const suggested = route.commands[0].command;
+        assert.ok(!suggested.includes(TARGET), suggested);
+        assert.ok(suggested.includes(`--focused-required-test-path "${renamed}"`), suggested);
+        assert.equal(select(f.root, { command: `node --test ${renamed}`, targets: [renamed],
+            reason: `${TASK_ID} ${renamed} covers ${SOURCE} behavior` })?.action, 'set');
+    } finally { f.cleanup(); }
+});
+
 test('without planned files a current changed test is selected and native validation proceeds', async () => {
     const f = fixture({ noPlanned: true });
     try {
@@ -152,13 +427,152 @@ test('without planned files a current changed test is selected and native valida
         assert.deepEqual(before.changed_files, [TARGET]);
         assert.equal(getFullSuiteTestSelectionViolations(f.root, f.config.full_suite_validation.command, before.changed_files).length, 1);
         const routed = buildTaskTestSelectionCommand('node garda.js', TASK_ID, [TARGET], false)
-            .replace('<project test command that runs the selected tests>', `node --test ${TARGET}`)
+            .replace('<command that runs only this task\'s tests and required regressions>', `node --test ${TARGET}`)
             .replace('<task behavior and regression relationships>', 'the current widget test behavior');
         const result = capture(() => handleWorkflow(parseCommandChain(routed)[0].slice(3), PACKAGE_JSON));
         assert.ok(result && result.action === 'set' && result.audit_path);
         const audit = JSON.parse(fs.readFileSync(result.audit_path, 'utf8').trim().split('\n').at(-1)!).details;
         assert.match(audit.task_test_selection_authority.preflight_sha256, /^[a-f0-9]{64}$/u);
         assert.deepEqual(getFullSuiteTestSelectionViolations(f.root, `node --test ${TARGET}`, before.changed_files), []);
+        preflightPath = classifyCurrent(f);
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const suite = await runFullSuiteValidationCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.equal(suite.exitCode, 0, suite.outputText);
+    } finally { f.cleanup(); }
+});
+
+/** Declares a baseline check that leaves marker.txt when it runs, so a refused validation can show it ran nothing. */
+const DECLARE_MARKER_CHECK = "const p = 'garda-agent-orchestrator/live/config/workflow-config.json'; "
+    + "const c = JSON.parse(require('node:fs').readFileSync(p, 'utf8')); c.baseline_checks = { commands: ['node garda-agent-orchestrator/marker.cjs'] }; "
+    + "require('node:fs').writeFileSync(p, JSON.stringify(c, null, 2) + '\\n');";
+
+for (const branch of ['before the run', 'after a selected test changed it'] as const) {
+    test(`a refused workflow-config authority check ${branch} runs no declared baseline check`, async () => {
+        const f = fixture({ noPlanned: true });
+        try {
+            fs.writeFileSync(path.join(f.bundle, 'marker.cjs'), "require('node:fs').writeFileSync('marker.txt', 'ran');\n");
+            if (branch === 'after a selected test changed it') {
+                fs.writeFileSync(path.join(f.root, TARGET), `const test = require('node:test'); test('widget', () => { ${DECLARE_MARKER_CHECK} });\n`);
+            }
+            prepareChangedTestPreflight(f);
+            const routed = buildTaskTestSelectionCommand('node garda.js', TASK_ID, [TARGET], false)
+                .replace('<command that runs only this task\'s tests and required regressions>', `node --test ${TARGET}`)
+                .replace('<task behavior and regression relationships>', 'the current widget test behavior');
+            capture(() => handleWorkflow(parseCommandChain(routed)[0].slice(3), PACKAGE_JSON));
+            const preflightPath = classifyCurrent(f);
+            assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+            const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+            assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+            if (branch === 'before the run') {
+                const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
+                config.baseline_checks = { commands: ['node garda-agent-orchestrator/marker.cjs'] };
+                fs.writeFileSync(f.configPath, JSON.stringify(config, null, 2) + '\n');
+            }
+            // Inside this test runner a nested `node --test` would only report to it; the selected test must really run.
+            const testContext = process.env.NODE_TEST_CONTEXT;
+            delete process.env.NODE_TEST_CONTEXT;
+            let suite: Awaited<ReturnType<typeof runFullSuiteValidationCommand>>;
+            try {
+                suite = await runFullSuiteValidationCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+            } finally {
+                if (testContext !== undefined) process.env.NODE_TEST_CONTEXT = testContext;
+            }
+            assert.notEqual(suite.exitCode, 0, suite.outputText);
+            assert.match(suite.outputText, /workflow-config/u);
+            assert.match(fs.readFileSync(f.configPath, 'utf8'), /marker\.cjs/u, 'The check is declared');
+            assert.equal(fs.existsSync(path.join(f.root, 'marker.txt')), false, 'No declared check ran after the refusal');
+            assert.doesNotMatch(suite.outputText, /BaselineCheck/u);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a clean failure recheck accepts only its exact recorded bracketed test', t => {
+    const f = fixture({ noPlanned: true });
+    try {
+        const target = 'tests/[id].test.js';
+        const command = 'node --test "' + target + '"';
+        fs.copyFileSync(path.join(f.root, TARGET), path.join(f.root, target));
+        assert.equal(runGit(f.root, ['add', '--', target]).status, 0);
+        assert.equal(runGit(f.root, ['commit', '-qm', 'Track route test']).status, 0);
+        const queue = path.join(f.root, 'TASK.md');
+        fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').replace('| fixture |\n', '| out_of_scope_follow_up=grouped |\n'));
+        t.mock.method(followUps, 'readRecordedFailureRecheck', () => ({ command, targets: [target] }));
+        const preflight = JSON.parse(fs.readFileSync(classifyCurrent(f), 'utf8'));
+        assert.deepEqual(preflight.changed_files, []);
+        assert.deepEqual(preflight.recorded_failure_recheck.targets, [target]);
+        const choose = (file: string) => select(f.root, { command, targets: [file], reason: 'Recheck route test ' + file });
+        for (const pattern of ['tests/*.test.js', 'tests/[ix].test.js'])
+            assert.throws(() => choose(pattern), /without traversal or globs/u);
+        assert.equal(choose(target)?.action, 'set');
+    } finally { f.cleanup(); }
+});
+
+test('a changed bracketed test can use its basename in the selected working directory', () => {
+    const root = createTempRepo();
+    try {
+        const conflict = (command: string) => testBasenameConflict(root, buildTaskValidationPlan(command,
+            [{ path: 'app/[id]/page.test.cjs', sha256: 'a'.repeat(64) }]));
+        assert.equal(conflict('node --test page.test.cjs'), undefined);
+        fs.mkdirSync(path.join(root, 'other'));
+        fs.writeFileSync(path.join(root, 'other/page.test.cjs'), 'throw new Error();\n');
+        assert.match(conflict('npm --prefix other test -- page.test.cjs') ?? '', /other\/page.test.cjs/u);
+        fs.writeFileSync(path.join(root, 'page.test.cjs'), 'throw new Error();\n');
+        assert.match(conflict('node -C "app/[id]" --test page.test.cjs') ?? '', /full repository-relative path/u);
+        assert.equal(conflict('pnpm --filter "./app/[id]" test page.test.cjs'), undefined);
+        assert.equal(conflict('yarn workspace web test page.test.cjs'), undefined);
+        assert.equal(conflict('vitest --root "app/[id]" page.test.cjs'), undefined);
+        const retry = buildTaskValidationPlan('node --test page.test.cjs',
+            [{ path: 'app/[id]/page.test.cjs', sha256: 'a'.repeat(64) }]);
+        assert.match(testBasenameConflict(root, retry, true) ?? '', /retrying the recorded command/u);
+        assert.equal(conflict('npm --workspace "app/[id]" test -- page.test.cjs'), undefined);
+        assert.equal(conflict('npm --prefix "app/[id]" test -- page.test.cjs'), undefined);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a changed bracketed test runs by exact path and glob selection stays refused', async () => {
+    const f = fixture({ noPlanned: true });
+    try {
+        const target = 'app/[id]/page.test.cjs';
+        fs.mkdirSync(path.join(f.root, 'app/[id]'), { recursive: true });
+        fs.mkdirSync(path.join(f.root, 'app/i'));
+        fs.writeFileSync(path.join(f.root, target), "require('node:test')('literal route', () => {});\n");
+        fs.writeFileSync(path.join(f.root, 'app/i/page.test.cjs'), "throw new Error('matched a glob');\n");
+        const classify = () => classifyCurrent(f, { changedFiles: [target] });
+        classify();
+        const choose = (file: string, selector = file) => select(f.root, { command: 'node --test "' + selector + '"', targets: [file],
+            reason: 'Check the changed route test ' + file });
+        assert.equal(choose(target, 'page.test.cjs')?.action, 'set');
+        fs.writeFileSync(path.join(f.root, 'page.test.cjs'), "throw new Error('ran the root test');\n");
+        const stale = loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
+        assert.equal(stale.status, 'stale');
+        assert.match(stale.reason ?? '', /full repository-relative path/u);
+        assert.equal(stale.previousSelection, undefined);
+        assert.throws(() => choose(target, 'page.test.cjs'), /full repository-relative path/u);
+        for (const pattern of ['tests/*.test.ts', 'app/[ix]/page.test.cjs'])
+            assert.throws(() => choose(pattern), /without traversal or globs/u);
+        assert.equal(choose(target)?.action, 'set');
+        const preflightPath = classify();
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const suite = await runFullSuiteValidationCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.equal(suite.exitCode, 0, suite.outputText);
+    } finally { f.cleanup(); }
+});
+
+test('a changed production path with literal route brackets does not block selecting an ordinary test (OP-051)', async () => {
+    const f = fixture({ noPlanned: true });
+    try {
+        const route = 'src/app/api/auth/[...nextauth]/route.js';
+        fs.mkdirSync(path.join(f.root, path.dirname(route)), { recursive: true });
+        fs.writeFileSync(path.join(f.root, route), 'export const handler = 1;\n');
+        let preflightPath = prepareChangedTestPreflight(f);
+        const before = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+        assert.deepEqual([...before.changed_files].sort(), [route, TARGET].sort());
+        const result = select(f.root, { reason: `${TASK_ID} ${TARGET} covers ${route} behavior` });
+        assert.ok(result && result.action === 'set' && result.audit_path);
         preflightPath = classifyCurrent(f);
         assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
         const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
@@ -194,15 +608,15 @@ test('a module command is task-scoped, runs in the gate, and expires when change
             const selectionRoute = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
             assert.equal(selectionRoute.next_gate, 'task-test-selection', JSON.stringify(selectionRoute));
             assert.match(selectionRoute.commands[0].command, /workflow set.*--task-id.*--focused-required-test-path/u);
-            assert.ok(selectionRoute.commands[0].command.includes(f.config.full_suite_validation.command));
+            assert.ok(!selectionRoute.commands[0].command.includes(f.config.full_suite_validation.command));
+            assert.ok(!selectionRoute.reason.includes(f.config.full_suite_validation.command), "the shared command is not this task's selection");
             assert.ok(selectionRoute.commands[0].command.includes(target));
-            const command = 'backend/mvnw.cmd -f backend/pom.xml -pl application -am verify';
+            const command = 'backend/mvnw.cmd -f backend/pom.xml -pl application -am -Dtest=PartnerIsolationPostgresIntegrationTest verify';
             const reason = `${TASK_ID} verifies partner isolation behavior`;
             for (const invalid of [
                 'backend/mvnw.cmd -f backend/pom.xml -pl other -am verify',
-                `${command} -DskipTests`, `${command} -Dmaven.test.skip=true`,
-                `${command} -Dsurefire.skip=true`, `${command} -Dfailsafe.skip=true`,
-                `${command} -Dtest=OtherTest`, 'backend/mvnw.cmd -f backend/pom.xml -pl application -am package'
+                command.replace('PartnerIsolationPostgresIntegrationTest', 'OtherTest'),
+                'backend/mvnw.cmd -f backend/pom.xml -pl application -am package'
             ]) assert.throws(() => select(f.root, { command: invalid, targets: [target], reason }), /rejected/i, invalid);
             const selection = select(f.root, { command, targets: [target], reason });
             assert.ok(selection && selection.action === 'set');
@@ -213,12 +627,12 @@ test('a module command is task-scoped, runs in the gate, and expires when change
             const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
             assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
             const missingProof = await runFullSuiteValidationCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
-            assert.notEqual(missingProof.exitCode, 0, 'A green Maven exit without target execution must fail');
-            assert.match(missingProof.outputText, /No fresh Surefire\/Failsafe execution report/u);
+            assert.equal(missingProof.exitCode, 0, 'Generic process PASS does not require an adapter report');
+            assert.match(missingProof.outputText, /Maven adapter finding/u);
             fs.writeFileSync(path.join(f.bundle, 'runtime/maven-proof-enabled'), 'enabled');
             const suite = await runFullSuiteValidationCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
             assert.equal(suite.exitCode, 0, suite.outputText);
-            assert.match(fs.readFileSync(path.join(f.bundle, 'runtime/maven-invocation.txt'), 'utf8'), /-pl application -am verify/u);
+            assert.match(fs.readFileSync(path.join(f.bundle, 'runtime/maven-invocation.txt'), 'utf8'), /-pl application -am -Dtest=PartnerIsolationPostgresIntegrationTest verify/u);
             const artifact = JSON.parse(fs.readFileSync(path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-full-suite-validation.json`), 'utf8'));
             assert.equal(artifact.command, command);
             assert.equal(artifact.command_provenance.source, 'task_scoped_test_selection');
@@ -273,15 +687,17 @@ test('explicitly keeping the configured command needs one selection and survives
         fs.appendFileSync(path.join(f.root, SOURCE), '// Task source-only change.\n');
         classifyCurrent(f);
         const before = fs.readFileSync(f.configPath);
-        const result = select(f.root, { command: f.config.full_suite_validation.command, targets: [],
-            reason: `${TASK_ID} verifies the widget behavior against the configured regression suite` });
+        assert.throws(() => select(f.root, { command: f.config.full_suite_validation.command, targets: [],
+            reason: `${TASK_ID} verifies the widget behavior against the configured regression suite` }), /at least one/u);
+        const result = select(f.root, { command: f.config.full_suite_validation.command, targets: [SECOND_TARGET],
+            reason: `${TASK_ID} ${SECOND_TARGET} verifies ${SOURCE} against the configured regression suite` });
         assert.ok(result && result.action === 'set');
         assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
         classifyCurrent(f);
         assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
         assert.deepEqual(fs.readFileSync(f.configPath), before);
         assert.throws(() => select(f.root, { command: 'node --test --test-skip-pattern=widget tests/another.test.js',
-            targets: [], reason: `${TASK_ID} verifies widget regressions` }), /skip/i);
+            targets: [], reason: `${TASK_ID} verifies widget regressions` }), /at least one/i);
         const preflightPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`);
         assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
         const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
@@ -306,6 +722,50 @@ async function nativeSuite(input: Parameters<typeof runFullSuiteValidationComman
     try { return await runFullSuiteValidationCommand(input); }
     finally { if (context !== undefined) process.env.NODE_TEST_CONTEXT = context; }
 }
+
+/** The materialize step reruns the recorded `node --test` command; run it outside this runner's context, as nativeSuite does. */
+async function materialize(root: string) {
+    const context = process.env.NODE_TEST_CONTEXT;
+    delete process.env.NODE_TEST_CONTEXT;
+    try { return await materializeRecordedOutOfScopeFollowUps(root, TASK_ID); }
+    finally { if (context !== undefined) process.env.NODE_TEST_CONTEXT = context; }
+}
+
+test('old selection requires fresh selection and execution without rewriting history', async () => {
+    const f = fixture({ disableQuality: true, noPlanned: true, afterCompile: true });
+    try {
+        prepareChangedTestPreflight(f);
+        select(f.root);
+        const event = readTaskTimelineJsonlEntries(f.timeline).filter(entry => entry.record?.event_type === 'TASK_TEST_SELECTION_RECORDED').at(-1)!;
+        const authority = structuredClone((event.record!.details as Record<string, unknown>).task_test_selection_authority) as Record<string, unknown>;
+        delete authority.validation_plan;
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'TASK_TEST_SELECTION_RECORDED', 'PASS', 'Historical selection fixture.',
+            { task_test_selection_authority: authority }, { actor: 'task-selection-command' });
+        const oldBytes = fs.readFileSync(f.timeline, 'utf8');
+        const selected = loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
+        assert.equal(selected.status, 'stale');
+        assert.equal(selected.plan, undefined);
+        assert.equal(selected.reviewedPreflight, undefined);
+        select(f.root);
+        const current = loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
+        assert.equal(current.status, 'current');
+        assert.ok(current.plan?.binding);
+        const preflightPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`);
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const run = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.equal(run.exitCode, 0, run.outputText);
+        const artifact = JSON.parse(fs.readFileSync(path.join(f.bundle, `runtime/reviews/${TASK_ID}-full-suite-validation.json`), 'utf8'));
+        assert.equal(artifact.task_test_process_evidence.selection_sha256, validationDigest(current.plan));
+        assert.equal(artifact.task_test_process_evidence.invocations.length, 1);
+        assert.ok(fs.readFileSync(f.timeline, 'utf8').startsWith(oldBytes));
+        const review = buildFullSuiteValidationEvidence({ repoRoot: f.root, taskId: TASK_ID, reviewType: 'test', preflightPath,
+            preflightSha256: fileSha256(preflightPath) });
+        assert.equal(review?.cycle_binding_valid, true, JSON.stringify(review));
+        assert.equal(review?.validation_plan_origin, 'task_selection');
+    } finally { f.cleanup(); }
+});
 
 for (const failure of ['selected method', 'earlier reactor module'] as const) {
     test(`Maven ${failure} failure retains remediation without successful proof, then accepts the fixed rerun`,
@@ -337,7 +797,7 @@ if (!fixed && ${failure === 'earlier reactor module'}) {
                 assert.equal(runGit(f.root, ['commit', '-qm', 'Seed disposable Maven reactor']).status, 0);
                 fs.writeFileSync(path.join(f.root, target), 'package example; class StatusTest {} // failing status\n');
                 let preflightPath = classifyCurrent(f);
-                const command = 'backend/mvnw.cmd -f backend/pom.xml -pl application -am verify';
+                const command = 'backend/mvnw.cmd -f backend/pom.xml -pl application -am -Dtest=StatusTest verify';
                 const choose = () => select(f.root, { command, targets: [target], reason: `${TASK_ID} verifies the changed StatusTest behavior` });
                 choose();
                 const compile = async () => {
@@ -356,9 +816,9 @@ if (!fixed && ${failure === 'earlier reactor module'}) {
                 const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
                 assert.equal(route.next_gate, failure === 'selected method' ? 'implementation' : 'task-test-selection', route.reason);
                 if (failure === 'earlier reactor module') {
-                    assert.match(route.reason, /DependencyTest.*outside/su);
+                    assert.match(route.reason, /DependencyTest.*entire failed run/su);
                     assert.ok(route.commands.some(item => item.command.includes('materialize-full-suite-repair-task')));
-                } else assert.match(route.reason, /already failed.*fix the failures/su);
+                } else assert.match(route.reason, /already failed.*fix the failures in the selected task tests/su);
                 fs.appendFileSync(path.join(f.root, target), '// fixed\n');
                 preflightPath = classifyCurrent(f);
                 choose();
@@ -372,7 +832,7 @@ if (!fixed && ${failure === 'earlier reactor module'}) {
                 assert.notEqual(next.next_gate, 'full-suite-validation', next.reason);
                 assert.notEqual(next.next_gate, 'implementation', next.reason);
                 assert.notEqual(next.next_gate, 'task-test-selection', next.reason);
-                delete accepted.task_test_execution_proof;
+                delete accepted.task_test_process_evidence;
                 fs.writeFileSync(suitePath, JSON.stringify(accepted));
                 const withoutProof = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
                 assert.equal(withoutProof.next_gate, 'full-suite-validation', withoutProof.reason);
@@ -422,8 +882,7 @@ for (const enabled of [true, false]) {
     });
 }
 
-async function runBroadFailure(f: ReturnType<typeof fixture>, includeRegression = false) {
-    const preflightPath = prepareChangedTestPreflight(f);
+async function runBroadFailure(f: ReturnType<typeof fixture>, includeRegression = false, preflightPath = prepareChangedTestPreflight(f)) {
     const command = `node --test ${TARGET} ${SECOND_TARGET}`;
     select(f.root, { command, targets: includeRegression ? [TARGET, SECOND_TARGET] : [TARGET],
         reason: `${TASK_ID} ${TARGET} covers ${TARGET}; ${SECOND_TARGET} guards ${TARGET}` });
@@ -435,15 +894,53 @@ async function runBroadFailure(f: ReturnType<typeof fixture>, includeRegression 
     return { preflightPath, command };
 }
 
+test('post-run freshness rejection keeps outside failure evidence through a subsequent pre-run refusal', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true, mutateSelectionDuringFailure: true });
+    try {
+        const { preflightPath, command } = await runBroadFailure(f);
+        const artifactPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-full-suite-validation.json`);
+        const original = fs.readFileSync(artifactPath, 'utf8');
+        const digest = fileSha256(artifactPath)!;
+        const artifact = JSON.parse(original);
+        assert.equal(artifact.exit_code, 1);
+        assert.equal(artifact.command_executed, undefined);
+        assert.deepEqual(artifact.out_of_scope_failure_refs, [SECOND_TARGET]);
+        assert.match(artifact.violations.join('\n'), /changed after selection/u);
+        assert.equal(artifact.task_test_validation_plan?.descriptor?.invocations?.[0]?.executable, 'node',
+            'a follow-up of this executed run must still reconstruct its mappings');
+        const refused = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.notEqual(refused.exitCode, 0);
+        assert.equal(JSON.parse(fs.readFileSync(artifactPath, 'utf8')).command_executed, false);
+        const failures = readTaskTimelineJsonlEntries(f.timeline)
+            .filter(entry => entry.record?.event_type === 'FULL_SUITE_VALIDATION_FAILED')
+            .map(entry => entry.record!.details as Record<string, unknown>);
+        assert.deepEqual(failures.map(details => [details?.exit_code, details?.command_executed]), [[1, undefined], [null, false]]);
+        assert.deepEqual(failures[0]?.out_of_scope_failure_refs, [SECOND_TARGET]);
+        const snapshot = fullSuiteArtifactSnapshotPath(artifactPath, digest);
+        assert.equal(fs.readFileSync(snapshot, 'utf8'), original);
+        classifyCurrent(f);
+        fs.appendFileSync(snapshot, ' ');
+        assert.throws(() => select(f.root), /differs from its authenticated event/u);
+        fs.writeFileSync(snapshot, original);
+        assert.ok(select(f.root));
+        const records = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        assert.deepEqual(records.map(record => [record.command, record.artifact_sha256, record.failing_tests]),
+            [[command, digest, [SECOND_TARGET]]]);
+    } finally { f.cleanup(); }
+});
+
 test('broad outside failure can be narrowed, remains authenticated after narrow PASS, and is visible in completion', async () => {
     const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
     try {
         const { preflightPath, command } = await runBroadFailure(f);
         const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
         assert.equal(route.next_gate, 'task-test-selection', route.reason);
-        assert.ok(route.commands[0].command.includes(command));
+        assert.ok(!route.commands[0].command.includes(command));
+        assert.match(route.commands[0].command, /<command that runs only this task's tests and required regressions>/u);
         assert.ok(route.commands[0].command.includes(TARGET));
-        assert.equal(route.commands.length, 3);
+        assert.equal(route.commands.length, 4);
+        assert.match(route.commands[1].command, /materialize-review-follow-up-tasks.*recorded-out-of-scope/u);
+        assert.match(route.reason, /uses recorded timeout evidence without another run.*reruns the failed command once, and a pass needs no follow-up task/u);
         assert.ok(select(f.root));
         const records = readRecordedOutOfScopeFailures(f.root, TASK_ID);
         assert.equal(records.length, 1);
@@ -451,14 +948,24 @@ test('broad outside failure can be narrowed, remains authenticated after narrow 
         assert.deepEqual(records[0].failing_tests, [SECOND_TARGET]);
         assert.equal(records[0].task_mode_entry_sha256.length, 64);
         assert.equal(records[0].artifact_sha256.length, 64);
+        assert.equal(resolveNextStep({ repoRoot: f.root, taskId: TASK_ID }).next_gate, 'materialize-review-follow-up-tasks');
+        // A later unrelated row must not pull the child to the end of the queue.
+        fs.appendFileSync(path.join(f.root, 'TASK.md'), '| T-LATER-1 | TODO | P2 | app | Unrelated later task | fixture | 2026-10-07 | balanced | Later row. |\n');
+        // The materialize step reruns the recorded command once; the unrelated test still fails, so the row is created.
+        const materialized = await materialize(f.root);
+        assert.equal(materialized.exitCode, 0, materialized.outputLines.join('\n'));
+        const rows = parseCanonicalActiveTaskQueue(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8')).rows;
+        assert.equal(rows.find(row => row.notes.includes('out_of_scope_follow_up=grouped'))?.status, '⬜ DRAFT');
+        assert.deepEqual(rows.map(row => row.taskId).slice(rows.findIndex(row => row.taskId === TASK_ID), rows.findIndex(row => row.taskId === TASK_ID) + 3),
+            [TASK_ID, `${TASK_ID}-1`, 'T-LATER-1'], 'the follow-up row sits right under its parent');
+        assert.match(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /; Recheck: it exited 1/u);
         const narrow = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
         assert.equal(narrow.exitCode, 0, narrow.outputText);
         assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
         assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), records);
-        assert.equal(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID).length, 1);
-        assert.equal(materializeRecordedOutOfScopeFollowUps(f.root, TASK_ID).exitCode, 0);
         assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
-        assert.equal(materializeRecordedOutOfScopeFollowUps(f.root, TASK_ID).exitCode, 0);
+        assert.equal((await materialize(f.root)).exitCode, 0);
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
         const queuePath = path.join(f.root, 'TASK.md');
         const queue = fs.readFileSync(queuePath, 'utf8');
         assert.equal((queue.match(/Resolve recorded out-of-scope test failures/gu) ?? []).length, 1);
@@ -469,6 +976,706 @@ test('broad outside failure can be narrowed, remains authenticated after narrow 
             recorded_out_of_scope_failures_notice: recordedOutOfScopeNotice(f.root, TASK_ID) });
         assert.match(text, /Task completed with recorded out-of-scope failures/);
         assert.ok(text.includes(SECOND_TARGET));
+    } finally { f.cleanup(); }
+});
+
+test('a follow-up row needs a signed binding even when legacy-prefixed history is valid', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true, unsignedHistoryPrefix: true });
+    try {
+        await runBroadFailure(f);
+        assert.ok(select(f.root));
+        const before = fs.readFileSync(f.timeline, 'utf8');
+        const materialized = await materialize(f.root);
+        assert.equal(materialized.exitCode, 0, materialized.outputLines.join('\n'));
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+        const event = readTaskTimelineJsonlEntries(f.timeline).find(({ record }) =>
+            record?.event_type === OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED)?.record;
+        assert.ok(event?.integrity);
+        const { integrity, ...unsigned } = event;
+        fs.writeFileSync(f.timeline, JSON.stringify(unsigned) + before.slice(before.indexOf('\n')));
+        assert.equal(inspectTaskEventFile(f.timeline, TASK_ID).status, 'PASS_WITH_LEGACY_PREFIX');
+        assert.match(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID).join('\n'), /requires its authenticated distinct grouped child/u);
+    } finally { f.cleanup(); }
+});
+
+test('workflow help and CLI reference explain the single recorded-failure recheck after narrowing', () => {
+    assert.match(buildGuardedCommandHelpText('workflow'), /uses recorded timeout evidence without another run.*rechecks the recorded failed command once.*only if the recheck fails/u);
+    assert.match(fs.readFileSync('docs/cli-reference.md', 'utf8'),
+        /uses recorded timeout evidence without another run.*reruns the recorded failed command once\. A pass resolves the failure without a follow-up row/u);
+});
+
+test('a recorded failure that passes when the materialize step reruns it needs no follow-up row', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, flakyUnrelated: true });
+    try {
+        fs.writeFileSync(path.join(f.root, '.git/flaky-once'), '');
+        const { command } = await runBroadFailure(f);
+        assert.ok(select(f.root));
+        const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        assert.deepEqual(record.failing_tests, [SECOND_TARGET]);
+        // The unrelated test was flaky: it failed once and passes when the materialize step reruns its command.
+        assert.ok(!fs.existsSync(path.join(f.root, '.git/flaky-once')));
+        assert.equal(resolveNextStep({ repoRoot: f.root, taskId: TASK_ID }).next_gate, 'materialize-review-follow-up-tasks');
+        const materialized = await materialize(f.root);
+        assert.equal(materialized.exitCode, 0, materialized.outputLines.join('\n'));
+        assert.match(materialized.outputLines.join('\n'), /RECORDED_OUT_OF_SCOPE_FOLLOW_UP_NOT_REQUIRED[\s\S]*RECORDED_FAILURE_PASSED_ON_RECHECK .*failed, then passed on recheck/u);
+        assert.doesNotMatch(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /Resolve recorded out-of-scope test failures/u);
+        const event = readTaskTimelineJsonlEntries(f.timeline).filter(entry => entry.record?.event_type === 'OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED').at(-1)!;
+        assert.deepEqual((event.record!.details as Record<string, unknown>).resolved_on_recheck,
+            [{ failure_event_sha256: record.failure_event_sha256, command, exit_code: 0 }]);
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+        const notice = recordedOutOfScopeNotice(f.root, TASK_ID);
+        assert.match(notice, /failed, then passed on recheck/u);
+        assert.ok(notice.includes(command) && notice.includes(record.failure_event_sha256)
+            && notice.includes(stringSha256(event.rawLine.trim())!), notice);
+        assert.doesNotMatch(notice, /Task completed with recorded out-of-scope failures/u);
+        assert.notEqual(resolveNextStep({ repoRoot: f.root, taskId: TASK_ID }).next_gate, 'materialize-review-follow-up-tasks');
+        // A rerun of the step finds the failure resolved; the generic logger cannot write that event.
+        assert.deepEqual((await materialize(f.root)).outputLines, ['RECORDED_OUT_OF_SCOPE_FOLLOW_UP_NOT_REQUIRED']);
+        assert.throws(() => assertGenericTaskEventAdmission('OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED'), /reserved/u);
+    } finally { f.cleanup(); }
+});
+
+test('a later passing command covering the same targets resolves the failed command without rerunning it', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, flakyUnrelated: true });
+    try {
+        const flag = path.join(f.root, '.git/flaky-once');
+        fs.writeFileSync(flag, '');
+        const { preflightPath, command } = await runBroadFailure(f);
+        const corrected = `node --test --test-reporter=tap ${TARGET} ${SECOND_TARGET}`;
+        assert.ok(select(f.root, { command: corrected, targets: [TARGET, SECOND_TARGET],
+            reason: `${TASK_ID} ${TARGET} covers ${TARGET}; ${SECOND_TARGET} guards ${TARGET}` }));
+        const pass = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.equal(pass.exitCode, 0, pass.outputText);
+        // The original command would fail again and remove this flag if materialization reran it.
+        fs.writeFileSync(flag, '');
+        const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        assert.equal(record.command, command);
+        const result = await materialize(f.root);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.match(result.outputLines.join('\n'), /RECORDED_FAILURE_PASSED_ON_RECHECK/u);
+        assert.ok(recordedOutOfScopeNotice(f.root, TASK_ID).includes(`passed with '${corrected}'`));
+        assert.ok(fs.existsSync(flag));
+        assert.doesNotMatch(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /out_of_scope_follow_up=grouped/u);
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+        assert.deepEqual((await materialize(f.root)).outputLines, ['RECORDED_OUT_OF_SCOPE_FOLLOW_UP_NOT_REQUIRED']);
+    } finally { f.cleanup(); }
+});
+
+function appendReplacementEvidence(f: ReturnType<typeof fixture>, command: string, plan: TaskValidationPlan,
+    replacement: string, passActor = 'gate', timeoutProposal?: ReturnType<typeof buildFullSuiteTimeoutRepairTaskProposal>,
+    failedTest?: { file: string; name: string }, failureLine?: string, failureKind?: string, failedInvocation = 1, zeroTests = false, truncated = false): void {
+    const entered = readTaskTimelineJsonlEntries(f.timeline).find(entry => entry.record?.event_type === 'TASK_MODE_ENTERED')!;
+    const entryHash = stringSha256(entered.rawLine.trim())!;
+    const preflightHash = 'a'.repeat(64);
+    const cycleBinding = { task_id: TASK_ID, preflight_sha256: preflightHash };
+    const outcome = timeoutProposal ? { timed_out: true, exit_code: null, timeout_policy: {
+        timeout_blocker: true, timeout_retry_count: 1, max_attempts: 2, attempts_exhausted: true,
+        attempts: [1, 2].map(attempt => ({ attempt, timed_out: true, exit_code: null })),
+        repair_task_proposal: timeoutProposal
+    } } : { exit_code: 1 };
+    const refs = failedTest ? [failedTest.file] : [];
+    const artifact = { status: 'FAILED', command, cycle_binding: cycleBinding, task_test_validation_plan: plan, ...outcome,
+        ...(failureLine ? { failure_chunks: [[failureLine]], task_test_process_evidence: {
+            invocations: Array.from({ length: failedInvocation + 1 }, (_, invocation) => ({
+                invocation, exit_code: invocation === failedInvocation ? 1 : 0
+            }))
+        } } : {}),
+        ...(failureKind ? { failure_evidence: { failure_kind: failureKind } } : {}),
+        ...(failedTest ? { out_of_scope_failure_refs: refs, out_of_scope_failed_tests: [failedTest] } : {}) };
+    const artifactPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-full-suite-validation.json`);
+    const artifactSha = stringSha256(JSON.stringify(artifact, null, 2) + '\n')!;
+    appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_FAILED', 'FAIL', 'Failed test command fixture.', {
+        command, ...outcome, command_executed: true, cycle_binding: cycleBinding,
+        artifact_path: artifactPath, artifact_sha256: artifactSha
+    }, { actor: 'gate' });
+    const failure = readTaskTimelineJsonlEntries(f.timeline).at(-1)!;
+    appendMandatoryTaskEvent(f.bundle, TASK_ID, 'TASK_TEST_SELECTION_RECORDED', 'PASS', 'Changed test selection fixture.', {
+        task_test_selection_authority: { task_id: TASK_ID, workspace_root: f.root, task_mode_entry_sha256: entryHash,
+            preflight_sha256: preflightHash, command: replacement, targets: plan.targets,
+            recorded_out_of_scope_failures: [{ task_id: TASK_ID, task_mode_entry_sha256: entryHash,
+                failure_event_sha256: stringSha256(failure.rawLine.trim()), command, failing_tests: refs, attribution: failedTest ? 'attributed' : 'not attributed',
+                artifact_path: artifactPath, artifact_sha256: artifactSha, artifact }] }
+    }, { actor: 'task-selection-command' });
+    if (timeoutProposal) return;
+    appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_PASSED', 'PASS', 'Replacement test result fixture.', {
+        command: replacement, exit_code: 0, cycle_binding: cycleBinding, reported_zero_tests: reportsZeroTests(zeroTests ? ['0 tests executed'] : ['10 tests executed']),
+        ...(truncated ? { output_truncated: true } : {})
+    }, { actor: passActor });
+}
+
+test('two recorded timeouts create the proposed child without launching the failed command again', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, flakyUnrelated: true });
+    try {
+        const queue = path.join(f.root, 'TASK.md');
+        fs.appendFileSync(queue, `| ${TASK_ID}-1 | TODO | P2 | app | Other child | fixture | 2026-10-07 | balanced | Already allocated. |\n`);
+        const flag = path.join(f.root, '.git/flaky-once');
+        fs.writeFileSync(flag, '');
+        const proposal = buildFullSuiteTimeoutRepairTaskProposal(TASK_ID, f.root);
+        const command = `node --test ${SECOND_TARGET}`;
+        const plan = buildTaskValidationPlan(command, [{ path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! }]);
+        appendReplacementEvidence(f, command, plan, `node --test ${TARGET}`, 'gate', proposal);
+        const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        assert.equal(record.artifact.timed_out, true);
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const result = await materialize(f.root);
+            assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+            assert.ok(fs.existsSync(flag), 'a third launch would consume the flag');
+            const rows = parseCanonicalActiveTaskQueue(fs.readFileSync(queue, 'utf8')).rows;
+            const grouped = rows.filter(row => row.notes.includes('out_of_scope_follow_up=grouped'));
+            assert.deepEqual(grouped.map(row => row.taskId), [proposal.suggested_task_id]);
+            assert.equal(proposal.suggested_task_id, `${TASK_ID}-2`);
+            assert.ok(grouped[0].notes.includes(record.failure_event_sha256));
+            assert.doesNotMatch(grouped[0].notes, /; Recheck:/u);
+            assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+        }
+    } finally { f.cleanup(); }
+});
+
+for (const unavailable of [true, false]) {
+    test('a timeout preview reports its live binding when ' + (unavailable ? 'unavailable' : 'occupied'), async () => {
+        const f = fixture({ noPlanned: true, disableQuality: true, flakyUnrelated: true });
+        try {
+            const queue = path.join(f.root, 'TASK.md');
+            const proposal = buildFullSuiteTimeoutRepairTaskProposal(TASK_ID, f.root);
+            if (unavailable) proposal.preview_unavailable = true;
+            const command = 'node --test ' + SECOND_TARGET;
+            const plan = buildTaskValidationPlan(command, [{ path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! }]);
+            appendReplacementEvidence(f, command, plan, 'node --test ' + TARGET, 'gate', proposal);
+            fs.appendFileSync(queue, '| ' + proposal.suggested_task_id + ' | TODO | P2 | app | Other child | fixture | 2026-10-07 | balanced | Already allocated. |\n');
+            const result = await materialize(f.root);
+            assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+            assert.match(result.outputLines.join('\n'), unavailable ? /preview was unavailable.*-2/u : /preview changed from .*-1 to .*-2/u);
+            const rows = parseCanonicalActiveTaskQueue(fs.readFileSync(queue, 'utf8')).rows;
+            assert.equal(rows.filter(row => row.taskId === proposal.suggested_task_id && row.notes.includes('Already allocated')).length, 1);
+            assert.deepEqual(rows.filter(row => row.notes.includes('out_of_scope_follow_up=grouped')).map(row => row.taskId), [TASK_ID + '-2']);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a named failure before timeout keeps its proposed child despite another open matching row', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, flakyUnrelated: true });
+    try {
+        const queue = path.join(f.root, 'TASK.md');
+        const test = { file: SECOND_TARGET, name: 'ModuleBoundaryTest' };
+        const name = `${test.file}#${test.name}`;
+        const prior = 'Child of `T-PRIOR-1`. out_of_scope_follow_up=grouped; '
+            + `out_of_scope_parent=T-PRIOR-1 out_of_scope_failure=${'a'.repeat(64)}; Failing tests: ${name}; Prior issue.`;
+        fs.appendFileSync(queue, `| T-PRIOR-1-3 | TODO | P1 | tests | Prior failure | fixture | 2026-11-06 | balanced | ${prior} |\n`);
+        const proposal = buildFullSuiteTimeoutRepairTaskProposal(TASK_ID, f.root);
+        const command = `node --test ${SECOND_TARGET}`;
+        const plan = buildTaskValidationPlan(command, [{ path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! }]);
+        appendReplacementEvidence(f, command, plan, `node --test ${TARGET}`, 'gate', proposal, test);
+        const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        assert.deepEqual(recordedFailureTestNames(record.artifact, record.failing_tests), [name]);
+        const result = await materialize(f.root);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.deepEqual(result.outputLines, [`RECORDED_OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED ${proposal.suggested_task_id}`]);
+        const rows = parseCanonicalActiveTaskQueue(fs.readFileSync(queue, 'utf8')).rows;
+        assert.equal(rows.find(row => row.taskId === 'T-PRIOR-1-3')?.notes, prior);
+        assert.ok(rows.find(row => row.taskId === proposal.suggested_task_id)?.notes.includes(record.failure_event_sha256));
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+    } finally { f.cleanup(); }
+});
+
+for (const scenario of ['whole suite', 'unauthenticated replacement'] as const) {
+    test(`a ${scenario} still requires the original failure recheck`, async () => {
+        const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+        try {
+            const broad = scenario === 'whole suite';
+            const command = broad ? 'node --test' : `node --test ${SECOND_TARGET}`;
+            const target = { path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! };
+            const declaration = broad ? { targets: [{ path: target.path, entrypoint: '--test', reason: 'Discover all tests.' }] } : {};
+            const plan = buildTaskValidationPlan(command, [target], declaration);
+            appendReplacementEvidence(f, command, plan, `node --test --test-reporter=tap ${target.path}`,
+                broad ? 'gate' : 'agent');
+
+            const result = await materialize(f.root);
+            assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+            assert.deepEqual(result.outputLines, [`RECORDED_OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED ${TASK_ID}-1`]);
+            assert.match(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /; Recheck: it exited 1/u);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a covering replacement PASS followed by a later test run still requires the original failure recheck', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+    try {
+        const command = `node --test ${SECOND_TARGET}`;
+        const target = { path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! };
+        appendReplacementEvidence(f, command, buildTaskValidationPlan(command, [target]), `node --test --test-reporter=tap ${target.path}`);
+        // A later run may describe other code: the covering PASS is no longer the latest test evidence.
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_PASSED', 'PASS', 'Later narrower run fixture.', {
+            command: 'node --test other.test.js', exit_code: 0, cycle_binding: { task_id: TASK_ID, preflight_sha256: 'a'.repeat(64) }
+        }, { actor: 'gate' });
+
+        const result = await materialize(f.root);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.deepEqual(result.outputLines, [`RECORDED_OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED ${TASK_ID}-1`]);
+        assert.match(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /; Recheck: it exited 1/u);
+    } finally { f.cleanup(); }
+});
+
+test('a second covering selection with its own PASS still settles the recorded failure without a rerun', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+    try {
+        const command = `node --test ${SECOND_TARGET}`;
+        const target = { path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! };
+        const replacement = `node --test --test-reporter=tap ${target.path}`;
+        appendReplacementEvidence(f, command, buildTaskValidationPlan(command, [target]), replacement);
+        // The agent records the same covering selection again and its PASS is again the latest test evidence.
+        const selection = readTaskTimelineJsonlEntries(f.timeline).filter(entry => entry.record?.event_type === 'TASK_TEST_SELECTION_RECORDED').at(-1)!;
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'TASK_TEST_SELECTION_RECORDED', 'PASS', 'Second covering selection fixture.',
+            selection.record!.details as Record<string, unknown>, { actor: 'task-selection-command' });
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_PASSED', 'PASS', 'Second replacement result fixture.', {
+            command: replacement, exit_code: 0, cycle_binding: { task_id: TASK_ID, preflight_sha256: 'a'.repeat(64) }
+        }, { actor: 'gate' });
+
+        const result = await materialize(f.root);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.doesNotMatch(result.outputLines.join('\n'), /RECORDED_OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED/u);
+        assert.doesNotMatch(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /out_of_scope_follow_up=grouped/u);
+    } finally { f.cleanup(); }
+});
+
+test('only an explicit empty test summary invalidates replacement evidence', () => {
+    for (const summary of ['# tests 0', 'Tests run: 0', 'No tests found.', '0 tests executed']) {
+        assert.equal(reportsZeroTests([summary]), true, summary);
+    }
+    assert.equal(reportsZeroTests([]), false);
+    assert.equal(reportsZeroTests(['ok 1 - handles no tests found', 'Tests run: 10', '0 tests failed']), false);
+});
+
+for (const scenario of ['path only', 'other invocation failed', 'zero tests', 'incomplete output', 'changed flag', 'actual failure', 'assertion', 'removed target'] as const) {
+    test('corrected test selection with a relative path: ' + scenario, () => {
+        const f = fixture({ noPlanned: true, disableQuality: true });
+        try {
+            const relative = 'test/total.case', file = 'module/' + relative;
+            const command = 'runner first.case && runner --all ' + relative;
+            const plan = buildTaskValidationPlan(command, ['first.case', file].map(path => ({ path, sha256: 'b'.repeat(64) })),
+                { targets: [{ path: file, entrypoint: relative, reason: 'Relative to module' }] });
+            const replacement = (scenario === 'removed target' ? '' : 'runner first.case && ')
+                + (scenario === 'changed flag' ? 'runner --skip ' : 'runner --all ') + file;
+            appendReplacementEvidence(f, command, plan, replacement, 'gate', undefined, undefined,
+                scenario === 'actual failure' ? 'AssertionError: entry not found in test/total.case'
+                    : 'Failed to load "test/total.case": Does not exist.', scenario === 'assertion' ? 'assertion' : undefined,
+                scenario === 'other invocation failed' ? 0 : 1, scenario === 'zero tests', scenario === 'incomplete output');
+            const records = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+            assert.equal(records.length, 1);
+            const resolved = readSupersededRecordedFailures(f.root, TASK_ID, records);
+            assert.equal(resolved.get(records[0].failure_event_sha256), scenario === 'path only' ? replacement : undefined);
+
+            const awaits = () => recordedFailureAwaitsCorrectedRun(f.root, TASK_ID, records);
+            const selection = readTaskTimelineJsonlEntries(f.timeline).filter(entry => entry.record?.event_type === 'TASK_TEST_SELECTION_RECORDED').at(-1)!;
+            const selectAgain = () => appendMandatoryTaskEvent(f.bundle, TASK_ID, 'TASK_TEST_SELECTION_RECORDED', 'PASS', 'Repeated selection fixture.',
+                selection.record!.details as Record<string, unknown>, { actor: 'task-selection-command' });
+            const fail = (executed: boolean) => appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_FAILED', 'FAIL', 'Corrected run fixture.',
+                { command: replacement, exit_code: executed ? 1 : null, command_executed: executed }, { actor: 'gate' });
+            const corrected = scenario === 'path only' || scenario === 'zero tests' || scenario === 'incomplete output';
+            assert.equal(awaits(), false, 'the corrected selection already ran');
+            selectAgain();
+            assert.equal(awaits(), corrected);
+            fail(false);
+            assert.equal(awaits(), corrected, 'a refusal before the process started is not a run');
+            fail(true);
+            assert.equal(awaits(), false, 'a failed corrected run ends the wait');
+            selectAgain();
+            assert.equal(awaits(), corrected);
+            appendMandatoryTaskEvent(f.bundle, TASK_ID, 'COHERENT_CYCLE_RESTARTED', 'PASS', 'Cycle boundary fixture.', {}, { actor: 'gate' });
+            assert.equal(awaits(), false, 'a new cycle never inherits the wait');
+        } finally { f.cleanup(); }
+    });
+}
+
+test('next-step runs a corrected test path before it offers a follow-up for the missing path', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, afterCompile: true });
+    try {
+        const relative = 'tests/total.test.js', file = 'module/' + relative;
+        fs.mkdirSync(path.join(f.root, 'module/tests'), { recursive: true });
+        const preflightPath = prepareChangedTestPreflight(f, file);
+        const reason = `${TASK_ID} verifies ${file}`;
+        assert.ok(select(f.root, { command: `node --test ${relative}`, targets: [], reason, extra: ['--task-test-plan',
+            JSON.stringify({ targets: [{ path: file, entrypoint: relative, reason: 'Path relative to the module.' }] })] }));
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const missing = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.notEqual(missing.exitCode, 0, missing.outputText);
+
+        // Runner wording differs between versions: keep the real process evidence and use one neutral missing-file line.
+        const failure = readTaskTimelineJsonlEntries(f.timeline).filter(entry => entry.record?.event_type === 'FULL_SUITE_VALIDATION_FAILED').at(-1)!;
+        const details = { ...failure.record!.details as Record<string, unknown> };
+        const artifactPath = String(details.artifact_path);
+        const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+        artifact.failure_chunks = [[`ENOENT: no such file or directory, open '${relative}'`]];
+        for (const record of [artifact, details]) {
+            record.in_scope_failure_detected = false;
+            for (const key of ['failure_evidence', 'out_of_scope_failure_refs', 'out_of_scope_audit_verdict', 'out_of_scope_failure_detected']) delete record[key];
+        }
+        fs.writeFileSync(artifactPath, JSON.stringify(artifact, null, 2) + '\n');
+        details.artifact_sha256 = fileSha256(artifactPath)!;
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_FAILED', 'FAIL', 'Missing test path fixture.', details, { actor: 'gate' });
+
+        assert.ok(select(f.root, { command: `node --test ${file}`, targets: [file], reason }));
+        const records = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        assert.equal(records.length, 1);
+        assert.equal(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID).length, 1, 'the recorded failure stays tracked');
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'full-suite-validation', route.reason);
+
+        const passed = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.equal(passed.exitCode, 0, passed.outputText);
+        assert.equal(resolveNextStep({ repoRoot: f.root, taskId: TASK_ID }).next_gate, 'materialize-review-follow-up-tasks');
+        const result = await materialize(f.root);
+        assert.match(result.outputLines.join('\n'), /RECORDED_FAILURE_PASSED_ON_RECHECK/u);
+        assert.doesNotMatch(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /out_of_scope_follow_up=grouped/u);
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+    } finally { f.cleanup(); }
+});
+
+test('the closeout follow-up waits only while the corrected test run is pending', () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+    try {
+        const command = `node --test ${SECOND_TARGET}`;
+        const target = { path: SECOND_TARGET, sha256: fileSha256(path.join(f.root, SECOND_TARGET))! };
+        appendReplacementEvidence(f, command, buildTaskValidationPlan(command, [target]), `node --test ${TARGET}`);
+        const reviewsRoot = path.join(f.bundle, 'runtime/reviews');
+        const preflightPath = path.join(reviewsRoot, `${TASK_ID}-preflight.json`);
+        const route = (correctedTestRunPending: boolean) => resolvePostReviewLifecycleDecisionRouteFromState({
+            repoRoot: f.root, eventsRoot: path.join(f.bundle, 'runtime/task-events'), reviewsRoot, taskId: TASK_ID, cliPrefix: 'garda',
+            preflight: null, preflightPath, preflightCommandPath: preflightPath, preflightSha256: null, taskMode: null, taskModePath: null,
+            reviewGateAlreadyPassed: true, requiredReviewTypes: [], requiredReviews: {}, reviewPolicyMode: 'strict_sequential',
+            reviewStates: [], correctedTestRunPending,
+            closeoutState: { requiredReviewsGatePassed: true, zeroDiffNoReviewCloseout: false, docImpactGatePassed: true,
+                docImpactCompatibilityHint: '', docImpactCommand: 'doc-impact', fullSuiteEnabled: true, fullSuiteGatePassed: false,
+                fullSuiteNotRequiredForDocsOnly: false, fullSuitePlacement: 'before_completion', fullSuiteConfigPath: 'workflow-config.json',
+                fullSuiteCommandText: command, fullSuiteTimeoutForecastLine: null, fullSuiteCommand: 'task-test-validation',
+                projectMemoryRequired: false, projectMemoryEvidenceCurrent: false, projectMemoryVisibleSummaryLine: '',
+                projectMemoryAffectedMemoryFiles: [], projectMemoryViolations: [], projectMemoryCommand: 'project-memory',
+                completionGatePassed: false, completionCommand: 'completion' }
+        });
+        assert.equal(route(true).nextGate, 'full-suite-validation');
+        assert.equal(route(false).nextGate, 'materialize-review-follow-up-tasks');
+    } finally { f.cleanup(); }
+});
+
+test('adding Maven -am with the same module and test selector needs no follow-up', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true });
+    try {
+        const target = { path: 'backend/application/src/test/java/example/WidgetTest.java', sha256: 'b'.repeat(64) };
+        const command = 'mvn -f backend/pom.xml -pl application -Dtest=WidgetTest verify';
+        const replacement = command.replace('-Dtest', '-am -Dtest');
+        appendReplacementEvidence(f, command, buildTaskValidationPlan(command, [target]), replacement);
+
+        const result = await materialize(f.root);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.match(result.outputLines.join('\n'), /RECORDED_FAILURE_PASSED_ON_RECHECK/u);
+        assert.ok(recordedOutOfScopeNotice(f.root, TASK_ID).includes(`passed with '${replacement}'`));
+        assert.doesNotMatch(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8'), /out_of_scope_follow_up=grouped/u);
+    } finally { f.cleanup(); }
+});
+
+test('reuses an open grouped row from another parent only when it lists the failing tests', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+    try {
+        const { preflightPath } = await runBroadFailure(f);
+        assert.ok(select(f.root));
+        const narrow = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.equal(narrow.exitCode, 0, narrow.outputText);
+        const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+        const tests = recordedFailureTestNames(record.artifact, record.failing_tests);
+        assert.ok(tests.length, 'the fixture must authenticate a named failing test');
+        const taskPath = path.join(f.root, 'TASK.md');
+        const owner = 'T-PRIOR-1';
+        const oldMark = `out_of_scope_parent=${owner} out_of_scope_failure=${'a'.repeat(64)}`;
+        const row = (suffix: number, status: string, names: string) =>
+            `| ${owner}-${suffix} | ${status} | P1 | tests | Prior failure | fixture | 2026-11-06 | balanced | Child of \`${owner}\`. out_of_scope_follow_up=grouped; ${oldMark}; Failing tests: ${names}; Operator note. |\n`;
+        const done = row(1, 'DONE', tests.join(', '));
+        const otherTest = row(2, 'TODO', `${SECOND_TARGET}#different-test`);
+        const open = row(3, '⬜ DRAFT', tests.join(', '));
+        fs.appendFileSync(taskPath, done + otherTest + open);
+        const result = await materialize(f.root);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.equal(result.outputLines[0], `RECORDED_OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED ${owner}-3`);
+        const mark = `out_of_scope_parent=${TASK_ID} out_of_scope_failure=${record.failure_event_sha256}`;
+        const queue = fs.readFileSync(taskPath, 'utf8');
+        assert.ok(queue.endsWith(done + otherTest + open.replace('Operator note.', `Operator note.; ${mark}`)));
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+        assert.equal((await materialize(f.root)).exitCode, 0);
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        fs.writeFileSync(taskPath, queue.replace(open.slice(0, open.indexOf('| P1')), `| ${owner}-3 | DONE `));
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), [], 'closing the shared follow-up retains the binding');
+    } finally { f.cleanup(); }
+});
+
+for (const scope of ['docs-only', 'task tests disabled'] as const) {
+    test(`a recorded failure still becomes a row from its original evidence when the scope is ${scope}`, async () => {
+        const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+        try {
+            await runBroadFailure(f);
+            assert.ok(select(f.root));
+            const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+            if (scope === 'task tests disabled') {
+                const config = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
+                config.full_suite_validation.enabled = false;
+                fs.writeFileSync(f.configPath, JSON.stringify(config, null, 2) + '\n');
+            } else {
+                // The code change was reverted; only documentation remains in the task scope.
+                fs.writeFileSync(path.join(f.root, 'README.md'), '# Docs only\n');
+            }
+            const materialized = await materialize(f.root);
+            assert.equal(materialized.exitCode, 0, materialized.outputLines.join('\n'));
+            assert.match(materialized.outputLines[0], /^RECORDED_OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED /u);
+            const queue = fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8');
+            assert.equal((queue.match(/Resolve recorded out-of-scope test failures/gu) ?? []).length, 1);
+            assert.ok(queue.includes(record.artifact_sha256), 'the row keeps the original evidence');
+            assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+            assert.equal((await materialize(f.root)).exitCode, 0, 'no loop');
+            assert.equal((fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8').match(/Resolve recorded out-of-scope test failures/gu) ?? []).length, 1);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a refusal from an older build is not an executed failure and creates no record or carried target', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true });
+    try {
+        prepareChangedTestPreflight(f);
+        const command = `node --test ${TARGET}`;
+        assert.ok(select(f.root, { command }));
+        // The older build refused before spawning: no exit code, no output and no command_executed field.
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_FAILED', 'FAIL', 'Older Garda refusal.', {
+            status: 'FAILED', enabled: true, command, exit_code: null, timed_out: false,
+            artifact_path: path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-full-suite-validation.json`),
+            violations: [`Selected target '${TARGET}' changed after selection. Refresh preflight and select current own tests again.`]
+        }, { actor: 'gate' });
+        assert.ok(select(f.root, { command: `node --test --test-reporter=tap ${TARGET}` }));
+        assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+    } finally { f.cleanup(); }
+});
+
+test('an existing signed selection that retained an older build refusal carries no recorded failure', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true });
+    try {
+        prepareChangedTestPreflight(f);
+        const command = `node --test ${TARGET}`;
+        assert.ok(select(f.root, { command }));
+        const artifactPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-full-suite-validation.json`);
+        const cycle_binding = { task_id: TASK_ID };
+        const artifact = { status: 'FAILED', command, exit_code: null, timed_out: false, cycle_binding };
+        const artifactBytes = JSON.stringify(artifact, null, 2) + '\n';
+        fs.writeFileSync(artifactPath, artifactBytes);
+        const artifact_sha256 = stringSha256(artifactBytes)!;
+        // The older build refused before spawning: no exit code, no output and no command_executed field.
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_FAILED', 'FAIL', 'Older Garda refusal.', {
+            status: 'FAILED', enabled: true, command, exit_code: null, timed_out: false, cycle_binding,
+            artifact_path: artifactPath, artifact_sha256 }, { actor: 'gate' });
+        const entries = readTaskTimelineJsonlEntries(f.timeline);
+        const entered = [...entries].reverse().find(entry => entry.record?.event_type === 'TASK_MODE_ENTERED')!;
+        // A selection signed by that older build imported the refusal as a retained failure.
+        appendMandatoryTaskEvent(f.bundle, TASK_ID, 'TASK_TEST_SELECTION_RECORDED', 'PASS', 'Older selection.', {
+            task_test_selection_authority: { task_id: TASK_ID, workspace_root: path.resolve(f.root), recorded_out_of_scope_failures: [{
+                task_id: TASK_ID, task_mode_entry_sha256: stringSha256(entered.rawLine.trim()),
+                failure_event_sha256: stringSha256(entries.at(-1)!.rawLine.trim()), command, failing_tests: [],
+                attribution: 'not attributed', artifact_path: artifactPath, artifact_sha256, artifact }] } }, { actor: 'task-selection-command' });
+        assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
+        assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+    } finally { f.cleanup(); }
+});
+
+test('a runner that cannot be started records no executed failure', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true });
+    try {
+        const preflightPath = prepareChangedTestPreflight(f);
+        assert.ok(select(f.root));
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH';
+        const savedPath = process.env[pathKey];
+        const execPath = process.execPath;
+        // Keep Git resolvable for Garda's own checks; only the test runner cannot be resolved.
+        const exe = process.platform === 'win32' ? '.exe' : '';
+        const gitDir = String(savedPath).split(path.delimiter)
+            .find(dir => dir && fs.existsSync(path.join(dir, 'git' + exe)) && !fs.existsSync(path.join(dir, 'node' + exe)));
+        assert.ok(gitDir, 'a PATH directory with Git and without Node is required');
+        process.env[pathKey] = gitDir;
+        let failed;
+        try {
+            Object.defineProperty(process, 'execPath', { value: path.join(f.root, 'no-runner-here', 'node'), configurable: true });
+            failed = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        } finally {
+            Object.defineProperty(process, 'execPath', { value: execPath, configurable: true });
+            process.env[pathKey] = savedPath;
+        }
+        assert.notEqual(failed.exitCode, 0, failed.outputText);
+        const event = [...readTaskTimelineJsonlEntries(f.timeline)].reverse().find(entry => entry.record?.event_type === 'FULL_SUITE_VALIDATION_FAILED')!;
+        const details = event.record!.details as Record<string, unknown>;
+        assert.equal(details.command_executed, false, failed.outputText);
+        assert.equal(fullSuiteFailureExecuted(details), false);
+        assert.ok(select(f.root, { command: `node --test --test-reporter=tap ${TARGET}` }));
+        assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
+    } finally { f.cleanup(); }
+});
+
+for (const format of ['old-format', 'old event with artifact refs', 'Maven noise', 'legacy noisy refs'] as const) {
+    test(`${format} broad failure narrows without attribution prerequisites and completes with a distinct follow-up`, async () => {
+        const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true, afterCompile: true, broadConfigured: true });
+        try {
+            const { preflightPath, command } = await runBroadFailure(f);
+            const failure = [...readTaskTimelineJsonlEntries(f.timeline)].reverse().find(entry => entry.record?.event_type === 'FULL_SUITE_VALIDATION_FAILED')!;
+            const details = { ...failure.record!.details as Record<string, unknown> };
+            const artifactPath = String(details.artifact_path);
+            const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+            for (const record of [artifact, details]) {
+                if (record === artifact && format === 'old event with artifact refs') continue;
+                delete record.out_of_scope_failure_refs;
+                delete record.out_of_scope_audit_verdict;
+                delete record.out_of_scope_failure_detected;
+            }
+            const noise = ['14:19:54.151 [main] WARN Consumer inbox processing failed',
+                'org.hibernate.tool.schema.spi.CommandAcceptanceException: Error executing DDL',
+                '[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.2:test'];
+            if (format === 'Maven noise') artifact.failure_chunks = [noise];
+            if (format === 'legacy noisy refs') {
+                artifact.out_of_scope_failure_refs = ['14:19:54.151', 'java.lang.RuntimeException', 'org.apache.maven.plugins'];
+                details.out_of_scope_failure_refs = artifact.out_of_scope_failure_refs;
+            }
+            fs.writeFileSync(artifactPath, JSON.stringify(artifact, null, 2) + '\n');
+            details.artifact_sha256 = fileSha256(artifactPath)!;
+            appendMandatoryTaskEvent(f.bundle, TASK_ID, 'FULL_SUITE_VALIDATION_FAILED', 'FAIL', 'Older Garda failure evidence.', details, { actor: 'gate' });
+            const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+            assert.equal(route.next_gate, 'task-test-selection', route.reason);
+            assert.match(route.commands[0].command, /<command that runs only this task's tests and required regressions>/u);
+            assert.ok(route.commands[0].command.includes(TARGET));
+            assert.ok(!route.commands[0].command.includes(command));
+            assert.throws(() => select(f.root, { command: `node --test ${HELD_TARGET}`, targets: [HELD_TARGET],
+                reason: `${TASK_ID} ${HELD_TARGET} guards ${TARGET}` }), /declared test target|changed test|in-scope failing test|include|excludes/i);
+            select(f.root);
+            const [record] = readRecordedOutOfScopeFailures(f.root, TASK_ID);
+            assert.equal(record.command, command);
+            assert.equal(record.failure_event_sha256.length, 64);
+            const attributed = format === 'legacy noisy refs' || format === 'old event with artifact refs';
+            assert.equal(record.attribution, attributed ? 'attributed' : 'not attributed');
+            assert.deepEqual(record.failing_tests, artifact.out_of_scope_failure_refs ?? []);
+            assert.equal(resolveNextStep({ repoRoot: f.root, taskId: TASK_ID }).next_gate, 'materialize-review-follow-up-tasks');
+            if (format === 'old-format') {
+                // The authenticated replacement passes but never ran the unreported second file.
+                const replacement = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+                assert.equal(replacement.exitCode, 0, replacement.outputText);
+            }
+            assert.equal((await materialize(f.root)).exitCode, 0);
+            assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
+            const rows = parseCanonicalActiveTaskQueue(fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8')).rows;
+            const followUp = rows.find(row => row.notes.includes('out_of_scope_follow_up=grouped'))!;
+            assert.equal(followUp.taskId, TASK_ID + '-1');
+            assert.ok(followUp.notes.includes(`Failed command: ${command}`));
+            assert.ok(followUp.notes.includes(`Artifact: ${record.artifact_path}`));
+            if (format === 'old-format') assert.match(followUp.notes, /; Recheck: it exited 1/u);
+            if (!attributed || format === 'legacy noisy refs') assert.match(followUp.notes, /Tests: not attributed/u);
+            if (format === 'legacy noisy refs') {
+                assert.doesNotMatch(followUp.notes, /Failing tests:|14:19:54|java\.lang\.RuntimeException|org\.apache\.maven\.plugins/u);
+                const taskPath = path.join(f.root, 'TASK.md');
+                const generated = fs.readFileSync(taskPath, 'utf8');
+                const display = 'Tests: not attributed; Original diagnostic references are retained in the authenticated failure artifact';
+                const legacyField = 'Failing tests: ' + record.failing_tests.join(', ');
+                assert.ok(generated.includes(display));
+                const legacyTask = generated.replace(display, legacyField).replace('authenticated selection records retain commands, failing tests and task-test artifacts).',
+                    'authenticated selection records retain commands, failing tests and full-suite artifacts). Operator note: preserve café — 123.').replace(/\n/gu, '\r\n')
+                    + '\n<!-- OP-035: preserve mixed line endings -->\n';
+                fs.writeFileSync(taskPath, legacyTask);
+                const retainedRecord = JSON.stringify(record);
+                const retainedFailureEvent = readTaskTimelineJsonlEntries(f.timeline).find(entry => entry.record?.event_type === 'FULL_SUITE_VALIDATION_FAILED')!.rawLine;
+                assert.equal((await materialize(f.root)).exitCode, 0);
+                assert.equal(fs.readFileSync(taskPath, 'utf8'), legacyTask.replace(legacyField, display));
+                const repaired = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8')).rows;
+                const same = repaired.find(row => row.taskId === followUp.taskId)!;
+                assert.equal(repaired.filter(row => row.notes.includes('out_of_scope_follow_up=grouped')).length, 1);
+                assert.equal(same.status, followUp.status);
+                assert.equal(same.title, followUp.title);
+                assert.match(same.notes, /Tests: not attributed/u);
+                assert.match(same.notes, /Operator note: preserve café — 123\./u);
+                const repairedBytes = fs.readFileSync(taskPath);
+                assert.equal((await materialize(f.root)).exitCode, 0);
+                assert.deepEqual(fs.readFileSync(taskPath), repairedBytes);
+                // A user-edited legacy segment is left byte-identical with a warning.
+                const edited = repairedBytes.toString('utf8').replace(display,
+                    legacyField + '; operator qualification: investigate first');
+                fs.writeFileSync(taskPath, edited);
+                const conservative = await materialize(f.root);
+                assert.equal(conservative.exitCode, 0);
+                assert.match(conservative.outputLines.join('\n'), /WARNING:.*kept unchanged/u);
+                assert.equal(fs.readFileSync(taskPath, 'utf8'), edited);
+                fs.writeFileSync(taskPath, repairedBytes);
+                assert.doesNotMatch(same.notes, /Failing tests:|14:19:54|java\.lang\.RuntimeException/u);
+                assert.equal(JSON.stringify(readRecordedOutOfScopeFailures(f.root, TASK_ID)[0]), retainedRecord);
+                assert.ok(readTaskTimelineJsonlEntries(f.timeline).some(entry => entry.rawLine === retainedFailureEvent));
+                assert.doesNotMatch(recordedOutOfScopeNotice(f.root, TASK_ID), /14:19:54|java\.lang\.RuntimeException/u);
+            }
+            if (format !== 'old-format') {
+                const narrowRoute = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+                assert.equal(narrowRoute.next_gate, 'full-suite-validation', narrowRoute.reason);
+                const run = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+                assert.equal(run.exitCode, 0, run.outputText);
+            }
+            const passed = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+            const errors: string[] = [];
+            const evidence = collectFullSuiteValidationEvidence({ enabled: true, required: true,
+                reviewsRoot: path.join(f.bundle, 'runtime/reviews'), taskId: TASK_ID, repoRoot: f.root,
+                timelinePath: f.timeline, orderedEvents: collectOrderedTimelineEvents(f.timeline, errors),
+                expectedPreflightPath: preflightPath, expectedPreflightSha256: fileSha256(preflightPath)!,
+                expectedCompileGateTimestamp: passed.cycle_binding.compile_gate_timestamp,
+                expectedCommand: `node --test ${TARGET}`, fullSuiteNotRequiredForDocsOnly: false, errors });
+            assert.equal(evidence.status, 'PASSED');
+            assert.deepEqual(errors, []);
+            assert.equal(readRecordedOutOfScopeFailures(f.root, TASK_ID).length, 1);
+            assert.match(recordedOutOfScopeNotice(f.root, TASK_ID), /completed with recorded out-of-scope failures/u);
+            assert.equal(readTaskTimelineJsonlEntries(f.timeline).filter(entry => entry.record?.event_type === 'FULL_SUITE_VALIDATION_FAILED').length, 2);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a narrowed failing run belongs to the task and cannot drop its required targets', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true, afterCompile: true });
+    try {
+        await runBroadFailure(f);
+        select(f.root);
+        assert.equal((await materialize(f.root)).exitCode, 0);
+        fs.writeFileSync(path.join(f.root, TARGET), "require('node:test').test('own failure', () => { throw new Error('fix this task'); });\n");
+        const preflightPath = classifyCurrent(f);
+        select(f.root);
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const failed = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.notEqual(failed.exitCode, 0, failed.outputText);
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'implementation', route.reason);
+        assert.throws(() => select(f.root, { command: `node --test ${HELD_TARGET}`, targets: [HELD_TARGET],
+            reason: `${TASK_ID} ${HELD_TARGET} guards ${TARGET}` }), /earlier failed selection.*no exact argv association/u);
+        assert.equal(readRecordedOutOfScopeFailures(f.root, TASK_ID).length, 1);
+    } finally { f.cleanup(); }
+});
+
+test('a recorded child receives opaque mappings and support from its authenticated parent run', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
+    try {
+        const runner = 'tests/project-tests.cjs';
+        fs.writeFileSync(path.join(f.root, runner), `require('./widget.test.js');\nrequire('./widget-regression.test.js');\n`);
+        assert.equal(runGit(f.root, ['add', runner]).status, 0);
+        assert.equal(runGit(f.root, ['commit', '-qm', 'Track opaque test runner']).status, 0);
+        const preflightPath = prepareChangedTestPreflight(f);
+        const command = `node ${runner}`;
+        const declaration = { targets: [{ path: TARGET, invocation: 0, entrypoint: runner, reason: 'Runner loads the widget test.' }],
+            support: [{ path: runner, role: 'runner', targets: [TARGET] }] };
+        capture(() => handleWorkflow(selector(f.root, { command, targets: [], extra: ['--task-test-plan', JSON.stringify(declaration)] }), PACKAGE_JSON));
+        assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+        const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const suite = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+        assert.notEqual(suite.exitCode, 0, suite.outputText);
+        select(f.root);
+        assert.equal((await materialize(f.root)).exitCode, 0);
+        assert.deepEqual(readRecordedFailureRecheck(f.root, TASK_ID + '-1'), { command, targets: [TARGET], declaration });
     } finally { f.cleanup(); }
 });
 
@@ -515,7 +1722,7 @@ test('recorded outside failures refuse parent, unrelated, ambiguous and non-grou
         for (const variant of variants) {
             fs.writeFileSync(taskPath, variant.queue);
             const before = fs.readFileSync(f.timeline);
-            const result = materializeRecordedOutOfScopeFollowUps(f.root, TASK_ID);
+            const result = await materialize(f.root);
             assert.equal(result.exitCode, 1, variant.name);
             assert.match(result.outputLines.join('\n'), /(?:Invalid or ambiguous|queue is missing or ambiguous).*gate materialize-review-follow-up-tasks/u, variant.name);
             assert.deepEqual(fs.readFileSync(f.timeline), before, variant.name);
@@ -528,14 +1735,61 @@ test('recorded outside failures refuse parent, unrelated, ambiguous and non-grou
             assert.match(violations[0], /gate materialize-review-follow-up-tasks.*--review-type recorded-out-of-scope/u);
         }
         fs.writeFileSync(taskPath, original);
-        assert.equal(materializeRecordedOutOfScopeFollowUps(f.root, TASK_ID).exitCode, 0);
+        assert.equal((await materialize(f.root)).exitCode, 0);
         const created = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8')).rows.filter(task => task.notes.includes(marker));
         assert.equal(created.length, 1);
         assert.equal(created[0].taskId, childId);
         assert.match(created[0].notes, /out_of_scope_follow_up=grouped;/u);
         assert.deepEqual(recordedOutOfScopeFollowUpViolations(f.root, TASK_ID), []);
-        assert.equal(materializeRecordedOutOfScopeFollowUps(f.root, TASK_ID).exitCode, 0);
+        assert.equal((await materialize(f.root)).exitCode, 0);
         assert.equal(parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8')).rows.length, 2);
+    } finally { f.cleanup(); }
+});
+
+for (const mode of ['git_auto', 'explicit_changed_files']) {
+    test(`a stale selected test outside the entry plan is repaired with the original task and targets (${mode})`, async () => {
+        const regression = (input: number) => "require('node:test').test('widget accepts a valid input', () => { "
+            + `const accepts = require('../${SOURCE}').widget === ${input}; `
+            + "require('node:assert/strict').equal(accepts, true); });\n";
+        const f = fixture({ disableQuality: true, afterCompile: true, regression: regression(1) });
+        try {
+            const queue = () => fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8');
+            const before = queue();
+            fs.writeFileSync(path.join(f.root, SOURCE), 'exports.widget = 2;\n');
+            const initial = classifyCurrent(f, { changedFiles: mode === 'git_auto' ? undefined : [SOURCE, TARGET] });
+            assert.equal(JSON.parse(fs.readFileSync(initial, 'utf8')).detection_source, mode);
+            const { command } = await runBroadFailure(f, true, initial);
+            const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+            assert.equal(route.next_gate, 'implementation', route.reason);
+            assert.equal(route.commands.length, 1);
+            fs.writeFileSync(path.join(f.root, SECOND_TARGET), regression(2));
+            const preflightPath = classifyCurrent(f, { expectRefreshTarget: SECOND_TARGET });
+            assert.ok(JSON.parse(fs.readFileSync(preflightPath, 'utf8')).changed_files.includes(SECOND_TARGET));
+            select(f.root, { command, targets: [TARGET, SECOND_TARGET],
+                reason: `${TASK_ID} ${TARGET} covers ${SOURCE}; ${SECOND_TARGET} verifies valid input for ${SOURCE}` });
+            assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+            const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+            assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+            const passed = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+            assert.equal(passed.exitCode, 0, passed.outputText);
+            assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, [TARGET, SECOND_TARGET]);
+            assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
+            assert.equal(queue(), before);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a project command failing both a selected test and an outside test routes to the current task first', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true, afterCompile: true, broadConfigured: true });
+    try {
+        fs.writeFileSync(path.join(f.root, TARGET), "require('node:test').test('widget', () => { throw new Error('own regression'); });\n");
+        await runBroadFailure(f);
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'implementation', route.reason);
+        assert.match(route.reason, /directly related test and fixtures in this task/u);
+        assert.equal(route.commands.length, 1);
+        assert.match(route.commands[0].command, /task-test-validation/u);
+        assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
     } finally { f.cleanup(); }
 });
 
@@ -548,7 +1802,7 @@ test('a selected regression failure is in task scope and cannot be dropped by na
         assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, [TARGET, SECOND_TARGET]);
         const repeat = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
         assert.notEqual(repeat.exitCode, 0, repeat.outputText);
-        assert.throws(() => select(f.root), /in-scope failing test cannot be dropped/);
+        assert.throws(() => select(f.root), /every test target of the earlier failed selection must still run under the new command.*could not be shown to run.*no exact argv association/su);
         assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
     } finally { f.cleanup(); }
 });
@@ -561,7 +1815,12 @@ test('a production scope or content change re-asks selection; an equivalent pref
         assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
         fs.writeFileSync(path.join(f.root, 'src/extra.js'), 'export const extra = 1;\n');
         classifyCurrent(f);
-        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'stale');
+        withNextStepMeasurement(() => withInvocationReadObservation(() => {
+            assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'stale');
+        }), measurement => {
+            assert.equal(Object.entries(measurement.work).filter(([key]) => /^subprocess\..*\.git$/u.test(key))
+                .reduce((sum, [, count]) => sum + count, 0), 0, 'An already changed preflight rejects without Git.');
+        });
         assert.equal(resolveNextStep({ repoRoot: f.root, taskId: TASK_ID }).task_id, TASK_ID);
         select(f.root);
         fs.appendFileSync(path.join(f.root, 'src/extra.js'), '// revised production behavior\n');
@@ -570,9 +1829,40 @@ test('a production scope or content change re-asks selection; an equivalent pref
     } finally { f.cleanup(); }
 });
 
-test('the current-selection reader has constant Maven POM reads for one and 100 targets', () => {
-    const native = require('node:fs') as { readFileSync: typeof fs.readFileSync };
-    const read = native.readFileSync;
+for (const mutation of ['pom', 'duplicate-source', 'compiled-class'] as const) {
+    test(`generic Maven selection binds declared inputs without scanning ${mutation} outside git_staged_only scope`, () => {
+        const f = fixture({ noPlanned: true });
+        try {
+            const target = 'src/test/java/example/StatusTest.java';
+            fs.mkdirSync(path.dirname(path.join(f.root, target)), { recursive: true });
+            fs.writeFileSync(path.join(f.root, 'pom.xml'), '<project/>');
+            fs.writeFileSync(path.join(f.root, target), 'package example; class StatusTest {}');
+            assert.equal(runGit(f.root, ['add', 'pom.xml', target]).status, 0);
+            assert.equal(runGit(f.root, ['commit', '-qm', 'Seed focused Maven fixture']).status, 0);
+            fs.appendFileSync(path.join(f.root, target), '\n// task regression\n');
+            assert.equal(runGit(f.root, ['add', target]).status, 0);
+            classifyCurrent(f);
+            const preflightPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`);
+            capture(() => runClassifyChangeCommand({ repoRoot: f.root, taskId: TASK_ID, useStaged: true,
+                includeUntracked: false, taskIntent: 'Update Status test behavior.', outputPath: preflightPath, emitMetrics: false }));
+            assert.equal(JSON.parse(fs.readFileSync(preflightPath, 'utf8')).detection_source, 'git_staged_only');
+            select(f.root, { command: 'mvn -o -Dtest=StatusTest test', targets: [target],
+                reason: `${TASK_ID} verifies current changed Status test behavior`,
+                extra: ['--task-test-plan', JSON.stringify({ support: [{ path: 'pom.xml', role: 'config', targets: [target] }] })] });
+            assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+            if (mutation === 'pom') {
+                fs.writeFileSync(path.join(f.root, 'pom.xml'), '<project><build><testSourceDirectory>other-tests</testSourceDirectory></build></project>');
+            } else {
+                const extra = mutation === 'duplicate-source' ? 'src/test/java/other/StatusTest.java' : 'target/test-classes/other/StatusTest.class';
+                fs.mkdirSync(path.dirname(path.join(f.root, extra)), { recursive: true });
+                fs.writeFileSync(path.join(f.root, extra), mutation === 'duplicate-source' ? 'package other; class StatusTest {}' : 'class bytes');
+            }
+            assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, mutation === 'pom' ? 'stale' : 'current');
+        } finally { f.cleanup(); }
+    });
+}
+
+test('selection binds each declared config once and rejects changes without rerunning command admission', () => {
     const measurements: number[] = [];
     for (const count of [1, 100]) {
         const f = fixture({ noPlanned: true });
@@ -582,27 +1872,95 @@ test('the current-selection reader has constant Maven POM reads for one and 100 
             fs.mkdirSync(path.dirname(path.join(f.root, targets[0])), { recursive: true });
             fs.writeFileSync(path.join(f.root, 'backend/pom.xml'), '<project><modules><module>application</module></modules></project>');
             fs.writeFileSync(path.join(f.root, module, 'pom.xml'), '<project/>');
+            // Unchanged runner configuration is outside the task's changed-file scope.
+            assert.equal(runGit(f.root, ['add', 'backend/pom.xml', module + '/pom.xml']).status, 0);
+            assert.equal(runGit(f.root, ['commit', '-qm', 'Seed disposable Maven configuration']).status, 0);
             for (const target of targets) fs.writeFileSync(path.join(f.root, target), `package example; class ${path.basename(target, '.java')} {}`);
             classifyCurrent(f);
-            const command = 'mvn -f backend/pom.xml -pl application verify';
-            select(f.root, { command, targets, reason: `${TASK_ID} verifies current changed Status test behavior` });
-            let pomReads = 0;
-            native.readFileSync = ((...args: Parameters<typeof read>) => {
-                if (String(args[0]) === path.join(f.root, 'backend/pom.xml')) pomReads++;
-                return read(...args);
-            }) as typeof read;
-            try {
-                withInvocationReadObservation(() => {
-                    const selection = loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
-                    assert.equal(selection.status, 'current');
-                    assert.equal(selection.targets.length, count);
-                });
-                measurements.push(pomReads);
-            } finally { native.readFileSync = read; }
-        } finally { native.readFileSync = read; f.cleanup(); }
+            const command = 'mvn -f backend/pom.xml -pl application -Dtest=' + targets.map(target => path.basename(target, '.java')).join(',') + ' verify';
+            select(f.root, { command, targets, reason: `${TASK_ID} verifies current changed Status test behavior`,
+                extra: ['--task-test-plan', JSON.stringify({ support: ['backend/pom.xml', module + '/pom.xml']
+                    .map(path => ({ path, role: 'config', targets })) })] });
+            withNextStepMeasurement(() => withInvocationReadObservation(() => {
+                const selection = loadTaskFullSuiteConfig(f.root, TASK_ID).selection;
+                assert.equal(selection.status, 'current');
+                assert.equal(selection.targets.length, count);
+                // Equivalent callers share the admission and its dependencies during this invocation.
+                assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+            }), measurement => measurements.push(measurement.work['file_hash:' + path.join(f.root, 'backend/pom.xml')] ?? 0));
+            for (const pom of ['backend/pom.xml', module + '/pom.xml']) {
+                const absolute = path.join(f.root, pom), original = fs.readFileSync(absolute);
+                try {
+                    assert.throws(() => withInvocationReadObservation(() => {
+                        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+                        fs.appendFileSync(absolute, '<!-- changed after observation -->');
+                    }), /changed|identity|observation/iu);
+                    assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'stale');
+                } finally { fs.writeFileSync(absolute, original); }
+            }
+        } finally { f.cleanup(); }
     }
-    assert.ok(measurements[0] > 0);
+    assert.equal(measurements[0], 1);
     assert.equal(measurements[1], measurements[0]);
+});
+
+for (const form of ['=', ' ']) test(`an existing report destination given with "${form}" is not a bound input`, () => {
+    const f = fixture({ disableQuality: true });
+    try {
+        fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'dist/\n');
+        fs.mkdirSync(path.join(f.root, 'dist'));
+        const report = path.join(f.root, 'dist/report.xml'), setup = path.join(f.root, 'dist/setup.cjs');
+        fs.writeFileSync(report, '<testsuites/>\n');
+        fs.writeFileSync(setup, '// runner setup\n');
+        const inputs = () => readDeclaredTaskTestSelection(resolveWorkflowRoots({ targetRoot: f.root }), TASK_ID)?.command_inputs?.map(input => input.path);
+        const status = () => loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status;
+        select(f.root, { command: 'node --test --require ./dist/setup.cjs --test-reporter=junit '
+            + `--test-reporter-destination${form}dist/report.xml ${TARGET}` });
+        assert.deepEqual(inputs(), ['dist/setup.cjs', TARGET]);
+        fs.writeFileSync(report, '<testsuites><testsuite/></testsuites>\n');
+        assert.equal(status(), 'current', 'a fresh report does not invalidate the selection');
+        fs.appendFileSync(setup, '// changed\n');
+        assert.equal(status(), 'stale', 'a changed runner input still does');
+        // A file that is also read, or an option not known to write, stays bound.
+        for (const command of [`node --test --require ./dist/setup.cjs --test-reporter-destination${form}dist/setup.cjs ${TARGET}`,
+            `node --test --unknown-file${form}dist/setup.cjs ${TARGET}`]) {
+            select(f.root, { command });
+            assert.deepEqual(inputs(), ['dist/setup.cjs', TARGET], command);
+        }
+    } finally { f.cleanup(); }
+});
+
+test('a report option of another program keeps its file bound', () => {
+    const f = fixture({ disableQuality: true });
+    try {
+        fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'dist/\n');
+        fs.mkdirSync(path.join(f.root, 'dist'));
+        const actual = path.join(f.root, 'dist/actual.json');
+        fs.writeFileSync(actual, '{}\n');
+        fs.writeFileSync(path.join(f.root, 'dist/compare.cjs'), '// reads its --output-file\n');
+        const bound = (command: string) => {
+            select(f.root, { command });
+            return readDeclaredTaskTestSelection(resolveWorkflowRoots({ targetRoot: f.root }), TASK_ID)
+                ?.command_inputs?.some(input => input.path === 'dist/actual.json');
+        };
+        for (const command of [
+            `node dist/compare.cjs --output-file dist/actual.json ${TARGET}`,
+            `node dist/compare.cjs --test-reporter-destination dist/actual.json ${TARGET}`,
+            `node --test ${TARGET} --test-reporter-destination=dist/actual.json`,
+            `node --test --junitxml dist/actual.json ${TARGET}`,
+            `compare --reporter-output dist/actual.json ${TARGET}`,
+            `ctest --test-dir dist -R ${TARGET} --test-command compare --output-junit dist/actual.json`
+        ]) assert.equal(bound(command), true, command);
+        for (const command of [
+            `python -m pytest --junitxml dist/actual.json ${TARGET}`,
+            `ctest --test-dir dist --output-junit dist/actual.json -R ${TARGET}`,
+            `npx jest ${TARGET} --outputFile=dist/actual.json`
+        ]) assert.equal(bound(command), false, command);
+        select(f.root, { command: `node dist/compare.cjs --output-file dist/actual.json ${TARGET}` });
+        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'current');
+        fs.writeFileSync(actual, '{"changed":true}\n');
+        assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'stale', 'the script may read the changed file');
+    } finally { f.cleanup(); }
 });
 
 test('narrowing an outside failure cannot drop a current changed test', async () => {
@@ -634,6 +1992,31 @@ test('a selection bound to an older HEAD is rejected without rebuilding Git scop
     } finally { f.cleanup(); }
 });
 
+test('reviewed selection uses its exact preflight pin without Git and never authorizes a fresh run after source changes', () => {
+    const f = fixture();
+    const native = require('node:child_process') as typeof import('node:child_process');
+    const spawn = native.spawnSync, exec = native.execFileSync;
+    try {
+        select(f.root);
+        const pin = fileSha256(path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`))!;
+        fs.appendFileSync(path.join(f.root, SOURCE), '// later source change\n');
+        let gitCalls = 0;
+        native.spawnSync = ((...args: Parameters<typeof spawn>) => { if (/^git(?:\.exe)?$/iu.test(path.basename(args[0]))) gitCalls++; return spawn(...args); }) as typeof spawn;
+        native.execFileSync = ((...args: Parameters<typeof exec>) => { if (/^git(?:\.exe)?$/iu.test(path.basename(args[0]))) gitCalls++; return exec(...args); }) as typeof exec;
+        try {
+            withInvocationGitReadObservation(() => withInvocationReadObservation(() => {
+                assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID, pin).selection.status, 'current');
+                assert.equal(gitCalls, 0, 'inspection of the reviewed tree must not calculate current Git scope');
+                assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.status, 'stale');
+                assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID, '0'.repeat(64)).selection.status, 'stale');
+            }));
+        } finally { native.spawnSync = spawn; native.execFileSync = exec; }
+        assert.equal(runGit(f.root, ['add', SOURCE]).status, 0);
+        assert.equal(runGit(f.root, ['commit', '-qm', 'Move reviewed selection fixture HEAD']).status, 0);
+        withInvocationReadObservation(() => assert.equal(loadTaskFullSuiteConfig(f.root, TASK_ID, pin).selection.status, 'stale'));
+    } finally { native.spawnSync = spawn; native.execFileSync = exec; f.cleanup(); }
+});
+
 test('current split-checkpoint selection reuses Git observations without a per-call HEAD diff', async () => {
     const f = fixture({ noPlanned: true, disableQuality: true, afterCompile: true });
     const native = require('node:child_process') as typeof import('node:child_process');
@@ -660,7 +2043,8 @@ test('current split-checkpoint selection reuses Git observations without a per-c
         assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
         let headDiffs = 0;
         native.spawnSync = ((...args: Parameters<typeof spawn>) => {
-            if (/^git(?:\.exe)?$/iu.test(path.basename(args[0])) && args[1]?.includes('--quiet') && args[1].includes('HEAD')) headDiffs++;
+            if (/^git(?:\.exe)?$/iu.test(path.basename(args[0])) && args[1]?.includes('diff') && args[1].includes('--name-status')
+                && args[1].includes('HEAD')) headDiffs++;
             return spawn(...args);
         }) as typeof spawn;
         for (let call = 0; call < 2; call++) {
@@ -820,6 +2204,28 @@ test('current task selection preserves an approved disjoint held owner and binds
     } finally { f.cleanup(); }
 });
 
+test('selection ignores a sibling the operator closed in TASK.md while its timeline stays open', () => {
+    const f = fixture({ noPlanned: true });
+    try {
+        prepareChangedTestPreflight(f);
+        const taskPath = path.join(f.root, 'TASK.md');
+        fs.appendFileSync(taskPath, `| ${HELD_TASK_ID} | TODO | P1 | app | Sibling task | fixture | 2026-10-07 | balanced | fixture |\n`);
+        const sibling = capture(() => runEnterTaskMode({ repoRoot: f.root, taskId: HELD_TASK_ID,
+            entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2', taskSummary: 'Sibling task closed by the operator.',
+            plannedChangedFiles: [HELD_SOURCE, HELD_TARGET] }));
+        assert.equal(sibling.exitCode, 0, sibling.outputLines.join('\n'));
+        const before = fs.readFileSync(f.configPath), timeline = fs.readFileSync(f.timeline);
+        assert.throws(() => select(f.root), /selection rejected: the files of another unfinished task/u);
+        assert.deepEqual(fs.readFileSync(f.configPath), before);
+        assert.deepEqual(fs.readFileSync(f.timeline), timeline);
+        assert.equal(fs.existsSync(path.join(f.bundle, 'runtime/workflow-config-audit.jsonl')), false);
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').split('\n')
+            .map(line => line.startsWith(`| ${HELD_TASK_ID} |`) ? line.replace(/\| [^|]* \| P1/u, '| 🟩 DONE | P1') : line).join('\n'));
+        const result = select(f.root);
+        assert.ok(result && result.action === 'set' && result.changed);
+    } finally { f.cleanup(); }
+});
+
 test('held-owner selection rejects orphan runtime owners and physical scope overlap before writes', () => {
     for (const mutation of ['orphan', 'overlap'] as const) {
         const f = fixture({ heldOwner: true });
@@ -839,32 +2245,55 @@ test('held-owner selection rejects orphan runtime owners and physical scope over
     }
 });
 
-test('restarting a held owner invalidates prepared selection and publication without rebinding frozen authority', () => {
-    const f = fixture({ heldOwner: true });
-    try {
-        const roots = resolveWorkflowRoots({ targetRoot: f.root });
-        const next = JSON.parse(JSON.stringify(f.config)); next.full_suite_validation.command = `node --test ${TARGET}`;
-        const authority = resolveTaskTestSelectionAuthority({ taskId: TASK_ID,
-            taskTestSelectionReason: `${TASK_ID} ${TARGET} covers ${SOURCE}`, focusedRequiredTestPath: [TARGET] },
-            roots, f.config, next, ['full_suite_validation.command']);
-        assert.ok(authority);
-        const before = fs.readFileSync(f.configPath);
-        const receiverMode = fs.readFileSync(path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-task-mode.json`));
-        const restarted = capture(() => runEnterTaskMode({ repoRoot: f.root, taskId: HELD_TASK_ID,
-            entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2', taskSummary: 'Restart the held owner in a new cycle.',
-            plannedChangedFiles: [HELD_SOURCE, HELD_TARGET], allowedActiveTasks: [TASK_ID],
-            operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }));
-        assert.equal(restarted.exitCode, 0, restarted.outputLines.join('\n'));
-        assert.throws(() => assertTaskTestSelectionCurrent(roots, authority), /owner|current active task/i);
-        const auditPath = path.join(f.bundle, 'runtime/workflow-config-audit.jsonl');
-        const auditBefore = fs.existsSync(auditPath) ? fs.readFileSync(auditPath) : null;
-        assert.throws(() => writeWorkflowConfigAuditRecord(f.bundle, f.configPath,
-            ['full_suite_validation.command'], before.toString(), JSON.stringify(next),
-            { targetRoot: f.root, taskTestSelection: authority }), /owner|current active task|changed task cycle/i);
-        assert.deepEqual(fs.existsSync(auditPath) ? fs.readFileSync(auditPath) : null, auditBefore);
-        assert.deepEqual(fs.readFileSync(f.configPath), before);
-        assert.deepEqual(fs.readFileSync(path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-task-mode.json`)), receiverMode);
-    } finally { f.cleanup(); }
+test('restarting a held owner invalidates prepared selection and publication only for shared files', () => {
+    for (const shared of [false, true]) {
+        const f = fixture({ heldOwner: true });
+        try {
+            if (shared) {
+                fs.appendFileSync(path.join(f.root, SECOND_TARGET), '// work begun by the held owner\n');
+                const entry = capture(() => runEnterTaskMode({ repoRoot: f.root, taskId: TASK_ID,
+                    entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2', taskSummary: 'Update the widget and its shared regression test.',
+                    plannedChangedFiles: [SOURCE, TARGET, SECOND_TARGET], allowedActiveTasks: [HELD_TASK_ID],
+                    operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }));
+                assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
+                classifyCurrent(f, { changedFiles: [TARGET, SECOND_TARGET] });
+            }
+            assert.deepEqual(readEntries(f.root, TASK_ID).at(-1)?.active_task_approval?.shared_files,
+                shared ? { [HELD_TASK_ID]: [SECOND_TARGET] } : undefined);
+            const roots = resolveWorkflowRoots({ targetRoot: f.root });
+            const targets = shared ? [TARGET, SECOND_TARGET] : [TARGET];
+            const next = JSON.parse(JSON.stringify(f.config)); next.full_suite_validation.command = `node --test ${targets.join(' ')}`;
+            const authority = resolveTaskTestSelectionAuthority({ taskId: TASK_ID,
+                taskTestSelectionReason: `${TASK_ID} ${targets.join(' ')} covers ${SOURCE}`, focusedRequiredTestPath: targets },
+                roots, f.config, next, ['full_suite_validation.command']);
+            assert.ok(authority);
+            const before = fs.readFileSync(f.configPath);
+            const timeline = fs.readFileSync(f.timeline);
+            const receiverMode = fs.readFileSync(path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-task-mode.json`));
+            const restarted = capture(() => runEnterTaskMode({ repoRoot: f.root, taskId: HELD_TASK_ID,
+                entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2', taskSummary: 'Restart the held owner in a new cycle.',
+                plannedChangedFiles: [HELD_SOURCE, HELD_TARGET] }));
+            assert.equal(restarted.exitCode, 0, restarted.outputLines.join('\n'));
+            const auditPath = path.join(f.bundle, 'runtime/workflow-config-audit.jsonl');
+            const auditBefore = fs.existsSync(auditPath) ? fs.readFileSync(auditPath) : null;
+            if (shared) {
+                const conflict = /the files of another unfinished task meet the scope of this one/u;
+                assert.throws(() => assertTaskTestSelectionCurrent(roots, authority), conflict);
+                assert.throws(() => publishTaskTestSelection(roots, authority), conflict);
+                assert.throws(() => writeWorkflowConfigAuditRecord(f.bundle, f.configPath,
+                    ['full_suite_validation.command'], before.toString(), JSON.stringify(next),
+                    { targetRoot: f.root, taskTestSelection: authority }), conflict);
+            } else assertTaskTestSelectionCurrent(roots, authority);
+            assert.deepEqual(fs.existsSync(auditPath) ? fs.readFileSync(auditPath) : null, auditBefore);
+            assert.deepEqual(fs.readFileSync(f.timeline), timeline);
+            assert.deepEqual(fs.readFileSync(f.configPath), before);
+            assert.deepEqual(fs.readFileSync(path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-task-mode.json`)), receiverMode);
+            if (!shared) {
+                publishTaskTestSelection(roots, authority);
+                assert.equal(readTaskTimelineJsonlEntries(f.timeline).at(-1)?.record?.event_type, 'TASK_TEST_SELECTION_RECORDED');
+            }
+        } finally { f.cleanup(); }
+    }
 });
 
 test('rejects missing and stale prompt confirmation and preserves unrelated settings guard', () => {
@@ -907,20 +2336,49 @@ test('selector rejects gate-disable and no-op piggyback requests before all writ
     } finally { f.cleanup(); }
 });
 
+test('inline tests in an in-scope source file use an explicit symbolic mapping and retain semantic review', () => {
+    const f = fixture({ suppressTestReview: true });
+    try {
+        fs.writeFileSync(path.join(f.root, SOURCE),
+            "const assert = require('node:assert/strict'); const widget = 2; require('node:test').test('widget', () => assert.equal(widget, 2));\n");
+        classifyCurrent(f);
+        const command = `node --test ${SOURCE} ${TARGET}`;
+        const reason = `${TASK_ID}: ${SOURCE} verifies widget behavior; ${TARGET} covers ${SOURCE}`;
+        assert.throws(() => select(f.root, { command, targets: [SOURCE, TARGET], reason }), /product code.*test target/i);
+        assert.throws(() => select(f.root, {
+            command: `node --test ${HELD_SOURCE} ${TARGET}`, targets: [HELD_SOURCE, TARGET], reason: `${TASK_ID}: ${HELD_SOURCE} covers ${SOURCE}`,
+            extra: ['--task-test-plan', JSON.stringify({ targets: [{ path: HELD_SOURCE, entrypoint: HELD_SOURCE, reason: 'Attempts to bind unrelated source.' }] })]
+        }), /product code.*test target/i);
+        const mapping = { targets: [{ path: SOURCE, entrypoint: SOURCE, reason: 'Executes the inline widget test in the source file.' }] };
+        select(f.root, { command, targets: [SOURCE, TARGET], reason, extra: ['--task-test-plan', JSON.stringify(mapping)] });
+        const plan = loadTaskFullSuiteConfig(f.root, TASK_ID).selection.plan;
+        assert.equal(plan?.requires_semantic_review, true);
+        assert.equal(plan?.targets.find(target => target.path === SOURCE)?.association, 'symbolic');
+        const preflightPath = classifyCurrent(f);
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+        assert.notEqual(preflight.scope_category, 'test-only');
+        assert.equal(preflight.required_reviews.test, true);
+    } finally { f.cleanup(); }
+});
+
 test('selector rejects empty authority, unrelated and linked targets, no-op interpreters and foreign commands', () => {
     const f = fixture();
     try {
         const before = fs.readFileSync(f.configPath);
-        for (const command of ['true', `echo ${TARGET}`, `node -e "console.log('${TARGET}')"`,
+        for (const command of ['true', `node -e "console.log('${TARGET}')"`,
             `node --test ${TARGET} && true`, `bash -c "node --test ${TARGET}"`,
-            `node --test /tmp/${TARGET}`, `node --test ../${TARGET}`, `node --test ${TARGET} --help`]) {
+            `node --test /tmp/${TARGET}`, `node --test ../${TARGET}`]) {
             assert.throws(() => select(f.root, { command }), /rejected/i, command);
         }
-        assert.throws(() => select(f.root, { reason: 'because it is available' }), /--reason/i);
+        // The refusal must say how to fix the reason, not only that it is wrong.
+        for (const reason of ['tests', '', TASK_ID])
+            assert.throws(() => select(f.root, { reason }), /--reason must say in at least 20 characters.*Corrected command: .*workflow set /su);
         assert.throws(() => select(f.root, { reason: `${TASK_ID} verifies <task behavior and regression relationships>` }), /--reason/i);
-        assert.throws(() => select(f.root, { command: `node --test ${SECOND_TARGET}`, targets: [SECOND_TARGET] }), /explicit relationship/i);
+        assert.throws(() => select(f.root, { command: `node --test ${SECOND_TARGET}`, targets: [SECOND_TARGET] }),
+            (error: Error) => /explicit relationship/i.test(error.message) && /one clause/u.test(error.message)
+                && error.message.includes(`; ${SECOND_TARGET} covers <changed file path>"`));
         assert.throws(() => select(f.root, { targets: [TARGET, TARGET] }), /duplicate/i);
-        assert.throws(() => select(f.root, { targets: [SOURCE], command: `node --test ${SOURCE}` }), /classified as a repository test/i);
+        assert.throws(() => select(f.root, { targets: [SOURCE], command: `node --test ${SOURCE}` }), /product code.*test target/i);
         const link = path.join(f.root, 'tests/linked.test.js');
         fs.linkSync(path.join(f.root, TARGET), link);
         assert.throws(() => select(f.root), /without links/i);
@@ -945,6 +2403,114 @@ test('explicit multiple targets use native validation and broader commands keep 
         assert.deepEqual(audit.task_test_selection_authority.targets.map((item: { path: string }) => item.path), [TARGET, SECOND_TARGET]);
         assert.ok(select(f.root, { command: `node --test ${TARGET} ${SECOND_TARGET}` }));
         assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, [TARGET]);
+    } finally { f.cleanup(); }
+});
+
+test('one refusal names every missing relationship and prints the corrected command', () => {
+    const f = fixture();
+    try {
+        const command = `node --test ${TARGET} ${SECOND_TARGET} ${HELD_TARGET}`;
+        const targets = [TARGET, SECOND_TARGET, HELD_TARGET];
+        const before = fs.readFileSync(f.configPath);
+        const refusal = (options: Parameters<typeof select>[1]) => {
+            try { select(f.root, options); } catch (error) { return (error as Error).message; }
+            throw new Error('The selection must be refused.');
+        };
+        const given = `${TASK_ID} ${TARGET} covers ${SOURCE}`;
+        const both = refusal({ command, targets, reason: given });
+        assert.match(both, /unchanged regression targets .*need an explicit relationship/u);
+        // No changed file is guessed for a regression test; only that fact is left open in the corrected command.
+        assert.ok(both.includes(`--reason "${given}; ${SECOND_TARGET} covers <changed file path>; ${HELD_TARGET} covers <changed file path>"`), both);
+        assert.ok(both.includes(`--task-test-command "${command}"`), both);
+        for (const target of targets) assert.ok(both.includes(`--focused-required-test-path "${target}"`), both);
+        assert.ok(both.includes(`Changed task files: ${SOURCE}`), both);
+        const one = refusal({ command, targets, reason: `${given}; ${SECOND_TARGET} guards ${SOURCE}` });
+        assert.ok(one.includes(`unchanged regression target '${HELD_TARGET}' needs`), one);
+        assert.ok(!one.includes(`'${SECOND_TARGET}'`), one);
+        // An unusable reason, missing relationships and an unbound target arrive together.
+        const all = refusal({ command: `node --test ${TARGET} ${SECOND_TARGET}`, targets, reason: 'tests' });
+        assert.match(all, /--reason must say.*explicit relationship.*no exact argv association.*Corrected command, still without that change/su);
+        assert.deepEqual(fs.readFileSync(f.configPath), before);
+    } finally { f.cleanup(); }
+});
+
+test('a check script of the task is refused once, with a corrected command that works', () => {
+    const f = fixture();
+    try {
+        const script = 'scripts/check-widget.ps1';
+        fs.mkdirSync(path.join(f.root, 'scripts'), { recursive: true });
+        fs.writeFileSync(path.join(f.root, script), "if ((node --version) -notmatch '^v') { throw 'node is missing' }\n");
+        classifyCurrent(f);
+        const refusal = (options: Parameters<typeof select>[1]) => {
+            try { select(f.root, options); } catch (error) { return (error as Error).message; }
+            throw new Error('The selection must be refused.');
+        };
+        const command = `node --test ${TARGET} && node --test ${SECOND_TARGET} && pwsh -NoProfile -File ${script}`;
+        const reason = `${TASK_ID}: ${TARGET} covers ${SOURCE}; ${SECOND_TARGET} guards ${SOURCE}`;
+        const tests = [TARGET, SECOND_TARGET];
+        // The script named as a target and the script only started by a command lead to the same complete command.
+        for (const targets of [[...tests, script], tests]) {
+            const message = refusal({ command, targets, reason });
+            assert.match(message, targets === tests ? /command that runs 'scripts\/check-widget\.ps1' has no test target/u
+                : /product code 'scripts\/check-widget\.ps1' cannot be selected as a test target/u);
+            const printed = /Corrected command: (.*)$/su.exec(message)![1];
+            const args = parseCommandChain(printed)[0];
+            assert.ok(capture(() => handleWorkflow(args.slice(args.indexOf('set')), PACKAGE_JSON)));
+            const plan = loadTaskFullSuiteConfig(f.root, TASK_ID).selection.plan!;
+            assert.deepEqual(plan.targets.map(({ path: file, invocation, association }) => [file, invocation, association]),
+                [[TARGET, 0, 'literal'], [SECOND_TARGET, 1, 'literal'], [script, 2, 'symbolic']]);
+            assert.equal(plan.requires_semantic_review, true, 'A script mapping keeps the independent test review');
+        }
+        // An incomplete reason is named in the same refusal.
+        const all = refusal({ command, targets: [...tests, script], reason: 'tests' });
+        assert.match(all, /product code .*--reason must say.*explicit relationship.*Corrected command: /su);
+        // A script outside the task cannot be mapped, so no mapping is offered for it.
+        const foreign = refusal({ command: `node --test ${TARGET} && node ${HELD_SOURCE}`, targets: [TARGET, HELD_SOURCE], reason });
+        assert.match(foreign, /product code 'src\/held-widget\.js' .*test target.*not a file of this task/u);
+        assert.doesNotMatch(foreign, /--task-test-plan/u);
+        // Several commands could run this inline test and none names it: the choice stays with the agent.
+        const open = refusal({ command: `node --test ${TARGET} && make check`, targets: [TARGET, SOURCE], reason });
+        assert.match(open, /Name the command that runs 'src\/widget\.js'.*1: make check.*Corrected command, still without that change: /su);
+    } finally { f.cleanup(); }
+});
+
+test('the wording of the reason is free: no task id, no fixed verb, relationships also from the test plan', () => {
+    const f = fixture();
+    try {
+        assert.ok(select(f.root, { reason: 'Widget suite reruns unchanged after the refactoring.' }));
+        const command = `node --test ${TARGET} ${SECOND_TARGET}`;
+        assert.ok(select(f.root, { command, targets: [TARGET, SECOND_TARGET],
+            reason: `Widget suite; ${SECOND_TARGET.replaceAll('/', '\\')} reruns against ${SOURCE}` }));
+        const plan = (reason: string) => ['--task-test-plan', JSON.stringify({ targets: [{ path: SECOND_TARGET, selector: SECOND_TARGET, reason }] })];
+        assert.ok(select(f.root, { command, reason: 'Widget suite and its neighbour regression.', extra: plan(`Neighbour of ${SOURCE}.`) }));
+        assert.throws(() => select(f.root, { command, reason: 'Widget suite and its neighbour regression.', extra: plan('Neighbour regression.') }),
+            /explicit relationship/u);
+    } finally { f.cleanup(); }
+});
+
+test('a changed file is only related by its whole path, not as a part of the test path', () => {
+    const target = 'tests/test_main.py';
+    const problem = (reason: string, mapped?: string) => describeReasonProblem(TASK_ID, reason, [target], ['main.py'],
+        mapped === undefined ? {} : { targets: [{ path: target, reason: mapped }] });
+    const unrelated = [`Rerun ${target} once again`, `Rerun ${target} for src/main.py`, `Rerun ${target} for main.py.bak`, `Rerun ${target} for ./src/main.py`];
+    for (const reason of unrelated) {
+        assert.match(problem(reason)?.message ?? '', /explicit relationship/u, reason);
+        assert.match(problem('Rerun the main regression suite', reason)?.message ?? '', /explicit relationship/u, reason);
+    }
+    for (const named of ['main.py', './main.py', '`main.py`', 'main.py:12', 'main.py.']) {
+        assert.equal(problem(`Rerun ${target} for ${named}`), null, named);
+        assert.equal(problem('Rerun the main regression suite', `Covers ${named}`), null, named);
+    }
+});
+
+test('a correct per-target reason is accepted on the very first selection attempt', () => {
+    const f = fixture();
+    try {
+        const targets = [TARGET, SECOND_TARGET, HELD_TARGET];
+        const result = select(f.root, { command: `node --test ${targets.join(' ')}`, targets,
+            reason: `${TASK_ID}: ${TARGET} covers ${SOURCE}; ${SECOND_TARGET} verifies ${SOURCE}; ${HELD_TARGET} guards ${SOURCE}` });
+        assert.ok(result && result.action === 'set' && result.changed);
+        assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, targets);
     } finally { f.cleanup(); }
 });
 
@@ -1016,4 +2582,52 @@ test('selector rejects an invalid task timeline without modifying shared config'
 test('disabled test gate never receives autonomous selection', () => {
     const f = fixture({ enabled: false });
     try { assert.throws(() => select(f.root), /enabled test gate/i); } finally { f.cleanup(); }
+});
+
+
+test('selection authority reuses the invocation native root observation and retains its final check', () => {
+    const f = fixture();
+    const native = require('node:fs') as typeof fs;
+    const original = native.realpathSync.native;
+    let rootReads = 0;
+    try {
+        select(f.root);
+        const roots = resolveWorkflowRoots({ targetRoot: f.root });
+        native.realpathSync.native = ((...args: Parameters<typeof original>) => {
+            if (String(args[0]) === f.root) rootReads++;
+            return original(...args);
+        }) as typeof original;
+        withInvocationReadObservation(() => {
+            const root = readNativeRealpath(f.root);
+            assert.equal(rootReads, 1);
+            assert.equal(readDeclaredTaskTestSelection(roots, TASK_ID)?.workspace_root, root);
+            assert.equal(rootReads, 1, 'authority comparison must reuse the observed root');
+        });
+        assert.equal(rootReads, 2, 'the native root is checked again before invocation acceptance');
+    } finally { native.realpathSync.native = original; f.cleanup(); }
+});
+
+test('selection authority refuses native root drift and refreshes the root on the next invocation', () => {
+    const f = fixture();
+    const native = require('node:fs') as typeof fs;
+    const original = native.realpathSync.native;
+    let drift = false;
+    try {
+        select(f.root);
+        const roots = resolveWorkflowRoots({ targetRoot: f.root });
+        native.realpathSync.native = ((...args: Parameters<typeof original>) => {
+            const resolved = original(...args);
+            return drift && String(args[0]) === f.root ? path.join(String(resolved), 'changed-root') : resolved;
+        }) as typeof original;
+        assert.throws(() => withInvocationReadObservation(() => {
+            const root = readNativeRealpath(f.root);
+            assert.equal(readDeclaredTaskTestSelection(roots, TASK_ID)?.workspace_root, root);
+            drift = true;
+        }), /Invocation native realpath changed/u);
+        assert.equal(withInvocationReadObservation(() => readDeclaredTaskTestSelection(roots, TASK_ID)), undefined,
+            'a new invocation must not inherit the old canonical root');
+        assert.equal(readDeclaredTaskTestSelection(roots, TASK_ID), undefined, 'unobserved reads remain fresh');
+        drift = false;
+        assert.ok(withInvocationReadObservation(() => readDeclaredTaskTestSelection(roots, TASK_ID)));
+    } finally { native.realpathSync.native = original; f.cleanup(); }
 });

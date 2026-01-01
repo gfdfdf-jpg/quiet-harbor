@@ -30,6 +30,9 @@ import {
     writePreflight
 } from './gates-command-review-launch-fixtures';
 import { createPartitionedTestRegistrar } from '../../gate-test-partition';
+import { getCurrentReviewerLaunchArtifactEvidenceForInvocation } from '../../../../../../src/gates/next-step/next-step-reviewer-launch-evidence';
+import { LOST_LAUNCH_CONTROL_ORPHANED_REASON } from '../../../../../../src/gates/next-step/next-step-reviewer-launch-failures';
+import type { ReviewArtifactState } from '../../../../../../src/gates/next-step/next-step-review-artifact-readers';
 import { cleanupTerminalReviewTempOutputs } from '../../../../../../src/cli/gate-cli/gates-artifacts';
 
 const it = createPartitionedTestRegistrar(
@@ -117,6 +120,28 @@ async function seedResolvedCompletedUnconsumedLaunch(repoRoot: string, taskId: s
     ], { cwd: repoRoot });
     assert.equal(complete.exitCode, 0, complete.errors.join('\n'));
     return fixture;
+}
+
+/** Asks the navigator's launch evidence and the real launch gates about the same control files. */
+async function seedPreparedLaneForNavigator(taskId: string) {
+    const repoRoot = createTempRepo();
+    const { reviewerIdentity, launchArtifactPath, reviewContextPath } = await seedRoutedReviewerLaunchFixture({ repoRoot, taskId });
+    await prepareReviewerLaunchForTest({ repoRoot, taskId, reviewerIdentity, launchArtifactPath });
+    const eventsRoot = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'task-events');
+    return {
+        repoRoot, reviewerIdentity, launchArtifactPath, reservationPath: `${launchArtifactPath}.lane-reservation.json`,
+        timelinePath: path.join(eventsRoot, `${taskId}.jsonl`),
+        navigate: (contextReviewerIdentity: string) => getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+            repoRoot, eventsRoot, taskId, { reviewType: 'code', contextPath: reviewContextPath, contextExists: true,
+                contextCurrent: true, contextReviewerIdentity } as ReviewArtifactState),
+        run: async (gate: 'record-review-routing' | 'prepare-reviewer-launch', identity: string) => {
+            const result = await runCliWithCapturedOutput([
+                'gate', gate, '--task-id', taskId, '--review-type', 'code', '--repo-root', repoRoot,
+                '--reviewer-execution-mode', 'delegated_subagent', '--reviewer-identity', identity
+            ], { cwd: repoRoot });
+            return { exitCode: result.exitCode, output: [...result.logs, ...result.errors].join('\n') };
+        }
+    };
 }
 
 describe('cli/commands/gates review launch routing', () => {
@@ -637,6 +662,139 @@ describe('cli/commands/gates review launch routing', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
+    it('prepare-reviewer-launch and record-review-routing name the review restart when the lane reservation is missing', async () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-lost-reservation-way-on';
+        const { reviewerIdentity, launchArtifactPath } = await seedRoutedReviewerLaunchFixture({ repoRoot, taskId });
+        await prepareReviewerLaunchForTest({ repoRoot, taskId, reviewerIdentity, launchArtifactPath });
+        const reservationPath = `${launchArtifactPath}.lane-reservation.json`;
+        const run = async (gate: string, identity = reviewerIdentity, artifactPath?: string) => {
+            const result = await runCliWithCapturedOutput([
+                'gate', gate, '--task-id', taskId, '--review-type', 'code', '--repo-root', repoRoot,
+                '--reviewer-execution-mode', 'delegated_subagent', '--reviewer-identity', identity,
+                ...(artifactPath ? ['--reviewer-launch-artifact-path', artifactPath] : [])
+            ], { cwd: repoRoot });
+            return { exitCode: result.exitCode, output: [...result.logs, ...result.errors].join('\n') };
+        };
+        const refusals = async () => [
+            await run('prepare-reviewer-launch', reviewerIdentity, launchArtifactPath),
+            await run('prepare-reviewer-launch', reviewerIdentity, path.join(path.dirname(launchArtifactPath), 'other-launch.json')),
+            await run('record-review-routing', 'agent:replacement-code-reviewer')
+        ];
+        const assertRestartNamedWithoutReservation = async (state: string) => {
+            const reservation = fs.readFileSync(reservationPath);
+            const artifact = fs.readFileSync(launchArtifactPath);
+            fs.rmSync(reservationPath);
+            for (const { exitCode, output } of await refusals()) {
+                assert.notEqual(exitCode, 0, output);
+                assert.match(output, new RegExp(`${state}[^]*lane reservation is missing[^]*restart-review-cycle --review-evidence-only`, 'u'));
+                assert.doesNotMatch(output, /record-reviewer-launch-failed|[Cc]omplete (?:it|or fail|the current attempt)/u);
+            }
+            assert.deepEqual(fs.readFileSync(launchArtifactPath), artifact);
+            assert.equal(fs.existsSync(reservationPath), false, 'the lost reservation is not reconstructed');
+            fs.writeFileSync(reservationPath, reservation);
+        };
+        await assertRestartNamedWithoutReservation('prepared');
+        assert.equal((await run('prepare-reviewer-launch', reviewerIdentity, launchArtifactPath)).exitCode, 0);
+
+        await recordReviewerDelegationStartedForTest({
+            repoRoot, taskId, reviewerIdentity, launchArtifactPath, providerInvocationId: 'test-invocation-lost-reservation'
+        });
+        await assertRestartNamedWithoutReservation('delegation_started');
+        const [samePath, otherPath, reroute] = await refusals();
+        assert.match(samePath.output, /Complete it or record-reviewer-launch-failed before preparing another attempt/u);
+        assert.match(otherPath.output, /finish\/fail the existing attempt before choosing another path/u);
+        assert.match(reroute.output, /Complete the current attempt or record-reviewer-launch-failed before rerouting/u);
+        for (const { output } of [samePath, otherPath, reroute]) assert.doesNotMatch(output, /--review-evidence-only/u);
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('navigator and prepare-reviewer-launch both refuse the control files of an earlier attempt over the current one', async () => {
+        const taskId = 'T-earlier-attempt-restored';
+        const lane = await seedPreparedLaneForNavigator(taskId);
+        const files = [lane.launchArtifactPath, lane.reservationPath];
+        const earlier = files.map((file) => fs.readFileSync(file));
+        const replace = async (identity: string) => {
+            appendRestartBoundary(lane.repoRoot, taskId, 'REVIEW_CYCLE_RESTARTED', { invalidatedReviewTypes: ['code'] });
+            for (const gate of ['record-review-routing', 'prepare-reviewer-launch'] as const) {
+                const result = await lane.run(gate, identity);
+                assert.equal(result.exitCode, 0, result.output);
+            }
+            assert.equal(lane.navigate(identity).state, 'prepared');
+        };
+        fs.rmSync(lane.launchArtifactPath);
+        await replace('agent:second-reviewer');
+
+        files.forEach((file, index) => fs.writeFileSync(file, earlier[index]));
+        assert.equal(lane.navigate('agent:second-reviewer').orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
+        for (const gate of ['prepare-reviewer-launch', 'record-review-routing'] as const) {
+            const refused = await lane.run(gate, 'agent:second-reviewer');
+            assert.notEqual(refused.exitCode, 0);
+            assert.match(refused.output, /contradicts the current attempt in the task history[^]*restart-review-cycle --review-evidence-only/u);
+        }
+        assert.deepEqual(files.map((file) => fs.readFileSync(file)), earlier);
+        await replace('agent:third-reviewer');
+        fs.rmSync(lane.repoRoot, { recursive: true, force: true });
+    });
+
+    for (const field of ['review_context_sha256', 'launch_binding_sha256', 'evidence_manifest_sha256']) {
+        it(`navigator and launch gates agree that a prepared launch with another ${field} is lost, and its lane can restart`, async () => {
+            const taskId = `T-prepared-${field.replaceAll('_', '-')}`;
+            const lane = await seedPreparedLaneForNavigator(taskId);
+            const artifact = JSON.parse(fs.readFileSync(lane.launchArtifactPath, 'utf8')) as Record<string, unknown>;
+            fs.writeFileSync(lane.launchArtifactPath, JSON.stringify({ ...artifact, [field]: 'f'.repeat(64) }));
+            assert.equal(lane.navigate(lane.reviewerIdentity).orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
+            for (const gate of ['prepare-reviewer-launch', 'record-review-routing'] as const) {
+                const refused = await lane.run(gate, lane.reviewerIdentity);
+                assert.notEqual(refused.exitCode, 0);
+                assert.match(refused.output, /restart-review-cycle --review-evidence-only/u);
+            }
+            appendRestartBoundary(lane.repoRoot, taskId, 'REVIEW_CYCLE_RESTARTED', { invalidatedReviewTypes: ['code'] });
+            for (const gate of ['record-review-routing', 'prepare-reviewer-launch'] as const) {
+                const result = await lane.run(gate, lane.reviewerIdentity);
+                assert.equal(result.exitCode, 0, result.output);
+            }
+            assert.equal(lane.navigate(lane.reviewerIdentity).state, 'prepared');
+            fs.rmSync(lane.repoRoot, { recursive: true, force: true });
+        });
+    }
+
+    for (const interruption of ['its reservation is lost', 'its lane is routed again'] as const) {
+        it(`navigator and prepare-reviewer-launch both go on after a preparation without a recorded event when ${interruption}`, async () => {
+            const taskId = `T-unrecorded-${interruption.replaceAll(' ', '-')}`;
+            const lane = await seedPreparedLaneForNavigator(taskId);
+            const artifact = JSON.parse(fs.readFileSync(lane.launchArtifactPath, 'utf8')) as Record<string, unknown>;
+            // The state between the control artifact and its REVIEWER_LAUNCH_PREPARED event.
+            fs.writeFileSync(lane.launchArtifactPath, JSON.stringify(Object.fromEntries(Object.entries(artifact).filter(([field]) => (
+                !/^(?:prepared_launch_event_|reviewer_launch_prepared_event_|reviewer_launch_input_(?:artifact_sha256|pinned_)|.*_command$)/u.test(field)
+            )))));
+            fs.rmSync(String(artifact.reviewer_launch_input_artifact_path));
+            fs.writeFileSync(lane.timelinePath, fs.readFileSync(lane.timelinePath, 'utf8').split('\n')
+                .filter((line) => !/"event_type":\s*"REVIEWER_LAUNCH_(?:PREPARED|INPUT_PINNED)"/u.test(line)).join('\n'));
+            const prepared = () => readTaskTimelineEvents(lane.repoRoot, taskId)
+                .filter((event) => event.event_type === 'REVIEWER_LAUNCH_PREPARED').length;
+            assert.equal(prepared(), 0);
+
+            let identity = lane.reviewerIdentity;
+            if (interruption === 'its reservation is lost') {
+                fs.rmSync(lane.reservationPath);
+            } else {
+                identity = 'agent:rerouted-reviewer';
+                const routed = await lane.run('record-review-routing', identity);
+                assert.equal(routed.exitCode, 0, routed.output);
+            }
+            assert.equal(lane.navigate(identity).state, 'missing_or_invalid', 'the navigator prepares the launch');
+            const next = await lane.run('prepare-reviewer-launch', identity);
+            assert.equal(next.exitCode, 0, next.output);
+            assert.equal(lane.navigate(identity).state, 'prepared');
+            assert.equal(prepared(), 1);
+            assert.notEqual(JSON.parse(fs.readFileSync(lane.launchArtifactPath, 'utf8')).reviewer_launch_attempt_id,
+                artifact.reviewer_launch_attempt_id);
+            fs.rmSync(lane.repoRoot, { recursive: true, force: true });
+        });
+    }
+
     for (const controlArtifactState of ['missing', 'malformed'] as const) {
         it(`record-review-routing fails closed when current prepared telemetry has a ${controlArtifactState} control artifact`, async () => {
             const repoRoot = createTempRepo();
@@ -1151,6 +1309,10 @@ describe('cli/commands/gates review launch routing', () => {
         const taskId = 'T-904z-cross-type-reroute';
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot, 'Antigravity');
+        const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+        const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+        workflow.review_execution_policy = { mode: 'parallel_all' };
+        fs.writeFileSync(workflowPath, JSON.stringify(workflow, null, 2) + '\n', 'utf8');
         const preflightPath = writePreflight(repoRoot, taskId, {
             required_reviews: {
                 code: true,
@@ -1248,7 +1410,7 @@ describe('cli/commands/gates review launch routing', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('record-review-routing accepts delegated_subagent for Qwen after fallback removal', async () => {
+    it('record-review-routing accepts delegated_subagent for Qwen', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-904za';
         seedTaskQueue(repoRoot, taskId);

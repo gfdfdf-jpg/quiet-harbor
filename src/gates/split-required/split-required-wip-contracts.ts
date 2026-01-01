@@ -5,6 +5,7 @@ import * as path from 'node:path';
 
 import { runWipGit as runGit, WIP_GIT_TIMEOUT_MS, WIP_GIT_MAX_BUFFER_BYTES } from '../shared/wip-git';
 import { isPlainRecord } from '../../core/records';
+import { writeFileAtomically } from '../../core/filesystem';
 import {
     fileSha256,
     joinOrchestratorPath,
@@ -14,6 +15,8 @@ import { safeReadJson } from '../task-audit/task-audit-summary-collectors';
 import { resolveGardaCliPrefix } from '../../core/garda-cli-prefix';
 
 export const SPLIT_REQUIRED_WIP_SCHEMA_VERSION = 1;
+export const MAX_RESTORE_ARTIFACT_BYTES = WIP_GIT_MAX_BUFFER_BYTES;
+export const MAX_RESTORE_ARTIFACT_AGGREGATE_BYTES = 256 * 1024 * 1024;
 
 export type SplitRequiredWipGuardKind = 'scope_budget' | 'review_cycle' | 'strict_decomposition';
 
@@ -33,6 +36,7 @@ export interface SplitRequiredWipTrackedFileEvidence {
 }
 
 export interface SplitRequiredWipUntrackedFileEvidence {
+    mode?: number;
     path: string;
     artifact_path: string;
     sha256: string;
@@ -140,7 +144,7 @@ export function stableTimestampSlug(timestampUtc: string): string {
 
 export function writeJson(filePath: string, value: unknown): void {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    writeFileAtomically(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export function sha256FileRequired(filePath: string): string {
@@ -166,6 +170,15 @@ export function canCaptureSplitRequiredWip(repoRoot: string): boolean {
 
 export function normalizeGitPath(value: string): string {
     return value.replace(/\\/gu, '/').replace(/^\/+/u, '');
+}
+
+export function restoredUntrackedMode(entry: SplitRequiredWipUntrackedFileEvidence): number {
+    const mode = entry.mode ?? 0o600;
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) return 0o600;
+    if (normalizeGitPath(entry.path).toLowerCase().startsWith('garda-agent-orchestrator/runtime/')) {
+        return mode & 0o100 ? 0o700 : 0o600;
+    }
+    return mode;
 }
 
 export function resolveRepoPath(repoRoot: string, relativePath: string): string {

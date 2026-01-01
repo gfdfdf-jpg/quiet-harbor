@@ -4,18 +4,15 @@ import assert from 'node:assert/strict';
 import {
     TASK_LIFECYCLE_PHASE_IDS,
     TASK_LIFECYCLE_PHASE_MANIFEST,
-    taskLifecyclePhaseManifestSchema,
     validateTaskLifecyclePhaseManifest
 } from '../../../src/schemas/task-lifecycle-phase-manifest';
-import { validateAgainstSchema } from '../../../src/schemas/config-schemas';
 
 function mutableManifest(): Record<string, unknown> {
     return JSON.parse(JSON.stringify(TASK_LIFECYCLE_PHASE_MANIFEST)) as Record<string, unknown>;
 }
 
-test('canonical lifecycle manifest is schema-valid, ordered, and deeply immutable at its owned boundaries', () => {
-    const schemaResult = validateAgainstSchema(TASK_LIFECYCLE_PHASE_MANIFEST, taskLifecyclePhaseManifestSchema);
-    assert.ok(schemaResult.valid, schemaResult.errors.map((error) => error.message).join('; '));
+test('canonical lifecycle manifest is valid, ordered, and deeply immutable at its owned boundaries', () => {
+    assert.deepEqual(validateTaskLifecyclePhaseManifest(mutableManifest()), TASK_LIFECYCLE_PHASE_MANIFEST);
     assert.deepEqual(TASK_LIFECYCLE_PHASE_MANIFEST.stages.map((stage) => stage.id), TASK_LIFECYCLE_PHASE_IDS);
     assert.ok(Object.isFrozen(TASK_LIFECYCLE_PHASE_MANIFEST));
     assert.ok(Object.isFrozen(TASK_LIFECYCLE_PHASE_MANIFEST.stages));
@@ -100,7 +97,8 @@ test('canonical lifecycle manifest declares every phase and mandatory gate predi
             id: 'terminal',
             condition: { kind: 'always' },
             mandatory_gates: [
-                { gate_id: 'completion-gate', condition: { kind: 'always' } }
+                { gate_id: 'completion-gate', condition: { kind: 'always' } },
+                { gate_id: 'materialize-review-follow-up-tasks', condition: { kind: 'predicate', predicate_id: 'grouped_follow_up_pending' } }
             ]
         }
     ]);
@@ -155,55 +153,23 @@ test('validator rejects reordered stages and extensions outside the review bound
     );
 });
 
-test('JSON Schema rejects non-canonical stage order, duplicate phases, and review extension drift', () => {
-    const invalidCandidates = [
-        (() => {
-            const candidate = mutableManifest();
-            const stages = candidate.stages as unknown[];
-            [stages[0], stages[1]] = [stages[1], stages[0]];
-            return candidate;
-        })(),
-        (() => {
-            const candidate = mutableManifest();
-            const stages = candidate.stages as unknown[];
-            stages[1] = JSON.parse(JSON.stringify(stages[0]));
-            return candidate;
-        })(),
-        (() => {
-            const candidate = mutableManifest();
-            const review = (candidate.stages as Array<Record<string, unknown>>)[4];
-            delete review.extension;
-            return candidate;
-        })(),
-        (() => {
-            const candidate = mutableManifest();
-            const stages = candidate.stages as Array<Record<string, unknown>>;
-            stages[0].extension = JSON.parse(JSON.stringify(stages[4].extension));
-            return candidate;
-        })()
-    ];
+test('validator rejects duplicate phases, a missing review extension and extra stages', () => {
+    const duplicated = mutableManifest();
+    const duplicatedStages = duplicated.stages as unknown[];
+    duplicatedStages[1] = JSON.parse(JSON.stringify(duplicatedStages[0]));
+    assert.throws(() => validateTaskLifecyclePhaseManifest(duplicated), /preserve canonical lifecycle order/u);
 
-    for (const candidate of invalidCandidates) {
-        assert.equal(validateAgainstSchema(candidate, taskLifecyclePhaseManifestSchema).valid, false);
-    }
-});
+    const withoutExtension = mutableManifest();
+    delete (withoutExtension.stages as Array<Record<string, unknown>>)[4].extension;
+    assert.throws(
+        () => validateTaskLifecyclePhaseManifest(withoutExtension),
+        /extension is required for the review phase/u
+    );
 
-test('JSON Schema reports lifecycle stage overflow through maxItems and tuple additionalItems guards', () => {
-    const candidate = mutableManifest();
-    const stages = candidate.stages as unknown[];
-    stages.push(JSON.parse(JSON.stringify(stages[0])));
-
-    const result = validateAgainstSchema(candidate, taskLifecyclePhaseManifestSchema);
-
-    assert.equal(result.valid, false);
-    assert.ok(result.errors.some((error) =>
-        error.path === '.stages'
-        && error.message === `Array has ${TASK_LIFECYCLE_PHASE_IDS.length + 1} items, maximum is ${TASK_LIFECYCLE_PHASE_IDS.length}.`
-    ));
-    assert.ok(result.errors.some((error) =>
-        error.path === `.stages[${TASK_LIFECYCLE_PHASE_IDS.length}]`
-        && error.message === 'Additional array items are not allowed.'
-    ));
+    const overflow = mutableManifest();
+    const overflowStages = overflow.stages as unknown[];
+    overflowStages.push(JSON.parse(JSON.stringify(overflowStages[0])));
+    assert.throws(() => validateTaskLifecyclePhaseManifest(overflow), /stages must contain exactly/u);
 });
 
 test('validator rejects unknown lifecycle properties and duplicate semantic ids', () => {

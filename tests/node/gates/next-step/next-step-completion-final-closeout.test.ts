@@ -189,7 +189,7 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
 
         assert.equal(result.next_gate, 'source-runtime-remediation');
 
@@ -301,7 +301,8 @@ describe('gates/next-step', () => {
 
         assert.equal(result.task_queue_status_contract.agent_may_edit_non_status_task_content, true);
 
-        assert.equal(result.final_report?.required_order.length, 4);
+        assert.equal(result.final_report?.required_order.length, 5);
+        assert.match(result.final_report?.required_order[2] || '', /^git add -- "/u);
 
         assert.ok(result.final_report?.final_user_report_path.endsWith(`${TASK_ID}-final-user-report.md`));
 
@@ -326,17 +327,21 @@ describe('gates/next-step', () => {
 
         assert.equal(text.includes('```'), false);
 
-        assert.ok(text.includes('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the commit command and commit permission question listed in FinalReportOrder.'));
+        assert.ok(text.includes('Only if the user requested quiet delivery, verify the saved final user report against CopyPasteFinalUserReportSha256'));
+        assert.ok(text.includes('Commit permissions are unchanged.'));
+        assert.ok(text.includes('FinalUserReportInstruction: Paste CopyPasteFinalUserReport verbatim and unchanged to the user before adding any summary or presenting or running the commit command. Then follow FinalReportOrder.'));
 
         assert.ok(text.includes('FinalReportOrder:'));
 
-        assert.ok(text.includes('1. short agent-authored summary of what changed'));
+        assert.ok(text.includes('1. verbatim Garda final user report'));
 
-        assert.ok(text.includes('2. verbatim Garda final user report'));
+        assert.ok(text.includes('2. short agent-authored summary of what changed'));
 
-        assert.ok(text.includes(`3. ${result.final_report?.commit_command_suggestion}`));
+        assert.ok(text.includes(`3. ${result.final_report?.required_order[2]}`));
+        assert.match(result.final_report?.required_order[2] || '', /^git add -- "/u);
+        assert.ok(text.includes(`4. ${result.final_report?.commit_command_suggestion}`));
 
-        assert.ok(text.includes(`4. ${protectedLocalCommitQuestion}`));
+        assert.ok(text.includes(`5. ${protectedLocalCommitQuestion}`));
 
         assert.ok(text.includes('Commands:'));
 
@@ -518,9 +523,9 @@ describe('gates/next-step', () => {
 
         assert.deepEqual(result.final_report?.required_order, [
 
-            'short agent-authored summary of what changed',
+            'verbatim Garda final user report',
 
-            'verbatim Garda final user report'
+            'short agent-authored summary of what changed'
 
         ]);
 
@@ -574,6 +579,34 @@ describe('gates/next-step', () => {
             TASK_ID,
             missingNoOpSummary
         ), null);
+    });
+
+    it('does not ask an audited no-op closeout to select task tests when task test validation is enabled', () => {
+        const repoRoot = makeTempRepo();
+        const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');
+        const workflowConfig = JSON.parse(fs.readFileSync(workflowPath, 'utf8')) as Record<string, Record<string, unknown>>;
+        workflowConfig.full_suite_validation.enabled = true;
+        workflowConfig.full_suite_validation.placement = 'after_compile_before_reviews';
+        writeJson(workflowPath, workflowConfig);
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.scope_category = 'empty';
+        preflight.zero_diff_guard = {
+            zero_diff_detected: true,
+            status: 'BASELINE_ONLY',
+            completion_requires_audited_no_op: true
+        };
+        preflight.profile_guardrails = { zero_diff_no_reviewable_scope: true };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        writeNoOpEvidence(repoRoot, TASK_ID, preflightPath);
+        seedNoOpRecordedEvent(repoRoot, TASK_ID, preflightPath);
+        seedReviewGatePass(repoRoot, TASK_ID);
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'doc-impact-gate', result.reason);
     });
 
     it('rejects a prior no-op closeout and ledger after a later no-op cycle', () => {
@@ -1065,13 +1098,15 @@ describe('gates/next-step', () => {
 
         assert.equal(result.commands.length, 0);
 
-        assert.equal(result.final_report?.required_order[0], 'short agent-authored summary of what changed');
+        assert.equal(result.final_report?.required_order[0], 'verbatim Garda final user report');
 
-        assert.equal(result.final_report?.required_order[1], 'verbatim Garda final user report');
+        assert.equal(result.final_report?.required_order[1], 'short agent-authored summary of what changed');
 
-        assert.equal(result.final_report?.required_order[2], result.final_report?.commit_command_suggestion);
+        assert.equal(result.final_report?.required_order[2], 'git add -- "src/app.ts"');
 
-        assert.equal(result.final_report?.required_order[3], protectedLocalCommitQuestion);
+        assert.equal(result.final_report?.required_order[3], result.final_report?.commit_command_suggestion);
+
+        assert.equal(result.final_report?.required_order[4], protectedLocalCommitQuestion);
 
         assert.match(result.final_report?.commit_command_suggestion || '', /^node .+ gate human-commit /u);
 
@@ -1087,13 +1122,15 @@ describe('gates/next-step', () => {
 
         assert.ok(text.includes('Review trust: INDEPENDENT_AUDITED via DELEGATED_SUBAGENT; independent reviewer launch attested.'));
 
-        assert.ok(text.includes('1. short agent-authored summary of what changed'));
+        assert.ok(text.includes('1. verbatim Garda final user report'));
 
-        assert.ok(text.includes('2. verbatim Garda final user report'));
+        assert.ok(text.includes('2. short agent-authored summary of what changed'));
 
-        assert.ok(text.includes(`3. ${result.final_report?.commit_command_suggestion}`));
+        assert.ok(text.includes(`3. ${result.final_report?.required_order[2]}`));
+        assert.match(result.final_report?.required_order[2] || '', /^git add -- "/u);
+        assert.ok(text.includes(`4. ${result.final_report?.commit_command_suggestion}`));
 
-        assert.ok(text.includes(`4. ${protectedLocalCommitQuestion}`));
+        assert.ok(text.includes(`5. ${protectedLocalCommitQuestion}`));
 
         assert.ok(text.includes('Commands:'));
 
@@ -1372,7 +1409,7 @@ describe('gates/next-step', () => {
         assert.equal(result.commands.length, 0);
     });
 
-    it('blocks a materialized completed task when committed audited content no longer matches', () => {
+    it('keeps a materialized completed task DONE after a later commit changed its files', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
         fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const completedValue = 2;\n', 'utf8');
@@ -1385,18 +1422,20 @@ describe('gates/next-step', () => {
         materializeFinalCloseout(repoRoot, TASK_ID);
         runGitFixtureCommand(repoRoot, ['add', 'src/app.ts']);
         runGitFixtureCommand(repoRoot, ['commit', '-m', 'commit completed scope']);
+        fs.writeFileSync(path.join(repoRoot, 'attachment.txt'), 'unrelated');
+        const unrelated = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(unrelated.status, 'DONE', unrelated.reason);
         fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const laterValue = 3;\n', 'utf8');
         runGitFixtureCommand(repoRoot, ['add', 'src/app.ts']);
         runGitFixtureCommand(repoRoot, ['commit', '-m', 'change completed scope later']);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'post-done-drift');
-        assert.match(result.reason, /scope_content_sha256/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
     });
 
-    it('blocks a materialized completed task when an audited scope hash is missing', () => {
+    it('sends a materialized completed task back to the final audit when an audited scope hash is missing', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
         fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const completedValue = 2;\n', 'utf8');
@@ -1414,9 +1453,10 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'post-done-drift');
-        assert.match(result.reason, /missing valid audited scope hashes/);
+        assert.equal(result.next_gate, 'task-audit-summary', result.reason);
+        const audit = buildTaskAuditSummary({ taskId: TASK_ID, repoRoot });
+        assert.equal(audit.status, 'BLOCKED');
+        assert.match(audit.final_report_contract.blocker ?? '', /missing valid audited scope hashes/);
     });
 
 
@@ -1441,7 +1481,7 @@ describe('gates/next-step', () => {
 
         seedCompletionPass(repoRoot, TASK_ID);
 
-        fs.writeFileSync(path.join(repoRoot, 'src', 'post-done-drift.ts'), 'export const drift = true;\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'src', 'later-work.ts'), 'export const later = true;\n', 'utf8');
 
 
 
@@ -1461,101 +1501,23 @@ describe('gates/next-step', () => {
 
 
 
-    it('filters only a hash-identical authenticated dirty baseline after DONE', () => {
-
+    it('keeps a completed task DONE whatever happens to the files that were modified before it started', () => {
         const repoRoot = makeTempRepo();
-
         const fixture = seedCompletedTaskWithProtectedDirtyBaseline(repoRoot);
-
-
-
-        const unchangedResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-
-
-
-        assert.equal(unchangedResult.status, 'DONE', unchangedResult.reason);
-
-        assert.equal(unchangedResult.next_gate, null);
-
-        assert.doesNotMatch(unchangedResult.reason, /post-DONE workspace drift/i);
-
-        fs.appendFileSync(fixture.baselinePath, 'export const postDoneDrift = 3;\n', 'utf8');
-        const changedResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(changedResult.next_gate, 'post-done-drift');
-        assert.match(changedResult.reason, /src\/local-baseline\.ts/);
-
-        fs.writeFileSync(fixture.baselinePath, 'export const localBaseline = 1;\n', 'utf8');
-        const restoredToHeadResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(restoredToHeadResult.next_gate, 'post-done-drift');
-        assert.match(restoredToHeadResult.reason, /src\/local-baseline\.ts/);
-
-        fs.writeFileSync(fixture.baselinePath, 'export const localBaseline = 2;\n', 'utf8');
-        fs.unlinkSync(fixture.baselinePath);
-        const deletedBaselineResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(deletedBaselineResult.next_gate, 'post-done-drift');
-        assert.match(deletedBaselineResult.reason, /src\/local-baseline\.ts/);
-
-        fs.writeFileSync(fixture.baselinePath, 'export const localBaseline = 2;\n', 'utf8');
-        const preflight = JSON.parse(fs.readFileSync(fixture.preflightPath, 'utf8')) as Record<string, unknown>;
-        preflight.detection_source = 'git_staged_only';
-        preflight.include_untracked = false;
-        writeJson(fixture.preflightPath, preflight);
-        const newUntrackedPath = path.join(repoRoot, 'src', 'post-done-untracked.ts');
-        fs.writeFileSync(newUntrackedPath, 'export const postDoneUntracked = true;\n', 'utf8');
-        const newUntrackedResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(newUntrackedResult.next_gate, 'post-done-drift');
-        assert.match(newUntrackedResult.reason, /src\/post-done-untracked\.ts/);
-
-        fs.unlinkSync(newUntrackedPath);
-        const preflightWithMissingHash = JSON.parse(fs.readFileSync(fixture.preflightPath, 'utf8')) as Record<string, unknown>;
-        const triggers = preflightWithMissingHash.triggers as Record<string, unknown>;
-        triggers.dirty_workspace_protected_files = ['src/local-baseline.ts', 'src/deleted-untracked.ts'];
-        triggers.dirty_workspace_protected_file_hashes = {
-            'src/local-baseline.ts': sha256Text(fs.readFileSync(fixture.baselinePath, 'utf8'))
+        const assertDone = () => {
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(result.status, 'DONE', result.reason);
+            assert.deepEqual(result.warnings, []);
         };
-        writeJson(fixture.preflightPath, preflightWithMissingHash);
-        const missingHashResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(missingHashResult.next_gate, 'post-done-drift');
-        assert.match(missingHashResult.reason, /src\/deleted-untracked\.ts/);
-
-        bindProtectedDirtyBaseline(
-            fixture.preflightPath,
-            'src/local-baseline.ts',
-            sha256Text(fs.readFileSync(fixture.baselinePath, 'utf8'))
-        );
-        const preflightWithMalformedScopeHash = JSON.parse(
-            fs.readFileSync(fixture.preflightPath, 'utf8')
-        ) as Record<string, unknown>;
-        (preflightWithMalformedScopeHash.triggers as Record<string, unknown>)
-            .dirty_workspace_protected_files_sha256 = 'malformed';
-        writeJson(fixture.preflightPath, preflightWithMalformedScopeHash);
-        const malformedScopeHashResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(malformedScopeHashResult.next_gate, 'post-done-drift');
-        assert.match(malformedScopeHashResult.reason, /src\/local-baseline\.ts/);
-
-        bindProtectedDirtyBaseline(fixture.preflightPath, 'src/local-baseline.ts', 'malformed');
-        const malformedHashResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(malformedHashResult.next_gate, 'post-done-drift');
-        assert.match(malformedHashResult.reason, /src\/local-baseline\.ts/);
-
-        bindProtectedDirtyBaseline(
-            fixture.preflightPath,
-            'src/local-baseline.ts',
-            sha256Text(fs.readFileSync(fixture.baselinePath, 'utf8'))
-        );
-        const preflightWithEmptyProtectedScope = JSON.parse(
-            fs.readFileSync(fixture.preflightPath, 'utf8')
-        ) as Record<string, unknown>;
-        (preflightWithEmptyProtectedScope.triggers as Record<string, unknown>)
-            .dirty_workspace_protected_files = [];
-        writeJson(fixture.preflightPath, preflightWithEmptyProtectedScope);
-        const emptyProtectedScopeResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(emptyProtectedScopeResult.next_gate, 'post-done-drift');
-        assert.match(emptyProtectedScopeResult.reason, /protected-baseline authentication failed/i);
-
+        assertDone();
+        fs.appendFileSync(fixture.baselinePath, 'export const laterValue = 3;\n', 'utf8');
+        assertDone();
+        fs.unlinkSync(fixture.baselinePath);
+        fs.writeFileSync(path.join(repoRoot, 'src', 'later-untracked.ts'), 'export const later = true;\n', 'utf8');
+        assertDone();
     });
 
-    it('blocks completed tasks on tracked post-DONE drift without reopening lifecycle gates', () => {
+    it('keeps completed tasks DONE when other work follows, without reopening lifecycle gates', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1577,9 +1539,8 @@ describe('gates/next-step', () => {
 
         materializeFinalCloseout(repoRoot, TASK_ID);
 
-        fs.writeFileSync(path.join(repoRoot, 'src', 'post-done-drift.ts'), 'export const drift = true;\n', 'utf8');
-
-
+        fs.writeFileSync(path.join(repoRoot, 'src', 'later-work.ts'), 'export const later = true;\n', 'utf8');
+        runGitFixtureCommand(repoRoot, ['add', 'src/later-work.ts']);
 
         const { result, gitCommands } = captureGitCommands(() => (
             resolveNextStep({ taskId: TASK_ID, repoRoot })
@@ -1589,17 +1550,8 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.equal(result.commands.length, 0);
-
-        assert.match(result.reason, /Post-DONE workspace drift detected/);
-
-        assert.match(result.reason, /src\/post-done-drift\.ts/);
-
-        assert.match(result.reason, /Do not reopen stale lifecycle gates automatically/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
         assert.equal(text.includes('gate classify-change'), false);
 
@@ -1611,12 +1563,13 @@ describe('gates/next-step', () => {
             args.includes('--numstat') && !args.includes('--')
         ));
 
-        assert.equal(gitAutoNumstatCommands.length, 2, 'one shared observation plus the required A1 final freshness read');
+        assert.equal(gitAutoNumstatCommands.length, 2, 'one shared observation plus the required final freshness read');
+
         assert.deepEqual(gitAutoNumstatCommands[1], gitAutoNumstatCommands[0]);
 
     });
 
-    it('blocks completed tasks on staged-only post-DONE drift without reopening lifecycle gates', () => {
+    it('keeps completed tasks DONE when other work is staged later', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1650,17 +1603,8 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.equal(result.commands.length, 0);
-
-        assert.match(result.reason, /Post-DONE workspace drift detected/);
-
-        assert.match(result.reason, /src\/post-done-staged\.ts/);
-
-        assert.match(result.reason, /Commit or isolate the already-completed task diff/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
         assert.equal(text.includes('gate classify-change'), false);
 
@@ -1708,11 +1652,10 @@ describe('gates/next-step', () => {
 
         assert.match(result.reason, /canonical final closeout is materialized/i);
 
-        assert.doesNotMatch(result.reason, /post-DONE workspace drift/i);
 
     });
 
-    it('blocks completed staged-scope closeout on same-path worktree drift after DONE', () => {
+    it('keeps a completed staged scope DONE when its file changes after the commit', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1738,7 +1681,7 @@ describe('gates/next-step', () => {
 
         runGitFixtureCommand(repoRoot, ['commit', '-m', 'complete staged task']);
 
-        fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const postDoneDrift = 3;\n', 'utf8');
+        fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const laterWork = 3;\n', 'utf8');
 
 
 
@@ -1746,17 +1689,12 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.match(result.reason, /Tracked post-DONE workspace drift/);
-
-        assert.match(result.reason, /src\/app\.ts/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
     });
 
-    it('blocks completed staged-scope closeout on doc-impact audited drift after DONE', () => {
+    it('keeps a completed staged scope DONE when its document changes later', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1802,19 +1740,14 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.match(result.reason, /changed audited closeout extra scope/);
-
-        assert.match(result.reason, /docs\/cli-reference\.md/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
     });
 
 
 
-    it('blocks completed tasks on tracked same-path post-DONE implementation drift', () => {
+    it('keeps completed tasks DONE when their implementation changes later', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1862,17 +1795,8 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.equal(result.commands.length, 0);
-
-        assert.match(result.reason, /Tracked post-DONE workspace drift detected/);
-
-        assert.match(result.reason, /src\/app\.ts/);
-
-        assert.match(result.reason, /scope_content_sha256/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
         assert.equal(text.includes('gate classify-change'), false);
 
@@ -1884,7 +1808,7 @@ describe('gates/next-step', () => {
 
 
 
-    it('blocks completed tasks when post-DONE workspace inspection fails in a git worktree', () => {
+    it('keeps completed tasks DONE when the workspace cannot be inspected', () => {
 
         const repoRoot = makeTempRepo();
 
@@ -1911,13 +1835,8 @@ describe('gates/next-step', () => {
 
 
 
-        assert.equal(result.status, 'BLOCKED');
-
-        assert.equal(result.next_gate, 'post-done-drift');
-
-        assert.equal(result.commands.length, 0);
-
-        assert.match(result.reason, /Unable to inspect tracked post-DONE workspace drift/);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
 
     });
 
@@ -2007,6 +1926,48 @@ describe('gates/next-step', () => {
 
         assert.ok(result.reason.includes('latest TASK_MODE_ENTERED'));
 
+    });
+
+    function seedCompactedDoneTask(ledgerStatus: string, queueStatus = 'DONE', auditStatus = 'PASS'): string {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS });
+        seedCompilePass(repoRoot, TASK_ID);
+        seedReviewGatePass(repoRoot, TASK_ID);
+        seedDocImpactPass(repoRoot, TASK_ID);
+        seedCompletionPass(repoRoot, TASK_ID);
+        materializeFinalCloseout(repoRoot, TASK_ID);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace(`| ${TASK_ID} | TODO |`, `| ${TASK_ID} | ${queueStatus} |`), 'utf8');
+        // Cleanup compaction keeps the ledger and deletes the task timeline.
+        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-ledger', `${TASK_ID}.json`), {
+            schema_version: 1, event_source: 'task-history-ledger', task_id: TASK_ID, audit_status: auditStatus,
+            verification: { status: ledgerStatus, issues: [] }
+        });
+        fs.rmSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events', `${TASK_ID}.jsonl`), { force: true });
+        return repoRoot;
+    }
+
+    it('reports a DONE task whose timeline was compacted into a verified ledger as DONE without commands', () => {
+        const repoRoot = seedCompactedDoneTask('VERIFIED');
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
+        assert.equal(result.commands.length, 0);
+        assert.match(result.reason, /compacted into the verified task ledger/u);
+    });
+
+    it('refuses a compacted task whose ledger is not verified or whose row is not DONE', () => {
+        for (const [ledgerStatus, queueStatus, auditStatus] of [['INCOMPLETE', 'DONE', 'PASS'], ['VERIFIED', 'IN_PROGRESS', 'PASS'],
+            ['VERIFIED', 'DONE', 'BLOCKED']]) {
+            const repoRoot = seedCompactedDoneTask(ledgerStatus, queueStatus, auditStatus);
+            const label = `${ledgerStatus}/${queueStatus}/${auditStatus}`;
+            const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+            assert.equal(result.status, 'WAITING_FOR_OPERATOR', label);
+            assert.equal(result.title, 'Ask the operator to restore the missing task history.', label);
+        }
     });
 
 });

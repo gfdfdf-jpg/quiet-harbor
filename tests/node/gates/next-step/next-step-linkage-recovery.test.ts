@@ -11,7 +11,11 @@ import * as compactLifecycle from '../../../../src/core/compact/lifecycle';
 import { parseCanonicalActiveTaskQueue } from '../../../../src/core/task-md-table';
 import { resolveNextStep } from '../../../../src/gates/next-step/next-step';
 import { buildTaskAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary';
-import { readCloseoutLinkageRecovery } from '../../../../src/gates/completion/completion-linkage-recovery';
+import { normalizeReviewCatalog } from '../../../../src/core/review-catalog';
+import type { ReviewCapabilitiesConfigMap } from '../../../../src/core/review-capabilities';
+import { buildEffectiveReviewSnapshot } from '../../../../src/policy/effective-review-snapshot';
+import { resolveProfileReviewCatalogPolicy } from '../../../../src/policy/profile-review-catalog-policy';
+import { captureCloseoutRecoverySnapshot, readCloseoutLinkageRecovery } from '../../../../src/gates/completion/completion-linkage-recovery';
 import { writeBudgetOutputFilters } from '../../cli/commands/gate-test-helpers';
 import {
     createTempRepo, initializeGitRepo, seedTaskQueue, seedInitAnswers,
@@ -27,11 +31,18 @@ const details = {
     resolution: 'fixed_in_current_task', problem_record_id: taskId
 };
 
-async function seedFailedCloseout(problemRecordId = taskId, crossReference = false): Promise<{ repoRoot: string; preflightPath: string }> {
+async function seedFailedCloseout(problemRecordId = taskId, crossReference = false,
+    legacyPrefix: string | null = null, extraProblemLines = ''): Promise<{ repoRoot: string; preflightPath: string }> {
     const repoRoot = createTempRepo();
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/\n');
     initializeGitRepo(repoRoot);
     seedTaskQueue(repoRoot, taskId);
+    if (legacyPrefix !== null) {
+        // One unsigned event from before task-event integrity: the signed chain then starts at sequence 2.
+        const timeline = path.join(getOrchestratorRoot(repoRoot), 'runtime/task-events', `${taskId}.jsonl`);
+        fs.mkdirSync(path.dirname(timeline), { recursive: true });
+        fs.writeFileSync(timeline, legacyPrefix + '\n');
+    }
     const taskPath = path.join(repoRoot, 'TASK.md');
     const content = fs.readFileSync(taskPath, 'utf8');
     const row = parseCanonicalActiveTaskQueue(content).rows[0].rawLine;
@@ -65,6 +76,7 @@ async function seedFailedCloseout(problemRecordId = taskId, crossReference = fal
         decision: 'NO_DOC_UPDATES', behaviorChanged: false, changelogUpdated: false,
         rationale: 'No public behavior changes in this isolated lifecycle fixture.', emitMetrics: false }).exitCode, 0);
     fs.appendFileSync(path.join(repoRoot, 'TASK.md'), `\n\n## Orchestrator Problems\n- ${problemRecordId}: ${taskId}\n${problemRecordId === taskId ? '' : `- ${problemRecordId}0: reference ${taskId}\n`}`);
+    if (extraProblemLines) fs.appendFileSync(taskPath, extraProblemLines);
     if (crossReference) fs.appendFileSync(taskPath, `- T-99: related to ${problemRecordId} and ${taskId}\n- Other note: see ${problemRecordId} and ${taskId}\n`);
     appendTaskEvent(getOrchestratorRoot(repoRoot), taskId, 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED', 'PASSED', 'test',
         { ...details, problem_record_id: problemRecordId, follow_up_task_id: taskId });
@@ -109,6 +121,113 @@ test('native closeout retries a corrected distinct follow-up without relaunching
         fs.rmSync(repoRoot, { recursive: true, force: true });
     }
 });
+
+test('metadata retry ignores malformed and changing descendant receipts without relaunching validation', async (t) => {
+    const { repoRoot, preflightPath } = await seedFailedCloseout();
+    t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+    const reviews = getReviewsRoot(repoRoot);
+    const child = path.join(reviews, `${taskId}-1-code-receipt.json`);
+    const timeline = path.join(getOrchestratorRoot(repoRoot), 'runtime/task-events', `${taskId}.jsonl`);
+    const readProof = () => readCloseoutLinkageRecovery(repoRoot, taskId, preflightPath, timeline);
+    correctLink(repoRoot);
+    assert.ok(readProof());
+    fs.writeFileSync(child, '{broken');
+    assert.ok(readProof(), 'a malformed child receipt must not invalidate parent evidence');
+    fs.writeFileSync(child, JSON.stringify({ task_id: `${taskId}-1` }));
+    fs.writeFileSync(path.join(reviews, `${followUpId}-test-receipt-${'a'.repeat(64)}.json`), '{broken');
+    const memory = path.join(getOrchestratorRoot(repoRoot), 'runtime/project-memory');
+    fs.mkdirSync(memory, { recursive: true });
+    fs.writeFileSync(path.join(memory, `${taskId}-1-impact.json`), '{broken');
+    assert.ok(readProof(), 'changed descendant evidence must not enter the parent hash');
+    const parent = path.join(reviews, `${taskId}-code-receipt.json`);
+    const original = fs.readFileSync(parent);
+    fs.appendFileSync(parent, ' ');
+    assert.equal(readProof(), null, 'the parent receipt is still byte-bound');
+    fs.writeFileSync(parent, original);
+    const before = readTaskTimelineEvents(repoRoot, taskId).length;
+    assert.equal(resolveNextStep({ repoRoot, taskId }).next_gate, 'completion-gate');
+    await handleCompletionGate(['--task-id', taskId, '--preflight-path', preflightPath, '--repo-root', repoRoot]);
+    assert.equal(buildTaskAuditSummary({ repoRoot, taskId }).status, 'PASS');
+    const added = readTaskTimelineEvents(repoRoot, taskId).slice(before).map(event => String(event.event_type));
+    assert.ok(added.includes('CLOSEOUT_METADATA_RETRY_STARTED'));
+    assert.ok(!added.some(type => ['PREFLIGHT_CLASSIFIED', 'COMPILE_GATE_PASSED', 'REVIEW_RECORDED'].includes(type)));
+});
+
+test('recovery still binds explicitly referenced child files and rejects ambiguous review ownership', async (t) => {
+    const { repoRoot, preflightPath } = await seedFailedCloseout();
+    t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+    const reviews = getReviewsRoot(repoRoot);
+    const capture = () => captureCloseoutRecoverySnapshot(repoRoot, taskId, preflightPath);
+    const child = path.join(reviews, `${taskId}-1-code-receipt.json`);
+    const evidence = path.join(reviews, `${taskId}-evidence.json`);
+    const output = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'linked-review-output.md');
+    const receipt = JSON.stringify({ task_id: `${taskId}-1`, review_output_path: output, receipt_path: child });
+    fs.writeFileSync(child, receipt);
+    const alias = child.replace(/\.json$/u, '.JSON');
+    // Use the native case alias where available. Exercise the same physical file through a hard link elsewhere.
+    const needsLink = !fs.existsSync(alias);
+    if (needsLink) fs.linkSync(child, alias);
+    fs.writeFileSync(evidence, JSON.stringify({ receipt_path: alias }));
+    fs.writeFileSync(output, 'original');
+    const initial = capture();
+    assert.ok(initial);
+    fs.writeFileSync(output, 'changed');
+    const editedOutput = capture();
+    assert.ok(editedOutput);
+    assert.notEqual(editedOutput.state_sha256, initial.state_sha256, 'the referenced receipt binds its output');
+    fs.unlinkSync(output);
+    const deletedOutput = capture();
+    assert.ok(deletedOutput);
+    assert.notEqual(deletedOutput.state_sha256, initial.state_sha256, 'a missing nested output remains detectable');
+    fs.writeFileSync(output, 'original');
+    assert.equal(capture()?.state_sha256, initial.state_sha256, 'restoring the output restores the original binding');
+    if (needsLink) fs.unlinkSync(alias);
+    fs.writeFileSync(evidence, JSON.stringify({ receipt_path: child }));
+    const exact = capture();
+    assert.ok(exact);
+    fs.writeFileSync(child, receipt + ' ');
+    const changed = capture();
+    assert.ok(changed);
+    assert.notEqual(changed.state_sha256, exact.state_sha256);
+    fs.unlinkSync(child);
+    const missing = capture();
+    assert.ok(missing);
+    assert.notEqual(missing.state_sha256, exact.state_sha256);
+
+    const customChildId = `${taskId}-ui`;
+    const customReceipt = path.join(reviews, `${customChildId}-architecture-receipt.json`);
+    const childPreflight = path.join(reviews, `${customChildId}-preflight.json`);
+    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+    writeLanePreflight(childPreflight, { ...preflight, task_id: customChildId }, 'architecture');
+    fs.writeFileSync(customReceipt, '{broken');
+    assert.equal(capture()?.state_sha256, missing.state_sha256, 'the child snapshot identifies its malformed custom receipt');
+    fs.writeFileSync(customReceipt, JSON.stringify({ task_id: customChildId }));
+    assert.equal(capture()?.state_sha256, missing.state_sha256, 'custom child edits must not change the parent digest');
+    writeLanePreflight(preflightPath, preflight, 'ui-architecture');
+    assert.equal(capture(), null, 'the custom parent and custom child lanes overlap');
+    fs.unlinkSync(customReceipt);
+    assert.ok(capture(), 'without the conflicting receipt the parent is valid');
+
+    writeLanePreflight(preflightPath, preflight, 'architecture-code');
+    assert.ok(capture(), 'custom lane alone is valid');
+    fs.writeFileSync(path.join(reviews, `${taskId}-architecture-code-receipt.json`), JSON.stringify({ task_id: taskId }));
+    assert.equal(capture(), null, 'a custom parent lane overlaps the architecture child code lane');
+});
+
+function writeLanePreflight(file: string, preflight: Record<string, unknown>, lane: string): void {
+    const catalog = normalizeReviewCatalog({ version: 1, custom_review_types: [{
+        id: lane, display_label: 'Architecture', enabled_by_default: false, skill_id: 'architecture-review',
+        trigger: { mode: 'manual' }, coverage_category_ids: ['maintainability'],
+        reviewer_role: { role_id: 'architecture-reviewer', focus_tags: ['maintainability'] }
+    }] }, { knownSkillIds: ['architecture-review'] });
+    const capabilities = Object.fromEntries(catalog.review_types.map(type => [type.id, true])) as ReviewCapabilitiesConfigMap;
+    const profilePolicy = resolveProfileReviewCatalogPolicy('balanced', { [lane]: true }, capabilities, catalog);
+    const snapshot = buildEffectiveReviewSnapshot({ catalog, profilePolicy, profileSnapshotSha256: 'a'.repeat(64),
+        legacyRequiredReviews: { code: true }, scopeCategory: 'code', taskIntent: 'Review architecture',
+        changedFiles: ['src/app.ts'], taskTriggers: {} });
+    fs.writeFileSync(file, JSON.stringify({ ...preflight, required_reviews: snapshot.required_reviews,
+        effective_review_snapshot: snapshot }));
+}
 
 test('closeout metadata recovery rejects source, policy, evidence, queue and history drift', async (t) => {
     const { repoRoot, preflightPath } = await seedFailedCloseout('T-1');
@@ -255,4 +374,36 @@ test('native retry rejects a superseding acknowledgement during compact cleanup'
         assert.equal(injected, true);
         assert.notEqual(buildTaskAuditSummary({ repoRoot, taskId }).status, 'PASS');
     } finally { mock.restoreAll(); fs.rmSync(repoRoot, { recursive: true, force: true }); }
+});
+
+test('a defect acknowledged only in the unsigned legacy prefix cannot admit a planted follow-up row', async () => {
+    // Defect D exists only in the unsigned prefix with an invalid self follow-up; defect E is signed. The signed failure
+    // proof holds D as INVALID, and the follow-up of an INVALID record is not compared. After E is corrected, pointing the
+    // prefix follow-up of D to X and adding row X must still not pass the recovery check.
+    const prefixAck = (followUp: string) => JSON.stringify({ timestamp_utc: '2026-03-02T09:00:00.000Z', task_id: taskId,
+        event_type: 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED', outcome: 'PASSED', actor: 'orchestrator', message: 'legacy',
+        details: { defect_id: 'legacy-prefix-defect', summary: 'Recorded before integrity', resolution: 'fixed_in_current_task',
+            problem_record_id: 'T-2', follow_up_task_id: followUp } });
+    const { repoRoot, preflightPath } = await seedFailedCloseout('T-1', false, prefixAck(taskId), `- T-2: ${taskId}\n`);
+    try {
+        correctLink(repoRoot, 'T-1');
+        const timelinePath = path.join(getOrchestratorRoot(repoRoot), 'runtime/task-events', `${taskId}.jsonl`);
+        const readProof = () => readCloseoutLinkageRecovery(repoRoot, taskId, preflightPath, timelinePath);
+        const lines = fs.readFileSync(timelinePath, 'utf8').split('\n');
+        assert.equal(lines[0], prefixAck(taskId));
+        // The chain binds only the prefix length, so the edited prefix still verifies.
+        lines[0] = prefixAck('T-planted');
+        fs.writeFileSync(timelinePath, lines.join('\n'));
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const corrected = fs.readFileSync(taskPath);
+        fs.writeFileSync(taskPath, corrected.toString('utf8')
+            .replace('\n\n## Orchestrator Problems', '\n| T-planted | TODO | P2 | test | Planted | unassigned | 2026-10-06 | default | planted |\n\n## Orchestrator Problems')
+            .replace(`- T-2: ${taskId}`, '- T-2: T-planted'));
+        assert.equal(readProof(), null, 'a row named only by the unsigned prefix is never a recovery follow-up');
+        // Without the planted row the signed correction alone recovers: the refusal above is caused by the planted row.
+        fs.writeFileSync(taskPath, corrected);
+        assert.ok(readProof(), 'the legitimately corrected signed defect keeps its recovery');
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
 });

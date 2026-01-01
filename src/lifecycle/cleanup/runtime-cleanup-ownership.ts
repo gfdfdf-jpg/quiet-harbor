@@ -1,20 +1,8 @@
 import * as path from 'node:path';
 import { isCanonicalTaskId, parseStructuredTaskArtifactTaskId } from '../../core/task-ids';
 
-const PROTECTED_GENERIC_SCRATCH_NAMES = new Set([
-    'reviews', 'wip', 'scratch-writers', '.scratch-writers.lock', 'owner.json',
-    'owned-disposable', 'disposable-producers',
-    'project-memory', 'task-events', 'task-ledger', 'manual-validation', 'plans', 'compact',
-    'reviews-index.json', 'all-tasks.jsonl', 'metrics.jsonl', '.timeline-summary.json'
-]);
-
 export function resolveRuntimeTmpTaskId(name: string): string | null {
     return isCanonicalTaskId(name) ? name : parseStructuredTaskArtifactTaskId(name);
-}
-
-export function isProtectedGenericScratchName(name: string): boolean {
-    return PROTECTED_GENERIC_SCRATCH_NAMES.has(name.toLowerCase())
-        || /^t-/iu.test(name) || resolveRuntimeTmpTaskId(name) !== null;
 }
 
 export function isTaskOwnedRuntimeTmpPath(runtimeDir: string, candidate: string): boolean {
@@ -54,6 +42,7 @@ export type RuntimeCleanupSharedSideEffectAction =
     | 'prune-all-tasks-aggregate';
 
 export type RuntimeCleanupCollectorKey =
+    | 'wip-task-packages'
     | 'manual-validation-task-root'
     | 'compact-task-root'
     | 'reviews-task-artifacts'
@@ -95,6 +84,7 @@ export interface RuntimeCleanupCollectorContract {
 }
 
 export const TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES = Object.freeze([
+    'wip',
     'manual-validation',
     'compact',
     'reviews',
@@ -108,6 +98,7 @@ export const TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES = Object.freeze([
 export type TaskScopedRuntimeCandidateCategory = typeof TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES[number];
 
 export interface RuntimeCleanupStandardPaths {
+    wipDir: string;
     manualValidationDir: string;
     compactDir: string;
     reviewsDir: string;
@@ -158,16 +149,17 @@ export const RUNTIME_CLEANUP_OWNERSHIP_ENTRIES = Object.freeze([
     {
         id: 'wip-task-packages',
         location: 'runtime/wip/<task-id>/**',
-        ownership: 'mixed',
+        ownership: 'task-scoped',
         selectionUnit: 'task-subtree',
-        taskLocator: 'Exact canonical task directory and authenticated package manifest identity.',
-        taskPurgeMode: 'exclude-from-task-purge',
+        candidateCategory: 'wip',
+        collectorKey: 'wip-task-packages',
+        taskLocator: 'Canonical task-id directory name owns the full subtree.',
+        taskPurgeMode: 'delete-owned-artifacts',
         retentionMode: 'operator-managed',
         sharedSideEffects: [],
         notes: [
-            'Only explicitly confirmed retired orphan packages may be removed through the separate WIP backend.',
-            'Suspended work, unfinished cross-task references, pending restore handoffs and ambiguous ownership are preserved.',
-            'WIP is excluded from automatic GC, retention and ordinary task-purge candidate walkers.'
+            'Only explicit task purge may remove inactive tasks marked DONE or absent from a fully read TASK.md.',
+            'Ordinary cleanup, GC and retention exclude WIP from inventory and limits.'
         ],
         examples: ['runtime/wip/<task-id>/split-required/<timestamp>/manifest.json']
     },
@@ -280,7 +272,7 @@ export const RUNTIME_CLEANUP_OWNERSHIP_ENTRIES = Object.freeze([
         ],
         sharedSideEffectActions: ['invalidate-reviews-index'],
         notes: [
-            'This area stores preflight, compile, review, doc-impact, full-suite, completion, audit, and final user report artifacts.',
+            'This area stores preflight, compile, review, doc-impact, task-test validation, completion, audit, and final user report artifacts.',
             'Authenticated remediation cycle, decision, delta, validation, baseline, and hash-suffixed snapshot artifacts are task-owned review evidence.',
             'Task purge removes only artifacts owned by the selected task id; shared review indexes are rebuilt separately.'
         ],
@@ -402,12 +394,12 @@ export const RUNTIME_CLEANUP_OWNERSHIP_ENTRIES = Object.freeze([
         candidateCategory: 'task-ledger',
         collectorKey: 'task-ledger-files',
         taskLocator: 'Canonical task-id ledger JSON file name.',
-        taskPurgeMode: 'delete-owned-artifacts',
+        taskPurgeMode: 'exclude-from-task-purge',
         retentionMode: 'task-age-or-count',
         sharedSideEffects: [],
         notes: [
             'Task ledgers are lightweight terminal evidence derived for one task.',
-            'If a task is purged, its ledger should disappear with the rest of the task-owned runtime artifacts.'
+            'Retain the ledger during compaction, GC and batch purge. Explicit single-task purge removes it.'
         ],
         examples: [
             'runtime/task-ledger/<task-id>.json'
@@ -463,25 +455,12 @@ export const RUNTIME_CLEANUP_OWNERSHIP_ENTRIES = Object.freeze([
         retentionMode: 'operator-managed',
         sharedSideEffects: [],
         notes: [
-            'Generic scratch requires a separate read-only preview and exact confirmed removal with known-dead local writer ownership.',
             'Examples include profile sandboxes, local UI temp roots, compile caches, and other generated scratch without one owning task id.'
         ],
         examples: [
             'runtime/tmp/gao-profile-0ZNQaC',
             'runtime/tmp/node-compile-cache'
         ]
-    },
-    {
-        id: 'scratch-writer-registration',
-        location: 'runtime/scratch-writers/*.json and runtime/.scratch-writers.lock',
-        ownership: 'shared-generated',
-        selectionUnit: 'shared-directory',
-        taskLocator: 'Cooperative writer identity bound to an exact generic tmp root, independent of task ownership.',
-        taskPurgeMode: 'exclude-from-task-purge',
-        retentionMode: 'operator-managed',
-        sharedSideEffects: [],
-        notes: ['Writer metadata and the shared writer lock remain outside every deletable scratch subtree and automatic cleanup.'],
-        examples: ['runtime/scratch-writers/<root-key>.json', 'runtime/.scratch-writers.lock']
     },
     {
         id: 'metrics-jsonl',
@@ -521,14 +500,6 @@ export const RUNTIME_CLEANUP_OWNERSHIP_ENTRIES = Object.freeze([
         ]
     }
 ] as const satisfies readonly RuntimeCleanupOwnershipEntry[]);
-
-export function listRuntimeCleanupOwnershipEntries(): readonly RuntimeCleanupOwnershipEntry[] {
-    return RUNTIME_CLEANUP_OWNERSHIP_ENTRIES;
-}
-
-export function findRuntimeCleanupOwnershipEntry(id: string): RuntimeCleanupOwnershipEntry | null {
-    return RUNTIME_CLEANUP_OWNERSHIP_ENTRIES.find((entry) => entry.id === id) ?? null;
-}
 
 export function listRuntimeCleanupCollectorContracts(): readonly RuntimeCleanupCollectorContract[] {
     const contracts = new Map<RuntimeCleanupCollectorKey, {
@@ -572,23 +543,6 @@ export function listRuntimeCleanupCollectorContracts(): readonly RuntimeCleanupC
 
 export function isTaskScopedRuntimeCandidateCategory(category: string): category is TaskScopedRuntimeCandidateCategory {
     return TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES.includes(category as TaskScopedRuntimeCandidateCategory);
-}
-
-export function listTaskPurgeableRuntimeCandidateCategories(): readonly TaskScopedRuntimeCandidateCategory[] {
-    const categories = new Set<TaskScopedRuntimeCandidateCategory>();
-    for (const entry of RUNTIME_CLEANUP_OWNERSHIP_ENTRIES as readonly RuntimeCleanupOwnershipEntry[]) {
-        if (
-            entry.candidateCategory
-            && isTaskScopedRuntimeCandidateCategory(entry.candidateCategory)
-            && (
-                entry.taskPurgeMode === 'delete-owned-artifacts'
-                || entry.taskPurgeMode === 'delete-owned-artifacts-and-rebuild-shared-state'
-            )
-        ) {
-            categories.add(entry.candidateCategory);
-        }
-    }
-    return TASK_SCOPED_RUNTIME_CANDIDATE_CATEGORIES.filter((category) => categories.has(category));
 }
 
 export function getRuntimeCleanupTaskPurgeModeForCandidateCategory(
@@ -641,6 +595,7 @@ export function listRuntimeCleanupSideEffectActionsForRemovedCategories(
 
 export function resolveRuntimeCleanupStandardPaths(runtimeDir: string): RuntimeCleanupStandardPaths {
     return {
+        wipDir: path.join(runtimeDir, 'wip'),
         manualValidationDir: path.join(runtimeDir, 'manual-validation'),
         compactDir: path.join(runtimeDir, 'compact'),
         reviewsDir: path.join(runtimeDir, 'reviews'),

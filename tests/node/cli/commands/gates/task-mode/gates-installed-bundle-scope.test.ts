@@ -13,7 +13,7 @@ import { createTempRepo, seedInitAnswers, seedTaskQueue, runEnterTaskMode, loadT
 for (const file of ['dist/formatter.js', 'src/core/formatter.ts', 'bin/garda.js', 'template/AGENTS.md', 'README.md', 'runtime/tool.ts', 'live/config/tool.ts', 'live/config/custom.json',
     'live/docs/agent-rules/99-custom.md', 'live/docs/project-memory-extra/notes.md', 'live/docs/changes/RELEASE.md',
     'live/docs/project-memory/../../../dist/formatter.js']) {
-    test(`G1 installed bundle ${file} cannot enter task scope even with approval`, () => {
+    test(`installed bundle ${file} cannot enter task scope even with approval`, () => {
         const root = createTempRepo();
         try {
             seedInitAnswers(root); seedTaskQueue(root, 'T-101'); initializeGitRepo(root);
@@ -35,7 +35,7 @@ for (const file of ['dist/formatter.js', 'src/core/formatter.ts', 'bin/garda.js'
 // This is branch coverage, not native Linux/macOS filesystem acceptance.
 for (const platform of ['linux', 'darwin']) {
     for (const gate of ['entry', 'classify']) {
-        test(`G1 case-varied bundle is rejected by ${gate} under ${platform} platform semantics`, t => {
+        test(`a bundle path in another letter case is rejected by ${gate} under ${platform} platform semantics`, t => {
             const root = createTempRepo();
             const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
             try {
@@ -78,7 +78,7 @@ function startAppTask(root: string, plannedChangedFiles: string[]): void {
     loadTaskEntryRulePack(root, 'T-101'); runHandshakeForTask(root, 'T-101'); runShellSmokeForTask(root, 'T-101');
 }
 
-test('G1 task-maintained project memory and internal changelog remain admissible installed task scope', () => {
+test('project memory and the internal changelog of an installed bundle remain allowed task scope', () => {
     const root = createTempRepo();
     try {
         seedInitAnswers(root); seedTaskQueue(root, 'T-101');
@@ -96,7 +96,7 @@ test('G1 task-maintained project memory and internal changelog remain admissible
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('G1 tracked bundle file rewritten by update is rejected with untracking guidance', () => {
+test('a tracked bundle file rewritten by update is rejected with untracking guidance', () => {
     const root = createTempRepo();
     try {
         const bundleFile = path.join(root, 'garda-agent-orchestrator', 'dist', 'formatter.js');
@@ -110,7 +110,7 @@ test('G1 tracked bundle file rewritten by update is rejected with untracking gui
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('G1 task-maintained document exemption keeps exact POSIX case below the bundle directory', () => {
+test('the project memory and changelog exemption needs exact letter case below the bundle directory on POSIX', () => {
     const root = createTempRepo();
     const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
@@ -126,7 +126,7 @@ test('G1 task-maintained document exemption keeps exact POSIX case below the bun
     }
 });
 
-test('G1 ownership rule constant matches every shipped rule template copy', () => {
+test('the bundle ownership rule matches every shipped rule template copy', () => {
     for (const name of ['00-core.md', '40-commands.md', '80-task-workflow.md']) {
         const template = fs.readFileSync(path.join(findRepoRoot(), 'template/docs/agent-rules', name), 'utf8');
         assert.deepEqual(template.split(/\r?\n/u).filter(line => line.startsWith('In installed projects,')),

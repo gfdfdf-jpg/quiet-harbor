@@ -1,7 +1,5 @@
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
-/** Storage tests. Uses native append, integrity, Git, authentication and transactions.
- * Source facts are unit inputs; real record/reuse/A8 ownership stays in the Q1 integration tests.
- */
+/** Uses the real append, integrity, Git, authentication and transactions; only the source facts are unit inputs. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -78,7 +76,7 @@ function fixture(t: { after(fn: () => void): void }) {
     return { root, taskId, bundle, timeline, append, query, input, read, bootstraps: () => bootstraps };
 }
 
-test('native publication incrementally reduces admitted failure, duplicate pass, and restart', t => {
+test('a published summary counts a failed review, a repeated pass and a restart without a rebuild', t => {
     const f = fixture(t);
     publishClosedReviewHistory(f.input());
     assert.equal(f.bootstraps(), 1);
@@ -95,7 +93,7 @@ test('native publication incrementally reduces admitted failure, duplicate pass,
     assert.deepEqual(fs.readFileSync(f.timeline), before, 'same source/query publication is idempotent');
 });
 
-test('navigation never needs cumulative-state bytes and still checks current references', t => {
+test('navigation works without the stored counting state and still checks the current references', t => {
     const f = fixture(t); f.append('REVIEW_RECORDED', true); publishClosedReviewHistory(f.input());
     const paths = closedReviewPaths(f.root, f.taskId);
     fs.unlinkSync(paths.state);
@@ -106,7 +104,7 @@ test('navigation never needs cumulative-state bytes and still checks current ref
     assert.equal(readClosedReviewHistory({ ...changed, validateCurrentReferences: () => true }), null);
 });
 
-test('unsigned forgery cannot become authority by changing the unkeyed publication hash', t => {
+test('a changed summary is refused even when its published hash is changed to match', t => {
     const f = fixture(t); f.append('REVIEW_RECORDED', true); publishClosedReviewHistory(f.input());
     const paths = closedReviewPaths(f.root, f.taskId), current = f.input();
     const envelope = JSON.parse(fs.readFileSync(paths.navigation, 'utf8')) as { payload: string };
@@ -118,7 +116,7 @@ test('unsigned forgery cannot become authority by changing the unkeyed publicati
     assert.equal(readClosedReviewHistory({ ...current, validateCurrentReferences: () => true }), null);
 });
 
-test('producer-only bootstrap repairs malformed state; read path does not bootstrap', t => {
+test('a damaged counting state is rebuilt on publication, never on reading', t => {
     const f = fixture(t); f.append('REVIEW_RECORDED', true); publishClosedReviewHistory(f.input());
     fs.writeFileSync(closedReviewPaths(f.root, f.taskId).state, '{malformed');
     assert.ok(f.read()); assert.equal(f.bootstraps(), 1);
@@ -127,7 +125,7 @@ test('producer-only bootstrap repairs malformed state; read path does not bootst
     assert.equal(f.read()!.evaluation.total_non_test_review_count, 2);
 });
 
-test('post-write native EPERM preserves both old artifacts and the original error object', t => {
+test('a permission error during publication keeps both old files and the original error', t => {
     const f = fixture(t); publishClosedReviewHistory(f.input());
     const paths = closedReviewPaths(f.root, f.taskId), state = fs.readFileSync(paths.state), navigation = fs.readFileSync(paths.navigation);
     f.append('REVIEW_RECORDED', true);
@@ -140,7 +138,7 @@ test('post-write native EPERM preserves both old artifacts and the original erro
     publishClosedReviewHistory(f.input()); assert.equal(f.read()!.evaluation.failed_non_test_review_count, 1);
 });
 
-test('replayed old projection and a concurrently appended canonical source fail closed', t => {
+test('an old summary put back and a history that grew during publication are both refused', t => {
     const f = fixture(t); publishClosedReviewHistory(f.input());
     const old = fs.readFileSync(closedReviewPaths(f.root, f.taskId).navigation);
     f.append('REVIEW_RECORDED', true); publishClosedReviewHistory(f.input());
@@ -151,7 +149,7 @@ test('replayed old projection and a concurrently appended canonical source fail 
     assert.equal(f.read(), null);
 });
 
-test('HMAC is worktree-bound and domain-separated for cadence and guard navigation', t => {
+test('a signature is valid only for its own worktree and its own purpose', t => {
     const one = fixture(t), two = fixture(t);
     const auth = resolveClosedReviewAuthentication(one.root, true), foreign = resolveClosedReviewAuthentication(two.root, true);
     const bytes = encodeClosedReviewEnvelope(auth, 'cadence', { task_id: one.taskId, cadence_failed: true });
@@ -160,7 +158,7 @@ test('HMAC is worktree-bound and domain-separated for cadence and guard navigati
     assert.throws(() => decodeClosedReviewEnvelope(foreign, 'cadence', bytes));
 });
 
-test('closed-summary diagnostics identify rejection stage and first binding mismatch without extra reference reads', t => {
+test('summary diagnostics name the stage and the first binding that caused the refusal', t => {
     const f = fixture(t);
     const observe = (input: Parameters<typeof readClosedReviewHistory>[0]) => {
         let measurement: NextStepMeasurement | undefined;

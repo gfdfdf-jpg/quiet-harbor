@@ -1,3 +1,4 @@
+import { initializeGitRepo } from '../../cli/commands/gate-test-helpers';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -16,7 +17,7 @@ import {
     type TaskModePlanMetadata
 } from '../../../../src/gates/task-mode';
 import {runEnterTaskModeCommand} from '../../../../src/cli/commands/gates';
-import { handleEnterTaskMode } from '../../../../src/cli/commands/gate-task-handlers';
+import { handleEnterTaskMode, runEnterTaskModeGate } from '../../../../src/cli/commands/gate-task-handlers';
 import { readReviewPolicyAdoption } from '../../../../src/gates/required-reviews/required-reviews-check-contracts';
 import { EXIT_GATE_FAILURE } from '../../../../src/cli/exit-codes';
 import {serializeTaskPlan, validateTaskPlan} from '../../../../src/schemas/task-plan';
@@ -87,6 +88,8 @@ function updateLatestTaskModeProfileSnapshotHash(eventsDir: string, taskId: stri
         }
         const details = event.details as Record<string, unknown>;
         details.profile_policy_snapshot_hash = snapshotHash;
+        // An entry of that earlier version recorded no digest of its artifact.
+        delete details.artifact_sha256;
         timelineLines[index] = JSON.stringify(event);
         updated = true;
         break;
@@ -152,6 +155,7 @@ function runEnterTaskModeWithDefaultRouting(options: Parameters<typeof runEnterT
         fs.writeFileSync(routedFilePath, '# routed workflow fixture\n', 'utf8');
     }
 
+    if (!fs.existsSync(path.join(repoRoot, '.git'))) initializeGitRepo(repoRoot);
     return runEnterTaskModeCommand({
         startBanner: 'Garda captures my mind',
         provider: 'Codex',
@@ -159,8 +163,6 @@ function runEnterTaskModeWithDefaultRouting(options: Parameters<typeof runEnterT
         ...options
     });
 }
-
-// buildTaskModeArtifact — plan threading
 
 test('buildTaskModeArtifact includes plan metadata when provided', () => {
     const artifact = buildTaskModeArtifact({
@@ -186,6 +188,22 @@ test('buildTaskModeArtifact sets plan to null when not provided', () => {
         taskSummary: 'Implement the widget feature end to end'
     });
     assert.equal(artifact.plan, null);
+});
+
+test('a short task summary survives entry and evidence validation, but empty summaries fail', t => {
+    const root = makeTempDir();
+    t.after(() => cleanupDir(root));
+    const options = { taskId: 'T-099', entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2, effectiveDepth: 2 } as const;
+    const artifact = buildResolvedTaskModeArtifact({ ...options, taskSummary: ' Fix UI ' });
+    const file = path.join(root, 'garda-agent-orchestrator', 'runtime', 'reviews', 'T-099-task-mode.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(artifact));
+    const evidence = getTaskModeEvidence(root, options.taskId);
+    assert.equal(evidence.evidence_status, 'PASS');
+    assert.equal(evidence.task_summary, 'Fix UI');
+    assert.throws(() => buildResolvedTaskModeArtifact({ ...options, taskSummary: '  ' }), /TaskSummary is required/u);
+    fs.writeFileSync(file, JSON.stringify({ ...artifact, task_summary: '  ' }));
+    assert.equal(getTaskModeEvidence(root, options.taskId).evidence_status, 'EVIDENCE_SUMMARY_INVALID');
 });
 
 test('buildTaskModeArtifact includes separate Markdown working-plan metadata', () => {
@@ -312,8 +330,6 @@ test('buildTaskModeArtifact preserves blocked reviewer-subagent launch metadata 
     assert.match(String(artifact.reviewer_subagent_launch_reason || ''), /Codex/i);
 });
 
-// getTaskModeEvidence — plan round-trip
-
 test('getTaskModeEvidence rejects unbound plan metadata and reads a timeline-bound plan', () => {
     const tmpDir = makeTempDir();
     try {
@@ -389,7 +405,6 @@ test('getTaskModeEvidence rejects malformed plan object in artifact', () => {
             effectiveDepth: 2,
             taskSummary: 'Implement the widget feature end to end'
         });
-        // Write artifact with a partial plan (missing plan_summary)
         const raw = JSON.parse(JSON.stringify(artifact));
         raw.plan = { plan_path: 'some/path', plan_sha256: 'abc' };
         fs.writeFileSync(artifactPath, JSON.stringify(raw, null, 2));
@@ -579,7 +594,7 @@ test('getTaskModeEvidence ignores mismatched task-mode and timeline start banner
     }
 });
 
-test('getTaskModeEvidence backfills legacy runtime identity for pre-change task-mode artifacts', () => {
+test('getTaskModeEvidence rejects task-mode artifacts written before runtime identity existed', () => {
     const tmpDir = makeTempDir();
     try {
         const runtimeRoot = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime');
@@ -598,52 +613,14 @@ test('getTaskModeEvidence backfills legacy runtime identity for pre-change task-
             entry_mode: 'EXPLICIT_TASK_EXECUTION',
             requested_depth: 2,
             effective_depth: 2,
-            task_summary: 'Resume a legacy task-mode artifact after upgrade',
+            task_summary: 'Refuse an old task-mode artifact',
             provider: 'Codex',
             routed_to: 'AGENTS.md'
         }, null, 2), 'utf8');
 
         const evidence = getTaskModeEvidence(tmpDir, 'T-099');
-        assert.equal(evidence.evidence_status, 'PASS');
-        assert.equal(evidence.canonical_source_of_truth, 'Codex');
-        assert.equal(evidence.execution_provider_source, 'provider_entrypoint');
-        assert.equal(evidence.runtime_identity_status, 'resolved');
-    } finally {
-        cleanupDir(tmpDir);
-    }
-});
-
-test('getTaskModeEvidence still backfills honest legacy artifacts that include pre-split execution metadata', () => {
-    const tmpDir = makeTempDir();
-    try {
-        const runtimeRoot = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime');
-        const reviewsRoot = path.join(runtimeRoot, 'reviews');
-        fs.mkdirSync(reviewsRoot, { recursive: true });
-        fs.writeFileSync(path.join(runtimeRoot, 'init-answers.json'), JSON.stringify({
-            SourceOfTruth: 'Codex'
-        }, null, 2), 'utf8');
-        const artifactPath = path.join(reviewsRoot, 'T-099-task-mode.json');
-        fs.writeFileSync(artifactPath, JSON.stringify({
-            timestamp_utc: '2026-04-16T09:00:00.000Z',
-            event_source: 'enter-task-mode',
-            task_id: 'T-099',
-            status: 'PASSED',
-            outcome: 'PASS',
-            entry_mode: 'EXPLICIT_TASK_EXECUTION',
-            requested_depth: 2,
-            effective_depth: 2,
-            task_summary: 'Resume an honest legacy task-mode artifact after upgrade',
-            orchestrator_work: false,
-            provider: 'Codex',
-            routed_to: 'AGENTS.md',
-            actor: 'orchestrator'
-        }, null, 2), 'utf8');
-
-        const evidence = getTaskModeEvidence(tmpDir, 'T-099');
-        assert.equal(evidence.evidence_status, 'PASS');
-        assert.equal(evidence.canonical_source_of_truth, 'Codex');
-        assert.equal(evidence.execution_provider_source, 'provider_entrypoint');
-        assert.equal(evidence.runtime_identity_status, 'resolved');
+        assert.equal(evidence.evidence_status, 'EVIDENCE_CANONICAL_SOURCE_OF_TRUTH_INVALID');
+        assert.equal(evidence.runtime_identity_status, null);
     } finally {
         cleanupDir(tmpDir);
     }
@@ -771,41 +748,6 @@ test('getTaskModeEvidence skips malformed tail lines and keeps the latest valid 
     }
 });
 
-test('getTaskModeEvidence backfills legacy provider-bridge task-mode artifacts without breaking canonical ownership', () => {
-    const tmpDir = makeTempDir();
-    try {
-        const runtimeRoot = path.join(tmpDir, 'garda-agent-orchestrator', 'runtime');
-        const reviewsRoot = path.join(runtimeRoot, 'reviews');
-        fs.mkdirSync(reviewsRoot, { recursive: true });
-        fs.writeFileSync(path.join(runtimeRoot, 'init-answers.json'), JSON.stringify({
-            SourceOfTruth: 'Codex'
-        }, null, 2), 'utf8');
-        const artifactPath = path.join(reviewsRoot, 'T-099-task-mode.json');
-        fs.writeFileSync(artifactPath, JSON.stringify({
-            timestamp_utc: '2026-04-16T09:00:00.000Z',
-            event_source: 'enter-task-mode',
-            task_id: 'T-099',
-            status: 'PASSED',
-            outcome: 'PASS',
-            entry_mode: 'EXPLICIT_TASK_EXECUTION',
-            requested_depth: 2,
-            effective_depth: 2,
-            task_summary: 'Resume a legacy bridge-started task-mode artifact after upgrade',
-            provider: 'Codex',
-            routed_to: '.antigravity/agents/orchestrator.md'
-        }, null, 2), 'utf8');
-
-        const evidence = getTaskModeEvidence(tmpDir, 'T-099');
-        assert.equal(evidence.evidence_status, 'PASS');
-        assert.equal(evidence.provider, 'Antigravity');
-        assert.equal(evidence.canonical_source_of_truth, 'Codex');
-        assert.equal(evidence.execution_provider_source, 'provider_bridge');
-        assert.equal(evidence.runtime_identity_status, 'resolved');
-    } finally {
-        cleanupDir(tmpDir);
-    }
-});
-
 test('getTaskModeEvidence treats routed_to as telemetry when execution_provider_source differs but provider stays the same', () => {
     const tmpDir = makeTempDir();
     try {
@@ -901,6 +843,61 @@ test('runEnterTaskModeCommand without --plan-path produces plan: null', () => {
         assert.equal(artifact.start_banner, null);
     } finally {
         cleanupDir(tmpDir);
+    }
+});
+
+test('runEnterTaskModeCommand refuses draft rows and still enters TODO and DONE rows', () => {
+    for (const status of ['TODO', 'DONE', 'DRAFT', '⬜ DRAFT', '⬜️ DRAFT']) {
+        const repoRoot = makeTempDir();
+        try {
+            const taskId = 'T-099';
+            fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+                '|---|---|---|---|---|---|---|---|---|',
+                `| ${taskId} | ${status} | P1 | tests | Check task entry | unassigned | 2026-11-30 | | - |`,
+                ''
+            ].join('\n'));
+            const result = runEnterTaskModeWithDefaultRouting({
+                repoRoot, taskId, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2, effectiveDepth: 2,
+                taskSummary: 'Check task entry', emitMetrics: false
+            });
+            if (status.endsWith('DRAFT')) {
+                assert.equal(result.exitCode, EXIT_GATE_FAILURE, status);
+                assert.ok(result.outputLines.includes(`Task ${taskId} is a draft; the operator must change its status to TODO before it can start.`));
+                assert.equal(fs.existsSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events', `${taskId}.jsonl`)), false);
+            } else {
+                assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+            }
+        } finally {
+            cleanupDir(repoRoot);
+        }
+    }
+});
+
+test('the enter-task-mode gate refuses a DONE row with the reopen preview command before any entry work', async () => {
+    for (const status of ['DONE', '🟩 DONE']) {
+        const repoRoot = makeTempDir();
+        try {
+            const taskId = 'T-099';
+            fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+                '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+                '|---|---|---|---|---|---|---|---|---|',
+                `| ${taskId} | ${status} | P1 | tests | Check task entry | unassigned | 2026-11-30 | | - |`,
+                ''
+            ].join('\n'));
+            const result = await runEnterTaskModeGate({
+                repoRoot, taskId, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2, effectiveDepth: 2,
+                taskSummary: 'Check task entry', emitMetrics: false
+            });
+            assert.equal(result.exitCode, EXIT_GATE_FAILURE, status);
+            assert.equal(result.outputLines[0], 'TASK_MODE_ENTRY_REFUSED');
+            assert.match(result.outputLines.join('\n'),
+                /Task T-099 is DONE and cannot be entered again\..* gate task-reset --task-id "?T-099"? --reopen --dry-run --repo-root "\."/u);
+            assert.equal(fs.existsSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events', `${taskId}.jsonl`)), false);
+            assert.equal(fs.existsSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews', `${taskId}-task-mode.json`)), false);
+        } finally {
+            cleanupDir(repoRoot);
+        }
     }
 });
 
@@ -1120,7 +1117,6 @@ test('runEnterTaskModeCommand rejects plan with sha256 mismatch', () => {
             risk_level: 'low',
             steps: [{ id: 'step-1', title: 'Create module' }]
         });
-        // Write plan with wrong embedded sha256
         const raw = JSON.parse(serializeTaskPlan(plan));
         raw.plan_sha256 = 'c'.repeat(64);
         const planPath = path.join(bundleDir, 'T-099-task-plan.json');
@@ -1552,7 +1548,7 @@ test('runEnterTaskModeCommand records task-selected and runtime profiles separat
         assert.equal(rerunEvidence.profile_policy_snapshot_status, 'PASS');
         assert.equal(rerunEvidence.profile_policy_snapshot_hash, firstSnapshotHash);
 
-        // Only an operator-approved re-entry adopts the changed review policy, and it keeps the task's own profile.
+        // Only an operator-approved re-entry adopts the changed review policy.
         // The navigator shows the lane changes with the digest that binds the operator's approval to them.
         const shown = readReviewPolicyAdoption(bundleDir, artifact.profile_policy_snapshot);
         assert.match(shown.digest ?? '', /^[a-f0-9]{64}$/u);
@@ -1568,16 +1564,13 @@ test('runEnterTaskModeCommand records task-selected and runtime profiles separat
             /differs from the one approved[\s\S]*ask again/u, 'an approval of another proposal adopts nothing');
         assert.equal(JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot.snapshot_hash, firstSnapshotHash,
             'a refused adoption keeps the frozen policy');
-        const taskQueuePath = path.join(tmpDir, 'TASK.md');
-        fs.writeFileSync(taskQueuePath, fs.readFileSync(taskQueuePath, 'utf8').replace('| fast | fixture |', '| balanced | fixture |'), 'utf8');
-        // A finding-policy edit riding along with the lane change cannot be adopted unseen.
-        const withFindingEdit = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
-        withFindingEdit.built_in_profiles.fast.review_finding_policy.findings.critical = 'ignore';
-        fs.writeFileSync(profilesPath, JSON.stringify(withFindingEdit), 'utf8');
+        // A workflow-config edit riding along with the lane change still cannot be adopted.
+        const workflowPath = path.join(configDir, 'workflow-config.json');
+        fs.writeFileSync(workflowPath, '{}', 'utf8');
         assert.throws(() => reenter({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }),
-            /adopts review-lane changes only, but the change for T-100 also alters [^.]*review_finding_policy/u);
+            /cannot adopt the change for T-100 because it alters config_hashes\.workflow_config/u);
         assert.equal(JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot.snapshot_hash, firstSnapshotHash);
-        fs.writeFileSync(profilesPath, JSON.stringify(mutatedProfiles), 'utf8');
+        fs.unlinkSync(workflowPath);
         assert.equal(reenter({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }).exitCode, 0);
         const adopted = JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot;
         assert.notEqual(adopted.snapshot_hash, firstSnapshotHash);
@@ -1588,6 +1581,16 @@ test('runEnterTaskModeCommand records task-selected and runtime profiles separat
         assert.equal(getTaskModeEvidence(tmpDir, 'T-100').profile_policy_snapshot_hash, adopted.snapshot_hash);
         assert.throws(() => reenter({ operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() }),
             /applies only when the review policy frozen for T-100 has changed inputs/u);
+
+        mutatedProfiles.built_in_profiles.fast.review_finding_policy.findings.medium = 'create_follow_up';
+        fs.writeFileSync(profilesPath, JSON.stringify(mutatedProfiles), 'utf8');
+        const findingProposal = readReviewPolicyAdoption(bundleDir, adopted);
+        assert.deepEqual(findingProposal.laneChanges, []);
+        assert.deepEqual(findingProposal.unadoptableChanges, []);
+        assert.ok(findingProposal.digest);
+        assert.equal(reenter({ ...confirmedNow(), adoptChangedReviewPolicy: findingProposal.digest }).exitCode, 0);
+        assert.equal(JSON.parse(fs.readFileSync(artifactPath, 'utf8')).profile_policy_snapshot
+            .review_finding_policy.findings.medium, 'create_follow_up');
     } finally {
         cleanupDir(tmpDir);
     }

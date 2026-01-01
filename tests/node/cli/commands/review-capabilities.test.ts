@@ -1,9 +1,11 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { findRepoRoot } from '../../materialization/install-workspace-builder';
 import { handleReviewCapabilities } from '../../../../src/cli/commands/review-capabilities-command';
 
 const PACKAGE_JSON = { name: 'garda-agent-orchestrator', version: '1.0.0' };
@@ -234,6 +236,64 @@ test('review-capabilities enable updates repo-local config deterministically', (
     }
 });
 
+test('review-capabilities offers the devops-k8s fallback on a legacy installation without infra-review', (t) => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'gao infra '));
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    const target = path.join(workspace, process.platform === 'win32' ? 'target dir' : 'target\\dir with spaces');
+    const repo = findRepoRoot();
+    const bundle = path.join(target, 'garda-agent-orchestrator');
+    const config = path.join(bundle, 'live', 'config', 'review-capabilities.json');
+    fs.cpSync(path.join(repo, 'template', 'skills'), path.join(bundle, 'live', 'skills'), {
+        recursive: true,
+        filter: source => path.basename(source) !== 'infra-review'
+    });
+    fs.cpSync(path.join(repo, 'template', 'skill-packs'), path.join(bundle, 'template', 'skill-packs'), { recursive: true });
+    const launcher = path.join(repo, 'bin', 'garda.js');
+    const options = { cwd: workspace, encoding: 'utf8', windowsHide: true, timeout: 30000 } as const;
+    const refusal = spawnSync(process.execPath, [
+        launcher, 'review-capabilities', 'enable', 'infra', '--target-root', target
+    ], options);
+    assert.notEqual(refusal.status, 0);
+    assert.match(refusal.stderr, /Cannot enable review capability 'infra' because no matching live skill is installed/);
+    const commands = refusal.stderr.split(/\r?\n/).filter(line => line.includes('skills add'));
+    assert.equal(commands.length, 1);
+    assert.match(commands[0], /^node .+ skills add devops-k8s --target-root .+$/);
+    assert.doesNotMatch(refusal.stderr, /skills add infra-review/);
+    assert.equal(fs.existsSync(config), false);
+    assert.equal(fs.existsSync(path.join(bundle, 'live', 'config', 'skills-headlines.json')), false);
+
+    const installation = process.platform === 'win32'
+        ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', commands[0] + '\nexit $LASTEXITCODE'], options)
+        : spawnSync('/bin/sh', ['-c', commands[0]], options);
+    assert.equal(installation.status, 0, installation.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).infra, true);
+});
+
+test('review-capabilities enable names each matching pack once and preserves a custom bundle root', (t) => {
+    const bundleRoot = createBundleRoot({
+        builtinPacks: [
+            { id: 'web', skillIds: ['api-review', 'api-contract-review'] },
+            { id: 'contracts', skillIds: ['api-contract-review'] },
+            { id: 'other', skillIds: ['performance-review'] },
+            { id: 'blocked', skillIds: ['api-review', 'occupied'] },
+            { id: 'stub', skillIds: ['api-review'] }
+        ]
+    });
+    t.after(() => fs.rmSync(bundleRoot, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(bundleRoot, 'template', 'skill-packs', 'stub', 'skills', 'api-review', 'SKILL.md'),
+        'TODO: fill this optional skill.');
+    fs.writeFileSync(path.join(bundleRoot, 'live', 'skills', 'occupied'), 'Existing file');
+    const destination = `"${bundleRoot.split(path.sep).join('/')}"`;
+    assert.throws(() => handleReviewCapabilities(['enable', 'api', '--bundle-root', bundleRoot], PACKAGE_JSON),
+        (error: Error) => {
+            assert.deepEqual(error.message.split('\n').filter(line => line.includes('skills add')), [
+                `garda skills add contracts --bundle-root ${destination}`,
+                `garda skills add web --bundle-root ${destination}`
+            ]);
+            return true;
+        });
+});
+
 test('review-capabilities enable rejects missing matching live skill', () => {
     const bundleRoot = createBundleRoot({
         liveSkills: ['architecture-review']
@@ -242,7 +302,11 @@ test('review-capabilities enable rejects missing matching live skill', () => {
     try {
         assert.throws(
             () => handleReviewCapabilities(['enable', '--bundle-root', bundleRoot, 'performance'], PACKAGE_JSON),
-            /Cannot enable review capability 'performance' because no matching live skill is installed/
+            (error: Error) => {
+                assert.match(error.message, /Cannot enable review capability 'performance' because no matching live skill is installed/);
+                assert.doesNotMatch(error.message, /skills add/);
+                return true;
+            }
         );
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
@@ -293,6 +357,8 @@ test('review-capabilities show keeps only unsupported custom live skills in manu
         const { result, output } = captureConsole(() => handleReviewCapabilities(['show', '--bundle-root', bundleRoot], PACKAGE_JSON));
         assert.ok(result && result.action === 'show');
         assert.deepEqual(result.manual_only_live_skills, ['architecture-review']);
+        assert.ok(!result.available_live_skills.includes('orchestration'), 'retired baseline skills are not available live skills');
+        assert.ok(!result.available_live_skills.includes('orchestration-depth1'), 'retired baseline skills are not available live skills');
         assert.ok(output.includes('ManualOnlyLiveSkills: architecture-review'));
         assert.equal(output.includes('ManualOnlyLiveSkills: orchestration'), false);
         assert.equal(output.includes('ManualOnlyLiveSkills: loose-dir'), false);

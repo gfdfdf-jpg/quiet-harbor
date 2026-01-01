@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -53,11 +54,30 @@ test('partial or changed checkpoint families must rerun their fresh restored con
         store.save(finished('variant-b'));
         assert.equal(store.readFamily(ids), undefined, 'all records without a completion marker are still partial');
         store.finishFamily(ids);
+        const marker = JSON.parse(fs.readFileSync(path.join(root, 'families', walkHash(ids) + '.json'), 'utf8'));
+        assert.deepEqual(marker, { runHash: 'same-run', digest: walkHash(ids.map(finished)) });
+        assert.throws(() => store.finishFamily(['control', 'control']), /duplicate checkpoint family/u);
         assert.deepEqual(store.readFamily(ids), ids.map(finished));
         store.save({ ...finished('variant-a'), findings: [{ layer: 'walk', kind: 'contract', id: 'changed', summary: 'changed', detail: {} }] });
         assert.equal(store.readFamily(ids), undefined);
+        assert.throws(() => store.verifyFamily(ids), /checksum mismatch/u);
         store.invalidate(ids);
         assert.equal(store.read('control'), undefined);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('bounded checkpoint sealing and verification keep less than a family in memory', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-family-heap-'));
+    try {
+        // Generate full-sized records lazily, without keeping 80 MiB of test fixtures on disk.
+        execFileSync(process.execPath, ['--max-old-space-size=48', '-e', `
+            const { WalkRunStore } = require(process.argv[1]);
+            const store = new WalkRunStore(process.argv[2], 'same-run');
+            const ids = Array.from({ length: 80 }, (_, i) => 'scenario-' + i);
+            store.read = id => ({ result: { scenarioId: id, detail: JSON.parse('"' + 'a'.repeat(1024 * 1024) + '"') }, findings: [] });
+            store.finishFamily(ids);
+            store.verifyFamily(ids);
+        `, require.resolve('../synthetic/engine/walk-run-store'), root], { timeout: 60_000, windowsHide: true });
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

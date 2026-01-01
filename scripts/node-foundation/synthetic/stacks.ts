@@ -146,6 +146,23 @@ export const STACK_ADAPTERS: readonly StackAdapter[] = Object.freeze([
         unexpressible: []
     },
     {
+        id: 'scala',
+        paths: {
+            PROD: ['src/main/scala/orders/Invoice.scala'],
+            UNIT_TEST: ['src/test/scala/orders/InvoiceTest.scala', 'src/test/scala/orders/InvoiceSpec.scala'],
+            TEST_HELPER: ['src/test/scala/orders/support/InvoiceFixtures.scala'],
+            TEST_FIXTURE: ['src/test/resources/fixtures/invoice.json'],
+            CONFIG: ['src/main/resources/application.conf'],
+            DEP_MANIFEST: ['pom.xml', 'build.sbt', 'project/plugins.sbt'],
+            API: ['src/main/scala/orders/web/InvoiceController.scala'],
+            DB_MIGRATION: ['src/main/resources/db/migration/V1__init.sql'],
+            AUTH: ['src/main/scala/orders/auth/SessionService.scala'],
+            GENERATED: ['target/scala-3.3.4/src_managed/main/orders/Invoice.scala'],
+            ...SHARED
+        },
+        unexpressible: []
+    },
+    {
         id: 'swift',
         paths: {
             PROD: ['Sources/Orders/Invoice.swift'],
@@ -158,6 +175,23 @@ export const STACK_ADAPTERS: readonly StackAdapter[] = Object.freeze([
             DB_MIGRATION: ['Sources/Orders/Migrations/CreateInvoice.swift'],
             AUTH: ['Sources/Orders/Auth/Session.swift'],
             GENERATED: ['Pods/Orders/Invoice.swift'],
+            ...SHARED
+        },
+        unexpressible: []
+    },
+    {
+        id: 'dart',
+        paths: {
+            PROD: ['lib/orders/invoice.dart', 'lib/src/invoice.dart'],
+            UNIT_TEST: ['test/orders/invoice_test.dart', 'integration_test/invoice_test.dart'],
+            TEST_HELPER: ['test/helpers/invoice_builder.dart'],
+            TEST_FIXTURE: ['test/fixtures/invoice.json'],
+            CONFIG: ['config/orders.json'],
+            DEP_MANIFEST: ['pubspec.yaml', 'pubspec.lock'],
+            API: ['lib/routes/invoices.dart'],
+            DB_MIGRATION: ['migrations/0001_init.sql'],
+            AUTH: ['lib/auth/session.dart'],
+            GENERATED: ['lib/generated/orders.dart', 'lib/orders/invoice.g.dart', 'lib/orders/invoice.freezed.dart'],
             ...SHARED
         },
         unexpressible: []

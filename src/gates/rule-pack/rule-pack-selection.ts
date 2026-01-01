@@ -1,3 +1,4 @@
+import { readInvocationFileBytes } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
@@ -56,9 +57,9 @@ export function selectTaskEntryRulePackFileNames(
 
 export function getRulePackRequiredEntryFiles(
     repoRoot: string,
-    effectiveDepth?: number | null
+    effectiveDepth?: number | null,
+    rulesRoot = getRulePackRulesRoot(repoRoot)
 ): string[] {
-    const rulesRoot = getRulePackRulesRoot(repoRoot);
     return selectTaskEntryRulePackFileNames({ effectiveDepth }).map(function (fileName) {
         return normalizePath(path.join(rulesRoot, fileName));
     }).sort();
@@ -143,7 +144,8 @@ export function isCompatiblePostPreflightRuleFileSet(
 export function getRulePackRequiredFilesFromPreflight(
     repoRoot: string,
     requiredReviews: Record<string, boolean>,
-    effectiveDepth: number
+    effectiveDepth: number,
+    rulesRoot = getRulePackRulesRoot(repoRoot)
 ): string[] {
     const fileNames = new Set<string>(selectTaskEntryRulePackFileNames({ effectiveDepth }));
     for (const [reviewType, required] of Object.entries(requiredReviews)) {
@@ -155,19 +157,17 @@ export function getRulePackRequiredFilesFromPreflight(
         }
     }
 
-    const rulesRoot = getRulePackRulesRoot(repoRoot);
     return [...fileNames].map(function (fileName) {
         return normalizePath(path.join(rulesRoot, fileName));
     }).sort();
 }
 
-export function normalizeLoadedRuleFilePath(repoRoot: string, ruleFile: string): string {
+export function normalizeLoadedRuleFilePath(repoRoot: string, ruleFile: string, rulesRoot = getRulePackRulesRoot(repoRoot)): string {
     const rawValue = String(ruleFile || '').trim();
     if (!rawValue) {
         throw new Error('LoadedRuleFiles contains an empty value.');
     }
 
-    const rulesRoot = getRulePackRulesRoot(repoRoot);
     const resolvedPath = (path.isAbsolute(rawValue) || rawValue.includes('/') || rawValue.includes('\\'))
         ? resolvePathInsideRepo(rawValue, repoRoot)
         : path.join(rulesRoot, rawValue);
@@ -178,13 +178,10 @@ export function normalizeLoadedRuleFilePath(repoRoot: string, ruleFile: string):
         throw new Error(`Loaded rule file not found: ${resolvedPath}`);
     }
 
-    const normalizedRulesRoot = normalizePath(rulesRoot).toLowerCase();
+    const normalizedRulesRoot = normalizePath(rulesRoot);
     const normalizedResolvedPath = normalizePath(resolvedPath);
-    const normalizedResolvedLower = normalizedResolvedPath.toLowerCase();
-    if (
-        normalizedResolvedLower !== normalizedRulesRoot
-        && !normalizedResolvedLower.startsWith(`${normalizedRulesRoot}/`)
-    ) {
+    const prefix = normalizedResolvedPath.slice(0, normalizedRulesRoot.length);
+    if (normalizedResolvedPath[normalizedRulesRoot.length] !== '/' || !matchesRulePath(prefix, normalizedRulesRoot)) {
         throw new Error(
             `Loaded rule file must resolve inside '${normalizePath(rulesRoot)}'. Got '${normalizedResolvedPath}'.`
         );
@@ -193,52 +190,101 @@ export function normalizeLoadedRuleFilePath(repoRoot: string, ruleFile: string):
     return normalizedResolvedPath;
 }
 
-export function normalizeLoadedRuleFiles(repoRoot: string, loadedRuleFiles: string[]): string[] {
-    const normalized = loadedRuleFiles.map(function (ruleFile) {
-        return normalizeLoadedRuleFilePath(repoRoot, ruleFile);
-    });
-    const seen = new Set<string>();
-    const unique: string[] = [];
-    for (const ruleFile of normalized) {
-        const key = ruleFile.toLowerCase();
-        if (!seen.has(key)) {
-            seen.add(key);
-            unique.push(ruleFile);
-        }
+function matchesRulePath(first: string, other: string): boolean {
+    return first === other || (first.toLowerCase() === other.toLowerCase() && sameRuleFile(first, other));
+}
+
+/** Fold case only to find candidates. A different spelling needs proof of file identity. */
+export function ruleFileSet(files: readonly string[]) {
+    const buckets = new Map<string, string[]>();
+    for (const file of files) {
+        const key = file.toLowerCase();
+        const group = buckets.get(key);
+        if (!group) buckets.set(key, [file]);
+        else if (!group.some(item => matchesRulePath(item, file))) group.push(file);
     }
-    return unique.sort();
+    return {
+        has: (file: string) => buckets.get(file.toLowerCase())?.some(item => matchesRulePath(item, file)) ?? false,
+        values: () => [...buckets.values()].flat()
+    };
+}
+
+export function normalizeLoadedRuleFiles(repoRoot: string, loadedRuleFiles: string[], rulesRoot = getRulePackRulesRoot(repoRoot)): string[] {
+    return ruleFileSet(loadedRuleFiles.map(file => normalizeLoadedRuleFilePath(repoRoot, file, rulesRoot))).values().sort();
 }
 
 // Latin-1 preserves byte offsets, including UTF-8 BOM/title bytes and invalid UTF-8 in the body.
 const GENERATED_MEMORY_HEADER_PATTERN = /^(?:\xEF\xBB\xBF)?(?:<!--[^\r\n]*-->\r?\n\r?\n)?# 15 \xC2\xB7 Project Memory Summary\r?\n\r?\n(Generated at: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?=\r?\n|$)/u;
 
-/** Normalize only the generated canonical header timestamp; every other byte remains evidence.
- * The replacement is itself a valid header timestamp so malformed raw headers cannot collide.
- */
-export function ruleFileContentSha256(repoRoot: string, ruleFile: string): string | null {
+/** Content and raw hashes of one rule file. */
+export interface RuleFileHashes {
+    /** The timestamp-normalized content hash the rule pack stamps. */
+    content: string | null;
+    /** The raw byte hash that evidence recorded before timestamp normalization carries. */
+    raw: string | null;
+}
+
+/** Both hashes from one read of the file, so a check and the hash it stamps always describe the same bytes. */
+export function readRuleFileHashes(repoRoot: string, ruleFile: string, rulesRoot = getRulePackRulesRoot(repoRoot)): RuleFileHashes {
     const normalizedPath = normalizePath(path.resolve(ruleFile));
-    const comparablePath = process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
-    const canonicalPath = normalizePath(path.resolve(getRulePackRulesRoot(repoRoot), '15-project-memory.md'));
-    const comparableCanonicalPath = process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
-    if (comparablePath !== comparableCanonicalPath) return fileSha256(ruleFile);
+    const canonicalPath = normalizePath(path.resolve(rulesRoot, '15-project-memory.md'));
+    const isMemory = matchesRulePath(normalizedPath, canonicalPath);
+    if (!isMemory) {
+        // Only the generated memory file is normalized: one hash of one read is both its content and raw hash.
+        const hash = fileSha256(ruleFile);
+        return { content: hash, raw: hash };
+    }
+    let bytes: Buffer;
     try {
-        const bytes = fs.readFileSync(ruleFile);
-        const header = GENERATED_MEMORY_HEADER_PATTERN.exec(bytes.toString('latin1'));
-        const spanStart = header ? header[0].length - header[1].length : 0;
-        const content = header ? Buffer.concat([
-            bytes.subarray(0, spanStart), Buffer.from('Generated at: 1970-01-01T00:00:00.000Z', 'ascii'),
-            bytes.subarray(spanStart + header[1].length)
-        ]) : bytes;
-        return createHash('sha256').update(content).digest('hex');
+        bytes = readInvocationFileBytes(ruleFile);
     } catch {
-        return null;
+        return { content: null, raw: null };
+    }
+    const raw = createHash('sha256').update(bytes).digest('hex');
+    const header = GENERATED_MEMORY_HEADER_PATTERN.exec(bytes.toString('latin1'));
+    if (!header) return { content: raw, raw };
+    const spanStart = header[0].length - header[1].length;
+    const content = Buffer.concat([
+        bytes.subarray(0, spanStart), Buffer.from('Generated at: 1970-01-01T00:00:00.000Z', 'ascii'),
+        bytes.subarray(spanStart + header[1].length)
+    ]);
+    return { content: createHash('sha256').update(content).digest('hex'), raw };
+}
+
+/** One read per rule file: the hashes that both decide staleness and bound what a rebinding may stamp. */
+export function readRuleFileHashSet(repoRoot: string, ruleFiles: readonly string[]): Record<string, RuleFileHashes> {
+    const rulesRoot = getRulePackRulesRoot(repoRoot);
+    return Object.fromEntries(ruleFiles.map(ruleFile => [ruleFile, readRuleFileHashes(repoRoot, ruleFile, rulesRoot)]));
+}
+
+function sameRuleFile(first: string, other: string): boolean {
+    try {
+        const a = fs.statSync(first, { bigint: true });
+        const b = fs.statSync(other, { bigint: true });
+        return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+    } catch {
+        return false;
     }
 }
 
-export function buildRuleFileHashes(repoRoot: string, ruleFiles: string[]): Record<string, string | null> {
-    return Object.fromEntries(ruleFiles.map(function (ruleFile) {
-        return [ruleFile, ruleFileContentSha256(repoRoot, ruleFile)];
-    }));
+export function buildRuleFileHashes(repoRoot: string, ruleFiles: string[],
+    rulesRoot = getRulePackRulesRoot(repoRoot)): Record<string, string | null> {
+    const spellings = new Map<string, string[]>();
+    const hashes: Record<string, string | null> = {};
+    for (const file of ruleFiles) {
+        const key = file.toLowerCase();
+        const variants = spellings.get(key) ?? [];
+        // Case-sensitive directories can hold different files with case-only differences.
+        const first = variants.find(candidate => sameRuleFile(candidate, file));
+        if (first) {
+            hashes[file] = hashes[first];
+        } else {
+            variants.push(file);
+            spellings.set(key, variants);
+            hashes[file] = readRuleFileHashes(repoRoot, file, rulesRoot).content;
+        }
+    }
+    return hashes;
 }
 
 export function sameStringSet(left: string[], right: string[]): boolean {
@@ -272,21 +318,26 @@ export function readRuleHash(record: unknown, ruleFile: string): string | null {
     if (typeof exact === 'string' && exact.trim()) {
         return exact.trim().toLowerCase();
     }
-    const normalizedRuleFile = normalizePath(ruleFile).toLowerCase();
+    const normalizedRuleFile = normalizePath(ruleFile);
     for (const [key, value] of Object.entries(record)) {
-        if (normalizePath(key).toLowerCase() === normalizedRuleFile && typeof value === 'string' && value.trim()) {
+        if (matchesRulePath(normalizePath(key), normalizedRuleFile) && typeof value === 'string' && value.trim()) {
             return value.trim().toLowerCase();
         }
     }
     return null;
 }
 
-export function findStaleLoadedRuleFile(repoRoot: string, loadedRuleHashes: unknown, loadedRuleFiles: readonly string[]): string | null {
+/**
+ * Each file is read once: its content hash and raw hash come from the same bytes. `currentHashes`, when given, are
+ * those reads already made by the caller, which then stamps exactly what was checked.
+ */
+export function findStaleLoadedRuleFile(repoRoot: string, loadedRuleHashes: unknown, loadedRuleFiles: readonly string[],
+    currentHashes?: Readonly<Record<string, RuleFileHashes>>): string | null {
     return loadedRuleFiles.find(function (ruleFile) {
         const previousHash = readRuleHash(loadedRuleHashes, ruleFile);
-        const currentHash = ruleFileContentSha256(repoRoot, ruleFile);
-        // Evidence recorded before timestamp normalization still matches the raw file hash.
-        return !previousHash || !currentHash || (previousHash !== currentHash.toLowerCase()
-            && previousHash !== String(fileSha256(ruleFile) || '').toLowerCase());
+        const current = currentHashes?.[ruleFile] ?? (currentHashes ? { content: null, raw: null } : readRuleFileHashes(repoRoot, ruleFile));
+        // Evidence recorded before timestamp normalization still matches the raw hash of the same bytes.
+        return !previousHash || !current.content || (previousHash !== current.content.toLowerCase()
+            && previousHash !== String(current.raw || '').toLowerCase());
     }) || null;
 }

@@ -38,14 +38,6 @@ function modernArtifact(overrides: Record<string, unknown> = {}): Record<string,
     };
 }
 
-function legacyArtifact(): Record<string, unknown> {
-    const value = modernArtifact();
-    delete value.canonical_source_of_truth;
-    delete value.execution_provider_source;
-    delete value.runtime_identity_status;
-    return value;
-}
-
 function writeJson(file: string, value: unknown): void {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(value) + '\n');
@@ -60,6 +52,27 @@ function measure(action: () => void): NextStepMeasurement {
 function junction(link: string, target: string): void {
     fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
 }
+
+test('task-mode evidence uses named ACL probes above eight review entries', { skip: process.platform !== 'win32' }, t => {
+    const { repo, artifact } = fixture(t);
+    const reviews = path.dirname(artifact);
+    for (let index = 1; index < 8; index++) writeJson(path.join(reviews, `review-${index}.json`), {});
+
+    for (const size of [8, 9]) {
+        assert.equal(fs.readdirSync(reviews).length, size);
+        const { work } = measure(() => {
+            assert.equal(getTaskModeEvidence(repo, TASK_ID).evidence_status, 'PASS');
+        });
+        assert.equal(work[`acl_batch_probe:initial:${reviews}`] ?? 0, size === 8 ? 1 : 0);
+        for (const target of [reviews, artifact]) {
+            for (const phase of ['initial', 'final']) {
+                const attempts = work[`acl_probe:${phase}:${target}`];
+                assert.ok(attempts >= 1 && attempts <= 2, `${size} entries: ${phase} ACL probe for ${target}`);
+            }
+        }
+        if (size === 8) writeJson(path.join(reviews, 'review-8.json'), {});
+    }
+});
 
 test('task-mode returns fresh mutable copies of private evidence and derives once at one and five consumers', t => {
     const state = fixture(t);
@@ -103,19 +116,18 @@ test('requested resolved artifact paths and task IDs are distinct invocation key
     });
 });
 
-test('the same artifact under different repository roots retains distinct legacy identity', t => {
+test('the same artifact under different repository roots retains distinct timelines', t => {
     const state = fixture(t), nested = path.join(state.repo, 'nested');
     const sharedArtifact = path.join(nested, 'shared-task-mode.json');
-    writeJson(sharedArtifact, legacyArtifact());
-    writeJson(path.join(state.runtime, 'init-answers.json'), { SourceOfTruth: 'Codex' });
+    writeJson(sharedArtifact, modernArtifact());
     const nestedRuntime = path.join(nested, 'garda-agent-orchestrator/runtime');
     fs.mkdirSync(path.join(nestedRuntime, 'task-events'), { recursive: true });
-    writeJson(path.join(nestedRuntime, 'init-answers.json'), { SourceOfTruth: 'Claude' });
+    appendTaskEvent(path.dirname(nestedRuntime), TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Nested entry.', { start_banner: 'Garda rewrites my code' });
     withInvocationReadObservation(() => {
         const outerEvidence = getTaskModeEvidence(state.repo, TASK_ID, sharedArtifact);
         const innerEvidence = getTaskModeEvidence(nested, TASK_ID, sharedArtifact);
-        assert.equal(outerEvidence.canonical_source_of_truth, 'Codex');
-        assert.equal(innerEvidence.canonical_source_of_truth, 'Claude');
+        assert.equal(outerEvidence.timeline_start_banner, null);
+        assert.equal(innerEvidence.timeline_start_banner, 'Garda rewrites my code');
         assert.equal(outerEvidence.evidence_status, 'PASS');
         assert.equal(innerEvidence.evidence_status, 'PASS');
     });
@@ -174,53 +186,6 @@ test('modern task evidence never captures unused legacy fallback files or absenc
         assert.deepEqual(getTaskModeEvidence(state.repo, TASK_ID), evidence);
         assert.equal(evidence.identity_backfilled_from_legacy, false);
     });
-});
-
-test('legacy init-answers absence is retained when version fallback is actually used', t => {
-    const state = fixture(t);
-    writeJson(state.artifact, legacyArtifact());
-    writeJson(path.join(state.live, 'version.json'), { SourceOfTruth: 'Codex' });
-    assert.throws(() => withInvocationReadObservation(() => {
-        const evidence = getTaskModeEvidence(state.repo, TASK_ID);
-        assert.equal(evidence.evidence_status, 'PASS');
-        assert.equal(evidence.identity_backfilled_from_legacy, true);
-        writeJson(path.join(state.runtime, 'init-answers.json'), { SourceOfTruth: 'Claude' });
-        assert.deepEqual(getTaskModeEvidence(state.repo, TASK_ID), evidence);
-    }), /invocation|changed/iu);
-});
-
-test('valid init-answers avoids version fallback while malformed JSON keeps the native fallback', t => {
-    const state = fixture(t), init = path.join(state.runtime, 'init-answers.json');
-    const version = path.join(state.live, 'version.json');
-    writeJson(state.artifact, legacyArtifact());
-    writeJson(init, { SourceOfTruth: 'Codex' });
-    writeJson(version, { SourceOfTruth: 'Claude' });
-    withInvocationReadObservation(() => {
-        assert.equal(getTaskModeEvidence(state.repo, TASK_ID).canonical_source_of_truth, 'Codex');
-        writeJson(version, { SourceOfTruth: 'Gemini' });
-    });
-    fs.writeFileSync(init, '{');
-    const expected = getTaskModeEvidence(state.repo, TASK_ID);
-    assert.equal(expected.canonical_source_of_truth, 'Gemini');
-    assert.deepEqual(withInvocationReadObservation(() => getTaskModeEvidence(state.repo, TASK_ID)), expected);
-});
-
-test('legacy version junction reads stay permissive and retained target swaps reject', t => {
-    const state = fixture(t), first = path.join(state.root, 'first-version'), second = path.join(state.root, 'second-version');
-    writeJson(state.artifact, legacyArtifact());
-    writeJson(path.join(first, 'version.json'), { SourceOfTruth: 'Codex' });
-    writeJson(path.join(second, 'version.json'), { SourceOfTruth: 'Codex' });
-    fs.rmdirSync(state.live);
-    junction(state.live, first);
-    const expected = getTaskModeEvidence(state.repo, TASK_ID);
-    assert.equal(expected.evidence_status, 'PASS');
-    assert.deepEqual(withInvocationReadObservation(() => getTaskModeEvidence(state.repo, TASK_ID)), expected);
-    assert.throws(() => withInvocationReadObservation(() => {
-        const before = getTaskModeEvidence(state.repo, TASK_ID);
-        fs.unlinkSync(state.live);
-        junction(state.live, second);
-        assert.deepEqual(getTaskModeEvidence(state.repo, TASK_ID), before);
-    }), /invocation|changed/iu);
 });
 
 test('dirty baseline separates rootless, root-aware, and distinct-root projections', t => {

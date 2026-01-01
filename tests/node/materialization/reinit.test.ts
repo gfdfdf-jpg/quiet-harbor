@@ -28,7 +28,6 @@ function setupTestWorkspace(bundleRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live/config'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
-    // Copy template rule files to live for init source selection
     const templateRules = path.join(bundle, 'template/docs/agent-rules');
     const liveRules = path.join(bundle, 'live/docs/agent-rules');
     if (fs.existsSync(templateRules)) {
@@ -37,7 +36,6 @@ function setupTestWorkspace(bundleRoot: string) {
         }
     }
 
-    // Copy template config to live
     const templateConfig = path.join(bundle, 'template/config');
     const liveConfig = path.join(bundle, 'live/config');
     if (fs.existsSync(templateConfig)) {
@@ -216,7 +214,7 @@ describe('runReinit', () => {
 
             assert.equal(result.assistantLanguage, 'English');
             assert.equal(result.sourceOfTruth, 'Claude');
-            assert.equal(result.canonicalEntrypoint, 'CLAUDE.md');
+            assert.equal(result.canonicalEntrypoint, 'AGENTS.md');
             assert.ok(result.changes.length > 0);
             assert.ok(fs.existsSync(path.join(bundleRoot, 'runtime', 'protected-control-plane-manifest.json')));
         } finally {
@@ -238,6 +236,12 @@ describe('runReinit', () => {
                 ProviderMinimalism: 'false',
                 CollectedVia: 'CLI_NONINTERACTIVE'
             }));
+            const usagePath = path.join(bundleRoot, 'live', 'USAGE.md');
+            const usage = [
+                '# Usage Instructions', '', 'Path: `garda-agent-orchestrator/live/USAGE.md`', '',
+                'Language: English', 'Default response brevity: concise', '', '## Project notes', 'Language: Python', ''
+            ].join('\n');
+            fs.writeFileSync(usagePath, usage);
 
             const result = runReinit({
                 targetRoot: projectRoot,
@@ -248,10 +252,12 @@ describe('runReinit', () => {
                 skipManifestValidation: true
             });
 
+            assert.equal(fs.readFileSync(usagePath, 'utf8'), usage
+                .replace('Language: English', 'Language: German').replace('brevity: concise', 'brevity: detailed'));
+
             assert.equal(result.assistantLanguage, 'German');
             assert.equal(result.assistantBrevity, 'detailed');
 
-            // Verify answers were persisted
             const persistedAnswers = JSON.parse(fs.readFileSync(answersPath, 'utf8'));
             assert.equal(persistedAnswers.AssistantLanguage, 'German');
             assert.equal(persistedAnswers.AssistantBrevity, 'detailed');
@@ -330,7 +336,6 @@ describe('runReinit', () => {
                 CollectedVia: 'CLI_NONINTERACTIVE'
             }));
 
-            // First reinit to establish workspace
             runReinit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -458,7 +463,6 @@ describe('runReinit', () => {
                 CollectedVia: 'CLI_NONINTERACTIVE'
             }));
 
-            // Reinit changing language, should keep ActiveAgentFiles
             const result = runReinit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -471,10 +475,38 @@ describe('runReinit', () => {
             assert.equal(result.assistantLanguage, 'French');
             assert.equal(result.activeAgentFiles, 'CLAUDE.md, AGENTS.md');
 
-            // Verify answers were persisted correctly
             const persistedAnswers = JSON.parse(fs.readFileSync(answersPath, 'utf8'));
             assert.equal(persistedAnswers.AssistantLanguage, 'French');
             assert.equal(persistedAnswers.ActiveAgentFiles, 'CLAUDE.md, AGENTS.md');
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps unfinished agent-init checkpoints unfinished', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const answersPath = path.join(bundleRoot, 'runtime', 'init-answers.json');
+            const statePath = path.join(bundleRoot, 'runtime', 'agent-init-state.json');
+            fs.writeFileSync(answersPath, JSON.stringify({
+                AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false', TokenEconomyEnabled: 'true',
+                CollectedVia: 'CLI_NONINTERACTIVE'
+            }));
+            const marks = {
+                AssistantLanguageConfirmed: false,
+                ActiveAgentFilesConfirmed: true, ProjectRulesUpdated: false, SkillsPromptCompleted: false,
+                OrdinaryDocPathsConfirmed: false, VerificationPassed: true, ManifestValidationPassed: true
+            };
+            fs.writeFileSync(statePath, JSON.stringify({
+                Version: 1, UpdatedAt: '2026-03-31T00:00:00.000Z', OrchestratorVersion: null,
+                AssistantLanguage: 'English', SourceOfTruth: 'Claude',
+                ...marks, ActiveAgentFiles: ['CLAUDE.md']
+            }));
+            runReinit({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath,
+                overrides: { ActiveAgentFiles: 'CLAUDE.md' }, skipVerify: true, skipManifestValidation: true });
+            const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            assert.deepEqual(Object.fromEntries(Object.keys(marks).map(key => [key, persisted[key]])), marks);
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

@@ -9,6 +9,7 @@ export interface HandshakeDiagnosticsArtifact {
     outcome: 'PASS' | 'FAIL';
 
     provider: string | null;
+    can_launch_subagents?: boolean;
     execution_provider?: string | null;
     canonical_source_of_truth?: string | null;
     canonical_entrypoint: string | null;
@@ -50,6 +51,7 @@ export interface HandshakeDiagnostic {
 }
 
 export interface HandshakeEvidenceResult {
+    can_launch_subagents?: boolean;
     task_id: string | null;
     evidence_path: string | null;
     evidence_hash: string | null;
@@ -88,7 +90,6 @@ export interface BuildHandshakeDiagnosticsOptions {
 
 export interface GetHandshakeEvidenceOptions {
     artifactPath?: string;
-    taskModePath?: string;
     timelinePath?: string;
 }
 

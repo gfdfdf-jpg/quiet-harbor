@@ -8,7 +8,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
-import { acquireFilesystemLock, releaseFilesystemLock } from '../../../src/gate-runtime/task-events-locking';
+import { acquireFilesystemLock, releaseFilesystemLock, withFilesystemLock } from '../../../src/gate-runtime/task-events-locking';
 import { createUpdateAvailabilityService, prepareBackgroundUpdateAvailability, checkClaimedUpdateAvailability, readCachedUpdateAvailabilityView } from '../../../src/lifecycle/update-availability/update-availability-service';
 import { cachedUpdateAvailabilityNotice, prefetchUpdateAvailabilityNotice, scheduleUpdateAvailabilityCheck } from '../../../src/lifecycle/update-availability/update-availability-worker';
 
@@ -34,6 +34,13 @@ ${holdMetadata ? `const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
     });
     return { root, calls, releaseMetadata: () => fs.writeFileSync(release, 'continue') };
+}
+
+/** The launching command creates this directory before any detached work starts. */
+function createCacheDirectory(root: string): string {
+    const directory = path.join(root, 'garda-agent-orchestrator', 'runtime', 'update-availability');
+    fs.mkdirSync(directory, { recursive: true });
+    return directory;
 }
 
 function installControlledMetadataProbe(t: TestContext, root: string, calls: string, holdMetadata = false): void {
@@ -71,6 +78,7 @@ function installControlledMetadataProbe(t: TestContext, root: string, calls: str
 
 test('pending launch claims coalesce and reject mismatched worker attempts', async t => {
     const { root, calls } = fixture(t);
+    createCacheDirectory(root);
     const prepared = await Promise.all(Array.from({ length: 8 }, () => prepareBackgroundUpdateAvailability(root)));
     const claims = prepared.flatMap(item => item.claim ? [item.claim] : []);
     assert.equal(claims.length, 1);
@@ -328,6 +336,141 @@ test('prevents a lost scheduler launch during lock contention', async t => {
         'a temporary competing owner cannot discard the scheduler launch');
 });
 
+test('background update processes never use the project as their working directory', async t => {
+    const { root, calls } = fixture(t);
+    installControlledMetadataProbe(t, root, calls);
+    const workerPath = require.resolve('../../../src/lifecycle/update-availability/update-availability-worker');
+    const log = path.join(root, 'working-directories.jsonl');
+    const preload = path.join(root, 'record-working-directory.cjs');
+    fs.writeFileSync(preload, `if (require('node:path').resolve(process.argv[1] || '.') === ${JSON.stringify(workerPath)})
+        require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify([process.argv[2], process.cwd()]) + '\\n');`);
+    process.env.NODE_OPTIONS += ` --require ${JSON.stringify(preload.replaceAll('\\', '/'))}`;
+    // Garda commands run from the project root, so an inherited directory would be the project itself.
+    const run = (action: string) => promisify(execFile)(process.execPath, ['-e', action], { cwd: root });
+    const observed = (): [string, string][] => fs.existsSync(log)
+        ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as [string, string]) : [];
+    await run(`require(${JSON.stringify(workerPath)}).scheduleUpdateAvailabilityCheck(${JSON.stringify(root)});`);
+    const service = createUpdateAvailabilityService(root);
+    const deadline = Date.now() + 60_000;
+    while (service.snapshot().status !== 'available' && Date.now() < deadline) await delay(20);
+    assert.equal(service.snapshot().status, 'available', 'the detached check still completes');
+    // A cached read may give up on a slow computer before its process starts, so repeat it.
+    while (!observed().some(([mode]) => mode === '--snapshot') && Date.now() < deadline)
+        await run(`require(${JSON.stringify(workerPath)}).cachedUpdateAvailabilityNotice(${JSON.stringify(root)});`);
+    assert.deepEqual([...new Set(observed().map(([mode]) => mode))].sort(), ['--schedule', '--snapshot', root].sort());
+    const project = fs.realpathSync.native(root);
+    for (const [mode, cwd] of observed()) {
+        const relative = path.relative(project, fs.realpathSync.native(cwd));
+        assert.ok(relative.startsWith('..') || path.isAbsolute(relative), `${mode} runs inside the project: ${cwd}`);
+    }
+});
+
+test('a waiting scheduler never recreates a deleted project', async t => {
+    const { root } = fixture(t);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-availability-outside-'));
+    t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+    const directory = createCacheDirectory(root);
+    const attemptId = randomUUID();
+    const attemptedAt = Date.now() - 1000;
+    fs.writeFileSync(path.join(directory, 'scheduler.json'), JSON.stringify({ schema: 2, attemptedAt, heartbeatAt: attemptedAt, attemptId }));
+    const waiting = path.join(outside, 'waiting');
+    const preload = path.join(outside, 'preload.cjs');
+    // The lock sleeps only after a failed attempt, so this marks the first real retry.
+    fs.writeFileSync(preload, `
+        const support = require(${JSON.stringify(require.resolve('../../../src/gate-runtime/timeline/task-events-locking-support'))});
+        const nativeSleep = support.sleepMsSync;
+        Object.defineProperty(support, 'sleepMsSync', { value: milliseconds => {
+            require('node:fs').writeFileSync(${JSON.stringify(waiting)}, 'waiting');
+            return nativeSleep(milliseconds);
+        } });
+    `);
+    acquireFilesystemLock(path.join(directory, 'scheduler.lock'));
+    const child = promisify(execFile)(process.execPath, ['--require', preload,
+        require.resolve('../../../src/lifecycle/update-availability/update-availability-worker'), '--schedule', root, attemptId], { cwd: outside });
+    const deadline = Date.now() + 60_000;
+    while (!fs.existsSync(waiting) && Date.now() < deadline) await delay(20);
+    assert.equal(fs.existsSync(waiting), true, 'the real scheduler waits for the held lock');
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    await child;
+    assert.equal(fs.existsSync(root), false);
+});
+
+test('a stale scheduler lease or claim leaves a removed runtime directory absent', async t => {
+    const { root, calls } = fixture(t);
+    const runtime = path.join(root, 'garda-agent-orchestrator', 'runtime');
+    createCacheDirectory(root);
+    const { claim } = await prepareBackgroundUpdateAvailability(root);
+    assert.ok(claim);
+    fs.rmSync(runtime, { recursive: true });
+    await assert.rejects(checkClaimedUpdateAvailability(root, claim), /cache directory is missing/u);
+    assert.equal(fs.existsSync(runtime), false, 'a claim without its record starts no work');
+    await promisify(execFile)(process.execPath, [
+        require.resolve('../../../src/lifecycle/update-availability/update-availability-worker'), '--schedule', root, randomUUID()]);
+    assert.equal(fs.existsSync(runtime), false, 'a lease without its ticket starts no work');
+    assert.equal(fs.existsSync(calls), false);
+});
+
+test('a scheduler that loses the runtime directory after its lease does not recreate it', async t => {
+    const { root, calls } = fixture(t);
+    const directory = createCacheDirectory(root);
+    const runtime = path.dirname(directory);
+    const attemptId = randomUUID();
+    const attemptedAt = Date.now() - 1000;
+    fs.writeFileSync(path.join(directory, 'scheduler.json'), JSON.stringify({ schema: 2, attemptedAt, heartbeatAt: attemptedAt, attemptId }));
+    const removed = path.join(root, 'removed');
+    const preload = path.join(root, 'remove-runtime.cjs');
+    fs.writeFileSync(preload, `
+        const fs = require('node:fs');
+        const source = require(${JSON.stringify(require.resolve('../../../src/lifecycle/update-availability/update-availability-source'))});
+        const nativeResolve = source.resolveUpdateAvailabilitySource;
+        Object.defineProperty(source, 'resolveUpdateAvailabilitySource', { value: (...args) => {
+            const resolved = nativeResolve(...args);
+            if (!fs.existsSync(${JSON.stringify(removed)})) {
+                fs.rmSync(${JSON.stringify(runtime)}, { recursive: true, maxRetries: 20, retryDelay: 50 });
+                fs.writeFileSync(${JSON.stringify(removed)}, 'removed');
+            }
+            return resolved;
+        } });
+    `);
+    await promisify(execFile)(process.execPath, ['--require', preload,
+        require.resolve('../../../src/lifecycle/update-availability/update-availability-worker'), '--schedule', root, attemptId]);
+    assert.equal(fs.existsSync(removed), true, 'the lease was renewed and source discovery started');
+    assert.equal(fs.existsSync(runtime), false);
+    assert.equal(fs.existsSync(calls), false);
+});
+
+for (const [kind, specifier] of [['relative path', './bootstrap.cjs'], ['package name', 'project-bootstrap/config']]) {
+    test(`update processes keep a NODE_OPTIONS preload given by ${kind} and then leave the project`, async t => {
+        const { root, calls } = fixture(t);
+        installControlledMetadataProbe(t, root, calls);
+        const workerPath = require.resolve('../../../src/lifecycle/update-availability/update-availability-worker');
+        const log = path.join(root, 'exits.jsonl');
+        const bootstrap = kind === 'package name' ? path.join(root, 'node_modules/project-bootstrap/config.js') : path.join(root, 'bootstrap.cjs');
+        fs.mkdirSync(path.dirname(bootstrap), { recursive: true });
+        fs.writeFileSync(bootstrap, `if (require('node:path').resolve(process.argv[1] || '.') === ${JSON.stringify(workerPath)})
+            process.on('exit', () => require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify([process.argv[2], process.cwd()]) + '\\n'));`);
+        process.env.NODE_OPTIONS += ` --require ${specifier}`;
+        const run = (action: string) => execFileSync(process.execPath, ['-e', action], { cwd: root, encoding: 'utf8' });
+        const exits = (): [string, string][] => fs.existsSync(log)
+            ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as [string, string]) : [];
+        run(`require(${JSON.stringify(workerPath)}).scheduleUpdateAvailabilityCheck(${JSON.stringify(root)});`);
+        const deadline = Date.now() + 60_000;
+        while (exits().length < 2 && Date.now() < deadline) await delay(20);
+        assert.equal(createUpdateAvailabilityService(root).snapshot().status, 'available', 'the detached check still completes');
+        // A cached read may give up on a slow computer, so repeat it.
+        let notice = '';
+        while (!notice.trim() && Date.now() < deadline)
+            notice = run(`require(${JSON.stringify(workerPath)}).cachedUpdateAvailabilityNotice(${JSON.stringify(root)}).then(console.log);`);
+        assert.match(notice, /1\.4\.4/u, 'the cached read still completes');
+        assert.deepEqual([...new Set(exits().map(([mode]) => mode))].sort(), ['--schedule', '--snapshot', root].sort());
+        const project = fs.realpathSync.native(root);
+        for (const [mode, cwd] of exits()) {
+            const relative = path.relative(project, fs.realpathSync.native(cwd));
+            assert.ok(relative.startsWith('..') || path.isAbsolute(relative), `${mode} stays inside the project: ${cwd}`);
+        }
+    });
+}
+
 test('scheduler tickets fail quietly on malformed state and protect a live owner beyond the minute', async t => {
     const { root, calls } = fixture(t);
     await createUpdateAvailabilityService(root, { queryMetadata: async () => ({ version: '1.4.4', integrity: 'sha512-example' }) }).check();
@@ -404,7 +547,10 @@ test('rejects a replaced scheduler lease during renewal', async t => {
     assert.equal(fs.existsSync(started), true, 'the real scheduler entered its probe with a valid owned lease');
     assert.ok((JSON.parse(fs.readFileSync(ticket, 'utf8')) as { heartbeatAt: number }).heartbeatAt > attemptedAt);
     const successor = JSON.stringify({ schema: 2, attemptedAt: Date.now(), heartbeatAt: Date.now(), attemptId: randomUUID() });
-    fs.writeFileSync(ticket, successor);
+    // A real successor launch replaces the ticket under the scheduler lock, as launchScheduler does;
+    // an unlocked write could interleave between the old scheduler's read and its renewal write.
+    withFilesystemLock(path.join(directory, 'scheduler.lock'), { timeoutMs: 5000, requireKnownDeadOwner: true, ownerLabel: 'update-scheduler' },
+        () => fs.writeFileSync(ticket, successor));
     await child;
     assert.equal(fs.readFileSync(ticket, 'utf8'), successor, 'the old scheduler cannot renew another launch identity');
 });
@@ -493,6 +639,14 @@ test('a production automatic cache hit does not swallow a concurrent manual refr
     assert.equal(fs.readFileSync(calls, 'utf8').trim().split('\n').length, 1, 'manual refresh bypasses the fresh daily cache');
 });
 
+// Queue tests control refresh workers manually. Snapshot reads reply on the next microtask.
+const replyToSnapshot = `
+    if (args[1] === '--snapshot') {
+        queueMicrotask(() => { this.emit('message', available); this.emit('close', 0); });
+        return;
+    }
+`;
+
 test('prevents lost manual refreshes after automatic and caller deadlines', t => {
     const { root } = fixture(t);
     const clientPath = require.resolve('../../../src/lifecycle/update-availability/update-availability-client');
@@ -501,7 +655,12 @@ test('prevents lost manual refreshes after automatic and caller deadlines', t =>
         const { EventEmitter } = require('node:events');
         const workers = [], timers = [];
         require('node:child_process').spawn = (file, args) => new class extends EventEmitter {
-            constructor() { super(); this.request = JSON.parse(args[3]).request; workers.push(this); }
+            constructor() {
+                super();
+                ${replyToSnapshot}
+                this.request = JSON.parse(args[3]).request;
+                workers.push(this);
+            }
             unref() { this.unreferenced = true; }
             kill(signal) { assert.equal(signal, 'SIGKILL'); this.terminated = true; }
         };
@@ -509,7 +668,6 @@ test('prevents lost manual refreshes after automatic and caller deadlines', t =>
         global.clearTimeout = timer => { timer.active = false; };
         const { checkUpdateAvailabilityInProcess: check } = require(${JSON.stringify(clientPath)});
         const available = { status: 'available', currentVersion: '1.4.3', latestVersion: '1.4.4', updateCommand: 'garda check-update --apply' };
-        require(${JSON.stringify(require.resolve('../../../src/lifecycle/update-availability/update-availability-service'))}).readCachedUpdateAvailabilityView = async () => available;
         (async () => {
             for (const expireManual of [false, true]) {
                 const firstWorker = workers.length, firstTimer = timers.length;
@@ -553,7 +711,12 @@ test('coalesced callers retain independent deadlines after queued callers expire
         const { EventEmitter } = require('node:events');
         const workers = [], timers = [];
         require('node:child_process').spawn = (file, args) => new class extends EventEmitter {
-            constructor() { super(); this.options = JSON.parse(args[3]).options; workers.push(this); }
+            constructor() {
+                super();
+                ${replyToSnapshot}
+                this.options = JSON.parse(args[3]).options;
+                workers.push(this);
+            }
             unref() {}
             kill() {}
         };
@@ -564,7 +727,6 @@ test('coalesced callers retain independent deadlines after queued callers expire
         global.clearTimeout = timer => { if (timer) timer.active = false; };
         const { checkUpdateAvailabilityInProcess: check } = require(${JSON.stringify(require.resolve('../../../src/lifecycle/update-availability/update-availability-client'))});
         const available = { status: 'available', currentVersion: '1.4.3', latestVersion: '1.4.4', updateCommand: null };
-        require(${JSON.stringify(require.resolve('../../../src/lifecycle/update-availability/update-availability-service'))}).readCachedUpdateAvailabilityView = async () => available;
         (async () => {
             const repo = ${JSON.stringify(root)};
             const automatic = check(repo, {}, {});
@@ -634,13 +796,17 @@ test('production refreshes queue changed transport environments and capture each
         const { EventEmitter } = require('node:events');
         const workers = [];
         require('node:child_process').spawn = (file, args, options) => new class extends EventEmitter {
-            constructor() { super(); this.environment = options.env; workers.push(this); }
+            constructor() {
+                super();
+                ${replyToSnapshot}
+                this.environment = options.env;
+                workers.push(this);
+            }
             unref() {}
             kill() { throw new Error('controlled workers must not reach their lifetime deadline'); }
         };
         const { checkUpdateAvailabilityInProcess: check } = require(${JSON.stringify(require.resolve('../../../src/lifecycle/update-availability/update-availability-client'))});
         const available = { status: 'available', currentVersion: '1.4.3', latestVersion: '1.4.4', updateCommand: null };
-        require(${JSON.stringify(require.resolve('../../../src/lifecycle/update-availability/update-availability-service'))}).readCachedUpdateAvailabilityView = async () => available;
         (async () => {
             const repo = ${JSON.stringify(root)};
             process.env.npm_config_registry = 'https://first.example.test/';
@@ -749,10 +915,17 @@ fs.writeFileSync(${JSON.stringify(marker)},String(process.pid));Atomics.wait(new
     process.env.NODE_OPTIONS = `${previous ?? ''} --require ${JSON.stringify(preload.replaceAll('\\', '/'))}`;
     const restore = (): void => { if (previous === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previous; };
     t.after(restore);
-    const stalled = await createUpdateAvailabilityService(root, { automaticEnabled: true, timeoutMs: 20 }).check();
+    // The caller's clock stands still until the child holds the lock, however long the child takes to start.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const check = createUpdateAvailabilityService(root, { automaticEnabled: true, timeoutMs: 20 }).check();
     restore();
-    assert.equal(stalled.status, 'unavailable');
+    const reached = Date.now() + 60_000;
+    while (!(fs.existsSync(marker) && fs.readFileSync(marker, 'utf8')) && Date.now() < reached) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     assert.ok(fs.existsSync(marker), 'the real child must reach the held cache lock');
+    t.mock.timers.tick(2 * (20 + 1_000));
+    t.mock.timers.reset();
+    const stalled = await check;
+    assert.equal(stalled.status, 'unavailable');
     const childPid = Number(fs.readFileSync(marker, 'utf8'));
     assert.notEqual(childPid, process.pid);
     fs.writeFileSync(path.join(root, '.npmrc'), '# distinct source after the interrupted request\n');

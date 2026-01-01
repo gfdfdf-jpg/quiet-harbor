@@ -1,5 +1,12 @@
 /** Browser-side dashboard script fragment (tasks). */
-export const UI_DASHBOARD_CLIENT_TASKS = `function renderOverview(report) {
+export const UI_DASHBOARD_CLIENT_TASKS = `function warningCountText(report) {
+  // The local UI serves the task list without task timelines (details load on demand), so their warnings are never
+  // counted here: the count is a lower bound.
+  const count = report.unavailable.length;
+  const timelinesRead = report.tasks_tab.rows.every(task => task.detail);
+  return timelinesRead ? String(count) : count + '+';
+}
+function renderOverview(report) {
   const rows = report.tasks_tab.rows;
   const active = rows.filter(task => !['DONE', 'BLOCKED', 'DECOMPOSED'].includes(task.status_token || '')).length;
   const done = rows.filter(task => (task.status_token || '') === 'DONE').length;
@@ -8,7 +15,7 @@ export const UI_DASHBOARD_CLIENT_TASKS = `function renderOverview(report) {
     + metric(t('overviewActive'), active)
     + metric(t('overviewDone'), done)
     + metric(t('overviewBlocked'), blocked)
-    + metric(t('overviewWarnings'), report.unavailable.length);
+    + metric(t('overviewWarnings'), warningCountText(report));
 }
 function matchesFilters(task) {
   const query = String(searchNode.value || '').trim().toLowerCase();
@@ -26,8 +33,7 @@ function isTerminalTask(task) {
   return ['DONE', 'DECOMPOSED'].includes(task && (task.status_token || task.status));
 }
 function taskDataBadge(task) {
-  const detail = loadedTaskDetails[task.task_id];
-  if (detail || task.detail.detail_status === 'loaded') {
+  if (loadedTaskDetails[task.task_id]) {
     return badge(t('dataFull'), 'data', 'data-full');
   }
   return isTerminalTask(task)
@@ -37,7 +43,7 @@ function taskDataBadge(task) {
 function renderTasks(report) {
   currentReport = report;
   setPanelConfigPath(tasksConfigPathNode, report.tasks_tab && report.tasks_tab.source_path);
-  metaNode.textContent = t('metaRepo') + ': ' + report.repo_root + ' | ' + t('metaTasks') + ': ' + report.tasks_tab.rows.length + ' | ' + t('metaWarnings') + ': ' + report.unavailable.length;
+  metaNode.textContent = t('metaRepo') + ': ' + report.repo_root + ' | ' + t('metaTasks') + ': ' + report.tasks_tab.rows.length + ' | ' + t('metaWarnings') + ': ' + warningCountText(report);
   if (report.unavailable.length > 0) {
     warningsNode.hidden = false;
     warningsNode.innerHTML = '<strong>' + safe(t('warningsTitle')) + '</strong><ul>' + report.unavailable.map(item => '<li><code>' + safe(item.scope) + '</code>: ' + safe(item.reason) + '</li>').join('') + '</ul>';
@@ -55,7 +61,7 @@ function renderTasks(report) {
   renderProjectMemory(report);
   renderBackups(report);
   renderInstructions(report);
-  renderSystemState(report);
+  renderSystemState();
   if (currentSettingsPayload) {
     renderSettingsEditor(currentSettingsPayload);
   }

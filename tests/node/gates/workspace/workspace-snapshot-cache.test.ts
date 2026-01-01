@@ -22,8 +22,8 @@ import {
 } from '../../../../src/gates/scope/docs-only-delta-readiness';
 import { buildFinalCloseoutArtifact } from '../../../../src/gates/task-audit/task-audit-summary-closeout-artifact';
 import {
-    buildPostDoneWorkspaceDriftBlocker,
-    evaluateStagedPostDoneAuditedScope,
+    buildAcceptedContentBlocker,
+    evaluateStagedAuditedScope,
     resolveCommittableChangedFiles
 } from '../../../../src/gates/task-audit/task-audit-summary-drift';
 import { getCurrentWorkflowConfigChanges } from '../../../../src/gates/workflow-config/workflow-config-work-changes';
@@ -111,6 +111,43 @@ describe('gates/workspace-snapshot-cache', () => {
         cleanupTestRepo(tempDir);
     });
 
+    for (const source of ['git_auto', 'explicit_changed_files']) for (const persisted of [false, true])
+        it(`refreshes build-output filtering after ignored config changes (${source}, persisted=${persisted})`, () => {
+        fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'garda-agent-orchestrator/\n');
+        const config = path.join(repoRoot, 'garda-agent-orchestrator/live/config/paths.json');
+        fs.mkdirSync(path.dirname(config), { recursive: true });
+        fs.mkdirSync(path.join(repoRoot, 'src/build'), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, 'src/build/feature.ts'), 'export const feature = true;\n');
+        const filter = (patterns: string[]) => fs.writeFileSync(config, JSON.stringify({ untracked_build_output_regexes: patterns }));
+        filter(['(^|/)build/', '(^|/)artifacts/']);
+        const files = source === 'explicit_changed_files' ? ['src/build/feature.ts'] : [];
+        const read = () => getWorkspaceSnapshotCached(repoRoot, source, true, files);
+        const first = read();
+        if (source === 'explicit_changed_files') assert.ok(first.ignored_build_output_files.includes('src/build/feature.ts'));
+        assert.ok(!first.changed_files.includes('src/build/feature.ts'));
+        const fingerprint = computeSnapshotFingerprint(repoRoot, source, true, files).fingerprint;
+        const cachePath = resolveSnapshotCachePath(repoRoot);
+        const signed = fs.readFileSync(cachePath);
+        assert.ok(readSnapshotCache(cachePath), 'the old cache is correctly signed');
+        filter(['(^|/)artifacts/', '(^|/)build/', '(^|/)build/']);
+        assert.equal(read().cache_hit, true, 'order and duplicate patterns preserve the effective filter');
+        if (persisted) {
+            invalidateSnapshotCache(repoRoot);
+            fs.writeFileSync(cachePath, signed);
+        }
+        filter([]);
+        const fresh = read();
+        assert.equal(fresh.cache_hit, false);
+        assert.ok(fresh.changed_files.includes('src/build/feature.ts'));
+        assert.ok(!fresh.ignored_build_output_files.includes('src/build/feature.ts'));
+        assert.notEqual(computeSnapshotFingerprint(repoRoot, source, true, files).fingerprint, fingerprint);
+        assert.equal(read().cache_hit, true);
+        filter(['(^|/)build/']);
+        const excluded = read();
+        assert.ok(!excluded.changed_files.includes('src/build/feature.ts'));
+        if (source === 'explicit_changed_files') assert.ok(excluded.ignored_build_output_files.includes('src/build/feature.ts'));
+    });
+
     it('fails closed when authenticated numstat collection fails', () => {
         fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
         const generation = createWorkspaceSnapshotGitGeneration(repoRoot);
@@ -169,6 +206,8 @@ describe('gates/workspace-snapshot-cache', () => {
         const changed = 'export const a = 2;\n';
         const check = (expected: boolean, paths = ['file.ts']) =>
             assert.equal(createWorkspaceSnapshotRequest(repoRoot).hasHeadChanges(paths), expected);
+        // A scope far beyond one command line is selected from the whole HEAD diff.
+        const longScope = Array.from({ length: 5000 }, (_, index) => `src/planned/not-created-${String(index).padStart(4, '0')}.ts`);
         fs.writeFileSync(path.join(repoRoot, 'file.ts'), changed);
         check(true);
         check(false, ['other.ts']);
@@ -176,14 +215,17 @@ describe('gates/workspace-snapshot-cache', () => {
         check(true);
         fs.writeFileSync(path.join(repoRoot, 'file.ts'), original);
         check(false);
+        check(false, [...longScope, 'file.ts']);
         fs.writeFileSync(path.join(repoRoot, 'file.ts'), changed);
         execFileSync('git', ['-C', repoRoot, 'mv', 'file.ts', 'renamed.ts']);
         check(true);
         check(true, ['renamed.ts']);
+        check(true, [...longScope, 'file.ts']);
+        check(true, [...longScope, 'renamed.ts']);
         const native = require('node:child_process') as typeof import('node:child_process');
         const spawn = native.spawnSync;
         const failed = mock.method(native, 'spawnSync', (...args: Parameters<typeof spawn>) =>
-            args[1]?.includes('--quiet') ? { status: null, error: new Error('probe failed') } : spawn(...args));
+            args[1]?.includes('--name-status') ? { status: null, error: new Error('probe failed') } : spawn(...args));
         try { check(true); } finally { failed.mock.restore(); }
         fs.renameSync(path.join(repoRoot, '.git'), path.join(repoRoot, '.git-unavailable'));
         assert.throws(() => check(true), /git|fingerprint/iu);
@@ -214,9 +256,8 @@ describe('gates/workspace-snapshot-cache', () => {
             assert.match(sha, /^[0-9a-f]{40}$/);
         });
 
-        it('returns null for non-repo directory', () => {
-            const sha = readHeadSha(tempDir);
-            assert.equal(sha, null);
+        it('rejects unavailable HEAD authority for a non-repo directory', () => {
+            assert.throws(() => readHeadSha(tempDir), /git rev-parse HEAD failed/u);
         });
     });
 
@@ -830,7 +871,7 @@ describe('gates/workspace-snapshot-cache', () => {
                     rejectsForgedRequest
                 );
                 assert.throws(
-                    () => buildPostDoneWorkspaceDriftBlocker(repoRoot, [], [], null, 'closeout.json', forgedRequest),
+                    () => buildAcceptedContentBlocker(repoRoot, [], [], null, 'closeout.json', forgedRequest),
                     rejectsForgedRequest
                 );
                 assert.throws(
@@ -846,7 +887,38 @@ describe('gates/workspace-snapshot-cache', () => {
             }
         });
 
-        it('reuses the request snapshot in repeated staged post-DONE checks', () => {
+        it('does not take a changed neighbour for an audited staged file whose name reads as a pattern', () => {
+            fs.mkdirSync(path.join(repoRoot, 'app'), { recursive: true });
+            for (const name of ['[id].ts', 'i.ts']) fs.writeFileSync(path.join(repoRoot, 'app', name), 'export const a = 1;\n', 'utf8');
+            execFileSync('git', ['-C', repoRoot, 'add', '--', 'app'], { stdio: 'ignore' });
+            execFileSync('git', ['-C', repoRoot, 'commit', '-m', 'add routes'], { stdio: 'ignore' });
+            fs.writeFileSync(path.join(repoRoot, 'app', '[id].ts'), 'export const a = 2;\n', 'utf8');
+            execFileSync('git', ['-C', repoRoot, '--literal-pathspecs', 'add', '--', 'app/[id].ts'], { stdio: 'ignore' });
+            const staged = getWorkspaceSnapshot(repoRoot, 'git_staged_only', false, []);
+            assert.deepEqual(staged.changed_files, ['app/[id].ts']);
+            const scope = {
+                changed_files: staged.changed_files,
+                changed_files_sha256: staged.changed_files_sha256,
+                scope_content_sha256: staged.scope_content_sha256
+            };
+            const closeoutPath = path.join(tempDir, 'closeout.json');
+            fs.writeFileSync(closeoutPath, JSON.stringify({ implementation_summary: {
+                ...scope,
+                worktree_scope_content_sha256: getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, staged.changed_files)
+                    .scope_content_sha256,
+                audited_scope_provenance: { ...scope, use_staged: true, detection_source: 'git_staged_only', include_untracked: false }
+            } }), 'utf8');
+            const evaluate = () => evaluateStagedAuditedScope({ repoRoot, auditedFiles: staged.changed_files,
+                currentChangedFiles: staged.changed_files, finalCloseoutJsonPath: closeoutPath });
+
+            fs.appendFileSync(path.join(repoRoot, 'app', 'i.ts'), 'export const b = 1;\n', 'utf8');
+            const neighbourChanged = evaluate();
+            assert.equal(neighbourChanged?.blocked, false, neighbourChanged?.reason);
+            fs.appendFileSync(path.join(repoRoot, 'app', '[id].ts'), 'export const b = 1;\n', 'utf8');
+            assert.match(String(evaluate()?.reason), /changed audited staged implementation content: app\/\[id\]\.ts\./u);
+        });
+
+        it('reuses the request snapshot in repeated checks of the accepted staged content', () => {
             fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
             execFileSync('git', ['-C', repoRoot, 'add', 'file.ts'], { stdio: 'ignore' });
             const stagedSnapshot = getWorkspaceSnapshot(repoRoot, 'git_staged_only', false, []);
@@ -884,8 +956,8 @@ describe('gates/workspace-snapshot-cache', () => {
                     finalCloseoutJsonPath: closeoutPath,
                     workspaceSnapshotRequest: request
                 };
-                const first = evaluateStagedPostDoneAuditedScope(options);
-                const repeated = evaluateStagedPostDoneAuditedScope(options);
+                const first = evaluateStagedAuditedScope(options);
+                const repeated = evaluateStagedAuditedScope(options);
 
                 assert.equal(first?.blocked, false);
                 assert.deepEqual(repeated, first);
@@ -1193,11 +1265,66 @@ describe('gates/workspace-snapshot-cache', () => {
             const first = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
             assert.equal(first.cache_hit, false);
 
-            // Stage the file — changes git index
             execFileSync('git', ['-C', repoRoot, 'add', 'file.ts'], { stdio: 'ignore' });
 
             const second = getWorkspaceSnapshotCached(repoRoot, 'git_auto', false, []);
             assert.equal(second.cache_hit, false);
+        });
+
+        for (const [change, gitArgs] of [
+            ['staged', ['add', 'new.ts']],
+            ['marked as intended to be added', ['add', '--intent-to-add', 'new.ts']]
+        ] as const) for (const persisted of [false, true]) {
+            it(`counts an explicit new file again after it is ${change} without an edit (persisted=${persisted})`, () => {
+                fs.writeFileSync(path.join(repoRoot, 'new.ts'), 'one\n\ntwo\n\nthree\n', 'utf8');
+                const read = (noCache = false) => getWorkspaceSnapshotCached(
+                    repoRoot, 'explicit_changed_files', true, ['file.ts', 'new.ts'], { noCache }
+                );
+                const untracked = read();
+                assert.equal(untracked.changed_lines_total, 3);
+                if (persisted) {
+                    const cachePath = resolveSnapshotCachePath(repoRoot);
+                    const signed = fs.readFileSync(cachePath);
+                    invalidateSnapshotCache(repoRoot);
+                    fs.writeFileSync(cachePath, signed);
+                    assert.equal(read().cache_hit, true, 'the persisted entry is reusable before the index changes');
+                    invalidateSnapshotCache(repoRoot);
+                    fs.writeFileSync(cachePath, signed);
+                }
+
+                execFileSync('git', ['-C', repoRoot, ...gitArgs], { stdio: 'ignore' });
+                const staged = read();
+                assert.equal(staged.cache_hit, false);
+                assert.equal(staged.changed_lines_total, 5);
+                assert.deepEqual(staged, read(true));
+                assert.equal(read().cache_hit, true);
+
+                execFileSync('git', ['-C', repoRoot, 'reset', '--quiet', '--', 'new.ts'], { stdio: 'ignore' });
+                assert.deepEqual({ ...read(), cache_hit: false }, untracked);
+            });
+        }
+
+        it('counts an explicit deletion again when its renamed copy is staged outside the scope', () => {
+            const read = (noCache = false) => getWorkspaceSnapshotCached(
+                repoRoot, 'explicit_changed_files', true, ['file.ts'], { noCache }
+            );
+            fs.renameSync(path.join(repoRoot, 'file.ts'), path.join(repoRoot, 'moved.ts'));
+            assert.equal(read().changed_lines_total, 1);
+
+            execFileSync('git', ['-C', repoRoot, 'add', 'moved.ts'], { stdio: 'ignore' });
+            const moved = read();
+            assert.equal(moved.cache_hit, false);
+            assert.deepEqual(moved, read(true));
+        });
+
+        it('keeps the explicit cache hit when only a file outside the scope is staged', () => {
+            fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
+            fs.writeFileSync(path.join(repoRoot, 'other.ts'), 'export const o = 1;\n', 'utf8');
+            const read = () => getWorkspaceSnapshotCached(repoRoot, 'explicit_changed_files', true, ['file.ts']);
+            assert.equal(read().cache_hit, false);
+
+            execFileSync('git', ['-C', repoRoot, 'add', 'other.ts'], { stdio: 'ignore' });
+            assert.equal(read().cache_hit, true);
         });
 
         it('invalidates cache when tracked worktree content changes without staging', () => {
@@ -1439,7 +1566,6 @@ describe('gates/workspace-snapshot-cache', () => {
 
             const fresh = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, [], { noCache: true });
             getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
-            // Second call should hit cache (after first wrote it)
             const fromCache = getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []);
 
             assert.deepEqual(fromCache.changed_files, fresh.changed_files);
@@ -1583,14 +1709,20 @@ describe('gates/workspace-snapshot-cache', () => {
             assert.deepEqual(cached.changed_files, ['file.ts']);
         });
 
-        it('fails closed when staged-plus-untracked cache status fingerprint git probes fail', () => {
+        it('fails closed when staged-plus-untracked cache status fingerprint git probes fail', t => {
             fs.writeFileSync(path.join(repoRoot, 'file.ts'), 'export const a = 2;\n', 'utf8');
             execFileSync('git', ['-C', repoRoot, 'add', 'file.ts'], { stdio: 'ignore' });
             const first = getWorkspaceSnapshotCached(repoRoot, 'git_staged_plus_untracked', true, []);
             assert.equal(first.cache_hit, false);
 
             fs.writeFileSync(path.join(repoRoot, 'untracked.ts'), 'export const u = 1;\n', 'utf8');
-            fs.renameSync(path.join(repoRoot, '.git'), path.join(repoRoot, '.git-offline'));
+            const native = require('node:child_process') as typeof import('node:child_process');
+            const original = native.spawnSync;
+            t.mock.method(native, 'spawnSync', (...args: Parameters<typeof original>) => {
+                const result = original(...args);
+                if (args[1]?.includes('--porcelain=v1')) Object.assign(result, { status: 128, stderr: 'status authority unavailable' });
+                return result;
+            });
             assert.throws(
                 () => getWorkspaceSnapshotCached(repoRoot, 'git_staged_plus_untracked', true, []),
                 /git --no-pager status .* failed/

@@ -15,7 +15,8 @@ import { createTempRepo } from '../cli/commands/gate-test-repo-bootstrap';
 import { initializeGitRepo, seedInitAnswers, seedTaskQueue } from '../cli/commands/gate-test-seed-helpers';
 
 const guide = fs.readFileSync(path.join(process.cwd(), 'docs/task-plan-workflow.md'), 'utf8');
-const planningInstructions = fs.readFileSync(path.join(process.cwd(), 'template/skills/orchestration/SKILL.md'), 'utf8');
+// The packaged guide is the canonical planning guidance; the retired orchestration skill no longer duplicates it.
+const planningInstructions = guide;
 
 function example() {
     const match = /### Complete Ready JSON Example\s+```json\s+([\s\S]*?)```/u.exec(guide);
@@ -90,10 +91,10 @@ test('documented assumption examples use existing notes and preserve schema and 
         assert.deepEqual(stored.notes, plan.notes);
         assert.equal(stored.plan_sha256, computeTaskPlanDigest(stored));
     }
-    assert.match(planningInstructions, /Record assumptions as `none` or a concise list in existing plan `notes` or the brief/u);
-    assert.match(planningInstructions, /Make ordinary implementation choices within authorized scope/u);
-    assert.match(planningInstructions, /before dependent work; independent investigation or work may continue/u);
-    assert.match(planningInstructions, /needs an explicit follow-up/u);
+    assert.match(planningInstructions, /Record assumptions as `none` or a concise list in the existing JSON `notes` or lightweight task brief/u);
+    assert.match(planningInstructions, /Ordinary implementation choices within authorized scope can be made by the agent/u);
+    assert.match(planningInstructions, /before dependent work\. Use existing authoritative task context[^\n]*continue only independent investigation or work/u);
+    assert.match(planningInstructions, /record an explicit follow-up/u);
     assert.match(guide, /After entry, the attached plan is frozen/u);
     assert.match(guide, /do not silently rewrite the active plan/u);
 });
@@ -169,16 +170,18 @@ test('generated provider surfaces route requested planning to canonical guidance
     }
     for (const profile of getProviderOrchestratorProfileDefinitions()) {
         const surface = buildProviderOrchestratorAgentContent(profile.providerLabel, 'AGENTS.md', profile.orchestratorRelativePath);
-        assert.ok(surface.includes('live/skills/orchestration/SKILL.md'), profile.providerLabel);
+        assert.ok(surface.includes('live/docs/agent-rules/80-task-workflow.md'), profile.providerLabel);
+        assert.ok(!surface.includes('live/skills/orchestration'), profile.providerLabel);
         assert.doesNotMatch(surface, /task plan (?:list|show|save)/u);
     }
     const help = buildCommandHelpText('task');
     assert.ok(help.includes('docs/task-plan-workflow.md'));
     const packageManifest = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
     assert.ok(packageManifest.files.includes('docs/task-plan-workflow.md'));
-    assert.match(planningInstructions, /prepare a ready structured plan before `enter-task-mode`/u);
-    assert.match(planningInstructions, /Saving leaves statuses untouched and does not execute planned tasks/u);
-    assert.match(planningInstructions, /load full details only on demand/iu);
+    assert.match(planningInstructions, /prepare a ready structured plan\. Prepare before `enter-task-mode`/u);
+    assert.match(planningInstructions, /leaves TASK\.md status untouched/u);
+    assert.match(planningInstructions, /Reading or saving a plan does not start task execution/u);
+    assert.match(planningInstructions, /load the full schema, help and example when preparing or consuming a plan, rather than for every ordinary task/u);
     assert.match(guide, /--missing` selects only absent JSON plans/u);
     assert.match(guide, /explicit request for one task can prepare that task without changing its Notes token/u);
 });
@@ -187,8 +190,8 @@ test('canonical planning guidance reuses attached criteria and separates intent 
     assert.match(guide, /goal:[^\n]+\n+done_when:[^\n]+\n+verification:/u);
     assert.match(guide, /No separate file is required/u);
     assert.match(guide, /schema still accepts legacy plans/u);
-    assert.match(planningInstructions, /read and reuse its `goal`, `acceptance_criteria`, `verification_expectations`, `out_of_scope`, `scope_files` and `validation_strategy`/u);
-    assert.match(planningInstructions, /Actual command outcomes and accepted review receipts establish completion evidence/u);
+    assert.match(planningInstructions, /When a plan is attached, read its existing criteria and verification expectations before implementation/u);
+    assert.match(planningInstructions, /Record actual command outcomes, test results and accepted independent review evidence through the existing gates/u);
     assert.doesNotMatch(planningInstructions, /Do not move to implementation without plan\./u);
     assert.doesNotMatch(guide, /Enforced only when passed|No configuration changes[^\n]*default|Mark the task as `BLOCKED`/u);
 });

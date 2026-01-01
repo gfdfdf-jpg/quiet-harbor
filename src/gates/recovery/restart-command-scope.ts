@@ -1,4 +1,7 @@
-import * as fs from 'node:fs';
+import { resolveProtectedTaskContinuation } from '../../core/auth/protected-task-continuation';
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
+import { isTaskQueueActiveStatus } from '../../core/task-queue/active-task-state';
+import { readTaskQueueEntries } from '../../core/task-queue-read';
 
 import {
     joinOrchestratorPath,
@@ -7,6 +10,7 @@ import {
     toPlainRecord
 } from '../shared/helpers';
 import {
+    getCurrentWorkflowConfigFileHashes,
     getWorkflowConfigChangedFiles,
     normalizeWorkflowConfigFileHashes
 } from '../workflow-config/workflow-config-work';
@@ -17,7 +21,7 @@ export interface RestartCommandChangedFilesOptions {
 
 function readJsonRecord(filePath: string): Record<string, unknown> | null {
     try {
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const parsed = JSON.parse(readInvocationTextFile(filePath));
         return toPlainRecord(parsed);
     } catch {
         return null;
@@ -72,6 +76,29 @@ function resolveTaskModePath(repoRoot: string, taskId: string, taskModePath: str
     } catch {
         return null;
     }
+}
+
+/** Preview only. Task entry authenticates the grant again when executing the restart. */
+export function canReuseProtectedRestartApproval(
+    repoRoot: string, taskId: string, taskModePath: string | null, changedFiles: readonly string[]
+): boolean {
+    try {
+        const artifactPath = resolveTaskModePath(repoRoot, taskId, taskModePath);
+        if (!artifactPath || !isTaskQueueActiveStatus(readTaskQueueEntries(repoRoot).get(taskId)?.status ?? null)) return false;
+        const mode = readJsonRecord(artifactPath);
+        const planned = toNormalizedPathList(mode?.planned_changed_files);
+        if (changedFiles.some(file => !planned.includes(normalizePath(file)))) return false;
+        return resolveProtectedTaskContinuation({
+            repoRoot, taskId, artifactPath, currentConfigHashes: getCurrentWorkflowConfigFileHashes(repoRoot)
+        }) !== null;
+    } catch {
+        return false;
+    }
+}
+
+export function readRestartPlannedFiles(repoRoot: string, taskId: string, taskModePath: string | null): string[] {
+    const file = resolveTaskModePath(repoRoot, taskId, taskModePath);
+    return file ? toNormalizedPathList(readJsonRecord(file)?.planned_changed_files) : [];
 }
 
 export function isRestartWorkflowConfigScopeAuthorized(

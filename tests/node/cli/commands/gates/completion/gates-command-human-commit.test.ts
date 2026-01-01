@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { runHumanCommitCommand } from '../../../../../../src/cli/commands/gates';
 import { handleSet } from '../../../../../../src/cli/commands/workflow/workflow-command-set';
 import { buildDefaultWorkflowConfig } from '../../../../../../src/core/workflow-config';
@@ -15,6 +16,7 @@ import { buildScopeContentFingerprint } from '../../../../../../src/gates/compil
 import { createTempRepo, runGit } from '../../gate-test-helpers';
 import { authenticateLocalCommitWorkflowAudit } from '../../../../../../src/core/auth/local-commit-availability';
 import { inspectTaskEventFile } from '../../../../../../src/gate-runtime/task-events';
+import { buildGitChangeClassificationEvidence, classifyGitChanges } from '../../../../../../src/core/git-change-classification';
 
 const TASK_ID = 'T-COMMIT-1';
 const auditApi = require('../../../../../../src/gates/task-audit/task-audit-summary') as typeof import('../../../../../../src/gates/task-audit/task-audit-summary');
@@ -50,15 +52,349 @@ function fixture(enabled = true, initialCommit = true) {
     return root;
 }
 
-function auditFixture(t: TestContext, root: string, status: 'PASS' | 'BLOCKED' = 'PASS', postStatus = status, staged = false, files = ['accepted.txt']) {
+function operatorCommitArgs(root: string, confirmedAt = new Date().toISOString()) {
+    const branch = runGit(root, ['symbolic-ref', 'HEAD']).stdout.replace(/\r?\n$/u, '');
+    const head = runGit(root, ['rev-parse', 'HEAD']).stdout.trim();
+    const tree = runGit(root, ['write-tree']).stdout.trim();
+    return { branch, head, tree, args: ['--operator-scope', [branch, head, tree].join(':'),
+        '--operator-confirmed', 'yes', '--operator-confirmed-at-utc', confirmedAt, '-m', 'test: one local commit'] };
+}
+
+test('operator scope uses the hooks and commits only the approved tree without task acceptance', async () => {
+    const root = fixture(false);
+    try {
+        const branch = 'operator\u00a0approved\u00a0';
+        runGit(root, ['switch', '-c', branch]);
+        fs.writeFileSync(path.join(root, 'unapproved.txt'), 'unstaged only\n');
+        fs.appendFileSync(path.join(root, 'accepted.txt'), 'unapproved worktree bytes\n');
+        installHook(root, 'pre-commit', 'echo pre >> hooks-ran');
+        installHook(root, 'prepare-commit-msg', 'echo prepare >> hooks-ran');
+        installHook(root, 'commit-msg', 'echo message >> hooks-ran');
+        installHook(root, 'post-commit', 'echo post >> hooks-ran');
+        const approved = operatorCommitArgs(root);
+        assert.equal(approved.branch, 'refs/heads/' + branch);
+        assert.equal(await runHumanCommitCommand(approved.args, { cwd: root }), 0);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD^']).stdout.trim(), approved.head);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD^{tree}']).stdout.trim(), approved.tree);
+        assert.equal(runGit(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD']).stdout.trim(), 'accepted.txt');
+        assert.equal(runGit(root, ['show', 'HEAD:accepted.txt']).stdout.trim(), 'accepted task content');
+        assert.deepEqual(fs.readFileSync(path.join(root, 'hooks-ran'), 'utf8').trim().split('\n'), ['pre', 'prepare', 'message', 'post']);
+        assert.deepEqual(sourceAcceptanceEvents(root), []);
+        assert.equal(fs.existsSync(path.join(root, 'garda-agent-orchestrator/runtime/task-events')), false);
+
+        // A replay still fails if the same approved HEAD and staged tree become current again.
+        const commit = runGit(root, ['rev-parse', 'HEAD']).stdout.trim();
+        runGit(root, ['update-ref', approved.branch, approved.head, commit]);
+        await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: root }), /already used/);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope rejects missing or stale authority, mixed modes, and incorrect branch, parent or staged tree', async () => {
+    const root = fixture(); // Authenticated standing permission is not operator-scope authority.
+    try {
+        const { args, branch, head, tree } = operatorCommitArgs(root);
+        const run = (input: string[]) => runHumanCommitCommand(input, { cwd: root });
+        await assert.rejects(() => run(['--operator-scope', args[1], '-m', 'test: no fresh approval']), /explicit operator confirmation/);
+        await assert.rejects(() => run(operatorCommitArgs(root, new Date(Date.now() - 6 * 60_000).toISOString()).args), /confirmation expired/);
+        await assert.rejects(() => run([...args, '--operator-scope', args[1]]), /exactly one approved scope/);
+        for (const id of [head.slice(0, 12), 'a'.repeat(head.length === 40 ? 64 : 40)]) {
+            await assert.rejects(() => run([args[0], [branch, id, tree].join(':'), ...args.slice(2)]), /full object IDs/);
+        }
+        await assert.rejects(() => run([...args, '--task-id', TASK_ID]), /mutually exclusive/);
+        await assert.rejects(() => run([args[0], ['refs/heads/another', head, tree].join(':'), ...args.slice(2)]), /branch differs/);
+        runGit(root, ['switch', '--detach', head]);
+        await assert.rejects(() => run(args), /branch differs/);
+        runGit(root, ['switch', branch.slice('refs/heads/'.length)]);
+        await assert.rejects(() => run([args[0], [branch, '0'.repeat(head.length), tree].join(':'), ...args.slice(2)]), /parent differs/);
+        fs.writeFileSync(path.join(root, 'other.txt'), 'not part of the approval\n');
+        runGit(root, ['add', '--', 'other.txt']);
+        await assert.rejects(() => run(args), /staged changes differ/);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), head);
+        assert.deepEqual(sourceAcceptanceEvents(root), []);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope preserves hook rejection and blocks hook mutation of the approved tree', async () => {
+    for (const [script, mutatesIndex] of [['exit 42', false],
+        ['echo changed-in-hook > accepted.txt; git add -- accepted.txt', true]] as const) {
+        const root = fixture(false);
+        try {
+            const approved = operatorCommitArgs(root);
+            installHook(root, 'pre-commit', script);
+            const run = () => runHumanCommitCommand(approved.args, { cwd: root });
+            if (mutatesIndex) await assert.rejects(run, /staged changes differ/);
+            else assert.equal(await run(), 42);
+            assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+            assert.equal(runGit(root, ['write-tree']).stdout.trim(), approved.tree);
+            await assert.rejects(run, /already used/);
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    }
+});
+
+test('operator scope rejects protected installed bundle files in the exact pinned tree', async () => {
+    const root = fixture(false);
+    try {
+        const protectedFile = 'garda-agent-orchestrator/bin/fixture.js';
+        fs.mkdirSync(path.dirname(path.join(root, protectedFile)), { recursive: true });
+        fs.writeFileSync(path.join(root, protectedFile), '// protected fixture\n');
+        runGit(root, ['add', '-f', '--', protectedFile]);
+        const approved = operatorCommitArgs(root);
+        await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: root }), /Installed Garda bundle cannot be committed/);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope accepts index metadata refresh without changing the approved staged tree', async () => {
+    const root = fixture(false);
+    try {
+        runGit(root, ['update-index', '--index-version', '2']);
+        const approved = operatorCommitArgs(root);
+        installHook(root, 'pre-commit', 'unset GIT_INDEX_FILE; git update-index --index-version 4');
+        assert.equal(await runHumanCommitCommand(approved.args, { cwd: root }), 0);
+        assert.equal(fs.readFileSync(path.join(root, '.git', 'index')).readUInt32BE(4), 4);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD^{tree}']).stdout.trim(), approved.tree);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope commits from a linked fixture checkout and consumes approval only in common Git metadata', async () => {
+    const root = fixture(false);
+    const linked = fs.mkdtempSync(path.join(path.dirname(root), 'garda-linked-'));
+    try {
+        const parent = runGit(root, ['rev-parse', 'HEAD']).stdout.trim();
+        runGit(root, ['worktree', 'add', '-b', 'fixture-operator-branch', linked, parent]);
+        fs.writeFileSync(path.join(linked, 'linked.txt'), 'approved linked change\n');
+        runGit(linked, ['add', '--', 'linked.txt']);
+        const approved = operatorCommitArgs(linked);
+        assert.equal(await runHumanCommitCommand(approved.args, { cwd: linked }), 0);
+        assert.equal(runGit(linked, ['rev-parse', 'HEAD^{tree}']).stdout.trim(), approved.tree);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), parent);
+        const consumed = path.join(root, '.git', 'garda-consumed-operator-commits');
+        assert.equal(fs.readdirSync(consumed).length, 1);
+        const privateGit = runGit(linked, ['rev-parse', '--absolute-git-dir']).stdout.trim();
+        assert.equal(fs.existsSync(path.join(privateGit, 'garda-consumed-operator-commits')), false);
+    } finally {
+        fs.rmSync(linked, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('operator scope rejects live index content drift without changing the private index', async () => {
+    const root = fixture(false);
+    try {
+        const approved = operatorCommitArgs(root);
+        installHook(root, 'pre-commit', 'unset GIT_INDEX_FILE; echo newly-staged-by-hook > outside.txt; git add -- outside.txt');
+        await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: root }), /staged changes differ/);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+        assert.notEqual(runGit(root, ['write-tree']).stdout.trim(), approved.tree);
+        assert.match(runGit(root, ['diff', '--cached', '--name-only']).stdout, /outside\.txt/);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope verifies the published tree when the ref-update result is lost', async t => {
+    for (const outcome of ['applied', 'unchanged', 'unexpected', 'unreadable'] as const) {
+        const root = fixture(false);
+        try {
+            const approved = operatorCommitArgs(root);
+            const other = runGit(root, ['commit-tree', approved.tree, '-p', approved.head, '-m', 'test: competing commit']).stdout.trim();
+            const original = subprocessApi.spawnSyncWithTimeout;
+            let updates = 0;
+            t.mock.method(subprocessApi, 'spawnSyncWithTimeout', (...args: Parameters<typeof original>) => {
+                if (args[0] !== 'git') return original(...args);
+                if (args[1][0] !== 'update-ref') {
+                    const result = original(...args);
+                    if (outcome === 'unreadable' && updates && args[1][0] === 'rev-parse'
+                        && args[1][1] === '--verify' && args[1][2] === approved.branch) {
+                        return { ...result, status: 1, stderr: 'fixture cannot read approved ref' };
+                    }
+                    return result;
+                }
+                updates += 1;
+                const result = outcome === 'applied' ? original(...args) : outcome === 'unexpected'
+                    ? original('git', ['update-ref', approved.branch, other, approved.head], args[2])
+                    : original('git', ['rev-parse', 'HEAD'], args[2]);
+                assert.equal(result.status, 0);
+                return { ...result, status: null, timedOut: true, stderr: 'fixture lost the Git ref-update outcome' };
+            });
+            installHook(root, 'post-commit', 'echo post-commit >> hooks-ran');
+            const run = () => runHumanCommitCommand(approved.args, { cwd: root });
+            if (outcome === 'applied') {
+                assert.equal(await run(), 0);
+                assert.equal(runGit(root, ['rev-parse', 'HEAD^']).stdout.trim(), approved.head);
+                assert.equal(runGit(root, ['rev-parse', 'HEAD^{tree}']).stdout.trim(), approved.tree);
+                assert.deepEqual(fs.readFileSync(path.join(root, 'hooks-ran'), 'utf8').trim().split('\n'), ['post-commit']);
+            } else {
+                const expected = outcome === 'unexpected' ? /unexpected commit/ : outcome === 'unreadable'
+                    ? /approved branch could not be inspected/ : /fixture lost the Git ref-update outcome/;
+                await assert.rejects(run, expected);
+                assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), outcome === 'unexpected' ? other : approved.head);
+                assert.equal(fs.existsSync(path.join(root, 'hooks-ran')), false);
+            }
+            assert.equal(updates, 1);
+            assert.deepEqual(sourceAcceptanceEvents(root), []);
+        } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+    }
+});
+
+test('operator scope preserves the approved commit but does not run the hook in a different checkout', async t => {
+    const root = fixture(false);
+    try {
+        const approved = operatorCommitArgs(root);
+        const other = 'refs/heads/fixture-other-checkout';
+        runGit(root, ['symbolic-ref', other, approved.branch]);
+        const original = subprocessApi.spawnSyncWithTimeout;
+        t.mock.method(subprocessApi, 'spawnSyncWithTimeout', (...args: Parameters<typeof original>) => {
+            if (args[0] === 'git' && args[1][0] === 'update-ref') {
+                assert.equal(original('git', ['symbolic-ref', 'HEAD', other], args[2]).status, 0);
+            }
+            return original(...args);
+        });
+        installHook(root, 'post-commit', 'echo wrong-checkout >> hooks-ran');
+        await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: root }), /Cannot run the post-commit hook in the approved checkout/);
+        assert.equal(fs.existsSync(path.join(root, 'hooks-ran')), false);
+        assert.equal(runGit(root, ['symbolic-ref', '--no-recurse', 'HEAD']).stdout.trim(), other);
+        assert.equal(runGit(root, ['symbolic-ref', '--no-recurse', other]).stdout.trim(), approved.branch);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), runGit(root, ['rev-parse', approved.branch]).stdout.trim());
+        assert.equal(runGit(root, ['rev-parse', approved.branch + '^{tree}']).stdout.trim(), approved.tree);
+        assert.equal(runGit(root, ['rev-parse', approved.branch + '^']).stdout.trim(), approved.head);
+    } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope keeps the approved HEAD stable for the real post-commit hook', async t => {
+    const unsupported = fixture(false);
+    try {
+        const approved = operatorCommitArgs(unsupported);
+        const original = subprocessApi.spawnSyncWithTimeout;
+        let backendReads = 0;
+        t.mock.method(subprocessApi, 'spawnSyncWithTimeout', (...args: Parameters<typeof original>) => {
+            const result = original(...args);
+            if (args[0] === 'git' && args[1].join(' ') === 'config --get extensions.refStorage') {
+                backendReads += 1;
+                return { ...result, status: 0, stdout: 'reftable\n', stderr: '' };
+            }
+            return result;
+        });
+        installHook(unsupported, 'pre-commit', 'echo must-not-run > hook-ran');
+        await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: unsupported }), /require Git file refs/);
+        assert.equal(backendReads, 1);
+        assert.equal(runGit(unsupported, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+        assert.equal(fs.existsSync(path.join(unsupported, '.git', 'garda-consumed-operator-commits')), false);
+        assert.equal(fs.existsSync(path.join(unsupported, 'hook-ran')), false);
+    } finally { t.mock.restoreAll(); fs.rmSync(unsupported, { recursive: true, force: true }); }
+
+    const postHookFailure = fixture(false);
+    try {
+        const approved = operatorCommitArgs(postHookFailure);
+        installHook(postHookFailure, 'post-commit', 'git rev-parse HEAD > failed-hook-head\nexit 43');
+        assert.equal(await runHumanCommitCommand(approved.args, { cwd: postHookFailure }), 43);
+        assert.equal(runGit(postHookFailure, ['rev-parse', 'HEAD^']).stdout.trim(), approved.head);
+        assert.equal(runGit(postHookFailure, ['rev-parse', 'HEAD^{tree}']).stdout.trim(), approved.tree);
+        assert.equal(fs.readFileSync(path.join(postHookFailure, 'failed-hook-head'), 'utf8').trim(),
+            runGit(postHookFailure, ['rev-parse', 'HEAD']).stdout.trim());
+        assert.equal(fs.existsSync(path.join(postHookFailure, '.git', 'HEAD.lock')), false);
+        assert.equal(fs.existsSync(path.join(postHookFailure, '.git', ...approved.branch.split('/')) + '.lock'), false);
+        assert.deepEqual(sourceAcceptanceEvents(postHookFailure), []);
+    } finally { fs.rmSync(postHookFailure, { recursive: true, force: true }); }
+
+    for (const indirect of ['HEAD', 'branch'] as const) {
+        const fixtureRoot = fixture(false);
+        try {
+            const approved = operatorCommitArgs(fixtureRoot);
+            const alias = 'refs/heads/fixture-indirect';
+            if (indirect === 'HEAD') {
+                runGit(fixtureRoot, ['symbolic-ref', alias, approved.branch]);
+                runGit(fixtureRoot, ['symbolic-ref', 'HEAD', alias]);
+            } else {
+                runGit(fixtureRoot, ['update-ref', alias, approved.head]);
+                runGit(fixtureRoot, ['symbolic-ref', approved.branch, alias]);
+            }
+            await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: fixtureRoot }), /branch differs/);
+            assert.equal(runGit(fixtureRoot, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+            assert.equal(fs.existsSync(path.join(fixtureRoot, '.git', 'garda-consumed-operator-commits')), false);
+        } finally { fs.rmSync(fixtureRoot, { recursive: true, force: true }); }
+    }
+    const root = fixture(false);
+    try {
+        const approved = operatorCommitArgs(root);
+        installHook(root, 'post-commit', [
+            'set -e',
+            'current=$(git rev-parse HEAD)',
+            'if git symbolic-ref HEAD refs/heads/fixture-other-checkout 2>/dev/null; then exit 31; fi',
+            'if git update-ref --no-deref ' + approved.branch + ' ' + approved.head + ' "$current" 2>/dev/null; then exit 32; fi',
+            'test "$(git rev-parse HEAD)" = "$current"',
+            'echo "$current" > hook-head'
+        ].join('\n'));
+        assert.equal(await runHumanCommitCommand(approved.args, { cwd: root }), 0);
+        assert.equal(fs.readFileSync(path.join(root, 'hook-head'), 'utf8').trim(), runGit(root, ['rev-parse', 'HEAD']).stdout.trim());
+        assert.equal(fs.existsSync(path.join(root, '.git', 'HEAD.lock')), false);
+        assert.equal(fs.existsSync(path.join(root, '.git', ...approved.branch.split('/')) + '.lock'), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('operator scope prevents expiry during hooks or final Git inspections from publishing', async t => {
+    for (const phase of ['hook', 'object', 'final-inspection', 'clock-rollback', 'elapsed-after-rollback'] as const) {
+        const root = fixture(false);
+        try {
+            const start = Date.now();
+            const marker = path.join(root, 'freshness-advanced');
+            const approved = operatorCommitArgs(root, new Date(start).toISOString());
+            const wallChange = phase === 'clock-rollback' ? -2 * 60_000
+                : phase === 'elapsed-after-rollback' ? -30_000 : 6 * 60_000;
+            t.mock.method(Date, 'now', () => fs.existsSync(marker) ? start + wallChange : start);
+            if (phase === 'elapsed-after-rollback') {
+                const monotonicStart = performance.now();
+                t.mock.method(performance, 'now', () => fs.existsSync(marker) ? monotonicStart + 6 * 60_000 : monotonicStart);
+            }
+            if (phase === 'hook') {
+                installHook(root, 'commit-msg', 'touch freshness-advanced');
+            } else {
+                const original = subprocessApi.spawnSyncWithTimeout;
+                let candidateCreated = false;
+                t.mock.method(subprocessApi, 'spawnSyncWithTimeout', (...args: Parameters<typeof original>) => {
+                    const result = original(...args);
+                    if (args[0] === 'git' && args[1][0] === 'commit-tree') {
+                        candidateCreated = true;
+                        if (phase === 'object') fs.writeFileSync(marker, 'candidate already built');
+                    }
+                    if (candidateCreated && phase !== 'object' && args[0] === 'git' && args[1][0] === 'diff-tree') {
+                        fs.writeFileSync(marker, 'final inspection reached after the original freshness check');
+                    }
+                    return result;
+                });
+            }
+            installHook(root, 'post-commit', 'echo post-commit >> hooks-ran');
+            await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: root }),
+                phase === 'clock-rollback' ? /confirmation timestamp is in the future/ : /confirmation expired/);
+            assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+            assert.equal(fs.existsSync(marker), true);
+            assert.equal(fs.existsSync(path.join(root, 'hooks-ran')), false);
+        } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+    }
+});
+
+test('operator scope rejects empty staged changes without consuming the confirmation', async () => {
+    const root = fixture(false);
+    try {
+        runGit(root, ['restore', '--staged', '--', 'accepted.txt']);
+        const approved = operatorCommitArgs(root);
+        await assert.rejects(() => runHumanCommitCommand(approved.args, { cwd: root }), /requires nonempty staged changes/);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), approved.head);
+        assert.equal(fs.existsSync(path.join(root, '.git', 'garda-consumed-operator-commits')), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+function auditFixture(t: TestContext, root: string, status: 'PASS' | 'BLOCKED' = 'PASS', postStatus = status, staged = false, files = ['accepted.txt'],
+    cycleBinding: object | null = null, reviewedModes?: Record<string, string>,
+    source = staged ? 'git_staged_only' : 'explicit_changed_files') {
     let calls = 0;
-    const source = staged ? 'git_staged_only' : 'explicit_changed_files';
     const acceptedHash = buildScopeContentFingerprint(root, source, files);
     // Boundary tests mock the audit service, never its production evidence writer.
     // The task's native completion and post-commit flow provide integration acceptance.
     const audit = t.mock.method(auditApi, 'buildTaskAuditSummary', () => ({ task_id: TASK_ID, status: calls++ ? postStatus : status,
         point_in_time_snapshot: { status: 'STABLE' },
-        integrity_status: 'PASS', final_closeout: { implementation_summary: { changed_files: files,
+        integrity_status: 'PASS', final_closeout: { cycle_binding: cycleBinding,
+            review_integrity_attestation: reviewedModes && { completion_review_attested: true, reviewed_index_modes: reviewedModes },
+            implementation_summary: { changed_files: files,
             scope_content_sha256: acceptedHash, audited_scope_provenance: { use_staged: staged, detection_source: source } } } }));
     const synchronize = t.mock.method(closeoutApi, 'synchronizeFinalCloseoutArtifacts', (summary: unknown) => summary);
     return { audit, synchronize };
@@ -69,6 +405,27 @@ function sourceAcceptanceEvents(root: string) {
     return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line))
         .filter(event=>event.event_type==='TASK_SOURCE_COMMIT_ACCEPTED') : [];
 }
+
+test('native commit preserves the index until an ignored task source is explicitly staged', async t => {
+    const root = fixture();
+    try {
+        const source = 'src/bin/entry.txt';
+        fs.appendFileSync(path.join(root, '.git/info/exclude'), '\nbin/\n');
+        fs.mkdirSync(path.join(root, 'src/bin'), { recursive: true });
+        fs.writeFileSync(path.join(root, source), 'entry\n');
+        const head = runGit(root, ['rev-parse', 'HEAD']).stdout;
+        auditFixture(t, root, 'PASS', 'PASS', false, ['accepted.txt', source]);
+        const commit = () => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: include both files'], { cwd: root });
+        await assert.rejects(commit, /Git ignores audited task files: .*src\/bin\/entry.txt/u);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout, head);
+        assert.equal(runGit(root, ['diff', '--cached', '--name-only']).stdout.trim(), 'accepted.txt');
+        assert.deepEqual(sourceAcceptanceEvents(root), []);
+        runGit(root, ['add', '--force', '--', source]);
+        assert.equal(await commit(), 0);
+        assert.equal(runGit(root, ['show', 'HEAD:' + source]).stdout.trim(), 'entry');
+        assert.equal(sourceAcceptanceEvents(root).length, 1);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test('native source acceptance binds a real commit and immutable authenticated audit without rewriting older proof', async (t) => {
     const root = fixture();
@@ -342,6 +699,52 @@ test('source acceptance rejects stale snapshot identity despite identical replac
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a repeated commit command records the acceptance that an interrupted run left out', async (t) => {
+    // The commit and its proof snapshot exist and the event does not: the state of a process killed just before the event.
+    const root = sourceProofFailureFixture(t, 'append');
+    const commit = () => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: interrupted acceptance'], { cwd: root });
+    try {
+        await assert.rejects(commit, /append failure/);
+        const head = runGit(root, ['rev-parse', 'HEAD']).stdout.trim();
+        t.mock.restoreAll(); auditFixture(t, root);
+        installHook(root, 'post-commit', 'echo post >> hooks-ran\nexit 3');
+        assert.equal(await commit(), 3);
+        assert.deepEqual(sourceAcceptanceEvents(root), [], 'A failed post-commit hook still blocks acceptance.');
+        installHook(root, 'post-commit', 'git diff --cached --quiet HEAD');
+        fs.writeFileSync(path.join(root, 'unrelated.txt'), 'staged by someone else\n'); runGit(root, ['add', 'unrelated.txt']);
+        assert.equal(await commit(), 0);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout.trim(), head, 'No second commit is created.');
+        assert.equal(runGit(root, ['diff', '--cached', '--name-only']).stdout.trim(), 'unrelated.txt');
+        const events = sourceAcceptanceEvents(root); assert.equal(events.length, 1);
+        assert.equal(events[0].details.commit_sha, head);
+        assert.equal(events[0].details.parent_commit_sha, runGit(root, ['rev-parse', 'HEAD^']).stdout.trim());
+        assert.equal(events[0].details.tree_sha, runGit(root, ['rev-parse', 'HEAD^{tree}']).stdout.trim());
+        assert.equal(createHash('sha256').update(fs.readFileSync(path.resolve(root, events[0].details.artifact_path))).digest('hex'),
+            events[0].details.artifact_sha256);
+        await assert.rejects(commit, /empty or unrelated staged scope/);
+        assert.equal(sourceAcceptanceEvents(root).length, 1, 'An accepted commit is never accepted twice.');
+    } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a repeated commit command rejects an existing commit that differs from the audited scope', async (t) => {
+    for (const difference of ['extra file', 'other content', 'audit blocked', 'later commit'] as const) {
+        const root = fixture();
+        try {
+            auditFixture(t, root, difference === 'audit blocked' ? 'BLOCKED' : 'PASS');
+            if (difference === 'extra file') { fs.writeFileSync(path.join(root, 'other.txt'), 'not audited\n'); runGit(root, ['add', 'other.txt']); }
+            if (difference === 'other content') { fs.writeFileSync(path.join(root, 'accepted.txt'), 'not audited\n'); runGit(root, ['add', 'accepted.txt']); }
+            runGit(root, ['commit', '-qm', 'test: existing commit']);
+            if (difference === 'other content') fs.writeFileSync(path.join(root, 'accepted.txt'), 'accepted task content\n');
+            if (difference === 'later commit') runGit(root, ['commit', '-q', '--allow-empty', '-m', 'test: later commit']);
+            const head = runGit(root, ['rev-parse', 'HEAD']).stdout;
+            await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: repeated'], { cwd: root }),
+                /could not isolate|differs from (?:accepted|authenticated)|audit PASS|empty or unrelated/u, difference);
+            assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout, head);
+            assert.deepEqual(sourceAcceptanceEvents(root), [], difference);
+        } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+    }
+});
+
 function uncertainSourceAuditFixture(t: TestContext, failure: 'foreign-audit' | 'unstable-audit') {
     const root = fixture();
     const original = auditFixture(t, root).audit;
@@ -385,7 +788,7 @@ test('source acceptance rejects real HEAD drift in a post-commit hook',async(t)=
     } finally { t.mock.restoreAll();fs.rmSync(root,{recursive:true,force:true}); }
 });
 
-test('authenticated ON supplies durable permission without another confirmation question', async (t) => {
+test('enabled local commits let an accepted task commit without another confirmation question', async (t) => {
     const root = fixture();
     try {
         auditFixture(t, root);
@@ -435,15 +838,20 @@ test('native task commit excludes unrelated Git entries and treats accepted file
             return result;
         });
         assert.equal(await runHumanCommitCommand(['--task-id', TASK_ID, '--message', 'test: literal scoped commit'], { cwd: root }), 0);
-        assert.deepEqual(listings.get('ls-files')?.sort(), ['--accepted.txt', 'accepted.txt', 'accepted[1].txt']);
-        assert.deepEqual(listings.get('ls-tree')?.sort(), ['--accepted.txt', 'accepted[1].txt', 'deleted.txt']);
+        // Listings cover the whole repository, so no scope path reaches the command line; the scope is selected literally.
+        for (const file of ['--accepted.txt', 'accepted.txt', 'accepted[1].txt', 'accepted1.txt', 'unrelated/499.txt']) {
+            assert.ok(listings.get('ls-files')?.includes(file), file);
+        }
+        for (const file of ['--accepted.txt', 'accepted[1].txt', 'accepted1.txt', 'deleted.txt', 'unrelated/499.txt']) {
+            assert.ok(listings.get('ls-tree')?.includes(file), file);
+        }
         assert.equal(runGit(root, ['show', 'HEAD:accepted[1].txt']).stdout, 'accepted bracket content\n');
         assert.equal(runGit(root, ['show', 'HEAD:accepted1.txt']).stdout, 'baseline\n');
         assert.equal(runGit(root, ['show', 'HEAD:unrelated/499.txt']).stdout, 'unchanged\n');
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('OFF blocks native commit without explicit operator confirmation', async () => {
+test('disabled local commits block a task commit without explicit operator confirmation', async () => {
     const root = fixture(false);
     try {
         const head = runGit(root, ['rev-parse', 'HEAD']).stdout;
@@ -452,7 +860,7 @@ test('OFF blocks native commit without explicit operator confirmation', async ()
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('authenticated ON permits the first native commit in an unborn Git workspace', async (t) => {
+test('enabled local commits allow the first commit of a repository without commits', async (t) => {
     const root = fixture(true, false);
     try {
         auditFixture(t, root);
@@ -471,7 +879,7 @@ test('native commit rejects missing task identity, index and hook bypass argumen
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('native commit blocks failed audit and unrelated staged scope', async (t) => {
+test('native commit blocks failed audit and isolates unrelated staged and unstaged bytes', async (t) => {
     const root = fixture();
     try {
         auditFixture(t, root, 'BLOCKED');
@@ -480,7 +888,51 @@ test('native commit blocks failed audit and unrelated staged scope', async (t) =
         auditFixture(t, root);
         fs.writeFileSync(path.join(root, 'unrelated.txt'), 'another task\n');
         runGit(root, ['add', 'unrelated.txt']);
-        await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: extra scope'], { cwd: root }), /unrelated staged scope/);
+        fs.writeFileSync(path.join(root, 'unrelated.txt'), 'later edits\n');
+        assert.equal(await runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: extra scope'], { cwd: root }), 0);
+        assert.equal(runGit(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD']).stdout.trim(), 'accepted.txt');
+        assert.equal(runGit(root, ['show', ':unrelated.txt']).stdout, 'another task\n');
+        assert.equal(fs.readFileSync(path.join(root, 'unrelated.txt'), 'utf8'), 'later edits\n');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const first of ['accepted.txt', 'second.txt']) test('two pending tasks commit independently starting with ' + first, async t => {
+    const root = fixture();
+    try {
+        fs.writeFileSync(path.join(root, 'second.txt'), 'second task\n');
+        runGit(root, ['add', '--', 'second.txt']);
+        const second = first === 'accepted.txt' ? 'second.txt' : 'accepted.txt';
+        for (const file of [first, second]) {
+            auditFixture(t, root, 'PASS', 'PASS', false, [file]);
+            assert.equal(await runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: commit ' + file], { cwd: root }), 0);
+            assert.equal(runGit(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD']).stdout.trim(), file);
+            assert.equal(runGit(root, ['diff', '--cached', '--name-only']).stdout.trim(), file === first ? second : '');
+            t.mock.restoreAll();
+        }
+    } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('native commit lists missing task changes and allows paths already equal to HEAD', async t => {
+    const root = fixture();
+    try {
+        const files = ['accepted.txt', 'removed.txt', 'old.txt', 'new.txt', 'extra.txt', 'same.txt'];
+        for (const file of ['removed.txt', 'old.txt', 'same.txt']) fs.writeFileSync(path.join(root, file), file);
+        runGit(root, ['add', '--', 'removed.txt', 'old.txt', 'same.txt']);
+        runGit(root, ['commit', '-m', 'test: baseline', '--', 'removed.txt', 'old.txt', 'same.txt']);
+        const head = runGit(root, ['rev-parse', 'HEAD']).stdout;
+        fs.unlinkSync(path.join(root, 'removed.txt'));
+        fs.renameSync(path.join(root, 'old.txt'), path.join(root, 'new.txt'));
+        fs.writeFileSync(path.join(root, 'extra.txt'), 'new\n');
+        auditFixture(t, root, 'PASS', 'PASS', false, files);
+        const commit = () => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: complete task'], { cwd: root });
+        await assert.rejects(commit, (error: Error) => {
+            for (const file of files.slice(1, -1)) assert.ok(error.message.includes(file), error.message);
+            assert.doesNotMatch(error.message, /same\.txt|accepted\.txt/u);
+            return true;
+        });
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout, head);
+        runGit(root, ['add', '-A']);
+        assert.equal(await commit(), 0);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -518,6 +970,85 @@ test('native commit accepts a rename whose source and destination are both audit
         assert.equal(runGit(root, ['ls-tree', '--name-only', 'HEAD', 'previous.txt']).stdout.trim(), '');
         assert.equal(runGit(root, ['show', 'HEAD:accepted.txt']).stdout, 'accepted task content\n');
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('native commit accepts a git mv source that the audited preflight records as the previous path of an accepted file', async (t) => {
+    const root = fixture();
+    try {
+        runGit(root, ['reset', '--', 'accepted.txt']);
+        fs.mkdirSync(path.join(root, 'auth'));
+        const body = `class Filter {\n${Array.from({ length: 20 }, (_, index) => `    int field${index};\n`).join('')}}\n`;
+        fs.writeFileSync(path.join(root, 'auth', 'Filter.java'), body);
+        fs.writeFileSync(path.join(root, 'other.txt'), 'another task baseline\n');
+        runGit(root, ['add', 'auth/Filter.java', 'other.txt']);
+        runGit(root, ['commit', '-m', 'test: rename baseline']);
+        fs.mkdirSync(path.join(root, 'security'));
+        runGit(root, ['mv', 'auth/Filter.java', 'security/Filter.java']);
+        fs.writeFileSync(path.join(root, 'security', 'Filter.java'), `package security;\n${body}`);
+        runGit(root, ['add', 'accepted.txt', 'security/Filter.java']);
+        const preflightPath = path.join(root, 'garda-agent-orchestrator/runtime/reviews', `${TASK_ID}-preflight.json`);
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        const classification = buildGitChangeClassificationEvidence(classifyGitChanges(root));
+        assert.ok(classification.file_classifications.some(change => change.change_kind === 'renamed'
+            && change.path === 'security/Filter.java' && change.previous_path === 'auth/Filter.java'));
+        fs.writeFileSync(preflightPath, JSON.stringify({ git_change_classification: classification }));
+        const cycle = { preflight_path: preflightPath, preflight_sha256: createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex') };
+        const files = ['accepted.txt', 'security/Filter.java'];
+        auditFixture(t, root, 'PASS', 'PASS', false, files);
+        await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: unbound rename'], { cwd: root }), /unrelated staged scope/);
+        t.mock.restoreAll();
+        auditFixture(t, root, 'PASS', 'PASS', false, files, { ...cycle, preflight_sha256: '0'.repeat(64) });
+        await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: tampered preflight'], { cwd: root }), /unrelated staged scope/);
+        t.mock.restoreAll();
+        auditFixture(t, root, 'PASS', 'PASS', false, files, cycle);
+        runGit(root, ['rm', '--cached', '--quiet', 'other.txt']);
+        fs.writeFileSync(path.join(root, 'auth', 'Filter.java'), 'class Unreviewed {}\n');
+        runGit(root, ['add', 'auth/Filter.java']);
+        await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: restaged source'], { cwd: root }), /unrelated staged scope/);
+        runGit(root, ['reset', '-q', '--', 'other.txt']);
+        runGit(root, ['commit', '-qm', 'test: existing commit with a changed rename source']);
+        await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: repeated'], { cwd: root }), /unrelated staged scope/);
+        assert.deepEqual(sourceAcceptanceEvents(root), []);
+        runGit(root, ['reset', '--soft', 'HEAD^']);
+        runGit(root, ['rm', '--cached', '--quiet', 'other.txt']);
+        runGit(root, ['rm', '--cached', '--quiet', 'auth/Filter.java']);
+        fs.rmSync(path.join(root, 'auth'), { recursive: true });
+        const head = runGit(root, ['rev-parse', 'HEAD']).stdout.trim();
+        assert.equal(await runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: audited git mv'], { cwd: root }), 0);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD^']).stdout.trim(), head);
+        assert.equal(runGit(root, ['ls-tree', '--name-only', 'HEAD', 'auth/Filter.java']).stdout.trim(), '');
+        assert.equal(runGit(root, ['show', 'HEAD:security/Filter.java']).stdout, `package security;\n${body}`);
+        assert.equal(runGit(root, ['show', 'HEAD:other.txt']).stdout, 'another task baseline\n');
+        assert.equal(runGit(root, ['diff', '--cached', '--name-status']).stdout.trim(), 'D\tother.txt');
+    } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('native commit rejects a rename source that only an unstaged rename record names', async (t) => {
+    const root = fixture();
+    try {
+        runGit(root, ['reset', '--', 'accepted.txt']);
+        fs.mkdirSync(path.join(root, 'auth'));
+        const body = `class Filter {\n${Array.from({ length: 20 }, (_, index) => `    int field${index};\n`).join('')}}\n`;
+        fs.writeFileSync(path.join(root, 'auth', 'Filter.java'), body);
+        runGit(root, ['add', 'auth/Filter.java']);
+        runGit(root, ['commit', '-m', 'test: rename baseline']);
+        fs.mkdirSync(path.join(root, 'security'));
+        runGit(root, ['mv', 'auth/Filter.java', 'security/Filter.java']);
+        runGit(root, ['add', 'accepted.txt']);
+        const classification = buildGitChangeClassificationEvidence(classifyGitChanges(root));
+        const rename = classification.file_classifications.find(change => change.change_kind === 'renamed'
+            && change.path === 'security/Filter.java' && change.previous_path === 'auth/Filter.java');
+        assert.ok(rename && rename.layer === 'staged');
+        const preflightPath = path.join(root, 'garda-agent-orchestrator/runtime/reviews', `${TASK_ID}-preflight.json`);
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, JSON.stringify({ git_change_classification: { ...classification,
+            file_classifications: classification.file_classifications.map(change => change === rename ? { ...change, layer: 'unstaged' } : change) } }));
+        const cycle = { preflight_path: preflightPath, preflight_sha256: createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex') };
+        auditFixture(t, root, 'PASS', 'PASS', false, ['accepted.txt', 'security/Filter.java'], cycle);
+        const head = runGit(root, ['rev-parse', 'HEAD']).stdout;
+        await assert.rejects(() => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: worktree rename record'], { cwd: root }), /unrelated staged scope/);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout, head);
+    } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('failed post-commit audit preserves the real commit and reports blocked acceptance', async (t) => {
@@ -683,6 +1214,21 @@ test('native commit rejects restored unaccepted working content after the audit'
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('native working-tree commit binds the executable mode reviewed before completion', async (t) => {
+    const root = fixture();
+    try {
+        runGit(root, ['config', 'core.filemode', 'false']);
+        runGit(root, ['update-index', '--chmod=+x', 'accepted.txt']);
+        auditFixture(t, root, 'PASS', 'PASS', false, ['accepted.txt'], null, { 'accepted.txt': '100755' });
+        const args = ['--task-id', TASK_ID, '-m', 'test: reviewed executable'];
+        runGit(root, ['update-index', '--chmod=-x', 'accepted.txt']);
+        await assert.rejects(() => runHumanCommitCommand(args, { cwd: root }), /staged mode differs/);
+        runGit(root, ['update-index', '--chmod=+x', 'accepted.txt']);
+        assert.equal(await runHumanCommitCommand(args, { cwd: root }), 0);
+        assert.match(runGit(root, ['ls-tree', 'HEAD', 'accepted.txt']).stdout, /^100755 blob /u);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('native working-tree commit rejects unaudited staged-only executable mode changes', async (t) => {
     const root = fixture();
     try {
@@ -731,7 +1277,7 @@ test('legacy timestamp arguments cannot forge fresh confirmation', async () => {
 });
 
 
-test('G1 human-commit rejects staged installed bundle files despite explicit approval', async t => {
+test('human-commit rejects staged installed bundle files despite explicit approval', async t => {
     const root = fixture();
     try {
         const file = 'garda-agent-orchestrator/dist/formatter.js';
@@ -747,7 +1293,7 @@ test('G1 human-commit rejects staged installed bundle files despite explicit app
 });
 
 
-test('G1 installed commit hook rejects bundle staging even with GARDA_ALLOW_COMMIT=1', t => {
+test('the installed commit hook rejects staged bundle files even with GARDA_ALLOW_COMMIT=1', t => {
     const root = fixture();
     try {
         const file = 'garda-agent-orchestrator/dist/formatter.js';
@@ -776,7 +1322,7 @@ test('G1 installed commit hook rejects bundle staging even with GARDA_ALLOW_COMM
 });
 
 
-test('G1 installed guards accept untracking bundle files but reject removals mixed with bundle changes', () => {
+test('the commit guards accept untracking bundle files but reject removals mixed with bundle changes', () => {
     const root = fixture();
     const previous = process.env.GARDA_ALLOW_COMMIT;
     try {
@@ -814,7 +1360,7 @@ test('G1 installed guards accept untracking bundle files but reject removals mix
     }
 });
 
-test('confirmation-boundary ON revocation cannot fall back to supplied fresh confirmation', async (t) => {
+test('a commit stops when local commits are disabled during its hooks, even with a fresh confirmation', async (t) => {
     const root = fixture();
     try {
         auditFixture(t, root);
@@ -826,7 +1372,7 @@ test('confirmation-boundary ON revocation cannot fall back to supplied fresh con
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('confirmation-boundary OFF expires after hooks before commit publication', async (t) => {
+test('an operator confirmation that expires during the commit hooks publishes no commit', async (t) => {
     const root = fixture(false);
     const start = Date.now();
     try {
@@ -841,7 +1387,7 @@ test('confirmation-boundary OFF expires after hooks before commit publication', 
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('confirmation-boundary OFF expiry at acceptance append preserves HEAD without accepted proof', async (t) => {
+test('an operator confirmation that expires while acceptance is recorded keeps the commit without accepting it', async (t) => {
     const root = fixture(false);
     const start = Date.now();
     const append = taskEventsApi.appendMandatoryTaskEvent;
@@ -860,7 +1406,7 @@ test('confirmation-boundary OFF expiry at acceptance append preserves HEAD witho
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('confirmation-boundary OFF rejects a replaced private-key parent before Git publication', async (t) => {
+test('a confirmed commit stops when the folder of its private key is replaced before publication', async (t) => {
     const root = fixture(false);
     const open = filesystemApi.openSync;
     let replaced = false;
@@ -883,7 +1429,7 @@ test('confirmation-boundary OFF rejects a replaced private-key parent before Git
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('confirmation-boundary OFF reuses a stable concurrent key without overwriting it', async (t) => {
+test('a confirmed commit reuses a private key that another process created first', async (t) => {
     const root = fixture(false);
     const open = filesystemApi.openSync;
     let keyPath = '';
@@ -903,4 +1449,36 @@ test('confirmation-boundary OFF reuses a stable concurrent key without overwriti
         assert.equal(fs.readFileSync(keyPath, 'utf8'), expected);
         assert.equal(sourceAcceptanceEvents(root).length, 1);
     } finally { t.mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const source of ['git_auto', 'git_staged_only', 'git_staged_plus_untracked'])
+test('native commit refuses a force-added task file dropped from the index after review with ' + source, async t => {
+    const root = fixture();
+    try {
+        fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\nextra.txt\n');
+        fs.writeFileSync(path.join(root, 'extra.txt'), 'reviewed');
+        runGit(root, ['add', '-f', '--', 'extra.txt']);
+        auditFixture(t, root, 'PASS', 'PASS', source !== 'git_auto', ['accepted.txt', 'extra.txt'], null, undefined, source);
+        runGit(root, ['reset', '--', 'extra.txt']);
+        const head = runGit(root, ['rev-parse', 'HEAD']).stdout;
+        const commit = () => runHumanCommitCommand(['--task-id', TASK_ID, '-m', 'test: complete task'], { cwd: root });
+        await assert.rejects(commit, /extra\.txt/u);
+        assert.equal(runGit(root, ['rev-parse', 'HEAD']).stdout, head);
+        runGit(root, ['add', '-f', '--', 'extra.txt']);
+        assert.equal(await commit(), 0);
+        assert.equal(runGit(root, ['show', 'HEAD:extra.txt']).stdout.trim(), 'reviewed');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const trustMode of [true, false]) test('native commit accepts a new executable with core.filemode=' + trustMode, { skip: process.platform === 'win32' }, async t => {
+    const root = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    runGit(root, ['config', 'core.filemode', String(trustMode)]);
+    const file = path.join(root, 'accepted.txt');
+    fs.chmodSync(file, 0o755);
+    auditFixture(t, root);
+    runGit(root, ['add', 'accepted.txt']);
+    const args = ['--task-id', TASK_ID, '-m', 'test: new executable'];
+    assert.equal(await runHumanCommitCommand(args, { cwd: root }), 0);
+    assert.match(runGit(root, ['ls-tree', 'HEAD', 'accepted.txt']).stdout, trustMode ? /^100755 blob /u : /^100644 blob /u);
 });

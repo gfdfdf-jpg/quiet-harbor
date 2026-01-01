@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -76,7 +77,8 @@ function combinedCliOutput(result: ReturnType<typeof spawnSync>): string {
 }
 
 function readPrintedCommand(output: string): string {
-    const match = /^  Command: (.+)$/mu.exec(output);
+    // The default answer states one action; with --verbose the gate command follows as the single-step detail.
+    const match = /^(?:Commands|Single-step alternative):\n {2}[^\n]+?: (node [^\n]+)$/mu.exec(output);
     assert.ok(match, output);
     return match[1].trim();
 }
@@ -94,6 +96,7 @@ function createTempRepo(): string {
         '# code-review fixture\n',
         'utf8'
     );
+    seedCompletedAgentInitialization(root);
     seedRuleFiles(root);
     writeTestCompileFixture(root);
     const workflowConfig = buildDefaultWorkflowConfig();
@@ -157,10 +160,12 @@ function withDefaultTaskModeRouting<T extends { repoRoot?: string; provider?: un
 }
 
 function runEnterTaskMode(options: Parameters<typeof runEnterTaskModeCommand>[0]) {
-    return runEnterTaskModeCommand(withDefaultTaskModeRouting({
+    const result = runEnterTaskModeCommand(withDefaultTaskModeRouting({
         startBanner: 'Garda captures my mind',
         ...options
     }));
+    assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+    return result;
 }
 
 function seedRuleFiles(repoRoot: string): void {
@@ -327,6 +332,8 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
         provider_bridge_exists: providerBridgePath !== null,
         routed_to: routedTo,
         execution_provider_source: 'explicit_provider',
+        reviewer_subagent_launch_status: 'launchable',
+        can_launch_subagents: true,
         runtime_identity_status: 'resolved',
         start_task_router_path: '.agents/workflows/start-task.md',
         start_task_router_exists: true,
@@ -558,7 +565,7 @@ async function setupZeroDiffReviewGateFixture(taskId: string): Promise<{
     return { repoRoot, preflightPath, commandsPath, outputFiltersPath };
 }
 
-describe('cli/commands/gates', () => {
+describe('tasks without changed files', () => {
     it('requires audited no-op evidence before zero-diff completion can pass', { concurrency: false }, async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903b';
@@ -620,7 +627,6 @@ describe('cli/commands/gates', () => {
         assert.equal(failedReviewResult.exitCode, EXIT_GATE_FAILURE);
         assert.ok(failedReviewResult.outputLines.some((line) => String(line).includes('zero-diff')));
 
-        // Record a no-op artifact to satisfy the guard
         const noOpResult = runRecordNoOpCommand({
             repoRoot,
             taskId,
@@ -631,8 +637,13 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(noOpResult.exitCode, 0);
 
-        // Execute the exact closeout command printed by next-step through the CLI boundary.
-        const nextStepResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--repo-root', '.']);
+        // The default answer states the closeout composite; the gate it covers is printed with --verbose.
+        const statedResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--repo-root', '.']);
+        const statedOutput = combinedCliOutput(statedResult);
+        assert.equal(statedResult.status, 0, statedOutput);
+        assert.match(statedOutput, new RegExp(`^Run closeout: node garda-agent-orchestrator/bin/garda\\.js task "${taskId}" finish `, 'mu'));
+        // Execute the exact closeout gate command printed by next-step through the CLI boundary.
+        const nextStepResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--verbose', '--repo-root', '.']);
         const nextStepOutput = combinedCliOutput(nextStepResult);
         assert.equal(nextStepResult.status, 0, nextStepOutput);
         const printedCommand = readPrintedCommand(nextStepOutput);
@@ -660,7 +671,6 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(docImpactResult.exitCode, 0);
 
-        // Completion gate should pass — no-op artifact was already recorded above
         const passedCompletion = runCompletionGate({
             repoRoot,
             preflightPath,

@@ -5,6 +5,13 @@
     "nativeLabel": "Français"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Vérifier l’état du système",
+    "systemStateCheckHelp": "Cette vérification lit toutes les tâches et peut prendre un certain temps.",
+    "systemStateCollecting": "Collecte des informations…",
+    "systemStateCheckingIntegrity": "Vérification de l’intégrité du système…",
+    "systemStateCheckError": "Impossible de vérifier l’état du système.",
+    "systemStateRetry": "Réessayer",
+    "taskDetailLoadError": "Impossible de charger les détails de la tâche.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Chargement du rapport sur l'espace de travail...",
     "tasksTab": "Tâches",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Moyen",
     "profileFindingLow": "Faible",
     "profileFindingResidualRisk": "Risque résiduel",
+    "profileFindingFixTogether": "Si un problème bloque la revue, corriger tous les problèmes de cette revue",
     "profileFollowUpTaskProfileTitle": "Profil des tâches de suivi",
     "profileFollowUpTaskProfileHelp": "Choisissez le profil des tâches F générées. Un niveau plus léger suit strict → équilibré → rapide ; rapide reste rapide. Les profils personnalisés et documentation uniquement héritent prudemment du parent.",
     "profileFollowUpTaskProfileMode": "Mode de sélection",
@@ -252,9 +260,13 @@
     "events": "Événements",
     "gatePass": "Gates réussis",
     "gateFail": "Gates échoués",
-    "fullSuiteState": "État de la validation complète",
-    "fullSuiteDuration": "Durée de la validation complète",
-    "fullSuiteTitle": "Validation complète",
+    "fullSuiteState": "État des tests de la tâche",
+    "fullSuiteDuration": "Durée des tests de la tâche",
+    "fullSuiteTitle": "Validation des tests de la tâche",
+    "fullSuiteTimelinePassed": "Les tests de la tâche ont réussi.",
+    "fullSuiteTimelineFailed": "Les tests de la tâche ont échoué.",
+    "fullSuiteTimelineWarned": "La validation des tests de la tâche a enregistré un avertissement.",
+    "fullSuiteTimelineSkipped": "La validation des tests de la tâche a été ignorée.",
     "fullSuiteCommand": "Commande",
     "fullSuitePlacement": "Emplacement",
     "fullSuiteFreshness": "Actualité",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Correction :",
     "taskCommandDiscard": "Clore sans exécution",
     "taskCommandDiscardDescription": "Clôt cette tâche en DONE via la porte protégée task-reset après nettoyage des artefacts d’exécution. Si nécessaire, l’UI locale prépare la disponibilité auditée de task-reset pour cette action confirmée et restaure le réglage précédemment désactivé.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Delai recommande pour la commande de validation complete:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Délai recommandé pour la commande de tests de la tâche :",
     "fullSuiteTimeoutForecastRecentRuns": "derniers",
     "fullSuiteTimeoutForecastRunsAverage": "execution(s), moyenne",
     "fullSuiteTimeoutForecastMaximum": "maximum",
     "fullSuiteTimeoutForecastSafetyMargin": "marge de securite au-dessus du maximum",
     "fullSuiteTimeoutForecastMinimum": "20%, mais au moins 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "aucun historique recent correspondant pour la validation complete; le delai configure est utilise",
+    "fullSuiteTimeoutForecastConfiguredReason": "Aucun historique récent de durée des tests de la tâche ne correspond ; le délai configuré est utilisé",
     "fullSuiteTimeoutBlocker": "Le délai bloque la tâche",
     "fullSuiteTimeoutRetryCount": "Nombre de nouvelles tentatives après délai",
     "fullSuiteTimeoutMaxAttempts": "Nombre maximal de tentatives après délai",
@@ -424,6 +436,18 @@
     "repair-locks-cleanup-stale": {
       "label": "Nettoyer les verrous obsolètes",
       "description": "Supprime uniquement les verrous task-event et review-artifact que Garda classe comme obsolètes."
+    }
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Les délais des tests de la tâche répétés sont signalés comme avertissement et ne bloquent pas la fin."
+        },
+        "false": {
+          "description": "Les délais des tests de la tâche répétés bloquent la fin de tâche et proposent une tâche de correction."
+        }
+      }
     }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {

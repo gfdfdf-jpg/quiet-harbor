@@ -68,7 +68,7 @@
     "description": "Comando di compilazione, build o type-check registrato nella configurazione del workflow durante l'inizializzazione."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Comando suite completa impostato",
+    "label": "Comando dei test dell’attività impostato all’inizializzazione",
     "description": "Comando di test registrato nella configurazione del workflow durante l'inizializzazione."
   },
   "reinit": {

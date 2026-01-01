@@ -1,27 +1,25 @@
 import * as path from 'node:path';
+export { EXECUTION_PROVIDER_NAME_MAX_LENGTH, normalizeExecutionProviderId } from './execution-provider';
 
 /**
  * Canonical provider registry — the single source of truth for all provider
- * identities, entrypoints, aliases, bridge paths, and reviewer routing policy.
+ * identities, entrypoints, aliases, bridge paths, and legacy installation metadata.
  *
  * Every runtime helper that needs provider metadata MUST derive it from this
  * module instead of maintaining separate hardcoded lists.
  */
 
-export type ReviewerCapabilityTier = 'delegation_required' | 'delegation_conditional' | 'single_agent_only';
 export type ProviderBridgeProfileVariant = 'standard' | 'compact_router';
 export type ProviderBridgeSelfReferenceRequirement = 'none' | 'bridge_path';
 
-export interface ReviewOutputCorrectionProviderCapabilities {
-    readonly liveReviewerContinuation: boolean;
-    readonly apiConversationContinuation: boolean;
-}
-
 export interface ProviderEnvironmentDetection {
-    /** Environment variables that identify this runtime provider when set. */
+    /** Session markers: variables the provider sets in the shells its agent runs. Only these identify the runtime. */
     readonly markers: readonly string[];
-    /** Lower numbers are checked first when several provider markers are present. */
-    readonly priority: number;
+    /**
+     * Host markers: config-path or IDE variables that can be set globally or in any terminal (for example
+     * `CODEX_HOME`). They never identify the runtime provider; they still mark a possible agent shell.
+     */
+    readonly hostMarkers?: readonly string[];
 }
 
 export interface ProviderEntry {
@@ -31,18 +29,16 @@ export interface ProviderEntry {
     readonly displayLabel: string;
     /** Optional provider label used in generated reviewer-launch instructions. */
     readonly reviewerLaunchLabel?: string;
-    /** Canonical root entrypoint file for this provider. */
+    /** Native instruction file read by the provider. */
     readonly entrypointFile: string;
-    /** Reviewer routing capability tier. */
-    readonly reviewerCapabilityTier: ReviewerCapabilityTier;
-    /** Historical model-provider identities need an explicitly selected concrete client. */
+    /** Canonical rule file when the native entrypoint imports it. */
+    readonly canonicalEntrypointFile?: string;
+    readonly entrypointIgnoreDirectory?: string;
+    /** Legacy model names can also declare a separate client. */
     readonly requiresHostClient?: boolean;
-    /** Optional provider-specific delegated reviewer launch guidance. */
-    readonly delegatedReviewerLaunchInstruction?: string;
-    /** Provider-controller capabilities that remain available through reviewer-output validation. */
-    readonly reviewOutputCorrectionCapabilities?: ReviewOutputCorrectionProviderCapabilities;
     /** Provider orchestrator bridge definition (null when the provider has no dedicated bridge). */
     readonly bridge: ProviderBridgeDefinition | null;
+    readonly reviewSkillBridgeHost?: boolean;
     /** Optional environment-marker based runtime detection metadata. */
     readonly environmentDetection?: ProviderEnvironmentDetection;
     /** Known alias tokens for normalizeAgentEntrypointToken. */
@@ -55,7 +51,6 @@ export interface ProviderBridgeDefinition {
     readonly gitignoreEntries: readonly string[];
     readonly entrypointCoveredByDirectoryIgnore: boolean;
     readonly profileVariant: ProviderBridgeProfileVariant;
-    readonly reviewSkillBridgeHost: boolean;
     readonly selfReferenceRequirement: ProviderBridgeSelfReferenceRequirement;
 }
 
@@ -83,7 +78,7 @@ function normalizeProviderLookupToken(value: unknown): string {
 }
 
 function validateProviderEntries(entries: readonly ProviderEntry[]): void {
-    const reviewSkillBridgeHosts = entries.filter((entry) => entry.bridge?.reviewSkillBridgeHost);
+    const reviewSkillBridgeHosts = entries.filter((entry) => entry.reviewSkillBridgeHost);
     if (reviewSkillBridgeHosts.length !== 1) {
         throw new Error(
             `Provider registry must define exactly one review-skill bridge host; found ${reviewSkillBridgeHosts.length}.`
@@ -94,13 +89,6 @@ function validateProviderEntries(entries: readonly ProviderEntry[]): void {
     const environmentMarkerOwners = new Map<string, string>();
 
     for (const entry of entries) {
-        if (!entry.reviewerLaunchLabel?.trim()) {
-            throw new Error(`Delegation-required provider '${entry.id}' is missing reviewerLaunchLabel.`);
-        }
-        if (!entry.delegatedReviewerLaunchInstruction?.trim()) {
-            throw new Error(`Delegation-required provider '${entry.id}' is missing delegatedReviewerLaunchInstruction.`);
-        }
-
         const aliasCandidates = [entry.id, entry.displayLabel, ...entry.aliases];
         for (const alias of aliasCandidates) {
             const normalizedAlias = normalizeProviderLookupToken(alias);
@@ -116,7 +104,10 @@ function validateProviderEntries(entries: readonly ProviderEntry[]): void {
             aliasOwners.set(normalizedAlias, entry.id);
         }
 
-        for (const marker of entry.environmentDetection?.markers || []) {
+        for (const marker of [
+            ...entry.environmentDetection?.markers || [],
+            ...entry.environmentDetection?.hostMarkers || []
+        ]) {
             const normalizedMarker = String(marker || '').trim().toUpperCase();
             if (!normalizedMarker) {
                 throw new Error(`Provider '${entry.id}' has an empty environment detection marker.`);
@@ -184,13 +175,13 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Claude',
         reviewerLaunchLabel: 'Claude Code',
         entrypointFile: 'CLAUDE.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via Agent tool (`fork_context=false`).',
+        canonicalEntrypointFile: 'AGENTS.md',
         bridge: null,
         environmentDetection: {
-            // CLAUDECODE=1 is set in every Claude Code agent shell; the SSE port exists only with an attached IDE.
-            markers: ['CLAUDECODE', 'CLAUDE_CODE_SSE_PORT'],
-            priority: 40
+            // CLAUDECODE=1 is set in every Claude Code agent shell. The IDE extension exports the SSE port to
+            // every integrated terminal, so it does not identify a Claude Code session.
+            markers: ['CLAUDECODE'],
+            hostMarkers: ['CLAUDE_CODE_SSE_PORT']
         },
         aliases: ['claude', 'claude.md']
     },
@@ -199,16 +190,11 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Codex',
         reviewerLaunchLabel: 'Codex',
         entrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'use the current Codex client\'s declared subagent tool and schema; when collaboration.spawn_agent is exposed, launch a new reviewer with fork_turns="none". Other Codex surfaces must use their declared isolation option (fork_context=false only if exposed); never infer launch capability from the provider label. Pass the exact reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath (not ReviewerLaunchArtifactPath control metadata); if no fresh isolated launch is available, stop and report the blocker.',
-        reviewOutputCorrectionCapabilities: {
-            liveReviewerContinuation: true,
-            apiConversationContinuation: false
-        },
         bridge: null,
         environmentDetection: {
-            markers: ['CODEX_THREAD_ID', 'CODEX_HOME'],
-            priority: 30
+            // CODEX_HOME only points at the Codex config directory and is often a global user variable.
+            markers: ['CODEX_THREAD_ID'],
+            hostMarkers: ['CODEX_HOME']
         },
         aliases: ['codex', 'agents', 'agents.md']
     },
@@ -217,12 +203,9 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Cursor',
         reviewerLaunchLabel: 'Cursor',
         entrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         environmentDetection: {
-            markers: ['CURSOR_TRACE_ID', 'CURSOR_AGENT'],
-            priority: 50
+            markers: ['CURSOR_TRACE_ID', 'CURSOR_AGENT']
         },
         aliases: ['cursor']
     },
@@ -232,8 +215,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         requiresHostClient: true,
         reviewerLaunchLabel: 'DeepSeek',
         entrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         aliases: [
             'deepseek',
@@ -253,13 +234,10 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Gemini',
         reviewerLaunchLabel: 'Gemini',
         entrypointFile: 'GEMINI.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         environmentDetection: {
             // Gemini CLI sets GEMINI_CLI=1 in the shells it runs.
-            markers: ['GEMINI_CLI'],
-            priority: 45
+            markers: ['GEMINI_CLI']
         },
         aliases: ['gemini', 'gemini.md']
     },
@@ -268,12 +246,9 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Qwen',
         reviewerLaunchLabel: 'Qwen',
         entrypointFile: 'QWEN.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         environmentDetection: {
-            markers: ['QWEN_CODE'],
-            priority: 20
+            markers: ['QWEN_CODE']
         },
         aliases: ['qwen', 'qwen.md']
     },
@@ -282,20 +257,10 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'GitHub Copilot',
         reviewerLaunchLabel: 'GitHub Copilot CLI',
         entrypointFile: '.github/copilot-instructions.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via `task` tool with `agent_type=\"general-purpose\"` (one reviewer per isolated task run).',
-        bridge: {
-            orchestratorRelativePath: '.github/agents/orchestrator.md',
-            managedDirectoryRelativePath: '.github/agents',
-            gitignoreEntries: ['.github/agents/', '.github/copilot-instructions.md'],
-            entrypointCoveredByDirectoryIgnore: false,
-            profileVariant: 'standard',
-            reviewSkillBridgeHost: true,
-            selfReferenceRequirement: 'none'
-        },
+        bridge: null,
+        reviewSkillBridgeHost: true,
         environmentDetection: {
-            markers: COPILOT_PROVIDER_ENV_KEYS,
-            priority: 10
+            markers: COPILOT_PROVIDER_ENV_KEYS
         },
         aliases: [
             'githubcopilot',
@@ -329,15 +294,12 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Windsurf',
         reviewerLaunchLabel: 'Windsurf',
         entrypointFile: '.windsurf/rules/rules.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: {
             orchestratorRelativePath: '.windsurf/agents/orchestrator.md',
             managedDirectoryRelativePath: '.windsurf/agents',
             gitignoreEntries: ['.windsurf/'],
             entrypointCoveredByDirectoryIgnore: true,
             profileVariant: 'standard',
-            reviewSkillBridgeHost: false,
             selfReferenceRequirement: 'none'
         },
         aliases: ['windsurf', '.windsurf/rules/rules.md']
@@ -347,17 +309,8 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Junie',
         reviewerLaunchLabel: 'Junie',
         entrypointFile: '.junie/guidelines.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
-        bridge: {
-            orchestratorRelativePath: '.junie/agents/orchestrator.md',
-            managedDirectoryRelativePath: '.junie/agents',
-            gitignoreEntries: ['.junie/'],
-            entrypointCoveredByDirectoryIgnore: true,
-            profileVariant: 'standard',
-            reviewSkillBridgeHost: false,
-            selfReferenceRequirement: 'none'
-        },
+        entrypointIgnoreDirectory: '.junie/',
+        bridge: null,
         aliases: ['junie', '.junie/guidelines.md']
     },
     {
@@ -365,15 +318,12 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Antigravity',
         reviewerLaunchLabel: 'Antigravity',
         entrypointFile: '.antigravity/rules.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: {
             orchestratorRelativePath: '.antigravity/agents/orchestrator.md',
             managedDirectoryRelativePath: '.antigravity/agents',
             gitignoreEntries: ['.antigravity/'],
             entrypointCoveredByDirectoryIgnore: true,
             profileVariant: 'compact_router',
-            reviewSkillBridgeHost: false,
             selfReferenceRequirement: 'bridge_path'
         },
         aliases: ['antigravity', '.antigravity/rules.md']
@@ -395,17 +345,6 @@ export function getProviderEntryById(providerId: string): ProviderEntry | null {
     return PROVIDER_ENTRIES.find((entry) => entry.id.toLowerCase() === normalizedProviderId) || null;
 }
 
-/** Returns provider-controller correction transports available through output validation. */
-export function getReviewOutputCorrectionProviderCapabilities(
-    providerId: string
-): ReviewOutputCorrectionProviderCapabilities {
-    const capabilities = getProviderEntryById(providerId)?.reviewOutputCorrectionCapabilities;
-    return capabilities || {
-        liveReviewerContinuation: false,
-        apiConversationContinuation: false
-    };
-}
-
 /** Normalizes canonical ids, display labels, and explicit aliases to a canonical provider id. */
 export function normalizeProviderId(value: unknown): string | null {
     const normalizedInput = normalizeProviderLookupToken(value);
@@ -424,12 +363,21 @@ export function normalizeProviderId(value: unknown): string | null {
 }
 
 /** Returns one provider entry by orchestrator bridge path (case-insensitive). */
+export const RETIRED_PROVIDER_ORCHESTRATOR_PROFILES = {
+    '.github/agents/orchestrator.md': 'GitHubCopilot',
+    '.junie/agents/orchestrator.md': 'Junie'
+} as const;
+
 export function getProviderEntryByBridgePath(bridgeRelativePath: string): ProviderEntry | null {
     const normalizedBridgePath = String(bridgeRelativePath || '').trim().replace(/\\/g, '/').toLowerCase();
     if (!normalizedBridgePath) {
         return null;
     }
+    const retiredProvider = Object.hasOwn(RETIRED_PROVIDER_ORCHESTRATOR_PROFILES, normalizedBridgePath)
+        ? RETIRED_PROVIDER_ORCHESTRATOR_PROFILES[normalizedBridgePath as keyof typeof RETIRED_PROVIDER_ORCHESTRATOR_PROFILES]
+        : null;
     return PROVIDER_ENTRIES.find((entry) => (
+        entry.id === retiredProvider ||
         entry.bridge?.orchestratorRelativePath.replace(/\\/g, '/').toLowerCase() === normalizedBridgePath
     )) || null;
 }
@@ -452,47 +400,25 @@ export function formatProviderIdList(separator = ', '): string {
     return getProviderIds().join(separator);
 }
 
+/** Every provider environment marker, session and host markers alike (agent-shell guards use the full list). */
 export function getProviderEnvironmentDetectionMarkers(): readonly string[] {
     const markers = new Set<string>();
     for (const entry of PROVIDER_ENTRIES) {
-        for (const marker of entry.environmentDetection?.markers || []) {
+        for (const marker of [
+            ...entry.environmentDetection?.markers || [],
+            ...entry.environmentDetection?.hostMarkers || []
+        ]) {
             markers.add(marker);
         }
     }
     return Object.freeze([...markers]);
 }
 
-export function getProviderRuntimeEnvironmentKeys(): readonly string[] {
-    return Object.freeze(['GARDA_EXECUTION_PROVIDER', ...getProviderEnvironmentDetectionMarkers()]);
-}
-
-export function resolveProviderFromEnvironment(
-    env: NodeJS.ProcessEnv = process.env
-): string | null {
-    const explicitProvider = normalizeProviderId(env.GARDA_EXECUTION_PROVIDER);
-    if (explicitProvider) {
-        return explicitProvider;
-    }
-
-    const candidates = PROVIDER_ENTRIES
-        .filter((entry) => entry.environmentDetection)
-        .sort((left, right) => (
-            left.environmentDetection!.priority - right.environmentDetection!.priority
-        ));
-
-    for (const entry of candidates) {
-        if (entry.environmentDetection!.markers.some((key) => env[key])) {
-            return entry.id;
-        }
-    }
-    return null;
-}
-
 /** Map: provider id → entrypoint file. */
 export function getProviderEntrypointMap(): Readonly<Record<string, string>> {
     const map: Record<string, string> = {};
     for (const entry of PROVIDER_ENTRIES) {
-        map[entry.id] = entry.entrypointFile;
+        map[entry.id] = entry.canonicalEntrypointFile ?? entry.entrypointFile;
     }
     return Object.freeze(map);
 }
@@ -504,11 +430,6 @@ export function getProviderEntrypointFiles(): readonly string[] {
         files.add(entry.entrypointFile);
     }
     return Object.freeze([...files]);
-}
-
-/** Returns the canonical entrypoint file for one provider id. */
-export function getProviderEntrypointFileById(providerId: string): string | null {
-    return getProviderEntryById(providerId)?.entrypointFile ?? null;
 }
 
 /** Returns every provider entry that shares one canonical entrypoint file. */
@@ -538,14 +459,9 @@ export function getProviderBridgeEntries(): readonly ProviderEntry[] {
     return PROVIDER_ENTRIES.filter((entry) => entry.bridge !== null);
 }
 
-/** Returns the single provider that hosts GitHub review-skill bridge profiles. */
-export function getReviewSkillBridgeHostEntry(): ProviderEntry | null {
-    return getProviderBridgeEntries().find((entry) => entry.bridge!.reviewSkillBridgeHost) || null;
-}
-
 /** Returns the unique review-skill bridge host entry or throws when the registry is inconsistent. */
 export function getRequiredReviewSkillBridgeHostEntry(): ProviderEntry {
-    const hostEntries = getProviderBridgeEntries().filter((entry) => entry.bridge!.reviewSkillBridgeHost);
+    const hostEntries = PROVIDER_ENTRIES.filter((entry) => entry.reviewSkillBridgeHost);
     if (hostEntries.length !== 1) {
         throw new Error(
             `Provider registry must define exactly one review-skill bridge host; found ${hostEntries.length}.`
@@ -573,16 +489,11 @@ export function getProviderBridgeDirectoryPaths(): readonly string[] {
  * so adding the file path separately would duplicate provider metadata.
  */
 export function getDirectoryScopedProviderEntrypointFiles(): readonly string[] {
-    const scopedEntrypoints = new Set<string>();
+    const scopedEntrypoints = new Set(PROVIDER_ENTRIES.filter(entry => entry.entrypointIgnoreDirectory).map(entry => entry.entrypointFile));
     for (const entry of getProviderBridgeEntries()) {
         if (entry.bridge!.entrypointCoveredByDirectoryIgnore) {
             scopedEntrypoints.add(entry.entrypointFile);
         }
     }
     return Object.freeze([...scopedEntrypoints].sort());
-}
-
-/** Returns the reviewer capability tier for a given canonical provider id. */
-export function getReviewerCapabilityTier(providerId: string): ReviewerCapabilityTier | null {
-    return getProviderEntryById(providerId)?.reviewerCapabilityTier ?? null;
 }

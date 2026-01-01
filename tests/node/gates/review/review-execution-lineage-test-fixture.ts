@@ -44,7 +44,7 @@ function preflightScopeSha256(preflight: Record<string, unknown>): string {
     return /^[a-f0-9]{64}$/u.test(value) ? value : 'd'.repeat(64);
 }
 
-export interface Schema4ReviewPackage {
+interface Schema4ReviewPackage {
     artifactPath: string;
     artifactSha256: string;
     context: Record<string, unknown>;

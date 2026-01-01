@@ -1,3 +1,6 @@
+import { checkGroupedPublicationRegistry, latestPublishedLanes } from './review-follow-up-lineage';
+import { resolveRetainedGroupedObligations } from './review-follow-up-history';
+import { normalizeSha256, retainedItemMatches } from './review-follow-up-obligations';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -8,13 +11,10 @@ import { isPlainRecord } from '../../core/records';
 import { readTaskQueueEntries, type TaskQueueEntry } from '../../core/task-queue-read';
 import type { ReviewFollowUpMaterializationMode } from '../../policy/profile-resolver';
 
+export { normalizeSha256 };
+
 function fileExists(filePath: string): boolean {
     return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
-}
-
-export function normalizeSha256(value: unknown): string | null {
-    const normalized = String(value || '').trim().toLowerCase();
-    return /^[0-9a-f]{64}$/u.test(normalized) ? normalized : null;
 }
 
 export function sha256JsonPayload(value: unknown): string {
@@ -192,7 +192,8 @@ function buildGroupedReviewFollowUpSourceBindingSha256(
         validation_result_sha256: validationResultSha256,
         receipt_sha256: receiptSha256,
         disposition_artifact_sha256: dispositionArtifactSha256,
-        disposition_result_sha256: dispositionResultSha256
+        disposition_result_sha256: dispositionResultSha256,
+        ...(artifact.retained_reviews !== undefined ? { retained_reviews: artifact.retained_reviews } : {})
     });
 }
 
@@ -259,7 +260,6 @@ function buildExpectedDispositionFollowUpFingerprintIndex(params: {
     taskId: string;
     reviewType: string;
     expectedFollowUpCount: number;
-    extraItems?: Record<string, unknown>[];
 }): Map<string, string> | null {
     if (params.dispositionArtifact.task_id !== params.taskId || params.dispositionArtifact.review_type !== params.reviewType) {
         return null;
@@ -278,7 +278,6 @@ function buildExpectedDispositionFollowUpFingerprintIndex(params: {
             isPlainRecord(item) && item.action === 'create_follow_up'
         ))
         : [];
-    dispositionItems.push(...(params.extraItems || []));
     if (dispositionItems.length !== params.expectedFollowUpCount) {
         return null;
     }
@@ -327,7 +326,15 @@ export function followUpArtifactMatchesCurrentTaskQueue(params: {
     }
     const sourceCount = Array.isArray(params.dispositionArtifact.items)
         ? params.dispositionArtifact.items.filter(item => isPlainRecord(item) && item.action === 'create_follow_up').length : 0;
-    const expectedCount = sourceCount;
+    const retained = resolveRetainedGroupedObligations({ ...params, repoRoot: params.repoRoot });
+    if (!retained) return false;
+    const expectedFingerprints = buildExpectedDispositionFollowUpFingerprintIndex({
+        ...params, expectedFollowUpCount: sourceCount
+    });
+    if (!expectedFingerprints || expectedFingerprints.size !== sourceCount) return false;
+    const currentFingerprints = new Set(expectedFingerprints.values());
+    for (const fingerprint of currentFingerprints) retained.obligations.delete(fingerprint);
+    const expectedCount = sourceCount + retained.obligations.size;
     // Callers may hold either the review-only disposition count or the complete lane registry count.
     if (params.expectedFollowUpCount !== sourceCount && params.expectedFollowUpCount !== expectedCount) return false;
     const items = Array.isArray(params.artifact.items) ? params.artifact.items : [];
@@ -350,17 +357,6 @@ export function followUpArtifactMatchesCurrentTaskQueue(params: {
     if (followUpItems.length !== expectedCount) {
         return false;
     }
-    const expectedFingerprints = buildExpectedDispositionFollowUpFingerprintIndex({
-        dispositionArtifact: params.dispositionArtifact,
-        dispositionArtifactSha256: params.dispositionArtifactSha256,
-        taskId: params.taskId,
-        reviewType: params.reviewType,
-        expectedFollowUpCount: expectedCount,
-        extraItems: []
-    });
-    if (!expectedFingerprints || expectedFingerprints.size !== expectedCount) {
-        return false;
-    }
     if (followUpItems.length === 0) {
         return expectedCount === 0 && params.artifact.status === 'NOT_REQUIRED';
     }
@@ -376,6 +372,7 @@ export function followUpArtifactMatchesCurrentTaskQueue(params: {
         const taskId = typeof item.task_id === 'string' ? item.task_id.trim() : '';
         const fingerprint = normalizeSha256(item.fingerprint);
         const sourceItemKey = followUpArtifactItemKey(item);
+        const historical = fingerprint ? retained.obligations.get(fingerprint) : null;
         const expectedFingerprint = sourceItemKey ? expectedFingerprints.get(sourceItemKey) : null;
         const materializationStatus = typeof item.materialization_status === 'string'
             ? item.materialization_status
@@ -384,18 +381,18 @@ export function followUpArtifactMatchesCurrentTaskQueue(params: {
             !taskId
             || !fingerprint
             || !sourceItemKey
-            || sourceItemKeys.has(sourceItemKey)
+            || (!historical && sourceItemKeys.has(sourceItemKey))
             || (params.materializationMode === 'per_finding' && taskIds.has(taskId))
             || fingerprints.has(fingerprint)
         ) {
             return false;
         }
-        sourceItemKeys.add(sourceItemKey);
+        if (!historical) sourceItemKeys.add(sourceItemKey);
         taskIds.add(taskId);
         fingerprints.add(fingerprint);
         return (
             ['created', 'already_materialized'].includes(materializationStatus)
-            && fingerprint === expectedFingerprint
+            && (historical ? retainedItemMatches(item, historical) : fingerprint === expectedFingerprint)
             && (params.materializationMode === 'grouped_by_parent'
                 ? true
                 : taskQueueHasFollowUpFingerprint(
@@ -437,3 +434,16 @@ export function followUpArtifactMatchesCurrentTaskQueue(params: {
     );
 }
 
+
+/** Queue agreement alone cannot establish which receipts and obligations were published. */
+export function publishedFollowUpArtifactMatchesCurrentTaskQueue(
+    params: Parameters<typeof followUpArtifactMatchesCurrentTaskQueue>[0]
+): boolean {
+    if (!followUpArtifactMatchesCurrentTaskQueue(params)) return false;
+    if (params.materializationMode !== 'grouped_by_parent') return true;
+    if (!params.repoRoot) return false;
+    const publications = checkGroupedPublicationRegistry(params.repoRoot, params.taskId);
+    if (!publications) return false;
+    const published = latestPublishedLanes(publications).get(normalizePath(path.relative(params.repoRoot, params.followUpArtifactPath)));
+    return published ? published.artifact_sha256 === sha256JsonPayload(params.artifact) : params.artifact.retained_reviews === undefined;
+}

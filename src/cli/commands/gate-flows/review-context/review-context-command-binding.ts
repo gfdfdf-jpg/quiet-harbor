@@ -199,8 +199,7 @@ export function resolveBuildReviewContextCommandInputs(
                 repoRoot,
                 taskId,
                 taskModePath,
-                taskModeEvidence,
-                allowLegacyFallback: true
+                taskModeEvidence
             })
         )
         : null;

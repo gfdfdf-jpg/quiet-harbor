@@ -7,7 +7,7 @@ import { WALK_SCENARIOS } from '../../../../synthetic/engine/walk-scenarios';
 import type { SweepDisturbance } from '../../../../synthetic/engine/walk-sweep';
 import { removeWalkDirectory } from '../../../../synthetic/engine/walk-checkpoint';
 
-// The stand's corrupt-artifact disturbance, applied to the code lane's recreated reviewer templates.
+// Damages a recreated reviewer template of the code review.
 function corruptTemplate(name: 'prompt-template' | 'output-template'): SweepDisturbance {
     return { kind: 'corrupt-artifact', artifact: { path: 'garda-agent-orchestrator/runtime/reviews/T-WALK-code-' + name + '.md', kind: 'report' } };
 }

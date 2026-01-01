@@ -90,10 +90,40 @@ function indexSnapshot(repoRoot: string): string {
     return digest(runGitBinary(repoRoot, ['ls-files', '--stage', '-z'], { timeoutMs: 30_000, maxBuffer: MAX_ARTIFACT_BYTES }));
 }
 
+/** A retained capture taken at another HEAD can no longer be restored; decomposition does not reuse it. */
+export interface StaleRetainedWipResult {
+    status: 'STALE';
+    manifest_path: string;
+    manifest_sha256: string;
+    base_commit: string;
+    head_commit: string;
+    tracked_files: string[];
+    untracked_files: string[];
+    violations: string[];
+}
+
+/** The current suspended capture when HEAD moved after it was taken; null when it is current or absent. */
+export function readStaleRetainedWip(params: {
+    repoRoot: string; taskId: string; preflightPath: string; guardKind: SplitRequiredWipGuardKind
+}): { path: string; baseCommit: string; headCommit: string } | null {
+    const repoRoot = path.resolve(params.repoRoot);
+    const current = findCurrentCapturedManifest({ ...params, repoRoot });
+    if (!current) return null;
+    let headCommit: string;
+    try {
+        headCommit = getHeadCommit(repoRoot);
+    } catch {
+        return null;
+    }
+    return headCommit !== current.manifest.base_commit
+        ? { path: current.path, baseCommit: current.manifest.base_commit, headCommit }
+        : null;
+}
+
 /** Reuse preserved parent evidence; selected child-owned restoration is not a new capture. */
 export function reuseRetainedWipForDecomposition(params: {
     repoRoot: string; taskId: string; preflightPath: string; guardKind: SplitRequiredWipGuardKind
-}): SplitRequiredWipCaptureResult | null {
+}): SplitRequiredWipCaptureResult | StaleRetainedWipResult | null {
     const repoRoot = path.resolve(params.repoRoot);
     const current = findCurrentCapturedManifest({ ...params, repoRoot });
     if (!current) return null;
@@ -103,7 +133,16 @@ export function reuseRetainedWipForDecomposition(params: {
         const authenticated = authenticateCapture(repoRoot, current.path, current.manifest);
         manifestSha256 = authenticated.manifestSha256;
         const head = getHeadCommit(repoRoot);
-        if (head !== current.manifest.base_commit) throw new Error('retained WIP HEAD identity changed.');
+        if (head !== current.manifest.base_commit) {
+            // Other commits moved HEAD after the capture: the WIP cannot be restored, so it is not reused.
+            return {
+                status: 'STALE', manifest_path: normalizePath(current.path), manifest_sha256: manifestSha256,
+                base_commit: current.manifest.base_commit, head_commit: head,
+                tracked_files: current.manifest.tracked_files.map(entry => entry.path).sort(),
+                untracked_files: current.manifest.untracked_files.map(entry => entry.path).sort(),
+                violations: ['retained WIP HEAD identity changed.']
+            };
+        }
         const before = workspaceSnapshot(repoRoot, current.manifest);
         const indexBefore = indexSnapshot(repoRoot);
         const violations = validateSequentialRestoreWorkspace(repoRoot, current.manifest, {

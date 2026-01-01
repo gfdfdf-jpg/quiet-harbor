@@ -25,6 +25,7 @@ import {
     seedRemediationRepoBase,
     seedTaskQueue,
     writePreflight,
+    writeProtectedControlPlaneManifest,
     writeReviewCapabilitiesConfig,
     writeSimpleCompileCommandsFile
 } from './gates-review-cycle-fixtures';
@@ -36,6 +37,8 @@ describe('cli/commands/gates – review-cycle recovery suite', () => {
         markAsSourceCheckout(repoRoot);
         const taskId = 'T-903b-restart-review-cycle-missing-task-entry';
         seedRemediationRepoBase(repoRoot);
+        markAsSourceCheckout(repoRoot);
+        writeProtectedControlPlaneManifest(repoRoot);
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot, 'Codex');

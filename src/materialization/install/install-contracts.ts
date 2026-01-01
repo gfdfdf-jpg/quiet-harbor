@@ -7,6 +7,7 @@ export interface RunInstallOptions {
     targetRoot: string;
     bundleRoot: string;
     dryRun?: boolean;
+    previewAnswers?: unknown;
     preserveExisting?: boolean;
     alignExisting?: boolean;
     runInit?: boolean;

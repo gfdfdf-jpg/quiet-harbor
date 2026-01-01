@@ -1,5 +1,6 @@
 import * as gateHelpers from '../../../../gates/shared/helpers';
 import { buildOperatorNextActionBlock } from '../../../../gates/shared/operator-action-output';
+import { describePendingReason } from './review-cycle-dependency-block';
 
 interface PreparedReviewContextSummary {
     reviewType: string;
@@ -37,6 +38,8 @@ export function buildCoherentCycleRestartedOutput(input: {
     taskModePath: string;
     preflightPath: string;
     restartArtifactPath: string;
+    /** Files added to the task before they exist; the restart then ran no compile. */
+    awaitedFiles: readonly string[];
     detectionSource: string;
     plannedChangedFilesCount: number;
     changedFilesCount: unknown;
@@ -45,12 +48,15 @@ export function buildCoherentCycleRestartedOutput(input: {
     preflightChangedFilesCount: number;
     preflightRequiredReviewTypes: readonly string[];
 }): string[] {
+    const awaited = input.awaitedFiles.join(', ');
     return [
         ...buildOperatorNextActionBlock({
             status: 'PASSED',
             gate: 'next-step',
-            action: 'Rerun the navigator for the refreshed coherent cycle.',
-            reason: 'Coherent cycle restarted and compile evidence refreshed.',
+            action: awaited ? 'Create the added files and finish the change, then run the navigator.'
+                : 'Rerun the navigator for the refreshed coherent cycle.',
+            reason: awaited ? 'The added files belong to the task now. They do not exist yet, so nothing was compiled.'
+                : 'Coherent cycle restarted and compile evidence refreshed.',
             command: input.navigatorCommand,
             detailsPath: input.restartArtifactPath
         }),
@@ -62,7 +68,8 @@ export function buildCoherentCycleRestartedOutput(input: {
         `DetectionSource: ${input.detectionSource}`,
         `PlannedChangedFilesCount: ${input.plannedChangedFilesCount}`,
         `ChangedFilesCount: ${input.changedFilesCount}`,
-        'NextStep: materialize review artifacts for the new compile cycle, then rerun required-reviews-check, doc-impact-gate, and completion-gate.',
+        awaited ? `NextStep: create ${awaited}. The compile gate runs once after that.`
+            : 'NextStep: materialize review artifacts for the new compile cycle, then rerun required-reviews-check, doc-impact-gate, and completion-gate.',
         buildPreflightSummaryLine({
             mode: input.preflightMode,
             scopeCategory: input.preflightScopeCategory,
@@ -79,11 +86,10 @@ export function buildReviewCycleRestartedOutput(input: {
     remediationArtifactPath: string;
     restartArtifactPath: string;
     detectionSource: string;
-    impactAnalysisSource: string;
-    affectedFilesCount: number;
     remediationCategory: string;
     invalidatedReviewTypes: readonly string[];
     preservedReviewTypes: readonly string[];
+    notRunYetReviewTypes?: readonly string[];
     scopeBoundaryStatus: string;
     previousFilesCount: number;
     currentFilesCount: number;
@@ -127,8 +133,8 @@ export function buildReviewCycleRestartedOutput(input: {
         `PreflightPath: ${gateHelpers.normalizePath(input.preflightPath)}`,
         `ReviewRemediationCycleArtifact: ${gateHelpers.normalizePath(input.remediationArtifactPath)}`,
         `DetectionSource: ${input.detectionSource}`,
-        `ImpactAnalysis: recorded; affected_files=${input.affectedFilesCount}; source=${input.impactAnalysisSource}`,
-        `RemediationFixClassification: ${input.remediationCategory}; invalidated_review_types=${formatReviewTypeList(input.invalidatedReviewTypes)}; preserved_review_types=${formatReviewTypeList(input.preservedReviewTypes)}`,
+        `RemediationFixClassification: ${input.remediationCategory}; invalidated_review_types=${formatReviewTypeList(input.invalidatedReviewTypes)}; preserved_review_types=${formatReviewTypeList(input.preservedReviewTypes)}${input.notRunYetReviewTypes?.length
+            ? `; not_run_yet_review_types=${formatReviewTypeList(input.notRunYetReviewTypes)}` : ''}`,
         `ScopeBoundary: ${input.scopeBoundaryStatus}; previous=${input.previousFilesCount}; current=${input.currentFilesCount}; expanded_non_test=${formatReviewTypeList(input.expandedNonTestFiles)}`,
         `RefreshPoints: preflight=${refreshPoints.preflight}; post_preflight_rule_pack=${refreshPoints.postPreflightRulePack}; compile=${refreshPoints.compile}; review_contexts=${input.reviewContextsRefreshStatus}`,
         `ReuseBoundaries: non_test_changes_must_stay_within_previous_preflight_scope; test_only_expansion_allowed; expanded_non_test_files_block_reuse`,
@@ -144,7 +150,7 @@ export function buildReviewCycleRestartedOutput(input: {
         ...(input.pendingReviewTypes.length > 0
             ? [
                 `PendingReviewTypes: ${formatReviewTypeList(input.pendingReviewTypes)}`,
-                `PendingReason: ${input.pendingReason}`
+                `PendingReason: ${describePendingReason(input.pendingReason)}`
             ]
             : []),
         `NextStep: ${input.nextStep}`,

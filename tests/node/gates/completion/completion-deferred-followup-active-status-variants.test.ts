@@ -5,10 +5,7 @@ import * as path from 'node:path';
 
 import { validateStrictDeferredReviewFollowups } from '../../../../src/gates/completion/completion-deferred-followups';
 
-// Positive coverage for every canonical active deferred follow-up status variant.
-// The active-status allow-list is intentionally limited to: TODO, IN_PROGRESS,
-// IN_REVIEW (both space and underscore normalised variants).
-// No src/** files are modified; only tests/fixtures/assertions.
+// The active-status allow-list is intentionally limited to TODO, IN_PROGRESS and IN_REVIEW.
 
 const FINDING_TEXT = 'Verify active status variant handling.';
 const ARTIFACT_REL = 'garda-agent-orchestrator/runtime/reviews/T-466-test.md';

@@ -1,5 +1,6 @@
 import { extractReviewVerdictToken } from '../../gate-runtime/review-context';
 import { isPlainRecord } from '../../core/records';
+import { missingFocusedValidationTargets } from './missing-focused-validation-marker';
 import {
     validateReviewFindingsReport,
     type ReviewFindingsReport
@@ -12,6 +13,7 @@ import {
     type ReviewCoverageContract,
     type ReviewCoverageValidationSummary
 } from './review-coverage-ledger';
+import { parseReviewReportJson } from './review-report-json';
 
 export interface JsonReviewFindingsArtifactValidation {
     detected: boolean;
@@ -22,6 +24,7 @@ export interface JsonReviewFindingsArtifactValidation {
 }
 
 export interface ReviewFindingsContractValidationOptions {
+    reviewedText?: ReadonlyMap<string, string>;
     content: string;
     expectedTaskId: string;
     expectedReviewType: string;
@@ -41,12 +44,8 @@ export function reviewContextRequiresFindingsOnlyArtifact(reviewContext: unknown
 }
 
 function parseJsonReviewFindingsArtifactObject(content: string): Record<string, unknown> | null {
-    const trimmed = String(content || '').trim();
-    if (!trimmed.startsWith('{')) {
-        return null;
-    }
     try {
-        const parsed = JSON.parse(trimmed) as unknown;
+        const parsed = parseReviewReportJson(content);
         if (!isPlainRecord(parsed)) {
             return null;
         }
@@ -56,16 +55,8 @@ function parseJsonReviewFindingsArtifactObject(content: string): Record<string, 
     }
 }
 
-export const EVIDENCE_ONLY_MISSING_FOCUSED_VALIDATION_PATTERN =
-    /^\[garda:evidence-only:missing-focused-validation\]\s+test=(tests\/[^\s;]+\.(?:test|spec)\.(?:c|m)?[jt]sx?);\s*action=run-and-record-focused-test$/iu;
-
-function findMissingFocusedValidationMarker(value: string): RegExpMatchArray | null {
-    return value.match(EVIDENCE_ONLY_MISSING_FOCUSED_VALIDATION_PATTERN);
-}
-
-function findJsonReviewMissingFocusedValidationMarker(finding: { title: string; description: string }): RegExpMatchArray | null {
-    return findMissingFocusedValidationMarker(finding.title)
-        || findMissingFocusedValidationMarker(finding.description);
+function findJsonReviewMissingFocusedValidationMarkers(finding: { title: string; description: string }): string[] {
+    return [finding.title, finding.description].flatMap(missingFocusedValidationTargets);
 }
 
 export function findJsonReviewMissingFocusedValidationTestPaths(report: ReviewFindingsReport): string[] {
@@ -76,8 +67,7 @@ export function findJsonReviewMissingFocusedValidationTestPaths(report: ReviewFi
         ...report.findings.low
     ];
     return [...new Set(findings
-        .map((finding) => findJsonReviewMissingFocusedValidationMarker(finding)?.[1] || '')
-        .filter(Boolean))];
+        .flatMap(findJsonReviewMissingFocusedValidationMarkers))];
 }
 
 export function parseJsonReviewFindingsArtifact(
@@ -169,6 +159,7 @@ export function validateReviewFindingsContract(
         expectedReviewContextSha256: options.expectedReviewContextSha256 || undefined,
         expectedTreeStateSha256: options.expectedTreeStateSha256 || undefined,
         repoRoot: options.repoRoot || undefined,
+        reviewedText: options.reviewedText,
         evidenceSnapshotCommit: options.evidenceSnapshotCommit || undefined,
         expectedReviewExecutionContract: options.expectedReviewExecutionContract
     });
@@ -176,6 +167,7 @@ export function validateReviewFindingsContract(
     const coverageValidation = options.coverageContract
         ? validateReviewCoverageLedger(options.content, options.coverageContract, {
             repoRoot: options.repoRoot || undefined,
+            reviewedText: options.reviewedText,
             evidenceSnapshotCommit: options.evidenceSnapshotCommit || undefined
         })
         : null;
@@ -195,21 +187,6 @@ export function validateReviewFindingsContract(
         violations,
         coverage_validation: coverageValidation
     };
-}
-
-export function jsonReviewFindingsArtifactContainsOnlyMissingFocusedValidation(report: ReviewFindingsReport): boolean {
-    const findings = [
-        ...report.findings.critical,
-        ...report.findings.high,
-        ...report.findings.medium,
-        ...report.findings.low
-    ];
-    return findings.length > 0
-        && report.residual_risks.length === 0
-        && findings.every((finding) =>
-            finding.id === 'F-000'
-            && Boolean(findJsonReviewMissingFocusedValidationMarker(finding))
-        );
 }
 
 export function validateJsonReviewFindingsArtifact(options: {

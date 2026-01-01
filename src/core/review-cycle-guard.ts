@@ -9,6 +9,8 @@ export interface ReviewCycleGuardConfig {
     max_total_non_test_reviews: number;
     excluded_review_types: string[];
     auto_split_enabled: boolean;
+    /** The review execution mode frozen in the task preflight; not a setting. Parallel modes raise the failed limit. */
+    review_execution_mode?: string | null;
 }
 
 export interface ReviewCycleAttempt {
@@ -53,6 +55,20 @@ export const DEFAULT_REVIEW_CYCLE_GUARD_CONFIG: ReviewCycleGuardConfig = Object.
     excluded_review_types: ['test'],
     auto_split_enabled: true
 });
+
+/**
+ * Lanes reviewed in parallel each report their own failure for one fix round, so the failed limit scales up. Every
+ * mode except strict_sequential runs its non-test lanes in parallel; the test lane, which some wait for, is excluded.
+ */
+const PARALLEL_REVIEW_EXECUTION_MODES = new Set(['parallel_all', 'test_after_code', 'code_first_optional', 'legacy_test_downstream']);
+const PARALLEL_REVIEW_FAILED_LIMIT_FACTOR = 1.5;
+
+/** The failed non-test review limit the guard applies: the configured one, or 1.5 times it under parallel reviews. */
+export function resolveEffectiveMaxFailedNonTestReviews(config: ReviewCycleGuardConfig): number {
+    return PARALLEL_REVIEW_EXECUTION_MODES.has(String(config.review_execution_mode || '').trim().toLowerCase())
+        ? Math.ceil(config.max_failed_non_test_reviews * PARALLEL_REVIEW_FAILED_LIMIT_FACTOR)
+        : config.max_failed_non_test_reviews;
+}
 
 function normalizePositiveInteger(value: unknown, fallback: number): number {
     return typeof value === 'number' && Number.isInteger(value) && value >= 1
@@ -136,15 +152,19 @@ export function evaluateReviewCycleGuard(
     }
 
     const active = config.enabled;
+    const maxFailedNonTestReviews = resolveEffectiveMaxFailedNonTestReviews(config);
+    const failedLimitText = maxFailedNonTestReviews === config.max_failed_non_test_reviews
+        ? String(maxFailedNonTestReviews)
+        : `${maxFailedNonTestReviews} (${config.max_failed_non_test_reviews} × ${PARALLEL_REVIEW_FAILED_LIMIT_FACTOR} for parallel reviews)`;
     const violations: ReviewCycleGuardViolation[] = [];
     if (active && !input.timelineValid) {
         violations.push({ metric: 'timeline_integrity', actual: 1, limit: 0 });
     }
-    if (active && failedNonTestReviewCount >= config.max_failed_non_test_reviews) {
+    if (active && failedNonTestReviewCount >= maxFailedNonTestReviews) {
         violations.push({
             metric: 'failed_non_test_review_count',
             actual: failedNonTestReviewCount,
-            limit: config.max_failed_non_test_reviews
+            limit: maxFailedNonTestReviews
         });
     }
     if (
@@ -161,8 +181,10 @@ export function evaluateReviewCycleGuard(
 
     const violationText = violations
         .map((violation) => {
-            const operator = violation.metric === 'failed_non_test_review_count' ? '>=' : '>';
-            return `${violation.metric}=${violation.actual}${operator}${violation.limit}`;
+            if (violation.metric === 'failed_non_test_review_count') {
+                return `${violation.metric}=${violation.actual}>=${failedLimitText}`;
+            }
+            return `${violation.metric}=${violation.actual}>${violation.limit}`;
         })
         .join(', ');
 
@@ -170,7 +192,7 @@ export function evaluateReviewCycleGuard(
         active,
         action: config.action,
         auto_split_enabled: config.auto_split_enabled,
-        max_failed_non_test_reviews: config.max_failed_non_test_reviews,
+        max_failed_non_test_reviews: maxFailedNonTestReviews,
         max_total_non_test_reviews: config.max_total_non_test_reviews,
         total_non_test_review_count: totalNonTestReviewCount,
         failed_non_test_review_count: failedNonTestReviewCount,

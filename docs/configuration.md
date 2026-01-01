@@ -2,6 +2,38 @@
 
 All configuration files live in `garda-agent-orchestrator/live/config/`.
 
+## Launcher runtime selection
+
+The invoked launcher selects executable Garda code. An installed `garda` command
+uses its own installed runtime; a recognized package in the current directory,
+an ancestor or a managed bundle does not authorize automatic code execution.
+`--target-root` selects project data and never grants consent to run code from
+that path. Package names, versions, layout and local hashes do not establish
+independent publisher or operator trust.
+
+To select a known source checkout or materialized runtime intentionally, invoke
+that runtime's CLI path after building or installing it normally:
+
+```bash
+node ./bin/garda.js --version
+node ./garda-agent-orchestrator/bin/garda.js status --target-root .
+```
+
+The operator chooses the runtime path; containment and launcher-ownership checks
+do not authenticate its publisher. `GARDA_NO_DELEGATE` retains its existing
+no-delegate behavior. Mandatory independent review still requires provider-native
+launch attestation; runtime selection or discovery metadata cannot replace it.
+
+The owning packaging checks exercise a locally packed and installed package,
+the compiled published surface in `node_modules`, and a bundle materialized by
+`setup`. They verify real help/version output and target-root data handling in
+recognized hostile workspace layouts, with explicit source/bundle CLI and
+no-delegate controls. Tarball installation runs offline. Retained check output
+records the tarball SHA-256, checkout reference and actual OS/Node versions;
+a supplied candidate is labelled separately from a working-tree build. These
+observations qualify only the executed artifacts and local platform, and do
+not authenticate a publisher or qualify a final 2.0 release candidate.
+
 ## Workflow setting confirmation
 
 After explicit operator approval, mutating `garda workflow set` examples use
@@ -57,14 +89,25 @@ Defaults exclude untracked files inside `target/`, `bin/`, `obj/`, `build/`,
 `dist/`, `out/`, `__pycache__/`, `.venv/`, `venv/`, `node_modules/`, `.gradle/`,
 `.pytest_cache/`, `.mypy_cache/`, `coverage/`, `_build/`, `.build/`, `.dart_tool/`,
 `.zig-cache/` and `zig-out/`, and untracked `*.pyc`/`*.pyo`.
-Tracked files inside these directories still count, and so do new files once
-they are staged; stage new source files you create in these directories so
-reviewers see them. Other untracked files,
+Tracked files inside these directories still count, and so do staged additions.
+For new handwritten files under `bin/`, `build/`, `out/` or `dist/`, declare the
+exact file with task entry's `--planned-changed-file` or the attached approved
+plan's `scope_files`. Native task entry and scope upgrades preserve that
+visibility across task detection, compile, review and audit; ordinary
+`--changed-file` lists still filter generated output. Only the exact canonical
+planned paths stay visible; a planned directory grants nothing. Other untracked files,
 including `Cargo.lock`, remain in scope. This policy covers task detection,
 scoped diffs and review state; raw WIP and repair capture keep their contents.
 In Garda's own source checkout, executable files under `dist/src/` remain in
 scope, including explicitly selected Git-ignored files, because the CLI runs
 that namespace. Other projects and generated directories retain the exclusions.
+
+Preflight records the excluded untracked build-output count and up to 20 sample
+paths. Review context displays that summary after its changed-file list. These
+diagnostics do not participate in scope fingerprints. Planned visibility comes
+from the authenticated native task entry and participates in snapshot cache
+keys; a change during one invocation is a retryable refusal. This visibility
+hint grants no ownership or command-execution permission.
 
 An explicit array replaces the defaults; `[]` disables the exclusions.
 Missing fields use the defaults, and materialization adds the missing field
@@ -87,10 +130,17 @@ Stale-report errors name the report directory to clear before running again.
 `examples/**`. These patterns identify candidates; they do not certify an
 executable, test file or unknown extension as documentation. The shared
 classification contract requires a text documentation extension (`md`, `mdx`,
-`txt`, `rst`, `adoc`, `asciidoc` or `textile`) or a conventional extensionless
+`rst`, `adoc`, `asciidoc` or `textile`) or a conventional extensionless
 name (`README`, `CHANGELOG`, `LICENSE`, `CONTRIBUTING`, `SECURITY`, `NOTICE`,
 `TRADEMARKS` or `CODEOWNERS`). An unfamiliar extensionless document, such as
 `BACKLOG`, requires its exact configured path rather than a glob.
+
+A `.txt` file is documentation only inside a `doc/`, `docs/` or `documentation/`
+folder or under a document name such as `README.ru.txt`, `LICENSE-MIT.txt`,
+`THIRD-PARTY-NOTICES.txt` or `release-notes.txt`. Every other `.txt` file, such as
+`meson_options.txt`, `robots.txt` or a prompt under `src/`, is an unfamiliar file:
+it needs the build, the tests and the code review. To keep one as an ordinary
+document, configure its exact path.
 
 Files such as `docs/worker.js`, `README.js`, `README/index.js` and executable
 files under custom documentation globs retain their implementation or test
@@ -130,6 +180,7 @@ Production UI checks run source discovery, cache access and metadata transport i
 The UI reconstructs the current parent environment and installed version before presenting a child result.
 Metadata queries run outside the shared cache lock; publishing requires the same pending attempt and directory identity captured before the query.
 Task entry returns after detached process scheduling. Configuration discovery, cache locking and network work continue outside the CLI process.
+The processes that Garda starts for this work use the Node.js executable's directory as their working directory, not the project folder. There are two exceptions. The npm metadata request runs in the project folder, because npm looks up its project configuration from there. If `NODE_OPTIONS` preloads a module by relative path or package name, a process starts in the current directory so that Node.js can find the module, then switches to the executable's directory. Only the command that schedules a check, or a check started by the UI, creates the cache directory. Detached background processes stop when it is missing.
 Concurrent cached reads share a read-only child process, with a four-second response deadline for each caller and a four-second lifetime for the child. They return quietly if local filesystem reads stall, including synchronous bundle discovery and containment checks. The stalled process is terminated; results are discarded if the caller's transport environment changes during the read.
 The service uses the existing trusted npm package source and version/integrity validation,
 requesting only `version` and `dist.integrity` metadata. It never calls package acquisition,
@@ -174,12 +225,12 @@ installation, or update application. Manual `garda check-update` and `garda upda
 | `profiles.json` | Active profile selection plus built-in and user profile definitions | Yes, through `garda profile ...` |
 | `review-artifact-storage.json` | Review artifact retention and storage policy | Yes, through `garda cleanup policy ...` |
 | `runtime-retention.json` | Tiered runtime-retention policy for active evidence, healthy `DONE` ledger compaction, problem-task compression, confirm-only purge, and daily maintenance | Yes, through template/config review for now; `garda cleanup policy` shows it read-only |
-| `workflow-config.json` | Compile-gate, full-suite, optional-check, and workflow command settings | Yes, through `garda workflow ...` and guarded UI settings |
+| `workflow-config.json` | Compile-gate, task tests, optional-check, and workflow command settings | Yes, through `garda workflow ...` and guarded UI settings |
 | `skills-index.json` | Compact optional-skill discovery index; generated runtime index and not part of `garda.config.json` | No, generated from pack manifests |
 | `skills-headlines.json` | Compact task-start optional-skill selection surface with installed skill headlines and pack summaries | No, generated from live skill/pack manifests |
 
 `garda.config.json` is rewritten from the bundled template during init/reinit/update, so stale local edits do not become the long-term source of truth.
-The editable live configs above are merged forward during init/reinit/update: existing live values are preserved and ordinary missing template keys are filled in. The guarded `profiles.json` remediation-mode policy is the exception: omission is preserved for an existing profile so a legacy workspace cannot acquire DELTA behavior without explicit migration.
+Init, reinit and update merge the editable live configs forward. Existing live values are preserved and missing template keys are filled in. Built-in profiles that omit the `profiles.json` remediation-mode policy receive the current schema-2 default. User profiles retain the omission.
 
 ## Validation
 
@@ -297,12 +348,14 @@ Controls how Garda-owned runtime artifacts are classified for cleanup and GC.
     "preserve_detailed_evidence": true
   },
   "purge": {
-    "require_confirm": true
+    "require_confirm": false
   },
   "daily_maintenance": {
     "enabled": true,
     "max_tasks_per_run": 25,
-    "dry_run": true
+    "eligible_older_than_days": 30,
+    "keep_latest_tasks": 0,
+    "dry_run": false
   }
 }
 ```
@@ -314,11 +367,17 @@ Controls how Garda-owned runtime artifacts are classified for cleanup and GC.
 | `compressed_forensic_candidate` | Blocked, failed, incomplete, tampered, or ambiguous tasks keep recovery-readable evidence; only heavy forensic artifacts are compression candidates. |
 | confirm-only purge | Full deletion requires an explicit confirmed cleanup/GC action; purge is not automatic. |
 
-Clean-success compile and full-suite raw output logs may be intentionally omitted by the gates. Retained evidence still records status, duration, hashes, and line/char counts; warning, failure, timeout, and non-clean runs retain raw output.
+The version 1 template includes `protect_current_cycle_artifacts` and `retain_task_events_until_ledger_verified` for older readers during rollback. Current versions accept files without these keys and ignore their values.
+
+New Maven observation directories include the task ID. A legacy UUID-only directory needs a matching retained anchor path and digest. If that evidence is missing, cleanup leaves the directory in place. A directory name or age alone cannot establish task ownership.
+
+Daily cleanup retains task history for the longer of the two configured age thresholds, measured from the newest artifact. The default is 30 days. Open follow-ups protect parent history. After compaction the ledger, receipts, final closeout and user report remain available. Closeout removes task-owned test observation anchors and reviewer manifest sidecars. Decomposition releases the parent's disposable review caches. Daily maintenance also rotates named update rollbacks and bundle backups after 30 days or beyond the newest ten per category.
+
+Clean-success compile and task test raw output logs may be intentionally omitted by the gates. Retained evidence still records status, duration, hashes, and line/char counts; warning, failure, timeout, and non-clean runs retain raw output.
 
 An authenticated successful closeout can resolve earlier failed or blocked attempts for retention classification. The preview's runtime bundle must be the same canonical workspace bundle authenticated by the proof; a same-ID task in another workspace cannot authorize recovery. The current native task audit must pass, the materialized closeout must match the current cycle, and the verified ledger's canonical workspace references must still match their recorded hashes. A later failure, restart, reopened queue row, missing evidence or changed accepted content remains protected; event sequence takes precedence over skewed timestamps.
 
-The backend `inspectCompletedTaskEvidence` contract provides a read-only eligibility proof for task-owned disposable cleanup. It requires an unambiguous `DONE` row, current integrity-checked completion, materialized closeout and ledger references, and defaults to requiring the accepted scope to be committed unchanged. Each accepted committable path must match the selected commit's regular blob bytes or committed absence; a clean dirty-file list, including files hidden by Git index flags, is insufficient. Literal tree paths and blob contents use bounded Git batches with exact object, size and byte verification; excessive argument or byte budgets remain ineligible. Retention preview shares one private canonical queue snapshot per invocation with the native audits and verifies its hash before publishing results. Both committed and retention inspection compare the closing source fingerprint with the authenticated materialized closeout, rejecting edits, changed deletions and different commits made after the native audit. Parsed compact records are bound to their verified read bytes. Git-converted bytes that differ from accepted working content remain ineligible. The result binds the workspace, task, completion event, accepted source scope, commit and evidence hashes. A caller must revalidate that binding under its mutation locks and persist compact result/check/commit records before removal. The predicate itself deletes nothing and does not change the daily retention age thresholds. Existing raw hash-bound evidence remains authoritative until a compatible verified compact representation is available.
+The backend `inspectCompletedTaskEvidenceBatch` contract provides a read-only eligibility proof for task-owned disposable cleanup. It requires an unambiguous `DONE` row, current integrity-checked completion, materialized closeout and ledger references, and defaults to requiring the accepted scope to be committed unchanged. Each accepted committable path must match the selected commit's regular blob bytes or committed absence; a clean dirty-file list, including files hidden by Git index flags, is insufficient. Literal tree paths and blob contents use bounded Git batches with exact object, size and byte verification; excessive argument or byte budgets remain ineligible. Retention preview shares one private canonical queue snapshot per invocation with the native audits and verifies its hash before publishing results. Both committed and retention inspection compare the closing source fingerprint with the authenticated materialized closeout, rejecting edits, changed deletions and different commits made after the native audit. Parsed compact records are bound to their verified read bytes. Git-converted bytes that differ from accepted working content remain ineligible. The result binds the workspace, task, completion event, accepted source scope, commit and evidence hashes. A caller must revalidate that binding under its mutation locks and persist compact result/check/commit records before removal. The predicate itself deletes nothing and does not change the daily retention age thresholds. Existing raw hash-bound evidence remains authoritative until a compatible verified compact representation is available.
 
 ## Review Capabilities
 
@@ -340,7 +399,9 @@ Controls which specialist reviews are enabled for the project.
 }
 ```
 
-Each top-level key toggles whether that review type may be required by preflight in this workspace.
+New installations include the skills for all nine built-in reviews. Each top-level key controls whether preflight may require that review in this workspace. The task, profile and changes determine which reviews run.
+
+Optional skill packs extend the implementation tools available to agents. Adding or removing a pack preserves disabled review settings. Upgrades keep existing choices, including reviews disabled automatically by earlier versions. Use `garda review-capabilities list` to check the workspace and `garda review-capabilities enable api performance infra` to enable those three reviews together.
 
 Manage supported optional capability toggles through the CLI:
 - `garda review-capabilities`
@@ -443,6 +504,7 @@ Profiles can define how findings reported by delegated reviewers are handled ind
 | `findings.critical` | `fix_now` | Critical findings are always fixed in the current task. The resolver and schemas reject or normalize weaker critical actions. |
 | `findings.high`, `findings.medium`, `findings.low` | `fix_now`, `create_follow_up`, `ignore` | Disposition for each non-critical reviewer finding severity. |
 | `residual_risk` | `fix_now`, `create_follow_up`, `ignore` | Disposition for reviewer residual-risk entries. |
+| `fix_all_on_blocking` | `true` (default), `false` | In ordinary tasks, fix every finding in the same report when any finding blocks review. Residual risks retain their own policy. |
 
 Built-in presets:
 
@@ -455,6 +517,7 @@ For backward compatibility, legacy profiles without `review_finding_policy` rema
 Use the guarded profile-policy CLI instead of editing the policy object directly. Preview normalizes the candidate through the same `profiles.json` schema used by persistence and returns the normalized policy hash, the contextual plan hash, and the current config hash. `policy_sha256` identifies only the normalized policy content; `plan_sha256` binds the target profile, operation, source profile, normalized policy, and proposed config hash so the plan cannot be replayed against another profile:
 
 ```bash
+garda profile policy preview balanced --fix-all-on-blocking false --json
 garda profile policy preview balanced --preset strict --json
 ```
 
@@ -498,15 +561,16 @@ registered in `review-catalog.json`.
 Profile validation and effective-policy resolution reject syntactically valid but unregistered lane IDs. Remove a lane from `delta_eligible_review_types`
 to force only that lane to FULL; an empty array disables DELTA for every lane. Existing schema-2 allowlists are
 preserved so explicit removals remain stable. Valid schema-1 policies are upgraded
-once during init. An unresolved schema-1 policy and a profile with no policy both keep legacy FULL-only behavior.
+once during init. An unresolved schema-1 policy and a live profile with no policy both use legacy FULL-only behavior.
 
 The first review for every lane remains `FULL`. Eligible remediation may use
 `DELTA` only while the immutable task snapshot, exhaustive baseline lineage,
 scope membership, findings reconciliation, and bounded risk checks remain
-valid. Missing policy is not defaulted during init/update of an existing
-profile: it is preserved as a visible legacy `FULL`-only state. To migrate,
-create a current profile or add the exact schema-valid policy explicitly before
-starting the next task. Existing task snapshots never change retroactively.
+valid. Doctor warns about live profiles that omit the policy, and status warns
+when the active profile omits it. Run init or update to restore the current
+default on a built-in profile. For a user profile, add a schema-2 policy before
+starting the next task to enable eligible DELTA reviews. Existing tasks retain
+the profile snapshot locked at entry.
 
 After a failed review, Garda repeats a review only when the fix reached it:
 
@@ -517,11 +581,11 @@ After a failed review, Garda repeats a review only when the fix reached it:
 | A review that already passed | The fix stayed outside its scope | Kept, not repeated |
 | A review that has not run yet | As planned | `FULL` |
 
-A kept PASS can survive consecutive fixes only through authenticated restart decisions that each preserved that lane and whose result and baseline trees link up. A kept review retains that proof when refreshed full-suite evidence requires its context to be rebuilt. The walk stops at an unusable older link and keeps the links already authenticated; a failed timeline integrity check keeps only the current baseline. A reached lane that has no accepted review on the latest failed-review tree also runs FULL: for example, after test fails on tree A and code DELTA fails on tree B, test runs FULL on tree C because it never reviewed B.
+A kept PASS can survive consecutive fixes only through authenticated restart decisions that each preserved that lane and whose result and baseline trees link up. A kept review retains that proof when refreshed task test evidence requires its context to be rebuilt. The walk stops at an unusable older link and keeps the links already authenticated; a failed timeline integrity check keeps only the current baseline. A reached lane that has no accepted review on the latest failed-review tree also runs FULL: for example, after test fails on tree A and code DELTA fails on tree B, test runs FULL on tree C because it never reviewed B.
 
 A fix is small when it stays within `max_delta_changed_files`, `max_delta_changed_lines` and `max_consecutive_delta_reviews`, keeps the list of reviewed code files and only edits existing files. The defaults are 4 files and 240 changed lines; configured limits cannot exceed 5 files, 400 changed lines and 3 consecutive DELTA reviews. A larger fix repeats those reviews in `FULL` mode in their usual order, starting with the first one it reached. Added non-test, non-document files expand the scope and repeat every review in `FULL`; added tests do not expand it.
 
-The scope of the `code` review is production code. The `test` review covers tests and the code they verify. Default helper folders do not make a source file a test helper unless its path names test code or it is in test context, wherever the source lives; project-added helper patterns still apply. Shared test helpers, structural test files and test edits over 50 changed lines reach `refactor` and `test`, without reaching `code` by themselves. The other built-in reviews use their `triggers` paths. Custom reviews use their own catalog `trigger` through the preflight signal evaluator; a required custom review whose trigger cannot be evaluated counts as reached. The `security` review also counts a changed line that contains a word from `trigger_name_tokens.security`, so a fix that removes a permission check from an ordinary file still reaches it. Such a word repeats an already required security review in `DELTA` for a small fix; it neither admits security nor forces `FULL`. A real redacted secret or protected path still does both.
+The scope of the `code` review is production code. The `test` review covers tests and the code they verify. Default helper folders do not make a source file a test helper unless its path names test code or it is in test context, wherever the source lives; project-added helper patterns still apply. Shared test helpers, structural test files and test edits over 50 changed lines reach `refactor` and `test`, without reaching `code` by themselves. The line limit does not apply when Garda can prove that an edit of an ordinary test file changes only comments or simple assertions: such an edit does not reach `refactor`, whatever its length. The other built-in reviews use their `triggers` paths. Custom reviews use their own catalog `trigger` through the preflight signal evaluator; a required custom review whose trigger cannot be evaluated counts as reached. The `security` review also counts a changed line that contains a word from `trigger_name_tokens.security`, so a fix that removes a permission check from an ordinary file still reaches it. Such a word repeats an already required security review in `DELTA` for a small fix; it neither admits security nor forces `FULL`. A real redacted secret or protected path still does both.
 
 A fix that crosses a protected area asks `FULL` only of the review that owns the area: `security` for security, authorization and secrets, `api` for API contracts, `db` for databases and migrations, `dependency` for dependencies and lockfiles, `infra` for infrastructure. The other reviews the fix reached stay in `DELTA`. An owner admitted by a fix stays required through later preflights in the same task entry. An owner whose capability is disabled in the frozen task snapshot is not admitted. Changed task criteria or review policy repeat every required review in `FULL`. The `task_criteria_or_policy` path signal matches only root `TASK.md` and `profiles.json`, `paths.json`, `review-capabilities.json`, or `workflow-config.json` directly under `garda-agent-orchestrator/live/config/`; files with those names elsewhere do not raise that signal. Review-policy implementation paths under `src/policy/` and `src/core/`, plus `template/config/profiles.json`, count as review-policy changes only in Garda's own source repository, identified by root `package.json` having `"name": "garda-agent-orchestrator"`, as in the installed pre-commit guard. Missing or unreadable package metadata means it is not Garda's repository. The live config paths above count in every project. Files of the Garda bundle are otherwise treated like any other project file.
 
@@ -535,12 +599,16 @@ Profiles also control how non-blocking `create_follow_up` items become backlog w
 {
   "review_follow_up_policy": {
     "schema_version": 1,
-    "materialization_mode": "grouped_by_parent"
+    "materialization_mode": "grouped_by_parent",
+    "task_profile": { "mode": "by_severity", "fixed_profile": null }
   }
 }
 ```
 
-`per_finding` preserves the legacy one-child-per-item behavior. `grouped_by_parent` waits until all required review lanes finish, then creates one snapshot- and cycle-bound pending child and appends each validated deferred item with its source lane, severity, evidence, receipt, validation, disposition, and deterministic fingerprints. It never groups `fix_now` work and refuses to mutate a child that is no longer `TODO`. Legacy profiles and snapshots default compatibly to `per_finding`; changing a profile affects future task snapshots only.
+`per_finding` preserves the legacy one-child-per-item behavior. `grouped_by_parent` waits for all required review lanes and a passing completion gate, then creates one snapshot- and cycle-bound pending child and appends each validated deferred item with its source lane, severity, evidence, receipt, validation, disposition, and deterministic fingerprints. It never groups `fix_now` work and refuses to mutate a child that is no longer `TODO`. Legacy profiles and snapshots default compatibly to `per_finding`; changing a profile affects future task snapshots only.
+
+The default balanced profile on fresh installs uses `by_severity`. See [profile selection and reviewer minimums](../HOW_TO.md).
+Existing settings keep their previous assignment policy. Set the mode explicitly to opt in after upgrading.
 
 See [Findings-Only Review Contracts and Legacy Migration](findings-contracts.md)
 for the reviewer JSON Schema, derived evidence chain, selective remediation,
@@ -610,9 +678,9 @@ Contract:
 - the mode is default-enabled when the setting is absent;
 - the shipped baseline version records which default rule set was materialized;
 - default rules cover simplification, project style fit, unnecessary abstraction, class/function/file growth, hardcoded values or contracts, duplicated logic or contracts, and test/verification scope;
-- `next-step` routes the gate after implementation and before compile, delegated review, or full-suite work when a current changed-file preflight needs checklist evidence;
+- `next-step` routes the gate after implementation and before compile, delegated review, or task test work when a current changed-file preflight needs checklist evidence;
 - `PASS` continues the normal lifecycle, while `ACTION_REQUIRED` sends the agent back to implementation before the expensive gates run;
-- disabled mode skips only the quality-checklist gate and does not replace or weaken compile-gate, full-suite validation, or independent review;
+- disabled mode skips only the quality-checklist gate and does not replace or weaken compile-gate, task test validation, or independent review;
 - baseline rule ids, titles, prompts, and deletion are managed by the shipped baseline; users can only toggle each baseline rule's `enabled` state;
 - custom rules, disabled mode, custom rule edits, and local audit metadata fields are preserved during init/update/materialization refresh;
 - update/setup refreshes shipped baseline text, adds missing shipped baseline rules, removes deprecated shipped baseline rules, and preserves each baseline rule's enabled or disabled state.
@@ -717,3 +785,8 @@ When such files are test code in your project, declare them by exact repository-
 Agent rules in `live/docs/agent-rules/40-commands.md` include a **Compact Command Hints** section that teaches agents to use efficient CLI flags. This reduces token consumption on everyday shell commands without any infrastructure changes.
 
 See `template/docs/agent-rules/40-commands.md` section `## Compact Command Hints` for the full reference.
+## Task test validation naming and migration
+
+Use `gate task-test-validation` and `workflow set --task-test-command ...` for the selected tests of the current task. The `--task-test-*` settings mirror the previous `--full-suite-*` settings; `--task-tests on|off` controls enablement. In configuration, `task_test_validation` and the legacy `full_suite_validation` section have the same contract. Keep one section; conflicting aliases are rejected. Existing configuration remains readable and does not need a rewrite.
+
+The old `gate full-suite-validation`, `--full-suite-*` options and `--full-suite on|off` remain accepted aliases. Persisted config output, gate IDs, `FULL_SUITE_*` events, artifact filenames and binding keys keep their internal names for evidence compatibility. A project command is a reference for selecting task tests, with no special admission privilege. Every new task entry, re-entry and reset requires a fresh selection; old receipts stay unchanged. Missing old execution identity routes to a new own-test run.

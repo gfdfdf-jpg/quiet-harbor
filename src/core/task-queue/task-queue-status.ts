@@ -12,6 +12,16 @@ export function normalizeTaskQueueStatusCell(statusCell: string | null): string 
     return String(statusCell || '').trim().toUpperCase();
 }
 
+function isTaskQueueDraftStatusCell(statusCell: string | null): boolean {
+    return /^(?:⬜️?\s*)?DRAFT$/u.test(normalizeTaskQueueStatusCell(statusCell));
+}
+
+export function readTaskQueueDraftStartRefusal(taskId: string, statusCell: string | null): string | null {
+    return isTaskQueueDraftStatusCell(statusCell)
+        ? `Task ${taskId} is a draft; the operator must change its status to TODO before it can start.`
+        : null;
+}
+
 export function readTaskQueueStatusToken(statusCell: string | null): string | null {
     const normalized = normalizeTaskQueueStatusCell(statusCell);
     for (const [status, marker] of Object.entries(TASK_QUEUE_STATUS_MARKERS)) {
@@ -44,4 +54,12 @@ export function formatTaskQueueStatusCell(existingCell: string, nextStatus: stri
         ? `${TASK_QUEUE_STATUS_MARKERS[normalizedStatus]} ${normalizedStatus}`
         : normalizedStatus;
     return `${leadingWhitespace}${formattedStatus}${trailingWhitespace}`;
+}
+
+export function isTaskQueueTerminalStatus(statusCell: string | null): boolean {
+    const statusToken = readTaskQueueStatusToken(statusCell);
+    return statusToken === 'DONE'
+        || statusToken === 'BLOCKED'
+        || statusToken === 'SPLIT_REQUIRED'
+        || statusToken === 'DECOMPOSED';
 }

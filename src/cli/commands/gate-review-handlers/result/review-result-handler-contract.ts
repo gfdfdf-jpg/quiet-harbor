@@ -62,6 +62,7 @@ export interface ReviewResultHandlersDependencies {
         preflightPayload?: Record<string, unknown> | null;
         requireStrictBindingMetadata?: boolean;
         repoRoot?: string;
+        allowFinishedReviewOfChangedFiles?: boolean;
     }) => void;
     assertReviewContextRuntimeIdentityMetadataPresent: (options: {
         reviewType: string;
@@ -126,14 +127,12 @@ export interface ReviewResultHandlersDependencies {
 
 export type RecordReviewResultHandler = (gateArgv: string[]) => Promise<void>;
 export type RecordReviewReceiptHandler = (gateArgv: string[]) => Promise<void>;
-export type RecordReviewOutputCorrectionInvocationHandler = (gateArgv: string[]) => Promise<void>;
 export type RecordReviewOutputCorrectionResponseHandler = (gateArgv: string[]) => Promise<void>;
 export type RecordReviewOutputCorrectionTransportHandler = (gateArgv: string[]) => Promise<void>;
 
 export interface ReviewResultHandlers {
     handleRecordReviewResult: RecordReviewResultHandler;
     handleRecordReviewReceipt: RecordReviewReceiptHandler;
-    handleRecordReviewOutputCorrectionInvocation: RecordReviewOutputCorrectionInvocationHandler;
     handleRecordReviewOutputCorrectionResponse: RecordReviewOutputCorrectionResponseHandler;
     handleRecordReviewOutputCorrectionTransport: RecordReviewOutputCorrectionTransportHandler;
 }
@@ -166,23 +165,6 @@ string,
         '--reviewer-identity': { key: 'reviewerIdentity', type: 'string' },
         '--provider-invocation-id': { key: 'providerInvocationId', type: 'string' },
         '--attestation-source': { key: 'attestationSource', type: 'string' },
-        '--repo-root': { key: 'repoRoot', type: 'string' }
-    };
-}
-
-export function recordReviewOutputCorrectionInvocationOptionDefinitions(): Record<
-string,
-{ key: string; type: 'string' | 'boolean' }
-> {
-    return {
-        '--task-id': { key: 'taskId', type: 'string' },
-        '--review-type': { key: 'reviewType', type: 'string' },
-        '--correction-artifact-path': { key: 'correctionArtifactPath', type: 'string' },
-        '--correction-producer-identity': { key: 'correctionProducerIdentity', type: 'string' },
-        '--provider-invocation-id': { key: 'providerInvocationId', type: 'string' },
-        '--attestation-source': { key: 'attestationSource', type: 'string' },
-        '--launch-input-sha256': { key: 'launchInputSha256', type: 'string' },
-        '--fork-context': { key: 'forkContext', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
 }

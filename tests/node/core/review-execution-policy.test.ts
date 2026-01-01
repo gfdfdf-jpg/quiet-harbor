@@ -107,25 +107,141 @@ describe('review execution launch plan', () => {
         assert.equal(plan.next_review_type, 'code');
     });
 
-    it('keeps code_first_optional dependencies blocked without hiding independent lanes', () => {
+    it('runs code alone first under code_first_optional and keeps every specialist lane behind code', () => {
         const plan = computeReviewLaunchPlan({
-            requiredReviewTypes: ['code', 'security', 'api', 'test'],
-            requiredReviews: { ...REVIEW_FLAGS, code: true, security: true, api: true, test: true },
+            requiredReviewTypes: ['code', 'db', 'security', 'api', 'test'],
+            requiredReviews: { ...REVIEW_FLAGS, code: true, db: true, security: true, api: true, test: true },
             policyMode: 'code_first_optional',
             reviewStates: [
                 { review_type: 'code', satisfied: false },
+                { review_type: 'db', satisfied: false },
                 { review_type: 'security', satisfied: false },
                 { review_type: 'api', satisfied: false },
                 { review_type: 'test', satisfied: false }
             ]
         });
 
-        assert.deepEqual(plan.launchable_review_types, ['code', 'security']);
+        assert.deepEqual(plan.launchable_review_types, ['code']);
         assert.deepEqual(plan.blocked_review_lanes, [
+            { review_type: 'db', blocked_by: ['code'] },
+            { review_type: 'security', blocked_by: ['code'] },
             { review_type: 'api', blocked_by: ['code'] },
-            { review_type: 'test', blocked_by: ['code', 'security', 'api'] }
+            { review_type: 'test', blocked_by: ['code', 'db', 'security', 'api'] }
         ]);
         assert.equal(plan.next_review_type, 'code');
+    });
+
+    it('launches every specialist lane together after code PASS under code_first_optional and keeps test last', () => {
+        const input = {
+            requiredReviewTypes: ['code', 'db', 'security', 'api', 'test'],
+            requiredReviews: { ...REVIEW_FLAGS, code: true, db: true, security: true, api: true, test: true },
+            policyMode: 'code_first_optional' as const
+        };
+        const afterCode = computeReviewLaunchPlan({
+            ...input,
+            reviewStates: [
+                { review_type: 'code', satisfied: true },
+                { review_type: 'db', satisfied: false },
+                { review_type: 'security', satisfied: false },
+                { review_type: 'api', satisfied: false },
+                { review_type: 'test', satisfied: false }
+            ]
+        });
+        assert.deepEqual(afterCode.launchable_review_types, ['db', 'security', 'api']);
+        assert.deepEqual(afterCode.blocked_review_lanes, [
+            { review_type: 'test', blocked_by: ['db', 'security', 'api'] }
+        ]);
+
+        const oneSpecialistPending = computeReviewLaunchPlan({
+            ...input,
+            reviewStates: [
+                { review_type: 'code', satisfied: true },
+                { review_type: 'db', satisfied: true },
+                { review_type: 'security', satisfied: false },
+                { review_type: 'api', satisfied: true },
+                { review_type: 'test', satisfied: false }
+            ]
+        });
+        assert.deepEqual(oneSpecialistPending.launchable_review_types, ['security']);
+        assert.deepEqual(oneSpecialistPending.blocked_review_lanes, [
+            { review_type: 'test', blocked_by: ['security'] }
+        ]);
+    });
+
+    it('keeps the specialist batch unlaunched after a code FAIL under code_first_optional', () => {
+        const plan = computeReviewLaunchPlan({
+            requiredReviewTypes: ['code', 'db', 'security', 'api', 'test'],
+            requiredReviews: { ...REVIEW_FLAGS, code: true, db: true, security: true, api: true, test: true },
+            policyMode: 'code_first_optional',
+            reviewStates: [
+                { review_type: 'code', satisfied: false, failed_current: true },
+                { review_type: 'db', satisfied: false },
+                { review_type: 'security', satisfied: false },
+                { review_type: 'api', satisfied: false },
+                { review_type: 'test', satisfied: false }
+            ]
+        });
+
+        assert.deepEqual(plan.launchable_review_types, []);
+        assert.equal(plan.failed_review_type, 'code');
+        assert.equal(plan.next_review_type, 'code');
+        assert.deepEqual(plan.blocked_review_lanes, [
+            { review_type: 'db', blocked_by: ['code'] },
+            { review_type: 'security', blocked_by: ['code'] },
+            { review_type: 'api', blocked_by: ['code'] },
+            { review_type: 'test', blocked_by: ['code', 'db', 'security', 'api'] }
+        ]);
+    });
+
+    it('keeps specialist lanes parallel under code_first_optional when no code review is required', () => {
+        const plan = computeReviewLaunchPlan({
+            requiredReviewTypes: ['db', 'security', 'api', 'test'],
+            requiredReviews: { ...REVIEW_FLAGS, db: true, security: true, api: true, test: true },
+            policyMode: 'code_first_optional',
+            reviewStates: [
+                { review_type: 'db', satisfied: false },
+                { review_type: 'security', satisfied: false },
+                { review_type: 'api', satisfied: false },
+                { review_type: 'test', satisfied: false }
+            ]
+        });
+
+        assert.deepEqual(plan.launchable_review_types, ['db', 'security', 'api']);
+        assert.deepEqual(plan.blocked_review_lanes, [
+            { review_type: 'test', blocked_by: ['db', 'security', 'api'] }
+        ]);
+        assert.equal(plan.next_review_type, 'db');
+    });
+
+    it('keeps a required custom lane behind code and test behind the custom lane under code_first_optional', () => {
+        const input = {
+            requiredReviewTypes: ['code', 'custom-quality', 'security', 'test'],
+            requiredReviews: { ...REVIEW_FLAGS, code: true, security: true, test: true, 'custom-quality': true },
+            policyMode: 'code_first_optional' as const
+        };
+        const first = computeReviewLaunchPlan({ ...input, reviewStates: [
+            { review_type: 'code', satisfied: false },
+            { review_type: 'custom-quality', satisfied: false },
+            { review_type: 'security', satisfied: false },
+            { review_type: 'test', satisfied: false }
+        ] });
+        assert.deepEqual(first.launchable_review_types, ['code']);
+        assert.deepEqual(first.blocked_review_lanes, [
+            { review_type: 'custom-quality', blocked_by: ['code'] },
+            { review_type: 'security', blocked_by: ['code'] },
+            { review_type: 'test', blocked_by: ['code', 'security', 'custom-quality'] }
+        ]);
+
+        const afterCode = computeReviewLaunchPlan({ ...input, reviewStates: [
+            { review_type: 'code', satisfied: true },
+            { review_type: 'custom-quality', satisfied: false },
+            { review_type: 'security', satisfied: true },
+            { review_type: 'test', satisfied: false }
+        ] });
+        assert.deepEqual(afterCode.launchable_review_types, ['custom-quality']);
+        assert.deepEqual(afterCode.blocked_review_lanes, [
+            { review_type: 'test', blocked_by: ['custom-quality'] }
+        ]);
     });
 
     it('blocks only test behind code under test_after_code', () => {
@@ -193,18 +309,18 @@ describe('review execution launch plan', () => {
             requiredReviews: { ...REVIEW_FLAGS, code: true, security: true, refactor: true, test: true },
             policyMode: 'code_first_optional',
             reviewStates: [
-                { review_type: 'code', satisfied: false, failed_current: true },
-                { review_type: 'security', satisfied: false },
+                { review_type: 'code', satisfied: true },
+                { review_type: 'security', satisfied: false, failed_current: true },
                 { review_type: 'refactor', satisfied: false },
                 { review_type: 'test', satisfied: false }
             ]
         });
 
         assert.deepEqual(plan.launchable_review_types, []);
-        assert.equal(plan.failed_review_type, 'code');
-        assert.equal(plan.next_review_type, 'code');
+        assert.equal(plan.failed_review_type, 'security');
+        assert.equal(plan.next_review_type, 'security');
         assert.deepEqual(plan.blocked_review_lanes, [
-            { review_type: 'test', blocked_by: ['code', 'security', 'refactor'] }
+            { review_type: 'test', blocked_by: ['security', 'refactor'] }
         ]);
     });
 

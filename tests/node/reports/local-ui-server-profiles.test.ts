@@ -109,10 +109,10 @@ test('local UI profiles endpoint reads, edits, and protects profile definitions'
         ].includes(balancedProfile.task_decomposition.provenance));
         assert.deepEqual(balancedProfile.review_follow_up_task_profile_assignment, {
             parent_profile: 'balanced',
-            profile: 'fast',
-            source: 'one_level_lighter',
-            configured_mode: 'one_level_lighter',
-            diagnostics: ["Follow-up task profile lowered from 'balanced' to 'fast'."]
+            profile: 'balanced',
+            source: 'fixed_profile',
+            configured_mode: 'fixed_profile',
+            diagnostics: ["Follow-up task profile fixed to 'balanced'."]
         });
 
         const createPayload = {
@@ -376,6 +376,7 @@ test('local UI profiles endpoint reads, edits, and protects profile definitions'
             profile_name: 'custom-review',
             policy_preset: 'custom',
             policy_actions: {
+                fix_all_on_blocking: false,
                 critical: 'fix_now',
                 high: 'fix_now',
                 medium: 'create_follow_up',
@@ -418,6 +419,8 @@ test('local UI profiles endpoint reads, edits, and protects profile definitions'
             })
         });
         assert.equal(customPolicyApplyResponse.status, 200);
+        assert.equal(JSON.parse(fs.readFileSync(profilesPath(repoRoot), 'utf8'))
+            .user_profiles['custom-review'].review_finding_policy.fix_all_on_blocking, false);
         assert.equal(
             JSON.parse(fs.readFileSync(profilesPath(repoRoot), 'utf8')).user_profiles['custom-review'].review_finding_policy.policy_id,
             'custom'

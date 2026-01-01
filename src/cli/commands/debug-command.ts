@@ -107,11 +107,12 @@ export function handleStats(commandArgv: string[], _packageJson: PackageJsonLike
     }
 }
 
+export const diffDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--json': { key: 'json', type: 'boolean' }
+};
+
 export function handleDiffManaged(commandArgv: string[], packageJson: PackageJsonLike): void {
-    const diffDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--json': { key: 'json', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, diffDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 

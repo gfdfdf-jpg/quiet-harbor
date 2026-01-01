@@ -46,6 +46,38 @@ test('imported UI language packs are registered beside built-in English', () => 
     assert.equal(getLocalUiText('de').backupsTab, 'Sicherungen');
 });
 
+test('task-test wording ships in each supported dashboard language', () => {
+    const english = getLocalUiText('en');
+    assert.equal(english.fullSuiteTitle, 'Task-test validation');
+    assert.equal(LOCAL_UI_SETTING_TEXT.en['full-suite-enabled'].label, 'Mandatory task-test validation');
+
+    for (const { id } of LOCAL_UI_LANGUAGES.filter(language => language.id !== 'en')) {
+        const text = getLocalUiText(id);
+        for (const key of ['fullSuiteTitle', 'fullSuiteState', 'fullSuiteDuration',
+            'fullSuiteTimeoutForecastRecommendedPrefix', 'fullSuiteTimeoutForecastConfiguredReason',
+            'fullSuiteTimelinePassed', 'fullSuiteTimelineFailed', 'fullSuiteTimelineWarned', 'fullSuiteTimelineSkipped'] as const) {
+            assert.ok(text[key], `${id}.${key}`);
+            assert.notEqual(text[key], english[key], `${id}.${key}`);
+            assert.doesNotMatch(text[key], /full[- ]suite/iu, `${id}.${key}`);
+        }
+        const settings = LOCAL_UI_SETTING_TEXT[id];
+        const continuation = settings['full-suite-timeout-warning-continuation'];
+        assert.ok(continuation?.options?.true?.description, id);
+        assert.ok(continuation?.options?.false?.description, id);
+        assert.equal(continuation.options.true.description, settings['full-suite-timeout-blocker'].options?.false?.description);
+        assert.equal(continuation.options.false.description, settings['full-suite-timeout-blocker'].options?.true?.description);
+        assert.doesNotMatch(continuation.options.true.description, /繰り返しの タスクのテスト|重复 任务测试超时/u);
+        assert.doesNotMatch(continuation.options.false.description, /繰り返しの タスクのテスト|重复 任务测试超时/u);
+        const seededCommandLabel = LOCAL_UI_INIT_SETTING_TEXT[id].LastSeededFullSuiteCommand?.label;
+        assert.ok(seededCommandLabel, id);
+        assert.notEqual(seededCommandLabel, LOCAL_UI_INIT_SETTING_TEXT.en.LastSeededFullSuiteCommand.label, id);
+    }
+});
+
+test('Russian timeout forecast reason starts lowercase inside parentheses', () => {
+    assert.match(getLocalUiText('ru').fullSuiteTimeoutForecastConfiguredReason, /^нет /u);
+});
+
 test('UI translation loader factory freezes and reuses imported pack maps', () => {
     const germanPack = { greeting: { label: 'Hallo' } };
     const loadTranslations = createLocalUiTranslationLoader({ de: germanPack });
@@ -62,9 +94,9 @@ test('Russian UI language is loaded from the language pack without source-embedd
     assert.equal(getLocalUiText('ru').tasksTab, 'Задачи');
     assert.equal(getLocalUiText('ru').initSettingsTab, 'Настройки инициализации');
     assert.equal(getLocalUiText('ru').taskQueueStatus, 'Статус в очереди');
-    assert.equal(LOCAL_UI_SETTING_TEXT.ru['full-suite-enabled'].label, 'Обязательная полная проверка');
-    assert.equal(LOCAL_UI_SETTING_TEXT.ru['full-suite-timeout-blocker'].label, 'Блокер таймаута полной проверки');
-    assert.equal(LOCAL_UI_SETTING_TEXT.ru['full-suite-timeout-retry-count'].label, 'Повторы таймаута полной проверки');
+    assert.equal(LOCAL_UI_SETTING_TEXT.ru['full-suite-enabled'].label, 'Обязательная проверка тестов задачи');
+    assert.equal(LOCAL_UI_SETTING_TEXT.ru['full-suite-timeout-blocker'].label, 'Блокер таймаута тестов задачи');
+    assert.equal(LOCAL_UI_SETTING_TEXT.ru['full-suite-timeout-retry-count'].label, 'Повторы таймаута тестов задачи');
     assert.equal(LOCAL_UI_SETTING_TEXT.ru['compile-gate-command'].label, 'Команда гейта компиляции');
     assert.match(LOCAL_UI_SETTING_TEXT.ru['compile-gate-command'].description || '', /compile-gate блокируется/u);
     assert.match(LOCAL_UI_SETTING_TEXT.ru['compile-gate-command'].description || '', /не берёт fallback из 40-commands\.md/u);
@@ -115,6 +147,38 @@ test('every registered UI language pack matches the English key set', () => {
     const englishKeys = Object.keys(LOCAL_UI_TEXT.en).sort();
     for (const language of LOCAL_UI_LANGUAGES) {
         assert.deepEqual(Object.keys(LOCAL_UI_TEXT[language.id]).sort(), englishKeys);
+    }
+});
+
+test('every UI language supplies translated task detail loading and failure text', () => {
+    for (const { id } of LOCAL_UI_LANGUAGES) {
+        const pack = LOCAL_UI_TEXT[id];
+        assert.ok(pack.loadingTaskPrefix?.trim(), id);
+        assert.ok(pack.taskDetailLoadError?.trim(), id);
+        if (id !== 'en') {
+            assert.notEqual(pack.taskDetailLoadError, LOCAL_UI_TEXT.en.taskDetailLoadError, id);
+        }
+    }
+});
+
+test('every UI language supplies translated System State check text', () => {
+    const keys = [
+        'systemStateCheck',
+        'systemStateCheckHelp',
+        'systemStateCollecting',
+        'systemStateCheckingIntegrity',
+        'systemStateCheckError',
+        'systemStateRetry'
+    ] as const;
+    for (const { id } of LOCAL_UI_LANGUAGES) {
+        const pack: Readonly<Record<string, string>> = LOCAL_UI_TEXT[id];
+        const english: Readonly<Record<string, string>> = LOCAL_UI_TEXT.en;
+        for (const key of keys) {
+            assert.ok(pack[key]?.trim(), `${id}:${key}`);
+            if (id !== 'en') {
+                assert.notEqual(pack[key], english[key], `${id}:${key}`);
+            }
+        }
     }
 });
 

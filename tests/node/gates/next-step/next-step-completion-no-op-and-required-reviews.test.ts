@@ -59,7 +59,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -200,7 +200,7 @@ describe('gates/next-step', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'source-runtime-remediation');
         assert.equal(result.commands[0].command, expectedSourceRuntimeRebuildCommand);
         assert.ok(result.reason.includes("intended gate 'required-reviews-check'"));

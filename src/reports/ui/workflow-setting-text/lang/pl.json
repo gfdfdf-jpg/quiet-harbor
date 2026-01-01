@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Polecenie compile-gate",
-    "description": "Polecenie uruchamiane przez compile-gate do walidacji kompilacji, buildu i type-check. Gdy nie jest skonfigurowane, compile-gate kończy się fail-closed, dopóki nie zostanie ustawione polecenie specyficzne dla projektu."
+    "description": "Polecenie uruchamiane przez compile-gate do walidacji kompilacji, buildu i type-check. Gdy nie jest skonfigurowane, compile-gate kończy się fail-closed, dopóki nie zostanie ustawione polecenie specyficzne dla projektu. Zmiany w interfejsie lokalnym korzystają z tej samej audytowanej ścieżki `garda workflow set` co ustawienia testów zadania i wymagają wyraźnego potwierdzenia."
   },
   "compile-gate-command-fallback": {
     "description": "Nie ustawiono w workflow-config; compile-gate kończy się fail-closed, dopóki nie zostanie skonfigurowane polecenie specyficzne dla projektu."
   },
   "full-suite-enabled": {
-    "label": "Obowiązkowa pełna walidacja",
-    "description": "Określa, czy skonfigurowane polecenie pełnego zestawu testów jest częścią cyklu życia zadania.",
+    "label": "Obowiązkowa walidacja testów zadania",
+    "description": "Określa, czy skonfigurowane polecenie testów zadania jest częścią cyklu życia zadania.",
     "options": {
       "true": {
         "label": "Włączone",
-        "description": "Skonfigurowane polecenie pełnej walidacji jest wymagane w cyklu życia zadania."
+        "description": "Skonfigurowane polecenie testów zadania jest wymagane w cyklu życia zadania."
       },
       "false": {
         "label": "Wyłączone",
-        "description": "Brama pełnej walidacji jest pomijana, chyba że inna ścieżka workflow tego wymaga."
+        "description": "Brama testów zadania jest pomijana, chyba że inna ścieżka workflow tego wymaga."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Polecenie pełnej walidacji",
-    "description": "Polecenie uruchamiane przez bramę pełnej walidacji, gdy obowiązkowa pełna walidacja jest włączona."
+    "label": "Polecenie testów zadania",
+    "description": "Polecenie uruchamiane przez bramę testów zadania, gdy obowiązkowa walidacja testów zadania jest włączona."
   },
   "full-suite-timeout-ms": {
-    "label": "Limit czasu pełnej walidacji",
-    "description": "Maksymalny czas wykonania polecenia pełnej walidacji, w milisekundach."
+    "label": "Limit czasu testów zadania",
+    "description": "Maksymalny czas wykonania polecenia testów zadania, w milisekundach."
   },
   "full-suite-green-summary-max-lines": {
     "label": "Długość podsumowania udanego przebiegu",
-    "description": "Ile linii udanego wyjścia pełnej walidacji pozostaje widocznych w kompaktowych dowodach zadania."
+    "description": "Ile linii udanego wyjścia testów zadania pozostaje widocznych w kompaktowych dowodach zadania."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Długość bloku błędu",
-    "description": "Ile linii nieudanego wyjścia pełnej walidacji jest zachowywanych w jednym kompaktowym bloku błędu."
+    "description": "Ile linii nieudanego wyjścia testów zadania jest zachowywanych w jednym kompaktowym bloku błędu."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Obsługa błędów poza zakresem",
-    "description": "Co robi workflow, gdy pełna walidacja wykryje błąd poza bieżącym zakresem zadania.",
+    "description": "Co robi workflow, gdy walidacja testów zadania wykryje błąd poza bieżącym zakresem zadania.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Zapisz i zablokuj",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Miejsce pełnej walidacji w cyklu",
-    "description": "Gdzie w cyklu życia zadania uruchamiana jest obowiązkowa brama pełnej walidacji.",
+    "label": "Miejsce testów zadania w cyklu",
+    "description": "Gdzie w cyklu życia zadania uruchamiana jest obowiązkowa brama testów zadania.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Po kompilacji, przed review",
-        "description": "Uruchamia pełną walidację po udanej kompilacji i przed rozpoczęciem review."
+        "description": "Uruchamia testy zadania po udanej kompilacji i przed rozpoczęciem review."
       },
       "before_test_review": {
         "label": "Przed test review",
-        "description": "Uruchamia pełną walidację tuż przed tym, gdy test review potrzebuje dowodów."
+        "description": "Uruchamia testy zadania tuż przed tym, gdy test review potrzebuje dowodów."
       },
       "before_completion": {
         "label": "Przed zakończeniem",
-        "description": "Opóźnia pełną walidację do finalnej ścieżki zakończenia."
+        "description": "Opóźnia testy zadania do finalnej ścieżki zakończenia."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code najpierw dla opcjonalnych",
-        "description": "API, performance, infra i dependency czekają na code PASS; test pozostaje downstream."
+        "description": "Review code działa najpierw; po code PASS wszystkie pozostałe wymagane review specjalistyczne działają równolegle; test pozostaje downstream."
       },
       "strict_sequential": {
         "label": "Ściśle sekwencyjnie",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Limit nieudanych review innych niż test",
-    "description": "Maksymalna liczba nieudanych prób review innych niż test przed reakcją kontroli cykli review."
+    "description": "Maksymalna liczba nieudanych prób review innych niż test przed reakcją kontroli cykli review. W równoległych trybach review (wszystkich poza strict_sequential) efektywny limit to ta wartość × 1,5, zaokrąglona w górę."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Łączny limit review innych niż test",
@@ -474,22 +474,22 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Blokada limitu czasu full-suite",
-    "description": "Kontroluje, czy powtarzające się limity czasu full-suite blokują zadanie i proponują naprawę, czy przechodzą jako końcowe ostrzeżenie.",
+    "label": "Blokada limitu czasu testów zadania",
+    "description": "Kontroluje, czy powtarzające się limity czasu testów zadania blokują zadanie i proponują naprawę, czy przechodzą jako końcowe ostrzeżenie.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Powtarzające się limity czasu full-suite blokują ukończenie i proponują zadanie naprawcze."
+        "description": "Powtarzające się limity czasu testów zadania blokują ukończenie i proponują zadanie naprawcze."
       },
       "false": {
         "label": "false",
-        "description": "Powtarzające się limity czasu full-suite są zgłaszane jako ostrzeżenie i nie blokują ukończenia."
+        "description": "Powtarzające się limity czasu testów zadania są zgłaszane jako ostrzeżenie i nie blokują ukończenia."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Ponowienia po limicie czasu full-suite",
-    "description": "Ile razy ponowić komendę full-suite po limicie czasu przed zastosowaniem polityki."
+    "label": "Ponowienia po limicie czasu testów zadania",
+    "description": "Ile razy ponowić komendę testów zadania po limicie czasu przed zastosowaniem polityki."
   },
   "optional-checks-enabled": {
     "label": "Opcjonalne kontrole jakości",
@@ -497,11 +497,11 @@
     "options": {
       "true": {
         "label": "Włączone",
-        "description": "Agenci uruchamiają skonfigurowane doradcze reguły autokontroli przed kosztownymi bramkami."
+        "description": "Gdy potrzebne są dowody z listy kontrolnej, agenci wykonują skonfigurowane doradcze reguły autokontroli przed kompilacją, przeglądem lub testami zadania."
       },
       "false": {
         "label": "Wyłączone",
-        "description": "Opcjonalna bramka quality-checklist jest pomijana bez zastępowania obowiązkowych bramek kompilacji, review lub full-suite."
+        "description": "Opcjonalna bramka quality-checklist jest pomijana bez zastępowania obowiązkowych bramek kompilacji, przeglądu lub walidacji testów zadania."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Wyłączone",
         "description": "Automatyczne zamknięcie po przyjęciu wszystkich podzadań."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Wyłącz delegowanie review",
+    "description": "Gdy włączone, obowiązkowych review nie można delegować do agentów recenzentów, a bramki zadań i review bezpiecznie się zatrzymują zamiast uruchamiać review.",
+    "options": {
+      "true": {
+        "label": "Włączone",
+        "description": "Delegowanie review jest wyłączone; bramki wymagające review zatrzymują się."
+      },
+      "false": {
+        "label": "Wyłączone",
+        "description": "Obowiązkowe review są delegowane do agentów recenzentów."
       }
     }
   }

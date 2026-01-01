@@ -19,7 +19,7 @@ import type { WorkspaceSnapshotRequest } from '../../gates/workspace/workspace-s
 interface BuildQualityGateTabOptions {
     repoRoot: string;
     reviewsRoot: string;
-    eventsRoot: string;
+    eventsRoot: string | null;
     workflowConfigTab: ReportWorkflowConfigTab;
     workspaceSnapshotRequest?: WorkspaceSnapshotRequest;
 }

@@ -5,6 +5,13 @@
     "nativeLabel": "Русский"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Проверить состояние системы",
+    "systemStateCheckHelp": "Проверка читает все задачи и может занять некоторое время.",
+    "systemStateCollecting": "Сбор информации…",
+    "systemStateCheckingIntegrity": "Проверка целостности системы…",
+    "systemStateCheckError": "Не удалось проверить состояние системы.",
+    "systemStateRetry": "Повторить попытку",
+    "taskDetailLoadError": "Не удалось загрузить детали задачи.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Загрузка отчёта по рабочей области...",
     "tasksTab": "Задачи",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Средняя",
     "profileFindingLow": "Низкая",
     "profileFindingResidualRisk": "Остаточный риск",
+    "profileFindingFixTogether": "Если есть блокирующее замечание, исправлять все замечания этого ревью вместе",
     "profileFollowUpTaskProfileTitle": "Профиль для F-задач",
     "profileFollowUpTaskProfileHelp": "Выберите профиль для создаваемых F-задач. На уровень легче: строгий → сбалансированный → быстрый; быстрый остаётся быстрым. Пользовательские профили и профиль только для документации безопасно наследуют родителя.",
     "profileFollowUpTaskProfileMode": "Режим выбора",
@@ -252,9 +260,13 @@
     "events": "События",
     "gatePass": "Успешные проверки",
     "gateFail": "Проваленные проверки",
-    "fullSuiteState": "Статус полной проверки",
-    "fullSuiteDuration": "Длительность полной проверки",
-    "fullSuiteTitle": "Валидация полного набора",
+    "fullSuiteState": "Статус тестов задачи",
+    "fullSuiteDuration": "Длительность тестов задачи",
+    "fullSuiteTitle": "Проверка тестов задачи",
+    "fullSuiteTimelinePassed": "Тесты задачи прошли.",
+    "fullSuiteTimelineFailed": "Тесты задачи завершились ошибкой.",
+    "fullSuiteTimelineWarned": "При проверке тестов задачи записано предупреждение.",
+    "fullSuiteTimelineSkipped": "Проверка тестов задачи пропущена.",
     "fullSuiteCommand": "Команда",
     "fullSuitePlacement": "Место",
     "fullSuiteFreshness": "Актуальность",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Исправление:",
     "taskCommandDiscard": "Закрыть без выполнения",
     "taskCommandDiscardDescription": "Закрывает задачу как DONE через защищённый gate task-reset после очистки runtime-артефактов. Если нужно, локальный UI подготавливает проверяемую готовность task-reset для этого подтверждённого действия и возвращает прежнее отключённое состояние настройки.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Рекомендуемый таймаут полной проверки:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Рекомендуемый таймаут команды тестов задачи:",
     "fullSuiteTimeoutForecastRecentRuns": "целевой сэмпл",
     "fullSuiteTimeoutForecastRunsAverage": "запуск(ов), среднее",
     "fullSuiteTimeoutForecastMaximum": "максимум",
     "fullSuiteTimeoutForecastSafetyMargin": "запас сверх максимума",
     "fullSuiteTimeoutForecastMinimum": "20%, но не меньше 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "нет недавней истории длительности полной проверки; используется настроенный таймаут",
+    "fullSuiteTimeoutForecastConfiguredReason": "нет подходящих недавних данных о длительности тестов задачи; используется настроенный таймаут",
     "fullSuiteTimeoutBlocker": "Таймаут блокирует задачу",
     "fullSuiteTimeoutRetryCount": "Повторы после таймаута",
     "fullSuiteTimeoutMaxAttempts": "Максимум попыток при таймауте",
@@ -372,7 +384,18 @@
     "qualityGateAnswers": "Ответы правил",
     "qualityGateTimelineEvents": "События timeline"
   },
-  "LOCAL_UI_SETTING_TEXT": {},
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Повторные таймауты тестов задачи попадают в предупреждение и не блокируют завершение."
+        },
+        "false": {
+          "description": "Повторные таймауты тестов задачи блокируют завершение задачи и предлагают задачу на исправление."
+        }
+      }
+    }
+  },
   "LOCAL_UI_INIT_SETTING_TEXT": {},
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {
@@ -502,7 +525,7 @@
     },
     "review-execution-modes": {
       "title": "Режимы запуска review",
-      "body": "`parallel_all` запускает lanes независимо. `test_after_code` заставляет test ждать code. `code_first_optional` заставляет выбранные specialist reviews ждать code и оставляет test downstream. `strict_sequential` запускает обязательные review lanes по очереди."
+      "body": "`parallel_all` запускает lanes независимо. `test_after_code` заставляет test ждать code. `code_first_optional` (по умолчанию) сначала запускает code review, затем все остальные обязательные specialist reviews параллельно, а test последним. `strict_sequential` запускает обязательные review lanes по очереди."
     },
     "workflow-guards": {
       "title": "Защиты рабочего процесса",
@@ -554,6 +577,7 @@
     "legacy": "Отчёт без актуального подтверждения завершения (legacy)",
     "invalidReport": "Ответ с отчётом не соответствует этой задаче или ограничениям чтения.",
     "active": "Выполняется",
+    "waiting": "Ждёт решения оператора",
     "blocked": "Заблокировано",
     "stale": "Устаревшие подтверждения",
     "unknown": "Прогресс неизвестен",

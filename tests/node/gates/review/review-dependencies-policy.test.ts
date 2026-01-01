@@ -153,7 +153,7 @@ test('getReviewExecutionPreparationBatches keeps code-gated and legacy downstrea
 
     assert.deepEqual(
         getReviewExecutionPreparationBatches(requiredReviews, 'code_first_optional'),
-        [['code', 'security'], ['api', 'performance'], ['test']]
+        [['code'], ['security', 'api', 'performance'], ['test']]
     );
     assert.deepEqual(
         getReviewExecutionPreparationBatches(requiredReviews, 'legacy_test_downstream'),

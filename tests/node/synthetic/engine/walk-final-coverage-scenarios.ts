@@ -24,6 +24,7 @@ const EDITS = [{ path: 'src/app.ts', append: '// review recovery\n' }, { path: '
 function splitFault(kind: 'status-write' | 'legacy-wip' | 'unaccepted-children'): WalkScenario {
     const original = COVERAGE_WALK_SCENARIOS.find(scenario => scenario.id === 'coverage-strict-split')!;
     return { ...original, id: 'coverage-split-' + kind, counterState: undefined,
+        expectedTerminalStatus: kind === 'unaccepted-children' ? 'WAITING_FOR_OPERATOR' : 'READY',
         disturbanceReason: kind === 'status-write' ? 'Obstruct TASK.md publication after a native split decision and valid child declarations.'
             : kind === 'legacy-wip' ? 'Hand-edit the parent to DECOMPOSED with unsuspended WIP and an unrelated untracked file.'
                 : 'Hand-edit child rows to DONE without native SOURCE; parent acceptance must still refuse.',
@@ -54,14 +55,25 @@ function splitFault(kind: 'status-write' | 'legacy-wip' | 'unaccepted-children')
 
 function failedReviewRecompile(scoped: boolean): WalkScenario {
     const lane = scoped ? 'security' : 'code', lanes = scoped ? ['code', 'security', 'test'] : ['code', 'test'];
+    const loseCompile = lostCompileEvidence([{ after: last => last?.gate === 'record-review-result'
+        && !!last.command?.includes('--review-type "' + lane + '"') }]);
     return { id: 'coverage-failed-review-recompile' + (scoped ? '-lost-scoped' : ''), edits: EDITS,
         failures: { [lane]: 1 }, requiredLanes: lanes,
-        disturbanceReason: 'Lose the compile report after a failed ' + lane + ' review; compile as next-step names and approve one more review cycle'
-            + (scoped ? ', then lose its native scoped metadata.' : '.'),
-        expectedReviews: Object.fromEntries(lanes.map(type => [type, type === lane ? 2 : 1])),
-        expectedModes: lanes.flatMap(type => type === lane ? [type + ':FULL', type + ':FULL'] : [type + ':FULL']),
-        prepare: lostCompileEvidence([{ after: last => last?.gate === 'record-review-result' && !!last.command?.includes('--review-type "' + lane + '"'),
-            then: scoped ? root => fs.unlinkSync(path.join(root, REVIEWS, 'T-WALK-security-scoped.json')) : undefined }])
+        findingDescription: 'The status renderer omits the status prefix from its response.',
+        fix: [{ path: 'src/app.ts', replace: { before: 'return "ready";', after: 'return "status: ready";' }, append: '' }],
+        disturbanceReason: 'Lose the compile report after a failed ' + lane + ' review, then fix the finding and recompile'
+            + (scoped ? ' before losing native scoped metadata.' : '.'),
+        expectedReviews: scoped ? { code: 2, security: 2, test: 1 } : { code: 2, test: 1 },
+        expectedModes: scoped ? ['code:FULL', 'security:FULL', 'code:DELTA', 'security:DELTA', 'test:FULL']
+            : ['code:FULL', 'code:DELTA', 'test:FULL'],
+        prepare: async (root, steps, run) => {
+            await loseCompile(root, steps, run);
+            const last = steps.at(-1);
+            if (scoped && last?.gate === 'restart-review-cycle' && last.exitCode === 0
+                && steps.filter(step => step.gate === 'restart-review-cycle' && step.exitCode === 0).length === 1) {
+                fs.unlinkSync(path.join(root, REVIEWS, 'T-WALK-security-scoped.json'));
+            }
+        }
     };
 }
 
@@ -71,7 +83,7 @@ function staleUpstreamMetadata(): WalkScenario {
         id: 'coverage-review-gate-stale-upstream-scoped', edits: EDITS, requiredLanes: ['code', 'security', 'test'],
         expectedReviews: { code: 1, security: 1, test: 1 }, expectedModes: ['code:FULL', 'security:FULL', 'test:FULL'],
         disturbanceReason: 'Supply a mismatched expected verdict to native review validation, accept current code context, then lose security scoped metadata.',
-        expectedBlockedGate: 'build-scoped-diff',
+        expectedBlockedGate: 'build-scoped-diff', expectedTerminalStatus: 'READY',
         expectedGuidance: /latest required-reviews-check failure indicates stale upstream 'security'.*rebuild scoped metadata/isu,
         prepare: async (root, steps, run) => {
             if (!steps.length) injected = false;
@@ -186,7 +198,7 @@ export const FINAL_COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
     {
         id: 'coverage-compile-reverted-scope-drift', edits: EDITS, expectedReviews: {}, expectedModes: [],
         disturbanceReason: 'Run native compile during transient source drift, then revert only that unclassified edit.',
-        expectedBlockedGate: 'classify-change',
+        expectedBlockedGate: 'classify-change', expectedTerminalStatus: 'READY',
         expectedGuidance: /Compile gate failed because the preflight scope is stale.*Refresh classify-change/isu,
         prepare: async (root, steps) => {
             const last = steps.at(-1);

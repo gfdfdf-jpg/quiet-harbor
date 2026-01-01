@@ -88,10 +88,6 @@ test('tree-state review compatibility suite keeps the focused regression shards 
             "required-reviews-check rejects passed staged receipts after same-path MM drift"
         ],
         [
-            'tests/node/cli/commands/gates/review-result/gates-command-review-receipt-routing.test.ts',
-            "record-review-result accepts legacy review-context identity when task-mode runtime identity is backfilled safely"
-        ],
-        [
             'tests/node/cli/commands/gates/required-reviews/gates-command-required-reviews-happy-path.test.ts',
             "required-reviews-check and completion prefer canonical review-context artifacts over stale legacy default files"
         ],

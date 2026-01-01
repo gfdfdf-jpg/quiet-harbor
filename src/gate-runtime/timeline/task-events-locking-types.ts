@@ -16,6 +16,8 @@ export const TRANSIENT_LOCK_RELEASE_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EN
 export interface LockOptions {
     projectRoot?: string;
     requireKnownDeadOwner?: boolean;
+    /** False when the caller prepared the parent directory and its later removal must not be undone. */
+    createParent?: boolean;
     timeoutMs?: unknown;
     retryMs?: unknown;
     staleMs?: unknown;
@@ -69,21 +71,6 @@ export interface AcquireLockTelemetry {
     contentionLevel: LockContentionLevel;
     staleLockRecovered: boolean;
     staleLockReason: 'owner_dead' | 'age_exceeded' | null;
-}
-
-export interface LockWaitEntry {
-    retries: number;
-    elapsed_ms: number;
-    contention_level: LockContentionLevel;
-    stale_recovered: boolean;
-    stale_reason: 'owner_dead' | 'age_exceeded' | null;
-}
-
-export interface LockWaitDiagnostics {
-    task_lock: LockWaitEntry;
-    aggregate_lock: LockWaitEntry;
-    overall_contention_level: LockContentionLevel;
-    summary: string;
 }
 
 export interface TaskEventLockHealth {

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 
 import {
     getBaseRequiredPaths,
-    BASE_REQUIRED_PATHS,
     getBundlePath,
     buildRequiredPaths
 } from '../../../src/validators/workspace-layout';
@@ -19,14 +18,6 @@ test('getBaseRequiredPaths returns paths using the fixed bundle name', () => {
         if (p === 'TASK.md') continue;
         assert.ok(p.startsWith('garda-agent-orchestrator/'), `Expected "${p}" to start with the fixed bundle name`);
     }
-});
-
-test('BASE_REQUIRED_PATHS is backwards compatible with default bundle name', () => {
-    assert.ok(Array.isArray(BASE_REQUIRED_PATHS));
-    assert.ok(BASE_REQUIRED_PATHS.length > 25);
-    assert.ok(Object.isFrozen(BASE_REQUIRED_PATHS));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/dist/src/index.js'));
-    assert.ok(!BASE_REQUIRED_PATHS.some(requiredPath => /^garda-agent-orchestrator\/src(?:\/|$)/.test(requiredPath)));
 });
 
 test('getBundlePath uses default bundle name', () => {

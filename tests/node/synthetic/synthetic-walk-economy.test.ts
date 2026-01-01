@@ -4,11 +4,15 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { compareWalk, isAllowedSweepHandoff, needsInjectedImplementation, observeReviewerLaunch, approvePolicyAdoption, isReviewPolicyRefusal, shouldApproveInjectedRestart,
+import { changedSourceFile, compareWalk, isAllowedSweepHandoff, needsInjectedImplementation, observeReviewerLaunch, approvePolicyAdoption, isReviewPolicyRefusal, shouldApproveInjectedRestart, WALK_TASK_ID,
     type WalkResult, type WalkReview, type WalkScenario, type WalkStep } from './engine/navigator-walk';
 import { artifactLane, economyFacts, judgeReviewEconomy, renderReviewEconomy, reviewEconomyBound, summarizeReviewEconomy, SWEEP_EDITS,
     type EconomyFacts } from './engine/walk-economy';
-import { buildSweepScenarios, mutateSweepFile, replaySweepScenarios, type SweepDisturbance, type SweepInjection } from './engine/walk-sweep';
+import { buildSweepScenarios, disturbanceId, mutateSweepFile, replaySweepScenarios, type SweepDisturbance, type SweepInjection } from './engine/walk-sweep';
+import { plannedEffects, WalkProgressGuard } from './engine/walk-progress';
+import { createNextStepEffectPlanner } from '../../../src/gates/next-step/next-step-effects';
+import { buildPendingNextStepEffectRoute } from '../../../src/gates/next-step/next-step-pending-effect-route';
+import { createNextStepResolutionContext } from '../../../src/gates/next-step/next-step-resolution-context';
 
 const BUNDLE = 'garda-agent-orchestrator/runtime';
 // The clean-pass baseline: code launches at 18 and records at 19, test launches at 24 and records at 25.
@@ -160,6 +164,16 @@ test('lost task evidence repeats no review (operator answer 2), a reset repeats 
     assert.deepEqual(excess(26, ['reset-task'], ['code:DELTA', 'test:DELTA']), ['delta-where-full:code', 'delta-where-full:test']);
     assert.deepEqual(excess(26, ['reset-task'], ['code:FULL', 'code:FULL', 'test:FULL']), ['extra-launch:code']);
     assert.equal(bound(12, ['reset-task'], 'code'), '0  not-run', 'A review that never ran is planned once');
+    const lostAfterReset = ['corrupt-artifact:' + artifact('T-WALK-code-receipt.json'), 'reset-task'];
+    assert.equal(bound(26, lostAfterReset, 'code'), '2 FULL reset', 'One repeat for the reset, one for the receipt corrupted after it');
+    assert.deepEqual(excess(26, lostAfterReset, ['code:FULL', 'code:FULL', 'test:FULL']), []);
+    assert.deepEqual(excess(26, lostAfterReset, ['code:FULL', 'code:FULL', 'code:FULL', 'test:FULL']), ['extra-launch:code']);
+    assert.deepEqual(excess(26, lostAfterReset, ['code:FULL', 'code:FULL', 'test:FULL', 'test:FULL']), ['extra-launch:test'], 'Not the other lane');
+    assert.deepEqual(excess(26, ['corrupt-artifact:' + artifact('T-WALK-compile-gate.json'), 'reset-task'],
+        ['code:FULL', 'code:FULL', 'test:FULL']), ['extra-launch:code'], 'Task evidence allows no repeat after a reset either');
+    assert.deepEqual(excess(26, ['delete-artifact:' + artifact('T-WALK-code-review-context.json'), 'reset-task'],
+        ['code:FULL', 'code:FULL', 'test:FULL']), ['extra-launch:code'], 'Only a corrupted receipt adds a repeat to a reset');
+    assert.equal(bound(26, ['corrupt-artifact:' + artifact('T-WALK-code-receipt-' + 'a'.repeat(64) + '.json'), 'reset-task'], 'code'), '2 FULL reset');
     assert.deepEqual(verdict(26, ['change-criteria', 'delete-artifact:' + artifact('T-WALK-preflight.json')], ['code:FULL', 'test:FULL']).excess, [],
         'Changed criteria still decide everything');
 });
@@ -251,6 +265,17 @@ test('a required review that has not run must launch in FULL after an ordinary d
     production.events = first.events;
     assert.deepEqual(judgeReviewEconomy(production)!.missed.map(entry => [entry.lane, entry.rule]), [['code', 'first-review']],
         'Production code still needs a code review if Garda incorrectly leaves it out of the preflight');
+    for (const [kind, lanes] of [['edit-production', ['code']], ['add-test-file', ['test']],
+        ['edit-test-large', ['test']], ['edit-protected', ['code', 'security']]] as const) {
+        const entry = run(0, [kind], [], DOCUMENT_ONLY);
+        entry.events = first.events;
+        assert.deepEqual(judgeReviewEconomy(entry)!.missed, [], kind);
+        const own = { ...DOCUMENT_ONLY, scope: [SWEEP_EDITS[kind].path] };
+        assert.deepEqual(verdict(0, [kind], [], own).missed.map(item => item.lane), lanes, kind);
+        assert.deepEqual(verdict(1, [kind], [], DOCUMENT_ONLY).missed.map(item => item.lane), lanes, kind);
+        entry.events = [{ type: 'PREFLIGHT_CLASSIFIED', details: { required_reviews: { [lanes[0]]: true } } }];
+        assert.deepEqual(judgeReviewEconomy(entry)!.missed.map(item => [item.lane, item.requiredMode]), [[lanes[0], 'FULL']], kind);
+    }
 });
 
 test('changed criteria require FULL repeats of the lanes still required at DONE', () => {
@@ -408,7 +433,8 @@ test('operator stops are rejected for routine disturbances and blocked launches 
     assert.equal(isAllowedSweepHandoff(openReport, 'Restore the task evidence from its authenticated source.'), false,
         'A broken open report is corrected by the same reviewer');
     const damaged = { ...scenario.injection!, disturbances: [{ kind: 'corrupt-artifact' as const,
-        artifact: { kind: 'report' as const, path: artifact('T-WALK-task-mode.json') } }] };
+        artifact: { kind: 'report' as const, path: artifact('T-WALK-task-mode.json') } }, { kind: 'delete-artifact' as const,
+        artifact: { kind: 'report' as const, path: artifact('T-WALK-task-mode-' + 'a'.repeat(64) + '.json') } }] };
     assert.equal(isAllowedSweepHandoff(damaged, 'Restore the task evidence from its authenticated source.'), true);
     assert.equal(isAllowedSweepHandoff(damaged, 'This requires operator approval.'), false);
     assert.equal(isAllowedSweepHandoff(damaged, 'The evidence requires operator approval.'), false);
@@ -431,22 +457,72 @@ test('operator stops are rejected for routine disturbances and blocked launches 
     assert.equal(isAllowedSweepHandoff(scenario.injection!, 'Restore the original protected evidence.'), false);
 });
 
-test('a code-review safety floor accepts only its actual refusal and both named ways out', () => {
-    const scenario: WalkScenario = { id: 'floor', edits: [], expectedReviews: {}, expectedModes: [], profile: 'docs-only',
+test('only an accepted stop in a disturbed sweep can omit later baseline gates and routes', () => {
+    const injection: SweepInjection = { seed: 42, baseline: 'document-only', step: 4, gate: 'classify-change',
+        disturbances: [{ kind: 'corrupt-artifact', artifact: { kind: 'report', path: BUNDLE + '/task-events/' + WALK_TASK_ID + '.jsonl' } }] };
+    const scenario: WalkScenario = { id: 'sweep-fixture', edits: [], expectedReviews: {}, expectedModes: [],
+        expectedGates: ['full-suite-validation'], expectedRoutes: ['validation'], injection };
+    const stop = run(injection.step, injection.disturbances.map(disturbanceId), [], DOCUMENT_ONLY, 'blocked');
+    stop.detail = 'Ask the operator to restore the task history from its authenticated source.';
+    assert.deepEqual(compareWalk(scenario, stop), []);
+    assert.equal(stop.oracleAcceptedBlock, true);
+    const declared: WalkResult = { ...stop, oracleAcceptedBlock: undefined, sweep: undefined,
+        steps: [{ ...blankStep(0), gate: 'task-reset', status: 'WAITING_FOR_OPERATOR' }] };
+    const expected = { ...scenario, expectedGates: [], expectedRoutes: [], injection: undefined,
+        expectedBlockedGate: 'task-reset', expectedGuidance: /restore/u };
+    assert.deepEqual(compareWalk(expected, declared), []);
+    assert.equal(declared.oracleAcceptedBlock, true);
+    const unexpected = { ...declared, detail: 'No repair instruction.' };
+    assert.ok(compareWalk(expected, unexpected).length);
+    assert.equal(unexpected.oracleAcceptedBlock, undefined);
+    const missing = ['walk:missing-route:sweep-fixture:full-suite-validation', 'walk:missing-source-route:sweep-fixture:validation'];
+    for (const outcome of ['done', 'loop'] as const) {
+        assert.deepEqual(compareWalk(scenario, { ...stop, outcome }).map(item => item.id),
+            outcome === 'done' ? missing : [...missing, 'walk:outcome:loop:sweep-fixture']);
+    }
+    assert.deepEqual(compareWalk(scenario, { ...stop, detail: 'The evidence requires operator approval.' }).map(item => item.id),
+        [...missing, 'walk:operator-stop:corrupt-artifact:sweep-fixture']);
+    assert.deepEqual(compareWalk({ ...scenario, injection: { ...injection, disturbances: [] } },
+        { ...run(injection.step, [], [], DOCUMENT_ONLY, 'blocked'), detail: stop.detail }).map(item => item.id), missing);
+    assert.deepEqual(compareWalk({ ...scenario, injection: undefined, expectedBlockedGate: 'task-reset', expectedGuidance: /restore/u },
+        { ...stop, sweep: undefined, steps: [{ ...blankStep(0), gate: 'task-reset', status: 'WAITING_FOR_OPERATOR' }] })
+        .map(item => item.id), missing);
+});
+
+test('walk progress counts different effects separately and ignores changing plan hashes', () => {
+    const guard = new WalkProgressGuard();
+    const context = createNextStepResolutionContext({ taskId: WALK_TASK_ID, repoRoot: process.cwd() });
+    const kinds = ['restore-task-mode-copy', ...Array<string>(4).fill('materialize-quality-checklist-answers')];
+    for (const [index, kind] of kinds.entries()) {
+        const effects = createNextStepEffectPlanner();
+        effects.run({ kind, summary: kind, input: { index }, preview: () => null, execute: () => null });
+        const route = buildPendingNextStepEffectRoute(context, effects)!;
+        assert.equal(plannedEffects(route.reason), kind + '.');
+        assert.equal(guard.observe('tree', route.nextGate, '', plannedEffects(route.reason), WALK_TASK_ID), index === 4);
+    }
+});
+
+test('only a project without the code review may stop at a code edit, with its actual refusal and both ways out', () => {
+    const scenario: WalkScenario = { id: 'floor', codeReviewSwitchedOff: true, edits: [], expectedReviews: {}, expectedModes: [], profile: 'docs-only',
         injection: { seed: 42, baseline: 'document-only', step: 2, gate: 'handshake-diagnostics',
             disturbances: [{ kind: 'edit-production' }] } };
-    const output = 'The code-review safety floor cannot be satisfied because the configured code-review lane is inactive. '
-        + 'The change touches code that requires a code review, and the task profile does not include one. '
-        + 'Revert the code edit so the task stays within its profile, or ask the operator to reset the task '
-        + '(garda gate task-reset) and enter it again with a profile whose review policy includes the code review.';
+    const output = 'This task needs a code review, but this project has the code review switched off '
+        + '(live/config/review-capabilities.json, code: false). Keep the code edit out of this task: '
+        + 'run git stash push --include-untracked -- "src/app.ts" and then next-step. The stash keeps the edit for a task of its own. '
+        + 'Otherwise ask the operator to switch the code review on, then to reset the task (garda gate task-reset) and enter it again.';
     const last = { ...blankStep(3), gate: 'classify-change', exitCode: 1, output };
     const stop: WalkResult = { ...run(2, ['edit-production'], [], DOCUMENT_ONLY, 'blocked'), steps: [last], detail: output };
     assert.deepEqual(compareWalk(scenario, stop).map(entry => entry.id), []);
-    const incomplete = [output.replace('Revert the code edit so the task stays within its profile', 'Resolve the edit'),
-        output.replace('with a profile whose review policy includes the code review', 'with a different profile')];
+    const restart = 'COHERENT_CYCLE_RESTART_FAILED\nTaskId: T-WALK\n' + output + '\n';
+    assert.deepEqual(compareWalk(scenario, { ...stop, detail: restart,
+        steps: [{ ...last, gate: 'restart-coherent-cycle', output: restart }] }).map(entry => entry.id), [], 'The whole restart output is judged');
+    assert.ok(compareWalk({ ...scenario, codeReviewSwitchedOff: undefined }, stop).some(entry => entry.id === 'walk:operator-stop:edit-production:floor'),
+        'A project that has the code review adds it to the task instead of stopping');
+    const incomplete = [output.replace('"src/app.ts"', '"<code files>"'), output.replace('to switch the code review on', 'for help')];
     const impostors: WalkResult[] = [
         ...incomplete.map(detail => ({ ...stop, detail, steps: [{ ...last, output: detail }] })),
         { ...stop, steps: [{ ...last, gate: 'compile-gate' }] },
+        { ...stop, detail: 'COHERENT_CYCLE_RESTART_FAILED\n', steps: [{ ...last, gate: 'restart-coherent-cycle', output: 'COHERENT_CYCLE_RESTART_FAILED\n' }] },
         { ...stop, steps: [{ ...last, exitCode: 0 }] },
         { ...stop, detail: 'This requires operator approval.' },
         { ...stop, outcome: 'loop' }
@@ -457,37 +533,50 @@ test('a code-review safety floor accepts only its actual refusal and both named 
     const documents: WalkScenario = { ...scenario, injection: { ...scenario.injection!, disturbances: [{ kind: 'edit-document' }] } };
     const noCode = { ...stop, sweep: { ...stop.sweep!, disturbances: ['edit-document'], applied: ['edit-document'] } };
     assert.ok(compareWalk(documents, noCode).some(entry => entry.id === 'walk:operator-stop:edit-document:floor'),
-        'An invented safety floor must not hide a stop when no code was changed');
+        'An invented review need must not hide a stop when no code was changed');
     const notApplied = { ...stop, sweep: { ...stop.sweep!, applied: [] } };
     assert.ok(compareWalk(scenario, notApplied).some(entry => entry.id === 'walk:operator-stop:edit-production:floor'));
     const plannedCode = { ...documents, edits: [{ path: 'src/app.ts', append: '// planned code\n' }] };
     const afterImplementation = { ...noCode, steps: [{ ...blankStep(2), gate: 'implementation' }, last] };
     assert.deepEqual(compareWalk(plannedCode, afterImplementation).map(entry => entry.id), [],
-        'Code in the implemented task scope can also trigger the floor');
+        'Code in the implemented task scope needs the code review as well');
 });
 
-test('only lost launch authority with an exact reset handoff is an honest lane-owned stop', () => {
+test('no operator reset is an honest stop for lost launch control of one lane', () => {
     const guidance = 'Ask the operator to reset this task with task-reset and enter it again. '
         + 'Do not reconstruct missing or corrupt launch-control or lane-reservation evidence.';
     for (const [lane, suffix] of [['code', ''], ['code', '.lane-reservation.json'],
         ['custom-quality', ''], ['custom-quality', '.lane-reservation.json']]) {
-        const file = BUNDLE + '/tmp/reviews/T-WALK/' + lane + '/reviewer-launch.json' + suffix;
-        const disturbance: SweepDisturbance = { kind: 'delete-artifact', artifact: { kind: 'launch', path: file } };
-        const scenario: WalkScenario = { id: 'authority', edits: [], expectedReviews: {}, expectedModes: [],
-            injection: { seed: 42, baseline: 'clean-pass', step: 20, gate: 'record-review-result', disturbances: [disturbance] } };
-        const stop = run(20, ['delete-artifact:' + file], [], CLEAN, 'blocked');
-        stop.detail = guidance;
-        assert.deepEqual(compareWalk(scenario, stop).map(entry => entry.id), [], lane + suffix);
-        for (const detail of ['This requires operator approval.', 'Ask the operator to reset this task with task-reset and enter it again.',
-            'Do not reconstruct missing or corrupt launch-control or lane-reservation evidence.']) {
-            assert.ok(compareWalk(scenario, { ...stop, detail }).some(entry => entry.id === 'walk:operator-stop:delete-artifact:authority'));
+        for (const kind of ['delete-artifact', 'corrupt-artifact', 'stale-artifact'] as const) {
+            const file = BUNDLE + '/tmp/reviews/T-WALK/' + lane + '/reviewer-launch.json' + suffix;
+            const disturbance: SweepDisturbance = { kind, artifact: { kind: 'launch', path: file } };
+            const scenario: WalkScenario = { id: 'authority', edits: [], expectedReviews: {}, expectedModes: [],
+                injection: { seed: 42, baseline: 'clean-pass', step: 20, gate: 'record-review-result', disturbances: [disturbance] } };
+            const stop = run(20, [kind + ':' + file], [], CLEAN, 'blocked');
+            for (const detail of [guidance, 'This requires operator approval.']) {
+                assert.equal(isAllowedSweepHandoff(scenario.injection!, detail), false, lane + suffix);
+                assert.ok(compareWalk(scenario, { ...stop, detail })
+                    .some(entry => entry.id === 'walk:operator-stop:' + kind + ':authority'), lane + suffix);
+            }
         }
-        const report = { ...scenario.injection!, disturbances: [{ kind: 'delete-artifact' as const,
-            artifact: { kind: 'report' as const, path: BUNDLE + '/tmp/reviews/T-WALK/code/review-output-1234.md' } }] };
-        assert.equal(isAllowedSweepHandoff(report, guidance), false);
-        const input = { ...scenario.injection!, disturbances: [{ kind: 'delete-artifact' as const,
-            artifact: { kind: 'launch' as const, path: BUNDLE + '/tmp/reviews/T-WALK/code/reviewer-launch-input.json' } }] };
-        assert.equal(isAllowedSweepHandoff(input, guidance), false, 'A reviewer input is not launch authority');
+    }
+});
+
+test('a lost task-mode artifact is an honest operator stop only when its kept copy is lost too', () => {
+    const names = ['T-WALK-task-mode.json', 'T-WALK-task-mode-' + 'a'.repeat(64) + '.json'];
+    const detail = 'Ask the operator to preserve the task evidence and source work, reset the task, then enter it again.';
+    for (const kind of ['delete-artifact', 'corrupt-artifact', 'stale-artifact'] as const) {
+        const disturbances: SweepDisturbance[] = names.map(name => ({ kind, artifact: { kind: 'report', path: artifact(name) } }));
+        const findings = (lost: SweepDisturbance[]) => {
+            const scenario: WalkScenario = { id: 'entry', edits: [], expectedReviews: {}, expectedModes: [],
+                injection: { seed: 42, baseline: 'clean-pass', step: 20, gate: 'record-review-result', disturbances: lost } };
+            const ids = lost.map(entry => 'artifact' in entry ? entry.kind + ':' + entry.artifact.path : entry.kind);
+            return compareWalk(scenario, { ...run(20, ids, [], CLEAN, 'blocked'), detail }).map(entry => entry.id)
+                .filter(id => id.startsWith('walk:operator-stop:'));
+        };
+        assert.equal(findings([disturbances[0]]).length, 1, kind + ': the copy restores the artifact');
+        assert.equal(findings([disturbances[1]]).length, 1, kind + ': the artifact itself is intact');
+        assert.deepEqual(findings(disturbances), [], kind);
     }
 });
 
@@ -576,6 +665,29 @@ test('an already-started reviewer is not a future planned launch, and an affecte
     assert.deepEqual(excess(18, ['edit-production'], ['code:FULL'], inFlight, 'blocked'), []);
 });
 
+test('a file under review that changes while its reviewer works may repeat a lane the edit does not reach', () => {
+    const inFlight: EconomyFacts = { ...CLEAN, scope: ['src/app.ts', 'tests/app.test.ts'], reviews: [
+        { lane: 'code', mode: 'FULL', launched: 17, completed: 18, recorded: 19 },
+        { lane: 'test', mode: 'FULL', launched: 23, completed: 24, recorded: 25 }
+    ] };
+    assert.equal(bound(18, ['edit-test'], 'code', inFlight), '1 FULL in-flight');
+    assert.deepEqual(excess(18, ['edit-test'], ['code:FULL', 'test:FULL'], inFlight), []);
+    assert.deepEqual(verdict(18, ['edit-test'], ['test:FULL'], inFlight).missed, [], 'Keeping the review is no missed review');
+    assert.deepEqual(excess(18, ['edit-test'], ['code:FULL', 'code:FULL', 'test:FULL'], inFlight), ['extra-launch:code']);
+    assert.deepEqual(excess(18, ['edit-test'], ['code:DELTA', 'test:FULL'], inFlight), ['delta-where-full:code']);
+    assert.equal(bound(19, ['edit-test'], 'code', inFlight), '0  outside-scope', 'A finished review is kept');
+    assert.equal(bound(18, ['edit-document'], 'code', inFlight), '0  documents');
+    assert.equal(bound(18, ['add-test-file'], 'code', inFlight), '0  outside-scope', 'No file under review changed');
+    assert.equal(bound(24, ['add-test-file'], 'test', inFlight), '1 DELTA small-fix');
+    assert.deepEqual(excess(24, ['add-test-file'], ['test:DELTA'], inFlight), []);
+    assert.deepEqual(excess(24, ['add-test-file'], ['test:FULL'], inFlight), ['full-where-delta:test']);
+    assert.equal(bound(24, ['add-test-file', 'edit-test'], 'test', inFlight), '1 FULL in-flight');
+    assert.equal(bound(24, ['add-test-file'], 'test', { ...inFlight,
+        scope: [...inFlight.scope, 'tests/added.test.ts'] }), '1 FULL in-flight');
+    assert.equal(bound(24, ['add-test-file'], 'test', { ...inFlight,
+        reviews: inFlight.reviews.map(review => ({ ...review, completed: null, recorded: null })) }), '1 FULL in-flight');
+});
+
 test('review mode is captured when delegation starts, including a missing context mode', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-start-'));
     try {
@@ -648,6 +760,22 @@ test('the bound reads the same edits the sweep writes', () => {
             mutateSweepFile(root, { kind: kind as keyof typeof SWEEP_EDITS });
             assert.equal(fs.readFileSync(path.join(root, edit.path), 'utf8'), (newFile ? '' : 'existing\n') + edit.append, kind);
         }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a criteria disturbance changes the task row of every fixture title, never nothing', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-economy-criteria-'));
+    try {
+        const file = path.join(root, 'TASK.md');
+        const row = (id: string, title: string) => `| ${id} | \u{1F7E6} TODO | P1 | area | ${title} | owner | date | balanced | Acceptance: ${title} |\n`;
+        for (const title of ['Change the status renderer', 'Expose the order total to verified partners']) {
+            fs.writeFileSync(file, row('T-OTHER', title) + row('T-WALK', title));
+            mutateSweepFile(root, { kind: 'change-criteria' });
+            assert.equal(fs.readFileSync(file, 'utf8'), row('T-OTHER', title)
+                + row('T-WALK', title).replace(title, title + ' and reject empty status'));
+        }
+        fs.writeFileSync(file, row('T-OTHER', 'Other work'));
+        assert.throws(() => mutateSweepFile(root, { kind: 'change-criteria' }), /did not reach the task row/u);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -761,4 +889,25 @@ test('a lost prepared prompt cannot hide a required first FULL review', () => {
     assert.deepEqual(verdict(17, [disturbance], ['test:FULL'], facts, 'blocked').missed, []);
     const earlierPassed: EconomyFacts = { ...facts, reviews: [{ lane: 'code', mode: 'FULL', launched: 1, recorded: 2 }, ...facts.reviews] };
     assert.deepEqual(verdict(17, [disturbance], ['test:FULL'], earlierPassed).missed, [], 'An earlier passed review may be kept');
+});
+
+test('the modeled agent names a source file the task really changed as covered by the existing test', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-walk-covers-'));
+    try {
+        const project = { primarySource: 'src/app.ts', primaryTest: 'tests/app.test.ts' };
+        const named = (...changed_files: string[]) => {
+            fs.mkdirSync(path.join(root, BUNDLE, 'reviews'), { recursive: true });
+            fs.writeFileSync(path.join(root, BUNDLE, 'reviews', 'T-WALK-preflight.json'), JSON.stringify({ changed_files }));
+            return changedSourceFile(root, 'T-WALK', project);
+        };
+        assert.equal(named('docs/note.md', 'src/added.ts'), 'src/added.ts');
+        assert.equal(named('src/added.ts', 'src/app.ts'), 'src/app.ts', "The project's own file stays the first choice");
+        assert.equal(named('tests/helpers/render.ts', 'z/other.ts'), 'z/other.ts', 'A test helper is no source file');
+        assert.equal(named('tests/app.test.ts'), 'src/app.ts');
+        const beside = { primarySource: 'orders/service.go', primaryTest: 'orders/service_test.go' };
+        named('partners/service_test.go');
+        assert.equal(changedSourceFile(root, 'T-WALK', beside), 'orders/service.go', 'A test beside the source is no source file');
+        named('partners/service.go', 'partners/service_test.go');
+        assert.equal(changedSourceFile(root, 'T-WALK', beside), 'partners/service.go');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

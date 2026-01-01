@@ -68,7 +68,7 @@
     "description": "Comando de compilación, build o comprobación de tipos registrado en la configuración del flujo de trabajo durante la inicialización."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Comando de suite completa configurado",
+    "label": "Comando de pruebas de la tarea configurado al iniciar",
     "description": "Comando de prueba registrado en la configuración del flujo de trabajo durante la inicialización."
   },
   "reinit": {

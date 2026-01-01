@@ -122,6 +122,12 @@ export const UI_DASHBOARD_MARKUP = `<header>
 <section class="panel tab" id="actions-tab" hidden>
 <div class="panel-head tab-head"><h2 data-i18n="actionsTab">\${text.actionsTab}</h2></div>
 <div class="detail tab-body">
+<div class="system-state-check">
+<button type="button" id="system-state-check" data-i18n="systemStateCheck">\${text.systemStateCheck}</button>
+<p class="empty" data-i18n="systemStateCheckHelp">\${text.systemStateCheckHelp}</p>
+<p role="status"><span id="system-state-stage" data-i18n="systemStateCollecting" hidden>\${text.systemStateCollecting}</span></p>
+<p class="error" id="system-state-error" role="alert" data-i18n="systemStateCheckError" hidden>\${text.systemStateCheckError}</p>
+</div>
 <section id="system-state-panel" class="system-state-panel"></section>
 <section class="switch-strip" id="garda-switch-panel" hidden></section>
 <section class="action-status empty" id="action-status"></section>

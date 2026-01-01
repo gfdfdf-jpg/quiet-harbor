@@ -17,7 +17,7 @@ import { serializeTaskPlan, type TaskPlan } from '../../../../src/schemas/task-p
 import { selectTaskModePlan } from '../../../../src/gates/task-mode/task-mode-plan';
 
 export const PARENT_ID = 'T-PARENT-1';
-export const roots: string[] = [];
+const roots: string[] = [];
 
 interface FixtureReviewResult { reviewType: string; passed: boolean }
 
@@ -52,7 +52,7 @@ export async function publishChild(root: string, taskId: string, file: string, c
     const scope = buildScopeContentFingerprint(root, 'explicit_changed_files', [file]);
     const auditApi = require('../../../../src/gates/task-audit/task-audit-summary');
     const closeoutApi = require('../../../../src/gates/task-audit/task-audit-summary-closeout-sync');
-    // Isolate the ordinary leaf audit only. Native commit, signing, SOURCE publication and Git verification remain real.
+    // Only the leaf audit is mocked; commit, signing, SOURCE publication and Git verification are real.
     const auditMock = mock.method(auditApi, 'buildTaskAuditSummary', () => ({ task_id: taskId,
         status: 'PASS', integrity_status: 'PASS', blockers: [], point_in_time_snapshot: { status: 'STABLE' },
         final_closeout: { implementation_summary: { changed_files: [file], scope_content_sha256: scope,
@@ -63,9 +63,9 @@ export async function publishChild(root: string, taskId: string, file: string, c
 }
 
 export async function parentFixture(options: { origin?: 'runtime' | 'manual'; enabled?: boolean; children?: boolean; legacy?: boolean;
-    legacyUnhashed?: boolean; originalResults?: Array<{ command: string; passed: boolean }>;
+    legacyUnhashed?: boolean; pendingLastChild?: boolean; originalResults?: Array<{ command: string; passed: boolean }>;
     originalReviews?: FixtureReviewResult[]; childReviews?: FixtureReviewResult[]; compileAfterChildReviews?: boolean;
-    plan?: Pick<TaskPlan, 'acceptance_criteria' | 'verification_expectations' | 'validation_strategy' | 'out_of_scope'>;
+    plan?: Pick<TaskPlan, 'acceptance_criteria' | 'verification_expectations' | 'validation_strategy' | 'required_validation_commands' | 'out_of_scope'>;
     originalCommand?: string; declaredReport?: 'fresh' | 'stale'; originalSuiteBlocked?: boolean;
     childSuiteOutcomes?: Array<'PASSED' | 'BLOCKED' | 'WARNED' | 'SKIPPED'>; childEarlierSuitePassed?: boolean;
     compileAfterChildSuite?: boolean } = {}) {
@@ -87,11 +87,12 @@ export async function parentFixture(options: { origin?: 'runtime' | 'manual'; en
     const defaults = buildDefaultWorkflowConfig(); defaults.parent_audit.enabled = options.enabled ?? false;
     defaults.full_suite_validation.command = 'node unrelated-previous-task.js'; defaults.full_suite_validation.enabled = true;
     fs.writeFileSync(config, JSON.stringify(defaults, null, 2) + '\n');
-    writeQueue(root, `Decomposition source: ${options.origin === 'manual' ? 'manual-operator' : 'orchestrator'}; child tasks: ${PARENT_ID}-1, ${PARENT_ID}-2; execute sequentially.`);
+    writeQueue(root, `Decomposition source: ${options.origin === 'manual' ? 'manual-operator' : 'orchestrator'}; child tasks: ${PARENT_ID}-1, ${PARENT_ID}-2; execute sequentially.`,
+        options.pendingLastChild ? ['DECOMPOSED', 'DONE', 'IN_REVIEW'] : undefined);
     if (options.children !== false) {
-        // This grant is for the temporary fixture only, never the real working repository.
         handleSet({ targetRoot: root, localCommitEnabled: 'true', json: true, operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
-        for (const [index, file] of ['first.ts', 'second.ts'].entries()) {
+        const completedFiles = options.pendingLastChild ? ['first.ts'] : ['first.ts', 'second.ts'];
+        for (const [index, file] of completedFiles.entries()) {
             const childId = `${PARENT_ID}-${index + 1}`;
             for (const review of options.childReviews ?? []) recordFixtureReview(bundle, childId, review);
             const suite = options.childSuiteOutcomes?.[index];
@@ -139,7 +140,7 @@ export async function parentFixture(options: { origin?: 'runtime' | 'manual'; en
             artifact_path: file.replace(/\\/gu, '/'), ...(options.legacyUnhashed ? {} : { artifact_sha256: parentDigest(fs.readFileSync(file)) }), decision: 'split-required', task_profile: 'balanced',
             task_summary_sha256: artifact.task_summary_sha256, proposed_child_task_ids: artifact.proposed_children.map(child => child.task_id),
             work_package_contract_sha256: artifact.work_package_contract_sha256 });
-        // Existing original-parent proof suites own WIP authentication; this suite isolates the new parent policy and SOURCE composition.
+        // Other suites test WIP authentication; this one isolates the parent policy and SOURCE composition.
         mock.method(require('../../../../src/gates/task-audit/task-audit-summary-parent-obligation-proofs'), 'qualifyWip', () => undefined);
         // Only the provider transport/capability attestation is simulated; publication and source checks are native.
         mock.method(require('../../../../src/gates/review/reviewer-routing'), 'resolveRuntimeReviewerIdentity', () => ({

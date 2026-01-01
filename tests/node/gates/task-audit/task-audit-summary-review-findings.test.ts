@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { formatReviewFollowUpTaskClosurePolicyMetadata } from '../../../../src/core/review-follow-up-task-closure-policy';
@@ -11,6 +11,7 @@ import {
     formatFinalUserReport,
     formatTaskAuditSummaryText
 } from '../../../../src/gates/task-audit/task-audit-summary';
+import { buildDomainScopeFingerprints } from '../../../../src/gates/scope/domain-scope-fingerprints';
 import { buildReviewFindingsAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary-review-findings';
 import { materializeReviewFindingsFollowUpTasks } from '../../../../src/gates/review/review-findings-follow-up-tasks';
 import {
@@ -22,7 +23,8 @@ import {
     seedTaskQueue,
     writeBalancedProfilesConfig,
     writePreflight,
-    writeReceiptBackedReviewArtifact
+    writeReceiptBackedReviewArtifact,
+    writeReviewFollowUpMaterializationArtifact
 } from '../../cli/commands/gate-test-helpers';
 
 function readJson(filePath: string): Record<string, unknown> {
@@ -90,7 +92,8 @@ function seedFindingsReview(
 
 function seedFollowUpClosurePolicyReview(
     taskId: string,
-    closurePolicy: { skip_low_findings: boolean; forbid_child_tasks: boolean }
+    closurePolicy: { skip_low_findings: boolean; forbid_child_tasks: boolean },
+    parentValidation: { commands: string[]; changedFiles: string[] } | null = null
 ): { repoRoot: string; reviewsRoot: string; preflight: Record<string, unknown> } {
     const repoRoot = createTempRepo();
     seedTaskQueue(repoRoot, taskId, 'IN_PROGRESS');
@@ -106,6 +109,13 @@ function seedFollowUpClosurePolicyReview(
     assert.ok(taskRow);
     const parentNotes = `Review follow-up tasks materialized: \`${taskId}\`; artifact `
         + `\`garda-agent-orchestrator/runtime/reviews/${parentTaskId}-review-findings-follow-up-tasks.json\`.`;
+    // A per-finding child also needs a verifiable parent timeline at entry.
+    appendTaskEvent(getOrchestratorRoot(repoRoot), parentTaskId, 'COMPLETION_GATE_PASSED',
+        'PASS', 'Parent review completed.', {}, { actor: 'gate' });
+    writeReviewFollowUpMaterializationArtifact(repoRoot, {
+        parentTaskId, taskId, itemFingerprint: 'f'.repeat(64),
+        artifactRelativePath: `garda-agent-orchestrator/runtime/reviews/${parentTaskId}-review-findings-follow-up-tasks.json`
+    });
     const parentRow = `| ${parentTaskId} | IN_PROGRESS | P1 | core | Parent task | unassigned | 2026-03-28 | default | ${parentNotes} |`;
     const rewrittenTaskRow = taskRow
         .replace('| fixture |', `| ${taskNotes} |`);
@@ -116,6 +126,21 @@ function seedFollowUpClosurePolicyReview(
     );
     seedInitAnswers(repoRoot, 'Codex');
     writeBalancedProfilesConfig(repoRoot);
+    if (parentValidation) {
+        const planPath = path.join(getReviewsRoot(repoRoot), `${parentTaskId}-task-plan.json`);
+        fs.mkdirSync(path.dirname(planPath), { recursive: true });
+        fs.writeFileSync(planPath, JSON.stringify({
+            schema_version: 1, task_id: parentTaskId, status: 'approved', goal: 'Update app flow',
+            scope_files: ['src/app.ts'], risk_level: 'low', steps: [{ id: 'app', title: 'Update app flow' }],
+            required_validation_commands: parentValidation.commands,
+            validation_strategy: { approach: 'Run the integration checks', commands: parentValidation.commands }
+        }));
+        const parentEntry = runEnterTaskMode({ repoRoot, taskId: parentTaskId, taskSummary: 'Update app flow',
+            provider: 'Codex', routedTo: 'AGENTS.md', planPath });
+        assert.equal(parentEntry.exitCode, 0, parentEntry.outputLines.join('\n'));
+        fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8')
+            .replace(/^(\|\s*\S+\s*\|)[^|]*IN_PROGRESS[^|]*(?=\|[^\n]*Parent task)/mu, '$1 DONE '), 'utf8');
+    }
     runEnterTaskMode({
         repoRoot,
         taskId,
@@ -141,7 +166,13 @@ function seedFollowUpClosurePolicyReview(
             task_profile: 'balanced',
             effective_profile: 'balanced'
         },
-        profile_policy_snapshot: taskMode.profile_policy_snapshot
+        profile_policy_snapshot: taskMode.profile_policy_snapshot,
+        ...(parentValidation ? {
+            changed_files: parentValidation.changedFiles,
+            metrics: { changed_lines_total: 1, domain_scope_fingerprints: buildDomainScopeFingerprints({
+                repoRoot, detectionSource: 'explicit_changed_files', includeUntracked: true,
+                changedFiles: parentValidation.changedFiles }) }
+        } : {})
     });
     writeReceiptBackedReviewArtifact(
         repoRoot,
@@ -309,6 +340,73 @@ describe('gates/task-audit-summary structured review findings', () => {
         const finalUserReport = formatFinalUserReport(result.final_closeout);
         assert.match(finalUserReport, /Residual risks:\ncode\/R-001: Seeded residual-risk fixture/u);
         assert.doesNotMatch(finalUserReport, /src\/app\.ts:1/u);
+    });
+
+    it('F-task with an untouched closure policy points its LOW finding to TASK.md and omits the all-zero policy line', () => {
+        const taskId = 'T-AUDIT-CLOSURE-DEFAULT-F1';
+        const fixture = seedFollowUpClosurePolicyReview(taskId, { skip_low_findings: true, forbid_child_tasks: false });
+        tempRoots.push(fixture.repoRoot);
+        const closeout = structuredClone(buildTaskAuditSummary({
+            taskId, repoRoot: fixture.repoRoot, reviewsRoot: fixture.reviewsRoot
+        }).final_closeout);
+        const audit = closeout.review_findings_audit!;
+        Object.assign(audit.review_follow_up_task_closure_policy!, {
+            skip_low_findings: false, ignored_low_findings_count: 0, retained_current_task_count: 0,
+            prohibited_descendant_creation_count: 0
+        });
+        Object.assign(audit.lanes[0].findings[0], { action: 'ignore', source_rule: 'review_finding_policy.findings.low' });
+        const report = formatFinalUserReport(closeout);
+        assert.doesNotMatch(report, /F-task closure policy:/u);
+        assert.match(report, /\(low\): [^\n]* -> TASK\.md "Open LOW review findings"/u);
+    });
+
+    it('names the parent validation that did not run after a follow-up task changed code', () => {
+        const commands = ['node integration-check.cjs', 'node contract-check.cjs'];
+        const note = /Required validation of parent task T-AUDIT-PARENT-CHECKS was not run after the last preflight of this follow-up task: (.*?)\.(?:\s|$)/u;
+        const audit = (changedFiles: string[], ran: [eventType: string, details: Record<string, unknown>, clock?: number][] = []) => {
+            const taskId = 'T-AUDIT-PARENT-CHECKS-F1';
+            const fixture = seedFollowUpClosurePolicyReview(taskId, { skip_low_findings: true, forbid_child_tasks: false },
+                { commands, changedFiles });
+            tempRoots.push(fixture.repoRoot);
+            for (const [eventType, details, clock] of ran) {
+                if (clock !== undefined) mock.timers.enable({ apis: ['Date'], now: clock });
+                try {
+                    appendTaskEvent(getOrchestratorRoot(fixture.repoRoot), taskId, eventType, 'INFO', 'Recorded.', details, { actor: 'gate' });
+                } finally {
+                    mock.timers.reset();
+                }
+            }
+            const options = { taskId, repoRoot: fixture.repoRoot, reviewsRoot: fixture.reviewsRoot };
+            const result = buildTaskAuditSummary(options);
+            return { status: result.status, blockers: result.blockers, report: formatFinalUserReport(result.final_closeout),
+                markdown: formatFinalCloseoutMarkdown(result.final_closeout) };
+        };
+
+        const codeChanged = audit(['src/app.ts']);
+        assert.equal(note.exec(codeChanged.report)?.[1], commands.map((command) => `'${command}'`).join(', '), codeChanged.report);
+        assert.match(codeChanged.markdown, note);
+        const missing = (...ran: Parameters<typeof audit>[1] & object) => note.exec(audit(['src/app.ts'], ran).report)?.[1];
+        const both = commands.map((command) => `'${command}'`).join(', ');
+        const second = `'${commands[1]}'`;
+        assert.deepEqual({
+            started: missing(['INTERMEDIATE_COMMAND_STARTED', { command: commands[0] }]),
+            built: missing(['COMPILE_GATE_PASSED', { compile_commands: [commands[0]] }]),
+            'a failed build may stop before a command': missing(['COMPILE_GATE_FAILED', { compile_commands: commands }]),
+            'a reused record ran nothing': missing(['FULL_SUITE_VALIDATION_PASSED',
+                { command: commands[0], exit_code: 0, reused_existing_evidence: true }]),
+            'a passed conjunction ran its parts': missing(['INTERMEDIATE_COMMAND_RUN', { command: commands.join(' && '), exit_code: 0 }]),
+            'a failed conjunction may stop before a part': missing(['INTERMEDIATE_COMMAND_RUN', { command: commands.join(' && '), exit_code: 1 }]),
+            'the journal order counts, not the clock': missing(['PREFLIGHT_CLASSIFIED', {}],
+                ['INTERMEDIATE_COMMAND_STARTED', { command: commands[0] }, Date.now() - 3_600_000])
+        }, {
+            started: second, built: second, 'a failed build may stop before a command': both, 'a reused record ran nothing': both,
+            'a passed conjunction ran its parts': undefined, 'a failed conjunction may stop before a part': both,
+            'the journal order counts, not the clock': second
+        });
+        const testsAndDocs = audit(['tests/app.test.ts', 'docs/guide.md']);
+        assert.doesNotMatch(testsAndDocs.report, note);
+        assert.equal(codeChanged.status, testsAndDocs.status, 'the note changes no audit result');
+        assert.deepEqual(codeChanged.blockers, testsAndDocs.blockers);
     });
 
     it('reports ignored low findings and prohibited descendants from the frozen F-task closure policy', () => {

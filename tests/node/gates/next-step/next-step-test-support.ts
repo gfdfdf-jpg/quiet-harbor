@@ -19,10 +19,14 @@ import {
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import {
     executeNextStepEffects as executeSourceNextStepEffects,
-    resolveNextStep as inspectSourceNextStep
+    formatNextStepText as formatSourceNextStepText,
+    resolveNextStep as inspectSourceNextStep,
+    type NextStepResult
 } from '../../../../src/gates/next-step';
+import { assertCompactKeepsMandatoryNextStepLines } from './next-step-compact-invariant';
 import { bindFixtureEffectiveReviewSnapshot } from '../../cli/commands/gate-test-seed-helpers';
 import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
+import { getProviderEnvironmentDetectionMarkers } from '../../../../src/core/provider-registry';
 
 function ensureGitWorkspaceFixture(repoRoot: string, changedFiles: readonly string[]): void {
     if (fs.existsSync(path.join(repoRoot, '.git'))) {
@@ -191,19 +195,31 @@ export function resolveNextStep(
     return result;
 }
 
-export {
-    COPILOT_PROVIDER_ENV_KEYS,
-    getProviderRuntimeEnvironmentKeys
-} from '../../../../src/core/provider-registry';
+export { COPILOT_PROVIDER_ENV_KEYS } from '../../../../src/core/provider-registry';
+
+/** Every variable that could reveal a client to the process, so a fixture can clear and restore all of them. */
+export function getProviderRuntimeEnvironmentKeys(): readonly string[] {
+    return getProviderEnvironmentDetectionMarkers();
+}
+
 export { buildEventIntegrityHash } from '../../../../src/gate-runtime/task-events-helpers';
 export { recordFullSuiteValidationDuration, type FullSuiteValidationConfig } from '../../../../src/gates/full-suite/full-suite-validation';
 export {
     buildReviewReuseCandidatesForDiagnostics,
     executeNextStepEffects,
-    formatNextStepText,
     resolveNextStep as inspectNextStep,
     resolveNextStepDecisionRoute
 } from '../../../../src/gates/next-step';
+
+/**
+ * The full navigator text. Every route a test formats also proves that the default compact answer keeps each
+ * warning, operator-decision, review-navigation and artifact line of the full text.
+ */
+export function formatNextStepText(result: NextStepResult): string {
+    const text = formatSourceNextStepText(result);
+    assertCompactKeepsMandatoryNextStepLines(result, text);
+    return text;
+}
 export {
     extractExplicitLinkedChildTaskIds,
     formatDecomposedTaskProvenanceNote,

@@ -75,7 +75,7 @@ function createPolicyRoot(): string {
         full_suite_validation: {
             ...buildDefaultWorkflowConfig().full_suite_validation,
             enabled: true,
-            command: 'node suite-fixture.cjs',
+            command: 'node --test tests/suite-fixture.test.cjs',
             timeout_ms: 30000,
             placement: 'after_compile_before_reviews'
         },
@@ -137,11 +137,13 @@ function createPolicyClassifier(profile: string, taskIntent = TASK_INTENT) {
 function createPolicyFixture(profile: string, plannedFiles: string[]): PolicyFixture {
     const root = createPolicyRoot();
     const taskId = 'T-MIXED-POLICY';
-    writeFile(root, 'suite-fixture.cjs', [
+    writeFile(root, 'tests/suite-fixture.test.cjs', [
         'const assert = require("node:assert/strict");',
         'const fs = require("node:fs");',
-        'assert.equal(process.cwd(), __dirname);',
-        'fs.appendFileSync("suite-ran.log", "ran\\n");'
+        'require("node:test").test("fixture workspace", () => {',
+        'assert.equal(process.cwd(), require("node:path").resolve(__dirname, ".."));',
+        'fs.appendFileSync("suite-ran.log", "ran\\n");',
+        '});'
     ].join('\n'));
     writeFile(root, '.gitignore', 'garda-agent-orchestrator/runtime/\nsuite-ran.log\n');
     seedTaskQueue(root, taskId, 'TODO', profile, 'Mixed scope policy fixture', TASK_INTENT);
@@ -224,12 +226,12 @@ it('rejects review asymmetry between known and unfamiliar sources under frozen p
     ]);
 });
 
-it('rejects disabled explicit security review through a frozen profile for unfamiliar source', () => {
-    const blocked = createPolicyClassifier('fast', 'Require security review for trust boundary validation');
+it('adds the explicitly requested security review that a frozen profile leaves out for unfamiliar source', () => {
+    const leftOut = createPolicyClassifier('fast', 'Require security review for trust boundary validation');
     const fixture = createPolicyClassifier('balanced', 'Require security review for trust boundary validation');
     try {
         for (const files of [['frontend/Validator.tsx'], ['module/validator.custom'], ['module/validator.custom', 'README.md']]) {
-            assert.throws(() => blocked.classify(files), /security-review intent/);
+            assert.equal(leftOut.classify(files).required_reviews.security, true, files.join(', '));
         }
         const source = fixture.classify(['module/validator.custom']);
         const mixed = fixture.classify(['module/validator.custom', 'README.md']);
@@ -240,7 +242,7 @@ it('rejects disabled explicit security review through a frozen profile for unfam
         assert.equal(mixed.required_reviews.security, true);
         assertReviewMonotonicity(source, mixed);
     } finally {
-        fs.rmSync(blocked.root, { recursive: true, force: true });
+        fs.rmSync(leftOut.root, { recursive: true, force: true });
         fs.rmSync(fixture.root, { recursive: true, force: true });
     }
 });

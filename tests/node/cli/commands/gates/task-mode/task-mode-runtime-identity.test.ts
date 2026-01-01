@@ -78,7 +78,7 @@ test('dependent preflight gates reject missing or contradictory identity with bo
     const taskModePath = 'runtime/task-mode.json';
     for (const [decision, diagnostic] of [
         [routingDecision({ canonicalSourceOfTruth: null }), /Canonical SourceOfTruth is missing/u],
-        [routingDecision({ identityStatus: 'contradictory', violations: ['Provider route mismatch.'], reviewerSubagentLaunchRoute: 'untrusted-route' }), /Provider route mismatch/u]
+        [routingDecision({ identityStatus: 'contradictory', violations: ['Provider route mismatch.'], routedTo: 'untrusted-route', reviewerSubagentLaunchRoute: 'untrusted-route' }), /Provider route mismatch/u]
     ] as const) {
         assert.throws(() => assertResolvedRuntimeIdentityForDependentPreflightGate(
             REPO_ROOT,
@@ -91,7 +91,7 @@ test('dependent preflight gates reject missing or contradictory identity with bo
             assert.match(error.message, diagnostic);
             assert.match(error.message, /Suggested commands: .*gate enter-task-mode.* ; .*gate compile-gate/u);
             assert.match(error.message, /--task-mode-path 'runtime\/task-mode\.json'/u);
-            assert.doesNotMatch(error.message, /--routed-to untrusted-route/u);
+            assert.doesNotMatch(error.message, /--routed-to ['"]?untrusted-route/u);
             return true;
         });
     }
@@ -101,9 +101,50 @@ test('contradictory identity does not copy an untrusted route into the suggested
     const command = buildTaskModeIdentitySuggestionCommand(
         REPO_ROOT,
         TASK_ID,
-        routingDecision({ identityStatus: 'contradictory', reviewerSubagentLaunchRoute: 'untrusted-route' })
+        routingDecision({ identityStatus: 'contradictory', routedTo: 'untrusted-route', reviewerSubagentLaunchRoute: 'untrusted-route' })
     );
     assert.match(command, /--provider/u);
     assert.doesNotMatch(command, /--routed-to/u);
-    assert.match(buildTaskModeIdentitySuggestionCommand(REPO_ROOT, TASK_ID, routingDecision()), /--routed-to/u);
+    assert.match(buildTaskModeIdentitySuggestionCommand(REPO_ROOT, TASK_ID, routingDecision({ routedTo: 'AGENTS.md' })), /--routed-to/u);
+});
+
+test('missing provider does not suggest a route only some providers accept', () => {
+    const command = buildTaskModeIdentitySuggestionCommand(
+        REPO_ROOT,
+        TASK_ID,
+        routingDecision({
+            provider: null,
+            routedTo: 'AGENTS.md',
+            canonicalSourceOfTruth: 'Claude',
+            canonicalEntrypoint: 'AGENTS.md',
+            identityStatus: 'missing',
+            reviewerSubagentLaunchRoute: null
+        })
+    );
+    assert.match(command, /--provider "<provider>"/u);
+    assert.doesNotMatch(command, /--routed-to/u);
+});
+
+test('identity suggestion repeats a requested route and never pins a derived one', () => {
+    const blockedDot = routingDecision({
+        provider: 'Dot',
+        reviewerSubagentLaunchStatus: 'blocked',
+        reviewerSubagentLaunchRoute: null,
+        executionEntrypoint: null,
+        canonicalEntrypoint: 'AGENTS.md'
+    });
+    const command = buildTaskModeIdentitySuggestionCommand(REPO_ROOT, TASK_ID, blockedDot);
+    assert.match(command, /--provider ['"]?Dot['"]?/u);
+    assert.doesNotMatch(command, /--routed-to/u);
+    assert.throws(() => assertLaunchableReviewerSubagents(REPO_ROOT, TASK_ID, 'at task-mode entry', blockedDot),
+        (error: Error) => !/--routed-to/u.test(error.message) && /--provider ['"]?Dot['"]?/u.test(error.message));
+    // A registered provider follows the same rule: its launch route is derived, not requested.
+    for (const provider of ['Codex', 'Dot']) {
+        const blocked = { provider, reviewerSubagentLaunchStatus: 'blocked', executionEntrypoint: 'AGENTS.md' };
+        assert.doesNotMatch(buildTaskModeIdentitySuggestionCommand(REPO_ROOT, TASK_ID, routingDecision(blocked)), /--routed-to/u);
+        assert.match(
+            buildTaskModeIdentitySuggestionCommand(REPO_ROOT, TASK_ID, routingDecision({ ...blocked, routedTo: 'AGENTS.md' })),
+            /--routed-to ['"]?AGENTS\.md['"]?/u
+        );
+    }
 });

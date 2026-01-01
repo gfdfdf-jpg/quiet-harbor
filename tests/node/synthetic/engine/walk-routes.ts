@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as ts from 'typescript';
+import { observeStandOracle } from './stand-check-observation';
 
 export interface SourceRoute {
     id: string;
@@ -47,6 +48,10 @@ function property(node: ts.ObjectLiteralExpression, name: string): { initializer
 // accounting even when no scenario reaches it: an imported/computed new gate cannot silently disappear.
 function unresolvedValueAtoms(node: ts.Node, source: ts.SourceFile, field: 'gate' | 'status', bindings: ReadonlyMap<string, ts.Expression[]> = new Map(), seen = new Set<string>()): string[] {
     if (ts.isStringLiteralLike(node) || node.kind === ts.SyntaxKind.NullKeyword) return [];
+    // The renderer forwards params.status or turns a BLOCKED route into READY or WAITING_FOR_OPERATOR.
+    if (field === 'status' && source.fileName === 'src/gates/next-step/next-step-output-rendering.ts'
+        && ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'resolveNextStepAnswerStatus'
+        && node.arguments.length === 1 && ts.isIdentifier(node.arguments[0]) && node.arguments[0].text === 'params') return [];
     if (ts.isConditionalExpression(node)) return [...unresolvedValueAtoms(node.whenTrue, source, field, bindings, seen), ...unresolvedValueAtoms(node.whenFalse, source, field, bindings, seen)];
     if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)
         || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) return unresolvedValueAtoms(node.expression, source, field, bindings, seen);
@@ -133,11 +138,18 @@ export function observeRouteConstruction(construct: () => Payload, id: string): 
             // Some routing wrappers append actionable detail while retaining the same decision.
             const sameReason = parent.reason === value.reason || (
                 typeof parent.reason === 'string' && parent.reason.length > 0
-                && typeof value.reason === 'string' && value.reason.startsWith(parent.reason + ' ')
+                && typeof value.reason === 'string'
+                && (value.reason.startsWith(parent.reason + ' ')
+                    || (value.reason.endsWith('. ' + parent.reason)
+                        && /^(?:Reviewer attempt|Previous failed attempt): (?:reviewer_provider=|attestation_source=)/u.test(value.reason)
+                        && value.reason.slice(0, -parent.reason.length - 2).indexOf('. ') === -1))
                 && typeof parent.title === 'string' && parent.title === value.title
             );
+            // The output renderer replaces the internal status of an open route at the internal-to-public boundary.
+            const renderedStatus = 'nextGate' in parent && key === 'next_gate' && parent.status === 'BLOCKED'
+                && ['READY', 'WAITING_FOR_OPERATOR'].includes(String(value.status)) && parent.title === value.title;
             if ((parent.nextGate ?? parent.next_gate ?? null) !== (value.nextGate ?? value.next_gate ?? null)
-                || !sameReason || parent.status !== undefined && value.status !== undefined && parent.status !== value.status) continue;
+                || !sameReason || parent.status !== undefined && value.status !== undefined && parent.status !== value.status && !renderedStatus) continue;
             for (const sourceId of lineage.get(parent) ?? []) ids.add(sourceId);
         }
         lineage.set(value, ids);
@@ -190,6 +202,29 @@ export function reachedRoutePoints(result: { next_gate: string | null; status: s
     return [...lineage.get(result) ?? []].sort();
 }
 
+/** Only returned decisions observed in an isolated stand check contribute to route coverage. */
+export function recordFieldDecision(result: Parameters<typeof reachedRoutePoints>[0]): void {
+    if (installed && process.env.GARDA_STAND_CHECK_EVIDENCE) {
+        recordFieldStep({ gate: result.next_gate, status: result.status, routes: reachedRoutePoints(result) });
+    }
+}
+
+export interface FieldDecision { gate: string | null; status: string; routes?: string[]; compatibility?: string }
+/** A helper or a seeded historic receipt is only a contract check, never a native walk step. */
+export function recordCompatibilityDecision(result: object & { nextGate?: string | null; next_gate?: string | null; status?: string }): void {
+    if (!installed || !process.env.GARDA_STAND_CHECK_EVIDENCE) return;
+    const routes = [...lineage.get(result) ?? []];
+    if (!routes.length) throw new Error('Missing returned route lineage for compatibility check');
+    observeStandOracle('compatibility-decision:' + JSON.stringify({
+        gate: result.nextGate ?? result.next_gate, status: result.status, routes
+    }));
+}
+export function recordFieldStep(step: FieldDecision): void {
+    if (installed && process.env.GARDA_STAND_CHECK_EVIDENCE && step.routes?.length) {
+        observeStandOracle('field-decision:' + JSON.stringify({ gate: step.gate, status: step.status, routes: step.routes }));
+    }
+}
+
 export interface UncoveredRoute { id: string; reason: string }
 export interface RouteCoverage {
     gates: Array<{ id: string; steps: number }>;
@@ -201,10 +236,11 @@ export interface RouteCoverage {
     invalidExemptions: string[];
 }
 export function routeCoverage(inventory: RouteInventory, steps: readonly { gate: string | null; status: string; routes?: string[]; stepId?: string }[], exemptions: UncoveredRoute[]): RouteCoverage {
+    observeStandOracle('route-coverage');
     const count = (observations: typeof steps) => new Set(observations.map((step, index) => step.stepId ?? index)).size;
     const gates = inventory.gates.map(id => ({ id: 'gate:' + id, steps: count(steps.filter(step => step.gate === id)) }));
     const blocked = inventory.points.filter(entry => entry.blocked).map(entry => ({ id: entry.id,
-        steps: count(steps.filter(step => step.status === 'BLOCKED' && step.routes?.includes(entry.id))) }));
+        steps: count(steps.filter(step => (step.status === 'READY' || step.status === 'WAITING_FOR_OPERATOR') && step.routes?.includes(entry.id))) }));
     const all = [...gates, ...blocked], ids = new Set(all.map(entry => entry.id));
     const invalidExemptions = exemptions.filter(entry => !ids.has(entry.id) || !entry.reason?.trim()
         || /hard to reach|not yet|todo|unimplemented/iu.test(entry.reason)).map(entry => entry.id);

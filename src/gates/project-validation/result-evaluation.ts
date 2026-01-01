@@ -14,17 +14,18 @@ import { getClassificationConfig } from '../preflight/classify-change-config';
 import { classifyScopeCategory } from '../preflight/classify-change-scope-category';
 import { getTaskModeEvidence } from '../task-mode/task-mode';
 import { resolveTaskProfileReviewTriggerPolicy } from '../../policy/task-profile-policy-snapshot';
-import { bindContainedDestination, assertExistingPathIdentity } from '../../core/contained-filesystem';
+import { bindContainedDestination } from '../../core/contained-filesystem';
 import { withFilesystemLockAsync } from '../../gate-runtime/timeline/task-events-locking';
-import { freezeValidationRecipe, validationPaths } from './authority';
-import { declaredValidationTestPaths } from './focused';
+import { freezeValidationRecipe, readProjectValidationAuthority, validationPaths } from './authority';
 import { readValidationEvents, readValidationRecipeSnapshot, recordValidationEvent, writeValidationFact,
     type ValidationEvidenceBatch, type ValidationEvidenceInspection } from './attempt-evidence';
+import { bindValidationExecutionLock } from './execution-lock';
 
 export function assertValidationExpectedRed(repoRoot: string, taskId: string, recipeId: string): void {
     if (isInvocationReadObservationActive()) readCurrentValidationSnapshot(repoRoot, taskId);
     else readValidationEvents(repoRoot, taskId);
     const snapshot = freezeValidationRecipe(repoRoot, taskId, recipeId);
+    const authority = readProjectValidationAuthority(repoRoot);
     const preflight = JSON.parse(readValidationFile(repoRoot, validationPaths(repoRoot, taskId).preflight).bytes.toString('utf8')) as Record<string, unknown>;
     const taskMode = getTaskModeEvidence(repoRoot, taskId);
     if (taskMode.evidence_status !== 'PASS')
@@ -33,13 +34,15 @@ export function assertValidationExpectedRed(repoRoot: string, taskId: string, re
         ? resolveTaskProfileReviewTriggerPolicy(taskMode.profile_policy_snapshot) : undefined;
     const config = getClassificationConfig(repoRoot, { reviewTriggerPolicy }), changedFiles = preflight.changed_files as string[];
     const category = classifyScopeCategory(changedFiles, config.code_like_regexes, config.runtime_roots, { testTriggerRegexes: config.test_trigger_regexes,
-        declaredTestPaths: [...declaredValidationTestPaths(repoRoot)],
+        declaredTestPaths: authority?.approved.contract.recipes.flatMap(recipe => recipe.inputs
+            .filter(input => input.role === 'test').map(input => input.path)) ?? [],
         protectedControlPlaneRoots: config.protected_control_plane_roots, ordinaryDocPaths: config.ordinary_doc_paths,
         sqlOrMigrationRegexes: config.sql_or_migration_regexes, dbTriggerRegexes: config.db_trigger_regexes,
         securityTriggerRegexes: config.security_trigger_regexes, apiTriggerRegexes: config.api_trigger_regexes, dependencyTriggerRegexes: config.dependency_trigger_regexes });
     if (preflight.scope_category !== 'test-only' || category.category !== 'test-only'
         || !hasTestFirstExpectedRedDeclaration(readTaskQueueEntries(repoRoot).get(taskId))) throw new Error('Expected-red requires current native test-only scope and TASK declaration');
-    if (!eligibleExpectedRedRecipes([snapshot.recipe], requiredExpectedRedFiles(preflight, repoRoot, config)).some(recipe => recipe.id === recipeId)) throw new Error('Expected-red recipe lacks changed declared test targets');
+    if (!eligibleExpectedRedRecipes(authority?.approved.contract.recipes ?? [snapshot.recipe], requiredExpectedRedFiles(preflight, repoRoot, config))
+        .some(recipe => recipe.id === recipeId)) throw new Error('Expected-red recipe lacks changed declared test targets');
 }
 export function readValidationAttemptFacts(repoRoot: string, taskId: string, attemptId: string,
     inspection: ValidationEvidenceInspection = 'active', batch?: ValidationEvidenceBatch, expectedRedHistory = false) {
@@ -101,21 +104,45 @@ export function readValidationAttemptFacts(repoRoot: string, taskId: string, att
         evidenceDirectory: directory, expectedStartSha256: startSha256, executionViolations: attempt.violations });
     return { events, attempt, snapshot, currentSnapshot, attemptPath, attemptSha256: file.identity.sha256, directory, decoded, reports };
 }
+function deriveValidationResult(taskId: string, attemptId: string,
+    { attempt, snapshot, attemptPath, attemptSha256, decoded }: ReturnType<typeof readValidationAttemptFacts>, expectedFailure = false) {
+    return { schema_version: 1, event_source: 'native-project-validation-result', task_id: taskId, attempt_id: attemptId,
+        recipe_id: snapshot.recipe.id, snapshot_sha256: snapshot.snapshot_sha256, attempt_path: attemptPath, attempt_sha256: attemptSha256,
+        output_sha256: attempt.output_sha256, source_archive_sha256: attempt.source_archive_sha256, expected_failure: expectedFailure,
+        ...summarizeValidationResults(snapshot.recipe, attempt, decoded[0].toString('utf8'), expectedFailure) };
+}
+
+function compareRetainedResult(repoRoot: string, resultPath: string, content: string): 'missing' | 'same' | 'different' {
+    if (bindContainedDestination(repoRoot, path.join(repoRoot, resultPath)).missingAt) return 'missing';
+    return readValidationFile(repoRoot, resultPath).bytes.equals(Buffer.from(content)) ? 'same' : 'different';
+}
+
+/** Whether a finished attempt can still get its result: its evidence is intact and no other result is in its place. */
+export function isValidationAttemptEvaluable(options: { repoRoot: string; taskId: string; attemptId: string; expectedFailure: boolean }): boolean {
+    const { repoRoot, taskId, attemptId, expectedFailure } = options;
+    try {
+        const facts = readValidationAttemptFacts(repoRoot, taskId, attemptId);
+        const content = JSON.stringify(deriveValidationResult(taskId, attemptId, facts, expectedFailure));
+        return compareRetainedResult(repoRoot, `${facts.directory}/result.json`, content) !== 'different';
+    } catch { return false; }
+}
+
 export async function evaluateValidationAttempt(options: { repoRoot: string; taskId: string; attemptId: string; expectedFailure?: boolean }) {
-    const { repoRoot, taskId, attemptId } = options, paths = validationPaths(repoRoot, taskId);
-    const lock = bindContainedDestination(repoRoot, path.join(repoRoot, paths.attempts, '.execution.lock'));
+    const { repoRoot, taskId, attemptId } = options;
+    const lock = bindValidationExecutionLock(repoRoot, taskId);
     const locked = await withFilesystemLockAsync(lock.path, {}, async () => {
-        assertExistingPathIdentity(lock);
-        const { attempt, snapshot, attemptPath, attemptSha256, directory, decoded } = readValidationAttemptFacts(repoRoot, taskId, attemptId);
+        lock.assertCurrent();
+        const facts = readValidationAttemptFacts(repoRoot, taskId, attemptId), { snapshot, attemptSha256, directory } = facts;
         if (options.expectedFailure) assertValidationExpectedRed(repoRoot, taskId, snapshot.recipe.id);
-        const summary = summarizeValidationResults(snapshot.recipe, attempt, decoded[0].toString('utf8'), options.expectedFailure);
-        const result = { schema_version: 1, event_source: 'native-project-validation-result', task_id: taskId, attempt_id: attemptId,
-            recipe_id: snapshot.recipe.id, snapshot_sha256: snapshot.snapshot_sha256, attempt_path: attemptPath, attempt_sha256: attemptSha256,
-            output_sha256: attempt.output_sha256, source_archive_sha256: attempt.source_archive_sha256, expected_failure: options.expectedFailure === true, ...summary };
+        const result = deriveValidationResult(taskId, attemptId, facts, options.expectedFailure);
         readValidationEvents(repoRoot, taskId);
         if (freezeValidationRecipe(repoRoot, taskId, snapshot.recipe.id).snapshot_sha256 !== snapshot.snapshot_sha256) throw new Error('Validation identities changed during evaluation');
-        const resultPath = `${directory}/result.json`, resultSha256 = writeValidationFact(repoRoot, resultPath, JSON.stringify(result));
-        await recordValidationEvent(repoRoot, taskId, 'PROJECT_VALIDATION_RESULTS_EVALUATED', { attempt_id: attemptId,
+        const resultPath = `${directory}/result.json`, content = JSON.stringify(result);
+        // An owner that ended before its event leaves the same complete result behind.
+        const retained = compareRetainedResult(repoRoot, resultPath, content) === 'same';
+        const resultSha256 = retained ? validationDigest(content) : writeValidationFact(repoRoot, resultPath, content);
+        if (!retained || !facts.events.some(event => event.event_type === 'PROJECT_VALIDATION_RESULTS_EVALUATED'
+            && event.details?.attempt_id === attemptId)) await recordValidationEvent(repoRoot, taskId, 'PROJECT_VALIDATION_RESULTS_EVALUATED', { attempt_id: attemptId,
             recipe_id: snapshot.recipe.id, attempt_sha256: attemptSha256, artifact_path: resultPath, artifact_sha256: resultSha256, status: result.status });
         return { ...result, result_path: resultPath, result_sha256: resultSha256 };
     });

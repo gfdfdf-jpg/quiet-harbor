@@ -9,6 +9,7 @@ import { buildReviewFindingsValidationArtifact } from '../../../../src/gates/rev
 import { buildReviewFindingsDispositionArtifact } from '../../../../src/gates/review/review-findings-disposition-artifact';
 import { resolveLockedReviewFindingPolicyFromPreflight } from '../../../../src/gates/review/review-finding-disposition';
 import { buildReviewRemediationBaselineArtifact } from '../../../../src/gates/review-remediation/review-remediation-baseline';
+import { buildReviewRemediationDeltaBase } from '../../../../src/gates/review-remediation/review-remediation-delta-contract';
 import { validateReviewFindingsReport } from '../../../../src/gates/review/review-findings-schema';
 import { buildReviewerFindingsOutputTemplateJson } from '../../../../src/gates/review/reviewer-findings-prompt-contract';
 import { buildReviewRemediationReviewContract } from '../../../../src/gates/review-remediation/review-remediation-review-contract';
@@ -136,7 +137,7 @@ test('findings closure rejects foreign citations while permitting its unchanged 
     const template = JSON.parse(buildReviewerFindingsOutputTemplateJson({ taskId, reviewType: 'test',
         reviewContextSha256: hash, treeStateSha256: hash, coverageContract: contract, reviewExecutionContract: execution }));
     const validationEntry = template.coverage_ledger.entries.find((entry: { obligation_id: string }) => entry.obligation_id.startsWith('VALIDATION-'));
-    assert.equal(validationEntry.evidence[0].location, 'RootSuite:<line>');
+    assert.equal(validationEntry.evidence[0].location, '<validation-source>:<line>');
     template.validation_notes[0] = { id: 'N-001', topic: 'complete-scope-sweep', note: 'Inspected exact declared target and assigned source.',
         evidence: [{ location: 'src/domain/catalog.ts:1', observation: 'Assigned source remains bound.' }] };
     template.coverage_ledger.entries = outputFor(contract).coverage_ledger.entries;
@@ -192,6 +193,8 @@ function remediationInput(originCoverageContract: ReturnType<typeof contractFor>
         dispositionArtifactPath: 'unit/disposition.json', receipt,
         receiptSha256: sha256RedactedJsonPayload(receipt), receiptPath: 'unit/receipt.json',
         reviewArtifactPath: 'unit/review.md', reviewArtifactSha256: unitHash,
+        deltaBase: buildReviewRemediationDeltaBase({ repoRoot: process.cwd(), taskId, reviewType,
+            reviewTreeStateSha256: unitHash, changedFiles: [] }),
         profilePolicySnapshot: { snapshot_hash: unitHash }
     };
 }

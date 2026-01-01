@@ -10,59 +10,29 @@ import { readJsonFile, writeJsonFile } from '../core/json';
 import { isPlainObject } from '../core/config-merge';
 import { getWorkflowConfigPath, isConfiguredCompileGateCommand, syncWorkflowConfigWithTemplate,
     writeWorkflowConfigIfChanged } from '../core/workflow-config';
-import { validateInitAnswers, serializeInitAnswers } from '../schemas/init-answers';
+import { persistedInitAnswers, validateInitAnswers, serializeInitAnswers } from '../schemas/init-answers';
 import { convertActiveAgentEntrypointFilesToString, getActiveAgentEntrypointFiles } from '../materialization/common';
+import { normalizeCompileGateCommandCandidate } from '../materialization/init/compile-gate-command-selection';
 import { resolveSuggestedCompileGateCommands, resolveSuggestedFullSuiteValidationCommand } from '../materialization/project-discovery';
 import { runInstall } from '../materialization/install';
-import {
-    seedProjectMemoryFromTemplate,
-    validateSeededProjectMemory,
-    writeProjectMemoryBootstrapReport
-} from '../materialization/project-memory-builder';
-import { applyCompileGateCommandDefaults, generateProjectMemorySummary } from '../materialization/rule-materialization';
-import { runVerify } from '../validators/verify';
+import { applyCompileGateCommandDefaults } from '../materialization/rule-materialization';
+import { runVerify, type VerifyViolations } from '../validators/verify';
 import { validateManifest } from '../validators/validate-manifest';
-import { createAgentInitState, readAgentInitStateSafe, writeAgentInitState } from '../runtime/agent-init-state';
+import {
+    createAgentInitState,
+    doesAgentInitStateMatchAnswers,
+    readAgentInitStateSafe,
+    writeAgentInitState,
+    type AgentInitState as PersistedAgentInitState
+} from '../runtime/agent-init-state';
 import { writeProtectedControlPlaneManifest } from '../gates/shared/helpers';
-import { validateCompileGateCommand } from '../gates/compile/compile-gate';
 import { readPreservableCompileGateCommandFromFile } from './agent-init/contract-migrations';
+import { syncAssistantDefaults } from './agent-init/assistant-defaults';
+import { syncOrdinaryDocPathsConfig } from './agent-init/ordinary-doc-paths-config';
+import { bootstrapProjectMemory } from './agent-init/project-memory-bootstrap';
 import { isSourceCheckoutRoot } from '../validators/workspace-layout/source-runtime';
-import {
-    PROJECT_MEMORY_READ_FIRST_FILE_NAMES,
-    PROJECT_MEMORY_SUMMARY_RULE_RELATIVE_PATH,
-    buildProjectMemoryLiveRelativePath,
-    resolveProjectMemoryBootstrapReportPath
-} from '../core/project-memory';
-import {
-    DEFAULT_ORDINARY_DOC_PATHS,
-    ORDINARY_DOC_PATHS_CONFIG_KEY,
-    normalizeOrdinaryDocPathPatterns,
-    parseOrdinaryDocPathList
-} from '../core/ordinary-doc-paths';
 
-interface AgentInitState {
-    OrchestratorVersion: string | null;
-    AssistantLanguage: string | null;
-    SourceOfTruth: string | null;
-    AssistantLanguageConfirmed: boolean;
-    ActiveAgentFilesConfirmed: boolean;
-    ProjectRulesUpdated: boolean;
-    SkillsPromptCompleted: boolean;
-    OrdinaryDocPathsConfirmed: boolean;
-    OrdinaryDocPaths: string[];
-    VerificationPassed: boolean;
-    ManifestValidationPassed: boolean;
-    ActiveAgentFiles: string[];
-    LastSeededFullSuiteCommand: string | null;
-    ProjectMemoryInitialized: boolean;
-    ProjectMemoryValidated: boolean;
-    ProjectMemoryMode: string | null;
-    ProjectMemoryDir: string | null;
-    ProjectMemoryReadFirst: string[];
-    ProjectMemorySummaryRule: string | null;
-    ProjectMemoryBootstrapReport: string | null;
-    ProjectMemoryWarnings: string[];
-}
+type AgentInitState = Omit<PersistedAgentInitState, 'Version' | 'UpdatedAt'>;
 
 interface AgentInitInstallOptions {
     targetRoot: string;
@@ -84,6 +54,11 @@ interface AgentInitVerifyOptions {
     initAnswersPath: string;
 }
 
+interface AgentInitVerifyResult {
+    passed: boolean;
+    violations?: Partial<VerifyViolations>;
+}
+
 interface RunAgentInitOptions {
     targetRoot: string;
     bundleRoot?: string;
@@ -93,7 +68,7 @@ interface RunAgentInitOptions {
     skillsPrompted: unknown;
     ordinaryDocPaths?: unknown;
     installRunner?: (options: AgentInitInstallOptions) => void;
-    verifyRunner?: (options: AgentInitVerifyOptions) => { passed: boolean };
+    verifyRunner?: (options: AgentInitVerifyOptions) => AgentInitVerifyResult;
     manifestRunner?: (manifestPath: string) => { passed: boolean };
 }
 
@@ -108,6 +83,8 @@ export interface AgentInitResult {
     verifyPassed: boolean;
     manifestPassed: boolean;
     readyForTasks: boolean;
+    /** The run asked only for the memory check, and memory, verify and manifest validation passed. */
+    memoryStepPassed: boolean;
     ordinaryDocPaths: string[];
     ordinaryDocPathsDiscovered: string[];
     ordinaryDocPathsConfirmed: boolean;
@@ -123,7 +100,7 @@ export interface AgentInitResult {
     projectMemorySummaryRule: string;
     projectMemoryBootstrapReport: string;
     projectMemoryWarnings: string[];
-    verifyResult: { passed: boolean };
+    verifyResult: AgentInitVerifyResult;
     manifestResult: { passed: boolean };
     state: AgentInitState;
 }
@@ -131,19 +108,6 @@ export interface AgentInitResult {
 function normalizeOptionalCommand(value: unknown): string | null {
     const text = String(value || '').trim();
     return text || null;
-}
-
-function normalizeCompileGateCommandCandidate(command: unknown, sourceLabel: string): string | null {
-    const normalized = String(command || '').trim();
-    if (!normalized || normalized === UNCONFIGURED_COMPILE_GATE_COMMAND) {
-        return null;
-    }
-    try {
-        validateCompileGateCommand(normalized, sourceLabel);
-        return normalized;
-    } catch {
-        return null;
-    }
 }
 
 function resolveDetectedCompileGateCommand(targetRoot: string): string | null {
@@ -247,96 +211,6 @@ function resolvePathInsideTarget(targetRoot: string, relativeOrAbsolutePath: str
         : path.resolve(targetRoot, relativeOrAbsolutePath);
 }
 
-function discoverOrdinaryDocPathCandidates(targetRoot: string): string[] {
-    const candidates = [
-        ...DEFAULT_ORDINARY_DOC_PATHS,
-        'docs/plan.md',
-        'docs/planning.md',
-        'docs/roadmap.md',
-        'docs/todo.md',
-        'docs/backlog.md',
-        'PLAN.md',
-        'ROADMAP.md',
-        'TODO.md',
-        'BACKLOG.md',
-        'NOTES.md'
-    ];
-    const discovered = candidates.filter((candidate) => (
-        DEFAULT_ORDINARY_DOC_PATHS.includes(candidate)
-        || pathExists(path.join(targetRoot, candidate))
-    ));
-    return normalizeOrdinaryDocPathPatterns(discovered, ORDINARY_DOC_PATHS_CONFIG_KEY);
-}
-
-function readPathsConfig(pathsConfigPath: string): Record<string, unknown> {
-    if (!pathExists(pathsConfigPath)) {
-        return {};
-    }
-    const parsed = readJsonFile(pathsConfigPath);
-    return isPlainObject(parsed) ? parsed as Record<string, unknown> : {};
-}
-
-function syncOrdinaryDocPathsConfig(
-    targetRoot: string,
-    bundleRoot: string,
-    ordinaryDocPathsOption: unknown,
-    previousState: AgentInitState | null
-): {
-    paths: string[];
-    discovered: string[];
-    confirmed: boolean;
-    needsConfirmation: boolean;
-    persisted: boolean;
-    configPath: string;
-    editHint: string;
-} {
-    const pathsConfigPath = path.join(bundleRoot, 'live', 'config', 'paths.json');
-    const discovered = discoverOrdinaryDocPathCandidates(targetRoot);
-    const rawConfig = readPathsConfig(pathsConfigPath);
-    const hasConfirmedOption = ordinaryDocPathsOption !== undefined && ordinaryDocPathsOption !== null;
-    const hasConfiguredKey = rawConfig[ORDINARY_DOC_PATHS_CONFIG_KEY] !== undefined;
-    const previousConfirmed = previousState?.OrdinaryDocPathsConfirmed === true;
-    const existingPaths = rawConfig[ORDINARY_DOC_PATHS_CONFIG_KEY] === undefined
-        ? []
-        : normalizeOrdinaryDocPathPatterns(
-            rawConfig[ORDINARY_DOC_PATHS_CONFIG_KEY],
-            `paths.${ORDINARY_DOC_PATHS_CONFIG_KEY}`,
-            { allowScalar: true }
-        );
-    let paths: string[];
-    if (hasConfirmedOption) {
-        paths = parseOrdinaryDocPathList(ordinaryDocPathsOption, ORDINARY_DOC_PATHS_CONFIG_KEY);
-    } else if (previousConfirmed && hasConfiguredKey) {
-        paths = existingPaths;
-    } else if (previousConfirmed) {
-        paths = previousState!.OrdinaryDocPaths;
-    } else {
-        paths = hasConfiguredKey ? existingPaths : discovered;
-    }
-
-    const confirmed = hasConfirmedOption || previousConfirmed;
-    const needsConfirmation = !confirmed;
-
-    let persisted = false;
-    if (hasConfirmedOption || (previousConfirmed && !hasConfiguredKey)) {
-        writeJsonFile(pathsConfigPath, {
-            ...rawConfig,
-            [ORDINARY_DOC_PATHS_CONFIG_KEY]: paths
-        });
-        persisted = true;
-    }
-
-    return {
-        paths,
-        discovered,
-        confirmed,
-        needsConfirmation,
-        persisted,
-        configPath: pathsConfigPath,
-        editHint: `Edit ${path.join('garda-agent-orchestrator', 'live', 'config', 'paths.json')} field ${ORDINARY_DOC_PATHS_CONFIG_KEY}.`
-    };
-}
-
 function parseBooleanYesNo(value: unknown, fieldName: string): boolean {
     if (value === true || value === false) {
         return value;
@@ -352,185 +226,31 @@ function parseBooleanYesNo(value: unknown, fieldName: string): boolean {
     throw new Error(`${fieldName} must be yes or no.`);
 }
 
-function toBundleRelativePath(bundleRoot: string, filePath: string): string {
-    return path.relative(bundleRoot, filePath).replace(/\\/g, '/');
-}
-
-function buildProjectMemoryWarnings(seedResult: ReturnType<typeof seedProjectMemoryFromTemplate>, validation: ReturnType<typeof validateSeededProjectMemory>): string[] {
-    const warnings: string[] = [];
-    const addWarning = (warning: string): void => {
-        if (!warnings.includes(warning)) {
-            warnings.push(warning);
-        }
-    };
-
-    if (seedResult.missingTemplateFiles.length > 0) {
-        addWarning(`Project memory template files are missing: ${seedResult.missingTemplateFiles.join(', ')}. Restore template/docs/project-memory and rerun agent-init.`);
-    }
-    for (const issue of validation.issues) {
-        if (issue.code === 'project_memory_placeholder_heavy') {
-            addWarning('Project memory is seeded but not project-specific. Finish AGENT_INIT_PROMPT memory enrichment before declaring the workspace ready.');
-            continue;
-        }
-        const fileSuffix = issue.file ? ` ${issue.file}` : '';
-        addWarning(`${issue.code}${fileSuffix}: ${issue.message}`);
-    }
-
-    return warnings;
-}
-
-function bootstrapProjectMemory(bundleRoot: string, timestampIso: string) {
-    const templateRoot = path.join(bundleRoot, 'template');
-    const liveRoot = path.join(bundleRoot, 'live');
-    const seedResult = seedProjectMemoryFromTemplate({ templateRoot, liveRoot });
-    const summaryPath = path.join(bundleRoot, PROJECT_MEMORY_SUMMARY_RULE_RELATIVE_PATH);
-    const summary = generateProjectMemorySummary(seedResult.projectMemoryDir, timestampIso);
-    writeTextFile(summaryPath, summary);
-    const validation = validateSeededProjectMemory(seedResult, { mode: 'strict' });
-    const reportResult = writeProjectMemoryBootstrapReport({
-        bundleRoot,
-        timestampIso,
-        seedResult,
-        validation,
-        summaryPath
-    });
-    const missingOrUnseededFiles = new Set([
-        ...seedResult.missingTemplateFiles,
-        ...validation.missingFiles
-    ]);
-
-    const initialized = missingOrUnseededFiles.size === 0;
-    const validated = validation.passed && validation.issues.length === 0;
-
-    return {
-        // Contract: initialized is file presence after seed/preserve; validated is strict content readiness.
-        initialized,
-        validated,
-        mode: validation.mode,
-        dir: buildProjectMemoryLiveRelativePath(),
-        readFirst: PROJECT_MEMORY_READ_FIRST_FILE_NAMES.map((fileName) => buildProjectMemoryLiveRelativePath(fileName)),
-        summaryRule: PROJECT_MEMORY_SUMMARY_RULE_RELATIVE_PATH,
-        bootstrapReport: toBundleRelativePath(bundleRoot, reportResult.path || resolveProjectMemoryBootstrapReportPath(bundleRoot)),
-        warnings: buildProjectMemoryWarnings(seedResult, validation),
-        seedResult,
-        validation
-    };
-}
-
-export function runAgentInit(options: RunAgentInitOptions): AgentInitResult {
-    const {
-        targetRoot,
-        bundleRoot = path.join(targetRoot, resolveBundleName()),
-        initAnswersPath = path.join(resolveBundleName(), 'runtime', 'init-answers.json'),
-        activeAgentFiles,
-        projectRulesUpdated,
-        skillsPrompted,
-        ordinaryDocPaths,
-        installRunner = runInstall,
-        verifyRunner = runVerify,
-        manifestRunner = validateManifest
-    } = options;
-
-    const normalizedTargetRoot = path.resolve(targetRoot);
-    const normalizedBundleRoot = path.resolve(bundleRoot);
-    const resolvedInitAnswersPath = resolvePathInsideTarget(normalizedTargetRoot, initAnswersPath);
-    const previousState = readAgentInitStateSafe(normalizedTargetRoot).state as AgentInitState | null;
-    const bundleVersionPath = path.join(normalizedBundleRoot, 'VERSION');
-    const orchestratorVersion = pathExists(bundleVersionPath)
-        ? (readTextFile(bundleVersionPath).trim() || null)
-        : null;
-
-    if (!pathExists(normalizedBundleRoot)) {
-        throw new Error(`Deployed bundle not found: ${normalizedBundleRoot}`);
-    }
-    if (!pathExists(resolvedInitAnswersPath)) {
-        throw new Error(`Init answers artifact not found: ${resolvedInitAnswersPath}`);
-    }
-
-    const answers = validateInitAnswers(readJsonFile(resolvedInitAnswersPath));
-    const normalizedActiveFiles = getActiveAgentEntrypointFiles(activeAgentFiles, answers.SourceOfTruth);
+function readActiveInitAnswers(initAnswersPath: string, activeAgentFiles: RunAgentInitOptions['activeAgentFiles']) {
+    const answers = validateInitAnswers(readJsonFile(initAnswersPath));
+    const normalizedActiveFiles = getActiveAgentEntrypointFiles(activeAgentFiles ?? answers.ActiveAgentFiles, answers.SourceOfTruth);
     if (normalizedActiveFiles.length === 0) {
         throw new Error('ActiveAgentFiles must resolve to at least one canonical entrypoint.');
     }
 
     const serializedAnswers = serializeInitAnswers({
         ...answers,
-        CollectedVia: 'AGENT_INIT_PROMPT.md',
+        CollectedVia: activeAgentFiles == null ? answers.CollectedVia : 'AGENT_INIT_PROMPT.md',
         ActiveAgentFiles: convertActiveAgentEntrypointFilesToString(normalizedActiveFiles)
     });
-    const workflowMigration = captureWorkflowConfigMigration(normalizedTargetRoot);
-    writeJsonFile(resolvedInitAnswersPath, serializedAnswers);
+    return { serializedAnswers, normalizedActiveFiles };
+}
 
-    installRunner({
-        targetRoot: normalizedTargetRoot,
-        bundleRoot: normalizedBundleRoot,
-        preserveExisting: true,
-        alignExisting: true,
-        runInit: false,
-        answerDependentOnly: true,
-        skipBackups: true,
-        assistantLanguage: serializedAnswers.AssistantLanguage,
-        assistantBrevity: serializedAnswers.AssistantBrevity,
-        sourceOfTruth: serializedAnswers.SourceOfTruth,
-        initAnswersPath: resolvedInitAnswersPath
-    });
-
-    seedWorkflowConfigCompileGateCommand(normalizedTargetRoot, normalizedBundleRoot);
-    const seededFullSuiteCommand = seedWorkflowConfigFullSuiteCommand(
-        normalizedTargetRoot,
-        normalizedBundleRoot,
-        previousState
-    );
-    const ordinaryDocPathsResult = syncOrdinaryDocPathsConfig(
-        normalizedTargetRoot,
-        normalizedBundleRoot,
-        ordinaryDocPaths,
-        previousState
-    );
-    const projectMemoryResult = bootstrapProjectMemory(normalizedBundleRoot, new Date().toISOString());
-
-    const verifyResult = verifyRunner({
-        targetRoot: normalizedTargetRoot,
-        sourceOfTruth: serializedAnswers.SourceOfTruth,
-        initAnswersPath: resolvedInitAnswersPath
-    });
-    const manifestResult = manifestRunner(path.join(normalizedBundleRoot, 'MANIFEST.md'));
-
-    const state = createAgentInitState({
-        OrchestratorVersion: orchestratorVersion,
-        AssistantLanguage: serializedAnswers.AssistantLanguage,
-        SourceOfTruth: serializedAnswers.SourceOfTruth,
-        AssistantLanguageConfirmed: true,
-        ActiveAgentFilesConfirmed: true,
-        ProjectRulesUpdated: parseBooleanYesNo(projectRulesUpdated, 'ProjectRulesUpdated'),
-        SkillsPromptCompleted: parseBooleanYesNo(skillsPrompted, 'SkillsPrompted'),
-        OrdinaryDocPathsConfirmed: ordinaryDocPathsResult.confirmed,
-        OrdinaryDocPaths: ordinaryDocPathsResult.confirmed ? ordinaryDocPathsResult.paths : [],
-        VerificationPassed: verifyResult.passed,
-        ManifestValidationPassed: manifestResult.passed,
-        ActiveAgentFiles: normalizedActiveFiles,
-        LastSeededFullSuiteCommand: seededFullSuiteCommand,
-        ProjectMemoryInitialized: projectMemoryResult.initialized,
-        ProjectMemoryValidated: projectMemoryResult.validated,
-        ProjectMemoryMode: projectMemoryResult.mode,
-        ProjectMemoryDir: projectMemoryResult.dir,
-        ProjectMemoryReadFirst: projectMemoryResult.readFirst,
-        ProjectMemorySummaryRule: projectMemoryResult.summaryRule,
-        ProjectMemoryBootstrapReport: projectMemoryResult.bootstrapReport,
-        ProjectMemoryWarnings: projectMemoryResult.warnings
-    }) as AgentInitState;
-    const statePath = writeAgentInitState(normalizedTargetRoot, state);
-    recordWorkflowConfigMigration(normalizedTargetRoot, workflowMigration, {
-        initializeUnconfiguredCommands: true
-    });
-    writeProtectedControlPlaneManifest(normalizedTargetRoot);
-
+function buildAgentInitResult(
+    identity: Pick<AgentInitResult, 'targetRoot' | 'bundleRoot' | 'initAnswersPath' | 'agentInitStatePath' | 'activeAgentFiles'>,
+    state: AgentInitState,
+    ordinaryDocPathsResult: ReturnType<typeof syncOrdinaryDocPathsConfig>,
+    projectMemoryResult: ReturnType<typeof bootstrapProjectMemory>,
+    { verifyResult, manifestResult }: Pick<AgentInitResult, 'verifyResult' | 'manifestResult'>,
+    refreshOnly: boolean
+): AgentInitResult {
     return {
-        targetRoot: normalizedTargetRoot,
-        bundleRoot: normalizedBundleRoot,
-        initAnswersPath: resolvedInitAnswersPath,
-        agentInitStatePath: statePath,
-        activeAgentFiles: normalizedActiveFiles,
+        ...identity,
         projectRulesUpdated: state.ProjectRulesUpdated,
         skillsPromptCompleted: state.SkillsPromptCompleted,
         verifyPassed: verifyResult.passed,
@@ -561,8 +281,124 @@ export function runAgentInit(options: RunAgentInitOptions): AgentInitResult {
             && state.ProjectMemoryInitialized
             && state.ProjectMemoryValidated
         ),
+        memoryStepPassed: refreshOnly && state.ProjectMemoryInitialized && state.ProjectMemoryValidated
+            && verifyResult.passed && manifestResult.passed,
         verifyResult,
         manifestResult,
         state
     };
+}
+
+export function runAgentInit(options: RunAgentInitOptions): AgentInitResult {
+    const {
+        targetRoot,
+        bundleRoot = path.join(targetRoot, resolveBundleName()),
+        initAnswersPath = path.join(resolveBundleName(), 'runtime', 'init-answers.json'),
+        activeAgentFiles,
+        projectRulesUpdated,
+        skillsPrompted,
+        ordinaryDocPaths,
+        installRunner = runInstall,
+        verifyRunner = runVerify,
+        manifestRunner = validateManifest
+    } = options;
+
+    const normalizedTargetRoot = path.resolve(targetRoot);
+    const normalizedBundleRoot = path.resolve(bundleRoot);
+    const resolvedInitAnswersPath = resolvePathInsideTarget(normalizedTargetRoot, initAnswersPath);
+    const previousState = readAgentInitStateSafe(normalizedTargetRoot).state;
+    const rulesUpdated = parseBooleanYesNo(projectRulesUpdated, 'ProjectRulesUpdated');
+    const prompted = parseBooleanYesNo(skillsPrompted, 'SkillsPrompted');
+    const bundleVersionPath = path.join(normalizedBundleRoot, 'VERSION');
+    const orchestratorVersion = pathExists(bundleVersionPath)
+        ? (readTextFile(bundleVersionPath).trim() || null)
+        : null;
+
+    if (!pathExists(normalizedBundleRoot)) {
+        throw new Error(`Deployed bundle not found: ${normalizedBundleRoot}`);
+    }
+    if (!pathExists(resolvedInitAnswersPath)) {
+        throw new Error(`Init answers artifact not found: ${resolvedInitAnswersPath}`);
+    }
+
+    const { serializedAnswers, normalizedActiveFiles } = readActiveInitAnswers(resolvedInitAnswersPath, activeAgentFiles);
+    const workflowMigration = captureWorkflowConfigMigration(normalizedTargetRoot);
+    writeJsonFile(resolvedInitAnswersPath, persistedInitAnswers(serializedAnswers));
+
+    installRunner({
+        targetRoot: normalizedTargetRoot,
+        bundleRoot: normalizedBundleRoot,
+        preserveExisting: true,
+        alignExisting: true,
+        runInit: false,
+        answerDependentOnly: true,
+        skipBackups: true,
+        assistantLanguage: serializedAnswers.AssistantLanguage,
+        assistantBrevity: serializedAnswers.AssistantBrevity,
+        sourceOfTruth: serializedAnswers.SourceOfTruth,
+        initAnswersPath: resolvedInitAnswersPath
+    });
+    syncAssistantDefaults(normalizedBundleRoot, serializedAnswers.AssistantLanguage, serializedAnswers.AssistantBrevity);
+
+    const projectMemoryResult = bootstrapProjectMemory(normalizedBundleRoot, new Date().toISOString());
+    const memoryReady = projectMemoryResult.initialized && projectMemoryResult.validated;
+    // A memory refresh supplies no new approvals. Preserve only matching workspace checkpoints.
+    const refreshOnly = !rulesUpdated && !prompted && ordinaryDocPaths === undefined;
+    const applySettings = memoryReady && !refreshOnly;
+    const matchingState = doesAgentInitStateMatchAnswers(previousState, {
+        AssistantLanguage: serializedAnswers.AssistantLanguage,
+        SourceOfTruth: serializedAnswers.SourceOfTruth,
+        ActiveAgentFiles: normalizedActiveFiles
+    }) ? previousState : null;
+    if (applySettings) seedWorkflowConfigCompileGateCommand(normalizedTargetRoot, normalizedBundleRoot);
+    const seededFullSuiteCommand = applySettings
+        ? seedWorkflowConfigFullSuiteCommand(normalizedTargetRoot, normalizedBundleRoot, previousState)
+        : previousState?.LastSeededFullSuiteCommand ?? null;
+    const ordinaryDocPathsResult = syncOrdinaryDocPathsConfig(
+        normalizedTargetRoot, normalizedBundleRoot, memoryReady, ordinaryDocPaths, matchingState
+    );
+
+    const verifyResult = verifyRunner({
+        targetRoot: normalizedTargetRoot,
+        sourceOfTruth: serializedAnswers.SourceOfTruth,
+        initAnswersPath: resolvedInitAnswersPath
+    });
+    const manifestResult = manifestRunner(path.join(normalizedBundleRoot, 'MANIFEST.md'));
+
+    const state = createAgentInitState({
+        OrchestratorVersion: orchestratorVersion,
+        AssistantLanguage: serializedAnswers.AssistantLanguage,
+        SourceOfTruth: serializedAnswers.SourceOfTruth,
+        AssistantLanguageConfirmed: true,
+        ActiveAgentFilesConfirmed: true,
+        ProjectRulesUpdated: applySettings ? rulesUpdated : matchingState?.ProjectRulesUpdated === true,
+        SkillsPromptCompleted: applySettings ? prompted : matchingState?.SkillsPromptCompleted === true,
+        OrdinaryDocPathsConfirmed: ordinaryDocPathsResult.confirmed,
+        OrdinaryDocPaths: ordinaryDocPathsResult.confirmed ? ordinaryDocPathsResult.paths : [],
+        VerificationPassed: verifyResult.passed,
+        ManifestValidationPassed: manifestResult.passed,
+        ActiveAgentFiles: normalizedActiveFiles,
+        LastSeededFullSuiteCommand: seededFullSuiteCommand,
+        ProjectMemoryInitialized: projectMemoryResult.initialized,
+        ProjectMemoryValidated: projectMemoryResult.validated,
+        ProjectMemoryMode: projectMemoryResult.mode,
+        ProjectMemoryDir: projectMemoryResult.dir,
+        ProjectMemoryReadFirst: projectMemoryResult.readFirst,
+        ProjectMemorySummaryRule: projectMemoryResult.summaryRule,
+        ProjectMemoryBootstrapReport: projectMemoryResult.bootstrapReport,
+        ProjectMemoryWarnings: projectMemoryResult.warnings
+    }) as AgentInitState;
+    const statePath = writeAgentInitState(normalizedTargetRoot, state);
+    recordWorkflowConfigMigration(normalizedTargetRoot, workflowMigration, {
+        initializeUnconfiguredCommands: applySettings
+    });
+    writeProtectedControlPlaneManifest(normalizedTargetRoot);
+
+    return buildAgentInitResult({
+        targetRoot: normalizedTargetRoot,
+        bundleRoot: normalizedBundleRoot,
+        initAnswersPath: resolvedInitAnswersPath,
+        agentInitStatePath: statePath,
+        activeAgentFiles: normalizedActiveFiles
+    }, state, ordinaryDocPathsResult, projectMemoryResult, { verifyResult, manifestResult }, refreshOnly);
 }

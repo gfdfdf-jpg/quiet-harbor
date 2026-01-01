@@ -5,8 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { getSafeWorktreePathState } from '../../../../src/gates/workspace/worktree-path-state';
+import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import {
     resolveReviewedTreeUpstreamReadiness,
+    reviewedFilesUnchanged,
     reviewerFinishedBeforeWorkspaceChange
 } from '../../../../src/gates/review-remediation/reviewed-tree-upstream-reviews';
 
@@ -106,6 +108,28 @@ test('a deleted reviewed file, a staged review tree, a missing output or an unre
     });
 });
 
+test('the files of a running review count as unchanged only with their reviewed worktree content', () => {
+    withRepo((root) => {
+        const contextPath = path.join(root, 'context.json');
+        assert.equal(reviewedFilesUnchanged(root, contextPath), false, 'a missing context proves nothing');
+        fs.writeFileSync(contextPath, JSON.stringify(finishReview(root, T0)));
+        assert.equal(reviewedFilesUnchanged(root, contextPath), true);
+        fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'docs/guide.md'), 'guide\n');
+        assert.equal(reviewedFilesUnchanged(root, contextPath), true, 'a file the review does not name changes nothing');
+        // Even an edit later than any report: the reviewer is still reading.
+        edit(root, 'src/app.ts', AFTER);
+        assert.equal(reviewedFilesUnchanged(root, contextPath), false);
+    });
+    withRepo((root) => {
+        const contextPath = path.join(root, 'context.json');
+        fs.writeFileSync(contextPath, JSON.stringify(finishReview(root, T0, true)));
+        assert.equal(reviewedFilesUnchanged(root, contextPath), false, 'a staged review tree');
+        fs.writeFileSync(contextPath, '{ not json');
+        assert.equal(reviewedFilesUnchanged(root, contextPath), false);
+    });
+});
+
 test('upstream readiness on the reviewed tree needs a content-bound context and an authenticated timeline', () => {
     withRepo((root) => {
         const options = { repoRoot: root, taskId: 'T-902', reviewType: 'test', preflightPath: path.join(root, 'preflight.json'),
@@ -113,5 +137,22 @@ test('upstream readiness on the reviewed tree needs a content-bound context and 
         assert.equal(resolveReviewedTreeUpstreamReadiness({ ...options, reviewContextSha256: 'not-a-hash' }).ready, false);
         // No task timeline: nothing proves that the upstream review passed before this reviewer started.
         assert.equal(resolveReviewedTreeUpstreamReadiness({ ...options, reviewContextSha256: 'b'.repeat(64) }).ready, false);
+    });
+});
+
+test('reviewed-tree upstream readiness ignores the unsigned prefix of an authenticated history', () => {
+    withRepo(root => {
+        const bundle = path.join(root, 'garda-agent-orchestrator');
+        const events = path.join(bundle, 'runtime', 'task-events');
+        fs.mkdirSync(events, { recursive: true });
+        const taskId = 'T-902';
+        const options = { repoRoot: root, taskId, reviewType: 'code', preflightPath: path.join(root, 'preflight.json'),
+            reviewContextSha256: 'b'.repeat(64), preflightPayload: { required_reviews: { code: true } } };
+        fs.writeFileSync(path.join(events, `${taskId}.jsonl`), JSON.stringify({
+            task_id: taskId, event_type: 'REVIEW_RECORDED', outcome: 'PASS', actor: 'gate'
+        }) + '\n');
+        assert.equal(resolveReviewedTreeUpstreamReadiness(options).ready, false);
+        appendTaskEvent(bundle, taskId, 'COMPILE_GATE_PASSED', 'PASS', 'Fixture compile passed', {}, { actor: 'gate' });
+        assert.equal(resolveReviewedTreeUpstreamReadiness(options).ready, true);
     });
 });

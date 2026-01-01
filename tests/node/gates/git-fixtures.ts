@@ -16,7 +16,7 @@ const GIT_FIXTURE_CONFIG_ARGS = [
 const DEFAULT_GIT_SETUP_RETRY_DELAYS_MS = [0, 25, 100];
 const RETRYABLE_GIT_SETUP_PATTERN = /\b(?:EACCES|EBUSY|ENOTEMPTY|EPERM|Permission denied)\b|\.git[\\/]+config|could not set ['"]?core\./iu;
 
-export type InitGitRepoOptions = {
+type InitGitRepoOptions = {
     allowEmptyCommit?: boolean;
     gitignoreContent?: string | null;
     initialCommitMessage?: string;
@@ -44,6 +44,19 @@ function sleepSync(delayMs: number): void {
         return;
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+}
+
+// A caller such as `git bisect run` exports these; a fixture git command must act on its own temp repo only.
+const INHERITED_GIT_REPOSITORY_ENV_NAMES = [
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'
+];
+
+function withoutInheritedGitRepositoryEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const result = { ...env };
+    for (const name of Object.keys(result)) {
+        if (INHERITED_GIT_REPOSITORY_ENV_NAMES.includes(name.toUpperCase())) delete result[name];
+    }
+    return result;
 }
 
 function isGitSetupCommand(args: readonly string[]): boolean {
@@ -78,7 +91,7 @@ export function runGitFixtureCommand(
             cwd: repoRoot,
             encoding: 'utf8',
             env: {
-                ...process.env,
+                ...withoutInheritedGitRepositoryEnv(process.env),
                 GIT_EDITOR: 'true',
                 GIT_TERMINAL_PROMPT: '0'
             },
@@ -108,7 +121,7 @@ export function runGitFixtureCommand(
     return result;
 }
 
-export function writeGitFixtureConfig(repoRoot: string, options: InitGitRepoOptions = {}): void {
+function writeGitFixtureConfig(repoRoot: string, options: InitGitRepoOptions = {}): void {
     const configPath = path.join(repoRoot, '.git', 'config');
     if (!fs.existsSync(configPath)) {
         return;

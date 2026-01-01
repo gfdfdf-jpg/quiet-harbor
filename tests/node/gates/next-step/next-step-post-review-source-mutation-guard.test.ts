@@ -186,6 +186,24 @@ test('blocks a direct test-domain mutation after an accepted deferred finding', 
     assert.equal(result.blocked, true, result.reason);
     assert.deepEqual(result.mutated_domains, ['test']);
     assert.deepEqual(result.mutated_files, ['tests/app.test.ts']);
+    const planned = {
+        repoRoot, preflight, pendingTestPlan: ['tests/app.test.ts'], authorizedImplementationTransition: false,
+        workspaceReadiness: { ready: false, reason: 'added coverage', currentChangedFiles: ['tests/app.test.ts'] },
+        reviewStates: [acceptedDeferredState()]
+    };
+    assert.equal(evaluatePostReviewSourceMutationGuard(planned).blocked, false);
+    const blocked = (files: string[]) => evaluatePostReviewSourceMutationGuard({
+        ...planned, pendingTestPlan: files, workspaceReadiness: { ...planned.workspaceReadiness, currentChangedFiles: files }
+    }).blocked;
+    assert.equal(evaluatePostReviewSourceMutationGuard({ ...planned, pendingTestPlan: ['tests/other.ts'] }).blocked, true);
+    assert.equal(evaluatePostReviewSourceMutationGuard({ ...planned, reviewStates: [
+        ...planned.reviewStates, rejectedFailedState('test')
+    ] }).blocked, true);
+    fs.writeFileSync(path.join(repoRoot, 'tests/new.test.ts'), 'export const extra = 1;\n');
+    assert.equal(blocked(['tests/app.test.ts', 'tests/new.test.ts']), true);
+    assert.equal(blocked(['tests/app.test.ts', 'src/app.ts']), true);
+    const recorded = { ...acceptedDeferredState(), reviewType: 'test', receiptExists: true };
+    assert.equal(evaluatePostReviewSourceMutationGuard({ ...planned, reviewStates: [recorded] }).blocked, true);
 });
 
 test('blocks a direct config-domain mutation after an accepted deferred finding', () => {

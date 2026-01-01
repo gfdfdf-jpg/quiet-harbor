@@ -56,7 +56,6 @@ export type {
     CanonicalCatalogSourceFingerprint
 } from './sqlite-catalog-ingestion';
 export {
-    canonicalFirstCatalogWrite,
     flushScheduledDerivedSqliteCatalogReconciliation,
     inspectDerivedCatalogHealth,
     reconcileDerivedSqliteCatalog,
@@ -73,7 +72,6 @@ export type {
 } from './sqlite-query-repository';
 export { SQLITE_BULK_QUERY_MIN_TASK_EVENT_FILES } from './sqlite-query-repository';
 export type {
-    CanonicalFirstCatalogWriteResult,
     CatalogHealthStatus,
     CatalogRebuildResult,
     CatalogReconciliationResult,

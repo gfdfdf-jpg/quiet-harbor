@@ -65,6 +65,14 @@ function assertTaskNeverStarted(repoRoot: string, taskId: string, planPath: stri
     }
 }
 
+/** Whether `task plan save` still accepts a plan for this task. */
+export function canSaveTaskPlan(repoRoot: string, taskId: string): boolean {
+    try {
+        assertTaskNeverStarted(repoRoot, taskId, resolveCanonicalTaskPlanPath(repoRoot, taskId));
+        return true;
+    } catch { return false; }
+}
+
 export function saveTaskPlan(repoRoot: string, taskId: string, inputPath: string): string {
     const id = assertCanonicalTaskId(taskId);
     const input = resolvePathInsideRepo(inputPath, repoRoot, { enforceInside: true });

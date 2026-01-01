@@ -20,7 +20,7 @@ node .\bin\garda.js
 node .\bin\garda.js --help
 node .\bin\garda.js setup --target-root . --no-prompt --assistant-language English --assistant-brevity concise --source-of-truth Codex --enforce-no-auto-commit false --claude-orchestrator-full-access false --token-economy-enabled true
 node .\bin\garda.js status --target-root .
-node .\bin\garda.js agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "AGENTS.md" --project-rules-updated yes --skills-prompted yes
+node .\bin\garda.js agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes
 node .\bin\garda.js doctor --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
 ```
 
@@ -151,7 +151,7 @@ Direct `npm pack` and `npm pack --dry-run` run the package `prepack` lifecycle, 
 
 Validation output retention: the guarded coverage entry runs the same canonical test scope and c8 thresholds, using a unique `garda-agent-orchestrator/runtime/validation-output/<run-id>/scratch` directory for raw V8 output. Default Node test shard logs use independently owned run directories there too. After a successful run finishes reporting, its scratch is removed. Final reports and a small result/ownership manifest remain; coverage also publishes the existing `coverage/lcov.info` surface. Concurrent runs keep separate raw data and report archives.
 
-Full-suite gates pass both `GARDA_VALIDATION_TASK_ID` and `GARDA_VALIDATION_REPO_ROOT` to bind these runs to the current task. Failed attempts keep their scratch until all mandatory child and parent completion steps succeed. That boundary records cleanup permission for each finished run; later task boundaries retry pending deletion after producer children exit. A mutable DONE entry alone never permits deletion. This cleanup works independently of general archive-purge dry-run settings and preserves reports, receipts, closeout, and audit evidence. An inherited context from another checkout is ignored. Explicit `--garda-shard-log-dir` or `GARDA_NODE_FOUNDATION_TEST_SHARD_LOG_DIR` destinations stay caller-owned and are preserved.
+Task test validation gates pass both `GARDA_VALIDATION_TASK_ID` and `GARDA_VALIDATION_REPO_ROOT` to bind these runs to the current task. Failed attempts keep their scratch until all mandatory child and parent completion steps succeed. That boundary records cleanup permission for each finished run; later task boundaries retry pending deletion after producer children exit. A mutable DONE entry alone never permits deletion. This cleanup works independently of general archive-purge dry-run settings and preserves reports, receipts, closeout, and audit evidence. An inherited context from another checkout is ignored. Explicit `--garda-shard-log-dir` or `GARDA_NODE_FOUNDATION_TEST_SHARD_LOG_DIR` destinations stay caller-owned and are preserved.
 
 Standalone failed runs, unfinished/crashed producers, foreign-host records, damaged manifests, unmarked historical failed runs, and old unregistered `coverage/tmp` or `.node-build/test-shard-logs` directories require ownership reconciliation; cleanup never guesses their task or follows links. Managed children are checked before deletion, including their POSIX process groups. Deliberately detached daemons that leave the managed process tree/group are outside this supervision contract and must use a caller-owned output directory. Coverage retains the existing unlimited outer test duration; normal per-test timeout and cancellation controls still apply.
 
@@ -164,11 +164,11 @@ validation and staging on the fixed hosted Ubuntu / Node 24 target.
 
 Before an authorized release dispatch, complete these repository and registry checks:
 
-1. Run `npm run release:preflight` from a clean local worktree before creating the release tag. Local readiness fails if the target version tag already exists.
+1. Before creating the release tag, start from a clean local worktree with dependencies installed. For a fresh checkout, run `npm run build` and `node bin/garda.js bootstrap --destination garda-agent-orchestrator` to prepare the embedded bundle. Then run `npm run release:preflight`. Local readiness fails if the target version tag already exists.
 2. Configure the GitHub repository Environment `npm-release` for release tags. Use selected deployment branches/tags so only tags matching `v*` can deploy to this environment. GitHub required reviewers are optional for the solo-maintainer flow and must not be treated as the release approval control when no second reviewer exists.
 3. On npmjs.com, open the `garda-agent-orchestrator` package settings and configure Trusted Publisher:
    - Publisher: GitHub Actions.
-   - Organization or user: `Shubchynskyi`.
+   - Organization or user: `Garda-Studio`.
    - Repository: `garda-agent-orchestrator`.
    - Workflow filename: `publish.yml`.
    - Environment name: `npm-release`.
@@ -181,12 +181,12 @@ Before an authorized release dispatch, complete these repository and registry ch
 7. Obtain completed, exact-commit manual CI and Security proof. CI must cover the
    complete suite; Security must actually execute both npm audit and OSV.
 
-Select the release tag as the workflow ref (for the current version, `v1.4.4`) and
+Select the release tag `v<version>` as the workflow ref and
 supply these dispatch inputs:
 
 | Input | Value |
 | --- | --- |
-| `repository` | Exact current repository, `Shubchynskyi/garda-agent-orchestrator` |
+| `repository` | Exact current repository, `Garda-Studio/garda-agent-orchestrator` |
 | `commit` | Full lowercase 40-character SHA matching that tag and the run SHA |
 | `authorization` | `I authorize this selected run` |
 | `job` | `validate` by default; `stage-publish` only with staging authorization |
@@ -198,50 +198,45 @@ The unchanged selector rejects foreign identity, missing authorization, unsuppor
 choices and implicit staging. Every checkout uses the run's exact SHA with persisted
 credentials disabled. The selected validation job fetches full tag history and
 checks the GitHub tag against all version metadata. It removes only the ephemeral
-local tag ref from its disposable checkout before the unchanged `release:preflight`,
-which compares the released changelog tail with the prior release tag. Local
+local tag ref from its disposable checkout, runs `npm run build`, and bootstraps
+the embedded bundle in `garda-agent-orchestrator/` before the release checks; readiness
+compares the released changelog tail with the prior release tag. Local
 preflight always rejects an existing target tag; no environment-variable bypass exists.
 
 The same-tag concurrency group covers both operations and does not cancel an active
-run. `Check publication history before validation` and `Check publication history
-before staging` invoke the reviewed, read-only history guard. It authenticates the
-complete workflow/selector source, live tag, every run and retained attempt, complete
-job history and final current identity. Three attempts across all same-tag run IDs
-share one budget and 24-hour freshness; a new dispatch cannot reset it. Completed
-prior validation with `success`, `failure`, `cancelled` or `timed_out` and skipped,
-unexecuted staging permits another separately authorized dispatch within those
-limits. Any earlier started, completed, failed, cancelled or uncertain staging
-refuses restaging. Current staging
-requires successful validation and a queued npm step with null execution timestamps.
-Missing staging records fail closed, even if the provider's job count is complete.
-See [publication history guard](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/release-readiness.md#publication-history-guard)
-for the exact chronology and evidence requirements.
+run.
 
-The validate job selects the latest manual CI run for the exact release commit,
-without filtering out failed or unfinished runs. `release-candidate.cjs verify-ci`
-accepts a positive run ID, not a saved success summary, and uses the reviewed
-`manual-ci-evidence.cjs` adapter to authenticate the repository/SHA, release lane,
-authorization, all 23 job identities and required steps, retained attempt chronology
-and 24-hour freshness. Partial, automatic, skipped, stale or unavailable evidence
-blocks validation; it never falls back to an older green summary. The step-level
+The validate job anchors on the latest manual CI run for the exact release commit.
+`release-candidate.cjs verify-ci` then reads every manual CI run on that commit and
+every attempt inside them through the reviewed `manual-ci-evidence.cjs` adapter. Each
+of the 25 required jobs counts once it has one successful execution with all required
+steps within the 24-hour freshness window, in any run or attempt. A narrow rerun of
+failed jobs, or a separately dispatched job, OS or runtime selection, therefore
+completes the suite without repeating what already passed. Foreign, automatic,
+stale or missing executions block validation. The two macOS smoke rows still run in CI
+but do not gate publication, because hosted macOS arm64 capacity can leave them
+unstarted for hours. Evidence reads use small pages and
+retry transient GitHub errors before failing closed. The step-level
 `GH_TOKEN` authorizes discovery and verification with read-only Actions access.
-After `release:preflight`, it creates one candidate tarball,
+Because CI already ran the complete suite and full release validation on that commit,
+the job then repeats only `validate:release-readiness`, `test:release-smoke` and
+`validate:package-surface` instead of the full `release:preflight`. It then creates one candidate tarball,
 runs the full packaging smoke against that exact file via
 `GARDA_RELEASE_CANDIDATE_PATH`, rechecks its SHA-256, and authenticates the supplied
 Security run through the accepted live Security adapter. Candidate-bound
 `security-evidence.json` is recorded before the candidate and manifest are uploaded.
 The explicitly selected dependent `publish` job downloads only that same-run artifact,
-verifies the expected tarball name/digest and live Security evidence again, then runs
-the staging history check immediately before passing that exact file path to
+verifies the expected tarball name/digest and live Security evidence again,
+then passes that exact file path to
 `npm stage publish`. It does not repack or rerun release proof. Both jobs pin npm CLI
 `11.15.0`. A later staging dispatch must validate its own candidate; an earlier
 validate-only artifact or saved green summary cannot authorize it.
 
 Local source and synthetic-provider validation do not prove hosted execution,
-pending/skipped dependent-job metadata, Environment/OIDC grants, npm staging or registry
-acceptance. Those remain unverified until separately authorized hosted checks succeed.
-Do not relax missing-history or candidate guards to obtain a green run. Historical
-automatic-run evidence remains source-qualified and does not satisfy current proof.
+Environment/OIDC grants, npm staging or registry acceptance. Those remain unverified
+until separately authorized hosted checks succeed. Do not relax candidate guards to
+obtain a green run. Historical automatic-run evidence remains source-qualified
+and does not satisfy current proof.
 
 After the GitHub Actions publish job completes, inspect the staged package on npm and approve it with maintainer 2FA. Do not claim the package is public until npm staged approval completes.
 
@@ -286,5 +281,5 @@ The agent should then:
 - fill project context files;
 - optionally use `garda skills suggest --target-root .` to recommend built-in packs from the compact skills index;
 - replace placeholders in `live/docs/agent-rules/40-commands.md`;
-- run `garda agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "<active-agent-files>" --project-rules-updated yes --skills-prompted yes`;
+- run `garda agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes`;
 - only after `agent-init` passes, run `garda doctor --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"`.

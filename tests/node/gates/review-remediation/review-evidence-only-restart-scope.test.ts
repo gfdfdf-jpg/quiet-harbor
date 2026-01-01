@@ -118,6 +118,73 @@ test('only the latest passed gate record can have lost review evidence', () => {
     });
 });
 
+// A later rejected recording rewrites the canonical validation; the kept PASS still has its bound snapshot.
+test('a kept pass bound to an intact validation snapshot is not lost when the canonical validation is rewritten', () => {
+    withTimeline(({ orchestratorRoot, reviewsRoot }) => {
+        const collectLost = () => collectLostRecordedReviewEvidenceTypes({ repoRoot: orchestratorRoot, reviewsRoot, taskId: TASK_ID });
+        const hash = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+        const receipt = path.join(reviewsRoot, 'code-receipt.json');
+        const report = path.join(reviewsRoot, 'code.md');
+        fs.writeFileSync(receipt, 'kept receipt');
+        fs.writeFileSync(report, 'kept report');
+        const validation = path.join(reviewsRoot, 'code-findings-validation.json');
+        fs.writeFileSync(validation, 'accepted validation');
+        const validationHash = hash(validation);
+        const snapshot = path.join(reviewsRoot, `code-findings-validation-${validationHash}.json`);
+        fs.copyFileSync(validation, snapshot);
+        const recordCorrection = (reviewType = 'code', full = false, file = validation) => appendTaskEvent(orchestratorRoot,
+            TASK_ID, full ? 'REVIEW_OUTPUT_CORRECTION_FULL_REVIEW_REQUIRED' : 'REVIEW_OUTPUT_CORRECTION_REQUIRED',
+            'FAIL', 'Correction required.', { task_id: TASK_ID, review_type: reviewType,
+                validation_artifact_path: file, validation_artifact_sha256: hash(validation) }, { actor: 'orchestrator' });
+        recordReview(orchestratorRoot, 'code', 'PASS', { receipt_path: receipt, receipt_sha256: hash(receipt),
+            review_artifact_path: report, review_artifact_sha256: hash(report),
+            review_findings_validation: { accepted: true, artifact_path: validation, artifact_sha256: validationHash,
+                snapshot_path: snapshot, snapshot_sha256: validationHash } });
+        fs.writeFileSync(validation, 'rejected validation of a later report');
+        assert.deepEqual(collectLost(), ['code'], 'a replacement without a correction is unexplained');
+        recordCorrection('test');
+        assert.deepEqual(collectLost(), ['code'], 'another lane cannot explain the replacement');
+        recordCorrection('code', false, snapshot);
+        assert.deepEqual(collectLost(), ['code'], 'the correction must bind the canonical path');
+        recordCorrection('code', true);
+        assert.deepEqual(collectLost(), [], 'a full relaunch still explains the rejected validation');
+        appendTaskEvent(orchestratorRoot, TASK_ID, 'REVIEW_OUTPUT_CORRECTION_FULL_REVIEW_REQUIRED', 'FAIL',
+            'Transport changed.', { task_id: TASK_ID, review_type: 'code' }, { actor: 'orchestrator' });
+        assert.deepEqual(collectLost(), [], 'a transport change does not replace the validation binding');
+        fs.unlinkSync(validation);
+        assert.deepEqual(collectLost(), ['code'], 'a correction cannot explain deletion');
+        fs.writeFileSync(validation, 'different replacement');
+        assert.deepEqual(collectLost(), ['code'], 'the replacement must match the correction digest');
+        recordCorrection();
+        assert.deepEqual(collectLost(), [], 'the bound snapshot still holds the validation the kept pass was recorded with');
+        const keptBinding = { receipt_path: receipt, receipt_sha256: hash(receipt), review_artifact_path: report, review_artifact_sha256: hash(report) };
+        const copy = path.join(reviewsRoot, 'code-findings-validation-copy.json');
+        fs.copyFileSync(snapshot, copy);
+        recordReview(orchestratorRoot, 'code', 'PASS', { ...keptBinding, review_findings_validation: { accepted: true,
+            artifact_path: validation, artifact_sha256: validationHash, snapshot_path: copy, snapshot_sha256: validationHash } });
+        recordCorrection();
+        assert.deepEqual(collectLost(), ['code'], 'only the hash-named snapshot of the canonical validation can supply the evidence');
+        recordReview(orchestratorRoot, 'code', 'PASS', { ...keptBinding, review_findings_validation: { accepted: true,
+            artifact_path: validation, artifact_sha256: validationHash, snapshot_path: snapshot, snapshot_sha256: 'f'.repeat(64) } });
+        recordCorrection();
+        assert.deepEqual(collectLost(), ['code'], 'a snapshot binding with another digest cannot supply the evidence');
+        recordReview(orchestratorRoot, 'code', 'PASS', { ...keptBinding, review_findings_validation: { accepted: true,
+            artifact_path: validation, artifact_sha256: validationHash, snapshot_path: snapshot, snapshot_sha256: validationHash } });
+        recordCorrection();
+        assert.deepEqual(collectLost(), []);
+        fs.writeFileSync(snapshot, 'damaged snapshot');
+        assert.deepEqual(collectLost(), ['code'], 'a damaged snapshot cannot supply the evidence');
+        const external = path.join(orchestratorRoot, 'external-validation.json');
+        fs.writeFileSync(external, 'accepted validation');
+        recordReview(orchestratorRoot, 'code', 'PASS', { receipt_path: receipt, receipt_sha256: hash(receipt),
+            review_artifact_path: report, review_artifact_sha256: hash(report),
+            review_findings_validation: { accepted: true, artifact_path: validation, artifact_sha256: validationHash,
+                snapshot_path: external, snapshot_sha256: validationHash } });
+        recordCorrection();
+        assert.deepEqual(collectLost(), ['code'], 'a snapshot outside the review directory cannot supply the evidence');
+    });
+});
+
 test('lost review evidence is not inferred from an unauthenticated timeline', () => {
     withTimeline(({ orchestratorRoot, reviewsRoot }) => {
         recordReview(orchestratorRoot, 'code', 'PASS', { receipt_path: 'missing.json', receipt_sha256: 'a'.repeat(64) });
@@ -136,6 +203,32 @@ test('a reopened review stays unpassed until a fresh PASS, across every later re
         recordReview(orchestratorRoot, 'security', 'PASS');
         recordReview(orchestratorRoot, 'refactor', 'PASS');
         assert.deepEqual(collect(reviewsRoot), ['test']);
+    });
+});
+
+test('two interrupted parallel reviews finish without reopening the four accepted lanes', () => {
+    withTimeline(({ orchestratorRoot, reviewsRoot }) => {
+        const accepted = ['code', 'test', 'refactor', 'performance'];
+        const pending = ['security', 'architecture'];
+        const required = [...accepted, ...pending];
+        const dependencyGraph = compileReviewDependencyGraph({
+            catalogLaneIds: required, activeLaneIds: required, requiredReviewIds: required, mode: 'parallel_all'
+        });
+        const outstanding = () => collectUnpassedRestartInvalidatedReviewTypes({
+            reviewsRoot, taskId: TASK_ID, requiredReviewTypes: required
+        });
+        recordRestart(orchestratorRoot, required);
+        for (const lane of accepted) recordReview(orchestratorRoot, lane, 'PASS');
+        const restart = resolveReviewEvidenceOnlyRestartScope({ reviewType: 'security',
+            requiredReviewTypes: required, carriedReviewTypes: outstanding(), dependencyGraph });
+        assert.deepEqual(restart.reviewTypes, pending);
+        recordRestart(orchestratorRoot, restart.reviewTypes);
+        recordReview(orchestratorRoot, 'architecture', 'PASS');
+        assert.deepEqual(outstanding(), ['security']);
+        recordReview(orchestratorRoot, 'security', 'PASS');
+        assert.deepEqual(outstanding(), []);
+        recordRestart(orchestratorRoot, ['code']);
+        assert.deepEqual(outstanding(), ['code']);
     });
 });
 

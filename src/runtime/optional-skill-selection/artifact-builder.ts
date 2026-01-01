@@ -10,6 +10,8 @@ import {
     containsAtWordBoundary,
     textMatchesFuzzyVariant,
     buildSuggestionContext,
+    isFrameworkAppSkill,
+    readFrameworkSkillEvidence,
     scoreSkillSuggestion,
     type SignalMatches,
     type SkillScoringEntry,
@@ -50,7 +52,7 @@ import {
 } from './types';
 import { loadSkillsHeadlines } from './headlines-cache';
 import { readOptionalSkillSelectionPolicyConfig } from './config';
-import { getOptionalSkillSelectionArtifactPath } from './artifact-store';
+import { getOptionalSkillSelectionArtifactPath } from './artifact-reader';
 
 export function buildEmptyMatches(): MatchGroups {
     return {
@@ -83,7 +85,9 @@ export function pathContainsSignal(paths: readonly string[], signal: string): bo
     if (!normalizedSignal) {
         return false;
     }
-    return paths.some((candidate) => textContainsSignal(candidate, normalizedSignal));
+    return paths.some((candidate) => textContainsSignal(candidate, normalizedSignal)
+        || (normalizedSignal.endsWith('/') && `/${candidate}`.includes(`/${normalizedSignal.replace(/^\//u, '')}`))
+        || (normalizedSignal.includes('*') && path.posix.matchesGlob(candidate, `**/${normalizedSignal}`)));
 }
 
 export function splitTextSignals(value: string): string[] {
@@ -484,6 +488,7 @@ export function selectInstalledSkills(
         allowReviewBoundSkills?: boolean;
         allowProjectDiscoverySelection?: boolean;
         suggestionContext?: SuggestionContext | null;
+        frameworkEvidence?: ReturnType<typeof readFrameworkSkillEvidence>;
         selectionPhase?: OptionalSkillSelectionPhase;
         pathEvidenceSource?: OptionalSkillPathEvidenceSource;
     } = {}
@@ -502,6 +507,8 @@ export function selectInstalledSkills(
         if (skill.implemented === false) {
             continue;
         }
+        const framework = options.frameworkEvidence?.get(skill.id);
+        if (isFrameworkAppSkill(skill.id) && !framework) continue;
 
         const primarySignals = collectPrimarySignals(skill);
         const secondarySignals = collectSecondarySignals(skill);
@@ -522,8 +529,11 @@ export function selectInstalledSkills(
                 score = Math.max(score, discoveryScore);
                 strongMatch = strongMatch
                     || hasDirectSuggestionEvidence(suggestion.matches)
-                    || (options.allowProjectDiscoverySelection === true && discoveryEvidence);
+                    || (!framework && options.allowProjectDiscoverySelection === true && discoveryEvidence);
             }
+        }
+        if (framework) {
+            matches.stack_signals = addMatches(matches.stack_signals, [framework.signal]);
         }
         if (score <= 0) {
             continue;
@@ -557,6 +567,9 @@ export function selectInstalledSkills(
     }
 
     return candidates.sort((left, right) => {
+        const dependencyRank = (id: string) => Number(options.frameworkEvidence?.get(id)?.dependency === true);
+        const byDependency = dependencyRank(right.entry.id) - dependencyRank(left.entry.id);
+        if (byDependency) return byDependency;
         if (right.score !== left.score) {
             return right.score - left.score;
         }
@@ -717,6 +730,8 @@ export function buildOptionalSkillSelectionArtifact(
             allowReviewBoundSkills: policyConfig.mode === 'mandatory',
             allowProjectDiscoverySelection: policyConfig.mode === 'mandatory',
             suggestionContext,
+            frameworkEvidence: suggestionContext && availableSkills.some(skill => isFrameworkAppSkill(skill.id))
+                ? readFrameworkSkillEvidence(targetRoot, suggestionContext) : undefined,
             selectionPhase,
             pathEvidenceSource
         });

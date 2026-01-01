@@ -6,14 +6,19 @@ import {
     taskCycleScopeBindingsMatch,
     type TaskCycleBindingSnapshot
 } from '../../../../gates/task-events-summary/task-events-summary';
+import { isPlainRecord } from '../../../../core/records';
+import type { TaskValidationPlan } from '../../../../core/task-validation-plan';
 import type {
     FullSuiteValidationPlacement
 } from '../../../../core/workflow-config';
 import type {
+    FullSuiteValidationConfig,
     FullSuiteValidationCycleBinding,
     FullSuiteValidationResult
 } from '../../../../gates/full-suite/full-suite-validation';
+import { taskTestProcessEvidenceViolations } from '../../../../gates/full-suite/task-test-execution-proof';
 import * as gateHelpers from '../../../../gates/shared/helpers';
+import type { TaskTestEvidenceTarget } from './full-suite-validation-flow-types';
 
 export function readLatestCompileGatePassedTimestamp(repoRoot: string, taskId: string): string | null {
     const timelinePath = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${taskId}.jsonl`));
@@ -149,4 +154,26 @@ export function tryReadRebindableFullSuiteValidationArtifact(options: {
     } catch {
         return null;
     }
+}
+
+/** A mutable old artifact cannot promote itself into new authenticated execution authority. */
+export function readAuthenticatedReboundResult(
+    { artifactPath, repoRoot, taskId, cycleBinding }: TaskTestEvidenceTarget,
+    config: FullSuiteValidationConfig,
+    plan: TaskValidationPlan,
+    latestTerminal: Record<string, unknown> | null | undefined
+): FullSuiteValidationResult | null {
+    const rebound = tryReadRebindableFullSuiteValidationArtifact({
+        artifactPath,
+        repoRoot,
+        taskId,
+        configCommand: config.command,
+        configPlacement: config.placement,
+        cycleBinding
+    });
+    const details = isPlainRecord(latestTerminal?.details) ? latestTerminal.details : null;
+    return rebound && latestTerminal?.actor === 'gate'
+        && details?.artifact_sha256 === gateHelpers.fileSha256(artifactPath)
+        && details?.command === config.command
+        && !taskTestProcessEvidenceViolations(plan, rebound).length ? rebound : null;
 }

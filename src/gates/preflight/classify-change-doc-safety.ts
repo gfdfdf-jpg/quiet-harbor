@@ -6,13 +6,18 @@ import {
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
 import { normalizePath, testPathPrefix } from '../shared/helpers';
 import { declaredFileRole, type FileRoleBindings } from '../../core/file-role-bindings';
+import { TXT_DOCUMENT_PATH_REGEX } from '../../policy/default-path-regexes';
 import {
     matchesConfiguredRoot,
     type ResolvedClassificationConfig
 } from './classify-change-config';
 
+/** Dependency lists that are never ordinary documents, also where no dependency pattern names them. */
+export const REQUIREMENTS_FILE_PATTERN = /(?:^|\/)requirements[^/]*\.txt$|(?:^|\/)requirements\/.*\.txt$/iu;
+
 const DOC_LIKE_REGEXES = [
-    '\\.(md|mdx|txt|rst|adoc|asciidoc|textile)$',
+    '\\.(md|mdx|rst|adoc|asciidoc|textile)$',
+    TXT_DOCUMENT_PATH_REGEX,
     '(^|/)(README|CHANGELOG|LICENSE|CONTRIBUTING|SECURITY|NOTICE|TRADEMARKS|CODEOWNERS)$'
 ];
 
@@ -43,7 +48,7 @@ const DOC_LIKE_COMPILED = DOC_LIKE_REGEXES.map((p) => new RegExp(p, 'i'));
 const CONFIG_LIKE_COMPILED = CONFIG_LIKE_REGEXES.map((p) => new RegExp(p, 'i'));
 const AUDIT_ONLY_COMPILED = AUDIT_ONLY_REGEXES.map((p) => new RegExp(p, 'i'));
 
-function isExecutableMdxPath(filePath: string, config: SafeOrdinaryDocumentationPathConfig): boolean {
+export function isExecutableMdxPath(filePath: string, config: Pick<SafeOrdinaryDocumentationPathConfig, 'runtime_roots'>): boolean {
     return /\.mdx$/iu.test(filePath)
         && (!/(?:^|\/)(?:docs?|documentation)\//iu.test(filePath)
             || matchesConfiguredRoot(filePath, config.runtime_roots, { allowNestedRoot: true }));
@@ -78,10 +83,10 @@ export function isDocumentationLikePath(pathValue: string, ordinaryDocPaths: str
         return true;
     }
     const filename = normalizedPath.split('/').pop() || '';
-    if (!filename || filename.includes('.')) {
+    if (!filename || (filename.includes('.') && !/\.txt$/iu.test(filename))) {
         return false;
     }
-    // Unfamiliar extensionless documents require an exact opt-in, never a directory glob.
+    // Unfamiliar extensionless and txt documents require an exact opt-in, never a directory glob.
     const exactPattern = matchOrdinaryDocPathPattern(
         normalizedPath,
         ordinaryDocPaths.filter((pattern) => !/[*?]/u.test(pattern))
@@ -165,7 +170,7 @@ export function isSafeOrdinaryDocumentationPath(
 ): boolean {
     const normalizedPath = normalizePath(filePath);
     if (isProjectInstructionPath(normalizedPath)
-        || /(?:^|\/)requirements[^/]*\.txt$|(?:^|\/)requirements\/.*\.txt$/iu.test(normalizedPath)
+        || REQUIREMENTS_FILE_PATTERN.test(normalizedPath)
         || isExecutableMdxPath(normalizedPath, config)
         || declaredFileRole(normalizedPath, config.file_roles)
         || isRuntimeCodeLikePath(normalizedPath, config.code_like_regexes, config.runtime_roots)

@@ -8,9 +8,7 @@ import {
     installSignalHandlers,
     uninstallSignalHandlers,
     registerCleanup,
-    unregisterCleanup,
     registerTempRoot,
-    getShutdownSignal,
     computeSignalExitCode
 } from '../../../src/cli/signal-handler';
 import {
@@ -41,19 +39,12 @@ afterEach(() => {
     uninstallSignalHandlers();
 });
 
-describe('registerCleanup / unregisterCleanup', () => {
+describe('registerCleanup', () => {
     it('registerCleanup returns a dispose function', () => {
         installSignalHandlers();
         const dispose = registerCleanup(() => {});
         assert.equal(typeof dispose, 'function');
         dispose();
-    });
-
-    it('unregisterCleanup removes a previously registered callback', () => {
-        installSignalHandlers();
-        const fn = () => {};
-        registerCleanup(fn);
-        unregisterCleanup(fn);
     });
 
     it('dispose function returned by registerCleanup unregisters the callback', () => {
@@ -65,31 +56,10 @@ describe('registerCleanup / unregisterCleanup', () => {
     });
 });
 
-describe('getShutdownSignal', () => {
-    it('returns null before installSignalHandlers is called', () => {
-        assert.equal(getShutdownSignal(), null);
-    });
-
-    it('returns an AbortSignal after installSignalHandlers', () => {
-        installSignalHandlers();
-        const signal = getShutdownSignal();
-        assert.ok(signal, 'signal should not be null');
-        assert.equal(signal.aborted, false);
-    });
-
-    it('returns null after uninstallSignalHandlers', () => {
-        installSignalHandlers();
-        uninstallSignalHandlers();
-        assert.equal(getShutdownSignal(), null);
-    });
-});
-
 describe('installSignalHandlers', () => {
     it('is idempotent – calling twice does not throw', () => {
         installSignalHandlers();
-        installSignalHandlers(); // second call is a no-op
-        const signal = getShutdownSignal();
-        assert.ok(signal);
+        installSignalHandlers();
     });
 
     it('installs one coordinator listener per supported termination signal', () => {
@@ -145,14 +115,6 @@ describe('registerTempRoot', () => {
 });
 
 describe('uninstallSignalHandlers', () => {
-    it('clears all registered cleanup callbacks', () => {
-        installSignalHandlers();
-        registerCleanup(() => {});
-        registerCleanup(() => {});
-        uninstallSignalHandlers();
-        assert.equal(getShutdownSignal(), null);
-    });
-
     it('is safe to call when handlers are not installed', () => {
         assert.doesNotThrow(() => uninstallSignalHandlers());
     });
@@ -262,6 +224,22 @@ describe('onSignal integration — exit code propagation', () => {
         handler('SIGTERM');
         await new Promise((resolve) => setImmediate(resolve));
         assert.equal(exitCode, null, 'second call should not exit');
+    });
+
+    it('uninstallSignalHandlers drops all callbacks registered before reinstall', async () => {
+        const calls: string[] = [];
+        installSignalHandlers();
+        registerCleanup(() => { calls.push('first'); });
+        registerCleanup(() => { calls.push('second'); });
+        uninstallSignalHandlers();
+        installSignalHandlers();
+        registerCleanup(() => { calls.push('current'); });
+        const handler = process.listeners('SIGTERM').at(-1);
+        assert.ok(handler);
+
+        handler('SIGTERM');
+        assert.equal(await waitForCondition(() => exitCode === 143), true);
+        assert.deepEqual(calls, ['current']);
     });
 
     it('awaits asynchronous cleanup callbacks before exiting', async () => {

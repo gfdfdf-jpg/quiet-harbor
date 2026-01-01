@@ -92,7 +92,7 @@ export interface NextStepReviewCycleAutoSplitPrompt {
     wip_manifest_path: string | null;
     work_package_contract_path: string;
     next_action: string;
-    state_next_action: 'run_validation_lane' | 'preview_restore' | 'inspect_checkpoint_scope';
+    state_next_action: 'run_validation_lane' | 'preview_restore' | 'inspect_checkpoint_scope' | 'inspect_split_scope';
     next_action_command: string;
     instructions: string[];
     constraints: string[];

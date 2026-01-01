@@ -23,7 +23,9 @@ function findRepoRoot() {
 
 test('generated entrypoints, bridges and start-task tell agents that not every request is a task', () => {
     assert.match(NOT_EVERY_REQUEST_IS_A_TASK_RULE, /wait for the user's decision; never add a row and enter it without that decision/);
-    assert.ok(buildRedirectManagedBlock('CLAUDE.md', 'AGENTS.md', null).includes(NOT_EVERY_REQUEST_IS_A_TASK_RULE));
+    assert.ok(buildRedirectManagedBlock('GEMINI.md', 'AGENTS.md', null).includes(NOT_EVERY_REQUEST_IS_A_TASK_RULE));
+    // CLAUDE.md only imports the canonical AGENTS.md, whose template carries the rule (checked below).
+    assert.equal(buildRedirectManagedBlock('CLAUDE.md', 'AGENTS.md', null), '@AGENTS.md');
     assert.ok(buildSharedStartTaskWorkflowContent('AGENTS.md').includes(NOT_EVERY_REQUEST_IS_A_TASK_RULE));
     for (const entry of getProviderBridgeEntries()) {
         const bridgePath = entry.bridge!.orchestratorRelativePath;

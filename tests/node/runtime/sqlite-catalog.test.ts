@@ -446,6 +446,19 @@ test('Windows drive locality probe falls back to numeric drive type after an amb
     );
 });
 
+test('Windows probe failures explain why the local drive cannot be verified', () => {
+    for (const [code, reason] of [['ETIMEDOUT', /timed out/u], ['ENOENT', /could not start/u]] as const) {
+        const assess = createSqliteWalFilesystemAssessmentSession({
+            platform: 'win32', pathExists: () => true, realpath: file => file, statfsType: () => 0,
+            windowsDriveMapping: drive => probeWindowsDriveMapping(drive, () => ({ status: 1 }),
+                () => ({ status: null, error: { code } }))
+        });
+        const result = assess('C:/fixture/catalog.db');
+        assert.equal(result.status, 'unavailable');
+        assert.match(result.diagnostic, reason);
+    }
+});
+
 test('Windows drive mapping reuse is confined to one filesystem assessment session', () => {
     let probeCount = 0;
     const dependencies = {

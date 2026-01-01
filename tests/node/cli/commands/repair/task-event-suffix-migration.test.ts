@@ -91,6 +91,46 @@ function withoutIntegrity(event: Record<string, unknown>): Record<string, unknow
     return rest;
 }
 
+test('preview and confirmed apply trim only a zero-filled or incomplete record tail', () => {
+    for (const tail of [Buffer.alloc(64), Buffer.from('{"schema_version":2,"message":"cut')]) {
+        const fixture = makeFixture();
+        try {
+            const prefix = writeTimeline(fixture, buildTimelineEvents('T-MIGRATE', [2, 2]));
+            const original = Buffer.concat([prefix, tail]);
+            fs.writeFileSync(fixture.timelinePath, original);
+            const preview = previewTaskEventSuffixMigration(fixture.root, fixture.bundleRoot, 'T-MIGRATE');
+            assert.equal(preview.status, 'READY');
+            assert.deepEqual(fs.readFileSync(fixture.timelinePath), original);
+            const applied = applyTaskEventSuffixMigration(fixture.root, fixture.bundleRoot, 'T-MIGRATE', {
+                expectedPlanSha256: preview.plan_sha256!
+            });
+            assert.equal(applied.integrity_status, 'PASS');
+            assert.deepEqual(fs.readFileSync(fixture.timelinePath), prefix);
+            assert.deepEqual(fs.readFileSync(applied.backup_path!), original);
+        } finally {
+            fixture.cleanup();
+        }
+    }
+});
+
+test('repair preserves an intact last record and refuses garbage and completed corrupt lines', () => {
+    const fixture = makeFixture();
+    try {
+        const prefix = writeTimeline(fixture, buildTimelineEvents('T-MIGRATE', [2, 2]));
+        for (const [original, expected] of [
+            [prefix.subarray(0, -1), 'ALREADY_CURRENT'],
+            [Buffer.concat([prefix, Buffer.from('{"schema_version":garbage')]), 'REJECTED'],
+            [Buffer.concat([prefix, Buffer.from('{"schema_version":\n')]), 'REJECTED']
+        ] as const) {
+            fs.writeFileSync(fixture.timelinePath, original);
+            assert.equal(previewTaskEventSuffixMigration(fixture.root, fixture.bundleRoot, 'T-MIGRATE').status, expected);
+            assert.deepEqual(fs.readFileSync(fixture.timelinePath), original);
+        }
+    } finally {
+        fixture.cleanup();
+    }
+});
+
 test('preview is read-only, apply migrates the authenticated terminal legacy suffix, and rejects stale replay', () => {
     const fixture = makeFixture();
     try {

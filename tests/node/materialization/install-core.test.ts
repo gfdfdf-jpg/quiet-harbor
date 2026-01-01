@@ -41,7 +41,7 @@ describe('runInstall — core deploy and invariants', () => {
         ].join('\n');
     }
 
-    it('G1 installs bundle ownership rules without an operator-approval staging exception', () => {
+    it('installs bundle ownership rules without an exception for operator-approved staging', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
             const answersPath = writeInitAnswers(bundleRoot, { AssistantLanguage: 'English', AssistantBrevity: 'concise',
@@ -50,16 +50,16 @@ describe('runInstall — core deploy and invariants', () => {
             runInstall({ targetRoot: projectRoot, bundleRoot, runInit: true, sourceOfTruth: 'Claude',
                 assistantLanguage: 'English', assistantBrevity: 'concise', initAnswersPath: answersPath,
                 initRunner(options) {
-                    assert.match(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'), /even with operator approval/);
+                    assert.match(fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8'), /even with operator approval/);
                     runInit({ ...options, bundleRoot, lifecycleLockAlreadyHeld: true });
                 } });
-            for (const relative of ['CLAUDE.md', ...['00-core.md', '35-strict-coding-rules.md', '40-commands.md', '80-task-workflow.md']
+            for (const relative of ['AGENTS.md', ...['00-core.md', '35-strict-coding-rules.md', '40-commands.md', '80-task-workflow.md']
                 .map(name => 'garda-agent-orchestrator/live/docs/agent-rules/' + name)]) {
                 const rules = fs.readFileSync(path.join(projectRoot, relative), 'utf8');
                 assert.match(rules, /even with operator approval/);
                 assert.doesNotMatch(rules, /unless the user explicitly (?:asks to version|requests versioning) orchestrator internals/);
             }
-            for (const relative of ['CLAUDE.md', ...['00-core.md', '40-commands.md', '80-task-workflow.md']
+            for (const relative of ['AGENTS.md', ...['00-core.md', '40-commands.md', '80-task-workflow.md']
                 .map(name => 'garda-agent-orchestrator/live/docs/agent-rules/' + name)]) {
                 assert.match(fs.readFileSync(path.join(projectRoot, relative), 'utf8'),
                     /Write files under `garda-agent-orchestrator\/runtime\/` only where a gate or next-step instructs.*never stage or commit them/);
@@ -79,7 +79,7 @@ describe('runInstall — core deploy and invariants', () => {
                 }
             };
             walk(projectRoot);
-            for (const expected of ['garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
+            for (const expected of ['garda-agent-orchestrator/live/skills/code-review/SKILL.md',
                 'garda-agent-orchestrator/live/docs/agent-rules/50-structure-and-docs.md']) {
                 assert.ok(installedGuidance.includes(expected), installedGuidance.join(', '));
             }
@@ -94,9 +94,9 @@ describe('runInstall — core deploy and invariants', () => {
     // Every provider bridge variant and redirect entrypoint is installed guidance and must stay project-neutral.
     for (const [sourceOfTruth, expectedSurface] of [
         ['Claude', 'AGENTS.md'],
-        ['GitHubCopilot', '.github/agents/orchestrator.md'],
+        ['GitHubCopilot', '.github/copilot-instructions.md'],
         ['Windsurf', '.windsurf/agents/orchestrator.md'],
-        ['Junie', '.junie/agents/orchestrator.md'],
+        ['Junie', '.junie/guidelines.md'],
         ['Antigravity', '.antigravity/agents/orchestrator.md']
     ] as const) it(`installs guidance without Garda-internal content (${sourceOfTruth})`, () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
@@ -125,7 +125,7 @@ describe('runInstall — core deploy and invariants', () => {
                 assert.ok(installedGuidance.includes(surface), `${surface} missing: ${installedGuidance.join(', ')}`);
             }
             // Placeholder IDs used by shipped examples; any other task ID is Garda's own history.
-            const illustrativeTaskIds = new Set(['T-001', 'T-003', 'T-022', 'T-042', 'T-100', 'T-105', 'T-200']);
+            const illustrativeTaskIds = new Set(['T-001', 'T-003', 'T-006', 'T-022', 'T-042', 'T-100', 'T-105', 'T-200']);
             const leaks: string[] = [];
             for (const relative of installedGuidance) {
                 const guidance = fs.readFileSync(path.join(projectRoot, relative), 'utf8');
@@ -187,7 +187,7 @@ describe('runInstall — core deploy and invariants', () => {
             assert.ok(result.protectedControlPlaneManifestWritten);
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live', 'version.json')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'runtime', 'protected-control-plane-manifest.json')));
-            assert.equal(result.canonicalEntrypoint, 'CLAUDE.md');
+            assert.equal(result.canonicalEntrypoint, 'AGENTS.md');
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -219,8 +219,8 @@ describe('runInstall — core deploy and invariants', () => {
 
             assert.ok(fs.existsSync(path.join(projectRoot, 'AGENTS.md')));
             const agentsContent = fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8');
-            assert.ok(agentsContent.includes('redirect'));
-            assert.ok(agentsContent.includes('CLAUDE.md'));
+            assert.ok(agentsContent.includes('## Rule Routing'));
+            assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8').trimEnd(), '@AGENTS.md');
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -331,7 +331,7 @@ describe('runInstall — core deploy and invariants', () => {
             fs.mkdirSync(path.join(projectRoot, '.qwen'), { recursive: true });
             fs.writeFileSync(
                 path.join(projectRoot, '.qwen', 'settings.json'),
-                JSON.stringify({ context: { fileName: ['README.md'] } }, null, 2)
+                JSON.stringify({ context: { fileName: ['README.md', 'TASK.md'] } }, null, 2)
             );
 
             runInstall({
@@ -346,8 +346,8 @@ describe('runInstall — core deploy and invariants', () => {
 
             const settings = JSON.parse(fs.readFileSync(path.join(projectRoot, '.qwen', 'settings.json'), 'utf8'));
             assert.ok(settings.context.fileName.includes('README.md'));
-            assert.ok(settings.context.fileName.includes('TASK.md'));
-            assert.ok(settings.context.fileName.includes('CLAUDE.md'));
+            assert.ok(!settings.context.fileName.includes('TASK.md'));
+            assert.ok(settings.context.fileName.includes('AGENTS.md'));
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -390,7 +390,7 @@ describe('runInstall — core deploy and invariants', () => {
             assert.ok(qwenEntrypoint.includes('# QWEN.md'));
             assert.ok(qwenEntrypoint.includes('Rule Index'));
             const settings = JSON.parse(fs.readFileSync(path.join(projectRoot, '.qwen', 'settings.json'), 'utf8'));
-            assert.ok(settings.context.fileName.includes('TASK.md'));
+            assert.ok(!settings.context.fileName.includes('TASK.md'));
             assert.ok(settings.context.fileName.includes('QWEN.md'));
             const gitignore = fs.readFileSync(path.join(projectRoot, '.gitignore'), 'utf8');
             assert.ok(gitignore.includes('QWEN.md'));
@@ -518,7 +518,7 @@ describe('runInstall — core deploy and invariants', () => {
             const taskContent = fs.readFileSync(path.join(projectRoot, 'TASK.md'), 'utf8');
             assert.ok(result.answerDependentOnly);
             assert.ok(result.filesAligned > 0, 'answer-dependent TASK.md sync should merge in place');
-            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `CLAUDE.md`.'));
+            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `AGENTS.md`.'));
             assert.match(taskContent, /\| T-839 \| 🟦 TODO \| P1\s+\| answer-dependent \| Keep answer-dependent row \| gpt-5\.4 \| 2026-06-24 \| strict\s+\| keep row \|/);
             assert.ok(taskContent.includes('## Operator Notes'));
             assert.ok(taskContent.includes('keep answer-dependent notes'));
@@ -631,7 +631,7 @@ describe('runInstall — core deploy and invariants', () => {
 
             const taskContent = fs.readFileSync(path.join(projectRoot, 'TASK.md'), 'utf8');
             assert.ok(result.filesAligned > 0, 'TASK.md should be synced in place');
-            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `CLAUDE.md`.'));
+            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `AGENTS.md`.'));
             assert.match(taskContent, /\| T-237 \| 🟦 TODO \| P0\s+\| reliability \| Keep live queue \| gpt-5\.4 \| 2026-04-24 \| balanced \| preserve me \|/);
             assert.ok(taskContent.includes('## Блок очереди'));
             assert.ok(taskContent.includes('- `T-237` — нижний блок должен сохраниться.'));
@@ -690,7 +690,7 @@ describe('runInstall — core deploy and invariants', () => {
             const taskContent = fs.readFileSync(path.join(projectRoot, 'TASK.md'), 'utf8');
             assert.ok(result.filesAligned > 0, 'TASK.md should be merged in place');
             assert.ok(result.filesDeployed > 0, 'overwrite install should still report deployment');
-            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `CLAUDE.md`.'));
+            assert.ok(taskContent.includes('Canonical instructions entrypoint for orchestration: `AGENTS.md`.'));
             assert.match(taskContent, /\| T-838 \| 🟦 TODO \| P1\s+\| install\/task-md-queue-merge \| Preserve operator queue \| gpt-5\.4 \| 2026-06-24 \| strict\s+\| keep row \|/);
             assert.ok(taskContent.includes('## Operator Notes'));
             assert.ok(taskContent.includes('keep this local planning section'));
@@ -1055,6 +1055,74 @@ describe('runInstall — core deploy and invariants', () => {
         }
     });
 
+    it('keeps a user Claude ignore appended after the managed block across repeated updates', () => {
+        for (const access of ['true', 'false']) {
+            for (const userLine of ['.claude/settings.local.json', '.claude/']) {
+                const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+                try {
+                    const answersPath = writeInitAnswers(bundleRoot, {
+                        AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                        EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: access,
+                        TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE'
+                    });
+                    const install = () => runInstall({ targetRoot: projectRoot, bundleRoot, runInit: false,
+                        assistantLanguage: 'English', assistantBrevity: 'concise', sourceOfTruth: 'Claude',
+                        initAnswersPath: answersPath });
+                    const gitignorePath = path.join(projectRoot, '.gitignore');
+                    const settingsPath = path.join(projectRoot, '.claude', 'settings.local.json');
+                    const label = `${access} ${userLine}`;
+
+                    install();
+                    fs.appendFileSync(gitignorePath, userLine + '\n', 'utf8');
+                    install();
+                    const updated = fs.readFileSync(gitignorePath, 'utf8');
+                    const lines = updated.split(/\r?\n/);
+                    assert.equal(lines.filter(line => line === userLine).length, 1, label);
+                    assert.equal(lines[lines.length - 2], userLine, label);
+                    const settingsIgnored = access === 'true' || userLine === '.claude/settings.local.json';
+                    assert.equal(lines.filter(line => line === '.claude/settings.local.json').length,
+                        settingsIgnored ? 1 : 0, label);
+                    assert.equal(fs.existsSync(settingsPath), access === 'true', label);
+
+                    install();
+                    assert.equal(fs.readFileSync(gitignorePath, 'utf8'), updated, label);
+                    assert.equal(fs.existsSync(settingsPath), access === 'true', label);
+                } finally {
+                    fs.rmSync(projectRoot, { recursive: true, force: true });
+                }
+            }
+        }
+    });
+
+    it('removes the managed Claude settings ignore when access is turned off without creating settings', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const answers = {
+                AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE'
+            };
+            const answersPath = writeInitAnswers(bundleRoot, answers);
+            const gitignorePath = path.join(projectRoot, '.gitignore');
+            fs.writeFileSync(gitignorePath, [
+                '# garda-agent-orchestrator managed ignores',
+                '.claude/settings.local.json',
+                'TASK.md',
+                ''
+            ].join('\n'), 'utf8');
+
+            runInstall({ targetRoot: projectRoot, bundleRoot, runInit: false, assistantLanguage: 'English',
+                assistantBrevity: 'concise', sourceOfTruth: 'Claude', initAnswersPath: answersPath });
+
+            const lines = fs.readFileSync(gitignorePath, 'utf8').split(/\r?\n/);
+            assert.equal(lines.includes('.claude/settings.local.json'), false);
+            assert.ok(lines.includes('TASK.md'));
+            assert.equal(fs.existsSync(path.join(projectRoot, '.claude', 'settings.local.json')), false);
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
     it('dry-run does not write any files to disk', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
@@ -1200,6 +1268,75 @@ describe('runInstall — core deploy and invariants', () => {
             const backupPath = path.join(result.backupRoot!, 'AGENTS.md');
             assert.ok(fs.existsSync(backupPath));
             assert.ok(fs.readFileSync(backupPath, 'utf8').includes('Legacy agent instructions'));
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps a user-owned AGENTS.md for a Claude install and leaves it out of the managed .gitignore', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const agentsPath = path.join(projectRoot, 'AGENTS.md');
+            const teamText = '# Team instructions for Codex\n\nKeep this file as it is.\n';
+            fs.writeFileSync(agentsPath, teamText, 'utf8');
+            const answersPath = writeInitAnswers(bundleRoot, {
+                AssistantLanguage: 'English',
+                AssistantBrevity: 'concise',
+                SourceOfTruth: 'Claude',
+                EnforceNoAutoCommit: 'false',
+                ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true',
+                CollectedVia: 'CLI_NONINTERACTIVE'
+            });
+            const install = () => runInstall({
+                targetRoot: projectRoot,
+                bundleRoot,
+                runInit: false,
+                assistantLanguage: 'English',
+                assistantBrevity: 'concise',
+                sourceOfTruth: 'Claude',
+                initAnswersPath: answersPath
+            });
+            install();
+            const firstContent = fs.readFileSync(agentsPath, 'utf8');
+            assert.ok(firstContent.includes('garda-agent-orchestrator:managed-start'));
+            assert.ok(firstContent.includes('## Rule Routing'));
+            assert.ok(firstContent.endsWith(teamText));
+            install();
+            assert.equal(fs.readFileSync(agentsPath, 'utf8'), firstContent);
+            const ignored = fs.readFileSync(path.join(projectRoot, '.gitignore'), 'utf8').split(/\r?\n/u);
+            assert.ok(!ignored.includes('AGENTS.md'));
+            assert.ok(ignored.includes('CLAUDE.md'));
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('drops only the Garda import line from a user CLAUDE.md that is no longer an active entrypoint', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const claudePath = path.join(projectRoot, 'CLAUDE.md');
+            fs.writeFileSync(claudePath, '# My Claude notes\n@AGENTS.md\n', 'utf8');
+            const answersPath = writeInitAnswers(bundleRoot, {
+                AssistantLanguage: 'English',
+                AssistantBrevity: 'concise',
+                SourceOfTruth: 'Codex',
+                EnforceNoAutoCommit: 'false',
+                ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true',
+                ProviderMinimalism: 'true',
+                CollectedVia: 'CLI_NONINTERACTIVE'
+            });
+            runInstall({
+                targetRoot: projectRoot,
+                bundleRoot,
+                runInit: false,
+                assistantLanguage: 'English',
+                assistantBrevity: 'concise',
+                sourceOfTruth: 'Codex',
+                initAnswersPath: answersPath
+            });
+            assert.equal(fs.readFileSync(claudePath, 'utf8'), '# My Claude notes\n');
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

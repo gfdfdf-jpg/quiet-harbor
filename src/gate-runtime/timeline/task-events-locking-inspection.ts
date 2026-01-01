@@ -116,7 +116,27 @@ export function reclaimStaleFilesystemLock(lockPath: string, options: LockOption
     return tryRemoveStaleLock(lockPath, staleMs, options);
 }
 
-export function formatLockDiagnostic(lockPath: string, inspection: LockInspectionResult, timeoutMs: number, waitedMs: number): string {
+/**
+ * Separates a lock that could not be created (for example a denied write) from genuine contention:
+ * contention means another holder's lock was observed, a creation error means the last attempt failed
+ * with a non-EEXIST code while no lock was present.
+ */
+function formatLockAcquireErrorContext(lastErrorCode: string | undefined, inspection: LockInspectionResult): string {
+    if (lastErrorCode === undefined) {
+        return '';
+    }
+    const code = lastErrorCode || 'unknown';
+    const failureKind = !inspection.exists && code !== 'EEXIST' ? 'lock_creation_error' : 'contention';
+    return `last_fs_code=${code}; lock_present=${inspection.exists ? 'yes' : 'no'}; failure_kind=${failureKind}`;
+}
+
+export function formatLockDiagnostic(
+    lockPath: string,
+    inspection: LockInspectionResult,
+    timeoutMs: number,
+    waitedMs: number,
+    lastErrorCode?: string
+): string {
     const ageText = typeof inspection.ageMs === 'number' ? `${inspection.ageMs}ms` : 'unknown';
     const heartbeatAgeText = typeof inspection.freshness.heartbeatAgeMs === 'number' ? `${inspection.freshness.heartbeatAgeMs}ms` : 'unknown';
     const ownerFileAgeText = typeof inspection.freshness.ownerFileAgeMs === 'number' ? `${inspection.freshness.ownerFileAgeMs}ms` : 'unknown';
@@ -142,6 +162,7 @@ export function formatLockDiagnostic(lockPath: string, inspection: LockInspectio
         `owner_created_at_utc=${createdAtText}`,
         `owner_metadata_status=${inspection.metadata.metadata_status}`,
         `stale_reason=${staleReasonText}`,
+        formatLockAcquireErrorContext(lastErrorCode, inspection),
         requiresExplicitAgeRecovery(inspection)
             ? `foreign_host_recovery_hint=verify remote owner is gone, then rerun with ${FOREIGN_HOST_FILE_LOCK_STALE_RECOVERY_ENV}=1`
             : ''

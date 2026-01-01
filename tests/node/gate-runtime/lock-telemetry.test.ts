@@ -6,7 +6,6 @@ import * as path from 'node:path';
 
 import {
     classifyLockContention,
-    buildLockWaitDiagnostics,
     acquireFilesystemLock,
     acquireFilesystemLockAsync,
     releaseFilesystemLock
@@ -142,93 +141,4 @@ test('acquireFilesystemLockAsync reports stale recovery for dead process lock', 
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
-});
-
-
-test('buildLockWaitDiagnostics returns no contention for clean telemetry', () => {
-    const diagnostics = buildLockWaitDiagnostics({
-        task_lock_retries: 0,
-        task_lock_elapsed_ms: 2,
-        task_lock_contention_level: 'none',
-        task_lock_stale_recovered: false,
-        task_lock_stale_reason: null,
-        aggregate_lock_retries: 0,
-        aggregate_lock_elapsed_ms: 1,
-        aggregate_lock_contention_level: 'none',
-        aggregate_lock_stale_recovered: false,
-        aggregate_lock_stale_reason: null,
-        aggregate_append_mode: 'locked'
-    });
-    assert.equal(diagnostics.overall_contention_level, 'none');
-    assert.equal(diagnostics.summary, 'No lock contention detected.');
-    assert.equal(diagnostics.task_lock.contention_level, 'none');
-    assert.equal(diagnostics.aggregate_lock.contention_level, 'none');
-});
-
-test('buildLockWaitDiagnostics picks higher contention level across both locks', () => {
-    const diagnostics = buildLockWaitDiagnostics({
-        task_lock_retries: 5,
-        task_lock_elapsed_ms: 200,
-        task_lock_contention_level: 'low',
-        task_lock_stale_recovered: false,
-        task_lock_stale_reason: null,
-        aggregate_lock_retries: 50,
-        aggregate_lock_elapsed_ms: 1000,
-        aggregate_lock_contention_level: 'moderate',
-        aggregate_lock_stale_recovered: false,
-        aggregate_lock_stale_reason: null,
-        aggregate_append_mode: 'locked_prune'
-    });
-    assert.equal(diagnostics.overall_contention_level, 'moderate');
-    assert.ok(diagnostics.summary.includes('moderate'));
-    assert.ok(diagnostics.summary.includes('aggregate_lock'));
-});
-
-test('buildLockWaitDiagnostics includes stale recovery in summary', () => {
-    const diagnostics = buildLockWaitDiagnostics({
-        task_lock_retries: 15,
-        task_lock_elapsed_ms: 800,
-        task_lock_contention_level: 'moderate',
-        task_lock_stale_recovered: true,
-        task_lock_stale_reason: 'owner_dead',
-        aggregate_lock_retries: 0,
-        aggregate_lock_elapsed_ms: 1,
-        aggregate_lock_contention_level: 'none',
-        aggregate_lock_stale_recovered: false,
-        aggregate_lock_stale_reason: null,
-        aggregate_append_mode: 'locked'
-    });
-    assert.equal(diagnostics.overall_contention_level, 'moderate');
-    assert.ok(diagnostics.summary.includes('stale_recovered=true'));
-    assert.ok(diagnostics.summary.includes('owner_dead'));
-    assert.equal(diagnostics.task_lock.stale_recovered, true);
-    assert.equal(diagnostics.task_lock.stale_reason, 'owner_dead');
-});
-
-test('buildLockWaitDiagnostics handles undefined lock_telemetry gracefully', () => {
-    const diagnostics = buildLockWaitDiagnostics(undefined);
-    assert.equal(diagnostics.overall_contention_level, 'none');
-    assert.equal(diagnostics.summary, 'No lock contention detected.');
-    assert.equal(diagnostics.task_lock.retries, 0);
-    assert.equal(diagnostics.aggregate_lock.retries, 0);
-});
-
-test('buildLockWaitDiagnostics reports high contention correctly', () => {
-    const diagnostics = buildLockWaitDiagnostics({
-        task_lock_retries: 200,
-        task_lock_elapsed_ms: 4000,
-        task_lock_contention_level: 'high',
-        task_lock_stale_recovered: false,
-        task_lock_stale_reason: null,
-        aggregate_lock_retries: 150,
-        aggregate_lock_elapsed_ms: 3500,
-        aggregate_lock_contention_level: 'high',
-        aggregate_lock_stale_recovered: true,
-        aggregate_lock_stale_reason: 'age_exceeded',
-        aggregate_append_mode: 'locked_prune'
-    });
-    assert.equal(diagnostics.overall_contention_level, 'high');
-    assert.ok(diagnostics.summary.includes('task_lock'));
-    assert.ok(diagnostics.summary.includes('aggregate_lock'));
-    assert.ok(diagnostics.summary.includes('high'));
 });

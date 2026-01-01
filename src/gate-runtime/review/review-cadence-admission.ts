@@ -3,7 +3,10 @@ import { createHash } from 'node:crypto';
 import { isPlainRecord } from '../../core/records';
 import { redactSensitiveData, sha256RedactedJsonPayload } from '../../core/redaction';
 import { countNextStepWork } from '../../core/next-step-measurement';
-import { buildEventIntegrityHash, inspectTaskEventFile } from '../timeline/task-events';
+import { buildEventIntegrityHash } from '../timeline/task-events-helpers';
+import { inspectTaskEventFile } from '../timeline/task-events-integrity';
+import { admissionHeader, verifyCadenceHead, type CadenceHead } from '../timeline/task-cadence-reader';
+export { readCoveredReviewCadenceFailure, verifyCadenceHead, type VerifiedCadenceHead } from '../timeline/task-cadence-reader';
 import { assertTaskTimelineReadSnapshotCurrent,
     readTaskTimelineFileMetadataSnapshot, captureTaskTimelineReadSnapshotByteLength, assertTaskTimelineAppendPrecondition, withTaskTimelineFileReadSnapshot } from '../timeline/task-timeline-read-snapshot';
 import { decodeClosedReviewEnvelope, encodeClosedReviewEnvelope, resolveClosedReviewAuthentication,
@@ -36,11 +39,6 @@ function factDigest(taskId: string, details: Record<string, unknown>): string {
     return sha256RedactedJsonPayload({ schema_version: 2, event_source: 'task-events', task_id: taskId,
         event_type: 'REVIEW_RECORDED', actor: 'gate', outcome: 'PASS', details: unsignedDetails(details) });
 }
-function admissionHeader(event: Readonly<Record<string, unknown>>, taskId: string): boolean {
-    return event.schema_version === 2 && event.event_source === 'task-events' && event.task_id === taskId
-        && event.event_type === 'REVIEW_RECORDED' && event.actor === 'gate' && event.outcome === 'PASS';
-}
-
 /** Call only at the two owning record transactions, after their existing evidence assertions. */
 export function admitNativeReviewCadence(repoRoot: string, taskId: string, input: Record<string, unknown>): Record<string, unknown> {
     return sealReviewCadenceAdmission(resolveClosedReviewAuthentication(repoRoot, true), taskId, input);
@@ -76,46 +74,11 @@ export function validateReviewCadenceAdmission(auth: ClosedReviewAuthentication,
     return details.cadence_failed;
 }
 
-interface CadenceHead {
-    schema_version: 1; purpose: 'head'; task_id: string; timeline_sha256: string; timeline_bytes: number;
-    last_event_sha256: string | null; last_sequence: number;
-}
-const verifiedHead = Symbol('verified-cadence-head');
-export interface VerifiedCadenceHead extends CadenceHead { readonly [verifiedHead]: true }
-
-/** One constant-sized HMAC check in navigation; exact byte SHA is already captured by the timeline owner. */
-export function verifyCadenceHead(auth: ClosedReviewAuthentication, taskId: string, timelineSha256: string,
-    timelineBytes: number, certificate: Buffer): VerifiedCadenceHead {
-    countNextStepWork('cadence_head_hmac_verify');
-    const value = decodeClosedReviewEnvelope(auth, 'cadence', certificate);
-    if (!isPlainRecord(value) || value.schema_version !== 1 || value.purpose !== 'head'
-        || value.task_id !== taskId || value.timeline_sha256 !== timelineSha256
-        || typeof value.timeline_bytes !== 'string' || !/^[0-9]{16}$/u.test(value.timeline_bytes)
-        || Number(value.timeline_bytes) !== timelineBytes
-        || (value.last_event_sha256 !== null && !/^[a-f0-9]{64}$/u.test(String(value.last_event_sha256)))
-        || typeof value.last_sequence !== 'string' || !/^[0-9]{16}$/u.test(value.last_sequence)
-        || !Number.isSafeInteger(Number(value.last_sequence)))
-        throw new Error('Cadence head does not cover the current verified timeline.');
-    return Object.freeze({ ...value, timeline_bytes: Number(value.timeline_bytes),
-        last_sequence: Number(value.last_sequence), [verifiedHead]: true }) as unknown as VerifiedCadenceHead;
-}
-
 function encodeCadenceHead(auth: ClosedReviewAuthentication, head: CadenceHead): Buffer {
     // Fixed-width counters keep certificate parse/copy work independent of timeline length.
     return encodeClosedReviewEnvelope(auth, 'cadence', { ...head,
         timeline_bytes: String(head.timeline_bytes).padStart(16, '0'),
         last_sequence: String(head.last_sequence).padStart(16, '0') });
-}
-
-/** Called in the existing mandatory verification pass after a valid exact-head certificate was acquired. */
-export function readCoveredReviewCadenceFailure(head: VerifiedCadenceHead,
-    event: Readonly<Record<string, unknown>>): boolean | null {
-    if (head[verifiedHead] !== true || !admissionHeader(event, head.task_id)) return null;
-    const details = isPlainRecord(event.details) ? event.details : {};
-    const integrity = isPlainRecord(event.integrity) ? event.integrity : {};
-    if (details.cadence_schema_version !== 1 || typeof details.cadence_failed !== 'boolean'
-        || typeof details.cadence_admission !== 'string' || typeof integrity.event_sha256 !== 'string') return null;
-    return details.cadence_failed;
 }
 
 /** Expensive explicit writer recovery only. Never called by navigation or from the lookup helper. */

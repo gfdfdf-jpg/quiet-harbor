@@ -10,15 +10,11 @@ import {
     formatWhyBlockedResult
 } from '../../../src/validators/why-blocked';
 
-// ── Helper ────────────────────────────────────────────────────────────────────
-
 function makeTaskMd(rows: string[]): string {
     const header = '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |';
     const sep    = '|---|---|---|---|---|---|---|---|---|';
     return `<!-- garda-agent-orchestrator:managed-start -->\n# TASK.md\n\n## Active Queue\n${header}\n${sep}\n${rows.join('\n')}\n<!-- garda-agent-orchestrator:managed-end -->\n`;
 }
-
-// ── getWhyBlocked ─────────────────────────────────────────────────────────────
 
 test('getWhyBlocked returns no blocked tasks when TASK.md is absent', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'why-blocked-test-'));
@@ -277,7 +273,6 @@ test('getWhyBlocked preserves healthy output when a complete timeline contains m
             'utf8'
         );
 
-        // Write complete non-code-change timeline
         const events = [
             'TASK_MODE_ENTERED', 'RULE_PACK_LOADED', 'HANDSHAKE_DIAGNOSTICS_RECORDED', 'SHELL_SMOKE_PREFLIGHT_RECORDED', 'PREFLIGHT_CLASSIFIED', 'IMPLEMENTATION_STARTED', 'COMPILE_GATE_PASSED',
             'REVIEW_PHASE_STARTED', 'REVIEW_GATE_PASSED', 'COMPLETION_GATE_PASSED'
@@ -659,9 +654,11 @@ test('getWhyBlocked reports full-suite failures as failed gates instead of missi
         assert.equal(result.in_progress_tasks.length, 1);
         assert.ok(result.in_progress_tasks[0].failed_gates.includes('FULL_SUITE_VALIDATION_FAILED'));
         assert.ok(!result.in_progress_tasks[0].missing_events.includes('FULL_SUITE_VALIDATION_COMPLETE'));
-        assert.ok(result.in_progress_tasks[0].blocking_reasons.some(function (reason) {
+        const failure = result.in_progress_tasks[0].blocking_reasons.find(function (reason) {
             return reason.reason_code === 'FULL_SUITE_VALIDATION_FAILED';
-        }));
+        });
+        assert.equal(failure?.description, 'Mandatory task-test validation failed.');
+        assert.match(failure?.remediation ?? '', /gate task-test-validation --task-id "T-017"/u);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -713,8 +710,6 @@ test('getWhyBlocked renders compile-gate remediation without stale fallback comm
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── formatWhyBlockedResult ────────────────────────────────────────────────────
 
 test('formatWhyBlockedResult says no blocked tasks when result is clean', () => {
     const result: WhyBlockedResult = {

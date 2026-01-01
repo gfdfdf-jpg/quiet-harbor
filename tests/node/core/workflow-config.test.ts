@@ -191,6 +191,29 @@ describe('task-scoped test-selection configuration', () => {
     }
 });
 
+describe('task test validation default', () => {
+    it('is on for a new project and keeps the recorded choice of an existing one', () => {
+        const bundleRoot = mkTmpBundle();
+        const livePath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
+        const template = path.resolve('template', 'config', 'workflow-config.json');
+        const readEnabled = () => JSON.parse(fs.readFileSync(livePath, 'utf8')).full_suite_validation.enabled;
+        try {
+            fs.copyFileSync(template, path.join(bundleRoot, 'template', 'config', 'workflow-config.json'));
+            fs.rmSync(livePath, { force: true });
+            syncWorkflowConfigWithTemplate(bundleRoot);
+            assert.equal(readEnabled(), true);
+
+            const existing = JSON.parse(fs.readFileSync(livePath, 'utf8'));
+            existing.full_suite_validation.enabled = false;
+            fs.writeFileSync(livePath, JSON.stringify(existing), 'utf8');
+            syncWorkflowConfigWithTemplate(bundleRoot);
+            assert.equal(readEnabled(), false);
+        } finally {
+            fs.rmSync(bundleRoot, { recursive: true, force: true });
+        }
+    });
+});
+
 describe('workflow config template diagnostics', () => {
     it('warns when workflow-config template JSON is malformed before falling back to defaults', () => {
         const bundleRoot = mkTmpBundle();
@@ -211,7 +234,7 @@ describe('workflow config template diagnostics', () => {
                 path.join(bundleRoot, 'live', 'config', 'workflow-config.json'),
                 'utf8'
             ));
-            assert.equal(materialized.full_suite_validation.enabled, false);
+            assert.equal(materialized.full_suite_validation.enabled, true);
         } finally {
             fs.rmSync(bundleRoot, { recursive: true, force: true });
         }

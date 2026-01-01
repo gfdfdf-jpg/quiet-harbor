@@ -96,19 +96,19 @@
   },
   "compile-gate-command": {
     "label": "Compile-gate command",
-    "description": "Command compile-gate runs for compile/build/type-check validation. Local UI edits use the same audited `garda workflow set` path as full-suite settings and require explicit confirmation. When unconfigured, compile-gate fails closed until a project-specific command is configured."
+    "description": "Command compile-gate runs for compile/build/type-check validation. Local UI edits use the same audited `garda workflow set` path as task-test settings and require explicit confirmation. When unconfigured, compile-gate fails closed until a project-specific command is configured."
   },
   "full-suite-enabled": {
-    "label": "Mandatory full-suite validation",
-    "description": "Controls whether the configured full-suite test command is part of the task lifecycle.",
+    "label": "Mandatory task-test validation",
+    "description": "Controls whether the configured task-test command is part of the task lifecycle.",
     "options": {
       "true": {
         "label": "On",
-        "description": "The configured full-suite command is required in the task lifecycle."
+        "description": "The configured task-test command is required in the task lifecycle."
       },
       "false": {
         "label": "Off",
-        "description": "The full-suite gate is skipped unless another workflow path requires it."
+        "description": "The task-test validation gate is skipped unless another workflow path requires it."
       }
     }
   },
@@ -118,11 +118,11 @@
     "options": {
       "true": {
         "label": "On",
-        "description": "Agents run the configured advisory self-check rules before compile, review, or full-suite work when checklist evidence is needed."
+        "description": "Agents run the configured advisory self-check rules before compile, review, or task-test work when checklist evidence is needed."
       },
       "false": {
         "label": "Off",
-        "description": "The optional quality-checklist gate is skipped without replacing mandatory compile, review, or full-suite gates."
+        "description": "The optional quality-checklist gate is skipped without replacing mandatory compile, review, or task-test gates."
       }
     }
   },
@@ -145,42 +145,42 @@
     }
   },
   "full-suite-command": {
-    "label": "Full-suite command",
-    "description": "Command the full-suite gate runs when mandatory full-suite validation is enabled. Local UI edits use the same audited `garda workflow set` path and require explicit confirmation."
+    "label": "Task-test command",
+    "description": "Command the task-test validation gate runs when mandatory task-test validation is enabled. Local UI edits use the same audited `garda workflow set` path and require explicit confirmation."
   },
   "full-suite-timeout-ms": {
-    "label": "Full-suite timeout",
-    "description": "Maximum runtime for the full-suite command, in milliseconds."
+    "label": "Task-test timeout",
+    "description": "Maximum runtime for the task-test command, in milliseconds."
   },
   "full-suite-timeout-blocker": {
-    "label": "Full-suite timeout blocker",
-    "description": "Controls whether repeated full-suite timeouts block the task and propose a repair task, or continue as a final warning.",
+    "label": "Task-test timeout blocker",
+    "description": "Controls whether repeated task-test timeouts block the task and propose a repair task, or continue as a final warning.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Repeated full-suite timeouts block task completion and propose a repair task."
+        "description": "Repeated task-test timeouts block task completion and propose a repair task."
       },
       "false": {
         "label": "false",
-        "description": "Repeated full-suite timeouts are reported as a warning and do not block completion."
+        "description": "Repeated task-test timeouts are reported as a warning and do not block completion."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Full-suite timeout retries",
-    "description": "How many times the full-suite command is retried after a timeout before timeout policy is applied."
+    "label": "Task-test timeout retries",
+    "description": "How many times the task-test command is retried after a timeout before timeout policy is applied."
   },
   "full-suite-green-summary-max-lines": {
-    "label": "Green full-suite summary length",
-    "description": "How many successful full-suite output lines stay visible in compact task evidence."
+    "label": "Green task-test summary length",
+    "description": "How many successful task-test output lines stay visible in compact task evidence."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Failure output chunk length",
-    "description": "How many failing full-suite lines are kept per compact failure chunk."
+    "description": "How many failing task-test lines are kept per compact failure chunk."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Out-of-scope failure handling",
-    "description": "What the workflow does when full-suite output shows a failure outside the current task scope.",
+    "description": "What the workflow does when task-test output shows a failure outside the current task scope.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Audit and block",
@@ -193,20 +193,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Full-suite placement",
-    "description": "Where the mandatory full-suite gate runs in the task lifecycle.",
+    "label": "Task-test placement",
+    "description": "Where the mandatory task-test validation gate runs in the task lifecycle.",
     "options": {
       "after_compile_before_reviews": {
         "label": "After compile, before reviews",
-        "description": "Runs the full suite after compile passes and before reviewer work starts."
+        "description": "Runs the task tests after compile passes and before reviewer work starts."
       },
       "before_test_review": {
         "label": "Before test review",
-        "description": "Runs the full suite immediately before the test-review lane needs its evidence."
+        "description": "Runs the task tests immediately before the test-review lane needs its evidence."
       },
       "before_completion": {
         "label": "Before completion",
-        "description": "Defers the full suite until the final completion path."
+        "description": "Defers the task tests until the final completion path."
       }
     }
   },
@@ -224,7 +224,7 @@
       },
       "code_first_optional": {
         "label": "code first optional",
-        "description": "API, performance, infra, and dependency wait for code PASS; test remains downstream of all required upstream reviews."
+        "description": "Code review runs first; after code PASS every other required specialist review runs in parallel; test remains downstream of all required upstream reviews."
       },
       "strict_sequential": {
         "label": "strict sequential",
@@ -310,7 +310,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Failed non-test review limit",
-    "description": "Maximum failed non-test review attempts before the review-cycle guard reacts."
+    "description": "Maximum failed non-test review attempts before the review-cycle guard reacts. Under parallel review modes (all except strict_sequential) the effective limit is this value × 1.5, rounded up."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Total non-test review limit",
@@ -527,6 +527,20 @@
       "false": {
         "label": "Off",
         "description": "Complete automatically after every child is accepted."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Disable reviewer delegation",
+    "description": "When on, mandatory reviewer delegation is unavailable and task and review gates fail closed instead of running reviews.",
+    "options": {
+      "true": {
+        "label": "On",
+        "description": "Reviewer delegation is off; gates that need a review stop."
+      },
+      "false": {
+        "label": "Off",
+        "description": "Mandatory reviews are delegated to reviewer agents."
       }
     }
   }

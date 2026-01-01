@@ -1,9 +1,10 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { hasGitWorktreeMetadata, hasUnbornGitHead, isGitExitFailure, runGit, runGitBinary } from '../../core/git-helpers';
 import { parsePorcelainV1Z } from '../../core/git-path-output';
 
-import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
+import { DEFAULT_GIT_TIMEOUT_MS } from '../../core/subprocess';
 import {
     computeProtectedSnapshotDigest,
     normalizePath,
@@ -70,60 +71,39 @@ export function readProtectedManifestWorkflowConfigHashes(
 }
 
 function readGitHeadFileSha256(repoRoot: string, relativePath: string): string | undefined {
+    if (!hasGitWorktreeMetadata(repoRoot)) return undefined;
+    const options = { timeoutMs: DEFAULT_GIT_TIMEOUT_MS, maxBuffer: 20 * 1024 * 1024 };
     try {
-        const result = spawnSyncWithTimeout('git', ['-C', repoRoot, 'show', `HEAD:${relativePath}`], {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
-            maxBuffer: 20 * 1024 * 1024
-        });
-        if (result.status !== 0 || result.timedOut || result.error) {
-            return undefined;
+        // `HEAD:./path` resolves from the project directory like ls-tree, not from the Git top level.
+        const content = runGitBinary(repoRoot, ['show', `HEAD:./${relativePath}`], options);
+        return crypto.createHash('sha256').update(content).digest('hex');
+    } catch (error) {
+        if (!isGitExitFailure(error, 128)) throw error;
+        try {
+            if (!runGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', relativePath], options)) return undefined;
+        } catch (lookupError) {
+            if (isGitExitFailure(lookupError, 128) && hasUnbornGitHead(repoRoot, options)) return undefined;
+            throw lookupError;
         }
-        const stdout = Buffer.isBuffer(result.stdout)
-            ? result.stdout
-            : Buffer.from(String(result.stdout || ''), 'utf8');
-        return crypto.createHash('sha256').update(stdout).digest('hex').toLowerCase();
-    } catch {
-        return undefined;
+        throw error;
     }
 }
 
 function readGitIndexOrWorktreeStatus(repoRoot: string, relativePath: string): string[] | null {
+    if (!hasGitWorktreeMetadata(repoRoot)) return null;
     const normalizedRelativePath = normalizePath(relativePath);
     const targetPath = path.join(repoRoot, ...normalizedRelativePath.split('/'));
     const targetExists = fs.existsSync(targetPath);
-    try {
-        const result = spawnSyncWithTimeout('git', [
-            '-C',
-            repoRoot,
-            'status',
-            '--porcelain=v1',
-            '-z',
-            '--untracked-files=all',
-            '--ignored=matching',
-            '--',
-            relativePath
-        ], {
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            timeoutMs: DEFAULT_GIT_TIMEOUT_MS
-        });
-        if (result.status !== 0 || result.timedOut || result.error) {
-            return null;
-        }
-        return parsePorcelainV1Z(String(result.stdout || ''))
-            .filter((entry) => {
-                const statusPath = normalizePath(entry.path);
-                if (statusPath === normalizedRelativePath) {
-                    return true;
-                }
-                const statusPathWithSlash = statusPath.endsWith('/') ? statusPath : `${statusPath}/`;
-                return targetExists && normalizedRelativePath.startsWith(statusPathWithSlash);
-            })
-            .map((entry) => `${entry.indexStatus}${entry.worktreeStatus} ${entry.path}`);
-    } catch {
-        return null;
-    }
+    const output = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all',
+        '--ignored=matching', '--', relativePath], { timeoutMs: DEFAULT_GIT_TIMEOUT_MS });
+    return parsePorcelainV1Z(output)
+        .filter((entry) => {
+            const statusPath = normalizePath(entry.path);
+            if (statusPath === normalizedRelativePath) return true;
+            const statusPathWithSlash = statusPath.endsWith('/') ? statusPath : `${statusPath}/`;
+            return targetExists && normalizedRelativePath.startsWith(statusPathWithSlash);
+        })
+        .map((entry) => `${entry.indexStatus}${entry.worktreeStatus} ${entry.path}`);
 }
 
 function isIgnoredOnlyGitStatus(statusLines: readonly string[]): boolean {
@@ -153,13 +133,13 @@ export function getWorkflowConfigPreTaskBaselineState(
             changedFiles.add(relativePath);
             continue;
         }
-        const gitHeadHash = readGitHeadFileSha256(repoRoot, relativePath);
         const hasManifestHash = manifestState.status === 'present'
             && Object.prototype.hasOwnProperty.call(manifestHashes, relativePath);
         const manifestHash = hasManifestHash ? manifestHashes[relativePath] : undefined;
         if (hasManifestHash && manifestHash === currentHash) {
             continue;
         }
+        const gitHeadHash = readGitHeadFileSha256(repoRoot, relativePath);
         const gitStatusLines = gitHeadHash === undefined && !hasManifestHash
             ? readGitIndexOrWorktreeStatus(repoRoot, relativePath)
             : [];
@@ -185,7 +165,7 @@ export function getWorkflowConfigPreTaskBaselineState(
             && currentHash !== null
             && isIgnoredOnlyGitStatus(gitStatusLines)
         ) {
-            if (hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(repoRoot, relativePath)) {
+            if (hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(repoRoot, relativePath, currentHash)) {
                 changedFiles.add(relativePath);
                 gitChangedFiles.add(relativePath);
                 continue;

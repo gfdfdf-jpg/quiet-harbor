@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { collectMarkdownAnchors, collectMarkdownTargets } from './markdown-link-scan';
 import {
     formatGitFailure,
     isGitTracked,
@@ -13,202 +14,6 @@ export interface ReleaseMetadataContractResult {
     details: string[];
 }
 
-const MARKDOWN_REFERENCE_DEFINITION_PATTERN = /^[ \t]{0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<([^>\r\n]+)>|(\S+))(?:[ \t]+(?:(?:"[^"]*")|(?:'[^']*')|(?:\([^)]*\))))?[ \t]*$/gmu;
-const MARKDOWN_REFERENCE_USE_PATTERN = /!?\[([^\]\r\n]+)\]\[([^\]\r\n]*)\]/gu;
-const MARKDOWN_SHORTCUT_REFERENCE_USE_PATTERN = /(?<!!)(?<!\\)(?<!\])\[([^\]\r\n]+)\](?![\[(]|[ \t]*:)/gu;
-const HTML_LINK_TARGET_PATTERN = /<(?:a|area)\b[^>]*\bhref[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)')[^>]*>/giu;
-const HTML_ANCHOR_PATTERN = /<[^>]+\b(?:id|name)[ \t]*=[ \t]*(?:"([^"]+)"|'([^']+)')[^>]*>/giu;
-
-interface MarkdownTargets {
-    targets: string[];
-    undefinedReferences: string[];
-}
-
-function normalizeMarkdownTarget(rawTarget: string): string {
-    const trimmed = rawTarget.trim();
-    if (trimmed.startsWith('<') && trimmed.endsWith('>')) {
-        return trimmed.slice(1, -1);
-    }
-    return trimmed;
-}
-
-function stripFencedMarkdownCode(markdown: string): string {
-    return markdown.replace(
-        /^[ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]{0,3}\1[ \t]*$/gmu,
-        ''
-    );
-}
-
-function prepareMarkdownForLinkScan(markdown: string): string {
-    return stripFencedMarkdownCode(markdown).replace(/(`+)([^\r\n]*?)\1/gu, '');
-}
-
-function prepareMarkdownForAnchorScan(markdown: string): string {
-    return stripFencedMarkdownCode(markdown).replace(/(`+)([^\r\n]*?)\1/gu, '$2');
-}
-
-function collectInlineMarkdownTargets(markdown: string): string[] {
-    const targets: string[] = [];
-    for (let cursor = 0; cursor < markdown.length - 1; cursor += 1) {
-        if (markdown[cursor] !== ']' || markdown[cursor + 1] !== '(') {
-            continue;
-        }
-
-        let targetStart = cursor + 2;
-        while (targetStart < markdown.length && /[ \t\r\n]/u.test(markdown[targetStart])) {
-            targetStart += 1;
-        }
-        if (targetStart >= markdown.length) {
-            continue;
-        }
-
-        if (markdown[targetStart] === '<') {
-            let targetEnd = targetStart + 1;
-            while (targetEnd < markdown.length && markdown[targetEnd] !== '>') {
-                targetEnd += markdown[targetEnd] === '\\' ? 2 : 1;
-            }
-            if (targetEnd < markdown.length) {
-                targets.push(markdown.slice(targetStart + 1, targetEnd));
-                cursor = targetEnd;
-            }
-            continue;
-        }
-
-        let targetEnd = targetStart;
-        let nestedParentheses = 0;
-        let escaped = false;
-        while (targetEnd < markdown.length) {
-            const character = markdown[targetEnd];
-            if (escaped) {
-                escaped = false;
-                targetEnd += 1;
-                continue;
-            }
-            if (character === '\\') {
-                escaped = true;
-                targetEnd += 1;
-                continue;
-            }
-            if (character === '(') {
-                nestedParentheses += 1;
-                targetEnd += 1;
-                continue;
-            }
-            if (character === ')') {
-                if (nestedParentheses === 0) {
-                    break;
-                }
-                nestedParentheses -= 1;
-                targetEnd += 1;
-                continue;
-            }
-            if (/[ \t\r\n]/u.test(character) && nestedParentheses === 0) {
-                break;
-            }
-            targetEnd += 1;
-        }
-        if (targetEnd > targetStart) {
-            targets.push(markdown.slice(targetStart, targetEnd).replace(/\\([()])/gu, '$1'));
-            cursor = targetEnd;
-        }
-    }
-    return targets;
-}
-
-function normalizeReferenceLabel(label: string): string {
-    return label.trim().replace(/[ \t\r\n]+/gu, ' ').toLocaleLowerCase('en-US');
-}
-
-function collectMarkdownTargets(markdown: string): MarkdownTargets {
-    const source = prepareMarkdownForLinkScan(markdown);
-    const targets = collectInlineMarkdownTargets(source);
-    const definitions = new Map<string, string>();
-
-    for (const match of source.matchAll(MARKDOWN_REFERENCE_DEFINITION_PATTERN)) {
-        const label = normalizeReferenceLabel(match[1] || '');
-        const target = normalizeMarkdownTarget(match[2] || match[3] || '');
-        if (label && target && !definitions.has(label)) {
-            definitions.set(label, target);
-            targets.push(target);
-        }
-    }
-
-    const undefinedReferences: string[] = [];
-    for (const match of source.matchAll(MARKDOWN_REFERENCE_USE_PATTERN)) {
-        const label = normalizeReferenceLabel(match[2] || match[1] || '');
-        if (label && !definitions.has(label)) {
-            undefinedReferences.push(label);
-        }
-    }
-    for (const match of source.matchAll(MARKDOWN_SHORTCUT_REFERENCE_USE_PATTERN)) {
-        const label = normalizeReferenceLabel(match[1] || '');
-        const isTaskCheckbox = label === '' || label.toLocaleLowerCase('en-US') === 'x';
-        const isFootnote = label.startsWith('^');
-        if (!isTaskCheckbox && !isFootnote && !definitions.has(label)) {
-            undefinedReferences.push(label);
-        }
-    }
-    for (const match of source.matchAll(HTML_LINK_TARGET_PATTERN)) {
-        const target = normalizeMarkdownTarget(match[1] || match[2] || '');
-        if (target) {
-            targets.push(target);
-        }
-    }
-
-    return {
-        targets: [...new Set(targets)],
-        undefinedReferences: [...new Set(undefinedReferences)]
-    };
-}
-
-function normalizeHeadingText(heading: string): string {
-    return heading
-        .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, '$1')
-        .replace(/!?\[([^\]]*)\]\[[^\]]*\]/gu, '$1')
-        .replace(/<[^>]+>/gu, '')
-        .replace(/&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/giu, '')
-        .replace(/\\([!"#$%&'()*+,./:;<=>?@[\]^_`{|}~-])/gu, '$1')
-        .replace(/[*_~`]/gu, '');
-}
-
-function githubHeadingSlug(heading: string): string {
-    return normalizeHeadingText(heading)
-        .trim()
-        .toLocaleLowerCase('en-US')
-        .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- \t]/gu, '')
-        .replace(/[ \t]+/gu, '-');
-}
-
-function collectMarkdownAnchors(markdown: string): Set<string> {
-    const source = prepareMarkdownForAnchorScan(markdown);
-    const baseSlugCounts = new Map<string, number>();
-    const anchors = new Set<string>();
-    const headings: string[] = [];
-
-    for (const match of source.matchAll(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gmu)) {
-        headings.push(match[1] || '');
-    }
-    for (const match of source.matchAll(/^([^\r\n]+)\r?\n[ \t]{0,3}(?:=+|-+)[ \t]*$/gmu)) {
-        headings.push(match[1] || '');
-    }
-    for (const heading of headings) {
-        const baseSlug = githubHeadingSlug(heading);
-        if (!baseSlug) {
-            continue;
-        }
-        const duplicateIndex = baseSlugCounts.get(baseSlug) || 0;
-        anchors.add(duplicateIndex === 0 ? baseSlug : `${baseSlug}-${duplicateIndex}`);
-        baseSlugCounts.set(baseSlug, duplicateIndex + 1);
-    }
-    for (const match of source.matchAll(HTML_ANCHOR_PATTERN)) {
-        const anchor = match[1] || match[2] || '';
-        if (anchor) {
-            anchors.add(anchor);
-        }
-    }
-    return anchors;
-}
-
 function pathIsInsideRoot(rootPath: string, candidatePath: string): boolean {
     const relativePath = path.relative(rootPath, candidatePath);
     return relativePath === '' || (
@@ -218,18 +23,19 @@ function pathIsInsideRoot(rootPath: string, candidatePath: string): boolean {
     );
 }
 
+interface RepositoryRoot {
+    lexicalPath: string;
+    realPath: string;
+}
+
 type RepositoryPathResolution =
     | { status: 'inside'; realPath: string }
     | { status: 'missing' }
     | { status: 'outside' }
     | { status: 'unresolvable' };
 
-function resolveRepositoryPath(
-    lexicalRoot: string,
-    realRoot: string,
-    candidatePath: string
-): RepositoryPathResolution {
-    if (!pathIsInsideRoot(lexicalRoot, candidatePath)) {
+function resolveRepositoryPath(root: RepositoryRoot, candidatePath: string): RepositoryPathResolution {
+    if (!pathIsInsideRoot(root.lexicalPath, candidatePath)) {
         return { status: 'outside' };
     }
     if (!fs.existsSync(candidatePath)) {
@@ -237,7 +43,7 @@ function resolveRepositoryPath(
     }
     try {
         const realPath = fs.realpathSync.native(candidatePath);
-        return pathIsInsideRoot(realRoot, realPath)
+        return pathIsInsideRoot(root.realPath, realPath)
             ? { status: 'inside', realPath }
             : { status: 'outside' };
     } catch (_error) {
@@ -380,6 +186,90 @@ export function validateChangelogReleaseSection(
     };
 }
 
+type LocalLinkResolution =
+    | { status: 'resolved'; lexicalPath: string; realPath: string; fragment: string }
+    | { status: 'broken'; reason: string }
+    | { status: 'not-local' };
+
+function resolveLocalLink(root: RepositoryRoot, sourcePath: string, target: string): LocalLinkResolution {
+    if (!target || target.startsWith('/')) {
+        return { status: 'not-local' };
+    }
+    if (/^[a-z][a-z0-9+.-]*:/iu.test(target)) {
+        return { status: 'not-local' };
+    }
+
+    const fragmentOffset = target.indexOf('#');
+    const rawFragment = fragmentOffset === -1 ? '' : target.slice(fragmentOffset + 1);
+    const pathAndQuery = fragmentOffset === -1 ? target : target.slice(0, fragmentOffset);
+    const targetPath = pathAndQuery.split('?')[0];
+    if (!targetPath && !rawFragment) {
+        return { status: 'not-local' };
+    }
+    let decodedTarget = '';
+    let fragment = '';
+    try {
+        decodedTarget = decodeURIComponent(targetPath);
+        fragment = decodeURIComponent(rawFragment);
+    } catch (_error) {
+        return { status: 'broken', reason: 'invalid URI encoding' };
+    }
+    const lexicalPath = decodedTarget
+        ? path.resolve(path.dirname(sourcePath), decodedTarget)
+        : sourcePath;
+    const targetResolution = resolveRepositoryPath(root, lexicalPath);
+    switch (targetResolution.status) {
+        case 'outside':
+            return { status: 'broken', reason: 'outside repository' };
+        case 'missing':
+            return { status: 'broken', reason: 'missing target' };
+        case 'unresolvable':
+            return { status: 'broken', reason: 'unresolvable target' };
+        case 'inside':
+            return { status: 'resolved', lexicalPath, realPath: targetResolution.realPath, fragment };
+    }
+}
+
+type AnchorCache = Map<string, Set<string> | null>;
+
+function readMarkdownAnchors(documentPath: string, anchorCache: AnchorCache): Set<string> | null {
+    let anchors = anchorCache.get(documentPath);
+    if (anchors === undefined) {
+        const anchorDocument = readTextFileIfExists(documentPath);
+        anchors = anchorDocument === null ? null : collectMarkdownAnchors(anchorDocument);
+        anchorCache.set(documentPath, anchors);
+    }
+    return anchors;
+}
+
+function findAnchorProblem(
+    root: RepositoryRoot,
+    link: Extract<LocalLinkResolution, { status: 'resolved' }>,
+    anchorCache: AnchorCache
+): string | null {
+    if (!link.fragment) {
+        return null;
+    }
+    const anchorDocumentPath = fs.statSync(link.realPath).isDirectory()
+        ? path.join(link.lexicalPath, 'README.md')
+        : link.lexicalPath;
+    if (!/\.md(?:own)?$/iu.test(anchorDocumentPath)) {
+        return null;
+    }
+    const anchorResolution = resolveRepositoryPath(root, anchorDocumentPath);
+    if (anchorResolution.status === 'outside') {
+        return 'outside repository';
+    }
+    if (anchorResolution.status !== 'inside') {
+        return 'missing anchor document';
+    }
+    const anchors = readMarkdownAnchors(anchorResolution.realPath, anchorCache);
+    if (anchors === null) {
+        return 'missing anchor document';
+    }
+    return anchors.has(link.fragment) ? null : 'missing anchor';
+}
+
 export function validateTrackedMarkdownLinks(repoRoot: string): ReleaseMetadataContractResult {
     const trackedMarkdown = runGit(repoRoot, ['ls-files', '-z', '--', '*.md']);
     if (trackedMarkdown.status !== 0 || trackedMarkdown.error) {
@@ -399,17 +289,18 @@ export function validateTrackedMarkdownLinks(repoRoot: string): ReleaseMetadataC
             details: ['Repository root cannot be resolved for Markdown link validation.']
         };
     }
+    const root: RepositoryRoot = { lexicalPath: normalizedRoot, realPath: realRoot };
     const relativePaths = String(trackedMarkdown.stdout || '')
         .split('\0')
         .map((entry) => entry.trim())
         .filter((entry) => Boolean(entry) && entry !== 'TASK.md');
     const brokenLinks: string[] = [];
-    const anchorCache = new Map<string, Set<string> | null>();
+    const anchorCache: AnchorCache = new Map();
     let localTargetsChecked = 0;
 
     for (const relativePath of relativePaths) {
         const sourcePath = path.join(normalizedRoot, ...relativePath.split('/'));
-        const sourceResolution = resolveRepositoryPath(normalizedRoot, realRoot, sourcePath);
+        const sourceResolution = resolveRepositoryPath(root, sourcePath);
         if (sourceResolution.status !== 'inside') {
             const reason = sourceResolution.status === 'missing'
                 ? 'tracked file missing'
@@ -427,77 +318,18 @@ export function validateTrackedMarkdownLinks(repoRoot: string): ReleaseMetadataC
             brokenLinks.push(`${relativePath} -> [${label}] (undefined reference)`);
         }
         for (const target of markdownTargets.targets) {
-            if (!target || target.startsWith('/')) {
+            const link = resolveLocalLink(root, sourcePath, target);
+            if (link.status === 'not-local') {
                 continue;
             }
-            if (/^[a-z][a-z0-9+.-]*:/iu.test(target)) {
-                continue;
-            }
-
-            const fragmentOffset = target.indexOf('#');
-            const rawFragment = fragmentOffset === -1 ? '' : target.slice(fragmentOffset + 1);
-            const pathAndQuery = fragmentOffset === -1 ? target : target.slice(0, fragmentOffset);
-            const targetPath = pathAndQuery.split('?')[0];
-            if (!targetPath && !rawFragment) {
-                continue;
-            }
-            let decodedTarget = '';
-            let decodedFragment = '';
-            try {
-                decodedTarget = decodeURIComponent(targetPath);
-                decodedFragment = decodeURIComponent(rawFragment);
-            } catch (_error) {
-                brokenLinks.push(`${relativePath} -> ${target} (invalid URI encoding)`);
-                continue;
-            }
-            const resolvedTarget = decodedTarget
-                ? path.resolve(path.dirname(sourcePath), decodedTarget)
-                : sourcePath;
-            const targetResolution = resolveRepositoryPath(normalizedRoot, realRoot, resolvedTarget);
-            if (targetResolution.status === 'outside') {
-                brokenLinks.push(`${relativePath} -> ${target} (outside repository)`);
-                continue;
-            }
-            if (targetResolution.status === 'missing') {
-                brokenLinks.push(`${relativePath} -> ${target} (missing target)`);
-                continue;
-            }
-            if (targetResolution.status === 'unresolvable') {
-                brokenLinks.push(`${relativePath} -> ${target} (unresolvable target)`);
+            if (link.status === 'broken') {
+                brokenLinks.push(`${relativePath} -> ${target} (${link.reason})`);
                 continue;
             }
             localTargetsChecked += 1;
-
-            if (!decodedFragment) {
-                continue;
-            }
-            const anchorDocumentPath = fs.statSync(targetResolution.realPath).isDirectory()
-                ? path.join(resolvedTarget, 'README.md')
-                : resolvedTarget;
-            if (!/\.md(?:own)?$/iu.test(anchorDocumentPath)) {
-                continue;
-            }
-            const anchorResolution = resolveRepositoryPath(normalizedRoot, realRoot, anchorDocumentPath);
-            if (anchorResolution.status === 'outside') {
-                brokenLinks.push(`${relativePath} -> ${target} (outside repository)`);
-                continue;
-            }
-            if (anchorResolution.status !== 'inside') {
-                brokenLinks.push(`${relativePath} -> ${target} (missing anchor document)`);
-                continue;
-            }
-            let anchors = anchorCache.get(anchorResolution.realPath);
-            if (anchors === undefined) {
-                const anchorDocument = readTextFileIfExists(anchorResolution.realPath);
-                anchors = anchorDocument === null ? null : collectMarkdownAnchors(anchorDocument);
-                anchorCache.set(anchorResolution.realPath, anchors);
-            }
-            if (anchors === null) {
-                brokenLinks.push(`${relativePath} -> ${target} (missing anchor document)`);
-                continue;
-            }
-            if (!anchors.has(decodedFragment)) {
-                brokenLinks.push(`${relativePath} -> ${target} (missing anchor)`);
+            const anchorProblem = findAnchorProblem(root, link, anchorCache);
+            if (anchorProblem) {
+                brokenLinks.push(`${relativePath} -> ${target} (${anchorProblem})`);
             }
         }
     }

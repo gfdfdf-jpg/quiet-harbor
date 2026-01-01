@@ -85,7 +85,7 @@ describe('native original parent obligation qualification', () => {
         facts = { facts: input, requirements: deriveDecomposedParentAuditRequirements(input), childSources: [{ taskId: task + '-1' }] };
         calls = [];
         signedCommands = [{ command, coverage: hash }]; requests = [];
-        // Existing suites own signed Git, graph, WIP and memory authenticity; these mocks isolate their new composition.
+        // Other suites test signed Git, graph, WIP and memory authenticity; these mocks isolate their composition.
         mock.method(parentApi, 'readNativeDecomposedParentFacts', () => { calls.push('facts'); return facts; });
         mock.method(commandApi, 'readNativeSourceCompositionProof', (_root: string,
             request: Parameters<typeof import('../../../../src/gates/task-audit/task-audit-summary-decomposed-parent-proofs').readNativeSourceCompositionProof>[1]) => {
@@ -214,7 +214,7 @@ describe('native original parent obligation qualification', () => {
         fs.mkdirSync(path.dirname(configPath), { recursive: true });
         fs.writeFileSync(configPath, JSON.stringify({ full_suite_validation: { enabled: true, command } }));
         const frozenHash = createHash('sha256').update(fs.readFileSync(configPath)).digest('hex');
-        // The existing task-mode reader owns snapshot validation; these tests exercise its qualified result consumer.
+        // Snapshot validation is tested with the task-mode reader; these tests check the consumer of its result.
         const mode = { evidence_status: 'PASS', evidence_task_id: task,
             timeline_profile_policy_snapshot_hash: hash, profile_policy_snapshot_status: 'PASS',
             profile_policy_snapshot: { snapshot_hash: hash, config_hashes: { workflow_config: frozenHash } } };

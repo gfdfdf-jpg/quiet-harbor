@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { compareWalk, createWalkTemplate, walkTaskFamily, type WalkScenario, type WalkResult } from '../../../../synthetic/engine/navigator-walk';
+import { compareWalk, createWalkTemplate, walkTaskFamily, type WalkScenario, type WalkResult, type WalkStep } from '../../../../synthetic/engine/navigator-walk';
 import { WALK_SCENARIOS } from '../../../../synthetic/engine/walk-scenarios';
 import { removeWalkDirectory } from '../../../../synthetic/engine/walk-checkpoint';
-import type { SweepDisturbance } from '../../../../synthetic/engine/walk-sweep';
+import { mutateSweepFile, type SweepDisturbance } from '../../../../synthetic/engine/walk-sweep';
+import { readTaskTimelineEvents } from '../review-cycle/gates-review-cycle-fixtures';
 
 const snapshotDigest = 'a'.repeat(64); // resolveSweepArtifact binds the actual fresh snapshot of the restored checkpoint.
 const cases = [
@@ -17,9 +18,8 @@ const cases = [
     { group: 'rebuilt-context', step: 19, gate: 'complete-reviewer-launch', file: 'code-review-context.json', repeat: 'code' },
     { group: 'prepared-context', step: 18, gate: 'record-reviewer-delegation-started', file: 'code-review-context.json' },
     { group: 'finished-context', step: 20, gate: 'record-review-result', file: 'code-review-context.json', repeat: 'code' },
-    { group: 'recompiled-task-evidence', step: 20, gate: 'record-review-result', file: 'compile-gate.json' },
     { group: 'lost-launch-control', step: 18, gate: 'record-reviewer-delegation-started', file: 'code-reviewer-launch.json',
-        inputPath: 'garda-agent-orchestrator/runtime/tmp/reviews/T-WALK/code/reviewer-launch.json', operatorControl: true },
+        inputPath: 'garda-agent-orchestrator/runtime/tmp/reviews/T-WALK/code/reviewer-launch.json', freshAttempt: true },
     { group: 'lost-launch-input', step: 18, gate: 'record-reviewer-delegation-started', file: 'code-reviewer-launch-input.json',
         inputPath: 'garda-agent-orchestrator/runtime/tmp/reviews/T-WALK/code/reviewer-launch-input.json' },
     { group: 'recorded-report', step: 21, gate: 'build-review-context', file: 'code.md', repeat: 'code' },
@@ -47,7 +47,7 @@ for (const kind of ['delete-artifact', 'corrupt-artifact'] as const) {
                 ...baseline, id: `review-recovery-${kind}-${entry.group}`, expectedReviews: {}, expectedModes: [],
                 injection: { seed: 0, baseline: baseline.id, step: entry.step, gate: entry.gate,
                     disturbances: [{ kind, artifact: { path: entry.inputPath || 'garda-agent-orchestrator/runtime/reviews/T-WALK-' + entry.file,
-                        kind: entry.operatorControl ? 'launch' : 'report' } } satisfies SweepDisturbance] }
+                        kind: entry.group === 'lost-launch-control' ? 'launch' : 'report' } } satisfies SweepDisturbance] }
             }));
             const template = await createWalkTemplate(path.resolve('.'));
             try {
@@ -61,14 +61,11 @@ for (const kind of ['delete-artifact', 'corrupt-artifact'] as const) {
                         const variant = variants[index];
                         const result = results.find(result => result.scenarioId === variant.id);
                         assert.ok(result, variant.id);
-                        assert.equal(result.outcome, entry.operatorControl ? 'blocked' : 'done', variant.id + ': ' + result.detail.slice(0, 1200));
-                        assert.deepEqual(result.reviewsByLane, entry.operatorControl ? {} : { code: entry.repeat === 'code' ? 2 : 1, test: entry.repeat === 'test' ? 2 : 1 }, variant.id);
+                        assert.equal(result.outcome, 'done', variant.id + ': ' + result.detail.slice(0, 1200));
+                        assert.deepEqual(result.reviewsByLane, { code: entry.repeat === 'code' ? 2 : 1, test: entry.repeat === 'test' ? 2 : 1 }, variant.id);
                         assert.deepEqual(compareWalk(variant, result).map(finding => finding.id + ': ' + finding.summary), [], variant.id);
-                        if (!entry.operatorControl) {
-                            assert.ok(!result.steps.some(step => step.gate === 'review-cycle-attempt-guard'
-                                || /task-reset/u.test(step.command || '')), variant.id);
-                        }
-                        if (entry.operatorControl) assert.match(result.detail, /Ask the operator.*task-reset/u);
+                        assert.ok(!result.steps.some(step => step.gate === 'review-cycle-attempt-guard'
+                            || /task-reset/u.test(step.command || '')), variant.id);
                         const restarts = result.steps.filter(step => step.gate === 'restart-review-cycle');
                         if (entry.group === 'prepared-context') {
                             assert.equal(restarts.length, 0, variant.id + ': the authenticated context copy keeps the review attempt');
@@ -81,6 +78,40 @@ for (const kind of ['delete-artifact', 'corrupt-artifact'] as const) {
             } finally { removeWalkDirectory(template); }
         });
 }
+
+test('recompiled-task-evidence keeps the finished code review after an equivalent rebuild without retained test reports',
+    { timeout: 7_200_000 }, async t => {
+        const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
+        assert.ok(baseline);
+        const step = 20;
+        const variants: WalkScenario[] = (['delete-artifact', 'corrupt-artifact'] as const).map(kind => ({
+            ...baseline, id: `review-recovery-${kind}-recompiled-task-evidence`, expectedReviews: {}, expectedModes: [],
+            injection: { seed: 0, baseline: baseline.id, step, gate: 'record-review-result',
+                disturbances: [{ kind, artifact: {
+                    path: 'garda-agent-orchestrator/runtime/reviews/T-WALK-compile-gate.json', kind: 'report' } }] }
+        }));
+        const template = await createWalkTemplate(path.resolve('.'));
+        try {
+            const results = await walkTaskFamily(template, baseline, variants);
+            for (const variant of variants) await t.test(variant.id, () => {
+                const result = results.find(result => result.scenarioId === variant.id);
+                assert.ok(result);
+                assert.equal(result.outcome, 'done', result.detail);
+                assert.deepEqual(result.reviewsByLane, { code: 1, test: 1 });
+                assert.deepEqual(compareWalk(variant, result).map(finding => finding.id + ': ' + finding.summary), [], variant.id);
+                assert.ok(!result.steps.some(step => step.gate === 'review-cycle-attempt-guard'
+                    || /task-reset/u.test(step.command || '')), variant.id);
+                const recovery = result.steps.slice(step + 1);
+                assert.ok(recovery.some(step => step.gate === 'compile-gate' && step.exitCode === 0), variant.id);
+                assert.ok(recovery.some(step => step.gate === 'full-suite-validation' && step.exitCode === 0
+                    && step.output.includes('Rebound existing task-test evidence')), variant.id);
+                for (const type of ['COMPILE_GATE_PASSED', 'FULL_SUITE_VALIDATION_PASSED']) {
+                    assert.equal(result.events.filter(event => event.type === type).length, 2, variant.id + ' ' + type);
+                }
+                assert.ok(!recovery.some(step => step.gate === 'restart-review-cycle'), variant.id);
+            });
+        } finally { removeWalkDirectory(template); }
+    });
 
 test('reset applies the whole recreated artifact batch before an honest startup-evidence handoff',
     { timeout: 7_200_000 }, async () => {
@@ -200,3 +231,152 @@ test('a tampered or missing copy of a recorded review input repeats only that re
             });
         } finally { removeWalkDirectory(template); }
     });
+
+test('evidence of a finished review lost after the review gate repeats only that review',
+    { timeout: 7_200_000 }, async t => {
+        const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
+        assert.ok(baseline);
+        const loss = (kind: 'delete-artifact' | 'corrupt-artifact' | 'stale-artifact', file: string) => ({ kind, artifact: {
+            path: `garda-agent-orchestrator/runtime/reviews/T-WALK-${file}`, kind: 'report' } } satisfies SweepDisturbance);
+        const losses = [
+            { lane: 'code', disturbance: loss('delete-artifact', `code-receipt-${snapshotDigest}.json`) },
+            { lane: 'test', disturbance: loss('corrupt-artifact', `test-artifact-${snapshotDigest}.md`) },
+            { lane: 'code', disturbance: loss('stale-artifact', `code-findings-validation-${snapshotDigest}.json`) }
+        ];
+        const variant = (id: string, disturbances: SweepDisturbance[]): WalkScenario => ({ ...baseline,
+            id: 'closed-evidence-' + id, expectedReviews: {}, expectedModes: [],
+            injection: { seed: 0, baseline: baseline.id, step: 30, gate: 'completion-gate', disturbances } });
+        const beforeCompletion = losses.map(({ disturbance }) => variant(disturbance.kind, [disturbance]));
+        // Without current compile evidence only a coherent restart is possible; it must record the loss as well.
+        const withLostCompile = variant('with-lost-compile', [losses[0].disturbance, loss('corrupt-artifact', 'compile-gate.json')]);
+        // The startup files were rebuilt and compile ran again after the reviews passed: a new cycle, not the closed one.
+        const withLostStartup = variant('lost-startup-and-compile', [loss('delete-artifact', 'rule-pack.json'),
+            loss('corrupt-artifact', 'compile-gate.json')]);
+        // The agent already has the completion command when the file is lost, so completion itself fails on it first.
+        const atCompletion = losses.map(({ disturbance }) => {
+            let applied = false;
+            return { ...variant('at-completion-' + disturbance.kind, []),
+                execute: async (repoRoot: string, step: WalkStep) => {
+                    if (step.gate === 'completion-gate' && !applied) { applied = true; mutateSweepFile(repoRoot, disturbance); }
+                    return false;
+                } } satisfies WalkScenario;
+        });
+        const template = await createWalkTemplate(path.resolve('.'));
+        try {
+            const { closeouts, keepCloseout } = collectCloseouts();
+            const results = await walkTaskFamily(template, baseline, [...beforeCompletion, ...atCompletion,
+                withLostCompile, withLostStartup], keepCloseout);
+            const read = (scenario: WalkScenario) => {
+                const result = results.find(entry => entry.scenarioId === scenario.id);
+                assert.ok(result, scenario.id);
+                // An injected loss replaces the command of its step; without one that step runs completion itself.
+                const injection = scenario.injection!;
+                return { result, recovery: result.steps.slice(injection.step + (injection.disturbances.length ? 1 : 0)) };
+            };
+            for (const [index, scenario] of [...beforeCompletion, ...atCompletion].entries()) await t.test(scenario.id, () => {
+                const { lane, disturbance } = losses[index % losses.length];
+                const completionFailsFirst = index >= losses.length;
+                const { result, recovery } = read(scenario);
+                assert.equal(result.outcome, 'done', result.detail.slice(0, 1200));
+                assert.deepEqual(result.reviewsByLane, { code: lane === 'code' ? 2 : 1, test: lane === 'test' ? 2 : 1 });
+                if (completionFailsFirst) assert.ok(recovery.shift()?.exitCode, 'completion must refuse the lost evidence');
+                else assert.deepEqual(compareWalk(scenario, result).map(finding => finding.id + ': ' + finding.summary), []);
+                assert.match(recovery[0]?.command ?? '', new RegExp(`restart-review-cycle .*--review-type "${lane}".*--review-evidence-only`, 'u'));
+                assert.ok(!recovery.some(step => ['classify-change', 'restart-coherent-cycle'].includes(step.gate ?? '')),
+                    recovery.map(step => step.gate).join(', '));
+                assertLossReported(closeouts.get(scenario.id), { lane, verdict: 'passed', pass: 2, fail: 0,
+                    lostFile: path.basename(disturbance.artifact.path).replace(snapshotDigest, '[0-9a-f]{64}') });
+            });
+            for (const [scenario, codeReviews] of [[withLostCompile, 2], [withLostStartup, 1]] as const) await t.test(scenario.id, () => {
+                const { result } = read(scenario);
+                assert.equal(result.outcome, 'done', result.detail.slice(0, 1200));
+                assert.deepEqual(result.reviewsByLane, { code: codeReviews, test: 1 });
+            });
+        } finally { removeWalkDirectory(template); }
+    });
+
+interface WalkCloseout {
+    report: string;
+    attempts: { review_type: string; pass_count: number; fail_count: number; missing_or_invalid_count: number }[];
+}
+
+function collectCloseouts() {
+    const closeouts = new Map<string, WalkCloseout>();
+    return { closeouts, keepCloseout: ({ scenarioId, outcome }: { scenarioId: string; outcome: string }) => {
+        if (outcome !== 'done') return;
+        // The walk runs inside its fixture, which the next variant replaces.
+        const read = (name: string) => fs.readFileSync(path.resolve('garda-agent-orchestrator/runtime/reviews', name), 'utf8');
+        closeouts.set(scenarioId, { report: read('T-WALK-final-user-report.md'),
+            attempts: JSON.parse(read('T-WALK-final-closeout.json')).review_attempt_summary.review_types });
+    } };
+}
+
+/** The final report names the lost file, and the attempt keeps the result its signed event holds. */
+function assertLossReported(closeout: WalkCloseout | undefined,
+    expected: { lane: string; verdict: string; pass: number; fail: number; lostFile: string }): void {
+    assert.ok(closeout);
+    assert.match(closeout.report, new RegExp(`earlier '${expected.lane}' review that ${expected.verdict} .*${expected.lostFile}`, 'u'));
+    const attempts = closeout.attempts.find(entry => entry.review_type === expected.lane);
+    assert.deepEqual([attempts?.pass_count, attempts?.fail_count, attempts?.missing_or_invalid_count], [expected.pass, expected.fail, 0]);
+}
+
+test('damaged files of a replaced review never end the task', { timeout: 7_200_000 }, async t => {
+    // A FULL repeat stands alone. A DELTA repeat needs the earlier files, so the review that lost them repeats once.
+    const cases = [
+        { scenario: 'test-failed-large-fix-in-source', repeats: { code: 2, test: 2 }, damages: [
+            { lane: 'test', file: 'report', kind: 'delete-artifact', verdict: 'FAILED' },
+            { lane: 'test', file: 'validation', kind: 'stale-artifact', verdict: 'FAILED' },
+            { lane: 'code', file: 'receipt', kind: 'corrupt-artifact', verdict: 'passed' },
+            { lane: 'code', file: 'validation', kind: 'delete-artifact', verdict: 'passed' }] },
+        { scenario: 'test-failed-fixed-in-source', repeats: { code: 3, test: 3 }, damages: [
+            { lane: 'test', file: 'receipt', kind: 'delete-artifact', verdict: 'FAILED' },
+            { lane: 'code', file: 'report', kind: 'corrupt-artifact', verdict: 'passed', beforeNavigation: true }] }
+    ] as const;
+    const template = await createWalkTemplate(path.resolve('.'));
+    try {
+        for (const { scenario: id, repeats, damages } of cases) {
+            const baseline = WALK_SCENARIOS.find(entry => entry.id === id);
+            assert.ok(baseline);
+            const variants = damages.map(damage => {
+                const { lane, file, kind, verdict } = damage, beforeNavigation = 'beforeNavigation' in damage;
+                let lost: string | null = null;
+                const damageOnce = (repoRoot: string) => {
+                    if (lost) return;
+                    const records = readTaskTimelineEvents(repoRoot, 'T-WALK').filter(event => event.event_type === 'REVIEW_RECORDED')
+                        .map(event => event.details as Record<string, unknown>).filter(details => details.review_type === lane);
+                    assert.equal(records.length, 2);
+                    const snapshot = String(file === 'validation' ? (records[0].review_findings_validation as Record<string, unknown>).snapshot_path
+                        : records[0][file === 'report' ? 'review_artifact_snapshot_path' : 'receipt_snapshot_path']);
+                    lost = path.basename(snapshot);
+                    mutateSweepFile(repoRoot, { kind, artifact: { kind: 'report', path: path.relative(repoRoot, path.resolve(repoRoot, snapshot)) } });
+                };
+                const scenario: WalkScenario = { ...baseline, id: `replaced-${lane}-${file}-${kind}-${id}`, expectedReviews: {}, expectedModes: [],
+                    injection: { seed: 0, baseline: baseline.id, step: 49, disturbances: [],
+                        gate: beforeNavigation ? 'restart-review-cycle' : 'completion-gate' },
+                    // Damaged before next-step is asked, or after it has already named completion.
+                    ...(beforeNavigation ? { prepare: async (repoRoot: string, steps: readonly WalkStep[]) => {
+                        if (steps.length === 49) damageOnce(repoRoot);
+                    } } : { execute: async (repoRoot: string, step: WalkStep) => {
+                        if (step.gate === 'completion-gate') damageOnce(repoRoot);
+                        return false;
+                    } }) };
+                return { scenario, lane, verdict, beforeNavigation, lostFile: () => lost };
+            });
+            const { closeouts, keepCloseout } = collectCloseouts();
+            const results = await walkTaskFamily(template, baseline, variants.map(variant => variant.scenario), keepCloseout);
+            for (const { scenario, lane, verdict, beforeNavigation, lostFile } of variants) await t.test(scenario.id, () => {
+                const result = results.find(entry => entry.scenarioId === scenario.id);
+                assert.ok(result);
+                assert.equal(result.outcome, 'done', result.detail.slice(0, 1200));
+                assert.deepEqual(result.reviewsByLane, repeats);
+                const lost = lostFile();
+                assert.ok(lost);
+                // The first test review failed in both scenarios.
+                const fail = lane === 'test' ? 1 : 0;
+                assertLossReported(closeouts.get(scenario.id), { lane, verdict, pass: repeats[lane] - fail, fail, lostFile: lost });
+                if (beforeNavigation) assert.match(result.steps[49].command ?? '',
+                    new RegExp(`restart-review-cycle .*--review-type "${lane}".*--review-evidence-only`, 'u'));
+            });
+        }
+    } finally { removeWalkDirectory(template); }
+});

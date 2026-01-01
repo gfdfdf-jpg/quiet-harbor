@@ -15,7 +15,6 @@ import {
 import {
     buildBudgetForecast,
     buildBudgetComparison,
-    formatBudgetForecastText,
     resolveRiskAwareDepth,
     resolveCompressionProfile,
     type BudgetForecastInput,
@@ -31,10 +30,6 @@ import {
     groupMatchingLines,
     formatGroupedLines
 } from '../../../src/gate-runtime/output-filters';
-
-// ============================================================================
-// buildOutputTelemetry — golden output shape
-// ============================================================================
 
 test('golden: buildOutputTelemetry passthrough shape', () => {
     const raw = ['line one', 'line two', 'line three'];
@@ -116,10 +111,6 @@ test('golden: buildOutputTelemetry empty input', () => {
     assert.equal(result.estimated_saved_chars, 0);
 });
 
-// ============================================================================
-// formatVisibleSavingsLine — golden output patterns
-// ============================================================================
-
 test('golden: formatVisibleSavingsLine produces expected format', () => {
     const telemetry = buildOutputTelemetry(
         Array.from({ length: 50 }, (_, i) => `output line ${i} with some content for estimation`),
@@ -147,10 +138,6 @@ test('golden: formatVisibleSavingsLine respects custom label', () => {
     assert.ok(line !== null);
     assert.match(line!, /^\[compile-gate\] suppressed ~\d+ chars \(~\d+%\); token estimate ~\d+$/);
 });
-
-// ============================================================================
-// buildBudgetForecast — golden output shape
-// ============================================================================
 
 test('golden: buildBudgetForecast shape with single review', () => {
     const input: BudgetForecastInput = {
@@ -258,59 +245,6 @@ test('golden: buildBudgetForecast zero-file zero-line', () => {
     assert.equal(forecast.compile_gate_estimated_tokens, 300);
 });
 
-// ============================================================================
-// formatBudgetForecastText — golden output lines
-// ============================================================================
-
-test('golden: formatBudgetForecastText structure', () => {
-    const forecast = buildBudgetForecast({
-        taskId: 'T-FMT',
-        requestedDepth: 1,
-        effectiveDepth: 2,
-        pathMode: 'FULL_PATH',
-        changedFilesCount: 2,
-        changedLinesTotal: 30,
-        requiredReviews: { code: true, test: true },
-        tokenEconomyEnabled: true,
-        tokenEconomyEnabledDepths: [1, 2]
-    });
-    const text = formatBudgetForecastText(forecast);
-    const lines = text.split('\n');
-
-    assert.match(lines[0], /^Budget Forecast:$/);
-    assert.match(lines[1], /Depth: 1 -> 2 \(escalated\)/);
-    assert.match(lines[2], /PathMode: FULL_PATH/);
-    assert.match(lines[3], /Scope: 2 files, 30 lines/);
-    assert.match(lines[4], /Required reviews: code, test/);
-    assert.ok(lines.some(l => /code: ~\d+ tokens/.test(l)));
-    assert.ok(lines.some(l => /test: ~\d+ tokens/.test(l)));
-    assert.ok(lines.some(l => /Compile gate: ~\d+ tokens/.test(l)));
-    assert.ok(lines.some(l => /Total forecast: ~\d+ tokens/.test(l)));
-    assert.ok(lines.some(l => /Token economy savings estimate: ~\d+ tokens/.test(l)));
-    assert.ok(lines.some(l => /Effective forecast: ~\d+ tokens/.test(l)));
-});
-
-test('golden: formatBudgetForecastText no escalation', () => {
-    const forecast = buildBudgetForecast({
-        taskId: 'T-FMT2',
-        requestedDepth: 2,
-        effectiveDepth: 2,
-        pathMode: 'FULL_PATH',
-        changedFilesCount: 1,
-        changedLinesTotal: 10,
-        requiredReviews: { code: true },
-        tokenEconomyEnabled: false
-    });
-    const text = formatBudgetForecastText(forecast);
-    assert.match(text, /Depth: 2\n/);
-    assert.ok(!text.includes('escalated'));
-    assert.ok(!text.includes('Token economy savings'));
-});
-
-// ============================================================================
-// buildBudgetComparison — golden output shape
-// ============================================================================
-
 test('golden: buildBudgetComparison with forecast', () => {
     const forecast = buildBudgetForecast({
         taskId: 'T-CMP',
@@ -353,10 +287,6 @@ test('golden: buildBudgetComparison without forecast', () => {
     assert.equal(result.forecast_accuracy_ratio, null);
     assert.equal(result.summary_line, 'no forecast data');
 });
-
-// ============================================================================
-// resolveRiskAwareDepth — golden compression profiles
-// ============================================================================
 
 test('golden: resolveRiskAwareDepth low risk', () => {
     const triggers: RiskTriggers = {
@@ -415,10 +345,6 @@ test('golden: resolveRiskAwareDepth high risk (security)', () => {
     assert.ok(result.compression.promotion_triggers.length >= 3);
 });
 
-// ============================================================================
-// resolveCompressionProfile — golden risk-level profiles
-// ============================================================================
-
 test('golden: resolveCompressionProfile low risk keeps full compression', () => {
     const triggers: RiskTriggers = {
         db: false, security: false, refactor: false, api: false,
@@ -448,10 +374,6 @@ test('golden: resolveCompressionProfile high risk disables all stripping', () =>
     assert.equal(profile.scoped_diffs, true);
     assert.ok(profile.promotion_triggers.length >= 3);
 });
-
-// ============================================================================
-// compactMarkdownContent — golden compaction behavior
-// ============================================================================
 
 test('golden: compactMarkdownContent passthrough without options', () => {
     const input = '# Title\n\nSome paragraph.\n\n## Section\n\nMore text.\n';
@@ -577,10 +499,6 @@ test('golden: compactMarkdownContent empty input', () => {
     assert.equal(result.removed_code_blocks, 0);
 });
 
-// ============================================================================
-// normalizeErrorSignature — golden normalization patterns
-// ============================================================================
-
 test('golden: normalizeErrorSignature strips file path prefix', () => {
     const sig = normalizeErrorSignature('src/main/java/App.java:42:10: error: cannot find symbol');
     assert.equal(sig, 'error: cannot find symbol');
@@ -607,10 +525,6 @@ test('golden: normalizeErrorSignature preserves bare error text', () => {
     const sig = normalizeErrorSignature('COMPILATION ERROR');
     assert.equal(sig, 'COMPILATION ERROR');
 });
-
-// ============================================================================
-// groupMatchingLines + formatGroupedLines — golden grouping behavior
-// ============================================================================
 
 test('golden: groupMatchingLines deduplication and format', () => {
     const lines = [
@@ -669,10 +583,6 @@ test('golden: formatGroupedLines single-count entries have no prefix', () => {
     assert.equal(formatted[1], 'error: another unique');
 });
 
-// ============================================================================
-// Token telemetry invariants across estimators
-// ============================================================================
-
 test('golden: buildOutputTelemetry savings invariant holds across estimators', () => {
     const raw = Array.from({ length: 40 }, (_, i) => `diagnostic line ${i}: some verbose output content here`);
     const filtered = raw.slice(0, 5);
@@ -688,10 +598,6 @@ test('golden: buildOutputTelemetry savings invariant holds across estimators', (
         assert.ok(filteredTokens <= rawTokens, `filtered must not exceed raw for ${estimator}`);
     }
 });
-
-// ============================================================================
-// Budget forecast invariant: total = reviews + compile
-// ============================================================================
 
 test('golden: budget forecast total equals sum of parts', () => {
     const configs: BudgetForecastInput[] = [

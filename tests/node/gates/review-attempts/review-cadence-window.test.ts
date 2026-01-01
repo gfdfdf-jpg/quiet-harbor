@@ -76,7 +76,7 @@ function assertMatches(source: Buffer, bounds: BoundedJsonlTailLimits): void {
     }
 }
 
-test('matches native byte line event and parse limits with first-test and both checklist modes', () => {
+test('the cadence reader keeps the same bytes, lines and events as the bounded history reader', () => {
     const source = jsonl([checklist('PASS'), review('test'), checklist('WARN'), review('code'),
         noise('\u{1f642}\u00e9'.repeat(12)), checklist('pending-validation'), review('test'), review('code', false), noise()]);
     for (const maxBytes of [1, 2, 30, 100, source.length - 1, source.length, source.length + 1])
@@ -86,7 +86,7 @@ test('matches native byte line event and parse limits with first-test and both c
         [review('test'), checklist('PENDING_VALIDATION'), review('code')]]) assertMatches(jsonl(events), limits);
 });
 
-test('unrelated append evictions include exact-line-start cutoffs and missing final newline', () => {
+test('the cadence stays correct when an added event pushes older ones out of the window', () => {
     for (const events of [[review('test'), checklist('PASS'), review('test')], [checklist('PASS'), review('code')]]) {
         const before = jsonl(events), after = Buffer.concat([before, jsonl([noise('x'.repeat(250))])]);
         const bounds = { ...limits, maxBytes: after.length - JSON.stringify(events[0]).length - 1 };
@@ -95,7 +95,7 @@ test('unrelated append evictions include exact-line-start cutoffs and missing fi
     }
 });
 
-test('raw offsets preserve malformed UTF-8 CRLF blank lines and invalid-JSON stopping', () => {
+test('the cadence window handles invalid UTF-8, blank lines and invalid JSON like the history reader', () => {
     const prefix = Buffer.concat([Buffer.from('{"event_type":"UNRELATED","details":{"text":"'),
         Buffer.from([0xff]), Buffer.from('"}}\r\n\r\n')]);
     const source = Buffer.concat([prefix, jsonl([review('test'), checklist('PASS')], '\r\n')]);
@@ -105,7 +105,7 @@ test('raw offsets preserve malformed UTF-8 CRLF blank lines and invalid-JSON sto
     for (const maxParseAttempts of [1, 2, 3, 4, 8]) assertMatches(invalid, { ...limits, maxParseAttempts });
 });
 
-test('missing proof stays legacy fallback only while selected; lookup has fixed probes and no replay', () => {
+test('an old record without a cadence flag disables the window only while it is inside it, and a lookup has a fixed cost', () => {
     const legacy = { event_type: 'REVIEW_RECORDED', details: { verdict_token: 'REVIEW FAILED', review_type: 'test' } };
     const source = jsonl([legacy, checklist('PASS'), review('code')]);
     assert.equal(accumulator(source).finish(source.length, true).available, false);
@@ -129,7 +129,7 @@ function files(t: TestContext) {
     return { root, report, auth };
 }
 
-test('producer bit keeps verdict precedence and Markdown semantics distinct from guard JSON failure', t => {
+test('the recorded cadence result follows the verdict before the report text and ignores JSON findings', t => {
     const { report } = files(t);
     assert.equal(reviewCadenceFailedFromDetails({ verdict_token: 'REVIEW PASSED', status: 'REVIEW FAILED' }), false);
     assert.equal(reviewCadenceFailedFromDetails({ status: 'TEST REVIEW FAILED' }), true);
@@ -138,7 +138,7 @@ test('producer bit keeps verdict precedence and Markdown semantics distinct from
     assert.equal(reviewCadenceFailedFromDetails({ review_artifact_snapshot_path: report }), false);
 });
 
-test('native HMAC binds cadence bit to exact task source and redacted record facts', t => {
+test('a signed cadence result is valid only for its own task, record and key', t => {
     const { report, auth } = files(t), taskId = 'T-CADENCE';
     const details = sealReviewCadenceAdmission(auth, taskId, { review_type: 'code',
         review_artifact_snapshot_path: report, review_artifact_snapshot_sha256: hash(fs.readFileSync(report)) });
@@ -151,7 +151,7 @@ test('native HMAC binds cadence bit to exact task source and redacted record fac
     assert.throws(() => validateReviewCadenceAdmission({ ...auth, key: Buffer.alloc(32, 8) }, taskId, event), /authentication/iu);
 });
 
-test('one head certificate advances on native append and rejects rehashed forged bits', t => {
+test('the cadence certificate follows an added event and refuses a forged record', t => {
     const { root, report, auth } = files(t), taskId = 'T-CADENCE-HEAD';
     const details = sealReviewCadenceAdmission(auth, taskId, { review_type: 'test', review_artifact_snapshot_path: report });
     appendTaskEvent(root, taskId, 'REVIEW_RECORDED', 'PASS', 'Admitted.', details, { actor: 'gate' });

@@ -115,12 +115,14 @@ export function seedProjectMemoryFromTemplate(options: ProjectMemorySeedOptions)
     if (!dryRun) {
         ensureContainedDirectory(liveRoot, liveDir);
     }
+    // Before the first install a preview has no live directory yet, so its paths are checked from the bundle.
+    const destinationRoot = dryRun && !pathExists(liveRoot) ? path.dirname(liveRoot) : liveRoot;
 
     for (const fileName of PROJECT_MEMORY_REQUIRED_FILE_NAMES) {
         const templatePath = path.join(templateDir, fileName);
         const destinationPath = path.join(liveDir, fileName);
         bindContainedDestination(path.parse(path.resolve(templateRoot)).root, templatePath);
-        bindContainedDestination(liveRoot, destinationPath);
+        bindContainedDestination(destinationRoot, destinationPath);
         if (pathExists(destinationPath)) {
             preservedFiles.push(fileName);
             if (pathExists(templatePath)) {

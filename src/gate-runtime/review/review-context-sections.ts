@@ -3,7 +3,7 @@ import { DEFAULT_TOKEN_ESTIMATOR, estimateTokenCount, LEGACY_TOKEN_ESTIMATOR } f
 import { compactMarkdownContent, type CompactMarkdownOptions } from './review-context-compaction';
 
 /**
- * Build a rule context artifact, matching Python build_rule_context_artifact.
+ * Build a rule context artifact.
  * Returns metadata without writing files (caller handles IO for testability).
  */
 export interface ReviewContextSourceFile {

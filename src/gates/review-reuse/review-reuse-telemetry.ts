@@ -4,8 +4,6 @@ export {
     getReviewReuseTelemetryDetails
 } from './review-reuse-telemetry-normalization';
 export {
-    findMatchingHistoricalReviewRecordedTelemetryEvent,
-    findMatchingReviewReuseRecordedTelemetryEvent,
     validateHistoricalReviewRecordedTelemetryEventMatch,
     validateReviewReuseRecordedEventMatch
 } from './review-reuse-telemetry-events';

@@ -1,34 +1,33 @@
-import * as fs from 'node:fs';
+import { readInvocationTextFile } from '../core/invocation-file-observation';
 import * as path from 'node:path';
 import { sha256RedactedJsonPayload } from '../core/redaction';
 import { isPlainRecord } from '../core/records';
-import { BUILT_IN_REVIEW_TYPE_IDS } from '../core/review-catalog';
 import { normalizePath } from '../gates/shared/helpers';
+import {
+    normalizedStringList,
+    validateReviewRemediationModePolicy,
+    type ReviewRemediationModePolicy
+} from './review-remediation-mode-policy-model';
 import type { ReviewRemediationDeltaCategory } from './review-remediation-rerun-policy';
 
-export const LEGACY_REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES = Object.freeze([
-    'code',
-    'refactor',
-    'test'
-] as const);
-
-export const REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES = Object.freeze([
-    ...BUILT_IN_REVIEW_TYPE_IDS
-].sort());
-
-export const REVIEW_REMEDIATION_REVIEW_TYPE_ID_PATTERN =
-    '^(?=.{1,48}$)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$';
-
-const REVIEW_REMEDIATION_REVIEW_TYPE_ID_REGEX = new RegExp(
+export {
+    buildDefaultReviewRemediationModePolicy,
+    getReviewRemediationModePolicyViolations,
+    LEGACY_REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES,
+    migrateReviewRemediationModePolicyLaneDefaults,
+    missingReviewRemediationModePolicyWarning,
+    resolveReviewRemediationModePolicyFromProfile,
+    resolveReviewRemediationModePolicyFromSnapshot,
+    REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES,
+    REVIEW_REMEDIATION_FORCE_FULL_CATEGORIES,
     REVIEW_REMEDIATION_REVIEW_TYPE_ID_PATTERN,
-    'u'
-);
-
-export const REVIEW_REMEDIATION_FORCE_FULL_CATEGORIES = Object.freeze([
-    'ambiguous',
-    'generated_churn',
-    'global'
-] as const);
+    summarizeReviewRemediationModePolicy,
+    validateReviewRemediationModePolicy,
+    type ReviewRemediationModePolicy,
+    type ReviewRemediationModePolicyResolution,
+    type ReviewRemediationModePolicySummary,
+    type ReviewRemediationModePolicyValidationOptions
+} from './review-remediation-mode-policy-model';
 
 export const REVIEW_REMEDIATION_PROTECTED_BOUNDARY_SIGNALS = Object.freeze([
     'api_contract',
@@ -63,39 +62,6 @@ export const PROTECTED_BOUNDARY_SIGNAL_OWNERS: Readonly<Partial<Record<ReviewRem
     security: 'security'
 });
 
-export interface ReviewRemediationModePolicy {
-    schema_version: 1 | 2;
-    policy_id: 'conservative_review_remediation_mode_v1';
-    initial_review_mode: 'FULL';
-    delta_eligible_review_types: string[];
-    force_full_categories: ReviewRemediationDeltaCategory[];
-    max_delta_changed_files: number;
-    max_delta_changed_lines: number;
-    max_consecutive_delta_reviews: number;
-}
-
-export interface ReviewRemediationModePolicyResolution {
-    policy: ReviewRemediationModePolicy;
-    diagnostics: string[];
-    legacy_fallback: boolean;
-}
-
-export interface ReviewRemediationModePolicyValidationOptions {
-    allowedReviewTypeIds?: readonly string[];
-}
-
-export interface ReviewRemediationModePolicySummary {
-    configured: boolean;
-    legacy_full_only: boolean;
-    policy_id: ReviewRemediationModePolicy['policy_id'];
-    initial_review_mode: 'FULL';
-    delta_eligible_review_types: string[];
-    max_delta_changed_files: number;
-    max_delta_changed_lines: number;
-    max_consecutive_delta_reviews: number;
-    diagnostics: string[];
-}
-
 export interface ReviewRemediationModeAssessment {
     policy_id: ReviewRemediationModePolicy['policy_id'];
     policy_sha256: string;
@@ -118,41 +84,6 @@ export function resolveReviewRemediationScopeReviewTypes<T>(
 ): T | null {
     return assessment?.scope_review_types ?? null;
 }
-
-const POLICY_KEYS = [
-    'schema_version',
-    'policy_id',
-    'initial_review_mode',
-    'delta_eligible_review_types',
-    'force_full_categories',
-    'max_delta_changed_files',
-    'max_delta_changed_lines',
-    'max_consecutive_delta_reviews'
-] as const;
-
-const MAX_DELTA_CHANGED_FILES_SAFETY_CEILING = 4;
-const MAX_DELTA_CHANGED_LINES_SAFETY_CEILING = 240;
-const MAX_CONSECUTIVE_DELTA_REVIEWS_SAFETY_CEILING = 3;
-
-const DEFAULT_POLICY: ReviewRemediationModePolicy = {
-    schema_version: 2,
-    policy_id: 'conservative_review_remediation_mode_v1',
-    initial_review_mode: 'FULL',
-    delta_eligible_review_types: [...REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES],
-    force_full_categories: [...REVIEW_REMEDIATION_FORCE_FULL_CATEGORIES],
-    max_delta_changed_files: 4,
-    max_delta_changed_lines: 240,
-    max_consecutive_delta_reviews: 3
-};
-
-const LEGACY_FALLBACK_DIAGNOSTIC =
-    'Legacy task profile policy snapshot missing review_remediation_mode_policy; resolved fail-closed to FULL-only remediation.';
-
-const LEGACY_PROFILE_FALLBACK_DIAGNOSTIC =
-    'is missing review_remediation_mode_policy; remediation reviews remain FULL-only until an explicit compatible policy is configured.';
-
-const LEGACY_SCHEMA_FALLBACK_DIAGNOSTIC =
-    'uses review_remediation_mode_policy schema version 1; remediation reviews remain FULL-only until init migrates the policy to schema version 2.';
 
 const DENY_ONLY_PATH_SIGNALS: ReadonlyArray<{
     signal: ReviewRemediationProtectedBoundarySignal;
@@ -182,27 +113,11 @@ const REVIEW_POLICY_LIVE_CONFIG_PATH_PATTERN =
 function isGardaSourceRepository(repoRoot: string | undefined): boolean {
     if (!repoRoot) return false;
     try {
-        const metadata: unknown = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+        const metadata: unknown = JSON.parse(readInvocationTextFile(path.join(repoRoot, 'package.json')));
         return isPlainRecord(metadata) && metadata.name === 'garda-agent-orchestrator';
     } catch {
         return false;
     }
-}
-
-function clonePolicy(policy: ReviewRemediationModePolicy): ReviewRemediationModePolicy {
-    return {
-        ...policy,
-        delta_eligible_review_types: [...policy.delta_eligible_review_types],
-        force_full_categories: [...policy.force_full_categories]
-    };
-}
-
-function normalizedStringList(value: unknown): string[] | null {
-    if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
-        return null;
-    }
-    const normalized = [...new Set(value.map((entry) => entry.trim().toLowerCase()).filter(Boolean))].sort();
-    return JSON.stringify(normalized) === JSON.stringify(value) ? normalized : null;
 }
 
 function canonicalStringList(value: unknown): string[] | null {
@@ -211,38 +126,6 @@ function canonicalStringList(value: unknown): string[] | null {
     }
     const canonical = [...new Set(value.map((entry) => entry.trim()).filter(Boolean))].sort();
     return JSON.stringify(canonical) === JSON.stringify(value) ? canonical : null;
-}
-
-function isPositiveInteger(value: unknown): value is number {
-    return typeof value === 'number' && Number.isInteger(value) && value >= 1;
-}
-
-function resolveDefaultReviewTypeIds(
-    options: ReviewRemediationModePolicyValidationOptions
-): string[] {
-    if (!options.allowedReviewTypeIds) {
-        return [...REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES];
-    }
-    const reviewTypeIds = [...new Set([
-        ...REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES,
-        ...options.allowedReviewTypeIds.map((reviewType) => reviewType.trim().toLowerCase())
-    ])].filter(Boolean).sort();
-    const invalid = reviewTypeIds.filter((reviewType) => (
-        !REVIEW_REMEDIATION_REVIEW_TYPE_ID_REGEX.test(reviewType)
-    ));
-    if (invalid.length > 0) {
-        throw new Error(`Review catalog contains invalid review lane identifiers: ${invalid.join(', ')}.`);
-    }
-    return reviewTypeIds;
-}
-
-export function buildDefaultReviewRemediationModePolicy(
-    options: ReviewRemediationModePolicyValidationOptions = {}
-): ReviewRemediationModePolicy {
-    return {
-        ...clonePolicy(DEFAULT_POLICY),
-        delta_eligible_review_types: resolveDefaultReviewTypeIds(options)
-    };
 }
 
 export function hasReviewRemediationPolicySourceChange(
@@ -255,222 +138,6 @@ export function hasReviewRemediationPolicySourceChange(
             || (REVIEW_POLICY_SOURCE_PATH_PATTERNS.some((pattern) => pattern.test(filePath))
                 && (isGardaSource ??= isGardaSourceRepository(repoRoot)));
     });
-}
-
-export function getReviewRemediationModePolicyViolations(
-    value: unknown,
-    options: ReviewRemediationModePolicyValidationOptions = {}
-): string[] {
-    if (!isPlainRecord(value)) {
-        return ['review_remediation_mode_policy must be a JSON object.'];
-    }
-    const violations: string[] = [];
-    for (const key of POLICY_KEYS) {
-        if (!Object.prototype.hasOwnProperty.call(value, key)) {
-            violations.push(`review_remediation_mode_policy.${key} is required.`);
-        }
-    }
-    for (const key of Object.keys(value)) {
-        if (!(POLICY_KEYS as readonly string[]).includes(key)) {
-            violations.push(`review_remediation_mode_policy.${key} is not allowed.`);
-        }
-    }
-    if (value.schema_version !== 1 && value.schema_version !== 2) {
-        violations.push('review_remediation_mode_policy.schema_version must be 1 or 2.');
-    }
-    if (value.policy_id !== 'conservative_review_remediation_mode_v1') {
-        violations.push(
-            'review_remediation_mode_policy.policy_id must be "conservative_review_remediation_mode_v1".'
-        );
-    }
-    if (value.initial_review_mode !== 'FULL') {
-        violations.push('review_remediation_mode_policy.initial_review_mode must be FULL.');
-    }
-    const eligibleReviewTypes = normalizedStringList(value.delta_eligible_review_types);
-    if (!eligibleReviewTypes) {
-        violations.push(
-            'review_remediation_mode_policy.delta_eligible_review_types must be a canonical array.'
-        );
-    } else {
-        if (value.schema_version === 1 && eligibleReviewTypes.length === 0) {
-            violations.push(
-                'review_remediation_mode_policy.delta_eligible_review_types must be non-empty for schema version 1.'
-            );
-        }
-        const structurallyUnsupported = eligibleReviewTypes.filter((reviewType) => (
-            value.schema_version === 1
-                ? !(LEGACY_REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES as readonly string[]).includes(reviewType)
-                : !REVIEW_REMEDIATION_REVIEW_TYPE_ID_REGEX.test(reviewType)
-        ));
-        if (structurallyUnsupported.length > 0) {
-            violations.push(
-                'review_remediation_mode_policy.delta_eligible_review_types contains invalid or unsupported ' +
-                `schema-${String(value.schema_version)} review lane identifiers: ${structurallyUnsupported.join(', ')}.`
-            );
-        }
-        if (value.schema_version === 2 && options.allowedReviewTypeIds) {
-            const allowedReviewTypeIds = new Set(options.allowedReviewTypeIds);
-            const absentFromCatalog = eligibleReviewTypes.filter((reviewType) => (
-                REVIEW_REMEDIATION_REVIEW_TYPE_ID_REGEX.test(reviewType)
-                && !allowedReviewTypeIds.has(reviewType)
-            ));
-            if (absentFromCatalog.length > 0) {
-                violations.push(
-                    'review_remediation_mode_policy.delta_eligible_review_types contains review lanes ' +
-                    `absent from the review catalog: ${absentFromCatalog.join(', ')}.`
-                );
-            }
-        }
-    }
-    const forceFullCategories = normalizedStringList(value.force_full_categories);
-    if (!forceFullCategories) {
-        violations.push(
-            'review_remediation_mode_policy.force_full_categories must be a canonical array.'
-        );
-    } else {
-        const missing = REVIEW_REMEDIATION_FORCE_FULL_CATEGORIES.filter((category) => (
-            !forceFullCategories.includes(category)
-        ));
-        const unsupported = forceFullCategories.filter((category) => (
-            !(REVIEW_REMEDIATION_FORCE_FULL_CATEGORIES as readonly string[]).includes(category)
-        ));
-        if (missing.length > 0) {
-            violations.push(
-                `review_remediation_mode_policy.force_full_categories cannot omit mandatory floors: ${missing.join(', ')}.`
-            );
-        }
-        if (unsupported.length > 0) {
-            violations.push(
-                `review_remediation_mode_policy.force_full_categories contains unsupported categories: ${unsupported.join(', ')}.`
-            );
-        }
-    }
-    for (const [key, safetyCeiling] of [
-        ['max_delta_changed_files', MAX_DELTA_CHANGED_FILES_SAFETY_CEILING],
-        ['max_delta_changed_lines', MAX_DELTA_CHANGED_LINES_SAFETY_CEILING],
-        ['max_consecutive_delta_reviews', MAX_CONSECUTIVE_DELTA_REVIEWS_SAFETY_CEILING]
-    ] as const) {
-        const candidate = value[key];
-        if (!isPositiveInteger(candidate)) {
-            violations.push(`review_remediation_mode_policy.${key} must be a positive integer.`);
-        } else if (candidate > safetyCeiling) {
-            violations.push(
-                `review_remediation_mode_policy.${key} cannot exceed mandatory safety ceiling ${safetyCeiling}.`
-            );
-        }
-    }
-    return violations;
-}
-
-export function validateReviewRemediationModePolicy(
-    value: unknown,
-    options: ReviewRemediationModePolicyValidationOptions = {}
-): ReviewRemediationModePolicy {
-    const violations = getReviewRemediationModePolicyViolations(value, options);
-    if (violations.length > 0) {
-        throw new Error(`Review remediation mode policy is invalid: ${violations.join(' ')}`);
-    }
-    return clonePolicy(value as unknown as ReviewRemediationModePolicy);
-}
-
-export function migrateReviewRemediationModePolicyLaneDefaults(
-    value: unknown,
-    options: ReviewRemediationModePolicyValidationOptions = {}
-): unknown {
-    if (!isPlainRecord(value) || value.schema_version !== 1) {
-        return value;
-    }
-    if (getReviewRemediationModePolicyViolations(value).length > 0) {
-        return value;
-    }
-    const legacyEligibleReviewTypes = normalizedStringList(value.delta_eligible_review_types) ?? [];
-    const newlyEligibleReviewTypes = resolveDefaultReviewTypeIds(options).filter((reviewType) => (
-        !(LEGACY_REVIEW_REMEDIATION_DELTA_ELIGIBLE_REVIEW_TYPES as readonly string[]).includes(reviewType)
-    ));
-    return {
-        ...value,
-        schema_version: 2,
-        delta_eligible_review_types: [...new Set([
-            ...legacyEligibleReviewTypes,
-            ...newlyEligibleReviewTypes
-        ])].sort()
-    };
-}
-
-export function resolveReviewRemediationModePolicyFromProfile(
-    value: unknown,
-    profileName: string,
-    options: ReviewRemediationModePolicyValidationOptions = {}
-): ReviewRemediationModePolicyResolution {
-    if (value === undefined) {
-        return {
-            policy: buildDefaultReviewRemediationModePolicy(),
-            diagnostics: [`Profile '${profileName}' ${LEGACY_PROFILE_FALLBACK_DIAGNOSTIC}`],
-            legacy_fallback: true
-        };
-    }
-    const policy = validateReviewRemediationModePolicy(value, options);
-    if (policy.schema_version === 1) {
-        return {
-            policy,
-            diagnostics: [`Profile '${profileName}' ${LEGACY_SCHEMA_FALLBACK_DIAGNOSTIC}`],
-            legacy_fallback: true
-        };
-    }
-    return {
-        policy,
-        diagnostics: [
-            `Profile '${profileName}' explicitly enables conservative FULL/DELTA remediation ` +
-            `with policy '${policy.policy_id}'.`
-        ],
-        legacy_fallback: false
-    };
-}
-
-export function resolveReviewRemediationModePolicyFromSnapshot(
-    snapshot: unknown
-): ReviewRemediationModePolicyResolution {
-    if (!isPlainRecord(snapshot) || snapshot.review_remediation_mode_policy === undefined) {
-        return {
-            policy: buildDefaultReviewRemediationModePolicy(),
-            diagnostics: [LEGACY_FALLBACK_DIAGNOSTIC],
-            legacy_fallback: true
-        };
-    }
-    const diagnostics = Array.isArray(snapshot.review_remediation_mode_policy_diagnostics)
-        ? snapshot.review_remediation_mode_policy_diagnostics.map((entry) => String(entry))
-        : [];
-    const policy = validateReviewRemediationModePolicy(snapshot.review_remediation_mode_policy);
-    if (policy.schema_version === 1) {
-        return {
-            policy,
-            diagnostics: [...diagnostics, `Task profile snapshot ${LEGACY_SCHEMA_FALLBACK_DIAGNOSTIC}`],
-            legacy_fallback: true
-        };
-    }
-    return {
-        policy,
-        diagnostics,
-        legacy_fallback: false
-    };
-}
-
-export function summarizeReviewRemediationModePolicy(
-    resolution: ReviewRemediationModePolicyResolution
-): ReviewRemediationModePolicySummary {
-    return {
-        configured: !resolution.legacy_fallback,
-        legacy_full_only: resolution.legacy_fallback,
-        policy_id: resolution.policy.policy_id,
-        initial_review_mode: resolution.policy.initial_review_mode,
-        delta_eligible_review_types: resolution.legacy_fallback
-            ? []
-            : [...resolution.policy.delta_eligible_review_types],
-        max_delta_changed_files: resolution.policy.max_delta_changed_files,
-        max_delta_changed_lines: resolution.policy.max_delta_changed_lines,
-        max_consecutive_delta_reviews: resolution.policy.max_consecutive_delta_reviews,
-        diagnostics: [...resolution.diagnostics]
-    };
 }
 
 function booleanRecord(value: unknown): Record<string, unknown> {
@@ -508,6 +175,38 @@ export function collectReviewRemediationProtectedBoundarySignals(options: {
     return [...signals].sort();
 }
 
+/**
+ * FULL reasons that belong to the review the fix is measured from rather than to the fix itself: that review's DELTA
+ * chain, the size of the fix since that review and its lane eligibility. Every other review measures the fix from its
+ * own last review, so these reasons never make another review FULL. Anything else stays shared and keeps every review FULL.
+ */
+const LANE_OWN_FULL_REVIEW_REASON_PATTERNS: readonly RegExp[] = [
+    /^periodic FULL review is due after \d+ consecutive DELTA reviews$/u,
+    /^remediation delta changes \d+ (?:files|lines), above bound \d+$/u,
+    /^review lane '[^']+' is not DELTA-eligible$/u
+];
+
+export const PRIVATE_TEST_LINE_LIMIT_FULL_REASON = 'private test remediation exceeds the retained per-file line limit';
+export const PRIVATE_TEST_LINE_LIMIT_SCOPE_REVIEWS = ['refactor', 'security'] as const;
+
+export function hasOnlyLaneOwnFullReviewReasons(delta: {
+    review_type?: string;
+    file_deltas?: readonly { category: string; reason: string }[];
+    full_review_required: boolean;
+    full_review_reasons: readonly string[];
+    mode_policy_assessment?: { scope_review_types?: readonly string[] | null } | null;
+}): boolean {
+    const scope = resolveReviewRemediationScopeReviewTypes(delta.mode_policy_assessment);
+    if (!delta.full_review_required || !delta.full_review_reasons.length || scope === null) return false;
+    const privateTestLineLimit = delta.review_type === 'test'
+        && delta.full_review_reasons.includes(PRIVATE_TEST_LINE_LIMIT_FULL_REASON)
+        && delta.file_deltas?.some(entry => entry.category === 'leaf_test' && entry.reason === PRIVATE_TEST_LINE_LIMIT_FULL_REASON)
+        && PRIVATE_TEST_LINE_LIMIT_SCOPE_REVIEWS.every(type => scope.includes(type));
+    return delta.full_review_reasons.every((reason) => LANE_OWN_FULL_REVIEW_REASON_PATTERNS.some((pattern) => pattern.test(reason))
+            || (privateTestLineLimit && (reason === PRIVATE_TEST_LINE_LIMIT_FULL_REASON
+                || reason === 'remediation changed-line impact is unavailable')));
+}
+
 export function evaluateReviewRemediationMode(options: {
     policy: ReviewRemediationModePolicy;
     legacyFallback?: boolean;
@@ -526,7 +225,6 @@ export function evaluateReviewRemediationMode(options: {
     existingFullReviewReasons?: readonly string[];
 }): ReviewRemediationModeAssessment {
     const policy = validateReviewRemediationModePolicy(options.policy);
-    const reviewType = String(options.reviewType || '').trim().toLowerCase();
     const fullReviewReasons = new Set<string>(options.existingFullReviewReasons ?? []);
     const deltaChainDepth = Number.isInteger(options.consecutiveDeltaReviews)
         && options.consecutiveDeltaReviews >= 0
@@ -543,9 +241,8 @@ export function evaluateReviewRemediationMode(options: {
     if (options.initialReview === true) {
         fullReviewReasons.add('initial review must use FULL mode');
     }
-    if (!policy.delta_eligible_review_types.includes(reviewType)) {
-        fullReviewReasons.add(`review lane '${reviewType || 'unknown'}' is not DELTA-eligible`);
-    }
+    // Lane eligibility is decided per lane: a lane outside delta_eligible_review_types is simply not listed as
+    // DELTA-eligible below and repeats FULL alone; it is no shared reason that would force FULL on every other lane.
     if (policy.force_full_categories.includes(options.category)) {
         fullReviewReasons.add(`remediation category '${options.category}' requires FULL mode`);
     }
@@ -614,6 +311,81 @@ export function evaluateReviewRemediationMode(options: {
     };
 }
 
+/** The lanes an assessment repeats or reaches must follow from the protected boundary signals it records. */
+function getLaneScopeViolations(
+    assessment: Record<string, unknown>,
+    allowLegacyScope: boolean,
+    protectedSignals: readonly string[] | null,
+    fullReviewTypes: readonly string[] | null
+): string[] {
+    const violations: string[] = [];
+    const recordedScopeReviewTypes = resolveReviewRemediationScopeReviewTypes(assessment);
+    const scopeReviewTypes = recordedScopeReviewTypes === null ? null
+        : normalizedStringList(recordedScopeReviewTypes);
+    const legacyScope = allowLegacyScope
+        && assessment.scope_review_types === undefined && assessment.full_review_types === undefined;
+    if (assessment.scope_review_types === undefined && !legacyScope) {
+        violations.push('remediation scope lane assessment is missing.');
+    }
+    if (assessment.full_review_types === undefined && !legacyScope) {
+        violations.push('remediation FULL owner lane assessment is missing.');
+    }
+    if (recordedScopeReviewTypes === null && assessment.mode !== 'FULL' && !legacyScope) {
+        violations.push('unclassified remediation review scopes require FULL mode.');
+    }
+    const expectedOwners = [...new Set((protectedSignals ?? []).flatMap((signal) => {
+        const owner = PROTECTED_BOUNDARY_SIGNAL_OWNERS[signal as ReviewRemediationProtectedBoundarySignal];
+        return owner ? [owner] : [];
+    }))].sort();
+    if (!legacyScope && (!fullReviewTypes || JSON.stringify(fullReviewTypes) !== JSON.stringify(expectedOwners))) {
+        violations.push('remediation FULL owner lanes do not match the protected boundary signals.');
+    }
+    if (recordedScopeReviewTypes !== null && (!scopeReviewTypes
+        || expectedOwners.some((owner) => !scopeReviewTypes.includes(owner)))) {
+        violations.push('remediation scope lanes must be canonical and include every protected owner.');
+    }
+    return violations;
+}
+
+/** A DELTA assessment stays within the lanes, categories, sizes and chain length of the frozen policy. */
+function getDeltaModeViolations(
+    assessment: Record<string, unknown>,
+    policy: ReviewRemediationModePolicy,
+    lanes: { eligible: readonly string[]; full: readonly string[] | null; protectedSignals: readonly string[] },
+    measured: { reviewType?: string; category?: ReviewRemediationDeltaCategory; changedFilesCount?: number; changedLinesTotal?: number | null }
+): string[] {
+    const violations: string[] = [];
+    if (lanes.eligible.some((entry) => !policy.delta_eligible_review_types.includes(entry))) {
+        violations.push('remediation delta mode policy assessment weakens frozen lane eligibility.');
+    }
+    const reviewType = String(measured.reviewType || '').trim().toLowerCase();
+    // A lane the frozen policy excludes never gets DELTA: it is absent from the eligible list (checked above
+    // against the policy), so its own review repeats FULL without forcing FULL on the other lanes.
+    if (reviewType && !lanes.full?.includes(reviewType)
+        && policy.delta_eligible_review_types.includes(reviewType) && !lanes.eligible.includes(reviewType)) {
+        violations.push('remediation DELTA origin lane is not eligible under the frozen mode policy.');
+    }
+    if (measured.category && policy.force_full_categories.includes(measured.category)) {
+        violations.push('remediation DELTA category requires FULL under the frozen mode policy.');
+    }
+    const { changedFilesCount, changedLinesTotal } = measured;
+    if (changedFilesCount !== undefined && (!Number.isInteger(changedFilesCount)
+        || changedFilesCount < 1 || changedFilesCount > policy.max_delta_changed_files)) {
+        violations.push('remediation DELTA changed-file count exceeds the frozen mode-policy bound.');
+    }
+    if (changedLinesTotal !== undefined && (changedLinesTotal === null || !Number.isInteger(changedLinesTotal)
+        || changedLinesTotal < 0 || changedLinesTotal > policy.max_delta_changed_lines)) {
+        violations.push('remediation DELTA changed-line count exceeds the frozen mode-policy bound.');
+    }
+    if (Number(assessment.delta_chain_depth) >= policy.max_consecutive_delta_reviews) {
+        violations.push('remediation DELTA exceeds the frozen periodic-FULL chain bound.');
+    }
+    if (lanes.protectedSignals.some((signal) => !(signal in PROTECTED_BOUNDARY_SIGNAL_OWNERS))) {
+        violations.push('remediation DELTA cannot carry protected boundary signals without an owning review.');
+    }
+    return violations;
+}
+
 export function getReviewRemediationModeAssessmentViolations(options: {
     assessment: unknown;
     /** Read authenticated historical assessments without changing their hashed payload. */
@@ -651,31 +423,7 @@ export function getReviewRemediationModeAssessmentViolations(options: {
     const eligibleReviewTypes = normalizedStringList(assessment.delta_eligible_review_types);
     const protectedSignals = normalizedStringList(assessment.protected_boundary_signals);
     const fullReviewTypes = normalizedStringList(assessment.full_review_types ?? []);
-    const recordedScopeReviewTypes = resolveReviewRemediationScopeReviewTypes(assessment);
-    const scopeReviewTypes = recordedScopeReviewTypes === null ? null
-        : normalizedStringList(recordedScopeReviewTypes);
-    const legacyScope = options.allowLegacyScope === true
-        && assessment.scope_review_types === undefined && assessment.full_review_types === undefined;
-    if (assessment.scope_review_types === undefined && !legacyScope) {
-        violations.push('remediation scope lane assessment is missing.');
-    }
-    if (assessment.full_review_types === undefined && !legacyScope) {
-        violations.push('remediation FULL owner lane assessment is missing.');
-    }
-    if (recordedScopeReviewTypes === null && assessment.mode !== 'FULL' && !legacyScope) {
-        violations.push('unclassified remediation review scopes require FULL mode.');
-    }
-    const expectedOwners = [...new Set((protectedSignals ?? []).flatMap((signal) => {
-        const owner = PROTECTED_BOUNDARY_SIGNAL_OWNERS[signal as ReviewRemediationProtectedBoundarySignal];
-        return owner ? [owner] : [];
-    }))].sort();
-    if (!legacyScope && (!fullReviewTypes || JSON.stringify(fullReviewTypes) !== JSON.stringify(expectedOwners))) {
-        violations.push('remediation FULL owner lanes do not match the protected boundary signals.');
-    }
-    if (recordedScopeReviewTypes !== null && (!scopeReviewTypes
-        || expectedOwners.some((owner) => !scopeReviewTypes.includes(owner)))) {
-        violations.push('remediation scope lanes must be canonical and include every protected owner.');
-    }
+    violations.push(...getLaneScopeViolations(assessment, options.allowLegacyScope === true, protectedSignals, fullReviewTypes));
     const expectedProtectedSignals = [...new Set(
         options.expectedProtectedBoundarySignals ?? []
     )].sort();
@@ -685,58 +433,9 @@ export function getReviewRemediationModeAssessmentViolations(options: {
         if ((assessment.mode === 'FULL') !== (reasons.length > 0)) {
             violations.push('remediation delta mode must agree with full_review_reasons.');
         }
-        if (assessment.mode === 'DELTA' && eligibleReviewTypes.some((entry) => !policy.delta_eligible_review_types.includes(entry))) {
-            violations.push('remediation delta mode policy assessment weakens frozen lane eligibility.');
-        }
-        const reviewType = String(options.reviewType || '').trim().toLowerCase();
-        if (
-            assessment.mode === 'DELTA'
-            && reviewType
-            && !fullReviewTypes?.includes(reviewType)
-            && (!policy.delta_eligible_review_types.includes(reviewType) || !eligibleReviewTypes.includes(reviewType))
-        ) {
-            violations.push('remediation DELTA origin lane is not eligible under the frozen mode policy.');
-        }
-        if (
-            assessment.mode === 'DELTA'
-            && options.category
-            && policy.force_full_categories.includes(options.category)
-        ) {
-            violations.push('remediation DELTA category requires FULL under the frozen mode policy.');
-        }
-        if (
-            assessment.mode === 'DELTA'
-            && options.changedFilesCount !== undefined
-            && (
-                !Number.isInteger(options.changedFilesCount)
-                || options.changedFilesCount < 1
-                || options.changedFilesCount > policy.max_delta_changed_files
-            )
-        ) {
-            violations.push('remediation DELTA changed-file count exceeds the frozen mode-policy bound.');
-        }
-        if (
-            assessment.mode === 'DELTA'
-            && options.changedLinesTotal !== undefined
-            && (
-                options.changedLinesTotal === null
-                || !Number.isInteger(options.changedLinesTotal)
-                || options.changedLinesTotal < 0
-                || options.changedLinesTotal > policy.max_delta_changed_lines
-            )
-        ) {
-            violations.push('remediation DELTA changed-line count exceeds the frozen mode-policy bound.');
-        }
-        if (
-            assessment.mode === 'DELTA'
-            && Number(assessment.delta_chain_depth) >= policy.max_consecutive_delta_reviews
-        ) {
-            violations.push('remediation DELTA exceeds the frozen periodic-FULL chain bound.');
-        }
-        const unownedSignals = protectedSignals.filter((signal) => !(
-            signal in PROTECTED_BOUNDARY_SIGNAL_OWNERS));
-        if (assessment.mode === 'DELTA' && unownedSignals.length > 0) {
-            violations.push('remediation DELTA cannot carry protected boundary signals without an owning review.');
+        if (assessment.mode === 'DELTA') {
+            violations.push(...getDeltaModeViolations(
+                assessment, policy, { eligible: eligibleReviewTypes, full: fullReviewTypes, protectedSignals }, options));
         }
         const omittedProtectedSignals = expectedProtectedSignals.filter((signal) => (
             !protectedSignals.includes(signal)

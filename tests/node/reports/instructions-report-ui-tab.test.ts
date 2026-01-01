@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     INSTRUCTIONS_REPORT_UI_TAB_CONTRACT,
-    REPORT_UI_TAB_CONTRACT_MIGRATION_CHECKLIST,
-    REPORT_UI_TAB_CONTRACT_MIGRATION_STEPS,
     buildInstructionsReportUiTabMetadata
 } from '../../../src/reports/report-data-contract';
 import { STATIC_HTML_REPORT_TABS } from '../../../src/reports/static-html/document';
@@ -98,21 +96,4 @@ test('instructions pilot preserves localized dashboard labels', () => {
     );
     assert.match(html, />Anweisungen<\/button>/u);
     assert.match(html, />Anweisungen<\/h2>/u);
-});
-
-test('instructions pilot records the remaining shared-tab migration checklist', () => {
-    assert.equal(REPORT_UI_TAB_CONTRACT_MIGRATION_CHECKLIST.instructions, 'pilot-migrated');
-    assert.deepEqual(
-        Object.entries(REPORT_UI_TAB_CONTRACT_MIGRATION_CHECKLIST)
-            .filter(([, status]) => status === 'pending')
-            .map(([tabId]) => tabId),
-        ['tasks', 'quality-gate', 'workflow', 'init-settings', 'project-memory', 'backups']
-    );
-    assert.deepEqual(REPORT_UI_TAB_CONTRACT_MIGRATION_STEPS, [
-        'define-shared-contract',
-        'consume-id-and-label-in-static-html',
-        'consume-id-and-localized-label-in-dashboard',
-        'preserve-status-path-and-action-behavior',
-        'add-static-and-dashboard-render-tests'
-    ]);
 });

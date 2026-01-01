@@ -1,5 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { prepareFixtureTaskTestSelection } from '../../../../task-test-selection-fixtures';
+import { createRequire } from 'node:module';
+import { mock } from 'node:test';
+import { prepareFixtureTaskTestSelection, recordFixtureFullSuiteArtifact } from '../../../../task-test-selection-fixtures';
 import { buildDefaultWorkflowConfig } from '../../../../../../src/core/workflow-config';
 import {
     assert,
@@ -27,6 +29,7 @@ import {
     seedTaskQueue,
     writePreflight
 } from './gates-command-review-launch-fixtures';
+import { readReviewerReportTemplate } from './reviewer-report-from-prompt';
 import { createPartitionedTestRegistrar } from '../../gate-test-partition';
 import { removeTempRepoWithRetry } from '../../gate-test-helpers';
 import {
@@ -63,7 +66,30 @@ const FORBIDDEN_DEFAULT_REVIEWER_RESERVATION_GUIDANCE = [
     'wait for further instructions'
 ];
 
-function assertNoDefaultReviewerReservationGuidance(text: string): void {
+/** The complete answer to the main agent: one launch, one line for the reviewer, one command and the launch file. */
+function assertShortLaunchOutput(
+    output: string, launchArtifact: Record<string, unknown>, taskId: string, launchInputArtifactPath: string
+): void {
+    assert.deepEqual(output.split('\n'), [
+        'REVIEWER_LAUNCH_PREPARED: code',
+        "Next: Launch a new 'code' reviewer now, no operator decision is needed. Hand it exactly the one line between the markers, "
+            + 'then run the command below.',
+        '--- BEGIN LINE FOR THE REVIEWER ---',
+        `Read the UTF-8 file "${launchInputArtifactPath.replace(/\\/g, '/')}" in full and follow its copy_paste_reviewer_launch_prompt exactly.`,
+        '--- END LINE FOR THE REVIEWER ---',
+        `Details: garda-agent-orchestrator/runtime/tmp/reviews/${taskId}/code/reviewer-launch.json. Only if this client cannot give `
+            + 'the reviewer a file path, paste its copy_paste_reviewer_launch_prompt instead and run its '
+            + 'record_reviewer_delegation_started_copy_paste_prompt_command.',
+        `Next action: ${launchArtifact.record_reviewer_delegation_started_launch_artifact_path_command}`
+    ]);
+}
+
+/** Everything the launch file tells the main agent to do or to hand over. */
+function assertNoDefaultReviewerReservationGuidance(launchArtifact: Record<string, unknown>): void {
+    const parts = [launchArtifact.launcher_instructions, launchArtifact.copy_paste_reviewer_launch_prompt, launchArtifact.next_action]
+        .map((part) => Array.isArray(part) ? part.join('\n') : String(part ?? ''));
+    assert.ok(parts.every(Boolean), 'the launch file carries every guidance text');
+    const text = parts.join('\n');
     for (const forbiddenText of FORBIDDEN_DEFAULT_REVIEWER_RESERVATION_GUIDANCE) {
         assert.equal(
             text.includes(forbiddenText),
@@ -421,6 +447,7 @@ function enableAfterCompileFullSuiteEvidence(repoRoot: string, taskId: string, p
         cycle_binding: cycleBinding,
         output_artifact_path: path.join(reviewsRoot, `${taskId}-full-suite-output.log`).replace(/\\/g, '/')
     }, null, 2) + '\n', 'utf8');
+    recordFixtureFullSuiteArtifact(repoRoot, taskId);
 }
 
 describe('cli/commands/gates review launch prepared metadata', () => {
@@ -513,11 +540,15 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Fill OutputTemplatePath exactly, preserving the required JSON object shape:'));
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(fixture.outputTemplatePath.replace(/\\/g, '/')));
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(`OutputTemplateSha256: ${outputTemplateSha256}`));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(`Required JSON binding values: task_id=${taskId}; review_type=code; review_context_sha256=${fixture.reviewContextSha256}; tree_state_sha256=${fixture.reviewTreeStateSha256}.`));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Return exactly one JSON object'));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Do not include review verdict, PASS/FAIL, status'));
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'), false);
+        const reportTemplate = readReviewerReportTemplate(String(launchArtifact.copy_paste_reviewer_launch_prompt));
+        assert.equal(reportTemplate.task_id, taskId);
+        assert.equal(reportTemplate.review_type, 'code');
+        assert.equal(reportTemplate.review_context_sha256, fixture.reviewContextSha256);
+        assert.equal(reportTemplate.tree_state_sha256, fixture.reviewTreeStateSha256);
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'), false);
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Return exactly one JSON object'), false);
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Do not include review verdict, PASS/FAIL, status'), false);
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(reviewOutputPath.replace(/\\/g, '/')));
         assert.equal(launchArtifact.copy_paste_reviewer_launch_prompt_sha256, copyPastePromptSha256);
         assert.equal(launchArtifact.role_prompt_sha256, rolePromptSha256);
@@ -570,15 +601,13 @@ describe('cli/commands/gates review launch prepared metadata', () => {
             assert.equal(launchInputArtifact[field], expectedValue);
             assert.equal(laneReservation[field], expectedValue);
         }
-        assert.ok(
-            String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(
-                `Required review execution binding: mode=${reviewExecutionBindings.review_execution_mode}; ` +
-                `contract_sha256=${reviewExecutionBindings.review_execution_contract_sha256}; ` +
-                `full_scope_sha256=${reviewExecutionBindings.review_execution_full_scope_sha256}; ` +
-                `complete_scope_lineage_sha256=${reviewExecutionBindings.review_execution_complete_scope_lineage_sha256}; ` +
-                `finding_reconciliation_sha256=${reviewExecutionBindings.review_execution_finding_reconciliation_sha256}.`
-            )
-        );
+        assert.deepEqual(reportTemplate.review_execution, {
+            mode: reviewExecutionBindings.review_execution_mode,
+            contract_sha256: reviewExecutionBindings.review_execution_contract_sha256,
+            covered_delta_targets: [],
+            inspected_prior_finding_ids: []
+        });
+        assert.deepEqual(reportTemplate.coverage_ledger, { coverage_contract_sha256: '<coverage-contract-sha256>', entries: [] });
         assert.equal(launchInputArtifact.artifact_type, 'delegated_reviewer_handoff');
         assert.equal(launchInputArtifact.handoff_role, 'delegated_reviewer');
         assert.equal(launchInputArtifact.task_id, taskId);
@@ -589,13 +618,13 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes(`PromptTemplatePath: ${fixture.promptTemplatePath.replace(/\\/g, '/')}`));
         assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Fill OutputTemplatePath exactly'));
         assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes(fixture.outputTemplatePath.replace(/\\/g, '/')));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes(`Required JSON binding values: task_id=${taskId}; review_type=code; review_context_sha256=${fixture.reviewContextSha256}; tree_state_sha256=${fixture.reviewTreeStateSha256}.`));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Finding a Critical, High, Medium, or Low defect does not end the review'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('report every distinct evidence-supported finding in the same result'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Deduplicate findings that share one root cause'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('re-sweep the complete current assigned scope'));
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'), false);
+        assert.deepEqual(readReviewerReportTemplate(launchInputArtifact.copy_paste_reviewer_launch_prompt), reportTemplate);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Finding a Critical, High, Medium, or Low defect does not end the review'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('report every distinct evidence-supported finding in the same result'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Deduplicate findings that share one root cause'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('re-sweep the complete current assigned scope'), false);
         assert.equal(launchInputArtifact.prompt_template_sha256, launchArtifact.prompt_template_sha256);
         assert.equal(launchInputArtifact.output_template_sha256, launchArtifact.output_template_sha256);
         assert.equal(launchInputArtifact.review_output_path, reviewOutputPath.replace(/\\/g, '/'));
@@ -722,8 +751,7 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.ok(failedLaunchCommand.includes("--provider-invocation-id '<provider-owned invocation id from delegated reviewer launch result>'"));
         assert.ok(failedLaunchCommand.includes("--failure-reason '<replace with provider/controller failure reason>'"));
         assert.ok(String(launchArtifact.next_action).includes('Launch a real subagent using built-in tools'));
-        assert.ok(String(launchArtifact.next_action).includes('if for some reason that is impossible right now, you must stop and report this to the user'));
-        assert.ok(String(launchArtifact.next_action).includes('this is expected behavior in this repository'));
+        assert.ok(String(launchArtifact.next_action).includes('Only when this client cannot start any reviewer at all, stop and report this to the user'));
         assert.ok(String(launchArtifact.next_action).includes('Launch a fresh delegated reviewer once'));
         assert.ok(String(launchArtifact.next_action).includes('launch one clean-context delegated reviewer with the exact CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath'));
         assert.ok(String(launchArtifact.next_action).includes('transport or runtime error'));
@@ -763,74 +791,19 @@ describe('cli/commands/gates review launch prepared metadata', () => {
             pinnedInputArtifactSha256
         );
         assert.equal(events.filter((event) => event.event_type === 'REVIEWER_INVOCATION_ATTESTED').length, 0);
-        const capturedOutput = capturedLogs.join('\n');
-        assert.ok(capturedLogs[0]?.startsWith('Next action:\n'));
-        assert.ok(capturedOutput.includes('  Gate: prepare-reviewer-launch'));
-        assert.ok(capturedOutput.includes('  Do: Launch one clean-context delegated reviewer'));
-        assert.ok(capturedOutput.includes('  Command: none'));
-        assert.ok(capturedOutput.includes('  CommandReference: launch the reviewer with exactly one handoff mode'));
-        assert.equal(capturedLogs.some((line) => line.startsWith('NextAction:')), false);
-        assert.ok(capturedLogs.some((line) => line.includes('REVIEWER_LAUNCH_PREPARED: code')));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewContextSha256: ${fixture.reviewContextSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewTreeStateSha256: ${fixture.reviewTreeStateSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`RoutingEventSha256: ${fixture.routingEventSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`RepoRoot: ${repoRoot.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewContextPath: ${fixture.reviewContextPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`RolePromptPath: ${fixture.rolePromptPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewerPromptPath: ${fixture.reviewerPromptPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`PromptTemplatePath: ${fixture.promptTemplatePath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`OutputTemplatePath: ${fixture.outputTemplatePath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`EvidenceManifestPath: ${fixture.evidenceManifestPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewOutputPath: ${reviewOutputPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ScopedDiffMetadataPath: ${path.join(getReviewsRoot(repoRoot), `${taskId}-code-scoped.json`).replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewerLaunchArtifactPath: ${launchArtifactPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewerLaunchInputArtifactPath: ${launchInputArtifactPath.replace(/\\/g, '/')}`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewerLaunchInputArtifactSha256: ${fileSha256ForTest(launchInputArtifactPath)}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('OneShotLaunchState: default_handoff_ready_not_review_evidence')));
-        assert.ok(capturedLogs.some((line) => line.includes('ReviewerLaunchInputArtifactRole: reviewer_facing_handoff_not_launcher_control_metadata')));
-        assert.ok(capturedLogs.some((line) => line.includes('OneShotLaunchInstruction: After `prepare-reviewer-launch`, launch one clean-context delegated reviewer')));
-        assert.ok(capturedLogs.some((line) => line.includes(`CopyPasteReviewerLaunchPromptSha256: ${copyPastePromptSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('LaunchInputCliFlagHelp: for launch_artifact_path mode, pass ReviewerLaunchInputArtifactSha256 to --launch-input-sha256')));
-        assert.ok(capturedLogs.some((line) => line.includes('launch_input_sha256 and launch_input_artifact_sha256 are artifact JSON fields, not CLI flags')));
-        assert.equal(capturedLogs.some((line) => line.includes('LaunchCompletionToken:')), false);
-        assert.equal(capturedLogs.some((line) => line.includes('LaunchCompletionTokenSha256:')), false);
-        assert.ok(capturedLogs.some((line) => line.includes('PreparedLaunchEventSha256:')));
-        assert.ok(capturedLogs.some((line) => line.includes('AttestationState: prepared')));
-        assert.ok(capturedLogs.some((line) => line.includes('TrustBoundary: Local reviewer launch artifacts are convenience metadata')));
-        assert.ok(capturedLogs.some((line) => line.includes('HandoffInstruction: Treat review context as an opaque handoff artifact')));
-        assert.ok(capturedLogs.some((line) => line.includes('Do not open or summarize the generated review-context markdown')));
-        assert.ok(capturedLogs.some((line) => line.includes('RequiredCompletedFields:')));
-        assert.ok(capturedLogs.some((line) => line.includes('launch_input_sha256=<ReviewerLaunchInputArtifactSha256 for launch_artifact_path, or CopyPasteReviewerLaunchPromptSha256>')));
-        assert.ok(capturedLogs.some((line) => line.includes('PreservePreparedFields: reviewer_launch_attempt_id, review_context_sha256')));
-        assert.ok(capturedLogs.some((line) => line.includes('RecordReviewerDelegationStartedLaunchArtifactPathCommand: node garda-agent-orchestrator/bin/garda.js gate record-reviewer-delegation-started')));
-        assert.ok(capturedLogs.some((line) => line.includes('RecordReviewerDelegationStartedCopyPastePromptCommand: node garda-agent-orchestrator/bin/garda.js gate record-reviewer-delegation-started')));
-        assert.ok(capturedLogs.some((line) => line.includes(`--launch-input-artifact-path '${commandLaunchInputArtifactPath}'`)));
-        assert.ok(capturedLogs.some((line) => line.includes(`--launch-input-sha256 '${pinnedInputArtifactSha256}'`)));
-        assert.ok(capturedLogs.some((line) => line.includes('--fork-context false')));
-        assert.ok(capturedLogs.some((line) => line.includes('CompleteReviewerLaunchLaunchArtifactPathCommand: node garda-agent-orchestrator/bin/garda.js gate complete-reviewer-launch')));
-        assert.ok(capturedLogs.some((line) => line.includes('CompleteReviewerLaunchCopyPastePromptCommand: node garda-agent-orchestrator/bin/garda.js gate complete-reviewer-launch')));
-        assert.ok(capturedLogs.some((line) => line.includes('--record-invocation')));
-        assert.ok(capturedLogs.some((line) => line.includes('RecordInvocationCommand: node garda-agent-orchestrator/bin/garda.js gate record-review-invocation')));
-        assert.ok(capturedLogs.some((line) => line.includes('CopyPasteReviewerLaunchPrompt:')));
-        assert.ok(capturedLogs.some((line) => line.includes('First open and read RolePromptPath:')));
-        assert.ok(capturedLogs.some((line) => line.includes(`RolePromptSha256: ${rolePromptSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('Then open and read PromptTemplatePath:')));
-        assert.ok(capturedLogs.some((line) => line.includes(`PromptTemplateSha256: ${promptTemplateSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('Then open and read ReviewerPromptPath:')));
-        assert.ok(capturedLogs.some((line) => line.includes(`ReviewerPromptSha256: ${fixture.reviewerPromptSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('Use EvidenceManifestPath to locate the review context, scoped diff, and supporting evidence:')));
-        assert.ok(capturedLogs.some((line) => line.includes(`EvidenceManifestSha256: ${evidenceManifestSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('Fill OutputTemplatePath exactly, preserving the required JSON object shape:')));
-        assert.ok(capturedLogs.some((line) => line.includes(`OutputTemplateSha256: ${outputTemplateSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.')));
-        assert.ok(capturedLogs.some((line) => line.includes('Do not include review verdict, PASS/FAIL, status')));
-        assert.ok(capturedLogs.some((line) => line.includes('Write the draft review JSON to ReviewOutputPath')));
-        assert.ok(capturedLogs.some((line) => line.includes('gate record-review-result --check-only')));
-        assert.ok(capturedLogs.some((line) => line.includes('NextStep: After `prepare-reviewer-launch`, launch one clean-context delegated reviewer')));
-        assert.ok(capturedLogs.some((line) => line.includes('Launch a real subagent using built-in tools')));
-        assert.ok(capturedLogs.some((line) => line.includes('if for some reason that is impossible right now, you must stop and report this to the user')));
-        assert.ok(capturedLogs.some((line) => line.includes('this is expected behavior in this repository')));
-        assertNoDefaultReviewerReservationGuidance(capturedLogs.join('\n'));
+        assertShortLaunchOutput(capturedLogs.join('\n'), launchArtifact, taskId, launchInputArtifactPath);
+        // What the output leaves out stays in the launch file.
+        assert.equal(launchArtifact.scoped_diff_metadata_path,
+            path.join(getReviewsRoot(repoRoot), `${taskId}-code-scoped.json`).replace(/\\/g, '/'));
+        const launcherInstructions = launchArtifact.launcher_instructions.join('\n');
+        for (const kept of ['Treat review context as an opaque handoff artifact', 'write access to ReviewOutputPath only',
+            '--reviewer-provider in the start command', 'are artifact JSON fields, not CLI flags',
+            'use that resolved id for both --reviewer-identity and --provider-invocation-id',
+            'Never reconstruct a report', 'Before complete-reviewer-launch, check the returned draft yourself']) {
+            assert.ok(launcherInstructions.includes(kept), kept);
+        }
+        assert.doesNotMatch(launcherInstructions, /security review/u);
+        assertNoDefaultReviewerReservationGuidance(launchArtifact);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1209,7 +1182,7 @@ describe('cli/commands/gates review launch prepared metadata', () => {
 
         assert.notEqual(prepare.exitCode, 0);
         assert.ok(
-            prepare.errors.some((line) => line.includes('review context full-suite validation binding is missing')),
+            prepare.errors.some((line) => line.includes('review context task test validation binding is missing')),
             prepare.errors.join('\n')
         );
         const events = readTaskTimelineEvents(repoRoot, taskId);
@@ -1240,7 +1213,7 @@ describe('cli/commands/gates review launch prepared metadata', () => {
 
         assert.notEqual(routing.exitCode, 0);
         assert.ok(
-            routing.errors.some((line) => line.includes('review context full-suite validation binding is missing')),
+            routing.errors.some((line) => line.includes('review context task test validation binding is missing')),
             routing.errors.join('\n')
         );
         const events = readTaskTimelineEvents(repoRoot, taskId);
@@ -1403,6 +1376,86 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
+    async function completeCodeLaunchWithOutput(repoRoot: string, taskId: string, outputMtime: Date | null) {
+        const fixture = await seedRoutedReviewerLaunchFixture({ repoRoot, taskId });
+        const launchArtifactPath = fixture.launchArtifactPath;
+        const prepareArgs = [
+            'gate',
+            'prepare-reviewer-launch',
+            '--task-id', taskId,
+            '--review-type', 'code',
+            '--repo-root', repoRoot,
+            '--reviewer-execution-mode', 'delegated_subagent',
+            '--reviewer-identity', fixture.reviewerIdentity,
+            '--reviewer-launch-artifact-path', launchArtifactPath
+        ];
+        const prepare = await runCliWithCapturedOutput(prepareArgs, { cwd: repoRoot });
+        assert.equal(prepare.exitCode, 0, prepare.errors.join('\n'));
+        const reviewOutputPath = String(JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')).review_output_path);
+        await recordReviewerDelegationStartedForTest({
+            repoRoot,
+            taskId,
+            reviewerIdentity: fixture.reviewerIdentity,
+            launchArtifactPath,
+            providerInvocationId: 'test-invocation-older-output'
+        });
+        fs.writeFileSync(reviewOutputPath, '{"findings":[]}\n', 'utf8');
+        if (outputMtime) fs.utimesSync(reviewOutputPath, outputMtime, outputMtime);
+        const complete = await runCliWithCapturedOutput([
+            'gate',
+            'complete-reviewer-launch',
+            '--task-id', taskId,
+            '--review-type', 'code',
+            '--repo-root', repoRoot,
+            '--reviewer-execution-mode', 'delegated_subagent',
+            '--reviewer-identity', fixture.reviewerIdentity,
+            '--reviewer-launch-artifact-path', launchArtifactPath,
+            '--provider-invocation-id', 'test-invocation-older-output',
+            '--attestation-source', 'test_provider_controller',
+            ...launchArtifactInputArgsForTest(launchArtifactPath),
+            '--fork-context', 'false'
+        ], { cwd: repoRoot });
+        assert.equal(complete.exitCode, 0, complete.errors.join('\n'));
+        return { launchArtifactPath, prepareArgs };
+    }
+
+    it('prepare-reviewer-launch supersedes a completed attempt whose authenticated output predates its preparation', async () => {
+        const repoRoot = createTempRepo();
+        try {
+            const { launchArtifactPath, prepareArgs } = await completeCodeLaunchWithOutput(
+                repoRoot, 'T-016-prepare-older-output', new Date('2000-01-01T00:00:00.000Z'));
+            const firstAttemptId = JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')).reviewer_launch_attempt_id;
+            const relaunch = await runCliWithCapturedOutput(prepareArgs, { cwd: repoRoot });
+            assert.equal(relaunch.exitCode, 0, relaunch.errors.join('\n'));
+            const fresh = JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8'));
+            assert.notEqual(fresh.reviewer_launch_attempt_id, firstAttemptId);
+            assert.ok(fresh.superseded_launch_artifact.mismatches.includes('completed reviewer output predates its launch preparation'));
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('prepare-reviewer-launch does not let an edited completed artifact discard its unrecorded review', async () => {
+        const repoRoot = createTempRepo();
+        try {
+            const { launchArtifactPath, prepareArgs } = await completeCodeLaunchWithOutput(repoRoot, 'T-016-prepare-edited-output', null);
+            const completed = JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')) as Record<string, unknown>;
+            // Review shopping: make the returned (possibly failed) review look unrecordable to get a fresh reviewer.
+            fs.writeFileSync(launchArtifactPath, JSON.stringify({
+                ...completed,
+                review_output_source_mtime_utc: '2000-01-01T00:00:00.000Z',
+                review_output_source_mtime_ms: Date.parse('2000-01-01T00:00:00.000Z')
+            }, null, 2) + '\n', 'utf8');
+            const editedText = fs.readFileSync(launchArtifactPath, 'utf8');
+            const relaunch = await runCliWithCapturedOutput(prepareArgs, { cwd: repoRoot });
+            assert.notEqual(relaunch.exitCode, 0);
+            assert.match(relaunch.errors.join('\n'), /immutable reviewer launch attempt is already launched/);
+            assert.equal(fs.readFileSync(launchArtifactPath, 'utf8'), editedText);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
     it('prepare-reviewer-launch leaves current prepared launch metadata unchanged', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-266-prepare-launch-current';
@@ -1431,7 +1484,24 @@ describe('cli/commands/gates review launch prepared metadata', () => {
             }
         };
 
-        assert.equal(await runPrepare(), 0);
+        // The navigator accepts the file once it carries the input pin: no interruption may leave it without the commands.
+        const nodeFs = createRequire(__filename)('node:fs') as { renameSync: (from: string, to: string) => void };
+        const { renameSync } = nodeFs;
+        const writtenStates: Record<string, unknown>[] = [];
+        const rename = mock.method(nodeFs, 'renameSync', (from: string, to: string) => {
+            renameSync(from, to);
+            if (path.resolve(to) === path.resolve(launchArtifactPath)) writtenStates.push(JSON.parse(fs.readFileSync(to, 'utf8')));
+        });
+        try {
+            assert.equal(await runPrepare(), 0);
+        } finally {
+            rename.mock.restore();
+        }
+        const pinnedStates = writtenStates.filter((state) => state.reviewer_launch_input_pinned_event_sha256);
+        assert.ok(writtenStates.length > pinnedStates.length && pinnedStates.length > 0);
+        for (const state of pinnedStates) {
+            assert.equal(typeof state.record_reviewer_delegation_started_copy_paste_prompt_command, 'string');
+        }
         const firstArtifactText = fs.readFileSync(launchArtifactPath, 'utf8');
         const firstArtifact = JSON.parse(firstArtifactText) as Record<string, unknown>;
         assert.match(String(firstArtifact.reviewer_launch_attempt_id), /^[0-9a-f-]{36}$/);
@@ -1461,23 +1531,9 @@ describe('cli/commands/gates review launch prepared metadata', () => {
             fs.readdirSync(path.dirname(launchArtifactPath)).some((entry) => entry.includes('-superseded-')),
             false
         );
-        const capturedOutput = capturedLogs.join('\n');
-        assert.ok(capturedLogs[0]?.startsWith('Next action:\n'));
-        assert.ok(capturedOutput.includes('  Gate: prepare-reviewer-launch'));
-        assert.ok(capturedOutput.includes('Current reviewer launch metadata is already prepared'));
-        assert.equal(capturedLogs.some((line) => line.startsWith('NextAction:')), false);
-        assert.ok(capturedLogs.some((line) => line.includes('NextStep: existing reviewer launch metadata is current')));
-        assert.ok(capturedLogs.some((line) => line.includes('LaunchInputCliFlagHelp: for launch_artifact_path mode, pass ReviewerLaunchInputArtifactSha256 to --launch-input-sha256')));
-        assert.ok(capturedLogs.some((line) => line.includes('OneShotLaunchState: default_handoff_ready_not_review_evidence')));
-        assert.ok(capturedLogs.some((line) => line.includes('RecordReviewerDelegationStartedLaunchArtifactPathCommand: node garda-agent-orchestrator/bin/garda.js gate record-reviewer-delegation-started')));
-        assert.ok(capturedLogs.some((line) => line.includes('RecordReviewerDelegationStartedCopyPastePromptCommand: node garda-agent-orchestrator/bin/garda.js gate record-reviewer-delegation-started')));
-        assert.ok(capturedLogs.some((line) => line.includes('CompleteReviewerLaunchLaunchArtifactPathCommand: node garda-agent-orchestrator/bin/garda.js gate complete-reviewer-launch')));
-        assert.ok(capturedLogs.some((line) => line.includes('CompleteReviewerLaunchCopyPastePromptCommand: node garda-agent-orchestrator/bin/garda.js gate complete-reviewer-launch')));
-        assert.ok(capturedLogs.some((line) => line.includes('--record-invocation')));
-        assert.ok(capturedLogs.some((line) => line.includes('Launch a real subagent using built-in tools')));
-        assert.ok(capturedLogs.some((line) => line.includes('if for some reason that is impossible right now, you must stop and report this to the user')));
-        assert.ok(capturedLogs.some((line) => line.includes('this is expected behavior in this repository')));
-        assertNoDefaultReviewerReservationGuidance(capturedLogs.join('\n'));
+        assertShortLaunchOutput(capturedLogs.join('\n'), firstArtifact, taskId,
+            path.join(path.dirname(launchArtifactPath), 'reviewer-launch-input.json'));
+        assertNoDefaultReviewerReservationGuidance(firstArtifact);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -2178,12 +2234,13 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         ], { cwd: repoRoot });
 
         assert.equal(retry.exitCode, 0, retry.errors.join('\n') || retry.logs.join('\n'));
-        assert.ok(retry.logs.join('\n').includes('Current reviewer launch metadata is already prepared'));
         const recoveredArtifact = JSON.parse(
             fs.readFileSync(fixture.launchArtifactPath, 'utf8')
         ) as Record<string, unknown>;
         assert.equal(recoveredArtifact.reviewer_launch_attempt_id, originalAttemptId);
         assert.equal(fs.existsSync(launchInputArtifactPath), true);
+        assertShortLaunchOutput(retry.logs.join('\n'), recoveredArtifact, taskId,
+            path.join(path.dirname(fixture.launchArtifactPath), 'reviewer-launch-input.json'));
         assert.equal(
             fileSha256ForTest(launchInputArtifactPath),
             recoveredArtifact.reviewer_launch_input_artifact_sha256
@@ -2258,11 +2315,12 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         ], { cwd: repoRoot });
 
         assert.equal(retry.exitCode, 0, retry.errors.join('\n'));
-        assert.ok(retry.logs.join('\n').includes('Current reviewer launch metadata is already prepared'));
         const reconciledArtifact = JSON.parse(
             fs.readFileSync(fixture.launchArtifactPath, 'utf8')
         ) as Record<string, unknown>;
         assert.equal(reconciledArtifact.reviewer_launch_attempt_id, originalAttemptId);
+        assertShortLaunchOutput(retry.logs.join('\n'), reconciledArtifact, taskId,
+            path.join(path.dirname(fixture.launchArtifactPath), 'reviewer-launch-input.json'));
         assert.equal(reconciledArtifact.reviewer_launch_input_artifact_sha256, originalInputSha256);
         assert.equal(reconciledArtifact.reviewer_launch_input_pinned_event_sha256, originalPinEventSha256);
         assert.equal(
@@ -2388,15 +2446,13 @@ describe('cli/commands/gates review launch prepared metadata', () => {
             ], { cwd: repoRoot });
 
             assert.equal(retry.exitCode, 0, `${scenario.suffix}: ${retry.errors.join('\n')}`);
-            assert.ok(
-                retry.logs.join('\n').includes('Current reviewer launch metadata is already prepared'),
-                scenario.suffix
-            );
             const recoveredArtifact = JSON.parse(
                 fs.readFileSync(fixture.launchArtifactPath, 'utf8')
             ) as Record<string, unknown>;
             assert.equal(recoveredArtifact.reviewer_launch_attempt_id, originalAttemptId);
             assert.equal(fs.existsSync(launchInputArtifactPath), true);
+            assertShortLaunchOutput(retry.logs.join('\n'), recoveredArtifact, taskId,
+                path.join(path.dirname(fixture.launchArtifactPath), 'reviewer-launch-input.json'));
             assert.equal(
                 fileSha256ForTest(launchInputArtifactPath),
                 recoveredArtifact.reviewer_launch_input_artifact_sha256
@@ -2566,7 +2622,8 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.match(refreshedArtifact.review_output_attempt_sha256, /^[0-9a-f]{64}$/);
         assert.ok(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('First open and read RolePromptPath:'));
         assert.ok(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('Then open and read PromptTemplatePath:'));
-        assert.ok(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'));
+        assert.equal(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'), false);
+        assert.equal(readReviewerReportTemplate(String(refreshedArtifact.copy_paste_reviewer_launch_prompt)).task_id, taskId);
         assert.equal(refreshedArtifact.superseded_launch_artifact.mismatches.includes('review_output_path mismatch'), true);
         assert.equal(refreshedArtifact.superseded_launch_artifact.mismatches.includes('copy_paste_reviewer_launch_prompt mismatch'), true);
 

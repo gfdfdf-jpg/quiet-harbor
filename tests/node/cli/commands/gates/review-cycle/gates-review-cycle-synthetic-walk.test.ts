@@ -27,10 +27,10 @@ const STUB_SCENARIO: WalkScenario = { id: 'stub', edits: [], expectedReviews: { 
 
 test('the walk treats a blocked step without a command or an instruction as a dead end', () => {
     const blocked = { task_id: 'T-1', navigator_command: 'garda next-step T-1', reason: '', commands: [] };
-    assert.equal(isDeadEnd({ ...blocked, status: 'BLOCKED', next_gate: 'unknown-gate' }), true);
-    assert.equal(isDeadEnd({ ...blocked, status: 'BLOCKED', next_gate: 'implementation' }), false);
+    assert.equal(isDeadEnd({ ...blocked, status: 'READY', next_gate: 'unknown-gate' }), true);
+    assert.equal(isDeadEnd({ ...blocked, status: 'READY', next_gate: 'implementation' }), false);
     assert.equal(isDeadEnd({ ...blocked, status: 'DONE', next_gate: null }), false);
-    assert.equal(isDeadEnd({ ...blocked, status: 'BLOCKED', next_gate: 'unknown-gate', commands: [{ command: 'garda gate x' }] as never }), false);
+    assert.equal(isDeadEnd({ ...blocked, status: 'READY', next_gate: 'unknown-gate', commands: [{ command: 'garda gate x' }] as never }), false);
 });
 
 test('the walk reports every way a task can go wrong', () => {

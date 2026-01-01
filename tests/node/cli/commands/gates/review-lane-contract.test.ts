@@ -13,7 +13,7 @@ import { resolveProfileReviewCatalogPolicy } from '../../../../../src/policy/pro
 import { resolveReviewContextLaneBinding } from '../../../../../src/gates/review-context/review-context-lane';
 import { buildScopedDiff } from '../../../../../src/gates/preflight/build-scoped-diff';
 import { getWorkspaceSnapshot } from '../../../../../src/gates/compile/compile-gate';
-import { buildEventIntegrityHash } from '../../../../../src/gate-runtime/task-events';
+import { appendTaskEvent, buildEventIntegrityHash } from '../../../../../src/gate-runtime/task-events';
 import {
     assertArtifactReviewLaneEvidence,
     resolveAuthenticatedReviewLaneContract
@@ -183,6 +183,8 @@ async function seedCustomReviewCliFixture(
     // Review-policy inputs are frozen at task-mode entry; later drift blocks fresh review preparation.
     const pathsConfigPath = path.join(configRoot, 'paths.json');
     writeJsonObject(pathsConfigPath, { triggers: { [reviewType]: ['^src/app\\.ts$'] } });
+    const workflowPath = path.join(configRoot, 'workflow-config.json');
+    writeJsonObject(workflowPath, { ...readJsonObject(workflowPath), review_execution_policy: { mode: 'parallel_all' } });
     initializeGitRepo(repoRoot);
     fs.writeFileSync(
         path.join(repoRoot, 'src', 'app.ts'),
@@ -553,6 +555,61 @@ describe('authenticated review lane contract', () => {
                     assert.equal(directReceiptArtifact[field], laneContract.artifactEvidence[field]);
                 }
             }
+        }
+    });
+
+    it('puts control files of another lane aside only after an authenticated restart', async (t) => {
+        const taskId = 'T-misplaced-launch-control';
+        const { repoRoot, reviewType, orchestratorRoot, reviewerIdentity, launchArtifactPath } =
+            await seedCustomReviewCliFixture(t, taskId, 'misplaced');
+        const directory = path.dirname(launchArtifactPath);
+        const reservationPath = `${launchArtifactPath}.lane-reservation.json`;
+        const run = async (gate: string, identity: string) => {
+            const result = await runCliWithCapturedOutput([
+                'gate', gate, '--task-id', taskId, '--review-type', reviewType, '--repo-root', repoRoot,
+                '--reviewer-execution-mode', 'delegated_subagent', '--reviewer-identity', identity
+            ], { cwd: repoRoot });
+            return { exitCode: result.exitCode, output: [...result.logs, ...result.errors].join('\n') };
+        };
+        const first = await run('prepare-reviewer-launch', reviewerIdentity);
+        assert.equal(first.exitCode, 0, first.output);
+        const toAnotherLane = (filePath: string) => {
+            const file = Object.fromEntries(Object.entries(readJsonObject(filePath))
+                .filter(([field]) => !CUSTOM_LANE_EVIDENCE_FIELDS.some((laneField) => laneField === field)));
+            return { ...file, review_type: 'code',
+                reviewer_launch_artifact_path: launchArtifactPath.replaceAll('\\', '/').replace(`/${reviewType}/`, '/code/') };
+        };
+        const foreignReservation = toAnotherLane(reservationPath);
+        const foreignLaunch = toAnotherLane(launchArtifactPath);
+        for (const [index, [launch, reservation]] of [
+            [foreignReservation, null],
+            [{ ...foreignLaunch, attestation_state: 'launch_failed' }, foreignLaunch],
+            [{ ...foreignLaunch, attestation_state: 'delegation_started' }, foreignReservation]
+        ].entries()) {
+            const currentReviewer = index ? `agent:replacement-${index}` : reviewerIdentity;
+            const misplaced = [[launchArtifactPath, launch], [reservationPath, reservation]] as const;
+            const keptBefore = fs.readdirSync(directory).filter((entry) => entry.includes('-lost-'));
+            const written: string[] = [];
+            for (const [filePath, value] of misplaced) {
+                if (!value) continue;
+                writeJsonObject(filePath, value);
+                written.push(fs.readFileSync(filePath, 'utf8'));
+            }
+            const refused = await run('prepare-reviewer-launch', currentReviewer);
+            assert.notEqual(refused.exitCode, 0, 'the recorded attempt is still open');
+            assert.deepEqual(fs.readdirSync(directory).filter((entry) => entry.includes('-lost-')), keptBefore);
+
+            appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_CYCLE_RESTARTED', 'PASS', 'Review cycle restarted by test fixture.', {
+                task_id: taskId, event_type: 'REVIEW_CYCLE_RESTARTED', status: 'PASSED', invalidated_review_types: [reviewType]
+            }, { actor: 'orchestrator' });
+            for (const gate of ['record-review-routing', 'prepare-reviewer-launch']) {
+                const next = await run(gate, `agent:replacement-${index + 1}`);
+                assert.equal(next.exitCode, 0, `${index} ${gate}: ${next.output}`);
+            }
+            const kept = fs.readdirSync(directory).filter((entry) => entry.includes('-lost-') && !keptBefore.includes(entry))
+                .map((entry) => fs.readFileSync(path.join(directory, entry), 'utf8'));
+            assert.deepEqual(kept.sort(), written.sort());
+            assert.equal(readJsonObject(launchArtifactPath).review_type, reviewType);
         }
     });
 

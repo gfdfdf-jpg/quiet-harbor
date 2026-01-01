@@ -24,8 +24,7 @@ describe('core/git-path-output', () => {
         assert.deepEqual(parseNumstatZ('0\t0\t\0old/тест.txt\0new dir/文件.txt\0'), [
             { additions: 0, deletions: 0, path: 'new dir/文件.txt', previousPath: 'old/тест.txt' }
         ]);
-        // Operator-approved ASCII exception: the legacy helper misread literal " => " as a rename.
-        // Correct path parsing may change its formerly incorrect metrics and scope hash.
+        // A literal " => " in a file name is not a rename.
         assert.deepEqual(parseNumstatZ('1\t2\tliteral => name.txt\0'), [
             { additions: 1, deletions: 2, path: 'literal => name.txt', previousPath: null }
         ]);

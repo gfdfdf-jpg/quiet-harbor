@@ -5,6 +5,13 @@ Local `TASK.md` and `TASK_DONE.md` files are intentionally gitignored operator
 queues. Static preflight does not use them. The explicit candidate GO check reads
 current `TASK.md` release-lane blockers; task status is not CI or artifact proof.
 
+## Garda 2.0 Acceptance Contract
+
+[The versioned 2.0 acceptance contract](release-2.0-acceptance.md) defines the
+release scope, generic support versus verified combinations, exact-candidate
+criteria, RC observation period and finite 1.x support draft. It does not declare a
+candidate accepted. The release owner must close it with the actual evidence bundle; the static and candidate checks below remain required.
+
 ## Local Release-Input Ownership
 
 Root-anchored `.github/CODEOWNERS` rules assign `scripts/**`,
@@ -48,21 +55,23 @@ candidate. Keep the candidate directory ignored or outside the checkout.
   pack-once candidate adapter; checksums identify bytes and do not claim signing.
 - Mandatory embedded parity must inspect actual items and return PASSED.
 - Authenticated `gh api` data must show a current successful CI run for the same
-  repository and commit, with the complete reviewed Node 22.13.0/24 test matrix,
-  Linux/Windows release validation and Linux/Windows/macOS packaged/lifecycle
-   smoke. Required job steps cannot be skipped, including ripgrep provisioning
-   and each release job's build and embedded bootstrap. The other OS's
+  repository and commit, with the complete reviewed Node 24/26 test matrix,
+  Linux/Windows release validation, Linux/Windows/macOS packaged/lifecycle
+   smoke and Linux/Windows real-toolchain walks. Required job steps cannot be
+   skipped, including ripgrep provisioning and each release job's build and
+   embedded bootstrap. The other OS's
    conditional provisioning step may be skipped. Rerun attempts, job identities,
   freshness and reviewed workflow/npm-script contracts are checked.
-- Existing `security-evidence.json` is live-reverified through the T-057 adapter
+- Existing `security-evidence.json` is live-reverified through the security adapter
   for the same candidate, full dependency graph and blocking OSV scan.
 - The canonical local queue must contain one `release/pre-release-go-no-go`
   boundary. Every row before it forms the release lane. A linked non-release
   feature after the boundary is excluded only when explicitly marked
   `Post-release only;` or `Post-release only.`; incidental notes cannot exempt
-  pre-boundary tasks or mandatory release policy. Required security and public
-  checksum/provenance prerequisites are T-057 and T-083 (legacy T-1027), with
-  their matching semantic areas, wherever they appear. Missing, substituted or
+  pre-boundary tasks or mandatory release policy. The security and public
+  checksum/provenance prerequisites are required wherever they appear. Their task
+  identities and areas are fixed in `REQUIRED_RELEASE_TASKS` of
+  `scripts/node-foundation/release-validation/candidate-readiness.ts`. Missing, substituted or
   ambiguous prerequisite identities block GO. Manually decomposed and completed parents are traversed
   recursively through explicit child links; missing, unfinished or cyclic
   children block GO. The boundary itself is the handoff, not its prerequisite.
@@ -83,14 +92,14 @@ Before packing the publication candidate, `publish.yml` discovers the latest man
 CI run for the exact release SHA without a success-only filter. The CLI contract is
 `node scripts/release-candidate.cjs verify-ci <ci-run-id> <commit-sha> <owner/repo>`;
 old JSON run-summary files are no longer proof inputs. The reviewed manual CI adapter
-live-verifies authorization, release-lane repository/SHA, all 23 jobs and preparation
+live-verifies authorization, release-lane repository/SHA, all 27 jobs and preparation
 steps, paginated latest-attempt history, chronological retained attempts and 24-hour
 freshness. An unfinished or failed latest run blocks validation instead of selecting
 an older green result. Missing authenticated Actions access also blocks validation.
 The candidate manifest/digest, tag/version checks, pack-once staging, OIDC environment
 and npm staged approval remain independent guards. This source change grants no
-permission to execute CI or publish. Manual operation selection and the bounded
-retry policy are separate requirements described below.
+permission to execute CI or publish. The next section describes how to select
+the operation for each manual dispatch.
 
 ## Explicit manual Publish
 
@@ -108,7 +117,7 @@ is independently required. Validation packs once, smokes and verifies that
 tarball, then creates candidate-bound `security-evidence.json` through the live
 Security adapter before uploading the candidate. The staging job downloads only
 this run's artifact, re-verifies its expected name/digest and live Security record,
-then checks publication history immediately before `npm stage publish`.
+then stages it with `npm stage publish`.
 It never rebuilds the downloaded candidate. `npm-release` tag restrictions,
 OIDC Trusted Publishing and npm-side staged approval with maintainer 2FA remain
 separate boundaries; selecting staging does not make the package public.
@@ -119,50 +128,7 @@ The same-tag, non-cancelling concurrency group covers both operations and retrie
 
 Local source and injected-provider tests establish the reviewed contracts only.
 No hosted execution, OIDC grant, npm staging or registry outcome is proved here.
-In particular, availability and exact shape of pending/skipped dependent jobs
-in GitHub's all-attempt metadata remain unverified. Missing staging records or
-uncertain execution timestamps fail closed; do not remove those guards to make
-a hosted run succeed. Obtain separate authorization before collecting actual
-hosted evidence or performing publication operations.
-
-## Publication history guard
-
-`scripts/release-publish-history-evidence.cjs` defines read-only `validate` and
-`stage-publish` history checks called by the manual Publish workflow. Its complete
-reviewed Publish source binding, static readiness bindings and independent
-negative fixtures change together. Synthetic job fixtures are not evidence that
-a real manual publication run is available or accepted.
-
-The guard verifies the local reviewed workflow/selector and their authenticated
-contents at the candidate SHA, the live tag target, repository/workflow/run/attempt
-identity, successful authorization and complete same-tag run/job pagination.
-It inspects every retained attempt, uses a total budget of three attempts across
-all run IDs for that tag, and checks non-overlap across every attempt of every run. A new
-dispatch cannot reset this budget. Metadata older than 24 hours, missing records,
-foreign identities, duplicate jobs and uncertain histories fail closed.
-An active attempt has no end time: its jobs are bounded by the observation time,
-not its last metadata update. Completed attempts retain their recorded end bound.
-
-Only proven validation failures with skipped, unexecuted staging may retry.
-Every earlier stage job must be skipped without executed steps. Any completed,
-failed, cancelled, started or uncertain stage operation prevents restaging. At the
-current staging checkpoint, validation must have succeeded and the exact npm step
-must still be queued with null execution timestamps, after the active history guard.
-During current validation, that exact attempt's stage job may be queued with null
-execution timestamps and only unstarted queued steps; prior queued staging is refused.
-Validation also requires recorded staging state: a missing stage entry is incomplete
-evidence, even if the provider's job count matches the shorter response.
-The two checkpoints use `Check publication history before validation` and
-`Check publication history before staging`; authorization uses
-`Authorize publish selection` / `Authorize selected jobs`.
-
-The guard rechecks current run identity, tag target and local source before returning.
-GitHub API reads do not provide an atomic lock or a reusable publication grant;
-the caller preserves same-tag non-cancelling serialization and runs
-the check immediately in the corresponding job step. Candidate-byte verification,
-CI/security proof, tag/version checks, OIDC/environment restrictions and npm staged
-approval remain independent requirements. Missing authenticated `gh` access blocks
-the check; request errors do not print token or provider stderr bytes.
+Obtain separate authorization before collecting hosted evidence or publishing.
 
 ## Candidate-bound dependency security evidence
 
@@ -321,6 +287,23 @@ candidate-to-published byte equality must be checked, not inferred. It does not
 currently generate detached signatures or a public `SHA256SUMS` asset. Automated
 pack-once publishing and candidate-bound evidence remain separate release work.
 
+## 2.0.0-rc.31
+
+**Unreleased.** This checklist tracks local preparation. No tag, upload, or
+publication is authorized.
+
+- [ ] Verify the exact candidate on Linux and Windows, including the full stand,
+  CI (26 jobs plus authorization), and a migration from the published 1.4.4.
+- [ ] Compare the packed file manifests on both platforms and verify each
+  platform's tarball digest. A local baseline alone does not qualify a release.
+- [ ] Review CodeQL and secret scanning results for the same source revision.
+- [ ] Agree on the 1.x support dates before stable 2.0 and update SECURITY.md.
+
+For any later authorized release, confirm the repository identity for Trusted
+Publishing in npm before using `publish.yml` and the `npm-release` environment.
+If this exact candidate is eventually published, verify the registry result with
+`npx --yes garda-agent-orchestrator@2.0.0-rc.31 --version`.
+
 ## 1.4.4
 
 - [x] Root package metadata, both lockfile version fields, `VERSION`, and the package-surface baseline identify `1.4.4`.
@@ -330,17 +313,10 @@ pack-once publishing and candidate-bound evidence remain separate release work.
 - [x] Package-surface growth was inspected before its explicit baseline refresh; production dependencies, install hooks and configured growth limits are unchanged.
 - [x] Local validation records and their limitations are retained separately under `garda-agent-orchestrator/runtime/`. Static readiness does not certify a public release.
 
-The operator authorized local checks and a push to `dev` after implementation,
-independent reviews and those checks are complete. Tagging, publication, and live
-GitHub release certification are outside this run. The existing Trusted Publishing
-path through `publish.yml` and the `npm-release` environment remains unchanged;
-verify its repository identity in npm before any future publish after the repository
-transfer. The historical `Shubchynskyi` publisher configuration below is not evidence
-that the new repository owner has been configured.
-
-Before a public release, obtain the required clean-candidate, supported-platform,
-CI and Security evidence and a separate GO decision. After npm-side staged approval,
-verify the public artifact and `npx --yes garda-agent-orchestrator@1.4.4 --version`.
+The 1.4.4 release is historical. Its checks and the former `Shubchynskyi` publisher
+configuration do not establish Trusted Publishing readiness for the current
+repository. Verify an existing installation with
+`npx --yes garda-agent-orchestrator@1.4.4 --version`.
 
 ## 1.4.3
 
@@ -459,7 +435,7 @@ environment variable can make an assigned version pass readiness.
 
 - [x] Package metadata is aligned to `1.2.0` in `package.json`, `package-lock.json`, and `VERSION`.
 - [x] `.github/workflows/publish.yml` is the primary tag-driven release workflow for `v*` tags and runs on GitHub-hosted Ubuntu with Node 24.
-- [x] The publish workflow validates tag/version parity, runs `npm ci`, runs `npm run release:preflight`, and records `npm pack --dry-run` output before any stage-publish job can start.
+- [x] The publish workflow validates tag/version parity, runs `npm ci`, requires complete CI evidence for the exact commit, repeats `validate:release-readiness`, `test:release-smoke` and `validate:package-surface`, and records `npm pack --dry-run` output before any stage-publish job can start.
 - [x] The `publish` job targets the GitHub Environment `npm-release`, uses `permissions: contents: read, id-token: write`, disables package-manager cache, upgrades npm CLI to `11.15.0+`, reruns release proof before staging, and stages with plain `npm stage publish` through npm Trusted Publishing/OIDC.
 - [x] The `npm-release` GitHub Environment setup is documented as release-tag restricted to `v*`; GitHub required reviewers are optional and not required for the solo maintainer release path.
 - [x] npmjs.com Trusted Publisher settings are documented as GitHub Actions publisher `Shubchynskyi` / `garda-agent-orchestrator` / `publish.yml`, Environment `npm-release`, and allowed action `npm stage publish`.

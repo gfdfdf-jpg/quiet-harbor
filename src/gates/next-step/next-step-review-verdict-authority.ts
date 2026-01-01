@@ -7,6 +7,18 @@ export interface NextStepReviewVerdictAuthority {
     violations: string[];
 }
 
+export function resolveVerifiedFindingsVerdict(
+    reviewType: string, blockingCount: number, passToken: string, failToken: string
+) {
+    if (blockingCount > 0) {
+        return {
+            token: failToken || null,
+            violation: `review findings validation artifact contains fix_now findings or residual risks; fix implementation and rerun compile plus '${reviewType}' review before launching dependent reviews`
+        };
+    }
+    return { token: passToken || null, violation: null };
+}
+
 export function resolveNextStepReviewVerdictAuthority(
     preflight: Record<string, unknown> | null,
     reviewType: string

@@ -9,6 +9,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
+import { getReviewerLaunchLaneReservationPath } from '../../../../src/cli/commands/gate-review-handlers/launch/reviewer-launch-lane-transaction';
+import { LOST_LAUNCH_CONTROL_ORPHANED_REASON } from '../../../../src/gates/next-step/next-step-reviewer-launch-failures';
 import { buildEventIntegrityHash } from './next-step-test-support';
 import type { ReviewArtifactState } from '../../../../src/gates/next-step/next-step-review-artifact-readers';
 import {
@@ -220,6 +222,7 @@ function seedPreparedLaunchArtifact(repoRoot: string, contextPath: string): {
         copy_paste_reviewer_launch_prompt_sha256: copyPastePromptSha256
     };
     writeJson(launchInputArtifactPath, launchArtifactBase);
+    writeJson(getReviewerLaunchLaneReservationPath(launchArtifactPath), { reviewer_launch_attempt_id: REVIEWER_LAUNCH_ATTEMPT_ID });
     const pinnedInputArtifactSha256 = fileSha256(launchInputArtifactPath);
     const pinnedInputEvent = appendEvent(repoRoot, TASK_ID, 'REVIEWER_LAUNCH_INPUT_PINNED', {
         task_id: TASK_ID,
@@ -439,6 +442,21 @@ describe('next-step reviewer launch evidence helpers', () => {
         assert.equal(artifactEvidence.launchInputArtifactSha256, null);
     });
 
+    for (const replacement of ['missing', 'directory'] as const) it(`rejects a ${replacement} pinned reviewer input`, () => {
+        const repoRoot = makeTempRepo();
+        const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
+        writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
+        seedPreparedLaunchArtifact(repoRoot, contextPath);
+        const input = reviewScratchPath(repoRoot, TASK_ID, REVIEW_TYPE, 'reviewer-launch-input.json');
+        fs.unlinkSync(input);
+        if (replacement === 'directory') fs.mkdirSync(input);
+        const evidence = getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+            repoRoot, eventsRoot(repoRoot), TASK_ID, makeReviewState(contextPath));
+        assert.equal(evidence.state, 'orphaned');
+        assert.equal(evidence.orphanedReason, 'launch_input_changed_before_launch_completed');
+        assert.equal(evidence.launchInputArtifactSha256, null);
+    });
+
     it('rejects prepared launch control metadata that swaps both reviewer input path and hash', () => {
         const repoRoot = makeTempRepo();
         const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
@@ -531,10 +549,108 @@ describe('next-step reviewer launch evidence helpers', () => {
                 TASK_ID,
                 makeReviewState(contextPath)
             );
-            assert.equal(tamperedEvidence.state, 'missing_or_invalid');
+            assert.equal(tamperedEvidence.state, 'orphaned');
+            assert.equal(tamperedEvidence.orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
             assert.equal(tamperedEvidence.launchInputArtifactPath, null);
             assert.equal(tamperedEvidence.launchInputArtifactSha256, null);
         }
+    });
+
+    it('repeats a review whose launch control or lane reservation is lost, and nothing else', () => {
+        const repoRoot = makeTempRepo();
+        const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
+        writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
+        const { launchArtifactPath, routingEventSha256 } = seedPreparedLaunchArtifact(repoRoot, contextPath);
+        const reservationPath = getReviewerLaunchLaneReservationPath(launchArtifactPath);
+        const read = () => getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+            repoRoot, eventsRoot(repoRoot), TASK_ID, makeReviewState(contextPath));
+        const assertLostWhenDamaged = (state: string) => {
+            for (const file of [launchArtifactPath, reservationPath]) {
+                const original = fs.readFileSync(file);
+                for (const damaged of [null, '{broken', '[]', '{"review_type":"another-lane"}']) {
+                    fs.rmSync(file);
+                    if (damaged !== null) fs.writeFileSync(file, damaged);
+                    const lost = read();
+                    assert.equal(lost.state, 'orphaned', `${state}: ${path.basename(file)} ${damaged}`);
+                    assert.equal(lost.orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
+                    assert.equal(lost.path, null);
+                    fs.writeFileSync(file, original);
+                }
+                assert.equal(read().state, state);
+            }
+        };
+        assertLostWhenDamaged('prepared');
+
+        // An interrupted preparation has no prepared event in its artifact yet and is resumed, not repeated.
+        const prepared = fs.readFileSync(launchArtifactPath, 'utf8');
+        const interrupted = JSON.parse(prepared) as Record<string, unknown>;
+        delete interrupted.prepared_launch_event_sha256;
+        writeJson(launchArtifactPath, interrupted);
+        assert.equal(read().state, 'missing_or_invalid');
+        writeJson(reservationPath, { reviewer_launch_attempt_id: 'another-attempt' });
+        assert.equal(read().orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
+        writeJson(reservationPath, { reviewer_launch_attempt_id: REVIEWER_LAUNCH_ATTEMPT_ID });
+        fs.writeFileSync(launchArtifactPath, prepared);
+
+        transitionPreparedArtifactToDelegationStarted({ repoRoot, contextPath, launchArtifactPath, routingEventSha256 });
+        assertLostWhenDamaged('delegation_started');
+
+        fs.writeFileSync(launchArtifactPath, '{broken');
+        appendLaunchRestart(repoRoot);
+        assert.equal(read().state, 'missing_or_invalid', 'the restart retired the attempt, so a new one is prepared');
+    });
+
+    it('repeats a review whose launch artifact is an earlier copy than the recorded transitions of its attempt', () => {
+        const repoRoot = makeTempRepo();
+        const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
+        writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
+        const { launchArtifactPath, routingEventSha256 } = seedPreparedLaunchArtifact(repoRoot, contextPath);
+        const read = () => getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+            repoRoot, eventsRoot(repoRoot), TASK_ID, makeReviewState(contextPath));
+        const prepared = fs.readFileSync(launchArtifactPath);
+        const beforePreparedEvent = JSON.parse(prepared.toString('utf8')) as Record<string, unknown>;
+        delete beforePreparedEvent.prepared_launch_event_sha256;
+        assert.equal(read().state, 'prepared', 'without a start event the attempt keeps its route');
+
+        transitionPreparedArtifactToDelegationStarted({ repoRoot, contextPath, launchArtifactPath, routingEventSha256 });
+        const started = fs.readFileSync(launchArtifactPath);
+        assert.equal(read().state, 'delegation_started');
+        const assertLost = (copy: string | Buffer, moment: string) => {
+            fs.writeFileSync(launchArtifactPath, copy);
+            assert.equal(read().orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON, moment);
+        };
+        assertLost(prepared, 'prepared copy after the start');
+        assertLost(JSON.stringify(beforePreparedEvent), 'copy older than the prepared event after the start');
+
+        appendEvent(repoRoot, TASK_ID, 'REVIEWER_LAUNCH_COMPLETED', { task_id: TASK_ID, review_type: REVIEW_TYPE,
+            routing_event_sha256: routingEventSha256, reviewer_launch_attempt_id: REVIEWER_LAUNCH_ATTEMPT_ID });
+        assertLost(prepared, 'prepared copy after the completion');
+        assertLost(started, 'started copy after the completion');
+    });
+
+    it('needs no launch control for a result recorded for another context, and no reservation for a completed launch', () => {
+        const repoRoot = makeTempRepo();
+        const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
+        writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
+        const launch = seedPreparedLaunchArtifact(repoRoot, contextPath);
+        overwriteLaunchedArtifact(repoRoot, contextPath, launch.launchArtifactPath,
+            launch.preparedLaunchEventSha256, launch.routingEventSha256);
+        const read = () => getCurrentReviewerLaunchArtifactEvidenceForInvocation(
+            repoRoot, eventsRoot(repoRoot), TASK_ID, makeReviewState(contextPath));
+        fs.rmSync(getReviewerLaunchLaneReservationPath(launch.launchArtifactPath));
+        assert.equal(read().state, 'launched');
+        // The same completed launch with other bytes than its completion event recorded cannot be recovered.
+        const completed = fs.readFileSync(launch.launchArtifactPath, 'utf8');
+        fs.writeFileSync(launch.launchArtifactPath, completed + '\n');
+        assert.equal(read().orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
+        fs.rmSync(launch.launchArtifactPath);
+        assert.equal(read().orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', { task_id: TASK_ID, review_type: REVIEW_TYPE,
+            reviewer_identity: REVIEWER_IDENTITY, review_context_sha256: fileSha256(contextPath) });
+        assert.equal(read().orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON,
+            'preparation refuses the recorded context and routing while its launch file is lost, so the lane must be repeated');
+        writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE, rebuilt: true });
+        assert.equal(read().state, 'missing_or_invalid', 'a rebuilt context is free to prepare its own launch');
     });
 
     it('classifies a durable delegation-start artifact without telemetry as recoverable', () => {
@@ -644,6 +760,22 @@ describe('next-step reviewer launch evidence helpers', () => {
         });
 
         assert.equal(getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state).state, 'launched');
+        let filteredMeasurement: NextStepMeasurement | undefined;
+        let rejected = 0;
+        withNextStepMeasurement(() => withInvocationReadObservation(() => {
+            const filtered = getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state, launch => {
+                assert.equal(launch.sha256, launchArtifactSha256);
+                assert.equal(launch.reviewContextSha256, fileSha256(contextPath));
+                rejected += 1;
+                return true;
+            });
+            assert.equal(filtered.state, 'missing_or_invalid');
+        }), measurement => { filteredMeasurement = measurement; });
+        assert.equal(rejected, 1);
+        const inputPath = String(JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')).reviewer_launch_input_artifact_path);
+        assert.equal(filteredMeasurement?.work['timeline_capture:' + inputPath] ?? 0, 0,
+            'A rejected consumed launch does not open its ACL-protected input snapshot.');
+        assert.equal(getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state, () => false).state, 'launched');
         assert.equal(timelineHasDelegatedReviewInvocationForCurrentContext(repoRoot, eventsRoot(repoRoot), TASK_ID, state), true);
         assert.match(
             buildReviewerReadinessChainSummary(
@@ -705,7 +837,8 @@ describe('next-step reviewer launch evidence helpers', () => {
             state
         );
 
-        assert.equal(artifactEvidence.state, 'missing_or_invalid');
+        assert.equal(artifactEvidence.state, 'orphaned');
+        assert.equal(artifactEvidence.orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
         assert.equal(artifactEvidence.reviewContextSha256, null);
     });
 
@@ -748,8 +881,8 @@ describe('next-step reviewer launch evidence helpers', () => {
         });
 
         assert.equal(
-            getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state).state,
-            'missing_or_invalid'
+            getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state).orphanedReason,
+            LOST_LAUNCH_CONTROL_ORPHANED_REASON
         );
         assert.equal(timelineHasDelegatedReviewInvocationForCurrentContext(repoRoot, eventsRoot(repoRoot), TASK_ID, state), false);
     });
@@ -818,8 +951,8 @@ describe('next-step reviewer launch evidence helpers', () => {
         });
 
         assert.equal(
-            getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state).state,
-            'missing_or_invalid'
+            getCurrentReviewerLaunchArtifactEvidenceForInvocation(repoRoot, eventsRoot(repoRoot), TASK_ID, state).orphanedReason,
+            LOST_LAUNCH_CONTROL_ORPHANED_REASON
         );
     });
 
@@ -870,15 +1003,25 @@ describe('next-step reviewer launch evidence helpers', () => {
             makeReviewState(contextPath)
         );
 
-        assert.equal(artifactEvidence.state, 'missing_or_invalid');
+        assert.equal(artifactEvidence.state, 'orphaned');
+        assert.equal(artifactEvidence.orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
         assert.equal(artifactEvidence.path, null);
     });
 
     it('summarizes provider-native delegated reviewer launch target from provider registry', () => {
         assert.match(
             buildProviderNativeReviewerLaunchTargetSummary({ provider: 'Codex' }),
-            /^ProviderLaunchTarget: Codex; /
+            /^ControllerLaunchTarget: Codex\. /
         );
+    });
+
+    it('names an unregistered execution provider as its own launch target and keeps unsafe names unresolved', () => {
+        assert.equal(
+            buildProviderNativeReviewerLaunchTargetSummary({ provider: 'Dot' }),
+            'ControllerLaunchTarget: Dot. Launch a fresh reviewer with isolated context using your own subagent tool. Stop only when no reviewer can be started at all.'
+        );
+        assert.match(buildProviderNativeReviewerLaunchTargetSummary({ provider: 'Dot; rm' }), /^ControllerLaunchTarget: unresolved\. /);
+        assert.match(buildProviderNativeReviewerLaunchTargetSummary(null), /^ControllerLaunchTarget: unresolved\. /);
     });
 });
 
@@ -893,8 +1036,8 @@ function appendLaunchRestart(repoRoot: string, lanes: unknown[] = [REVIEW_TYPE],
         status: 'PASSED', invalidated_review_types: lanes, ...details }, { actor: 'orchestrator', ...envelope });
 }
 
-describe('native verified launch selectors', () => {
-    it('performs identical consumer work at 2 and 16 preserved-lane cycles without eager stale discovery', () => {
+describe('reviewer launch lookup in the verified task history', () => {
+    it('does the same work after 2 and 16 cycles that preserve the reviewed lane', () => {
         const counts: Record<string, number>[] = [];
         for (const cycles of [2, 16]) {
             const repoRoot = makeTempRepo();
@@ -947,7 +1090,7 @@ describe('native verified launch selectors', () => {
         { name: 'wrong detail status', details: { status: 'FAILED' }, blocked: false },
         { name: 'lane case remains significant', lanes: ['CODE'], blocked: false },
         { name: 'opaque lane coercion uses native fallback', lanes: [{ toString: null }], blocked: false, fallback: true }
-    ]) it(`preserves restart authentication: ${scenario.name}`, () => {
+    ]) it(`gives the same launch state with and without the history index after a restart: ${scenario.name}`, () => {
         const repoRoot = makeTempRepo();
         const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
         writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
@@ -968,7 +1111,7 @@ describe('native verified launch selectors', () => {
         });
     });
 
-    it('retains legacy-prefix fallback, current artifact authentication and restart cancellation', () => {
+    it('reads a history with a legacy prefix without the index, refuses a changed launch input and cancels a launch on restart', () => {
         for (const legacy of [false, true]) {
             const repoRoot = makeTempRepo();
             const timeline = path.join(eventsRoot(repoRoot), `${TASK_ID}.jsonl`);
@@ -996,7 +1139,7 @@ describe('native verified launch selectors', () => {
         }
     });
 
-    it('rejects malformed and integrity-tampered current timelines instead of serving an index', () => {
+    it('refuses a malformed or altered task history instead of using its index', () => {
         for (const malformed of [false, true]) {
             const repoRoot = makeTempRepo();
             const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
@@ -1015,7 +1158,7 @@ describe('native verified launch selectors', () => {
     });
 });
 
-it('recovers a well-formed altered receipt only against a signed result for the exact launch context', () => {
+it('an altered receipt of a recorded result makes the completed launch recoverable, and the original receipt restores it', () => {
     const repoRoot = makeTempRepo();
     const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
     writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
@@ -1043,7 +1186,7 @@ it('recovers a well-formed altered receipt only against a signed result for the 
     assert.equal(observeLaunch(repoRoot, read).state, 'launched');
 });
 
-it('discovers the same stale orphan after the current routing candidate has no launch', () => {
+it('finds an older completed launch with a lost review output when the current routing has no launch', () => {
     const repoRoot = makeTempRepo();
     const contextPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-${REVIEW_TYPE}-review-context.json`);
     writeJson(contextPath, { task_id: TASK_ID, review_type: REVIEW_TYPE });
@@ -1066,5 +1209,5 @@ it('discovers the same stale orphan after the current routing candidate has no l
     assert.ok(measurement!.work['visit:route_query_launch_discovery_candidate'] > 0);
     // The historical input remains a current dependency of orphan recovery.
     fs.appendFileSync(reviewScratchPath(repoRoot, TASK_ID, REVIEW_TYPE, 'reviewer-launch-input.json'), ' ');
-    assert.equal(observeLaunch(repoRoot, read).state, 'missing_or_invalid');
+    assert.equal(observeLaunch(repoRoot, read).orphanedReason, LOST_LAUNCH_CONTROL_ORPHANED_REASON);
 });

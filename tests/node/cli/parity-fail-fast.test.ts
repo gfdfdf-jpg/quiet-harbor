@@ -294,6 +294,24 @@ test('read-only target-root commands warn on target parity drift without blockin
     }
 });
 
+test('task composites block on stale parity while task inspection warns', (context) => {
+    const target = fs.mkdtempSync(path.join(os.tmpdir(), 'parity-task-target-'));
+    context.after(() => fs.rmSync(target, { recursive: true, force: true }));
+    seedStaleSourceCheckoutBundle(target);
+    for (const action of ['start', 'advance', 'finish', 'stats']) {
+        const result = childProcess.spawnSync(process.execPath,
+            [CLI_PATH, 'task', 'T-1', action, '--repo-root', target],
+            { cwd: target, windowsHide: true, encoding: 'utf8', timeout: CLI_CHILD_TIMEOUT_MS });
+        const output = result.stdout + result.stderr;
+        assert.match(output, action === 'stats' ? /PARITY_WARNING/u : /PARITY_BLOCKED/u, action);
+        if (action !== 'stats') assert.notEqual(result.status, 0);
+    }
+    const alias = childProcess.spawnSync(process.execPath,
+        [CLI_PATH, 'task', 'T-1', 'advance', '--repo-root', os.tmpdir(), '--target-root=' + target],
+        { cwd: target, windowsHide: true, encoding: 'utf8', timeout: CLI_CHILD_TIMEOUT_MS });
+    assert.match(alias.stdout + alias.stderr, /PARITY_BLOCKED/u);
+});
+
 test('mutating target-root lifecycle commands block on target parity drift', () => {
     const callerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parity-update-caller-'));
     const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parity-update-target-'));
@@ -339,7 +357,7 @@ test('local bundle refresh commands warn on parity drift so setup recovery remai
         assert.ok(combined.includes('ParityPolicy: warn'));
         assert.ok(combined.includes(`ParityRoot: ${targetDir}`));
         assert.ok(combined.includes('setup refreshes the deployed bundle from the current trusted source checkout'));
-        assert.ok(combined.includes('Usage:'));
+        assert.ok(combined.includes('GARDA_COMMAND_HELP'));
         assert.ok(!combined.includes('PARITY_BLOCKED'));
     } finally {
         fs.rmSync(callerDir, { recursive: true, force: true });
@@ -514,8 +532,8 @@ test('workflow command resolves parity against --target-root instead of the call
         const combined = (result.stdout || '') + (result.stderr || '');
         assert.equal(result.status, 0, 'workflow show should succeed when the target root itself is not stale');
         assert.ok(!combined.includes('Source Parity Violation: The deployed bundle is stale'));
-        assert.ok(combined.includes('Mandatory full-suite: false'));
-        assert.ok(combined.includes('Review execution policy: strict_sequential'));
+        assert.ok(combined.includes('Mandatory task test validation: true'));
+        assert.ok(combined.includes('Review execution policy: code_first_optional'));
     } finally {
         fs.rmSync(callerDir, { recursive: true, force: true });
         fs.rmSync(targetDir, { recursive: true, force: true });
@@ -817,7 +835,7 @@ test('workflow set routes through the CLI dispatcher for --target-root and prese
         assert.equal(parsed.status, 'CHANGED');
         assert.equal(parsed.full_suite_validation.enabled, true);
         assert.equal(parsed.review_execution_policy.mode, 'strict_sequential');
-        assert.equal(parsed.visible_summary_line, 'Mandatory full-suite: true placement=after_compile_before_reviews mode=standard');
+        assert.equal(parsed.visible_summary_line, 'Mandatory task test validation: true placement=after_compile_before_reviews mode=standard');
         assert.equal(parsed.review_execution_policy_summary_line, 'Review execution policy: strict_sequential');
 
         const configPath = path.join(targetDir, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json');

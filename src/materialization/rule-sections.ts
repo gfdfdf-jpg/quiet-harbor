@@ -36,13 +36,6 @@ export function commandSlot(section: RuleSection, file: string): { content: stri
     return { content: section.content.slice(0, fence.index) + COMMAND_SLOT_TOKEN + '\n' + section.content.slice(fence.index + fence[0].length), slot: fence[0] };
 }
 
-export function wrapRuleSection(section: RuleSection, file: string): string {
-    const { content, slot } = commandSlot(section, file);
-    const body = slot === null ? content : content.replace(COMMAND_SLOT_TOKEN + '\n', () =>
-        `<!-- garda:project-command:${section.id}:start -->\n${slot}<!-- garda:project-command:${section.id}:end -->\n`);
-    return `<!-- garda:rule-section:${section.id}:start -->\n${body}${body.endsWith('\n') ? '' : '\n'}<!-- garda:rule-section:${section.id}:end -->\n`;
-}
-
 export interface MarkedRuleSection { id: string; raw: string; body: string; index: number }
 export function readMarkedRuleSections(content: string): MarkedRuleSection[] | null {
     const pattern = /^<!-- garda:rule-section:([a-z0-9-]+):start -->\r?\n([\s\S]*?)^<!-- garda:rule-section:\1:end -->[ \t]*(?:\r?\n|$)/gmu;

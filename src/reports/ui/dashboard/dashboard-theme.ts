@@ -151,7 +151,7 @@ pre { border-radius: 10px; }
 .task-progress-card h4 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .task-progress-card[data-progress-state] > h3 + p { display: inline-flex; align-self: start; justify-self: start; padding: 3px 10px; border-radius: 999px; background: var(--neutral-soft); color: var(--neutral-ink); font-size: 12px; font-weight: 650; }
 .task-progress-card[data-progress-state="completed"] > h3 + p, .task-progress-card[data-progress-state="active"] > h3 + p { background: var(--ok-soft); color: var(--ok-ink); }
-.task-progress-card[data-progress-state="blocked"] > h3 + p, .task-progress-card[data-progress-state="stale"] > h3 + p, .task-progress-card[data-progress-state="incomplete"] > h3 + p { background: var(--warn-soft); color: var(--warn-ink); }
+.task-progress-card[data-progress-state="waiting"] > h3 + p, .task-progress-card[data-progress-state="blocked"] > h3 + p, .task-progress-card[data-progress-state="stale"] > h3 + p, .task-progress-card[data-progress-state="incomplete"] > h3 + p { background: var(--warn-soft); color: var(--warn-ink); }
 .task-progress-card[data-progress-state="failed"] > h3 + p { background: var(--danger-soft); color: var(--danger-ink); }
 .task-stage-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 2px; }
 .task-stage-list li { position: relative; padding: 3px 0 3px 26px; }

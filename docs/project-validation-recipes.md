@@ -4,7 +4,7 @@ Garda uses the same source, execution and independent case-resolution mechanism 
 
 Expected-red admission uses the current authenticated test-only scope, including explicit declared test roles outside conventional directories. A literal command can name its changed test input without a recognized runner grammar; opaque selectors use the same explicit selected-case association as ordinary validation. Garda retains the exact source identities, complete nonzero execution and output before implementation. Opaque results remain unresolved. At the ordinary post-implementation review, the reviewer inspects the retained failure together with current GREEN for every unchanged selected case, distinguishing assertion failure from process or dependency failure, skipped cases and incomplete output. No separate early review is added. Timeout, cancellation, termination signals, truncation, changed sources and later failed or unfinished attempts cannot establish acceptance. Existing complete TAP reports remain supported.
 
-Updating an existing project replaces the exact historical built-in trust-boundary prompt with this source/execution guidance. Custom prompts, titles, disabled rules and explicit scope filters remain intact. Full-suite advice preserves the configured command and never substitutes an invented package-manager fallback.
+Updating an existing project replaces the exact historical built-in trust-boundary prompt with this source/execution guidance. Custom prompts, titles, disabled rules and explicit scope filters remain intact. Task test advice preserves the configured command and never substitutes an invented package-manager fallback.
 
 ## Ordinary project checks
 
@@ -36,8 +36,8 @@ these files against the actual attempt start. Reports remain opaque evidence for
 independent interpretation; declaring a report does not establish a passing case.
 Omitting this field preserves stdout/stderr-only behavior.
 
-For the configured full suite, the agent sets the same declarations through the
-audited `workflow set --full-suite-report-files '<JSON array>'` option before task
+For the configured task test command, the agent sets the same declarations through the
+audited `workflow set --task-test-report-files '<JSON array>'` option before task
 preflight. Use `[]` to clear them. Each actual attempt retains its own capture and
 native start binding. Clean-success stdout cleanup preserves these separate report
 artifacts; review, completion and navigation reject changed or unavailable captures.
@@ -80,7 +80,7 @@ Inputs and target sources are canonical repository-relative paths using `/`; rol
 
 Purpose may be `test`, `compile`, `typecheck` or `validation`. Test recipes require exact targets, each pointing to a declared test input. The executable and declared program dependencies are bound to file identities; changing them requires supported readmission. Inline programs and unsupported implicit interpreter program sources are rejected rather than treated as eligibility or permission.
 
-Budgets are explicit: timeout is 100–3,600,000 ms, attempts 1–10, output 1 KiB–16 MiB, and input 1 KiB–64 MiB. Attempts do not grant retries beyond the frozen budget. Literal environment values must not inject programs. `required_capabilities` supports declarations for `offline` and `write_confinement`, but the current local executor has no enforcing provider for them and rejects execution requesting either; local hashes are not attestation.
+Budgets are explicit: timeout is 100–3,600,000 ms, attempts 1–10, output 1 KiB–16 MiB, and input 1 KiB–64 MiB. Attempts do not grant retries beyond the frozen budget. When a recipe has used all of them, `next-step` stops for the operator, who can raise `max_attempts` in the contract and approve it again. Attempts already used still count. Literal environment values must not inject programs. `required_capabilities` supports declarations for `offline` and `write_confinement`, but the current local executor has no enforcing provider for them and rejects execution requesting either; local hashes are not attestation.
 
 ## Admit, enter and execute
 
@@ -99,7 +99,9 @@ When the navigator selects an admitted recipe, use its exact recipe route:
 node bin/garda.js gate run-intermediate-command --task-id "<task-id>" --recipe-id "project-check" --repo-root "."
 ```
 
-Recipe mode accepts task/root, recipe ID and an eligible expected-red request. It forbids raw command, command-source, timeout, preflight, coverage and artifact overrides. Add the `Test-first: expected-red` marker only after explicit operator approval. Changing a test after its RED was recorded (including a review finding fix) invalidates that RED. If retained RED is stale or predates task re-entry, record a fresh RED for the current test bytes when the implementation can still fail it, or with operator approval remove the `Test-first: expected-red` marker and continue the ordinary cycle; tests, compile, full suite and every required review remain mandatory. Do not use `task-reset` for this. `--expect-failure` remains subject to the existing task profile and exact changed test-only scope; expected failure is not terminal PASSED. Preserve current compile/full-suite gates and independent reviews rather than using a recipe as their blanket replacement.
+While a run is in progress, `next-step` waits for its owner. It also waits, and the recipe command refuses, while the check that a killed Garda process had started is still running, but not longer than the recipe timeout. If that process ended without a recorded result, `next-step` offers the same recipe command again. The command records the result of a run that had finished with intact evidence, or runs the recipe again as another approved attempt. An owner on another host or one that cannot be identified is still awaited.
+
+Recipe mode accepts task/root, recipe ID and an eligible expected-red request. It forbids raw command, command-source, timeout, preflight, coverage and artifact overrides. Add the `Test-first: expected-red` marker only after explicit operator approval. Changing a test after its RED was recorded (including a review finding fix) invalidates that RED. If retained RED is stale or predates task re-entry, record a fresh RED for the current test bytes when the implementation can still fail it, or with operator approval remove the `Test-first: expected-red` marker and continue the ordinary cycle; tests, compile, task test validation and every required review remain mandatory. Do not use `task-reset` for this. `--expect-failure` remains subject to the existing task profile and exact changed test-only scope; expected failure is not terminal PASSED. Preserve current compile/task test gates and independent reviews rather than using a recipe as their blanket replacement.
 
 ## Read the four phases
 

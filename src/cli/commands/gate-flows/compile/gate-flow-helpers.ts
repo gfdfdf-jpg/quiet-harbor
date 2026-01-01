@@ -13,17 +13,6 @@ export function resolveOrchestratorRoot(repoRoot: string): string {
     return gateHelpers.joinOrchestratorPath(repoRoot, '');
 }
 
-export function splitOutputLines(text: unknown): string[] {
-    if (!text) {
-        return [];
-    }
-    const lines = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-    while (lines.length > 0 && lines[lines.length - 1] === '') {
-        lines.pop();
-    }
-    return lines;
-}
-
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }

@@ -1,12 +1,7 @@
+import { readTaskCriteriaBinding } from '../../../../src/gates/review-context/review-context-task-criteria-binding';
 import { seedAuthenticatedReviewerLaunchFixture } from '../../gates/next-step/next-step-reviewer-launch-fixtures';
-/**
- * Test helpers: rule/config seeding, artifact writers, evidence builders,
- * and gate-lifecycle orchestration for test fixtures.
- *
- * Extracted from gate-test-helpers.ts to isolate seeding and evidence
- * concerns from repo bootstrapping and CLI capture.
- * All exports are test-only.
- */
+import { admitNativeReviewCadence } from '../../../../src/gates/review-attempts/review-cadence-admission';
+/** Rule and config seeding, artifact writers, evidence builders and gate-lifecycle steps for CLI tests. */
 
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -78,7 +73,7 @@ import {
     buildReviewReceipt,
     buildReviewReceiptReviewerInvocationProvenance
 } from '../../../../src/gate-runtime/review-context';
-import {appendTaskEvent} from '../../../../src/gate-runtime/task-events';
+import {appendTaskEvent, buildEventIntegrityHash} from '../../../../src/gate-runtime/task-events';
 import {loadFullSuiteValidationConfig} from '../../../../src/core/full-suite-validation-config';
 import {readReviewCatalogConfigFile} from '../../../../src/core/review-catalog';
 import {readReviewCapabilitiesConfigFile} from '../../../../src/core/review-capabilities';
@@ -91,6 +86,8 @@ import {
 import {type TaskProfilePolicySnapshot} from '../../../../src/policy/task-profile-policy-snapshot';
 
 import {getOrchestratorRoot, getReviewsRoot} from './gate-test-repo-bootstrap';
+import {GROUPED_COMPLETION_QUEUE_STATUS, GROUPED_PUBLICATION_AUTHORIZED_EVENT} from '../../../../src/gates/completion/grouped-completion-evidence';
+import {GROUPED_PUBLICATION_EVENT} from '../../../../src/gates/review/review-follow-up-lineage';
 
 
 export {
@@ -449,7 +446,7 @@ export function seedInitAnswers(repoRoot: string, sourceOfTruth = 'Codex'): void
 }
 
 
-export function withDefaultTaskModeRouting<T extends {
+function withDefaultTaskModeRouting<T extends {
     repoRoot?: string;
     provider?: unknown;
     routedTo?: unknown
@@ -489,6 +486,21 @@ export function withDefaultTaskModeRouting<T extends {
     } catch {
         return options;
     }
+}
+
+/** Rewrite the latest entry event as an earlier version wrote it: without the digest of its artifact. */
+export function dropRecordedTaskModeDigest(repoRoot: string, taskId: string): void {
+    const timelinePath = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'task-events', `${taskId}.jsonl`);
+    const events = fs.readFileSync(timelinePath, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    const entry = events.filter(event => event.event_type === 'TASK_MODE_ENTERED').at(-1);
+    assert.match(String(entry?.details.artifact_sha256), /^[a-f0-9]{64}$/u);
+    delete entry.details.artifact_sha256;
+    events.forEach((event, index) => {
+        event.integrity.prev_event_sha256 = index ? events[index - 1].integrity.event_sha256 : null;
+        delete event.integrity.event_sha256;
+        event.integrity.event_sha256 = buildEventIntegrityHash(event);
+    });
+    fs.writeFileSync(timelinePath, events.map(event => JSON.stringify(event)).join('\n') + '\n', 'utf8');
 }
 
 export function runEnterTaskMode(options: Parameters<typeof runEnterTaskModeCommand>[0]) {
@@ -1571,6 +1583,9 @@ export function writeReceiptBackedReviewArtifact(
         legacyMarkdownArtifact?: boolean;
         preserveExistingReviewContext?: boolean;
         authenticatedNavigatorLaunch?: boolean;
+        nativeCadenceAdmission?: boolean;
+        /** Record REVIEW_PHASE_STARTED exactly as build-review-context does (context path and digest). */
+        nativeReviewPhaseTelemetry?: boolean;
         beforeReceipt?: () => void;
         skipReceipt?: boolean;
         rawArtifactContent?: boolean;
@@ -1647,7 +1662,11 @@ export function writeReceiptBackedReviewArtifact(
     const skillIds: string[] = nativeLane?.definition.skill_ids || [reviewKey === 'test' ? 'testing-strategy' : 'code-review'];
     for (const skillId of skillIds) {
     appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_PHASE_STARTED', 'INFO', 'review started', {
-        review_type: reviewKey
+        review_type: reviewKey,
+        ...(options.nativeReviewPhaseTelemetry ? {
+            preflight_path: path.normalize(path.join(reviewsRoot, `${taskId}-preflight.json`)).replace(/\\/g, '/'),
+            output_path: reviewContextPath, review_context_sha256: reviewContextHash
+        } : {})
     });
     appendTaskEvent(orchestratorRoot, taskId, 'SKILL_SELECTED', 'INFO', 'selected', {skill_id: skillId});
     appendTaskEvent(orchestratorRoot, taskId, 'SKILL_REFERENCE_LOADED', 'INFO', 'loaded', {reference_path: `/live/skills/${skillId}/SKILL.md`});
@@ -1658,16 +1677,20 @@ export function writeReceiptBackedReviewArtifact(
         reviewer_session_id: reviewerEvidence.reviewerIdentity,
         reviewer_fallback_reason: reviewerEvidence.reviewerFallbackReason,
         delegation_used: reviewerEvidence.executionMode === 'delegated_subagent',
-        ...launchReviewExecutionBindings
-    }, {passThru: true});
+        ...launchReviewExecutionBindings,
+        // As emitted by the native routing gate: orchestrator actor, bound to the routed context digest.
+        ...(options.nativeReviewPhaseTelemetry ? { review_context_sha256: reviewContextHash } : {})
+    }, { passThru: true, ...(options.nativeReviewPhaseTelemetry ? { actor: 'orchestrator' } : {}) });
     const authenticatedLaunch = options.authenticatedNavigatorLaunch ? seedAuthenticatedReviewerLaunchFixture({
         repoRoot, taskId, reviewType: reviewKey, reviewerIdentity: reviewerEvidence.reviewerIdentity,
         reviewExecutionBindings: launchReviewExecutionBindings, uniqueAttempt: true, provider: 'Codex',
         reviewContextPath, reviewTreeStateSha256: reviewTreeStateSha256 || undefined, includeInvocation: false,
         reviewOutputPath: path.join(orchestratorRoot, 'runtime/tmp/reviews', taskId, reviewKey, 'review-output.md'),
         appendEvent: (_root, id, type, outcome, details) => {
+            // Native launch lifecycle events are emitted by the orchestrator.
             const event = appendTaskEvent(orchestratorRoot, id, type, outcome || 'INFO', type,
-                { ...details, ...launchReviewExecutionBindings }, { passThru: true });
+                { ...details, ...launchReviewExecutionBindings },
+                { passThru: true, ...(options.nativeReviewPhaseTelemetry ? { actor: 'orchestrator' } : {}) });
             assert.ok(event?.integrity?.event_sha256);
             return { task_sequence: event.integrity.task_sequence,
                 prev_event_sha256: event.integrity.prev_event_sha256 ?? null, event_sha256: event.integrity.event_sha256 };
@@ -1775,6 +1798,7 @@ export function writeReceiptBackedReviewArtifact(
         reviewExecutionFindingReconciliationSha256:
             reviewExecutionBindings.review_execution_finding_reconciliation_sha256,
         reviewContextReuseSha256,
+        taskCriteriaBindingSha256: readTaskCriteriaBinding(reviewContext.task_criteria_binding)?.sha256,
         reviewCoverageContractSha256: reviewContextContractBindings.coverageContractSha256,
         reviewRuleContextSha256: reviewContextContractBindings.ruleContextSha256,
         reviewArtifactSha256: artifactHash,
@@ -1885,7 +1909,7 @@ export function writeReceiptBackedReviewArtifact(
     fs.writeFileSync(artifactSnapshotPath, content, 'utf8');
 
     const reviewOutcome = /\bFAILED\b/u.test(verdict) ? 'FAIL' : 'PASS';
-    appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_RECORDED', reviewOutcome, 'recorded', {
+    const recordedDetails = {
         ...receipt,
         receipt_path: path.normalize(receiptPath).replace(/\\/g, '/'),
         receipt_sha256: receiptPayloadSha256,
@@ -1895,7 +1919,9 @@ export function writeReceiptBackedReviewArtifact(
         review_artifact_snapshot_path: path.normalize(artifactSnapshotPath).replace(/\\/g, '/'),
         review_artifact_snapshot_sha256: artifactHash,
         review_context_path: path.normalize(reviewContextPath).replace(/\\/g, '/')
-    });
+    };
+    appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_RECORDED', options.nativeCadenceAdmission ? 'PASS' : reviewOutcome,
+        'recorded', options.nativeCadenceAdmission ? admitNativeReviewCadence(repoRoot, taskId, recordedDetails) : recordedDetails);
 }
 
 export function writeCleanReviewArtifact(repoRoot: string, taskId: string, reviewKey: string, verdict: string): void {
@@ -1912,8 +1938,6 @@ export function seedReusableReviewEvidence(
     reviewerIdentity = 'agent:test-reviewer',
     options: {
         caseResolutions?: Readonly<Record<string, unknown>>;
-        legacyReviewContextIdentity?: boolean;
-        legacyReviewContextSourceOfTruth?: string;
         taskModePath?: string | null;
         omitInvocationTreeState?: boolean;
         receiptReviewContextSha256Override?: string | null;
@@ -1924,6 +1948,7 @@ export function seedReusableReviewEvidence(
         omitReceiptExecutionBindings?: boolean;
         reviewFindingsValidationExecutionBindingOverrides?: Partial<ReviewExecutionEvidenceBindings>;
         reviewContextSchemaVersion?: 3 | 4;
+        omitTaskCriteriaBinding?: boolean;
         sourceOfTruth?: string;
         invocationTimingOverride?: {
             launchPreparedAtUtc?: string;
@@ -1963,26 +1988,9 @@ export function seedReusableReviewEvidence(
         reviewerSessionId: resolvedReviewerIdentity,
         fallbackReason: reviewerFallbackReason
     });
-    if (options.legacyReviewContextIdentity || options.reviewContextSchemaVersion !== undefined) {
+    if (options.reviewContextSchemaVersion !== undefined) {
         const legacyReviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8')) as Record<string, unknown>;
-        const reviewerRouting = legacyReviewContext.reviewer_routing
-        && typeof legacyReviewContext.reviewer_routing === 'object'
-        && !Array.isArray(legacyReviewContext.reviewer_routing)
-            ? legacyReviewContext.reviewer_routing as Record<string, unknown>
-            : {};
-        if (options.reviewContextSchemaVersion !== undefined) {
-            legacyReviewContext.schema_version = options.reviewContextSchemaVersion;
-        }
-        if (options.legacyReviewContextSourceOfTruth) {
-            reviewerRouting.source_of_truth = options.legacyReviewContextSourceOfTruth;
-        }
-        if (options.legacyReviewContextIdentity) {
-            delete reviewerRouting.canonical_source_of_truth;
-            delete reviewerRouting.execution_provider;
-            delete reviewerRouting.execution_provider_source;
-            delete reviewerRouting.identity_status;
-        }
-        legacyReviewContext.reviewer_routing = reviewerRouting;
+        legacyReviewContext.schema_version = options.reviewContextSchemaVersion;
         fs.writeFileSync(reviewContextPath, JSON.stringify(legacyReviewContext, null, 2) + '\n', 'utf8');
     }
     const reviewContextText = fs.readFileSync(reviewContextPath, 'utf8');
@@ -2131,6 +2139,7 @@ export function seedReusableReviewEvidence(
         reviewExecutionFindingReconciliationSha256:
             reviewExecutionBindings?.review_execution_finding_reconciliation_sha256,
         reviewContextReuseSha256: computeReviewContextReuseHash(reviewContext),
+        taskCriteriaBindingSha256: options.omitTaskCriteriaBinding ? null : readTaskCriteriaBinding(reviewContext.task_criteria_binding)?.sha256,
         reviewCoverageContractSha256,
         reviewRuleContextSha256,
         reviewArtifactSha256: artifactHash,
@@ -2387,7 +2396,7 @@ function ensureFixtureReviewSkillEntrypoints(
     }
 }
 
-export function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Codex'): void {
+function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Codex'): void {
     const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
     const initAnswersPath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json');
     let canonicalSourceOfTruth = provider;
@@ -2415,6 +2424,7 @@ export function writeHandshakeArtifact(repoRoot: string, taskId: string, provide
     fs.writeFileSync(path.join(reviewsRoot, `${taskId}-handshake.json`), JSON.stringify({
         schema_version: 1,
         timestamp_utc: new Date().toISOString(),
+        can_launch_subagents: true,
         event_source: 'handshake-diagnostics',
         task_id: taskId,
         status: 'PASSED',
@@ -2442,7 +2452,7 @@ export function writeHandshakeArtifact(repoRoot: string, taskId: string, provide
     }, null, 2), 'utf8');
 }
 
-export function writeShellSmokeArtifact(repoRoot: string, taskId: string, provider = 'Codex'): void {
+function writeShellSmokeArtifact(repoRoot: string, taskId: string, provider = 'Codex'): void {
     const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
     fs.mkdirSync(reviewsRoot, {recursive: true});
     fs.writeFileSync(path.join(reviewsRoot, `${taskId}-shell-smoke.json`), JSON.stringify({
@@ -2647,4 +2657,79 @@ export function readTaskQueueStatusFromTaskFile(repoRoot: string, taskId: string
         return statusMatch ? statusMatch[1].toUpperCase() : null;
     }
     return null;
+}
+
+/**
+ * Writes the parent follow-up artifact that materialized a review follow-up task, so task-mode entry confirms it.
+ * A per-finding artifact is bound to the disposition file it names; a grouped artifact to the parent's authenticated
+ * grouped publication, so the grouped child must be the parent's -F1. Grouped artifacts return the child-row notes
+ * (snapshot, cycle, lane binding and lane artifact) the task row must carry beside its group fingerprint.
+ */
+export function writeReviewFollowUpMaterializationArtifact(repoRoot: string, options: {
+    parentTaskId: string;
+    taskId: string;
+    artifactRelativePath: string;
+    itemFingerprint: string;
+    groupFingerprint?: string;
+}): string | null {
+    const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+    const artifactRelative = options.artifactRelativePath.split(path.sep).join('/');
+    const artifactPath = path.join(repoRoot, artifactRelative);
+    fs.mkdirSync(path.dirname(artifactPath), { recursive: true });
+    const dispositionRelative = artifactRelative.replace(/\.json$/u, '-disposition.json');
+    const dispositionContent = `${JSON.stringify({ task_id: options.parentTaskId, review_type: 'code' }, null, 2)}\n`;
+    if (!options.groupFingerprint) fs.writeFileSync(path.join(repoRoot, dispositionRelative), dispositionContent, 'utf8');
+    const artifactContent = `${JSON.stringify({
+        artifact_type: 'review_findings_follow_up_tasks',
+        task_id: options.parentTaskId,
+        review_type: 'code',
+        status: 'MATERIALIZED',
+        materialization_policy: options.groupFingerprint
+            ? { mode: 'grouped_by_parent', group_fingerprint: options.groupFingerprint }
+            : { mode: 'per_finding' },
+        ...(options.groupFingerprint ? {} : {
+            source_disposition: { artifact_path: dispositionRelative, artifact_sha256: sha256(dispositionContent) }
+        }),
+        items: [{
+            action: 'create_follow_up', materialization_status: 'created',
+            task_id: options.taskId, fingerprint: options.itemFingerprint
+        }]
+    }, null, 2)}\n`;
+    fs.writeFileSync(artifactPath, artifactContent, 'utf8');
+    if (!options.groupFingerprint) return null;
+    const fingerprintsSha256 = sha256(`${JSON.stringify([options.itemFingerprint], null, 2)}\n`);
+    const snapshotHash = sha256('snapshot:' + options.parentTaskId);
+    const cycleId = sha256('cycle:' + options.parentTaskId);
+    const publication = {
+        child_task_id: options.taskId, group_fingerprint: options.groupFingerprint, snapshot_hash: snapshotHash, cycle_id: cycleId,
+        lanes: [{
+            review_type: 'code', receipt_sha256: sha256('receipt:' + options.parentTaskId), retained_reviews: [], item_count: 1,
+            item_fingerprints_sha256: fingerprintsSha256, source_binding_sha256: '0'.repeat(64),
+            artifact_path: artifactRelative, artifact_sha256: sha256(artifactContent)
+        }]
+    };
+    const orchestratorRoot = getOrchestratorRoot(repoRoot);
+    appendTaskEvent(orchestratorRoot, options.parentTaskId, 'COMPLETION_GATE_PASSED', 'PASS',
+        'Grouped follow-up closeout passed.', { grouped_follow_up_closeout: true }, { actor: 'gate' });
+    const timeline = fs.readFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', `${options.parentTaskId}.jsonl`), 'utf8')
+        .split('\n').filter((line) => line.trim());
+    const completionSha256 = (JSON.parse(timeline[timeline.length - 1]) as { integrity?: { event_sha256?: string } })
+        .integrity?.event_sha256;
+    assert.ok(completionSha256, 'the grouped completion fixture event carries integrity');
+    appendTaskEvent(orchestratorRoot, options.parentTaskId, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS',
+        'Grouped follow-up publication authorized.', {
+            task_id: options.parentTaskId, completion_event_sha256: completionSha256,
+            queue_status_before: GROUPED_COMPLETION_QUEUE_STATUS
+        }, { actor: 'gate' });
+    appendTaskEvent(orchestratorRoot, options.parentTaskId, GROUPED_PUBLICATION_EVENT, 'PASS',
+        'Published the grouped review follow-up after validated completion.', {
+            task_id: options.parentTaskId, child_task_id: options.taskId, completion_event_sha256: completionSha256,
+            publication, publication_sha256: sha256(`${JSON.stringify(publication, null, 2)}\n`)
+        }, { actor: 'orchestrator' });
+    return [
+        `review_follow_up_snapshot_sha256=${snapshotHash}.`,
+        `review_follow_up_cycle=${cycleId}.`,
+        `review_follow_up_lane_binding=code:1:${fingerprintsSha256}:${'0'.repeat(64)}.`,
+        `review_follow_up_lane_artifact=code:\`${artifactRelative}\`.`
+    ].join(' ');
 }

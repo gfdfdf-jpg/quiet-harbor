@@ -60,26 +60,23 @@ garda-agent-orchestrator/AGENT_INIT_PROMPT.md
 
 If CLI setup already created `runtime/init-answers.json`, the agent should reuse it, validate/normalize the saved language, and ask again only when the language is ambiguous or cannot be confidently recognized.
 The agent should not repeat the other 5 setup questions when the file is already complete.
-However, the agent must still explicitly confirm which agent entrypoint files you actively use when `ActiveAgentFiles` is missing, empty, or still canonical-only after CLI setup.
+New installations use `AGENTS.md` automatically. Existing installations retain their saved entrypoints.
 
-Only if answers are still missing, the agent will ask you the missing questions. The active agent files question is also mandatory during agent initialization whenever it has not yet been explicitly confirmed:
+The agent asks only for missing answers.
 
 | # | Question | Options |
 |---|---|---|
 | 1 | Assistant response language | Any language (e.g. English, Russian) |
 | 2 | Default response brevity | `concise` or `detailed` |
-| Required during agent init | Active agent files | Multiple values such as `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `QWEN.md` |
-| 3 | Source-of-truth entrypoint | Claude, Codex, Cursor, DeepSeek, Gemini, Qwen, GitHubCopilot, Windsurf, Junie, Antigravity |
-| 4 | Hard no-auto-commit guard | `yes` or `no` |
-| 5 | Claude full access to orchestrator | `yes` or `no` |
-| 6 | Token economy enabled | `yes` or `no` |
+| 3 | No-auto-commit guard | `yes` or `no` |
+| 4 | Claude permissions when configured | `yes` or `no` |
 
 After handoff, the agent:
 1. Reuses `garda-agent-orchestrator/runtime/init-answers.json` if it is already complete.
 2. Normalizes `AssistantLanguage` and asks for clarification only if it cannot confidently recognize the language.
 3. Runs install only when primary initialization is incomplete or answers were actually missing.
 4. Fills project context from `live/project-discovery.md`.
-5. Explicitly confirms active agent files and then runs `garda agent-init`.
+5. Runs `garda agent-init` using the configured rules.
 6. Returns `Usage Instructions` in your selected language.
 7. Asks a mandatory code-style policy question and records the answer in `30-code-style.md`: accept the default of explicit rules + tooling + common best practices, or provide custom project-specific rules now.
 8. Offers to add optional built-in skill packs or custom skills.
@@ -90,7 +87,7 @@ After handoff, the agent:
 After successful setup:
 
 - ✅ The selected source-of-truth entrypoint exists as the canonical file.
-- ✅ Additional active agent files, if explicitly confirmed during agent init, are materialized as redirects or provider bridges.
+- ✅ Additional active agent files, if already configured, are materialized as redirects or provider bridges.
 - ✅ Provider bridge profiles exist (`.github/agents/*.md`, `.windsurf/agents/`, etc.).
 - ✅ Canonical rules at `garda-agent-orchestrator/live/docs/agent-rules/`.
 - ✅ Config files at `garda-agent-orchestrator/live/config/`.
@@ -105,10 +102,10 @@ See **[docs/architecture.md](docs/architecture.md)** for full list of deployed f
 Tell your agent:
 
 ```
-Execute task T-001 from TASK.md strictly through the orchestrator. Use `next-step` as the navigator before the first gate, after each suggested command, and after failures.
+Execute task T-001 from TASK.md strictly through the orchestrator. Use `next-step` as the navigator before the first gate and whenever the preceding output gives no current next action.
 ```
 
-The orchestrator navigator prints the current mandatory command, then must be consulted again after each suggested command and after failures. Do not hardcode the gate order in the task prompt; `next-step` owns routing through task-mode, preflight, compile, review, doc-impact, completion, and recovery steps based on current evidence.
+Follow the current next action printed by the navigator, composite, or gate. Consult the navigator again when the output gives no action or the workspace has changed. Do not hardcode the gate order in the task prompt; `next-step` owns routing through task-mode, preflight, compile, review, doc-impact, completion, and recovery steps based on current evidence.
 
 The first fresh main-agent execution reply should emit exactly one English start banner from the repo-owned list (`Garda captures my mind` or `Garda rewrites my code`) before any edits and list the first gates it will run.
 
@@ -116,6 +113,7 @@ The first fresh main-agent execution reply should emit exactly one English start
 |---|---|---|
 | `balanced` | Balanced review/gate policy | Default for most tasks |
 | `fast` | Lighter review/gate policy | Small, localized, low-risk tasks |
+| `free` | No routine review, checklist or decomposition for ordinary changes | Minor edits with low impact |
 | `strict` | Strict review/gate policy | High-risk, cross-module, security-sensitive work |
 | `docs-only` | Documentation-focused policy | Documentation-only tasks |
 
@@ -124,6 +122,16 @@ The `TASK.md` `Profile` column controls which profile applies per task (`default
 Do not pass `depth=<1|2|3>` in normal task-start prompts; depth is internal gate/profile evidence unless a debug or recovery command explicitly needs an override.
 
 Required gates apply at any depth.
+The `free` profile keeps required builds, tests, explicitly requested reviews and sensitive-scope checks.
+
+For new installations, `balanced` assigns follow-ups using `by_severity`. The reviewer supplies a
+`minimum_fix_profile` per finding. Low findings marked `free` can use that profile. A higher-risk
+low finding requires `fast`, or `balanced` for five or more distinct findings. One or two medium
+findings require at least `fast`, three or more require `balanced`. The strictest rule wins.
+Missing assessments and residual risks use `balanced`. Existing explicit profile choices are preserved.
+
+An audited task-reset grant survives signed configuration migrations during update and agent initialization
+in Git workspaces. Use `doctor` to check the effective permission after other configuration changes.
 See **[docs/work-example.md](docs/work-example.md)** for a full task lifecycle walkthrough.
 
 ## 6. Existing Project With Existing Docs
@@ -163,7 +171,7 @@ Add new files in lowercase kebab-case `.md` format when no existing category fit
 ## 8. Post-Init Validation
 
 ```shell
-garda agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "AGENTS.md" --project-rules-updated yes --skills-prompted yes
+garda agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes
 garda doctor --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
 garda doctor --target-root "." --cleanup-stale-locks --dry-run
 garda doctor explain COMPILE_GATE_FAILED
@@ -182,7 +190,7 @@ See **[docs/cli-reference.md](docs/cli-reference.md)** for the full low-level sc
 
 ## 9. Change Init Answers (Reinit)
 
-Change language, brevity, source-of-truth, or other init answers without reinstalling:
+Change language, brevity, or other init answers without reinstalling:
 
 ```shell
 garda reinit --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
@@ -218,6 +226,7 @@ garda rollback --target-root "." --to-version "<target-version>" --init-answers-
 
 `check-update` is compare-first and uses `--apply` only when you want it to perform the update.
 `update` applies the update workflow directly unless `--dry-run` is used.
+Finish any active tasks or bring them to a terminal state on the installed Garda version before applying an update. When upgrading from 1.4.4, use the Garda 2.0 launcher to apply the upgrade with this check.
 `update git` uses a git clone source explicitly; without extra flags it uses the default GitHub repository and applies the update to the current workspace.
 `rollback` without `--to-version` restores the latest saved rollback snapshot and bundle backup from the last applied update; with `--to-version` it acquires that version, syncs the bundle, and re-materializes the workspace.
 
@@ -264,7 +273,7 @@ Custom project-specific skills still live under `garda-agent-orchestrator/live/s
 
 | Component | Requirement |
 |---|---|
-| Public CLI and gate commands | Node.js 24 LTS primary; Node.js 22.13+ compatibility |
+| Public CLI and gate commands | Node.js 24+; Node 24 LTS primary, Node 26 in the test matrix |
 | Task orchestration workspace | Local Git repository with the `git` CLI available; GitHub/GitLab/other remotes are optional and do not affect local gate logic |
 
 If you work on this repository itself in IntelliJ IDEA/WebStorm, open the root `tsconfig.json`; it extends `tsconfig.node-foundation.json` and is the editor-facing project file.
@@ -276,10 +285,10 @@ If you work on this repository itself in IntelliJ IDEA/WebStorm, open the root `
 | `garda: command not found` | Global install missing or `PATH` not refreshed | Run `npm install -g garda-agent-orchestrator` and open a new terminal |
 | `npx` fetches a stale version | npm cache holds an older package | Run `npx --yes --package garda-agent-orchestrator@latest garda setup` or clear cache with `npm cache clean --force` |
 | `EACCES` / permission denied on global install | No write access to the global `node_modules` prefix | Use `sudo npm install -g …` (Linux/macOS) or fix the npm prefix directory permissions |
-| Runtime diagnostics warn about an unsupported Node.js version | Active Node version is outside `^22.13.0 || >=24.0.0` | Use Node.js 24 LTS for the primary runtime path, or Node.js 22.13+ for the compatibility line |
+| Runtime diagnostics warn about an unsupported Node.js version | Active Node version is outside `>=24.0.0` | Use Node.js 24 LTS or Node 26 for Garda 2.0; keep Garda 1.4.x for Node 22 |
 | `garda verify` fails after update | `live/` materialization is out of sync with new templates | Run `garda init --target-root "."` to re-materialize, then `garda verify` again |
 | `validate-manifest` reports duplicate keys | MANIFEST.md has repeated file entries | Remove the duplicate lines in `MANIFEST.md` and rerun `garda gate validate-manifest` |
-| Agent skips init answers and re-asks all 6 questions | `runtime/init-answers.json` missing or unreadable | Verify the file exists and the path passed to the agent matches; rerun `garda setup` if lost |
+| Agent skips init answers and repeats setup questions | `runtime/init-answers.json` missing or unreadable | Verify the file exists and the path passed to the agent matches; rerun `garda setup` if lost |
 | Rollback fails with "no snapshot found" | No prior update created a rollback snapshot | Use `garda update --dry-run` first; rollback is only available after a successful `update` or `check-update --apply` |
 
 ## Further Reading

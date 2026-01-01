@@ -11,17 +11,12 @@ import {
     MANDATORY_NON_CODE_EVENTS,
     getMandatoryEvents,
     validateTimelineCompleteness,
-    emitMandatoryCompletionGateEvent,
-    emitMandatoryImplementationStartedEvent,
+    emitMandatoryCompletionGateEventAsync,
+    emitMandatoryImplementationStartedEventAsync,
     emitMandatoryPreflightFailedEvent,
     emitMandatoryPreflightStartedEvent,
     emitMandatoryReviewPhaseStartedEvent,
     emitPlanCreatedEvent,
-    emitPreflightStartedEvent,
-    emitPreflightFailedEvent,
-    emitImplementationStartedEvent,
-    emitReviewPhaseStartedEvent,
-    emitCompletionGateEvent,
     emitStatusChangedEvent,
     emitProviderRoutingEvent
 } from '../../../src/gate-runtime/lifecycle-events';
@@ -62,7 +57,7 @@ function runConcurrentEmitOnceWorker(
     eventsRoot: string,
     startSignalPath: string,
     taskId: string,
-    functionName: 'emitPlanCreatedEvent' | 'emitPlanCreatedEventAsync'
+    functionName: 'emitPlanCreatedEvent' | 'emitLifecycleEventAsync'
 ) {
     return new Promise<void>((resolve, reject) => {
         const workerScript = [
@@ -78,7 +73,11 @@ function runConcurrentEmitOnceWorker(
             "(async () => {",
             "  const emitFn = lifecycle[functionName];",
             "  if (typeof emitFn !== 'function') { throw new Error(`Missing lifecycle emitter: ${functionName}`); }",
-            "  const result = await Promise.resolve(emitFn(orchestratorRoot, taskId, { worker_pid: process.pid }, { eventsRoot }));",
+            "  const details = { worker_pid: process.pid };",
+            "  const args = functionName === 'emitLifecycleEventAsync'",
+            "    ? ['PLAN_CREATED', 'INFO', 'Task plan created.', details, { eventsRoot }, true]",
+            "    : [details, { eventsRoot }];",
+            "  const result = await Promise.resolve(emitFn(orchestratorRoot, taskId, ...args));",
             "  if (result && Array.isArray(result.warnings) && result.warnings.length > 0) {",
             "    throw new Error(result.warnings.join('; '));",
             "  }",
@@ -193,7 +192,6 @@ describe('gate-runtime/lifecycle-events', () => {
             fs.mkdirSync(eventsDir, { recursive: true });
             const timelinePath = path.join(eventsDir, 'T-TEST.jsonl');
 
-            // Write all mandatory non-code events
             const events = [
                 'TASK_MODE_ENTERED',
                 'RULE_PACK_LOADED',
@@ -435,17 +433,17 @@ describe('gate-runtime/lifecycle-events', () => {
             removeTempDir(tempDir);
         });
 
-        it('emits plan, preflight, implementation, and review-phase events', () => {
+        it('emits plan, preflight, implementation, and review-phase events', async () => {
             emitPlanCreatedEvent(tempDir, 'T-STAGE', { task_summary: 'Implement change' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
-            emitPreflightStartedEvent(tempDir, 'T-STAGE', { task_intent: 'Implement change' }, {
+            emitMandatoryPreflightStartedEvent(tempDir, 'T-STAGE', { task_intent: 'Implement change' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
-            emitImplementationStartedEvent(tempDir, 'T-STAGE', { preflight_path: '/tmp/preflight.json' }, {
+            await emitMandatoryImplementationStartedEventAsync(tempDir, 'T-STAGE', { preflight_path: '/tmp/preflight.json' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
-            emitReviewPhaseStartedEvent(tempDir, 'T-STAGE', { review_type: 'code' }, {
+            emitMandatoryReviewPhaseStartedEvent(tempDir, 'T-STAGE', { review_type: 'code' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
 
@@ -495,7 +493,7 @@ describe('gate-runtime/lifecycle-events', () => {
             assert.deepEqual(events.map((event) => event.event_type), ['PLAN_CREATED']);
         });
 
-        it('emitPlanCreatedEventAsync remains atomic under concurrent process writers', async () => {
+        it('a once-only emitLifecycleEventAsync remains atomic under concurrent process writers', async () => {
             const modulePath = resolveLifecycleEventsModulePath();
             const eventsRoot = path.join(tempDir, 'runtime', 'task-events');
             const startSignalPath = path.join(tempDir, 'start-async.signal');
@@ -506,7 +504,7 @@ describe('gate-runtime/lifecycle-events', () => {
                 eventsRoot,
                 startSignalPath,
                 taskId,
-                'emitPlanCreatedEventAsync'
+                'emitLifecycleEventAsync'
             ));
 
             await new Promise((resolve) => setTimeout(resolve, 100));
@@ -524,7 +522,7 @@ describe('gate-runtime/lifecycle-events', () => {
         });
 
         it('emits PREFLIGHT_FAILED with FAIL outcome', () => {
-            emitPreflightFailedEvent(tempDir, 'T-STAGE', { error: 'missing scope' }, {
+            emitMandatoryPreflightFailedEvent(tempDir, 'T-STAGE', { error: 'missing scope' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
 
@@ -533,34 +531,6 @@ describe('gate-runtime/lifecycle-events', () => {
             assert.equal(event.event_type, 'PREFLIGHT_FAILED');
             assert.equal(event.outcome, 'FAIL');
             assert.equal(event.details.error, 'missing scope');
-        });
-
-        it('mandatory emit helpers append the same stage events', () => {
-            emitMandatoryPreflightStartedEvent(tempDir, 'T-MANDATORY', { task_intent: 'Implement change' }, {
-                eventsRoot: path.join(tempDir, 'runtime', 'task-events')
-            });
-            emitMandatoryPreflightFailedEvent(tempDir, 'T-MANDATORY', { error: 'boom' }, {
-                eventsRoot: path.join(tempDir, 'runtime', 'task-events')
-            });
-            emitMandatoryImplementationStartedEvent(tempDir, 'T-MANDATORY', { preflight_path: '/tmp/preflight.json' }, {
-                eventsRoot: path.join(tempDir, 'runtime', 'task-events')
-            });
-            emitMandatoryReviewPhaseStartedEvent(tempDir, 'T-MANDATORY', { review_type: 'code' }, {
-                eventsRoot: path.join(tempDir, 'runtime', 'task-events')
-            });
-
-            const timelinePath = path.join(tempDir, 'runtime', 'task-events', 'T-MANDATORY.jsonl');
-            const events = fs.readFileSync(timelinePath, 'utf8')
-                .trim()
-                .split('\n')
-                .map(line => JSON.parse(line) as Record<string, unknown>);
-
-            assert.deepEqual(events.map(event => event.event_type), [
-                'PREFLIGHT_STARTED',
-                'PREFLIGHT_FAILED',
-                'IMPLEMENTATION_STARTED',
-                'REVIEW_PHASE_STARTED'
-            ]);
         });
 
         it('mandatory emit helpers keep canonical commit when aggregate append fails', () => {
@@ -582,11 +552,11 @@ describe('gate-runtime/lifecycle-events', () => {
             assert.equal(event.event_type, 'PREFLIGHT_STARTED');
         });
 
-        it('implementation and review-phase stage helpers can repeat across recovery cycles', () => {
-            emitMandatoryImplementationStartedEvent(tempDir, 'T-ONCE', { preflight_path: '/tmp/preflight.json' }, {
+        it('implementation and review-phase stage helpers can repeat across recovery cycles', async () => {
+            await emitMandatoryImplementationStartedEventAsync(tempDir, 'T-ONCE', { preflight_path: '/tmp/preflight.json' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
-            const secondImplementation = emitMandatoryImplementationStartedEvent(tempDir, 'T-ONCE', { preflight_path: '/tmp/preflight-2.json' }, {
+            const secondImplementation = await emitMandatoryImplementationStartedEventAsync(tempDir, 'T-ONCE', { preflight_path: '/tmp/preflight-2.json' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
             emitMandatoryReviewPhaseStartedEvent(tempDir, 'T-ONCE', { review_type: 'code' }, {
@@ -612,7 +582,7 @@ describe('gate-runtime/lifecycle-events', () => {
         });
     });
 
-    describe('emitCompletionGateEvent', () => {
+    describe('emitMandatoryCompletionGateEventAsync', () => {
         let tempDir: string;
 
         beforeEach(() => {
@@ -624,8 +594,8 @@ describe('gate-runtime/lifecycle-events', () => {
             removeTempDir(tempDir);
         });
 
-        it('emits COMPLETION_GATE_PASSED event on success', () => {
-            emitCompletionGateEvent(tempDir, 'T-EMIT-TEST', true, { status: 'PASSED' }, {
+        it('emits COMPLETION_GATE_PASSED event on success', async () => {
+            await emitMandatoryCompletionGateEventAsync(tempDir, 'T-EMIT-TEST', true, { status: 'PASSED' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
 
@@ -639,8 +609,8 @@ describe('gate-runtime/lifecycle-events', () => {
             assert.equal(event.task_id, 'T-EMIT-TEST');
         });
 
-        it('emits COMPLETION_GATE_FAILED event on failure', () => {
-            emitCompletionGateEvent(tempDir, 'T-EMIT-TEST', false, { status: 'FAILED' }, {
+        it('emits COMPLETION_GATE_FAILED event on failure', async () => {
+            await emitMandatoryCompletionGateEventAsync(tempDir, 'T-EMIT-TEST', false, { status: 'FAILED' }, {
                 eventsRoot: path.join(tempDir, 'runtime', 'task-events')
             });
 
@@ -649,27 +619,6 @@ describe('gate-runtime/lifecycle-events', () => {
             const event = JSON.parse(content);
             assert.equal(event.event_type, 'COMPLETION_GATE_FAILED');
             assert.equal(event.outcome, 'FAIL');
-        });
-
-        it('mandatory completion helper emits completion events too', () => {
-            emitMandatoryCompletionGateEvent(tempDir, 'T-EMIT-MANDATORY', true, { status: 'PASSED' }, {
-                eventsRoot: path.join(tempDir, 'runtime', 'task-events')
-            });
-
-            const timelinePath = path.join(tempDir, 'runtime', 'task-events', 'T-EMIT-MANDATORY.jsonl');
-            const event = JSON.parse(fs.readFileSync(timelinePath, 'utf8').trim());
-            assert.equal(event.event_type, 'COMPLETION_GATE_PASSED');
-            assert.equal(event.outcome, 'PASS');
-        });
-
-        it('returns null for missing repoRoot', () => {
-            const result = emitCompletionGateEvent('', 'T-EMIT-TEST', true, {});
-            assert.equal(result, null);
-        });
-
-        it('returns null for missing taskId', () => {
-            const result = emitCompletionGateEvent(tempDir, '', true, {});
-            assert.equal(result, null);
         });
     });
 

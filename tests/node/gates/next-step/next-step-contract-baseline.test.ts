@@ -42,6 +42,7 @@ import {
     withTaskTimelineReadSnapshot
 } from '../../../../src/gate-runtime/task-events';
 import { initGitRepo } from '../git-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-CONTRACT-1';
 const TASK_TITLE = 'Pin next-step contract before refactor';
@@ -310,6 +311,7 @@ function seedStartedTask(repoRoot: string, taskId: string): void {
     }));
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', {
         stage: 'TASK_ENTRY',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'TASK_ENTRY'),
         artifact_path: normalizeForTimeline(rulePackPath)
     }, '2026-01-01T00:00:01.000Z');
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
@@ -340,6 +342,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     }));
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     }, '2026-01-01T00:00:05.000Z');
@@ -849,6 +852,20 @@ describe('next-step refactor contract baseline', () => {
         assert.equal(readsWhileTransactionLockHeld, 0);
     });
 
+    it('leaves every project file and directory untouched while it resolves the next step', () => {
+        const repoRoot = makeContractRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        const snapshot = () => fs.readdirSync(repoRoot, { recursive: true, encoding: 'utf8' })
+            .filter(entry => entry.split(path.sep)[0] !== '.git').sort().map(entry => {
+                const file = path.join(repoRoot, entry);
+                const stat = fs.statSync(file);
+                return [entry, stat.mtimeMs, stat.isFile() ? fs.readFileSync(file, 'base64') : null];
+            });
+        const before = snapshot();
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).task_id, TASK_ID);
+        assert.deepEqual(snapshot(), before);
+    });
+
     it('rejects a replaced immutable receipt whose content no longer matches its hash filename', () => {
         const repoRoot = makeContractRepo();
         const root = reviewsRoot(repoRoot);
@@ -869,7 +886,7 @@ describe('next-step refactor contract baseline', () => {
         const index = rebuildIndex(root);
         writeIndex(resolveIndexPath(root), index);
 
-        const summary = buildReviewTimingAuditSummary(root, TASK_ID, [], repoRoot);
+        const summary = buildReviewTimingAuditSummary(root, TASK_ID, []);
 
         assert.equal(summary, null);
     });
@@ -1024,7 +1041,7 @@ describe('next-step refactor contract baseline', () => {
 
         assert.equal(result.schema_version, 1);
         assert.equal(result.task_id, TASK_ID);
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.equal(result.title, 'Enter task mode first.');
         assert.deepEqual(result.review.required_reviews, []);
@@ -1045,17 +1062,19 @@ describe('next-step refactor contract baseline', () => {
 
         assert.equal(text.split('\n')[0], 'Next action:');
         assert.match(text, /^  Gate: enter-task-mode$/mu);
-        assert.match(text, /^  Command: node bin\/garda\.js gate enter-task-mode /mu);
+        // The one stated action is the composite start; the gate command follows only as the single-step detail.
+        assert.match(text, /^  Do: Start the task$/mu);
+        assert.match(text, /^  Command: node bin\/garda\.js task "T-CONTRACT-1" start --provider "[^"]+" --repo-root "\."$/mu);
         assert.match(text, /^  DetailsPath: garda-agent-orchestrator\/runtime\/task-events\/T-CONTRACT-1\.jsonl$/mu);
         assert.match(text, /^  Details: For structured diagnostics, rerun the navigator with --as-json\.$/mu);
         assert.match(text, /^GARDA_NEXT_STEP$/mu);
         assert.match(text, new RegExp(`^Task: ${TASK_ID}$`, 'mu'));
         assert.match(text, /^Navigator: node bin\/garda\.js next-step "T-CONTRACT-1" --repo-root "\."$/mu);
-        assert.match(text, /^Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints\.$/mu);
-        assert.match(text, /^Commands:$/mu);
-        assert.equal((text.match(/^Commands:$/gmu) || []).length, 1);
-        assert.match(text, /^  Enter task mode: node bin\/garda\.js gate enter-task-mode /mu);
-        assert.match(text, /^AfterCommand: rerun node bin\/garda\.js next-step "T-CONTRACT-1" --repo-root "\." after the command above completes\.$/mu);
+        assert.match(text, /^Loop: run the Navigator first and whenever the preceding output gives no current next action\. Follow a stated next action directly\. Choose exactly one when the output offers alternatives\.$/mu);
+        assert.doesNotMatch(text, /^Commands:$/mu);
+        assert.match(text, /^Single-step alternative:\n {2}Enter task mode: node bin\/garda\.js gate enter-task-mode /mu);
+        assert.equal((text.match(/gate enter-task-mode /gu) || []).length, 1);
+        assert.match(text, /^AfterCommand: follow a current next action, or rerun the Navigator\.$/mu);
         assert.doesNotMatch(text, /\[object Object\]/u);
     });
 
@@ -1162,7 +1181,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'classify-change');
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, []);
         assert.deepEqual(result.optional_skill_selection?.activation_commands, []);
@@ -1190,14 +1209,15 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'activate-optional-skill');
         assert.equal(result.commands.length, 1);
         assert.equal(result.commands[0]?.label, 'Activate optional skill node-backend');
         assert.match(result.commands[0]?.command || '', /gate activate-optional-skill --task-id "T-CONTRACT-1" --skill-id "node-backend"/u);
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, ['node-backend']);
         assert.match(text, /^Commands:$/mu);
-        assert.match(text, /^  Activate optional skill node-backend: node bin\/garda\.js gate activate-optional-skill /mu);
+        assert.match(text, /^  Activate optional skill node-backend: the Command under Next action above$/mu);
+        assert.match(text, /^  Command: node bin\/garda\.js gate activate-optional-skill /mu);
         assert.match(text, /^OptionalSkillPendingActivation: node-backend$/mu);
     });
 
@@ -1219,7 +1239,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'classify-change');
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, []);
         assert.deepEqual(result.optional_skill_selection?.activation_commands, []);
@@ -1255,7 +1275,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'activate-optional-skill');
         assert.deepEqual(result.optional_skill_selection?.declined_skill_ids, []);
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, ['node-backend']);
@@ -1542,7 +1562,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'activate-optional-skill');
         assert.deepEqual(result.optional_skill_selection?.activated_skill_ids, []);
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, ['node-backend']);
@@ -1566,7 +1586,7 @@ describe('next-step refactor contract baseline', () => {
 
         const pendingActivation = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(pendingActivation.status, 'BLOCKED');
+        assert.equal(pendingActivation.status, 'READY');
         assert.equal(pendingActivation.next_gate, 'activate-optional-skill');
         assert.match(pendingActivation.reason, /before restart-coherent-cycle/u);
         assert.match(pendingActivation.commands[0]?.command || '', /gate activate-optional-skill/u);
@@ -1648,7 +1668,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         // The early integrity route names the exact unparseable line and the operator repair before any activation.
         assert.equal(result.next_gate, 'task-reset');
         assert.equal(result.optional_skill_selection?.timeline_invalid_json, true);
@@ -1883,7 +1903,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'optional-skill-remediation');
         assert.equal(result.commands.length, 1);
         assert.equal(result.commands[0]?.label, 'Install optional skill pack telegram-bot');
@@ -1959,7 +1979,7 @@ describe('next-step refactor contract baseline', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'optional-skill-remediation');
         assert.equal(result.commands.length, 1);
         assert.equal(result.commands[0]?.label, 'Rematerialize optional skill selection');
@@ -2041,7 +2061,7 @@ describe('next-step refactor contract baseline', () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'optional-skill-remediation');
         assert.equal(result.commands.length, 1);
         assert.equal(result.commands[0]?.label, 'Rematerialize optional skill selection');
@@ -2264,7 +2284,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'classify-change');
         assert.equal(result.optional_skill_selection?.current_policy_mode, 'optional');
         assert.equal(result.optional_skill_selection?.policy_mode, 'optional');
@@ -2294,7 +2314,7 @@ describe('next-step refactor contract baseline', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'classify-change');
         assert.equal(result.optional_skill_selection?.current_policy_mode, 'mandatory');
         assert.equal(result.optional_skill_selection?.policy_mode, 'mandatory');

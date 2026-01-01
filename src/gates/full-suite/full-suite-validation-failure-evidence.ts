@@ -14,6 +14,7 @@ import {
 import { assertCanonicalTaskId } from '../../core/task-ids';
 import { redactSecretText } from '../../core/redaction';
 import { normalizePath } from '../shared/helpers';
+import { collectMavenFailedTests } from './full-suite-validation-results';
 import {
     type FullSuiteFailureEvidence,
     type FullSuiteFailureEvidenceCopiedLog,
@@ -27,6 +28,7 @@ const DEFAULT_FAILURE_EVIDENCE_MAX_LOG_CHARS = 200_000;
 const DEFAULT_FAILURE_EVIDENCE_LAST_OUTPUT_LINES = 80;
 const DEFAULT_FAILURE_EVIDENCE_MAX_SUMMARY_LINE_CHARS = 4_000;
 const DEFAULT_FAILURE_EVIDENCE_MAX_TOP_FAILURES = 8;
+const GO_FAILED_TEST_PATTERN = /^--- FAIL:\s+(\S+)/u;
 
 interface TrustedShardLogDeclarations {
     declaredPaths: Set<string>;
@@ -173,13 +175,19 @@ function classifyFailureLine(line: string): FullSuiteFailureKind {
         return /\blast_output_age_ms=\d+/u.test(line) ? 'process_hang' : 'timeout';
     }
     const shardDone = parseNodeFoundationTestShardDoneLine(line);
-    if (/\b(?:AssertionError|ERR_ASSERTION)\b/u.test(line)) {
+    // Go's test runner names a failed test (`--- FAIL: TestX`); its message lines carry no assertion keyword.
+    if (/\b(?:AssertionError|ERR_ASSERTION)\b/u.test(line) || GO_FAILED_TEST_PATTERN.test(line)) {
         return 'assertion';
+    }
+    if (/^panic: test timed out after\b/u.test(line)) {
+        return 'timeout';
     }
     if (
         /^(?:Error:\s+)?(?:node(?:\.exe)?|npm|pnpm|yarn)\b.*\bfailed \(exit \d+\)/iu.test(line)
         || (shardDone !== null && shardDone.exit !== '0')
         || /\b(?:failed \(exit \d+\)|exit!=0)\b/u.test(line)
+        // Go reports each failed package test binary as `FAIL\t<package>`.
+        || /^FAIL\t\S/u.test(line)
     ) {
         return 'process_exit';
     }
@@ -371,6 +379,7 @@ function collectTopFailuresFromCandidateLines(options: {
     const failures: FullSuiteTopFailure[] = [];
     let pendingLocation: { filePath: string | null; line: number | null; } | null = null;
     let lastFailure: FullSuiteTopFailure | null = null;
+    let goFailure: FullSuiteTopFailure | null = null;
 
     for (const rawLine of options.lines) {
         const line = redactFailureEvidenceSummaryLine(rawLine.trim());
@@ -385,11 +394,13 @@ function collectTopFailuresFromCandidateLines(options: {
         if (/^✖ failing tests:?$/u.test(line) || isNonFailureNodeTestLine(line)) {
             continue;
         }
+        const goFailedTestMatch = line.match(GO_FAILED_TEST_PATTERN);
         const failedTestMatch = line.match(/^(?:✖|x)\s+(.+?)(?:\s+\([\d.]+ms\))?$/u)
-            || line.match(/^not ok\s+\d+\s+-\s+(.+)$/u);
+            || line.match(/^not ok\s+\d+\s+-\s+(.+)$/u)
+            || goFailedTestMatch;
         if (failedTestMatch) {
             const failure: FullSuiteTopFailure = {
-                kind: 'unknown',
+                kind: goFailedTestMatch ? 'assertion' : 'unknown',
                 summary: line,
                 source: options.source,
                 source_path: options.sourcePath,
@@ -400,10 +411,16 @@ function collectTopFailuresFromCandidateLines(options: {
             };
             pushTopFailure(failures, options.seenKeys, failure);
             lastFailure = failure;
+            goFailure = goFailedTestMatch ? failure : null;
             pendingLocation = null;
             continue;
         }
         const kind = classifyFailureLine(line);
+        // A Go panic follows the failed-test line of the test that panicked.
+        if (goFailure && kind === 'unknown' && /^panic:/u.test(line)) {
+            goFailure.summary = `${goFailure.summary}; ${line}`;
+        }
+        goFailure = null;
         if (kind === 'unknown') {
             continue;
         }
@@ -520,6 +537,37 @@ function copyFailureEvidenceLog(
         },
         sourceLines: redactedContent.split(/\r?\n/u)
     };
+}
+
+// Failed-test lines of runners outside the parsers above: pytest, Jest/Vitest and Gradle.
+const OTHER_FAILED_TEST = [/^FAILED\s+\S+::\S/u, /^\s*[✕×]\s+\S/u, /^\S.*\s>\s.+\sFAILED$/u];
+// The run stopped before any test could fail: a build, compile, dependency or test-collection error.
+const NOT_TEST_FAILURE = /COMPILATION ERROR|BUILD FAILURE|Compilation failed|Compilation error|cannot find symbol|Could not resolve dependencies|Failed to execute goal|\[build failed\]|error TS\d{4}|could not compile|Build FAILED|error CS\d{4}|ERROR collecting|ModuleNotFoundError|ImportError|SyntaxError/u;
+// A test case ran: Vitest/Jest `file > test` lines, passed-test marks, the Mocha summary, Go, cargo, dotnet test and Gradle
+// test lines. A build marker after it belongs to a failing test (a test of a parser may fail with SyntaxError), not the build.
+const TESTS_STARTED = [/^(?:FAIL|PASS|[✓✔√✕×])\s+\S.*\s>\s\S/u, /^[✓✔√]\s+\S/u, /^\d+ (?:passing|failing)\b/u, /^=== RUN\s/u,
+    /^running \d+ tests?$/u, /^Starting test execution\b/u, /^\S.*\s>\s.+\s(?:PASSED|FAILED|SKIPPED)$/u];
+
+/**
+ * Expected-RED admission: did the output show tests that ran and failed? Known runners (Maven/Surefire, TAP and node:test,
+ * Go, pytest, Jest, Gradle, assertion errors) answer through the existing failure parsers. A build, compile, dependency or
+ * timeout stop is not a RED. Output of an opaque runner that none of them recognizes stays for the test review.
+ */
+export function classifyExpectedRedOutput(outputLines: string[]): 'test-failure' | 'not-test-failure' | 'unrecognized' {
+    const maven = collectMavenFailedTests(outputLines);
+    const lines = outputLines.map(line => line.trim());
+    if (maven) return maven.size > 0 || lines.some(line => Number(/\bTests run: \d+, Failures: (\d+), Errors: (\d+)/u.exec(line)
+        ?.slice(1).reduce((sum, count) => sum + Number(count), 0)) > 0) ? 'test-failure' : 'not-test-failure';
+    const failures = collectTopFailuresFromLines({ lines: outputLines, source: 'main_output', sourcePath: null,
+        artifactPath: null, seenKeys: new Set() });
+    if (failures.some(failure => failure.kind === 'assertion' || hasConcreteFailedTest(failure)
+        && failure.kind !== 'timeout' && failure.kind !== 'process_hang')
+        || lines.some(line => OTHER_FAILED_TEST.some(pattern => pattern.test(line)))) return 'test-failure';
+    const started = lines.findIndex(line => TESTS_STARTED.some(pattern => pattern.test(line)));
+    if (failures.some(failure => failure.kind === 'timeout' || failure.kind === 'process_hang')
+        || lines.slice(0, started < 0 ? lines.length : started).some(line => NOT_TEST_FAILURE.test(line))
+        || lines.some(line => /^TAP version 1[34]$/u.test(line) || /^FAIL\t\S/u.test(line))) return 'not-test-failure';
+    return 'unrecognized';
 }
 
 export function persistFullSuiteFailureEvidence(options: FullSuiteFailureEvidenceOptions): FullSuiteFailureEvidence | null {

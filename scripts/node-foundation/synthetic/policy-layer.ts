@@ -24,20 +24,25 @@ const TEST_CATEGORIES: readonly RemediationCategory[] = ['leaf_test', 'structura
 const FILE_COUNTS = [0, 1, 4, 5];
 const LINE_COUNTS: ReadonlyArray<number | null> = [null, 0, 49, 50, 51, 239, 240, 241];
 const DELTA_DEPTHS = [0, 1, 2, 3];
+const PROTECTED_SIGNALS = [null, ...Object.keys(PROTECTED_SIGNAL_OWNERS) as Array<keyof typeof PROTECTED_SIGNAL_OWNERS>];
 const FLAG_NAMES = ['initialReview', 'taskCriteriaChanged', 'policyChanged', 'scopeMembershipChanged', 'uncertainCrossFileImpact'] as const;
 
-function* modeCases(): Generator<ModeCase> {
+function* modeScopes(): Generator<Pick<ModeCase, 'lane' | 'category' | 'changedFiles' | 'changedLines'>> {
     for (const lane of REVIEW_LANES) for (const category of REMEDIATION_CATEGORIES)
         for (const changedFiles of FILE_COUNTS) for (const changedLines of LINE_COUNTS)
-            for (const consecutiveDeltaReviews of DELTA_DEPTHS) for (const protectedSignal of [null, ...Object.keys(PROTECTED_SIGNAL_OWNERS) as Array<keyof typeof PROTECTED_SIGNAL_OWNERS>])
-                for (let flags = 0; flags < 1 << FLAG_NAMES.length; flags += 1) {
-                    const flag = (index: number) => (flags & (1 << index)) !== 0;
-                    yield {
-                        lane, category, changedFiles, changedLines, consecutiveDeltaReviews, protectedSignal,
-                        initialReview: flag(0), taskCriteriaChanged: flag(1), policyChanged: flag(2),
-                        scopeMembershipChanged: flag(3), uncertainCrossFileImpact: flag(4)
-                    };
-                }
+            yield { lane, category, changedFiles, changedLines };
+}
+
+function* modeCases(): Generator<ModeCase> {
+    for (const scope of modeScopes()) for (const consecutiveDeltaReviews of DELTA_DEPTHS)
+        for (const protectedSignal of PROTECTED_SIGNALS) for (let flags = 0; flags < 1 << FLAG_NAMES.length; flags += 1) {
+            const flag = (index: number) => (flags & (1 << index)) !== 0;
+            yield {
+                ...scope, consecutiveDeltaReviews, protectedSignal,
+                initialReview: flag(0), taskCriteriaChanged: flag(1), policyChanged: flag(2),
+                scopeMembershipChanged: flag(3), uncertainCrossFileImpact: flag(4)
+            };
+        }
 }
 
 /** Category plus constituents as the 1.4.4 delta classifier aggregates compatible test classes. */

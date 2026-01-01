@@ -33,20 +33,19 @@ import {
     type CanonicalOptionalSkillSelectionPolicyMode,
     type OptionalSkillSelectionPolicyMode
 } from '../../../runtime/optional-skill-selection';
-import type {
-    ParsedOptionsRecord,
-    ResolvedWorkflowBooleanSetting
+import {
+    WORKFLOW_BOOLEAN_SPELLINGS,
+    type ParsedOptionsRecord,
+    type ResolvedWorkflowBooleanSetting
 } from './workflow-command-types';
 
 export function parseBooleanText(value: string, flagName: string): boolean {
     const normalized = value.trim().toLowerCase();
-    if (['true', 'yes', '1', 'on'].includes(normalized)) {
-        return true;
+    const spelling = WORKFLOW_BOOLEAN_SPELLINGS.find((pair) => (pair as readonly string[]).includes(normalized));
+    if (spelling) {
+        return spelling[0] === normalized;
     }
-    if (['false', 'no', '0', 'off'].includes(normalized)) {
-        return false;
-    }
-    throw new Error(`${flagName} must be one of: true, false, yes, no, 1, 0, on, off.`);
+    throw new Error(`${flagName} must be one of: ${WORKFLOW_BOOLEAN_SPELLINGS.flat().join(', ')}.`);
 }
 
 export function resolveBooleanSettingOption(options: {
@@ -106,7 +105,7 @@ export function parseOutOfScopeFailurePolicy(value: string): OutOfScopeFailurePo
     const normalized = value.trim().toUpperCase().replace(/[\s-]+/g, '_');
     if (!OUT_OF_SCOPE_FAILURE_POLICIES.includes(normalized as OutOfScopeFailurePolicy)) {
         throw new Error(
-            '--full-suite-out-of-scope-failure-policy must be one of: '
+            '--task-test-out-of-scope-failure-policy must be one of: '
             + OUT_OF_SCOPE_FAILURE_POLICIES.join(', ')
             + '.'
         );
@@ -117,7 +116,7 @@ export function parseOutOfScopeFailurePolicy(value: string): OutOfScopeFailurePo
 export function parseFullSuitePlacement(value: string): FullSuiteValidationPlacement {
     return normalizeFullSuiteValidationPlacement(value, {
         rejectInvalidExplicit: true,
-        errorPath: '--full-suite-placement'
+        errorPath: '--task-test-placement'
     });
 }
 

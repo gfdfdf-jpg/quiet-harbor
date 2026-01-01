@@ -207,9 +207,9 @@ function getScriptsBuildReuseStatus(repoRoot, buildRoot, compiledEntryPath, fing
     return { accepted: true, reason: 'input_fingerprint_match' };
 }
 
-function printScriptsBuildReuseDiagnostic(reuseStatus, fingerprint) {
+function printScriptsBuildReuseDiagnostic(reuseStatus, fingerprint, log = console.log) {
     const status = reuseStatus.accepted ? 'accepted' : 'rejected';
-    console.log(`SCRIPTS_BUILD_REUSE ${status} reason=${reuseStatus.reason} fingerprint=${fingerprint.sha256.slice(0, 16)}`);
+    log(`SCRIPTS_BUILD_REUSE ${status} reason=${reuseStatus.reason} fingerprint=${fingerprint.sha256.slice(0, 16)}`);
 }
 
 function copyScriptRuntimeSupportFiles(repoRoot, buildRoot) {
@@ -247,7 +247,8 @@ function main() {
         }
         const fingerprint = buildScriptsInputFingerprint(repoRoot);
         const reuseStatus = getScriptsBuildReuseStatus(repoRoot, buildRoot, compiledEntryPath, fingerprint);
-        printScriptsBuildReuseDiagnostic(reuseStatus, fingerprint);
+        const jsonReport = entryScript === 'check-architecture.js' && entryArgs.includes('--json');
+        printScriptsBuildReuseDiagnostic(reuseStatus, fingerprint, jsonReport ? console.error : console.log);
         if (reuseStatus.accepted) {
             runProcess(process.execPath, [compiledEntryPath, ...entryArgs], repoRoot, entryProcessOptions);
             return;

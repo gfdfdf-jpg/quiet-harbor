@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../../../task-test-selection-fixtures';
 import * as compileGate from '../../../../../../src/gates/compile/compile-gate';
 import { describe, it, type TestContext } from 'node:test';
@@ -41,6 +42,7 @@ function createFixture(t: TestContext, prefix: string, state: GitState) {
     const original = `${prefix}/runtime/reviews/helper.js`;
     const target = state === 'rename' ? `${prefix}/runtime/reviews/renamed-helper.js` : original;
     seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     seedTaskQueue(repoRoot, taskId, 'TODO', 'balanced');
     writeFile(repoRoot, 'garda-agent-orchestrator/live/config/profiles.json',
         fs.readFileSync(path.join(SOURCE_ROOT, 'template/config/profiles.json')));
@@ -73,7 +75,7 @@ function createFixture(t: TestContext, prefix: string, state: GitState) {
         entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2,
         taskSummary: 'Adjust nested helper logic' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    assert.equal(runHandshakeDiagnosticsCommand({ repoRoot, taskId }).exitCode, 0);
+    assert.equal(runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId }).exitCode, 0);
     assert.equal(runShellSmokePreflightCommand({ repoRoot, taskId }).exitCode, 0);
     if (state === 'rename') runGit(repoRoot, ['mv', '--', original, target]);
     else writeFile(repoRoot, target, CONTENT);
@@ -82,7 +84,22 @@ function createFixture(t: TestContext, prefix: string, state: GitState) {
 }
 
 describe('generated runtime ownership in native Git scope', () => {
-    it('G1 preserves generated receipt exclusion while rejecting installed implementation scope', t => {
+    it('keeps project runtime code in automatic and explicit scopes while excluding bundle receipts', t => {
+        const { repoRoot, taskId } = createFixture(t, 'tools', 'tracked');
+        const files = ['runtime/cache/serializer.ts', 'runtime/reports/build.ts'];
+        for (const file of files) writeFile(repoRoot, file, CONTENT);
+        const receipt = 'garda-agent-orchestrator/runtime/reviews/receipt.json';
+        writeFile(repoRoot, receipt, '{}\n');
+        const snapshot = getWorkspaceSnapshot(repoRoot, 'git_auto', true, []);
+        for (const file of files) assert.ok(snapshot.changed_files.includes(file), file);
+        const result = JSON.parse(runClassifyChangeCommand({ repoRoot, taskId,
+            changedFiles: [...files, receipt], emitMetrics: false }).outputText);
+        assert.deepEqual(result.changed_files, files);
+        assert.ok(result.triggers.ignored_generated_runtime_files.includes(receipt));
+        assert.deepEqual(splitGeneratedRuntimeControlPlaneArtifacts(files, { isSourceCheckout: true }).reviewableFiles, []);
+    });
+
+    it('leaves a generated receipt out of the classified scope', t => {
         const { repoRoot, taskId } = createFixture(t, 'tools', 'tracked');
         const receipt = 'garda-agent-orchestrator/runtime/reviews/ignored-receipt.json';
         writeFile(repoRoot, receipt, '{}\n'); writeFile(repoRoot, 'src/app.js', 'const app = 2;\n');
@@ -130,7 +147,8 @@ describe('generated runtime ownership in native Git scope', () => {
                         reason: 'One changed helper file; validate the same ownership invariant through native consumers.',
                         scopeRisk: 'Nested runtime-like user path must remain in review scope.',
                         expectedReviewTypes: ['code', 'test'],
-                        atomicityConstraints: ['One source file, no expanded scope or review waiver.']
+                        atomicityConstraints: ['One source file, no expanded scope or review waiver.'],
+                        estimatedChangedFiles: '1'
                     }).exitCode, 0);
                     const priorCwd = process.cwd();
                     try {
@@ -169,7 +187,8 @@ describe('generated runtime ownership in native Git scope', () => {
         assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('runtime/reviews/../../tools/helper.js'), false);
         assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('garda-agent-orchestrator/runtime/reviews/../src/helper.js'), false);
         assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('garda-agent-orchestrator/runtime/reviews/../../../tools/helper.js'), false);
-        assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('./runtime/reviews/receipt.json'), true);
+        assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('./runtime/reviews/receipt.json', true), true);
+        assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('./runtime/reviews/receipt.json', false), false);
         assert.equal(isGeneratedRuntimeControlPlaneArtifactPath('garda-agent-orchestrator/runtime/cache/../reviews/receipt.json'), true);
     });
 
@@ -178,7 +197,8 @@ describe('generated runtime ownership in native Git scope', () => {
             for (const artifact of ['reviews/receipt.json', 'task-events/task.jsonl', 'reports/report.html',
                 'plans/task.md', 'cache/state.json', 'locks/owner.json', '.reviews-index.lock/owner.json',
                 '.runtime-mutation-generation/state.json', '.runtime-mutation-generation.anchor.json', 'metrics.jsonl']) {
-                assert.equal(isGeneratedRuntimeControlPlaneArtifactPath(`${prefix}runtime/${artifact}`), true, artifact);
+                assert.equal(isGeneratedRuntimeControlPlaneArtifactPath(`${prefix}runtime/${artifact}`, true), true, artifact);
+                assert.equal(isGeneratedRuntimeControlPlaneArtifactPath(`${prefix}runtime/${artifact}`, false), !!prefix, artifact);
             }
             assert.equal(isGeneratedRuntimeControlPlaneArtifactPath(`${prefix}runtime/src/helper.js`), false);
             assert.equal(isGeneratedRuntimeControlPlaneArtifactPath(`${prefix}runtime/src/runtime/reviews/helper.js`), false);
@@ -190,7 +210,7 @@ describe('generated runtime ownership in native Git scope', () => {
 });
 
 
-describe('G5 explicit build-output request binding', () => {
+describe('explicitly requested build output files', () => {
     for (const state of ['untracked', 'tracked', 'staged'] as const) {
         it(`classify-change preserves binding for ${state} dist paths and reports exclusions`, t => {
             const { repoRoot, taskId, target } = createFixture(t, 'dist', state);
@@ -208,7 +228,7 @@ describe('G5 explicit build-output request binding', () => {
         });
     }
     for (const mutation of ['remove', 'add', 'replace'] as const) {
-        it(`classify-change rejects a snapshot whose excluded request path was ${mutation}d`, t => {
+        it(`classify-change rejects a snapshot whose requested paths differ from the request (${mutation})`, t => {
             const { repoRoot, taskId, target } = createFixture(t, 'dist', 'untracked');
             writeFile(repoRoot, 'src/app.js', 'const app = 2;\n');
             const nativeSnapshot = compileGate.getWorkspaceSnapshot;

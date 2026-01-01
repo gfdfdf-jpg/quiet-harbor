@@ -926,9 +926,8 @@ test('system state renders quality baseline diagnostics with localized labels', 
         clearInterval: () => {}
     };
 
-    vm.runInNewContext(`${UI_DASHBOARD_CLIENT_CORE}\n${UI_DASHBOARD_CLIENT_SESSION_ACTIONS}\nrenderSystemState({
-        generated_at_utc: '2026-05-16T00:00:00.000Z',
-        system_state: {
+    vm.runInNewContext(`${UI_DASHBOARD_CLIENT_CORE}\n${UI_DASHBOARD_CLIENT_SESSION_ACTIONS}
+        currentSystemState = {
             overall: { status: 'attention', label: 'Needs attention', summary: 'One or more System State signals need attention.', generated_at_utc: '2026-05-16T00:00:00.000Z' },
             garda: null,
             ui_actions: null,
@@ -954,8 +953,8 @@ test('system state renders quality baseline diagnostics with localized labels', 
             runtime: {},
             configuration_files: [],
             signals: []
-        }
-    });`, context);
+        };
+        renderSystemState();`, context);
 
     assert.match(systemStateNode.innerHTML, /Установленные правила качества/u);
     assert.match(systemStateNode.innerHTML, /Установленный набор правил/u);
@@ -1003,9 +1002,8 @@ test('system state hides scope-budget signal card and excludes it from overall h
         clearInterval: () => {}
     };
 
-    vm.runInNewContext(`${UI_DASHBOARD_CLIENT_CORE}\n${UI_DASHBOARD_CLIENT_SESSION_ACTIONS}\nrenderSystemState({
-        generated_at_utc: '2026-05-16T00:00:00.000Z',
-        system_state: {
+    vm.runInNewContext(`${UI_DASHBOARD_CLIENT_CORE}\n${UI_DASHBOARD_CLIENT_SESSION_ACTIONS}
+        currentSystemState = {
             overall: { status: 'ok', label: 'Healthy', summary: 'Core System State signals look healthy.', generated_at_utc: '2026-05-16T00:00:00.000Z' },
             garda: null,
             ui_actions: null,
@@ -1034,8 +1032,8 @@ test('system state hides scope-budget signal card and excludes it from overall h
                     value: {}
                 }
             ]
-        }
-    });`, context);
+        };
+        renderSystemState();`, context);
 
     assert.doesNotMatch(systemStateNode.innerHTML, /Scope budget guard/u);
     assert.doesNotMatch(systemStateNode.innerHTML, /Scope budget exceeded for the active task\./u);
@@ -1520,12 +1518,14 @@ test('profile finding policy handlers apply presets and submit copy reset and cu
     const medium = createElement('create_follow_up', { profileFindingAction: 'medium' });
     const low = createElement('ignore', { profileFindingAction: 'low' });
     const residualRisk = createElement('ignore', { profileFindingAction: 'residual_risk' });
+    const together = { ...createElement(), checked: true };
     const copyFrom = createElement('balanced');
     const copy = createElement('', { profileName, profilePolicyAction: 'copy' });
     const reset = createElement('', { profileName, profilePolicyAction: 'reset' });
     const apply = createElement('', { profileName, profilePolicyAction: 'apply' });
     const elementsById: Record<string, BrowserElement> = {
         [`profile-${profileName}-finding-preset`]: preset,
+        [`profile-${profileName}-finding-fix_all_on_blocking`]: together,
         [`profile-${profileName}-finding-critical`]: critical,
         [`profile-${profileName}-finding-high`]: high,
         [`profile-${profileName}-finding-medium`]: medium,
@@ -1582,10 +1582,11 @@ test('profile finding policy handlers apply presets and submit copy reset and cu
 
     copy.listeners.click();
     reset.listeners.click();
+    together.checked = false;
     apply.listeners.click();
 
     assert.deepEqual(submitted.map((payload) => JSON.parse(payload)), [
-        { operation: 'policy', profile_name: profileName, policy_preset: 'strict' },
+        { operation: 'policy', profile_name: profileName, policy_preset: 'strict', policy_actions: { fix_all_on_blocking: true } },
         { operation: 'policy', profile_name: profileName, policy_copy_from: 'balanced' },
         { operation: 'policy', profile_name: profileName, policy_reset: true },
         {
@@ -1593,6 +1594,7 @@ test('profile finding policy handlers apply presets and submit copy reset and cu
             profile_name: profileName,
             policy_preset: 'custom',
             policy_actions: {
+                fix_all_on_blocking: false,
                 critical: 'fix_now',
                 high: 'create_follow_up',
                 medium: 'fix_now',

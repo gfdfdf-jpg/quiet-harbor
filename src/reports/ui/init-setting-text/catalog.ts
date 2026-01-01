@@ -96,7 +96,7 @@ export function buildInitSettingTextCatalog(): Readonly<Record<InitSettingTextId
             description: 'Compile/build/type-check command seeded into workflow config during initialization.'
         },
         LastSeededFullSuiteCommand: {
-            label: 'Seeded full-suite command',
+            label: 'Seeded task-test command',
             description: 'Test command seeded into workflow config during initialization.'
         },
         reinit: {
@@ -108,10 +108,4 @@ export function buildInitSettingTextCatalog(): Readonly<Record<InitSettingTextId
             description: 'Give AGENT_INIT_PROMPT.md to the agent and ask it to complete the agent-init flow; the hard command only works after the agent has performed those checks.'
         }
     });
-}
-
-export function listInitSettingTextCatalogIds(
-    catalog: Readonly<Record<string, LocalUiLocalizedText>> = buildInitSettingTextCatalog()
-): string[] {
-    return Object.keys(catalog).sort();
 }

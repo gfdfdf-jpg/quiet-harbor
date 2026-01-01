@@ -16,15 +16,16 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
 
     function assertFinalReportGuidance(bundleRoot: string) {
         for (const relativePath of [
-            'docs/agent-rules/80-task-workflow.md',
-            'skills/orchestration/SKILL.md',
-            'skills/orchestration-depth1/SKILL.md'
+            'docs/agent-rules/80-task-workflow.md'
         ]) {
             const content = fs.readFileSync(path.join(bundleRoot, 'live', relativePath), 'utf8');
             assert.ok(content.includes('Do not add an agent-authored output-compaction line'), relativePath);
             assert.ok(content.includes('diagnostic/statistics telemetry remain active'), relativePath);
             assert.ok(!content.includes('Suppressed output:'), relativePath);
             assert.ok(!content.includes('savings are reported in the implementation summary'), relativePath);
+        }
+        for (const retiredSkill of ['orchestration', 'orchestration-depth1']) {
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'live', 'skills', retiredSkill)), `${retiredSkill} is no longer shipped`);
         }
     }
 
@@ -85,8 +86,8 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
                 'GEMINI.md must be preserved after update with narrower ActiveAgentFiles');
             assert.equal(result.filesPreserved, 1, 'filesPreserved should count exactly 1 for GEMINI.md');
             const geminiContent = fs.readFileSync(path.join(projectRoot, 'GEMINI.md'), 'utf8');
-            assert.ok(geminiContent.includes('CLAUDE.md'),
-                'Preserved GEMINI.md should redirect to canonical CLAUDE.md');
+            assert.ok(geminiContent.includes('`AGENTS.md`'),
+                'Preserved GEMINI.md should redirect to canonical AGENTS.md');
             assertFinalReportGuidance(bundleRoot);
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
@@ -117,9 +118,10 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
                 initAnswersPath: answersPath
             });
 
+            // The Copilot orchestrator profile is retired; the review skill bridges stay.
             const bridgePath = path.join(projectRoot, '.github', 'agents', 'orchestrator.md');
             const codeReviewBridgePath = path.join(projectRoot, '.github', 'agents', 'code-review.md');
-            assert.ok(fs.existsSync(bridgePath), 'GitHub orchestrator bridge should exist after first install');
+            assert.ok(!fs.existsSync(bridgePath), 'retired GitHub orchestrator bridge must not be created');
             assert.ok(fs.existsSync(codeReviewBridgePath), 'code-review bridge should exist after first install');
 
             const answersPath2 = writeInitAnswers(bundleRoot, {
@@ -148,24 +150,21 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
 
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'copilot-instructions.md')),
                 'copilot-instructions.md must be preserved');
-            assert.ok(fs.existsSync(bridgePath),
-                'GitHub orchestrator bridge must be preserved');
+            assert.ok(!fs.existsSync(bridgePath),
+                'retired GitHub orchestrator bridge must stay absent');
             assert.ok(fs.existsSync(codeReviewBridgePath),
                 'code-review skill bridge must be preserved');
-            assert.ok(result.filesPreserved >= 12,
-                'filesPreserved should count copilot-instructions.md + orchestrator bridge + skill bridges');
+            assert.ok(result.filesPreserved >= 11,
+                'filesPreserved should count copilot-instructions.md + skill bridges');
 
             const copilotContent = fs.readFileSync(path.join(projectRoot, '.github', 'copilot-instructions.md'), 'utf8');
-            assert.ok(copilotContent.includes('CLAUDE.md'),
-                'Preserved copilot-instructions.md should redirect to new canonical CLAUDE.md');
-            const bridgeContent = fs.readFileSync(bridgePath, 'utf8');
-            assert.ok(bridgeContent.includes('CLAUDE.md'),
-                'Preserved orchestrator bridge should reference new canonical CLAUDE.md');
+            assert.ok(copilotContent.includes('`AGENTS.md`'),
+                'Preserved copilot-instructions.md should redirect to new canonical AGENTS.md');
             const codeReviewContent = fs.readFileSync(codeReviewBridgePath, 'utf8');
             assert.ok(codeReviewContent.includes('code-review'),
                 'Preserved code-review bridge should retain skill content');
-            assert.ok(codeReviewContent.includes('CLAUDE.md'),
-                'Preserved code-review bridge should reference new canonical CLAUDE.md');
+            assert.ok(codeReviewContent.includes('`AGENTS.md`'),
+                'Preserved code-review bridge should reference new canonical AGENTS.md');
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }
@@ -196,7 +195,7 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
             });
 
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'copilot-instructions.md')));
-            assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'orchestrator.md')));
+            assert.ok(!fs.existsSync(path.join(projectRoot, '.github', 'agents', 'orchestrator.md')));
             assert.ok(fs.existsSync(path.join(projectRoot, '.github', 'agents', 'code-review.md')));
 
             const answersPath2 = writeInitAnswers(bundleRoot, {
@@ -326,13 +325,15 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
                 'GEMINI.md must survive narrower ActiveAgentFiles');
             assert.ok(fs.existsSync(path.join(projectRoot, 'AGENTS.md')),
                 'AGENTS.md must survive narrower ActiveAgentFiles');
-            assert.equal(result.filesPreserved, 3,
-                'Should preserve exactly QWEN.md, GEMINI.md, AGENTS.md');
+            // AGENTS.md stays active for Claude (CLAUDE.md imports it), so only QWEN.md and GEMINI.md are preserved.
+            assert.equal(result.filesPreserved, 2,
+                'Should preserve exactly QWEN.md and GEMINI.md');
+            assert.match(fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8'), /## Rule Routing/u);
 
             const qwenContent = fs.readFileSync(path.join(projectRoot, 'QWEN.md'), 'utf8');
             const geminiContent = fs.readFileSync(path.join(projectRoot, 'GEMINI.md'), 'utf8');
-            assert.ok(qwenContent.includes('CLAUDE.md'), 'QWEN.md should redirect to canonical');
-            assert.ok(geminiContent.includes('CLAUDE.md'), 'GEMINI.md should redirect to canonical');
+            assert.ok(qwenContent.includes('`AGENTS.md`'), 'QWEN.md should redirect to canonical');
+            assert.ok(geminiContent.includes('`AGENTS.md`'), 'GEMINI.md should redirect to canonical');
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

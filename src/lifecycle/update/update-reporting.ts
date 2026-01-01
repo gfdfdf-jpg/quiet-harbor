@@ -1,4 +1,5 @@
 import { ruleRefreshReportLines } from '../../materialization/rule-refresh-files';
+import { formatRetiredSkillCopyOutcomes } from '../retired-skill-removal';
 import { trackedInstalledBundleWarnings } from '../../gates/protected-control-plane/installed-bundle-guard';
 import { writeContainedFile } from '../../core/contained-filesystem';
 import { withLifecycleRuntimeMutationGenerationForPath } from '../runtime-mutation-generation';
@@ -115,6 +116,7 @@ export function buildUpdateReportLines(data: UpdateReportData): string[] {
     ];
 
     lines.push('', ...ruleRefreshReportLines(stageResult.ruleRefresh || []));
+    lines.push('', '## Retired Skill Copies', ...formatRetiredSkillCopyOutcomes(stageResult.retiredSkillCopies || []).map((line) => `- ${line}`));
 
     if (announcements.updateMessages.length > 0) {
         lines.push('', '## UpdateMessages');
@@ -214,6 +216,7 @@ export function buildUpdateResult(input: UpdateResultInput) {
         projectMemoryDiagnostics: stageResult.projectMemoryDiagnostics || null,
         contractMigrationStatus: stageResult.contractMigrationStatus,
         ruleRefresh: stageResult.ruleRefresh || [],
+        retiredSkillCopies: stageResult.retiredSkillCopies || [],
         contractMigrationCount: stageResult.contractMigrationCount,
         contractMigrationFiles: stageResult.contractMigrationFiles,
         verifyStatus: stageResult.verifyStatus,

@@ -178,7 +178,7 @@ describe('planned-scope diff accounting', { concurrency: false }, () => {
         assert.equal(snapshot.changed_lines_total, 2);
     });
 
-    it('reproduces the 2216-versus-69 inflation case and keeps budget and domain scope actual', () => {
+    it('counts only new lines, not a large unchanged planned file, in the budget and domain scope', () => {
         writeLines(path.join(repoRoot, 'src', 'large-planned.ts'), 2216, 'large');
         commitAll(repoRoot);
         writeLines(path.join(repoRoot, 'src', 'new-task-file.ts'), 69, 'new');

@@ -1,4 +1,8 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { carryNextStepCommandExecution } from './next-step-command-execution';
+import type { NextStepDecisionRoutePayload } from './next-step-decision-route-groups';
+import type { NextStepGuardDecision } from './next-step-validation-routes';
+
 export const NEXT_STEP_DECISION_CHECKPOINT_PRECEDENCE = Object.freeze([
     'task-metadata-validation',
     'task-id-casing',
@@ -79,6 +83,7 @@ function cloneAndFreezeProjectionValue<T>(value: T, ancestors: readonly object[]
     const snapshot = Object.fromEntries(
         Object.entries(value).map(([key, entry]) => (countNextStepWork('visit:next-step-decision-engine:event:79'), [key, cloneAndFreezeProjectionValue(entry, nextAncestors)]))
     );
+    carryNextStepCommandExecution(value, snapshot);
     return Object.freeze(snapshot) as T;
 }
 
@@ -141,4 +146,71 @@ export function selectNextStepDecision<TRoute>(
         }
     }
     return null;
+}
+
+/** Accepts each checkpoint's evaluated route once, in precedence order, and returns the route selected so far. */
+export function createNextStepDecisionRouteCoordinator(
+    binding: AuthenticatedNextStepDecisionBinding
+): (
+    checkpoint: NextStepDecisionCheckpoint,
+    kind: NextStepDecisionKind,
+    route: NextStepDecisionRoutePayload | null
+) => NextStepDecisionRoutePayload | null {
+    const decisionCandidates = new Map<
+        NextStepDecisionCheckpoint,
+        NextStepDecisionCandidate<NextStepDecisionRoutePayload>
+    >();
+    let nextDecisionCheckpointIndex = 0;
+
+    return (checkpoint, kind, route) => {
+        const expectedCheckpoint = NEXT_STEP_DECISION_CHECKPOINT_PRECEDENCE[nextDecisionCheckpointIndex];
+        if (checkpoint !== expectedCheckpoint) {
+            throw new Error(
+                `Next-step decision checkpoint ${checkpoint} was evaluated out of order; expected ${expectedCheckpoint}.`
+            );
+        }
+        decisionCandidates.set(checkpoint, { checkpoint, kind, evaluation: 'evaluated', route });
+        nextDecisionCheckpointIndex += 1;
+        const decision = selectNextStepDecision(createAuthenticatedNextStepStateProjection({
+            binding,
+            candidates: NEXT_STEP_DECISION_CHECKPOINT_PRECEDENCE.map((candidateCheckpoint) => (
+                decisionCandidates.get(candidateCheckpoint) ?? {
+                    checkpoint: candidateCheckpoint,
+                    kind: 'normal',
+                    evaluation: 'pending',
+                    route: null
+                }
+            ))
+        }));
+        return decision?.route ?? null;
+    };
+}
+
+/** Only a failed guard read becomes a workflow-config route; an error while resolving the guard itself propagates. */
+export function resolveNextStepGuardDecisionWithWorkflowConfigBoundary<TEvaluation>(options: {
+    readEvaluation: () => TEvaluation;
+    resolveDecisionRoute: (evaluation: TEvaluation) => NextStepGuardDecision;
+    buildWorkflowConfigValidationRoute: (error: unknown) => NextStepDecisionRoutePayload;
+}): {
+    kind: NextStepDecisionKind;
+    route: NextStepDecisionRoutePayload | null;
+    warnings: string[];
+} {
+    let evaluation: TEvaluation;
+    try {
+        evaluation = options.readEvaluation();
+    } catch (error: unknown) {
+        return {
+            kind: 'normal',
+            route: options.buildWorkflowConfigValidationRoute(error),
+            warnings: []
+        };
+    }
+
+    const resolution = options.resolveDecisionRoute(evaluation);
+    return {
+        kind: 'split',
+        route: resolution.route,
+        warnings: resolution.warnings
+    };
 }

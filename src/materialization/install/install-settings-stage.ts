@@ -1,9 +1,9 @@
 import * as path from 'node:path';
 import { ensureDirectory, pathExists, readTextFile } from '../../core/filesystem';
-import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import {
     buildClaudeLocalSettingsContent,
     buildGitignoreEntries,
+    excludeUserOwnedAgentsFile,
     buildQwenSettingsContent,
     buildVscodeSettingsContent,
     syncManagedAgentignoreActiveBlockInContent,
@@ -52,10 +52,7 @@ export function runInstallEditorSettingsStage(
     const qwenExists = pathExists(qwenPath);
     const qwenExisting = qwenExists ? readTextFile(qwenPath) : null;
     const qwenPlan = qwenExists
-        ? buildQwenSettingsContent(qwenExisting, [
-            TASK_QUEUE_FILENAME,
-            canonicalEntryFile
-        ])
+        ? buildQwenSettingsContent(qwenExisting, [canonicalEntryFile])
         : { content: null, needsUpdate: false, parseMode: 'not-present' };
     let qwenUpdated = false;
 
@@ -170,13 +167,13 @@ export function runInstallIgnoreStage(
         qwenExists,
         filesystem
     } = options;
-    const gitignoreEntryList = buildGitignoreEntries(
+    const gitignoreEntryList = excludeUserOwnedAgentsFile(targetRoot, buildGitignoreEntries(
         [...activeEntryFiles],
         [...providerOrchestratorProfiles],
         enableClaudeOrchestratorFullAccess,
         qwenExists,
         providerMinimalism
-    );
+    ));
     const gitignorePath = path.join(targetRoot, '.gitignore');
     const agentignorePath = path.join(targetRoot, '.agentignore');
 

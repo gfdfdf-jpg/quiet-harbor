@@ -21,11 +21,11 @@
       },
       "review_finding_policy": {
         "schema_version": 1,
-        "policy_id": "balanced",
+        "policy_id": "custom",
         "findings": {
           "critical": "fix_now",
           "high": "fix_now",
-          "medium": "fix_now",
+          "medium": "create_follow_up",
           "low": "create_follow_up"
         },
         "residual_risk": "create_follow_up"
@@ -34,8 +34,8 @@
         "schema_version": 1,
         "materialization_mode": "grouped_by_parent",
         "task_profile": {
-          "mode": "fixed_profile",
-          "fixed_profile": "balanced"
+          "mode": "by_severity",
+          "fixed_profile": null
         }
       },
       "review_remediation_mode_policy": {
@@ -144,6 +144,77 @@
         "auto_suggest": false
       }
     },
+    "free": {
+      "description": "Lightweight tasks with no routine review. Explicit reviews and sensitive changes keep their checks.",
+      "depth": 1,
+      "task_decomposition": {
+        "enabled": false
+      },
+      "review_policy": {
+        "code": "auto",
+        "db": "auto",
+        "security": "auto",
+        "refactor": "auto",
+        "api": "auto",
+        "test": "auto",
+        "performance": "auto",
+        "infra": "auto",
+        "dependency": "auto"
+      },
+      "review_finding_policy": {
+        "schema_version": 1,
+        "policy_id": "custom",
+        "findings": {
+          "critical": "fix_now",
+          "high": "fix_now",
+          "medium": "create_follow_up",
+          "low": "create_follow_up"
+        },
+        "residual_risk": "create_follow_up"
+      },
+      "review_follow_up_policy": {
+        "schema_version": 1,
+        "materialization_mode": "grouped_by_parent",
+        "task_profile": {
+          "mode": "fixed_profile",
+          "fixed_profile": "balanced"
+        }
+      },
+      "review_remediation_mode_policy": {
+        "schema_version": 2,
+        "policy_id": "conservative_review_remediation_mode_v1",
+        "initial_review_mode": "FULL",
+        "delta_eligible_review_types": [
+          "api",
+          "code",
+          "db",
+          "dependency",
+          "infra",
+          "performance",
+          "refactor",
+          "security",
+          "test"
+        ],
+        "force_full_categories": [
+          "ambiguous",
+          "generated_churn",
+          "global"
+        ],
+        "max_delta_changed_files": 4,
+        "max_delta_changed_lines": 240,
+        "max_consecutive_delta_reviews": 3
+      },
+      "token_economy": {
+        "enabled": true,
+        "strip_examples": true,
+        "strip_code_blocks": true,
+        "scoped_diffs": true,
+        "compact_reviewer_output": true
+      },
+      "skills": {
+        "auto_suggest": false
+      }
+    },
     "strict": {
       "description": "Maximum rigour: deep depth, core reviews enabled, and domain reviews kept evidence-aware.",
       "depth": 3,
@@ -174,7 +245,7 @@
       },
       "review_follow_up_policy": {
         "schema_version": 1,
-        "materialization_mode": "per_finding",
+        "materialization_mode": "grouped_by_parent",
         "task_profile": {
           "mode": "fixed_profile",
           "fixed_profile": "balanced"
@@ -245,7 +316,7 @@
       },
       "review_follow_up_policy": {
         "schema_version": 1,
-        "materialization_mode": "per_finding",
+        "materialization_mode": "grouped_by_parent",
         "task_profile": {
           "mode": "fixed_profile",
           "fixed_profile": "balanced"

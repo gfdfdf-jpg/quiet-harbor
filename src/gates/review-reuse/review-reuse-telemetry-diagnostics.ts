@@ -1,5 +1,6 @@
 // Extracted from review-reuse-telemetry.ts; keep behavior changes covered by facade tests.
-import * as fs from 'node:fs';
+import { invocationFileExists } from '../../core/invocation-file-observation';
+import { readNativeRealpath } from '../../core/paths';
 import * as path from 'node:path';
 import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
 import { joinOrchestratorPath, normalizePath } from '../shared/helpers';
@@ -79,7 +80,7 @@ export function validateHistoricalReviewRecordedRuntimeReviewPath(options: {
             resolvedPath
         };
     }
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+    if (!invocationFileExists(resolvedPath)) {
         return {
             valid: false,
             reason: `${options.missingReason}_missing`,
@@ -87,10 +88,9 @@ export function validateHistoricalReviewRecordedRuntimeReviewPath(options: {
             resolvedPath
         };
     }
-    const realReviewsRoot = fs.existsSync(reviewsRoot)
-        ? fs.realpathSync.native(reviewsRoot)
-        : reviewsRoot;
-    const realResolvedPath = fs.realpathSync.native(resolvedPath);
+    // resolvedPath is a file directly inside reviewsRoot and exists, so the directory exists: no second probe.
+    const realReviewsRoot = readNativeRealpath(reviewsRoot);
+    const realResolvedPath = readNativeRealpath(resolvedPath);
     if (!pathIsInsideOrEqual(realResolvedPath, realReviewsRoot)) {
         return {
             valid: false,

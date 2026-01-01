@@ -1,13 +1,24 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as childProcess from 'node:child_process';
 
 import type { SpawnedProcessInfo } from '../../core/subprocess';
 import type { FullSuiteValidationCycleBinding } from './full-suite-validation';
-import { ensureContainedDirectory } from '../../core/contained-filesystem';
 import { fileSha256, joinOrchestratorPath, normalizePath, stringSha256 } from '../shared/helpers';
+import {
+    findDescendantProcessCandidates,
+    isProcessAlive,
+    type FullSuiteValidationProcessCandidate,
+    type FullSuiteValidationProcessTableSnapshot
+} from './full-suite-validation-process-table';
+import { acquireRunMarkerMutationLock, releaseRunMarkerMutationLock } from './full-suite-validation-run-marker-lock';
 import { issueFullSuiteRunMarkerOwner, updateOwnedFullSuiteRunMarker,
     clearOwnedFullSuiteRunMarker } from './full-suite-validation-run-marker-owner';
+
+export { parsePosixProcessRows, parseWindowsProcessRows } from './full-suite-validation-process-table';
+export type {
+    FullSuiteValidationProcessCandidate,
+    FullSuiteValidationProcessTableSnapshot
+} from './full-suite-validation-process-table';
 
 export interface FullSuiteValidationRunMarker {
     schema_version: 1;
@@ -43,6 +54,7 @@ export interface FullSuiteValidationInterruptedRunSummary {
     childCommand: string | null;
     descendantProcessCandidates: FullSuiteValidationProcessCandidate[];
     processScanWarning: string | null;
+    windowsAncestryUnverified?: boolean;
     processCheckWarning?: string | null;
     preflightPath: string;
     preflightSha256: string;
@@ -56,18 +68,6 @@ export interface FullSuiteValidationRunMarkerInspection {
     markerPath: string;
     markerSha256: string | null;
     summary: FullSuiteValidationInterruptedRunSummary | null;
-}
-
-export interface FullSuiteValidationProcessCandidate {
-    pid: number;
-    parentPid: number | null;
-    processGroupId?: number | null;
-    commandLine: string;
-}
-
-export interface FullSuiteValidationProcessTableSnapshot {
-    entries: FullSuiteValidationProcessCandidate[];
-    warning: string | null;
 }
 
 export interface FullSuiteValidationRunMarkerInspectionOptions {
@@ -149,7 +149,7 @@ export async function withFullSuiteValidationRunMarkerMutationLockAsync<T>(
     taskId: string,
     action: () => Promise<T>
 ): Promise<T> {
-    const lock = acquireRunMarkerMutationLock(repoRoot, taskId);
+    const lock = acquireRunMarkerMutationLock(repoRoot, resolveFullSuiteValidationRunMarkerPath(repoRoot, taskId), taskId);
     try {
         return await action();
     } finally {
@@ -157,152 +157,16 @@ export async function withFullSuiteValidationRunMarkerMutationLockAsync<T>(
     }
 }
 
-interface FullSuiteValidationRunMarkerMutationLock {
-    fd: number;
-    path: string;
-}
-
 function withFullSuiteValidationRunMarkerMutationLock<T>(
     repoRoot: string,
     taskId: string,
     action: () => T
 ): T {
-    const lock = acquireRunMarkerMutationLock(repoRoot, taskId);
+    const lock = acquireRunMarkerMutationLock(repoRoot, resolveFullSuiteValidationRunMarkerPath(repoRoot, taskId), taskId);
     try {
         return action();
     } finally {
         releaseRunMarkerMutationLock(lock);
-    }
-}
-
-function acquireRunMarkerMutationLock(
-    repoRoot: string,
-    taskId: string
-): FullSuiteValidationRunMarkerMutationLock {
-    const markerPath = resolveFullSuiteValidationRunMarkerPath(repoRoot, taskId);
-    const lockPath = `${markerPath}.mutation-lock`;
-    ensureContainedDirectory(repoRoot, path.dirname(lockPath));
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-            const fd = fs.openSync(lockPath, 'wx');
-            try {
-                fs.writeFileSync(fd, `${JSON.stringify({
-                    schema_version: 1,
-                    task_id: taskId,
-                    owner_pid: process.pid,
-                    acquired_at_utc: new Date().toISOString()
-                })}\n`, 'utf8');
-            } catch (writeError) {
-                fs.closeSync(fd);
-                fs.rmSync(lockPath, { force: true });
-                throw writeError;
-            }
-            return { fd, path: lockPath };
-        } catch (error: unknown) {
-            const code = error && typeof error === 'object' && 'code' in error
-                ? String((error as { code?: unknown }).code || '').toUpperCase()
-                : '';
-            if (code !== 'EEXIST') {
-                throw error;
-            }
-            const observedLock = readMutationLockSnapshot(lockPath);
-            if (!observedLock) {
-                throw new Error(
-                    `Full-suite run marker mutation lock owner is not safely verifiable: ${normalizePath(lockPath)}`
-                );
-            }
-            const ownerAlive = isProcessAlive(observedLock.ownerPid);
-            if (ownerAlive !== false) {
-                const state = ownerAlive === true ? 'alive' : 'not safely verifiable';
-                throw new Error(
-                    `Full-suite run marker mutation is locked by owner pid ${observedLock.ownerPid} (${state}): ${normalizePath(lockPath)}`
-                );
-            }
-            const recoveryGuard = acquireStaleLockRecoveryGuard(lockPath, taskId);
-            try {
-                const currentLock = readMutationLockSnapshot(lockPath);
-                if (!currentLock) {
-                    continue;
-                }
-                if (
-                    currentLock.contentSha256 !== observedLock.contentSha256
-                    || currentLock.ownerPid !== observedLock.ownerPid
-                ) {
-                    continue;
-                }
-                const currentOwnerAlive = isProcessAlive(currentLock.ownerPid);
-                if (currentOwnerAlive !== false) {
-                    const state = currentOwnerAlive === true ? 'alive' : 'not safely verifiable';
-                    throw new Error(
-                        `Full-suite run marker mutation lock owner changed state during stale recovery `
-                        + `(pid ${currentLock.ownerPid}, ${state}): ${normalizePath(lockPath)}`
-                    );
-                }
-                fs.rmSync(lockPath, { force: true });
-            } finally {
-                releaseRunMarkerMutationLock(recoveryGuard);
-            }
-        }
-    }
-    throw new Error(`Unable to acquire full-suite run marker mutation lock: ${normalizePath(lockPath)}`);
-}
-
-function readMutationLockSnapshot(
-    lockPath: string
-): { ownerPid: number; contentSha256: string } | null {
-    try {
-        const content = fs.readFileSync(lockPath, 'utf8');
-        const lock = JSON.parse(content) as Record<string, unknown>;
-        const ownerPid = Number(lock.owner_pid);
-        const contentSha256 = stringSha256(content);
-        return Number.isInteger(ownerPid) && ownerPid > 0 && contentSha256
-            ? { ownerPid, contentSha256 }
-            : null;
-    } catch {
-        return null;
-    }
-}
-
-function acquireStaleLockRecoveryGuard(
-    lockPath: string,
-    taskId: string
-): FullSuiteValidationRunMarkerMutationLock {
-    const recoveryPath = `${lockPath}.stale-recovery`;
-    let fd: number;
-    try {
-        fd = fs.openSync(recoveryPath, 'wx');
-    } catch (error: unknown) {
-        const code = error && typeof error === 'object' && 'code' in error
-            ? String((error as { code?: unknown }).code || '').toUpperCase()
-            : '';
-        if (code === 'EEXIST') {
-            throw new Error(
-                `Full-suite run marker stale-lock recovery is already in progress or requires operator maintenance: `
-                + normalizePath(recoveryPath)
-            );
-        }
-        throw error;
-    }
-    try {
-        fs.writeFileSync(fd, `${JSON.stringify({
-            schema_version: 1,
-            task_id: taskId,
-            owner_pid: process.pid,
-            acquired_at_utc: new Date().toISOString()
-        })}\n`, 'utf8');
-    } catch (error) {
-        fs.closeSync(fd);
-        fs.rmSync(recoveryPath, { force: true });
-        throw error;
-    }
-    return { fd, path: recoveryPath };
-}
-
-function releaseRunMarkerMutationLock(lock: FullSuiteValidationRunMarkerMutationLock): void {
-    try {
-        fs.closeSync(lock.fd);
-    } finally {
-        fs.rmSync(lock.path, { force: true });
     }
 }
 
@@ -344,15 +208,18 @@ export function readRecoverableFullSuiteValidationRunMarker(
     return inspection.summary;
 }
 
-export function inspectFullSuiteValidationRunMarker(
-    repoRoot: string,
-    taskId: string,
-    preflightPath: string,
-    preflightSha256?: string | null,
-    expectedCompileGateTimestamp?: string | null,
-    inspectionOptions: FullSuiteValidationRunMarkerInspectionOptions = {}
-): FullSuiteValidationRunMarkerInspection {
-    const markerPath = resolveFullSuiteValidationRunMarkerPath(repoRoot, taskId);
+type InspectableRunMarker =
+    | { marker: FullSuiteValidationRunMarker; markerSha256: string | null; rejection?: undefined }
+    | { marker?: undefined; rejection: FullSuiteValidationRunMarkerInspection };
+
+function readInspectableMarker(markerPath: string): InspectableRunMarker {
+    const reject = (
+        state: 'MISSING' | 'INVALID',
+        reason: string,
+        markerSha256: string | null
+    ): InspectableRunMarker => ({
+        rejection: { state, reason, markerPath: normalizePath(markerPath), markerSha256, summary: null }
+    });
     let markerContent: string;
     try {
         markerContent = fs.readFileSync(markerPath, 'utf8');
@@ -360,22 +227,9 @@ export function inspectFullSuiteValidationRunMarker(
         const code = error && typeof error === 'object' && 'code' in error
             ? String((error as { code?: unknown }).code || '').toUpperCase()
             : '';
-        if (code === 'ENOENT' || code === 'ENOTDIR') {
-            return {
-                state: 'MISSING',
-                reason: 'The full-suite run marker file does not exist.',
-                markerPath: normalizePath(markerPath),
-                markerSha256: null,
-                summary: null
-            };
-        }
-        return {
-            state: 'INVALID',
-            reason: `The full-suite run marker cannot be read safely: ${error instanceof Error ? error.message : String(error)}`,
-            markerPath: normalizePath(markerPath),
-            markerSha256: null,
-            summary: null
-        };
+        return code === 'ENOENT' || code === 'ENOTDIR'
+            ? reject('MISSING', 'The task-test run marker file does not exist.', null)
+            : reject('INVALID', `The task-test run marker cannot be read safely: ${error instanceof Error ? error.message : String(error)}`, null);
     }
     const markerSha256 = stringSha256(markerContent);
 
@@ -383,30 +237,29 @@ export function inspectFullSuiteValidationRunMarker(
     try {
         marker = JSON.parse(markerContent) as FullSuiteValidationRunMarker;
     } catch (error: unknown) {
-        return {
-            state: 'INVALID',
-            reason: `The full-suite run marker is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-            markerPath: normalizePath(markerPath),
-            markerSha256,
-            summary: null
-        };
+        return reject(
+            'INVALID',
+            `The task-test run marker is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+            markerSha256
+        );
     }
-
     const invalidReason = validateInspectableMarker(marker);
-    if (invalidReason) {
-        return {
-            state: 'INVALID',
-            reason: invalidReason,
-            markerPath: normalizePath(markerPath),
-            markerSha256,
-            summary: null
-        };
-    }
+    return invalidReason ? reject('INVALID', invalidReason, markerSha256) : { marker, markerSha256 };
+}
 
-    const expectedPreflightPath = normalizePath(path.resolve(preflightPath));
+/** Every way in which the marker belongs to another task, preflight or compile cycle than the expected one. */
+function collectStaleReasons(marker: FullSuiteValidationRunMarker, expected: {
+    repoRoot: string;
+    taskId: string;
+    preflightPath: string;
+    preflightSha256?: string | null;
+    compileGateTimestamp?: string | null;
+}): string[] {
+    const { repoRoot, taskId } = expected;
+    const expectedPreflightPath = normalizePath(path.resolve(expected.preflightPath));
     const markerPreflightPath = normalizePath(path.resolve(repoRoot, marker.preflight_path));
     const cycleBindingPreflightPath = normalizePath(path.resolve(repoRoot, marker.cycle_binding.preflight_path));
-    const expectedPreflightSha256 = preflightSha256 || fileSha256(preflightPath) || '';
+    const expectedPreflightSha256 = expected.preflightSha256 || fileSha256(expected.preflightPath) || '';
     const staleReasons: string[] = [];
     if (marker.task_id !== taskId) {
         staleReasons.push(`task_id mismatch (marker=${marker.task_id}, expected=${taskId})`);
@@ -433,13 +286,37 @@ export function inspectFullSuiteValidationRunMarker(
         );
     }
     if (
-        expectedCompileGateTimestamp
-        && marker.cycle_binding.compile_gate_timestamp !== expectedCompileGateTimestamp
+        expected.compileGateTimestamp
+        && marker.cycle_binding.compile_gate_timestamp !== expected.compileGateTimestamp
     ) {
         staleReasons.push(
-            `compile_gate_timestamp mismatch (marker=${marker.cycle_binding.compile_gate_timestamp || '<missing>'}, expected=${expectedCompileGateTimestamp})`
+            `compile_gate_timestamp mismatch (marker=${marker.cycle_binding.compile_gate_timestamp || '<missing>'}, expected=${expected.compileGateTimestamp})`
         );
     }
+    return staleReasons;
+}
+
+export function inspectFullSuiteValidationRunMarker(
+    repoRoot: string,
+    taskId: string,
+    preflightPath: string,
+    preflightSha256?: string | null,
+    expectedCompileGateTimestamp?: string | null,
+    inspectionOptions: FullSuiteValidationRunMarkerInspectionOptions = {}
+): FullSuiteValidationRunMarkerInspection {
+    const markerPath = resolveFullSuiteValidationRunMarkerPath(repoRoot, taskId);
+    const inspected = readInspectableMarker(markerPath);
+    if (inspected.rejection) {
+        return inspected.rejection;
+    }
+    const { marker, markerSha256 } = inspected;
+    const staleReasons = collectStaleReasons(marker, {
+        repoRoot,
+        taskId,
+        preflightPath,
+        preflightSha256,
+        compileGateTimestamp: expectedCompileGateTimestamp
+    });
 
     const checkProcessAlive = inspectionOptions.isProcessAlive || isProcessAlive;
     const gateProcessAlive = checkProcessAlive(marker.gate_pid);
@@ -466,6 +343,7 @@ export function inspectFullSuiteValidationRunMarker(
         childCommand: marker.child_command,
         descendantProcessCandidates: processScan.candidates,
         processScanWarning: processScan.warning,
+        windowsAncestryUnverified: processScan.windowsAncestryUnverified,
         processCheckWarning,
         preflightPath: marker.preflight_path,
         preflightSha256: marker.preflight_sha256,
@@ -483,200 +361,35 @@ export function inspectFullSuiteValidationRunMarker(
 
 function validateInspectableMarker(marker: FullSuiteValidationRunMarker): string | null {
     if (!marker || typeof marker !== 'object' || Array.isArray(marker)) {
-        return 'The full-suite run marker root must be a JSON object.';
+        return 'The task-test run marker root must be a JSON object.';
     }
     if (marker.schema_version !== 1) {
-        return `Unsupported full-suite run marker schema_version: ${String(marker.schema_version)}`;
+        return `Unsupported task-test run marker schema_version: ${String(marker.schema_version)}`;
     }
     if (marker.status !== 'running') {
-        return `Unsupported full-suite run marker status: ${String(marker.status)}`;
+        return `Unsupported task-test run marker status: ${String(marker.status)}`;
     }
     if (!String(marker.task_id || '').trim()) {
-        return 'The full-suite run marker has no task_id.';
+        return 'The task-test run marker has no task_id.';
     }
     if (!String(marker.preflight_path || '').trim() || !String(marker.preflight_sha256 || '').trim()) {
-        return 'The full-suite run marker has no complete preflight binding.';
+        return 'The task-test run marker has no complete preflight binding.';
     }
     if (!marker.cycle_binding || typeof marker.cycle_binding !== 'object' || Array.isArray(marker.cycle_binding)) {
-        return 'The full-suite run marker has no inspectable cycle_binding.';
+        return 'The task-test run marker has no inspectable cycle_binding.';
     }
     if (
         !String(marker.cycle_binding.task_id || '').trim()
         || !String(marker.cycle_binding.preflight_path || '').trim()
         || !String(marker.cycle_binding.preflight_sha256 || '').trim()
     ) {
-        return 'The full-suite run marker has no complete cycle_binding identity.';
+        return 'The task-test run marker has no complete cycle_binding identity.';
     }
     if (!Number.isInteger(marker.gate_pid) || marker.gate_pid <= 0) {
-        return `The full-suite run marker has no verifiable gate_pid: ${String(marker.gate_pid)}`;
+        return `The task-test run marker has no verifiable gate_pid: ${String(marker.gate_pid)}`;
     }
     if (marker.child_pid !== null && (!Number.isInteger(marker.child_pid) || marker.child_pid <= 0)) {
-        return `The full-suite run marker has no verifiable child_pid: ${String(marker.child_pid)}`;
+        return `The task-test run marker has no verifiable child_pid: ${String(marker.child_pid)}`;
     }
     return null;
-}
-
-function isProcessAlive(pid: number | null | undefined): boolean | null {
-    if (!Number.isInteger(pid) || Number(pid) <= 0) {
-        return false;
-    }
-    try {
-        process.kill(Number(pid), 0);
-        return true;
-    } catch (error: unknown) {
-        const code = error && typeof error === 'object' && 'code' in error
-            ? String((error as { code?: unknown }).code || '').toUpperCase()
-            : '';
-        return code === 'ESRCH' ? false : null;
-    }
-}
-
-function findDescendantProcessCandidates(
-    rootPid: number | null | undefined,
-    processTableSnapshot?: FullSuiteValidationProcessTableSnapshot
-): {
-    candidates: FullSuiteValidationProcessCandidate[];
-    warning: string | null;
-} {
-    if (!Number.isInteger(rootPid) || Number(rootPid) <= 0) {
-        return { candidates: [], warning: null };
-    }
-    const table = processTableSnapshot || readProcessTable();
-    if (table.warning) {
-        return { candidates: [], warning: table.warning };
-    }
-    const byParent = new Map<number, FullSuiteValidationProcessCandidate[]>();
-    for (const entry of table.entries) {
-        if (entry.parentPid == null) {
-            continue;
-        }
-        const siblings = byParent.get(entry.parentPid) || [];
-        siblings.push(entry);
-        byParent.set(entry.parentPid, siblings);
-    }
-
-    const seen = new Set<number>();
-    const candidates: FullSuiteValidationProcessCandidate[] = [];
-    const pending = [Number(rootPid)];
-    // spawnStreamed creates the full-suite child as a detached POSIX process-group
-    // leader. Group membership survives PPID reparenting when that leader exits.
-    for (const entry of table.entries) {
-        if (entry.pid !== Number(rootPid) && entry.processGroupId === Number(rootPid)) {
-            seen.add(entry.pid);
-            candidates.push(entry);
-            pending.push(entry.pid);
-        }
-    }
-    while (pending.length > 0) {
-        const parentPid = pending.shift()!;
-        for (const child of byParent.get(parentPid) || []) {
-            if (seen.has(child.pid)) {
-                continue;
-            }
-            seen.add(child.pid);
-            candidates.push(child);
-            pending.push(child.pid);
-        }
-    }
-    return { candidates, warning: null };
-}
-
-function readProcessTable(): {
-    entries: FullSuiteValidationProcessCandidate[];
-    warning: string | null;
-} {
-    try {
-        return process.platform === 'win32'
-            ? readWindowsProcessTable()
-            : readPosixProcessTable();
-    } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-            entries: [],
-            warning: `Unable to scan live process descendants: ${message}`
-        };
-    }
-}
-
-function readWindowsProcessTable(): {
-    entries: FullSuiteValidationProcessCandidate[];
-    warning: string | null;
-} {
-    const output = childProcess.execFileSync('powershell.exe', [
-        '-NoProfile',
-        '-Command',
-        'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress'
-    ], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 5000
-    });
-    const parsed = JSON.parse(output || '[]') as unknown;
-    return {
-        entries: parseWindowsProcessRows(parsed),
-        warning: null
-    };
-}
-
-export function parseWindowsProcessRows(rowsValue: unknown): FullSuiteValidationProcessCandidate[] {
-    const rows = Array.isArray(rowsValue) ? rowsValue : [rowsValue];
-    return rows
-        .map(parseWindowsProcessRow)
-        .filter((entry): entry is FullSuiteValidationProcessCandidate => entry !== null);
-}
-
-function parseWindowsProcessRow(row: unknown): FullSuiteValidationProcessCandidate | null {
-    if (!row || typeof row !== 'object') {
-        return null;
-    }
-    const record = row as Record<string, unknown>;
-    const pid = Number(record.ProcessId);
-    if (!Number.isInteger(pid) || pid <= 0) {
-        return null;
-    }
-    const parentPid = Number(record.ParentProcessId);
-    return {
-        pid,
-        parentPid: Number.isInteger(parentPid) && parentPid > 0 ? parentPid : null,
-        commandLine: String(record.CommandLine || '').trim()
-    };
-}
-
-function readPosixProcessTable(): {
-    entries: FullSuiteValidationProcessCandidate[];
-    warning: string | null;
-} {
-    const output = childProcess.execFileSync('ps', ['-eo', 'pid=,ppid=,pgid=,args='], {
-        encoding: 'utf8',
-        timeout: 5000
-    });
-    return { entries: parsePosixProcessRows(output), warning: null };
-}
-
-export function parsePosixProcessRows(output: string): FullSuiteValidationProcessCandidate[] {
-    return output
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map(parsePosixProcessLine)
-        .filter((entry): entry is FullSuiteValidationProcessCandidate => entry !== null);
-}
-
-function parsePosixProcessLine(line: string): FullSuiteValidationProcessCandidate | null {
-    const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/u.exec(line);
-    if (!match) {
-        return null;
-    }
-    const pid = Number(match[1]);
-    const parentPid = Number(match[2]);
-    const processGroupId = Number(match[3]);
-    if (!Number.isInteger(pid) || pid <= 0) {
-        return null;
-    }
-    return {
-        pid,
-        parentPid: Number.isInteger(parentPid) && parentPid > 0 ? parentPid : null,
-        processGroupId: Number.isInteger(processGroupId) && processGroupId > 0 ? processGroupId : null,
-        commandLine: match[4].trim()
-    };
 }

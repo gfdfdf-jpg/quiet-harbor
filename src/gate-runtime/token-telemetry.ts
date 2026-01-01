@@ -63,9 +63,6 @@ interface BuildOutputTelemetryOptions {
     tokenEstimator?: string;
 }
 
-/**
- * Build output telemetry for filtered output, matching Python build_output_telemetry.
- */
 export function buildOutputTelemetry(rawLines: unknown, filteredLines: unknown, options: BuildOutputTelemetryOptions = {}): Record<string, unknown> {
     const filterMode = options.filterMode || 'passthrough';
     const fallbackMode = options.fallbackMode || 'none';
@@ -107,7 +104,7 @@ export function buildOutputTelemetry(rawLines: unknown, filteredLines: unknown, 
 }
 
 /**
- * Coerce a value to an integer or return null, matching Python _coerce_int_like.
+ * Coerce a value to an integer or return null.
  */
 export function coerceIntLike(value: unknown): number | null {
     if (value == null || typeof value === 'boolean') {
@@ -137,9 +134,7 @@ interface FormatVisibleSavingsOptions {
     minimumSavedChars?: number;
 }
 
-/**
- * Format a human-readable savings line, matching Python format_visible_savings_line.
- */
+/** Returns null when nothing was saved or the savings are below the visible minimum. */
 export function formatVisibleSavingsLine(telemetry: unknown, options: FormatVisibleSavingsOptions = {}): string | null {
     const label = options.label || 'token-economy';
     const minimumSavedTokens = options.minimumSavedTokens != null ? options.minimumSavedTokens : 10;

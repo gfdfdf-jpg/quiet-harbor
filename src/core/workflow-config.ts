@@ -1,40 +1,29 @@
+import { normalizeTaskValidationConfigNames } from './task-validation-names';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { compactSettingsToConfig } from './compact/setting-definitions';
-import {
-    UNCONFIGURED_COMPILE_GATE_COMMAND,
-    UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND
-} from './constants';
 import { pathExists } from './filesystem';
 import { readJsonFile, writeJsonFile } from './json';
 import { assertWorkflowTransactionReadable } from './workflow-transaction-state';
-import { cloneJsonValue, isPlainObject, mergeConfig } from './config-merge';
+import { isPlainObject, mergeConfig } from './config-merge';
+import { normalizeReviewCycleGuardConfig } from './review-cycle-guard';
 import {
-    buildDefaultReviewExecutionPolicyConfig,
-    type ReviewExecutionPolicyConfig
-} from './review-execution-policy';
-import {
-    DEFAULT_SCOPE_BUDGET_GUARD_CONFIG,
-    normalizeScopeBudgetGuardConfig,
-    type ScopeBudgetGuardConfig
-} from './scope-budget-guard';
-import {
-    DEFAULT_REVIEW_CYCLE_GUARD_CONFIG,
-    normalizeReviewCycleGuardConfig,
-    type ReviewCycleGuardConfig
-} from './review-cycle-guard';
-import {
-    buildDefaultOptionalQualityChecksConfig,
-    isExactLegacyOptionalQualityChecksGeneratedDefault,
     mergeOptionalQualityChecksWithBaseline,
     normalizeOptionalQualityChecksConfig,
     type OptionalQualityChecksConfig
 } from './optional-quality-checks';
 import {
-    DEFAULT_REVIEW_DELEGATION_CONFIG,
-    type ReviewDelegationConfig
-} from './review-delegation-policy';
+    DEFAULT_ORCHESTRATOR_WORK_POLICY_CONFIG,
+    normalizeOrchestratorWorkPolicyConfig,
+    type OrchestratorWorkPolicyMode
+} from './orchestrator-work-policy';
+import { buildDefaultWorkflowConfig, type WorkflowConfigData } from './workflow-config-contract';
+import {
+    findOwnCaseInsensitiveKey,
+    isExactLegacyReviewCycleGuardGeneratedDefault,
+    migrateLegacyGeneratedDefaults,
+    migrateLegacyOptionalQualityChecksGeneratedDefault
+} from './workflow-config-generated-defaults';
 
 export {
     DEFAULT_OPTIONAL_QUALITY_CHECK_RULES,
@@ -80,130 +69,29 @@ export type {
     ReviewDelegationPolicyResult,
     ReviewDelegationPolicySource
 } from './review-delegation-policy';
-
-export interface FullSuiteValidationConfig {
-    enabled: boolean;
-    command: string;
-    report_files?: import('./validation-report-contract').ValidationReportFile[];
-    timeout_ms: number;
-    timeout_blocker: boolean;
-    timeout_retry_count: number;
-    green_summary_max_lines: number;
-    red_failure_chunk_lines: number;
-    out_of_scope_failure_policy: string;
-    placement: FullSuiteValidationPlacement;
-    [key: string]: unknown;
-}
-
-export interface CompileGateConfig {
-    command: string;
-    [key: string]: unknown;
-}
-
-export const FULL_SUITE_VALIDATION_PLACEMENTS = Object.freeze([
-    'after_compile_before_reviews',
-    'before_test_review',
-    'before_completion'
-] as const);
-export type FullSuiteValidationPlacement = typeof FULL_SUITE_VALIDATION_PLACEMENTS[number];
-export const FULL_SUITE_TIMEOUT_RETRY_COUNT_MAX = 3;
-
-export interface NormalizeFullSuiteValidationPlacementOptions {
-    rejectInvalidExplicit?: boolean;
-    errorPath?: string;
-}
-
-export function normalizeFullSuiteValidationPlacement(
-    value: unknown,
-    options: NormalizeFullSuiteValidationPlacementOptions = {}
-): FullSuiteValidationPlacement {
-    if (value === undefined) {
-        return 'after_compile_before_reviews';
-    }
-    const normalized = String(value || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
-    if (FULL_SUITE_VALIDATION_PLACEMENTS.includes(normalized as FullSuiteValidationPlacement)) {
-        return normalized as FullSuiteValidationPlacement;
-    }
-    if (options.rejectInvalidExplicit === true) {
-        const pathLabel = options.errorPath || 'full_suite_validation.placement';
-        throw new Error(
-            `${pathLabel} must be one of: ${[...FULL_SUITE_VALIDATION_PLACEMENTS].join(', ')}.`
-        );
-    }
-    return 'after_compile_before_reviews';
-}
-
-export const PROJECT_MEMORY_MAINTENANCE_MODES = Object.freeze(['off', 'check', 'update', 'strict'] as const);
-export type ProjectMemoryMaintenanceMode = typeof PROJECT_MEMORY_MAINTENANCE_MODES[number];
-
-export const PROJECT_MEMORY_READ_STRATEGIES = Object.freeze(['index_first'] as const);
-export type ProjectMemoryReadStrategy = typeof PROJECT_MEMORY_READ_STRATEGIES[number];
-
-export interface ProjectMemoryMaintenanceConfig {
-    enabled: boolean;
-    mode: ProjectMemoryMaintenanceMode;
-    run_before_final_closeout: boolean;
-    require_user_approval_for_writes: boolean;
-    max_compact_summary_chars: number;
-    read_strategy: ProjectMemoryReadStrategy;
-    impact_artifact_retention_days: number;
-    [key: string]: unknown;
-}
-
-export interface TaskResetConfig {
-    enabled: boolean;
-    [key: string]: unknown;
-}
-
-export interface TaskTestSelectionConfig {
-    require_operator_confirmation: boolean;
-}
-
-export interface AutoBackupConfig {
-    enabled: boolean;
-    interval_days: number;
-    keep_latest: number;
-    [key: string]: unknown;
-}
-
-export const ORCHESTRATOR_WORK_POLICY_MODES = Object.freeze([
-    'deny_agent_entry',
-    'require_operator_confirmation'
-] as const);
-export type OrchestratorWorkPolicyMode = typeof ORCHESTRATOR_WORK_POLICY_MODES[number];
-
-const GARDA_SELF_GUARD_POLICY_CHANGE_ARGUMENTS = [
-    '--garda-self-guard off',
-    '--operator-confirmed yes',
-    '--operator-confirmed-at-utc "<ISO-8601 timestamp>"'
-] as const;
-
-export interface OrchestratorWorkPolicyConfig {
-    mode: OrchestratorWorkPolicyMode;
-    [key: string]: unknown;
-}
-
-export interface WorkflowConfigData {
-    parent_audit: { enabled: boolean };
-    compile_gate: CompileGateConfig;
-    full_suite_validation: FullSuiteValidationConfig;
-    review_execution_policy: ReviewExecutionPolicyConfig;
-    review_delegation: ReviewDelegationConfig;
-    scope_budget_guard: ScopeBudgetGuardConfig;
-    review_cycle_guard: ReviewCycleGuardConfig;
-    project_memory_maintenance: ProjectMemoryMaintenanceConfig;
-    task_reset: TaskResetConfig;
-    local_commit: { enabled: boolean };
-    task_test_selection: TaskTestSelectionConfig;
-    auto_backup: AutoBackupConfig;
-    optional_quality_checks: OptionalQualityChecksConfig;
-    orchestrator_work_policy: OrchestratorWorkPolicyConfig;
-    [key: string]: unknown;
-}
+export {
+    ORCHESTRATOR_WORK_POLICY_MODES,
+    buildGardaSelfGuardPolicyChangeCommand,
+    buildGardaSelfGuardPolicyChangeReference,
+    formatGardaSelfGuardProtectedControlPlaneGuidance,
+    normalizeOrchestratorWorkPolicyConfig
+} from './orchestrator-work-policy';
+export type {
+    OrchestratorWorkPolicyConfig,
+    OrchestratorWorkPolicyMode
+} from './orchestrator-work-policy';
+export * from './workflow-config-contract';
+export {
+    isExactLegacyProjectMemoryGeneratedDefault,
+    isExactLegacyReviewCycleGuardGeneratedDefault,
+    isExactLegacyScopeBudgetGuardGeneratedDefault
+} from './workflow-config-generated-defaults';
 
 export interface WorkflowConfigMergeOptions {
     preserveLegacyReviewExecutionPolicyOmission?: boolean;
     preserveMovedProjectQualityRulesAsCustom?: boolean;
+    /** Update sets this when nobody has changed the task test setting by hand. */
+    turnTaskTestsOn?: boolean;
 }
 
 export type WorkflowConfigReadStatus = 'present' | 'missing' | 'invalid_json' | 'non_object';
@@ -215,154 +103,6 @@ export interface WorkflowConfigReadResult {
 
 function hasOwnCaseInsensitiveKey(record: Record<string, unknown>, expectedKey: string): boolean {
     return findOwnCaseInsensitiveKey(record, expectedKey) !== undefined;
-}
-
-function findOwnCaseInsensitiveKey(record: Record<string, unknown>, expectedKey: string): string | undefined {
-    return Object.keys(record).find((candidate) => candidate.toLowerCase() === expectedKey.toLowerCase());
-}
-
-const DEFAULT_WORKFLOW_CONFIG: WorkflowConfigData = Object.freeze({
-    parent_audit: Object.freeze({ enabled: false }),
-    compact: compactSettingsToConfig(),
-    compile_gate: Object.freeze({
-        command: UNCONFIGURED_COMPILE_GATE_COMMAND
-    }),
-    full_suite_validation: Object.freeze({
-        enabled: false,
-        command: UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND,
-        timeout_ms: 900_000,
-        timeout_blocker: true,
-        timeout_retry_count: 1,
-        green_summary_max_lines: 5,
-        red_failure_chunk_lines: 50,
-        out_of_scope_failure_policy: 'AUDIT_AND_BLOCK',
-        placement: 'after_compile_before_reviews'
-    }),
-    review_execution_policy: Object.freeze(buildDefaultReviewExecutionPolicyConfig()),
-    review_delegation: DEFAULT_REVIEW_DELEGATION_CONFIG,
-    scope_budget_guard: DEFAULT_SCOPE_BUDGET_GUARD_CONFIG,
-    review_cycle_guard: DEFAULT_REVIEW_CYCLE_GUARD_CONFIG,
-    project_memory_maintenance: Object.freeze({
-        enabled: true,
-        mode: 'update',
-        run_before_final_closeout: true,
-        require_user_approval_for_writes: true,
-        max_compact_summary_chars: 12000,
-        read_strategy: 'index_first',
-        impact_artifact_retention_days: 30
-    }),
-    task_reset: Object.freeze({
-        enabled: false
-    }),
-    local_commit: Object.freeze({
-        enabled: false
-    }),
-    task_test_selection: Object.freeze({
-        require_operator_confirmation: false
-    }),
-    auto_backup: Object.freeze({
-        enabled: false,
-        interval_days: 1,
-        keep_latest: 10
-    }),
-    optional_quality_checks: Object.freeze(buildDefaultOptionalQualityChecksConfig()),
-    orchestrator_work_policy: Object.freeze({
-        mode: 'deny_agent_entry'
-    })
-});
-
-const LEGACY_PROJECT_MEMORY_MAINTENANCE_GENERATED_DEFAULT: ProjectMemoryMaintenanceConfig = Object.freeze({
-    enabled: false,
-    mode: 'check',
-    run_before_final_closeout: true,
-    require_user_approval_for_writes: true,
-    max_compact_summary_chars: 12000,
-    read_strategy: 'index_first',
-    impact_artifact_retention_days: 30
-});
-
-const LEGACY_SCOPE_BUDGET_GUARD_GENERATED_DEFAULT = Object.freeze({
-    enabled: true,
-    profiles: ['strict'],
-    action: 'BLOCK_FOR_SPLIT',
-    max_files: 12,
-    max_changed_lines: 1200,
-    max_required_reviews: 5,
-    max_review_tokens: 50000
-} as const);
-
-const LEGACY_REVIEW_CYCLE_GUARD_GENERATED_DEFAULT: ReviewCycleGuardConfig = Object.freeze({
-    enabled: true,
-    action: 'BLOCK_FOR_OPERATOR_DECISION',
-    max_failed_non_test_reviews: 15,
-    max_total_non_test_reviews: 15,
-    excluded_review_types: ['test'],
-    auto_split_enabled: false
-});
-
-const PREVIOUS_REVIEW_CYCLE_GUARD_GENERATED_DEFAULT: ReviewCycleGuardConfig = Object.freeze({
-    enabled: true,
-    action: 'BLOCK_FOR_OPERATOR_DECISION',
-    max_failed_non_test_reviews: 15,
-    max_total_non_test_reviews: 30,
-    excluded_review_types: ['test'],
-    auto_split_enabled: true
-});
-
-export function buildDefaultWorkflowConfig(): WorkflowConfigData {
-    return cloneJsonValue(DEFAULT_WORKFLOW_CONFIG);
-}
-
-export function isConfiguredCompileGateCommand(command: unknown): command is string {
-    const value = typeof command === 'string' ? command.trim() : '';
-    return Boolean(value) && value !== UNCONFIGURED_COMPILE_GATE_COMMAND;
-}
-
-export function normalizeCompileGateConfig(input: unknown): CompileGateConfig {
-    if (!isPlainObject(input)) {
-        return cloneJsonValue(DEFAULT_WORKFLOW_CONFIG.compile_gate);
-    }
-    const command = typeof input.command === 'string'
-        ? input.command.trim()
-        : DEFAULT_WORKFLOW_CONFIG.compile_gate.command;
-    return {
-        ...cloneJsonValue(input),
-        command: command || DEFAULT_WORKFLOW_CONFIG.compile_gate.command
-    };
-}
-
-export function normalizeOrchestratorWorkPolicyConfig(input: unknown): OrchestratorWorkPolicyConfig {
-    if (!isPlainObject(input)) {
-        return cloneJsonValue(DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy);
-    }
-    const rawMode = typeof input.mode === 'string'
-        ? input.mode.trim().toLowerCase()
-        : DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy.mode;
-    const mode = ORCHESTRATOR_WORK_POLICY_MODES.includes(rawMode as OrchestratorWorkPolicyMode)
-        ? rawMode as OrchestratorWorkPolicyMode
-        : DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy.mode;
-    return {
-        ...cloneJsonValue(input),
-        mode
-    };
-}
-
-export function normalizeAutoBackupConfig(input: unknown): AutoBackupConfig {
-    if (!isPlainObject(input)) {
-        return cloneJsonValue(DEFAULT_WORKFLOW_CONFIG.auto_backup);
-    }
-    const intervalDays = typeof input.interval_days === 'number' && Number.isInteger(input.interval_days) && input.interval_days >= 1
-        ? input.interval_days
-        : DEFAULT_WORKFLOW_CONFIG.auto_backup.interval_days;
-    const keepLatest = typeof input.keep_latest === 'number' && Number.isInteger(input.keep_latest) && input.keep_latest >= 1
-        ? input.keep_latest
-        : DEFAULT_WORKFLOW_CONFIG.auto_backup.keep_latest;
-    return {
-        ...cloneJsonValue(input),
-        enabled: input.enabled === true,
-        interval_days: intervalDays,
-        keep_latest: keepLatest
-    };
 }
 
 export function shouldEmitOptionalQualityChecksEnabledNotice(options: {
@@ -384,16 +124,16 @@ export function readOrchestratorWorkPolicyModeForBundle(bundleRoot: string): Orc
     assertWorkflowTransactionReadable(bundleRoot);
     const workflowConfigPath = getWorkflowConfigPath(bundleRoot);
     if (!pathExists(workflowConfigPath)) {
-        return DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy.mode;
+        return DEFAULT_ORCHESTRATOR_WORK_POLICY_CONFIG.mode;
     }
     try {
         const parsed = readJsonFile(workflowConfigPath);
         if (!isPlainObject(parsed)) {
-            return DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy.mode;
+            return DEFAULT_ORCHESTRATOR_WORK_POLICY_CONFIG.mode;
         }
         return normalizeOrchestratorWorkPolicyConfig(parsed.orchestrator_work_policy).mode;
     } catch {
-        return DEFAULT_WORKFLOW_CONFIG.orchestrator_work_policy.mode;
+        return DEFAULT_ORCHESTRATOR_WORK_POLICY_CONFIG.mode;
     }
 }
 
@@ -403,42 +143,6 @@ export function isGardaSelfGuardDenyAgentEntryForBundle(
 ): boolean {
     return !isOrchestratorSourceCheckout
         && readOrchestratorWorkPolicyModeForBundle(bundleRoot) === 'deny_agent_entry';
-}
-
-export function buildGardaSelfGuardPolicyChangeCommand(cliPrefix: string, includeTargetRoot = true): string {
-    return [
-        `${cliPrefix} workflow set`,
-        ...GARDA_SELF_GUARD_POLICY_CHANGE_ARGUMENTS,
-        ...(includeTargetRoot ? ['--target-root "."'] : [])
-    ].join(' ');
-}
-
-export function buildGardaSelfGuardPolicyChangeReference(): string {
-    return [
-        'workflow set',
-        ...GARDA_SELF_GUARD_POLICY_CHANGE_ARGUMENTS
-    ].join(' ');
-}
-
-export function formatGardaSelfGuardProtectedControlPlaneGuidance(options: {
-    protectedFiles?: readonly string[];
-    includeWorkflowConfigWork?: boolean;
-    policyChangeReference?: string;
-} = {}): string {
-    const protectedFiles = options.protectedFiles || [];
-    const protectedFileText = protectedFiles.length > 0
-        ? ` Planned protected files: ${protectedFiles.join(', ')}.`
-        : '';
-    const protectedModes = options.includeWorkflowConfigWork
-        ? '--orchestrator-work or --workflow-config-work'
-        : '--orchestrator-work';
-    const policyChangeReference = options.policyChangeReference || buildGardaSelfGuardPolicyChangeReference();
-
-    return (
-        `Garda self-guard is on for this application workspace: agents cannot enter ${protectedModes} for protected Garda control-plane edits.` +
-        protectedFileText +
-        ` Route this to an operator-owned update, repair, or maintenance flow, or have the operator deliberately relax the policy with ${policyChangeReference}.`
-    );
 }
 
 export function getWorkflowConfigPath(bundleRoot: string): string {
@@ -483,191 +187,6 @@ function readWorkflowConfigTemplate(bundleRoot: string): WorkflowConfigData {
     }
 }
 
-export function isExactLegacyProjectMemoryGeneratedDefault(input: unknown): boolean {
-    if (!isPlainObject(input)) {
-        return false;
-    }
-
-    const expected = LEGACY_PROJECT_MEMORY_MAINTENANCE_GENERATED_DEFAULT as Record<string, unknown>;
-    const actualKeys = Object.keys(input).sort();
-    const expectedKeys = Object.keys(expected).sort();
-    if (actualKeys.length !== expectedKeys.length) {
-        return false;
-    }
-
-    return expectedKeys.every((key, index) => actualKeys[index] === key && input[key] === expected[key]);
-}
-
-export function isExactLegacyScopeBudgetGuardGeneratedDefault(input: unknown): boolean {
-    if (!isPlainObject(input)) {
-        return false;
-    }
-
-    const expected = LEGACY_SCOPE_BUDGET_GUARD_GENERATED_DEFAULT as unknown as Record<string, unknown>;
-    const actualKeys = Object.keys(input).sort();
-    const expectedKeys = Object.keys(expected).sort();
-    if (actualKeys.length !== expectedKeys.length) {
-        return false;
-    }
-    if (!expectedKeys.every((key, index) => actualKeys[index] === key)) {
-        return false;
-    }
-
-    return input.enabled === expected.enabled
-        && input.action === expected.action
-        && input.max_files === expected.max_files
-        && input.max_changed_lines === expected.max_changed_lines
-        && input.max_required_reviews === expected.max_required_reviews
-        && input.max_review_tokens === expected.max_review_tokens
-        && Array.isArray(input.profiles)
-        && input.profiles.length === 1
-        && input.profiles[0] === 'strict';
-}
-
-export function isExactLegacyReviewCycleGuardGeneratedDefault(input: unknown): boolean {
-    if (!isPlainObject(input)) {
-        return false;
-    }
-
-    return [
-        LEGACY_REVIEW_CYCLE_GUARD_GENERATED_DEFAULT,
-        PREVIOUS_REVIEW_CYCLE_GUARD_GENERATED_DEFAULT
-    ].some((candidate) => {
-        const expected = candidate as unknown as Record<string, unknown>;
-        const actualKeys = Object.keys(input).sort();
-        const expectedKeys = Object.keys(expected).sort();
-        return actualKeys.length === expectedKeys.length
-            && expectedKeys.every((key, index) => actualKeys[index] === key)
-            && input.enabled === expected.enabled
-            && input.action === expected.action
-            && input.max_failed_non_test_reviews === expected.max_failed_non_test_reviews
-            && input.max_total_non_test_reviews === expected.max_total_non_test_reviews
-            && Array.isArray(input.excluded_review_types)
-            && input.excluded_review_types.length === 1
-            && input.excluded_review_types[0] === 'test'
-            && input.auto_split_enabled === expected.auto_split_enabled;
-    });
-}
-
-function migrateLegacyProjectMemoryGeneratedDefault(
-    existingConfig: Record<string, unknown> | null
-): Record<string, unknown> | null {
-    if (!isPlainObject(existingConfig)) {
-        return existingConfig;
-    }
-
-    const projectMemoryKey = findOwnCaseInsensitiveKey(existingConfig, 'project_memory_maintenance');
-    if (
-        projectMemoryKey === undefined
-        || !isExactLegacyProjectMemoryGeneratedDefault(existingConfig[projectMemoryKey])
-    ) {
-        return existingConfig;
-    }
-
-    const migrated = cloneJsonValue(existingConfig);
-    delete migrated[projectMemoryKey];
-    return migrated;
-}
-
-function migrateLegacyScopeBudgetGuardGeneratedDefault(
-    existingConfig: Record<string, unknown> | null
-): Record<string, unknown> | null {
-    if (!isPlainObject(existingConfig)) {
-        return existingConfig;
-    }
-
-    const scopeBudgetKey = findOwnCaseInsensitiveKey(existingConfig, 'scope_budget_guard');
-    if (
-        scopeBudgetKey === undefined
-        || !isExactLegacyScopeBudgetGuardGeneratedDefault(existingConfig[scopeBudgetKey])
-    ) {
-        return existingConfig;
-    }
-
-    const migrated = cloneJsonValue(existingConfig);
-    delete migrated[scopeBudgetKey];
-    return migrated;
-}
-
-function hasTieredScopeBudgetGuardKeys(input: Record<string, unknown>): boolean {
-    return [
-        'warn_files',
-        'block_files',
-        'warn_changed_lines',
-        'block_changed_lines',
-        'warn_required_reviews',
-        'block_required_reviews',
-        'warn_review_tokens',
-        'block_review_tokens'
-    ].some((key) => Object.prototype.hasOwnProperty.call(input, key));
-}
-
-function migrateLegacyScopeBudgetGuardShape(
-    existingConfig: Record<string, unknown> | null
-): Record<string, unknown> | null {
-    if (!isPlainObject(existingConfig)) {
-        return existingConfig;
-    }
-
-    const scopeBudgetKey = findOwnCaseInsensitiveKey(existingConfig, 'scope_budget_guard');
-    if (scopeBudgetKey === undefined || !isPlainObject(existingConfig[scopeBudgetKey])) {
-        return existingConfig;
-    }
-    const scopeBudgetGuard = existingConfig[scopeBudgetKey] as Record<string, unknown>;
-    if (hasTieredScopeBudgetGuardKeys(scopeBudgetGuard)) {
-        return existingConfig;
-    }
-
-    const migrated = cloneJsonValue(existingConfig);
-    migrated[scopeBudgetKey] = normalizeScopeBudgetGuardConfig(scopeBudgetGuard);
-    return migrated;
-}
-
-function migrateLegacyReviewCycleGuardGeneratedDefault(
-    existingConfig: Record<string, unknown> | null
-): Record<string, unknown> | null {
-    if (!isPlainObject(existingConfig)) {
-        return existingConfig;
-    }
-
-    const reviewCycleKey = findOwnCaseInsensitiveKey(existingConfig, 'review_cycle_guard');
-    if (
-        reviewCycleKey === undefined
-        || !isExactLegacyReviewCycleGuardGeneratedDefault(existingConfig[reviewCycleKey])
-    ) {
-        return existingConfig;
-    }
-
-    const migrated = cloneJsonValue(existingConfig);
-    delete migrated[reviewCycleKey];
-    return migrated;
-}
-
-function migrateLegacyOptionalQualityChecksGeneratedDefault(
-    existingConfig: Record<string, unknown> | null
-): Record<string, unknown> | null {
-    if (!isPlainObject(existingConfig)) {
-        return existingConfig;
-    }
-
-    const optionalChecksKey = findOwnCaseInsensitiveKey(existingConfig, 'optional_quality_checks');
-    if (
-        optionalChecksKey === undefined
-        || !isExactLegacyOptionalQualityChecksGeneratedDefault(existingConfig[optionalChecksKey])
-    ) {
-        return existingConfig;
-    }
-
-    const migrated = cloneJsonValue(existingConfig);
-    const migratedOptionalChecks = cloneJsonValue(migrated[optionalChecksKey]);
-    if (isPlainObject(migratedOptionalChecks)) {
-        delete migratedOptionalChecks.rules;
-        delete migratedOptionalChecks.baseline_version;
-        migrated[optionalChecksKey] = migratedOptionalChecks;
-    }
-    return migrated;
-}
-
 function resolveOptionalQualityChecksForMerge(existingConfig: Record<string, unknown> | null): unknown {
     if (!isPlainObject(existingConfig)) {
         return undefined;
@@ -708,15 +227,9 @@ export function mergeWorkflowConfigWithTemplate(
     existingConfig: Record<string, unknown> | null,
     options: WorkflowConfigMergeOptions = {}
 ): Record<string, unknown> {
-    const existingConfigForMerge = migrateLegacyOptionalQualityChecksGeneratedDefault(
-        migrateLegacyReviewCycleGuardGeneratedDefault(
-            migrateLegacyScopeBudgetGuardShape(
-                migrateLegacyScopeBudgetGuardGeneratedDefault(
-                    migrateLegacyProjectMemoryGeneratedDefault(existingConfig)
-                )
-            )
-        )
-    );
+    templateConfig = normalizeTaskValidationConfigNames(templateConfig) as WorkflowConfigData;
+    existingConfig = existingConfig && normalizeTaskValidationConfigNames(existingConfig);
+    const existingConfigForMerge = migrateLegacyGeneratedDefaults(existingConfig);
     const nextConfig = mergeConfig(templateConfig, existingConfigForMerge);
     const existingConfigOmittedReviewExecutionPolicy = isPlainObject(existingConfig)
         && !hasOwnCaseInsensitiveKey(existingConfig, 'review_execution_policy');
@@ -726,14 +239,30 @@ export function mergeWorkflowConfigWithTemplate(
     if (existingConfigOmittedReviewExecutionPolicy || preserveMissingConfigLegacyOmission) {
         delete nextConfig.review_execution_policy;
     }
-    nextConfig.optional_quality_checks = mergeOptionalQualityChecksWithBaseline(
-        templateConfig.optional_quality_checks,
-        resolveOptionalQualityChecksForMerge(existingConfigForMerge),
-        {
-            preserveMovedProjectRulesAsCustom: options.preserveMovedProjectQualityRulesAsCustom === true
-        }
-    );
+    if (options.turnTaskTestsOn && isPlainObject(nextConfig.full_suite_validation)) {
+        nextConfig.full_suite_validation = { ...nextConfig.full_suite_validation, enabled: true };
+    }
+    nextConfig.optional_quality_checks = migrateOptionalQualityChecksToBaseline(
+        templateConfig.optional_quality_checks, existingConfigForMerge, options);
     return nextConfig;
+}
+
+/**
+ * The optional-quality-checks block of `existingConfig` migrated to the template's baseline exactly as update migrates
+ * it: an exact earlier generated default is refreshed, deprecated baseline rules are dropped (or kept as their moved
+ * custom rules), stale baseline rules take the shipped definition, and the baseline version is stamped. Every writer
+ * that stamps the baseline version goes through this merge, so a stamp never claims rules it did not migrate.
+ */
+export function migrateOptionalQualityChecksToBaseline(
+    templateOptionalQualityChecks: unknown,
+    existingConfig: Record<string, unknown> | null,
+    options: Pick<WorkflowConfigMergeOptions, 'preserveMovedProjectQualityRulesAsCustom'> = {}
+): OptionalQualityChecksConfig {
+    return mergeOptionalQualityChecksWithBaseline(
+        templateOptionalQualityChecks,
+        resolveOptionalQualityChecksForMerge(migrateLegacyOptionalQualityChecksGeneratedDefault(existingConfig)),
+        { preserveMovedProjectRulesAsCustom: options.preserveMovedProjectQualityRulesAsCustom === true }
+    );
 }
 
 export function readWorkflowConfigForMerge(workflowConfigPath: string): WorkflowConfigReadResult {

@@ -161,6 +161,8 @@ test('handleCleanup routes batch task purge selection to task-owned dry-run repo
     try {
         const { lines } = await captureConsoleAsync(() => handleCleanup([
             'batch-task-purge',
+            // A DONE task without a verified ledger requires explicit opt-in.
+            '--include-problematic-tasks',
             '--target-root',
             projectRoot,
             '--dry-run',

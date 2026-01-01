@@ -68,6 +68,31 @@ const sameReview = (left: ReviewSourceIdentity | null, right: ReviewSourceIdenti
     ? left === right : left.sha256 === right.sha256 && left.lineOrdinal === right.lineOrdinal;
 const stateReview = (state: ClosedReviewProducerState): ReviewSourceIdentity | null => state.lastReviewEventSha256
     ? { sha256: state.lastReviewEventSha256, lineOrdinal: state.lastReviewLineOrdinal } : null;
+/** Capture actual source bytes, not parsed/reformatted task-mode or preflight JSON.
+ * Missing bytes are domain-separated from an empty file. Inputs originate in the
+ * native gate, with a final assertInputsCurrent closure over these exact observations.
+ */
+export function makeClosedReviewBinding(input: {
+    taskId: string; repoRealpath: string; gitDirectoryRealpath: string;
+    producerBundleSha256: string; producerPolicySha256: string;
+    taskModeBytes: Buffer | null; preflightBytes: Buffer | null;
+    config: ReviewCycleGuardConfig; fingerprints: DomainScopeFingerprints | null;
+    restartEventSha256: string | null; query: VerifiedClosedReviewQuery;
+}): ClosedReviewNavigationBinding {
+    const sourceBytes = (bytes: Buffer | null): string => closedReviewDigest(bytes === null
+        ? Buffer.from('garda.review-history.missing.v1')
+        : Buffer.concat([Buffer.from('garda.review-history.bytes.v1\0'), bytes]));
+    return { task_id: input.taskId, repo_realpath: input.repoRealpath, git_directory_realpath: input.gitDirectoryRealpath,
+        producer_bundle_sha256: input.producerBundleSha256, producer_policy_sha256: input.producerPolicySha256,
+        task_mode_sha256: sourceBytes(input.taskModeBytes), preflight_sha256: sourceBytes(input.preflightBytes),
+        normalized_guard_config_sha256: closedReviewDigest(JSON.stringify(input.config)),
+        preflight_domain_fingerprints_sha256: closedReviewDigest(JSON.stringify(input.fingerprints)),
+        authenticated_restart_event_sha256: input.restartEventSha256,
+        covered_review_event_sha256: input.query.latestReview?.sha256 ?? null,
+        covered_review_line_ordinal: input.query.latestReview?.lineOrdinal ?? -1,
+        semantic_query_sha256: input.query.semanticQuerySha256 };
+}
+
 const bindingKeys: ReadonlyArray<keyof ClosedReviewNavigationBinding> = ['task_id', 'repo_realpath', 'git_directory_realpath',
     'producer_bundle_sha256', 'producer_policy_sha256', 'task_mode_sha256', 'preflight_sha256',
     'preflight_domain_fingerprints_sha256', 'normalized_guard_config_sha256', 'authenticated_restart_event_sha256',

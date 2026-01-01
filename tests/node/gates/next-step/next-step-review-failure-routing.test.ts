@@ -1,85 +1,50 @@
+import { captureGroupedCompletionEvidence, groupedCompletionPaths, GROUPED_PUBLICATION_AUTHORIZED_EVENT } from '../../../../src/gates/completion/grouped-completion-evidence';
+import { resolveGroupedFollowUpMaterializationRoute } from '../../../../src/gates/next-step/next-step-post-review-routes';
 import { describe, it, before, after } from 'node:test';
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { createHash } from 'node:crypto';
-
-import { normalizeReviewCatalog } from '../../../../src/core/review-catalog';
-import type { ReviewCapabilitiesConfigMap } from '../../../../src/core/review-capabilities';
-import type { EffectiveReviewExecutionPolicyMode } from '../../../../src/core/review-execution-policy';
-import { buildEffectiveReviewSnapshot } from '../../../../src/policy/effective-review-snapshot';
-import { resolveProfileReviewCatalogPolicy } from '../../../../src/policy/profile-review-catalog-policy';
-import {
-    buildTaskProfilePolicySnapshot,
-    type TaskProfilePolicySnapshot
-} from '../../../../src/policy/task-profile-policy-snapshot';
 import { resolveNextStep } from './next-step-test-support';
-import { getWorkspaceSnapshot } from './next-step-test-support';
-import { buildRulePackArtifact } from './next-step-test-support';
-import { buildTaskModeArtifact } from './next-step-test-support';
-import { buildEventIntegrityHash } from './next-step-test-support';
-import { buildDefaultWorkflowConfig } from './next-step-test-support';
-import { buildDomainScopeFingerprints } from './next-step-test-support';
 import {
-    seedAuthenticatedReviewerLaunchFixture
-} from './next-step-reviewer-launch-fixtures';
+    TASK_ID,
+    appendEvent,
+    cleanupReviewFailureWorkspaces,
+    eventsRoot,
+    fileSha256,
+    getSharedRepoTemplateRoot,
+    makeTempRepo,
+    markTaskInProgress,
+    normalizeForTimeline,
+    reviewsRoot,
+    seedCompilePass,
+    seedRulePack,
+    seedRunnableFocusedIntermediateCommand,
+    seedStartedTask,
+    writeJson,
+    writePreflight
+} from './next-step-review-failure-workspace-fixtures';
+import {
+    currentReviewCoverageContractSha256,
+    recordCodeCorrectionPackage,
+    writeAcceptedFindingsDispositionReviewEvidence,
+    writeFocusedIntermediateEvidence,
+    writeJsonFocusedValidationReviewEvidence,
+    writeRejectedFindingsValidationReviewEvidence,
+    writeReviewEvidence
+} from './next-step-review-failure-evidence-fixtures';
 import { runIntermediateCommandCommand } from '../../../../src/cli/commands/gates';
-import { bindFixtureEffectiveReviewSnapshot } from '../../cli/commands/gate-test-helpers';
-import { resolveReviewContextLaneBinding } from '../../../../src/gates/review-context/review-context-lane';
-import { resolveCatalogReviewSkillBinding } from '../../../../src/gates/review-context/review-context-skill-binding';
-import {
-    buildReviewCoverageContract,
-    type ReviewCoverageContract
-} from '../../../../src/gates/review/review-coverage-ledger';
-import { validateReviewFindingsContract } from '../../../../src/gates/review/review-findings-artifact-verdict';
-import {
-    buildReviewFindingsValidationArtifact,
-    getReviewFindingsValidationArtifactPath,
-    getReviewFindingsValidationArtifactSnapshotPath
-} from '../../../../src/gates/review/review-findings-validation-artifact';
-import {
-    readReviewArtifactState
-} from '../../../../src/gates/next-step/next-step-review-artifact-readers';
-import {
-    readPostReviewFocusedIntermediateEvidence
-} from '../../../../src/gates/next-step/next-step-focused-intermediate-evidence';
-import {
-    getCurrentReviewerLaunchArtifactEvidenceForInvocation
-} from '../../../../src/gates/next-step/next-step-reviewer-launch-evidence';
-import {
-    inspectTaskEventFile
-} from '../../../../src/gate-runtime/task-events-integrity';
-import {
-    buildReviewFindingsDispositionArtifact,
-    getReviewFindingsDispositionArtifactPath,
-    getReviewFindingsDispositionArtifactSnapshotPath
-} from '../../../../src/gates/review/review-findings-disposition-artifact';
-import {
-    materializeReviewFindingsFollowUpTasks
-} from '../../../../src/gates/review/review-findings-follow-up-tasks';
-import {
-    resolveLockedReviewFindingPolicyFromPreflight
-} from '../../../../src/gates/review/review-finding-disposition';
-import {
-    computeReviewRelevantScopeFingerprint,
-    computeReviewReuseCodeScopeFingerprint
-} from '../../../../src/gates/review-reuse/review-reuse';
-import { resolveReviewCoverageChangedFiles } from '../../../../src/gates/review-context/review-coverage-scope';
-import { buildReviewRemediationReviewContract } from '../../../../src/gates/review-remediation/review-remediation-review-contract';
-import { resolveReviewContextExecutionEvidenceBindings } from '../../../../src/gates/review/review-evidence-contract';
-import {
-    buildReviewOutputCorrectionArtifact,
-    getReviewOutputCorrectionArtifactPath,
-    persistReviewOutputCorrection
-} from '../../../../src/gates/review/review-output-correction';
+import { syncTaskQueueStatusDetailed } from '../../../../src/cli/commands/gate-flows/task/task-queue-sync';
+import { runMaterializeReviewFollowUpTasksCommand } from '../../../../src/cli/commands/gate-flows/review/review-follow-up-task-flow';
+import { getReviewFindingsValidationArtifactPath } from '../../../../src/gates/review/review-findings-validation-artifact';
+import { readReviewArtifactState } from '../../../../src/gates/next-step/next-step-review-artifact-readers';
+import { readPostReviewFocusedIntermediateEvidence } from '../../../../src/gates/next-step/next-step-focused-intermediate-evidence';
+import { getCurrentReviewerLaunchArtifactEvidenceForInvocation } from '../../../../src/gates/next-step/next-step-reviewer-launch-evidence';
+import { inspectTaskEventFile } from '../../../../src/gate-runtime/task-events-integrity';
+import { materializeReviewFindingsFollowUpTasks } from '../../../../src/gates/review/review-findings-follow-up-tasks';
 import { initGitRepo } from '../git-fixtures';
 import { runHandshakeForTask, runShellSmokeForTask } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 
-const TASK_ID = 'T-NEXT-1';
-const DEFAULT_APP_SOURCE = 'export const value = 1;\n';
-const PREFLIGHT_CHANGED_APP_SOURCE = 'export const value = 1;\n// Review routing fixture change.\n';
 const FOCUSED_COMMAND_TIMEOUT_MS = process.platform === 'win32' ? 120_000 : 60_000;
 
 const ALL_REVIEW_FLAGS = Object.freeze({
@@ -94,1483 +59,9 @@ const ALL_REVIEW_FLAGS = Object.freeze({
     dependency: false
 });
 
-let tempRoots: string[] = [];
-let sharedRepoTemplateRoot: string | null = null;
+after(cleanupReviewFailureWorkspaces);
 
-function populateTempRepo(repoRoot: string): void {
-    fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews'), { recursive: true });
-    fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events'), { recursive: true });
-    fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config'), { recursive: true });
-    fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'docs', 'agent-rules'), { recursive: true });
-    fs.mkdirSync(path.join(repoRoot, 'bin'), { recursive: true });
-    fs.mkdirSync(path.join(repoRoot, 'template', 'docs', 'prompts'), { recursive: true });
-    fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repoRoot, 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
-    fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
-        '# TASK.md',
-        '',
-        '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
-        '|---|---|---|---|---|---|---|---|---|',
-        `| ${TASK_ID} | TODO | P1 | ux/test | Make next-step output executable in tests | gpt-5.4 | 2026-04-25 | balanced | Test queue entry. |`,
-        ''
-    ].join('\n'), 'utf8');
-    fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), DEFAULT_APP_SOURCE, 'utf8');
-    writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
-        SourceOfTruth: 'Codex'
-    });
-    for (const ruleFile of [
-        '00-core.md',
-        '15-project-memory.md',
-        '30-code-style.md',
-        '35-strict-coding-rules.md',
-        '40-commands.md',
-        '50-structure-and-docs.md',
-        '70-security.md',
-        '80-task-workflow.md',
-        '90-skill-catalog.md'
-    ]) {
-        fs.writeFileSync(
-            path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'docs', 'agent-rules', ruleFile),
-            `# ${ruleFile}\n`,
-            'utf8'
-        );
-    }
-    const workflowConfig = buildDefaultWorkflowConfig();
-    workflowConfig.full_suite_validation.enabled = false;
-    workflowConfig.full_suite_validation.command = 'npm test';
-    workflowConfig.review_execution_policy = { mode: 'code_first_optional' };
-    workflowConfig.project_memory_maintenance.enabled = false;
-    workflowConfig.project_memory_maintenance.mode = 'check';
-    writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'workflow-config.json'), workflowConfig);
-    writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'profiles.json'), {
-        version: 1,
-        active_profile: 'balanced',
-        built_in_profiles: {
-            balanced: {
-                description: 'Balanced test profile',
-                depth: 2,
-                task_decomposition: { enabled: false },
-                review_policy: { code: 'auto', test: 'auto' },
-                token_economy: {
-                    enabled: true,
-                    strip_examples: true,
-                    strip_code_blocks: true,
-                    scoped_diffs: true,
-                    compact_reviewer_output: true
-                },
-                skills: { auto_suggest: true }
-            }
-        },
-        user_profiles: {}
-    });
-    fs.writeFileSync(
-        path.join(repoRoot, 'template', 'docs', 'prompts', 'review-cycle-auto-split.md'),
-        [
-            '# Review Cycle Auto-Split Prompt for {{TASK_ID}}',
-            '',
-            'GuardReason: {{GUARD_REASON}}',
-            'Counts: total_non_test_reviews={{TOTAL_NON_TEST_REVIEWS}}; failed_non_test_reviews={{FAILED_NON_TEST_REVIEWS}}; excluded_review_types={{EXCLUDED_REVIEW_TYPES}}',
-            'LatestFailedReview: {{LATEST_FAILED_REVIEW}}',
-            'SuggestedChildTaskIds: {{SUGGESTED_CHILD_TASK_IDS}}',
-            'SuggestedReviewerFollowUpTaskId: {{SUGGESTED_FOLLOWUP_TASK_ID}}',
-            '',
-            '## Instructions',
-            '1. Treat the parent as SPLIT_REQUIRED, create linked parent-derived suffix task IDs, then rerun next-step so the gate moves it to DECOMPOSED.',
-            '2. Allocate child ids from {{SUGGESTED_CHILD_TASK_IDS}}.',
-            '',
-            '## Constraints',
-            '- Do not mark the parent DONE merely because child tasks were created.',
-            '- Do not hand-edit the parent status to bypass SPLIT_REQUIRED.',
-            '- Reviewer follow-ups use {{SUGGESTED_FOLLOWUP_TASK_ID}} style ids.',
-            ''
-        ].join('\n'),
-        'utf8'
-    );
-}
-
-function getSharedRepoTemplateRoot(): string {
-    if (sharedRepoTemplateRoot) {
-        return sharedRepoTemplateRoot;
-    }
-    const templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-next-step-template-'));
-    try {
-        populateTempRepo(templateRoot);
-        seedRunnableFocusedIntermediateCommand(templateRoot, { markTestChanged: false });
-        initGitRepo(templateRoot, {
-            gitignoreContent: 'TASK.md\ngarda-agent-orchestrator/runtime/\n'
-        });
-        sharedRepoTemplateRoot = templateRoot;
-        return templateRoot;
-    } catch (error) {
-        fs.rmSync(templateRoot, { recursive: true, force: true });
-        throw error;
-    }
-}
-
-function makeTempRepo(options: { currentSkillBinding?: boolean; currentSkillIds?: readonly string[] } = {}): string {
-    const templateRoot = getSharedRepoTemplateRoot();
-    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-next-step-'));
-    try {
-        fs.cpSync(templateRoot, repoRoot, { recursive: true });
-        if (options.currentSkillBinding) {
-            for (const skillId of options.currentSkillIds ?? ['code-review']) {
-                const skillPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'skills', skillId, 'SKILL.md');
-                fs.mkdirSync(path.dirname(skillPath), { recursive: true });
-                fs.writeFileSync(skillPath, `# ${skillId} fixture\n`, 'utf8');
-            }
-            initGitRepo(repoRoot, { gitignoreContent: null, initialCommitMessage: 'current reviewer skill fixture baseline' });
-        }
-        tempRoots.push(repoRoot);
-        return repoRoot;
-    } catch (error) {
-        fs.rmSync(repoRoot, { recursive: true, force: true });
-        throw error;
-    }
-}
-
-function markTaskInProgress(repoRoot: string, taskId: string): void {
-    const taskPath = path.join(repoRoot, 'TASK.md');
-    const content = fs.readFileSync(taskPath, 'utf8');
-    fs.writeFileSync(
-        taskPath,
-        content.replace(`| ${taskId} | TODO |`, `| ${taskId} | IN_PROGRESS |`),
-        'utf8'
-    );
-}
-
-function reviewsRoot(repoRoot: string): string {
-    return path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
-}
-
-function eventsRoot(repoRoot: string): string {
-    return path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events');
-}
-
-function writeJson(filePath: string, payload: unknown): void {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-}
-
-
-
-
-
-function sha256Text(value: string): string {
-    return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-function sha256Json(value: unknown): string {
-    return sha256Text(`${JSON.stringify(value, null, 2)}\n`);
-}
-
-function fileSha256(filePath: string): string {
-    return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-}
-
-
-
-function appendEvent(
-    repoRoot: string,
-    taskId: string,
-    eventType: string,
-    outcome = 'PASS',
-    details: Record<string, unknown> = {},
-    timestampUtc?: string,
-    actor = 'gate'
-): { task_sequence: number; prev_event_sha256: string | null; event_sha256: string } {
-    const timelinePath = path.join(eventsRoot(repoRoot), `${taskId}.jsonl`);
-    const existingLines = fs.existsSync(timelinePath)
-        ? fs.readFileSync(timelinePath, 'utf8').split('\n').filter((line) => line.trim())
-        : [];
-    const taskSequence = existingLines.length + 1;
-    const previousEvent = taskSequence > 1
-        ? JSON.parse(existingLines[existingLines.length - 1]) as Record<string, unknown>
-        : null;
-    const previousIntegrity = previousEvent?.integrity && typeof previousEvent.integrity === 'object'
-        ? previousEvent.integrity as Record<string, unknown>
-        : null;
-    const previousEventSha256 = typeof previousIntegrity?.event_sha256 === 'string'
-        ? previousIntegrity.event_sha256
-        : null;
-    const line: Record<string, unknown> = {
-        task_id: taskId,
-        event_type: eventType,
-        outcome,
-        actor,
-        message: eventType,
-        timestamp_utc: timestampUtc || new Date().toISOString(),
-        details,
-        integrity: {
-            schema_version: 2,
-            task_sequence: taskSequence,
-            prev_event_sha256: previousEventSha256,
-            event_sha256: null
-        }
-    };
-    const integrity = line.integrity as Record<string, unknown>;
-    integrity.event_sha256 = buildEventIntegrityHash(line);
-    const eventSha256 = String(integrity.event_sha256 || '');
-    fs.appendFileSync(timelinePath, `${JSON.stringify(line)}\n`, 'utf8');
-    return {
-        task_sequence: taskSequence,
-        prev_event_sha256: previousEventSha256,
-        event_sha256: eventSha256
-    };
-}
-
-function seedStartedTask(repoRoot: string, taskId: string): void {
-    const taskModePath = path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`);
-    const profilePolicySnapshot = buildTaskProfilePolicySnapshot(
-        path.join(repoRoot, 'garda-agent-orchestrator'),
-        'balanced',
-        {
-            reviewExecutionPolicyMode: 'code_first_optional',
-            reviewExecutionPolicyConfigured: true,
-            fullSuiteValidationEnabled: false,
-            fullSuiteValidationPlacement: 'after_compile_before_reviews',
-            lockTimestampUtc: '2026-04-25T00:00:00.000Z'
-        }
-    );
-    writeJson(taskModePath, buildTaskModeArtifact({
-        taskId,
-        entryMode: 'EXPLICIT_TASK_EXECUTION',
-        requestedDepth: 2,
-        effectiveDepth: 2,
-        taskSummary: 'Seeded next-step task',
-        startBanner: 'Garda captures my mind',
-        provider: 'Codex',
-        canonicalSourceOfTruth: 'Codex',
-        executionProviderSource: 'explicit_provider',
-        runtimeIdentityStatus: 'resolved',
-        taskProfile: 'balanced',
-        profileSelectionSource: 'task_queue',
-        activeProfile: 'balanced',
-        profileSource: 'built_in',
-        runtimeActiveProfile: 'balanced',
-        runtimeProfileSource: 'built_in',
-        profilePolicySnapshot
-    }));
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), { task_id: taskId, status: 'PASS' });
-    appendEvent(repoRoot, taskId, 'TASK_MODE_ENTERED', 'PASS', buildTaskModeTimelineDetails(
-        taskModePath,
-        profilePolicySnapshot
-    ));
-    seedRulePack(repoRoot, taskId, 'TASK_ENTRY', taskModePath);
-    appendEvent(repoRoot, taskId, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
-    appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
-}
-
-function buildTaskModeTimelineDetails(
-    taskModePath: string,
-    profilePolicySnapshot: TaskProfilePolicySnapshot
-): Record<string, unknown> {
-    return {
-        artifact_path: normalizeForTimeline(taskModePath),
-        start_banner: 'Garda captures my mind',
-        canonical_source_of_truth: 'Codex',
-        execution_provider_source: 'explicit_provider',
-        runtime_identity_status: 'resolved',
-        runtime_identity_violations: [],
-        profile_policy_snapshot_required: true,
-        profile_policy_snapshot_hash: profilePolicySnapshot.snapshot_hash
-    };
-}
-
-
-
-function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'POST_PREFLIGHT', taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
-    const artifact = buildRulePackArtifact({
-        repoRoot,
-        taskId,
-        stage,
-        taskModePath,
-        loadedRuleFiles: [
-            '00-core.md',
-            '15-project-memory.md',
-            '40-commands.md',
-            '80-task-workflow.md',
-            '90-skill-catalog.md'
-        ]
-    });
-    writeJson(rulePackPath, artifact);
-    appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
-        stage,
-        artifact_path: normalizeForTimeline(rulePackPath)
-    });
-}
-
-
-
-function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
-    const artifact = buildRulePackArtifact({
-        repoRoot,
-        taskId,
-        stage: 'POST_PREFLIGHT',
-        preflightPath,
-        taskModePath,
-        loadedRuleFiles: [
-            '00-core.md',
-            '15-project-memory.md',
-            '30-code-style.md',
-            '35-strict-coding-rules.md',
-            '40-commands.md',
-            '50-structure-and-docs.md',
-            '70-security.md',
-            '80-task-workflow.md',
-            '90-skill-catalog.md'
-        ]
-    });
-    writeJson(rulePackPath, artifact);
-    appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
-        stage: 'POST_PREFLIGHT',
-        preflight_path: normalizeForTimeline(preflightPath),
-        artifact_path: normalizeForTimeline(rulePackPath)
-    });
-}
-
-function normalizeForTimeline(filePath: string): string {
-    return filePath.replace(/\\/g, '/');
-}
-
-
-
-function writePreflight(
-    repoRoot: string,
-    taskId: string,
-    requiredReviews: Record<string, boolean>,
-    options: {
-        seedPostPreflight?: boolean;
-        reviewPolicyMode?: EffectiveReviewExecutionPolicyMode;
-        reviewFindingPolicy?: {
-            schema_version: 1;
-            policy_id: 'soft' | 'balanced' | 'strict' | 'custom';
-            findings: {
-                critical: 'fix_now';
-                high: 'fix_now' | 'create_follow_up' | 'ignore';
-                medium: 'fix_now' | 'create_follow_up' | 'ignore';
-                low: 'fix_now' | 'create_follow_up' | 'ignore';
-            };
-            residual_risk: 'fix_now' | 'create_follow_up' | 'ignore';
-        };
-        reviewFollowUpPolicy?: {
-            schema_version: 1;
-            materialization_mode: 'per_finding' | 'grouped_by_parent';
-        };
-        reviewFollowUpTaskClosurePolicy?: {
-            schema_version: 1;
-            eligible: boolean;
-            configured: boolean;
-            valid: boolean;
-            provenance: 'per_finding' | 'grouped_by_parent' | null;
-            source_notes_sha256: string | null;
-            skip_low_findings: boolean;
-            forbid_child_tasks: boolean;
-            diagnostics: string[];
-        };
-        changedFiles?: string[];
-        includeDomainScopeFingerprints?: boolean;
-    } = {}
-): string {
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const changedFiles = options.changedFiles || ['src/app.ts'];
-    const appPath = path.join(repoRoot, 'src', 'app.ts');
-    if (
-        changedFiles.includes('src/app.ts')
-        && fs.existsSync(appPath)
-        && fs.readFileSync(appPath, 'utf8') === DEFAULT_APP_SOURCE
-    ) {
-        fs.writeFileSync(appPath, PREFLIGHT_CHANGED_APP_SOURCE, 'utf8');
-    }
-    const snapshot = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, changedFiles);
-    const domainScopeFingerprints = options.includeDomainScopeFingerprints
-        ? buildDomainScopeFingerprints({
-            repoRoot,
-            detectionSource: snapshot.detection_source,
-            includeUntracked: snapshot.include_untracked,
-            changedFiles
-        })
-        : null;
-    const reviewPolicyMode = options.reviewPolicyMode || 'code_first_optional';
-    const catalog = normalizeReviewCatalog(
-        { version: 1, custom_review_types: [] },
-        { knownSkillIds: [] }
-    );
-    const taskMode = JSON.parse(
-        fs.readFileSync(path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8')
-    ) as Record<string, unknown>;
-    const frozenProfileSnapshot = taskMode.profile_policy_snapshot as TaskProfilePolicySnapshot;
-    const profilePolicy = resolveProfileReviewCatalogPolicy(
-        frozenProfileSnapshot.source.effective_profile,
-        frozenProfileSnapshot.review_lane_selection.profile_review_policy,
-        frozenProfileSnapshot.review_lane_selection.review_capabilities as ReviewCapabilitiesConfigMap,
-        catalog
-    );
-    const effectiveReviewSnapshot = buildEffectiveReviewSnapshot({
-        catalog,
-        profilePolicy,
-        profileSnapshotSha256: frozenProfileSnapshot.snapshot_hash,
-        legacyRequiredReviews: requiredReviews,
-        scopeCategory: 'code',
-        taskIntent: 'Exercise failed review routing',
-        changedFiles,
-        taskTriggers: {},
-        reviewExecutionPolicyMode: reviewPolicyMode,
-        reviewDependencyGraph: null,
-        fullSuiteValidation: {
-            enabled: false,
-            placement: 'after_compile_before_reviews'
-        },
-        includeDependencyGraph: true
-    });
-    writeJson(preflightPath, {
-        task_id: taskId,
-        detection_source: snapshot.detection_source,
-        mode: 'FULL_PATH',
-        scope_category: 'code',
-        metrics: {
-            changed_lines_total: snapshot.changed_lines_total,
-            changed_files_sha256: snapshot.changed_files_sha256,
-            scope_content_sha256: snapshot.scope_content_sha256,
-            scope_sha256: snapshot.scope_sha256,
-            ...(domainScopeFingerprints ? { domain_scope_fingerprints: domainScopeFingerprints } : {})
-        },
-        required_reviews: requiredReviews,
-        changed_files: changedFiles,
-        profile_policy_snapshot: {
-            snapshot_hash: frozenProfileSnapshot.snapshot_hash,
-            ...(options.reviewFindingPolicy
-                ? { review_finding_policy: options.reviewFindingPolicy }
-                : {}),
-            ...(options.reviewFollowUpPolicy
-                ? { review_follow_up_policy: options.reviewFollowUpPolicy }
-                : {}),
-            ...(options.reviewFollowUpTaskClosurePolicy
-                ? { review_follow_up_task_closure_policy: options.reviewFollowUpTaskClosurePolicy }
-                : {})
-        },
-        review_execution_policy: {
-            mode: reviewPolicyMode,
-            visible_summary_line: `Review execution policy: ${reviewPolicyMode}`,
-            dependency_graph: effectiveReviewSnapshot.review_dependency_graph
-        },
-        effective_review_snapshot: effectiveReviewSnapshot
-    });
-    appendEvent(repoRoot, taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', {
-        output_path: normalizeForTimeline(preflightPath),
-        effective_review_snapshot: effectiveReviewSnapshot
-    });
-    if (options.seedPostPreflight !== false) {
-        seedPostPreflightRulePack(
-            repoRoot,
-            taskId,
-            preflightPath,
-            path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`)
-        );
-    }
-    return preflightPath;
-}
-
-function seedCompilePass(
-    repoRoot: string,
-    taskId: string,
-    timestampUtc?: string,
-    changedFiles: string[] = ['src/app.ts']
-): void {
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const snapshot = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, changedFiles);
-    writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-compile-gate.json`), {
-        timestamp_utc: timestampUtc || new Date().toISOString(),
-        task_id: taskId,
-        event_source: 'compile-gate',
-        status: 'PASSED',
-        outcome: 'PASS',
-        preflight_path: preflightPath.replace(/\\/g, '/'),
-        preflight_hash_sha256: fileSha256(preflightPath),
-        scope_detection_source: snapshot.detection_source,
-        scope_include_untracked: snapshot.include_untracked,
-        scope_changed_files: snapshot.changed_files,
-        scope_changed_files_count: snapshot.changed_files_count,
-        scope_changed_lines_total: snapshot.changed_lines_total,
-        scope_changed_files_sha256: snapshot.changed_files_sha256,
-        scope_content_sha256: snapshot.scope_content_sha256,
-        scope_sha256: snapshot.scope_sha256
-    });
-    appendEvent(repoRoot, taskId, 'COMPILE_GATE_PASSED', 'PASS', {}, timestampUtc);
-}
-
-function currentReviewCoverageContractSha256(repoRoot: string, reviewType = 'code'): string {
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`);
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    return buildReviewCoverageContract({
-        reviewType,
-        changedFiles: resolveReviewCoverageChangedFiles({ reviewType, preflight, repoRoot })
-    }).contract_sha256;
-}
-
-
-
-function buildReviewContextScopeFixture(repoRoot: string, taskId: string, reviewType: string): Record<string, unknown> {
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const preflight = fs.existsSync(preflightPath)
-        ? JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>
-        : {};
-    const changedFiles = Array.isArray(preflight.changed_files)
-        ? preflight.changed_files.map((entry) => String(entry || '').trim()).filter(Boolean)
-        : [];
-    return {
-        tree_state: {
-            schema_version: 1,
-            detection_source: String(preflight.detection_source || 'explicit_changed_files'),
-            changed_files: changedFiles,
-            domain_scope_fingerprints: (preflight.metrics as Record<string, unknown> | undefined)?.domain_scope_fingerprints,
-            tree_state_sha256: sha256Text(JSON.stringify({
-                task_id: taskId,
-                review_type: reviewType,
-                changed_files: changedFiles
-            }))
-        },
-        task_scope: {
-            changed_files: changedFiles,
-            diff: {
-                available: changedFiles.length > 0,
-                source: 'test_fixture',
-                char_count: changedFiles.length > 0 ? 120 : 0,
-                truncated: false,
-                error: null
-            }
-        },
-        coverage_scope: {
-            changed_files: resolveReviewCoverageChangedFiles({ reviewType, preflight, repoRoot })
-        },
-        scoped_diff: {
-            expected: false,
-            metadata_path: path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-scoped.json`),
-            metadata: null
-        }
-    };
-}
-
-function buildCurrentReviewSkillContext(repoRoot: string, taskId: string, reviewType: string) {
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    bindFixtureEffectiveReviewSnapshot(repoRoot, taskId, reviewType, preflightPath, '');
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    const lane = resolveReviewContextLaneBinding(preflight, reviewType);
-    const selectedSkill = resolveCatalogReviewSkillBinding(lane.skill_ids, repoRoot);
-    return {
-        rule_context: { selected_skill: selectedSkill },
-        reviewer_handoff: { role_prompt: { selected_skill: selectedSkill } }
-    };
-}
-
-function writeReviewEvidence(
-    repoRoot: string,
-    taskId: string,
-    reviewType: string,
-    options: {
-        verdict?: 'pass' | 'fail';
-        body?: string;
-        contextSchemaVersion?: number;
-        includeLaunchArtifact?: boolean;
-        currentSkillBinding?: boolean;
-    } = {}
-): void {
-    const reviewContextPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-review-context.json`);
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const artifactPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}.md`);
-    const receiptPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-receipt.json`);
-    const passToken = reviewType === 'code' ? 'REVIEW PASSED' : `${reviewType.toUpperCase()} REVIEW PASSED`;
-    const failToken = passToken.replace(/\bPASSED\b/g, 'FAILED');
-    const verdictToken = options.verdict === 'fail' ? failToken : passToken;
-    const reviewContextScope = buildReviewContextScopeFixture(repoRoot, taskId, reviewType);
-    const reviewTreeState = reviewContextScope.tree_state as Record<string, unknown> | undefined;
-    const reviewTreeStateSha256 = String(reviewTreeState?.tree_state_sha256 || '').trim();
-    const domainScopeFingerprints = reviewTreeState?.domain_scope_fingerprints;
-    const preflight = fs.existsSync(preflightPath)
-        ? JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>
-        : {};
-    const coverageContract = buildReviewCoverageContract({
-        reviewType,
-        changedFiles: resolveReviewCoverageChangedFiles({ reviewType, preflight, repoRoot })
-    });
-    const reviewExecution = buildReviewRemediationReviewContract({
-        taskId,
-        reviewType,
-        preflightSha256: fileSha256(preflightPath),
-        fullReviewScope: resolveReviewCoverageChangedFiles({ reviewType, preflight, repoRoot })
-    });
-    const reviewContext = {
-        ...(options.contextSchemaVersion
-            ? { schema_version: options.contextSchemaVersion }
-            : {}),
-        task_id: taskId,
-        review_type: reviewType,
-        preflight_path: preflightPath,
-        preflight_sha256: fileSha256(preflightPath),
-        ...reviewContextScope,
-        coverage_contract: coverageContract,
-        ...(options.currentSkillBinding ? buildCurrentReviewSkillContext(repoRoot, taskId, reviewType) : {}),
-        ...(Number(options.contextSchemaVersion || 0) >= 4
-            ? { review_execution: reviewExecution }
-            : {}),
-        reviewer_routing: {
-            actual_execution_mode: 'delegated_subagent',
-            reviewer_session_id: `agent:${reviewType}-reviewer`
-        }
-    };
-    const reviewContextText = `${JSON.stringify(reviewContext, null, 2)}\n`;
-    fs.writeFileSync(reviewContextPath, reviewContextText, 'utf8');
-    const artifactText = `# ${reviewType} review\n\n${options.body || ''}## Verdict\n${verdictToken}\n`;
-    fs.writeFileSync(artifactPath, artifactText, 'utf8');
-    const authenticatedLaunch = options.includeLaunchArtifact !== false
-        ? seedAuthenticatedReviewerLaunchFixture({
-            repoRoot,
-            taskId,
-            reviewType,
-            reviewerIdentity: `agent:${reviewType}-reviewer`,
-            reviewContextPath,
-            reviewTreeStateSha256,
-            reviewOutputPath: path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp', 'reviews', taskId, reviewType, 'review-output.md'),
-            appendEvent,
-            includeInvocation: false
-        })
-        : null;
-    const routeIntegrity = authenticatedLaunch?.routeIntegrity
-        ?? appendEvent(repoRoot, taskId, 'REVIEWER_DELEGATION_ROUTED', 'INFO', {
-        review_type: reviewType,
-        reviewer_execution_mode: 'delegated_subagent',
-        reviewer_session_id: `agent:${reviewType}-reviewer`
-    });
-    const launchPreparedAtUtc = '2026-04-28T00:00:00.000Z';
-    const delegationStartedAtUtc = '2026-04-28T00:00:01.000Z';
-    const launchedAtUtc = delegationStartedAtUtc;
-    const launchCompletedAtUtc = '2026-04-28T00:00:12.000Z';
-    const invocationAttestedAtUtc = '2026-04-28T00:00:13.000Z';
-    const reviewResultRecordedAtUtc = '2026-04-28T00:00:30.000Z';
-    let reviewerLaunchArtifactSha256 = authenticatedLaunch?.launchArtifactSha256 || '';
-    if (options.includeLaunchArtifact !== false && !authenticatedLaunch) {
-        const launchBindingSha256 = 'c'.repeat(64);
-        const reviewerLaunchArtifactPath = path.join(
-            repoRoot,
-            'garda-agent-orchestrator',
-            'runtime',
-            'tmp',
-            'reviews',
-            taskId,
-            reviewType,
-            'reviewer-launch.json'
-        );
-        const preparedIntegrity = appendEvent(repoRoot, taskId, 'REVIEWER_LAUNCH_PREPARED', 'INFO', {
-            task_id: taskId,
-            review_type: reviewType,
-            reviewer_execution_mode: 'delegated_subagent',
-            reviewer_session_id: `agent:${reviewType}-reviewer`,
-            reviewer_identity: `agent:${reviewType}-reviewer`,
-            review_context_sha256: sha256Text(reviewContextText),
-            routing_event_sha256: routeIntegrity.event_sha256,
-            launch_binding_sha256: launchBindingSha256,
-            reviewer_launch_artifact_path: reviewerLaunchArtifactPath
-        });
-        writeJson(reviewerLaunchArtifactPath, {
-            schema_version: 1,
-            evidence_type: 'delegated_reviewer_launch',
-            attestation_state: 'launched',
-            task_id: taskId,
-            review_type: reviewType,
-            reviewer_execution_mode: 'delegated_subagent',
-            reviewer_identity: `agent:${reviewType}-reviewer`,
-            review_context_sha256: sha256Text(reviewContextText),
-            routing_event_sha256: routeIntegrity.event_sha256,
-            launch_binding_sha256: launchBindingSha256,
-            prepared_launch_event_sha256: preparedIntegrity.event_sha256,
-            launch_tool: 'test-subagent-spawn',
-            provider_invocation_id: `test-${reviewType}-invocation`,
-            launch_prepared_at_utc: launchPreparedAtUtc,
-            delegation_started_at_utc: delegationStartedAtUtc,
-            launched_at_utc: launchedAtUtc,
-            launch_completed_at_utc: launchCompletedAtUtc,
-            ...launchInputEvidenceFixture(taskId, reviewType),
-            fork_context: false
-        });
-        appendEvent(repoRoot, taskId, 'REVIEWER_DELEGATION_STARTED', 'INFO', {
-            task_id: taskId,
-            review_type: reviewType,
-            reviewer_execution_mode: 'delegated_subagent',
-            reviewer_session_id: `agent:${reviewType}-reviewer`,
-            reviewer_identity: `agent:${reviewType}-reviewer`,
-            review_context_sha256: sha256Text(reviewContextText),
-            routing_event_sha256: routeIntegrity.event_sha256,
-            provider_invocation_id: `test-${reviewType}-invocation`,
-            delegation_started_at_utc: delegationStartedAtUtc
-        });
-        reviewerLaunchArtifactSha256 = fileSha256(reviewerLaunchArtifactPath);
-        appendEvent(repoRoot, taskId, 'REVIEWER_LAUNCH_COMPLETED', 'INFO', {
-            task_id: taskId,
-            review_type: reviewType,
-            reviewer_execution_mode: 'delegated_subagent',
-            reviewer_session_id: `agent:${reviewType}-reviewer`,
-            reviewer_identity: `agent:${reviewType}-reviewer`,
-            review_context_sha256: sha256Text(reviewContextText),
-            routing_event_sha256: routeIntegrity.event_sha256,
-            reviewer_launch_artifact_path: reviewerLaunchArtifactPath,
-            reviewer_launch_artifact_sha256: reviewerLaunchArtifactSha256,
-            provider_invocation_id: `test-${reviewType}-invocation`,
-            launch_prepared_at_utc: launchPreparedAtUtc,
-            delegation_started_at_utc: delegationStartedAtUtc,
-            launched_at_utc: launchedAtUtc,
-            launch_completed_at_utc: launchCompletedAtUtc
-        });
-    }
-    const invocationIntegrity = appendEvent(repoRoot, taskId, 'REVIEWER_INVOCATION_ATTESTED', 'INFO', {
-        task_id: taskId,
-        review_type: reviewType,
-        reviewer_execution_mode: 'delegated_subagent',
-        reviewer_session_id: `agent:${reviewType}-reviewer`,
-        reviewer_identity: `agent:${reviewType}-reviewer`,
-        review_context_sha256: sha256Text(reviewContextText),
-        review_tree_state_sha256: reviewTreeStateSha256,
-        routing_event_sha256: routeIntegrity.event_sha256,
-        ...(reviewerLaunchArtifactSha256
-            ? {
-                reviewer_launch_artifact_path: path.join(
-                    repoRoot,
-                    'garda-agent-orchestrator',
-                    'runtime',
-                    'tmp',
-                    'reviews',
-                    taskId,
-                    reviewType,
-                    'reviewer-launch.json'
-                ),
-                reviewer_launch_artifact_sha256: reviewerLaunchArtifactSha256,
-                reviewer_launch_attestation_source: 'test-subagent-spawn',
-                reviewer_launch_tool: 'test-subagent-spawn',
-                provider_invocation_id: `test-${reviewType}-invocation`,
-                launch_prepared_at_utc: launchPreparedAtUtc,
-                delegation_started_at_utc: delegationStartedAtUtc,
-                launched_at_utc: launchedAtUtc,
-                launch_completed_at_utc: launchCompletedAtUtc,
-                launch_input_mode: launchInputEvidenceFixture(taskId, reviewType).launch_input_mode,
-                launch_input_sha256: launchInputEvidenceFixture(taskId, reviewType).launch_input_sha256,
-                copy_paste_reviewer_launch_prompt_sha256: launchInputEvidenceFixture(taskId, reviewType).copy_paste_reviewer_launch_prompt_sha256,
-                invocation_attested_at_utc: invocationAttestedAtUtc
-            }
-            : {})
-    });
-    writeJson(receiptPath, {
-        task_id: taskId,
-        review_type: reviewType,
-        preflight_sha256: fileSha256(preflightPath),
-        trust_level: 'INDEPENDENT_AUDITED',
-        reviewer_execution_mode: 'delegated_subagent',
-        reviewer_identity: `agent:${reviewType}-reviewer`,
-        review_artifact_sha256: sha256Text(artifactText),
-        review_context_sha256: sha256Text(reviewContextText),
-        review_tree_state_sha256: reviewTreeStateSha256,
-        domain_scope_fingerprints: domainScopeFingerprints,
-        reviewer_provenance: {
-            schema_version: 1,
-            attestation_type: 'reviewer_invocation_attestation',
-            controller_event_type: 'REVIEWER_INVOCATION_ATTESTED',
-            task_sequence: invocationIntegrity.task_sequence,
-            prev_event_sha256: invocationIntegrity.prev_event_sha256,
-            event_sha256: invocationIntegrity.event_sha256,
-            task_id: taskId,
-            review_type: reviewType,
-            reviewer_execution_mode: 'delegated_subagent',
-            reviewer_identity: `agent:${reviewType}-reviewer`,
-            review_context_sha256: sha256Text(reviewContextText),
-            review_tree_state_sha256: reviewTreeStateSha256,
-            routing_event_sha256: routeIntegrity.event_sha256,
-            launch_prepared_at_utc: launchPreparedAtUtc,
-            delegation_started_at_utc: delegationStartedAtUtc,
-            launched_at_utc: launchedAtUtc,
-            launch_completed_at_utc: launchCompletedAtUtc,
-            invocation_attested_at_utc: invocationAttestedAtUtc
-        },
-        recorded_at_utc: reviewResultRecordedAtUtc,
-        review_result_recorded_at_utc: reviewResultRecordedAtUtc,
-        review_output_source_mtime_utc: reviewResultRecordedAtUtc
-    });
-}
-
-function resolveReviewExecutionFixture(reviewContext: Record<string, unknown>) {
-    const contract = reviewContext.review_execution as ReturnType<typeof buildReviewRemediationReviewContract>;
-    assert.ok(contract, 'Fixture review context must include review_execution.');
-    const evidence = resolveReviewContextExecutionEvidenceBindings(reviewContext);
-    assert.ok(evidence.bindings, evidence.violations.join('\n'));
-    return {
-        contract,
-        bindings: evidence.bindings,
-        declaration: {
-            mode: contract.mode,
-            contract_sha256: contract.contract_sha256,
-            covered_delta_targets: contract.delta?.required_delta_targets || [],
-            inspected_prior_finding_ids: contract.finding_reconciliation.resolvable_finding_ids
-        }
-    };
-}
-
-function writeJsonFocusedValidationReviewEvidence(
-    repoRoot: string,
-    taskId: string,
-    reviewType: string,
-    requiredTestPath: string,
-    options: {
-        markerField?: 'title' | 'description';
-        currentSkillBinding?: boolean;
-    } = {}
-): void {
-    writeReviewEvidence(repoRoot, taskId, reviewType, {
-        verdict: 'fail',
-        contextSchemaVersion: 4,
-        currentSkillBinding: options.currentSkillBinding
-    });
-    const reviewContextPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-review-context.json`);
-    const artifactPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}.md`);
-    const receiptPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-receipt.json`);
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const reviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8')) as Record<string, unknown>;
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    const coverageContract = reviewContext.coverage_contract as ReviewCoverageContract;
-    const reviewExecution = resolveReviewExecutionFixture(reviewContext);
-    assert.ok(coverageContract?.obligations?.length, 'fixture coverage contract must have obligations');
-    const primaryObligation = coverageContract.obligations[0];
-    const evidence = {
-        location: `${requiredTestPath}:1`,
-        observation: `The changed focused test ${requiredTestPath} requires a current task-owned focused validation run.`
-    };
-    const marker = `[garda:evidence-only:missing-focused-validation] test=${requiredTestPath}; action=run-and-record-focused-test`;
-    const markerField = options.markerField ?? 'title';
-    const report = {
-        schema_version: 2,
-        task_id: taskId,
-        review_type: reviewType,
-        review_context_sha256: fileSha256(reviewContextPath),
-        tree_state_sha256: String((reviewContext.tree_state as Record<string, unknown> | undefined)?.tree_state_sha256 || ''),
-        validation_notes: [{
-            id: 'N-001',
-            topic: 'focused-self-validation',
-            note: 'The reviewer attempted the smallest relevant focused test after prior execution evidence was unavailable.',
-            command: `node scripts/node-foundation/build-scripts.cjs test.js ${requiredTestPath}`,
-            command_outcome: 'unavailable',
-            diagnostics: 'The isolated reviewer environment could not execute the repository test wrapper.',
-            evidence: [evidence]
-        }],
-        coverage_ledger: {
-            coverage_contract_sha256: coverageContract.contract_sha256,
-            entries: coverageContract.obligations.map((obligation, index) => ({
-                obligation_id: obligation.id,
-                evidence: [{
-                    location: `${requiredTestPath}:1`,
-                    observation: `Reviewed coverage obligation ${obligation.id} for ${obligation.target}.`
-                }],
-                finding_ids: index === 0 ? ['F-000'] : []
-            }))
-        },
-        review_execution: reviewExecution.declaration,
-        findings: {
-            critical: [],
-            high: [],
-            medium: [{
-                id: 'F-000',
-                title: markerField === 'title' ? marker : 'Missing focused validation evidence for the named changed test.',
-                description: markerField === 'description'
-                    ? marker
-                    : 'The review handoff does not include current focused validation evidence for the named changed test.',
-                evidence: [evidence],
-                coverage_obligation_ids: [primaryObligation.id]
-            }],
-            low: []
-        },
-        residual_risks: [],
-        reviewer_notes: ['Findings-only JSON artifact used for focused-validation recovery routing.']
-    };
-    const artifactText = `${JSON.stringify(report, null, 2)}\n`;
-    fs.writeFileSync(artifactPath, artifactText, 'utf8');
-    const artifactSha256 = fileSha256(artifactPath);
-    const reviewContextSha256 = fileSha256(reviewContextPath);
-    const reviewTreeStateSha256 = String((reviewContext.tree_state as Record<string, unknown> | undefined)?.tree_state_sha256 || '');
-    const metrics = preflight.metrics as Record<string, unknown> | undefined;
-    const scopeSha256 = String(metrics?.scope_sha256 || metrics?.changed_files_sha256 || '').trim().toLowerCase() || null;
-    const reviewScopeSha256 = computeReviewRelevantScopeFingerprint(preflight, repoRoot).review_scope_sha256;
-    const codeScopeSha256 = computeReviewReuseCodeScopeFingerprint(reviewType, preflight, repoRoot).code_scope_sha256;
-    const findingsValidation = validateReviewFindingsContract({
-        content: artifactText,
-        expectedTaskId: taskId,
-        expectedReviewType: reviewType,
-        expectedReviewContextSha256: reviewContextSha256,
-        expectedTreeStateSha256: reviewTreeStateSha256,
-        coverageContract,
-        expectedReviewExecutionContract: reviewExecution.contract,
-        repoRoot
-    });
-    assert.equal(findingsValidation.valid, true, findingsValidation.violations.join('\n'));
-    const validationArtifactPath = getReviewFindingsValidationArtifactPath(artifactPath);
-    const validationArtifact = buildReviewFindingsValidationArtifact({
-        taskId,
-        reviewType,
-        validation: findingsValidation,
-        reviewOutputSha256: artifactSha256,
-        reviewArtifactPath: artifactPath,
-        reviewArtifactSha256: artifactSha256,
-        reviewContextPath,
-        reviewContextSha256,
-        preflightPath,
-        preflightSha256: fileSha256(preflightPath),
-        scopeSha256,
-        reviewScopeSha256,
-        codeScopeSha256,
-        reviewTreeStateSha256,
-        coverageContract
-    });
-    const validationArtifactSha256 = sha256Json(validationArtifact);
-    const validationArtifactSnapshotPath = getReviewFindingsValidationArtifactSnapshotPath(
-        validationArtifactPath,
-        validationArtifactSha256
-    );
-    writeJson(validationArtifactPath, validationArtifact);
-    writeJson(validationArtifactSnapshotPath, validationArtifact);
-    const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
-    receipt.review_artifact_sha256 = artifactSha256;
-    receipt.review_output_sha256 = artifactSha256;
-    receipt.review_coverage = findingsValidation.coverage_validation;
-    receipt.review_output_format = 'findings_json';
-    receipt.review_output_schema_version = findingsValidation.report?.schema_version ?? null;
-    receipt.review_findings_report_sha256 = findingsValidation.report ? sha256Json(findingsValidation.report) : null;
-    receipt.review_findings_report = findingsValidation.report;
-    Object.assign(receipt, reviewExecution.bindings);
-    receipt.scope_sha256 = scopeSha256;
-    receipt.review_scope_sha256 = reviewScopeSha256;
-    receipt.code_scope_sha256 = codeScopeSha256;
-    receipt.review_findings_validation = {
-        artifact_path: path.normalize(validationArtifactPath).replace(/\\/g, '/'),
-        artifact_sha256: validationArtifactSha256,
-        snapshot_path: path.normalize(validationArtifactSnapshotPath).replace(/\\/g, '/'),
-        snapshot_sha256: validationArtifactSha256,
-        status: validationArtifact.validation_result.status,
-        accepted: validationArtifact.validation_result.accepted,
-        validation_result_sha256: validationArtifact.validation_result_sha256,
-        violation_count: validationArtifact.validation_result.violations.length
-    };
-    receipt.review_output_contract = {
-        schema_version: 1,
-        format: 'findings_json',
-        report_sha256: findingsValidation.report ? sha256Json(findingsValidation.report) : null,
-        validation_artifact_sha256: validationArtifactSha256,
-        validation_result_sha256: validationArtifact.validation_result_sha256,
-        raw_output_sha256: artifactSha256,
-        review_artifact_sha256: artifactSha256,
-        review_context_sha256: reviewContextSha256,
-        review_tree_state_sha256: reviewTreeStateSha256,
-        ...reviewExecution.bindings,
-        coverage_contract_sha256: coverageContract.contract_sha256,
-        reviewer_identity: `agent:${reviewType}-reviewer`,
-        reviewer_provenance_event_sha256: (receipt.reviewer_provenance as Record<string, unknown> | undefined)?.event_sha256 ?? null
-    };
-    writeJson(receiptPath, receipt);
-}
-
-function writeRejectedFindingsValidationReviewEvidence(
-    repoRoot: string,
-    taskId: string,
-    reviewType: string,
-    options: {
-        preserveStaleReceipt?: boolean;
-        apiCorrectionProviderInvocationId?: string;
-        currentSkillBinding?: boolean;
-        malformed?: boolean;
-        noContinuation?: boolean;
-    } = {}
-): void {
-    writeReviewEvidence(repoRoot, taskId, reviewType, {
-        verdict: 'pass',
-        contextSchemaVersion: 4,
-        currentSkillBinding: options.currentSkillBinding
-    });
-    const reviewContextPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-review-context.json`);
-    const artifactPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}.md`);
-    const receiptPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-receipt.json`);
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const reviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8')) as Record<string, unknown>;
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    const coverageContract = reviewContext.coverage_contract as ReviewCoverageContract;
-    const reviewExecution = resolveReviewExecutionFixture(reviewContext);
-    const reviewContextSha256 = fileSha256(reviewContextPath);
-    const reviewTreeStateSha256 = String((reviewContext.tree_state as Record<string, unknown> | undefined)?.tree_state_sha256 || '');
-    const metrics = preflight.metrics as Record<string, unknown> | undefined;
-    const scopeSha256 = String(metrics?.scope_sha256 || metrics?.changed_files_sha256 || '').trim().toLowerCase() || null;
-    const artifactText = options.malformed ? '{ malformed reviewer output\n' : `${JSON.stringify({
-        schema_version: 2,
-        task_id: taskId,
-        review_type: reviewType,
-        review_context_sha256: reviewContextSha256,
-        tree_state_sha256: reviewTreeStateSha256,
-        validation_notes: [],
-        coverage_ledger: {
-            coverage_contract_sha256: coverageContract.contract_sha256,
-            entries: [{
-                obligation_id: coverageContract.obligations[0]?.id || 'FILE-001',
-                evidence: [{
-                    location: 'src/app.ts:1',
-                    observation: 'Intentionally incomplete report used to trigger system validation rejection.'
-                }],
-                finding_ids: []
-            }]
-        },
-        review_execution: reviewExecution.declaration,
-        findings: { critical: [], high: [], medium: [], low: [] },
-        residual_risks: [],
-        reviewer_notes: []
-    }, null, 2)}\n`;
-    fs.writeFileSync(artifactPath, artifactText, 'utf8');
-    const validation = validateReviewFindingsContract({
-        content: artifactText,
-        expectedTaskId: taskId,
-        expectedReviewType: reviewType,
-        expectedReviewContextSha256: reviewContextSha256,
-        expectedTreeStateSha256: reviewTreeStateSha256,
-        coverageContract,
-        expectedReviewExecutionContract: reviewExecution.contract,
-        repoRoot
-    });
-    assert.equal(validation.valid, false);
-    const validationArtifactPath = getReviewFindingsValidationArtifactPath(artifactPath);
-    const validationArtifact = buildReviewFindingsValidationArtifact({
-        taskId,
-        reviewType,
-        validation,
-        reviewOutputSha256: fileSha256(artifactPath),
-        reviewArtifactPath: artifactPath,
-        reviewArtifactSha256: null,
-        reviewContextPath,
-        reviewContextSha256,
-        preflightPath,
-        preflightSha256: fileSha256(preflightPath),
-        scopeSha256,
-        reviewScopeSha256: null,
-        codeScopeSha256: null,
-        reviewTreeStateSha256,
-        coverageContract
-    });
-    writeJson(validationArtifactPath, validationArtifact);
-    const launchArtifactPath = path.join(
-        repoRoot,
-        'garda-agent-orchestrator',
-        'runtime',
-        'tmp',
-        'reviews',
-        taskId,
-        reviewType,
-        'reviewer-launch.json'
-    );
-    const launchArtifact = JSON.parse(fs.readFileSync(launchArtifactPath, 'utf8')) as Record<string, unknown>;
-    // A completed, correctable attempt retains its original reviewer output at the bound path.
-    fs.writeFileSync(String(launchArtifact.review_output_path), artifactText, 'utf8');
-    const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
-    const reviewerInvocationEventSha256 = String(
-        (receipt.reviewer_provenance as Record<string, unknown> | undefined)?.event_sha256 || ''
-    ).trim().toLowerCase();
-    assert.match(reviewerInvocationEventSha256, /^[0-9a-f]{64}$/u);
-    const correctionArtifact = buildReviewOutputCorrectionArtifact({
-        taskId,
-        reviewType,
-        rejectedOutputPath: artifactPath,
-        rejectedOutputSha256: fileSha256(artifactPath),
-        reviewContextPath,
-        reviewContextSha256,
-        reviewTreeStateSha256,
-        reviewerIdentity: String(launchArtifact.reviewer_identity || 'agent:code-reviewer'),
-        reviewerAttemptId: String(
-            launchArtifact.reviewer_launch_attempt_id
-            || launchArtifact.provider_invocation_id
-            || 'fixture-correction-attempt'
-        ),
-        reviewerInvocationEventSha256,
-        validationArtifactPath,
-        validationArtifactSha256: fileSha256(validationArtifactPath),
-        violations: validation.violations,
-        capabilities: {
-            live_reviewer_continuation: !options.apiCorrectionProviderInvocationId && !options.noContinuation,
-            api_conversation_continuation: Boolean(options.apiCorrectionProviderInvocationId),
-            correction_only_invocation: true
-        },
-        providerId: options.apiCorrectionProviderInvocationId ? 'Codex' : null,
-        providerInvocationId: options.apiCorrectionProviderInvocationId || String(launchArtifact.provider_invocation_id || 'test-code-invocation'),
-        sessionAvailability: options.apiCorrectionProviderInvocationId ? 'pending' : undefined
-    });
-    persistReviewOutputCorrection({
-        repoRoot,
-        reviewArtifactPath: artifactPath,
-        rawOutput: artifactText,
-        artifact: correctionArtifact
-    });
-    if (!options.preserveStaleReceipt) {
-        fs.rmSync(receiptPath, { force: true });
-    }
-}
-
-function writeAcceptedFindingsDispositionReviewEvidence(
-    repoRoot: string,
-    taskId: string,
-    reviewType: string,
-    options: {
-        findingSeverity?: 'medium' | 'low';
-        followUpFindingCount?: number;
-        currentSkillBinding?: boolean;
-    } = {}
-): void {
-    writeReviewEvidence(repoRoot, taskId, reviewType, {
-        verdict: 'pass',
-        contextSchemaVersion: 4,
-        currentSkillBinding: options.currentSkillBinding
-    });
-    const reviewContextPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-review-context.json`);
-    const artifactPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}.md`);
-    const receiptPath = path.join(reviewsRoot(repoRoot), `${taskId}-${reviewType}-receipt.json`);
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const reviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8')) as Record<string, unknown>;
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-    const coverageContract = reviewContext.coverage_contract as ReviewCoverageContract;
-    const reviewExecution = resolveReviewExecutionFixture(reviewContext);
-    const findingSeverity = options.findingSeverity ?? 'medium';
-    const followUpFindingCount = options.followUpFindingCount ?? 1;
-    const followUpFindingIds = Array.from({ length: followUpFindingCount }, (_, index) => `F-${String(index + 1).padStart(3, '0')}`);
-    const followUpFindings = followUpFindingIds.map((findingId, index) => {
-        const obligation = coverageContract.obligations[index] || coverageContract.obligations[0];
-        return {
-            id: findingId,
-            title: `Accepted follow-up finding ${index + 1}`,
-            description: 'Balanced policy should materialize this accepted finding as a follow-up task.',
-            evidence: [{
-                location: 'src/app.ts:1',
-                observation: 'The accepted finding remains non-blocking only after follow-up materialization.'
-            }],
-            coverage_obligation_ids: [obligation.id]
-        };
-    });
-    const reviewContextSha256 = fileSha256(reviewContextPath);
-    const reviewTreeStateSha256 = String((reviewContext.tree_state as Record<string, unknown> | undefined)?.tree_state_sha256 || '');
-    const artifactText = `${JSON.stringify({
-        schema_version: 2,
-        task_id: taskId,
-        review_type: reviewType,
-        review_context_sha256: reviewContextSha256,
-        tree_state_sha256: reviewTreeStateSha256,
-        validation_notes: [{
-            id: 'N-001',
-            topic: 'follow-up disposition',
-            note: 'Reviewed accepted follow-up disposition routing.',
-            evidence: [{
-                location: 'src/app.ts:1',
-                observation: 'Accepted finding should be materialized as a follow-up task.'
-            }]
-        }],
-        coverage_ledger: {
-            coverage_contract_sha256: coverageContract.contract_sha256,
-            entries: coverageContract.obligations.map((obligation, index) => ({
-                obligation_id: obligation.id,
-                evidence: [{
-                    location: 'src/app.ts:1',
-                    observation: `Covered obligation ${obligation.id} for accepted follow-up disposition routing.`
-                }],
-                finding_ids: followUpFindingIds[index] ? [followUpFindingIds[index]] : []
-            }))
-        },
-        review_execution: reviewExecution.declaration,
-        findings: {
-            critical: [],
-            high: [],
-            medium: findingSeverity === 'medium' ? followUpFindings : [],
-            low: findingSeverity === 'low' ? followUpFindings : []
-        },
-        residual_risks: [],
-        reviewer_notes: []
-    }, null, 2)}\n`;
-    fs.writeFileSync(artifactPath, artifactText, 'utf8');
-    const artifactSha256 = fileSha256(artifactPath);
-    const metrics = preflight.metrics as Record<string, unknown> | undefined;
-    const scopeSha256 = String(metrics?.scope_sha256 || metrics?.changed_files_sha256 || '').trim().toLowerCase() || null;
-    const reviewScopeSha256 = computeReviewRelevantScopeFingerprint(preflight, repoRoot).review_scope_sha256;
-    const codeScopeSha256 = computeReviewReuseCodeScopeFingerprint(reviewType, preflight, repoRoot).code_scope_sha256;
-    const validation = validateReviewFindingsContract({
-        content: artifactText,
-        expectedTaskId: taskId,
-        expectedReviewType: reviewType,
-        expectedReviewContextSha256: reviewContextSha256,
-        expectedTreeStateSha256: reviewTreeStateSha256,
-        coverageContract,
-        expectedReviewExecutionContract: reviewExecution.contract,
-        repoRoot
-    });
-    assert.equal(validation.valid, true, validation.violations.join('\n'));
-    const validationArtifactPath = getReviewFindingsValidationArtifactPath(artifactPath);
-    const validationArtifact = buildReviewFindingsValidationArtifact({
-        taskId,
-        reviewType,
-        validation,
-        reviewOutputSha256: artifactSha256,
-        reviewArtifactPath: artifactPath,
-        reviewArtifactSha256: artifactSha256,
-        reviewContextPath,
-        reviewContextSha256,
-        preflightPath,
-        preflightSha256: fileSha256(preflightPath),
-        scopeSha256,
-        reviewScopeSha256,
-        codeScopeSha256,
-        reviewTreeStateSha256,
-        coverageContract
-    });
-    const validationArtifactSha256 = sha256Json(validationArtifact);
-    const validationArtifactSnapshotPath = getReviewFindingsValidationArtifactSnapshotPath(
-        validationArtifactPath,
-        validationArtifactSha256
-    );
-    writeJson(validationArtifactPath, validationArtifact);
-    writeJson(validationArtifactSnapshotPath, validationArtifact);
-    const policyResolution = resolveLockedReviewFindingPolicyFromPreflight(preflight);
-    const dispositionArtifactPath = getReviewFindingsDispositionArtifactPath(artifactPath);
-    const dispositionArtifact = buildReviewFindingsDispositionArtifact({
-        taskId,
-        reviewType,
-        validationArtifact,
-        validationArtifactPath,
-        validationArtifactSha256,
-        policyResolution
-    });
-    const dispositionArtifactSha256 = sha256Json(dispositionArtifact);
-    const dispositionArtifactSnapshotPath = getReviewFindingsDispositionArtifactSnapshotPath(
-        dispositionArtifactPath,
-        dispositionArtifactSha256
-    );
-    writeJson(dispositionArtifactPath, dispositionArtifact);
-    writeJson(dispositionArtifactSnapshotPath, dispositionArtifact);
-    const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
-    receipt.review_artifact_sha256 = artifactSha256;
-    receipt.review_output_sha256 = artifactSha256;
-    receipt.review_coverage = validation.coverage_validation;
-    receipt.review_output_format = 'findings_json';
-    receipt.review_output_schema_version = validation.report?.schema_version ?? null;
-    receipt.review_findings_report_sha256 = validation.report ? sha256Json(validation.report) : null;
-    receipt.review_findings_report = validation.report;
-    Object.assign(receipt, reviewExecution.bindings);
-    receipt.scope_sha256 = scopeSha256;
-    receipt.review_scope_sha256 = reviewScopeSha256;
-    receipt.code_scope_sha256 = codeScopeSha256;
-    receipt.review_findings_validation = {
-        artifact_path: path.normalize(validationArtifactPath).replace(/\\/g, '/'),
-        artifact_sha256: validationArtifactSha256,
-        snapshot_path: path.normalize(validationArtifactSnapshotPath).replace(/\\/g, '/'),
-        snapshot_sha256: validationArtifactSha256,
-        status: validationArtifact.validation_result.status,
-        accepted: validationArtifact.validation_result.accepted,
-        validation_result_sha256: validationArtifact.validation_result_sha256,
-        violation_count: validationArtifact.validation_result.violations.length
-    };
-    receipt.review_findings_disposition = dispositionArtifact.disposition_result;
-    receipt.review_findings_disposition_artifact = {
-        artifact_path: path.normalize(dispositionArtifactPath).replace(/\\/g, '/'),
-        artifact_sha256: dispositionArtifactSha256,
-        snapshot_path: path.normalize(dispositionArtifactSnapshotPath).replace(/\\/g, '/'),
-        snapshot_sha256: dispositionArtifactSha256,
-        disposition_result_sha256: dispositionArtifact.disposition_result_sha256,
-        policy_id: dispositionArtifact.disposition_result.policy_id,
-        policy_source: dispositionArtifact.disposition_result.policy_source,
-        item_count: dispositionArtifact.summary.item_count,
-        fix_now_count: dispositionArtifact.summary.fix_now_count,
-        follow_up_pending_count: dispositionArtifact.summary.follow_up_pending_count,
-        ignored_count: dispositionArtifact.summary.ignored_count,
-        blocking_count: dispositionArtifact.summary.blocking_count
-    };
-    receipt.review_output_contract = {
-        schema_version: 1,
-        format: 'findings_json',
-        report_sha256: validation.report ? sha256Json(validation.report) : null,
-        validation_artifact_sha256: validationArtifactSha256,
-        validation_result_sha256: validationArtifact.validation_result_sha256,
-        disposition_artifact_sha256: dispositionArtifactSha256,
-        disposition_result_sha256: dispositionArtifact.disposition_result_sha256,
-        raw_output_sha256: artifactSha256,
-        review_artifact_sha256: artifactSha256,
-        review_context_sha256: reviewContextSha256,
-        review_tree_state_sha256: reviewTreeStateSha256,
-        ...reviewExecution.bindings,
-        coverage_contract_sha256: coverageContract.contract_sha256,
-        reviewer_identity: `agent:${reviewType}-reviewer`,
-        reviewer_provenance_event_sha256: (receipt.reviewer_provenance as Record<string, unknown> | undefined)?.event_sha256 ?? null
-    };
-    writeJson(receiptPath, receipt);
-}
-
-
-
-
-function writeFocusedIntermediateEvidence(
-    repoRoot: string,
-    taskId: string,
-    options: {
-        artifactHash?: string;
-        commandSource?: 'node-test' | 'targeted-test' | 'typecheck' | 'validation';
-        eventArtifactPath?: string;
-        eventOutcome?: 'PASSED' | 'FAILED';
-        exitCode?: number;
-        recordStatus?: 'PASSED' | 'FAILED';
-        recordTaskId?: string;
-        timestampUtc?: string;
-        command?: string;
-        mutateOutputArtifactAfterRecord?: boolean;
-        eventOutputArtifactHash?: string;
-        includeCurrentBindings?: boolean;
-    } = {}
-): void {
-    const commandSource = options.commandSource ?? 'targeted-test';
-    const command = options.command ?? 'node scripts/node-foundation/build-scripts.cjs test.js tests/node/gates/focused-evidence.test.ts';
-    const commandHash = sha256Text(command).slice(0, 12);
-    const artifactPath = path.join(
-        reviewsRoot(repoRoot),
-        `${taskId}-intermediate-command-${commandSource}-${commandHash}.json`
-    );
-    const outputPath = path.join(
-        reviewsRoot(repoRoot),
-        `${taskId}-intermediate-command-${commandSource}-${commandHash}.log`
-    );
-    const exitCode = options.exitCode ?? 0;
-    const recordStatus = options.recordStatus ?? 'PASSED';
-    fs.writeFileSync(outputPath, 'focused validation passed\n', 'utf8');
-    const outputArtifactSha256 = fileSha256(outputPath);
-    const outputArtifactSizeBytes = fs.statSync(outputPath).size;
-    const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
-    const currentBindings = options.includeCurrentBindings === false
-        ? {}
-        : {
-            preflight_path: normalizeForTimeline(preflightPath),
-            preflight_sha256: fileSha256(preflightPath),
-            coverage_contract_sha256: currentReviewCoverageContractSha256(repoRoot)
-        };
-    writeJson(artifactPath, {
-        schema_version: 1,
-        task_id: options.recordTaskId ?? taskId,
-        command_source: commandSource,
-        command,
-        status: recordStatus,
-        exit_code: exitCode,
-        duration_ms: 1,
-        output_artifact: outputPath,
-        output_artifact_sha256: options.eventOutputArtifactHash ?? outputArtifactSha256,
-        output_artifact_size_bytes: outputArtifactSizeBytes,
-        ...currentBindings,
-        output_telemetry: {}
-    });
-    appendEvent(repoRoot, taskId, 'INTERMEDIATE_COMMAND_RUN', options.eventOutcome ?? recordStatus, {
-        command_source: commandSource,
-        command,
-        artifact_path: normalizeForTimeline(options.eventArtifactPath ?? artifactPath),
-        artifact_sha256: options.artifactHash ?? fileSha256(artifactPath),
-        output_artifact_path: normalizeForTimeline(outputPath),
-        output_artifact_sha256: outputArtifactSha256,
-        output_artifact_size_bytes: outputArtifactSizeBytes,
-        ...currentBindings,
-        exit_code: exitCode
-    }, options.timestampUtc);
-    if (options.mutateOutputArtifactAfterRecord) {
-        fs.writeFileSync(outputPath, 'tampered focused validation output\n', 'utf8');
-    }
-}
-
-function seedRunnableFocusedIntermediateCommand(
-    repoRoot: string,
-    options: { markTestChanged?: boolean } = {}
-): void {
-    const scriptPath = path.join(repoRoot, 'scripts', 'node-foundation', 'build-scripts.cjs');
-    const npmTestScriptPath = path.join(repoRoot, 'scripts', 'node-foundation', 'npm-focused-test.cjs');
-    const testPath = path.join(repoRoot, 'tests', 'node', 'gates', 'focused-evidence.test.ts');
-    fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
-    fs.mkdirSync(path.dirname(testPath), { recursive: true });
-    fs.writeFileSync(
-        testPath,
-        options.markTestChanged === false
-            ? 'export {};\n'
-            : 'export {};\n// Focused evidence fixture change.\n',
-        'utf8'
-    );
-    fs.writeFileSync(
-        scriptPath,
-        [
-            "if (process.argv[2] !== 'test.js' || process.argv[3] !== 'tests/node/gates/focused-evidence.test.ts') process.exit(2);",
-            "console.log('focused evidence fixture passed');",
-            ''
-        ].join('\n'),
-        'utf8'
-    );
-    fs.writeFileSync(
-        npmTestScriptPath,
-        [
-            "if (process.argv[2] !== 'tests/node/gates/focused-evidence.test.ts') process.exit(2);",
-            "console.log('npm focused evidence fixture passed');",
-            ''
-        ].join('\n'),
-        'utf8'
-    );
-    writeJson(path.join(repoRoot, 'package.json'), {
-        private: true,
-        scripts: {
-            test: 'node scripts/node-foundation/npm-focused-test.cjs'
-        }
-    });
-}
-
-function launchInputEvidenceFixture(taskId: string, reviewType: string): Record<string, unknown> {
-    const copyPastePrompt = `Delegated ${reviewType} reviewer launch prompt for ${taskId}.`;
-    const copyPastePromptSha256 = sha256Text(copyPastePrompt);
-    return {
-        copy_paste_reviewer_launch_prompt: copyPastePrompt,
-        copy_paste_reviewer_launch_prompt_sha256: copyPastePromptSha256,
-        launch_input_mode: 'copy_paste_prompt',
-        launch_input_sha256: copyPastePromptSha256,
-        launch_input_copy_paste_reviewer_launch_prompt_sha256: copyPastePromptSha256
-    };
-}
-
-
-
-
-
-
-
-
-
-
-
-after(() => {
-    for (const tempRoot of tempRoots) {
-        fs.rmSync(tempRoot, { recursive: true, force: true });
-    }
-    tempRoots = [];
-    if (sharedRepoTemplateRoot) {
-        fs.rmSync(sharedRepoTemplateRoot, { recursive: true, force: true });
-        sharedRepoTemplateRoot = null;
-    }
-});
-
-
-/** record-review-result records the correction package it persists; a restart can supersede only that package. */
-function recordCodeCorrectionPackage(repoRoot: string): string {
-    const correctionPackagePath = getReviewOutputCorrectionArtifactPath(
-        path.join(reviewsRoot(repoRoot), `${TASK_ID}-code.md`)
-    );
-    appendEvent(repoRoot, TASK_ID, 'REVIEW_OUTPUT_CORRECTION_REQUIRED', 'INFO', {
-        task_id: TASK_ID,
-        review_type: 'code',
-        correction_artifact_path: correctionPackagePath.replace(/\\/g, '/'),
-        correction_package_sha256: fileSha256(correctionPackagePath)
-    }, undefined, 'orchestrator');
-    return correctionPackagePath;
-}
-
-describe('gates/next-step', { concurrency: 2 }, () => {
+describe('gates/next-step', { concurrency: 1 }, () => {
     before(() => {
         getSharedRepoTemplateRoot();
     });
@@ -1595,7 +86,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -1615,7 +106,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result', result.reason);
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Execute the bound 'code' correction handoff/);
@@ -1641,7 +132,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result');
         assert.match(result.title, /Execute the bound 'code' correction handoff/);
         assert.ok(result.commands[0].command.includes('--reviewer-identity "agent:code-reviewer"'));
@@ -1657,7 +148,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         recordCodeCorrectionPackage(repoRoot);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result', result.reason);
         assert.match(result.title, /Execute the bound 'code' correction handoff/);
         assert.doesNotMatch(result.commands[0].command, /restart-review-cycle/u);
@@ -1680,7 +171,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         recordCodeCorrectionPackage(repoRoot);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result');
         assert.match(result.commands[1].command, /--review-evidence-only/u);
         assert.match(result.commands[1].command, /--review-type\s+["']?code/u);
@@ -1699,7 +190,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle');
         assert.match(result.reason, /cannot safely continue|provenance or semantic binding is unavailable/u);
         assert.ok(result.commands[0].command.includes('--review-type "code"'));
@@ -1724,7 +215,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result');
         assert.match(result.commands[0].command, /record-review-result/u);
         assert.ok(result.commands[0].command.includes('--reviewer-identity "agent:code-reviewer"'));
@@ -1778,7 +269,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'record-review-result', result.reason);
         assert.equal(result.review.next_review_type, 'refactor');
         assert.match(result.title, /Execute the bound 'refactor' correction handoff/);
@@ -1825,7 +316,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         const failedLaunchArtifactSha256 = fileSha256(launchArtifactPath);
         const unauthenticatedResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(unauthenticatedResult.status, 'BLOCKED');
+        assert.equal(unauthenticatedResult.status, 'READY');
         assert.equal(unauthenticatedResult.next_gate, 'restart-review-cycle');
         assert.doesNotMatch(unauthenticatedResult.title, /Recover failed 'code' delegated reviewer launch/);
         assert.match(unauthenticatedResult.reason, /current_attempt_not_launched|current_attempt_not_resolved|cannot safely continue/);
@@ -1883,7 +374,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle');
         assert.match(result.title, /fresh full 'code' reviewer/iu);
         assert.ok(result.commands[0].command.includes('restart-review-cycle'));
@@ -1894,7 +385,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         const validationArtifactContent = fs.readFileSync(validationArtifactPath);
         fs.appendFileSync(validationArtifactPath, '\n', 'utf8');
         const tamperedValidationResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(tamperedValidationResult.status, 'BLOCKED');
+        assert.equal(tamperedValidationResult.status, 'READY');
         // Lost review evidence behind a recorded correction package is recovered by fresh reviews, never by a reset.
         assert.equal(tamperedValidationResult.next_gate, 'restart-review-cycle', tamperedValidationResult.reason);
         assert.doesNotMatch(tamperedValidationResult.title, /Recover failed 'code' delegated reviewer launch/);
@@ -1919,7 +410,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         timelineLines[timelineLines.length - 1] = JSON.stringify(lastEvent);
         fs.writeFileSync(timelinePath, `${timelineLines.join('\n')}\n`, 'utf8');
         const corruptedTimelineResult = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        assert.equal(corruptedTimelineResult.status, 'BLOCKED');
+        assert.equal(corruptedTimelineResult.status, 'WAITING_FOR_OPERATOR');
         // A tampered authenticated event blocks every append, so no restart can run; the operator restores history.
         assert.equal(corruptedTimelineResult.next_gate, 'task-reset');
         assert.match(corruptedTimelineResult.reason, /fails integrity.*restore the authentic timeline/su);
@@ -2049,7 +540,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -2060,6 +551,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
     it('routes forbid-child closure findings to current-task remediation instead of descendant materialization', () => {
         const taskId = `${TASK_ID}-F1`;
         const repoRoot = makeTempRepo({ currentSkillBinding: true });
+        seedStartedTask(repoRoot, TASK_ID);
         seedStartedTask(repoRoot, taskId);
         writePreflight(repoRoot, taskId, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
             reviewFindingPolicy: {
@@ -2111,6 +603,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
     it('routes skip-low closure findings as explicitly ignored without blockers or follow-ups', () => {
         const taskId = `${TASK_ID}-F1`;
         const repoRoot = makeTempRepo({ currentSkillBinding: true });
+        seedStartedTask(repoRoot, TASK_ID);
         seedStartedTask(repoRoot, taskId);
         writePreflight(repoRoot, taskId, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
             reviewFindingPolicy: {
@@ -2201,7 +694,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(state.reviewFindingsFollowUpSatisfied, false);
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'materialize-review-follow-up-tasks', `${result.next_gate}: ${result.title} :: ${result.reason}`);
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Materialize 'code' review follow-up tasks/);
@@ -2237,12 +730,20 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'post-review-source-mutation-guard', result.reason);
         assert.match(result.title, /Stop unauthorized post-review source mutation/);
         assert.match(result.reason, /domain\(s\) implementation/);
         assert.match(result.reason, /Do not normalize these changes through classify-change/);
-        assert.deepEqual(result.commands, []);
+        // Never a dead end: the operator-confirmed intent change (every review repeats in FULL) or the restore route.
+        assert.equal(result.commands.length, 2);
+        assert.match(result.commands[0].command, /gate restart-coherent-cycle /u);
+        assert.match(result.commands[0].command, /--task-intent ["']<operator-stated task intent>["']/u);
+        assert.match(result.commands[0].command, /--operator-confirmed yes --operator-confirmed-at-utc ["']<ISO-8601 timestamp>["']/u);
+        assert.match(result.commands[0].command, /--changed-file ["']src\/app\.ts["']/u);
+        assert.match(result.commands[0].label, /Only after the operator approves/u);
+        assert.ok(result.commands.every((entry) => !entry.command.includes(' gate classify-change ')));
+        assert.match(result.commands[1].command, /next-step/u);
     });
 
     it('defers grouped follow-up materialization until every required review lane is satisfied', () => {
@@ -2281,13 +782,217 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         writeReviewEvidence(repoRoot, TASK_ID, 'security', { currentSkillBinding: true });
         const afterFinalLane = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(afterFinalLane.status, 'BLOCKED');
+        assert.equal(afterFinalLane.status, 'READY');
         assert.equal(
             afterFinalLane.next_gate,
-            'materialize-review-follow-up-tasks',
+            'required-reviews-check',
             `${afterFinalLane.next_gate}: ${afterFinalLane.title} :: ${afterFinalLane.reason}`
         );
-        assert.match(afterFinalLane.reason, /All currently required review lanes are complete/);
+        assert.match(afterFinalLane.reason, /review gate has not validated/);
+    });
+
+    it('prescribes one grouped follow-up materialization for every lane with deferred items', () => {
+        const repoRoot = makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] });
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
+            reviewFindingPolicy: {
+                schema_version: 1,
+                policy_id: 'balanced',
+                findings: {
+                    critical: 'fix_now',
+                    high: 'fix_now',
+                    medium: 'create_follow_up',
+                    low: 'create_follow_up'
+                },
+                residual_risk: 'create_follow_up'
+            },
+            reviewFollowUpPolicy: {
+                schema_version: 1,
+                materialization_mode: 'grouped_by_parent'
+            }
+        });
+        seedCompilePass(repoRoot, TASK_ID);
+        writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'code', { currentSkillBinding: true });
+        writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'security', {
+            currentSkillBinding: true, followUpFindingCount: 2
+        });
+
+        assert.equal(resolveNextStep({ taskId: TASK_ID, repoRoot }).next_gate, 'required-reviews-check');
+        assert.doesNotMatch(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'), /review_follow_up_group_fingerprint=/u);
+        appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_FAILED', 'FAIL');
+        const refused = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+        assert.notEqual(refused.exitCode, 0);
+        assert.doesNotMatch(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'), /review_follow_up_group_fingerprint=/u);
+
+        appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS');
+        const unbound = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+        assert.notEqual(unbound.exitCode, 0);
+        assert.match(unbound.outputLines.join('\n'), /requires a current passing completion/u);
+        // Authenticate the two fixture receipts for the post-completion routing test.
+        for (const lane of ['code', 'security']) {
+            const receiptPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '-receipt.json');
+            const artifactPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '.md');
+            const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+            const receiptHash = fileSha256(receiptPath);
+            const artifactHash = fileSha256(artifactPath);
+            const receiptSnapshot = receiptPath.replace(/\.json$/u, '-' + receiptHash + '.json');
+            const artifactSnapshot = artifactPath.replace(/\.md$/u, '-artifact-' + artifactHash + '.md');
+            fs.copyFileSync(receiptPath, receiptSnapshot);
+            fs.copyFileSync(artifactPath, artifactSnapshot);
+            appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                ...receipt, receipt_path: receiptPath, receipt_sha256: receiptHash,
+                receipt_snapshot_path: receiptSnapshot, receipt_snapshot_sha256: receiptHash,
+                review_artifact_path: artifactPath, review_artifact_sha256: artifactHash,
+                review_artifact_snapshot_path: artifactSnapshot, review_artifact_snapshot_sha256: artifactHash
+            });
+        }
+        // Model the queue state normally written by required-reviews-check before completion.
+        assert.equal(syncTaskQueueStatusDetailed(repoRoot, TASK_ID, 'IN_REVIEW').outcome, 'updated');
+        const { preflightPath, timelinePath } = groupedCompletionPaths(repoRoot, TASK_ID);
+        const groupedEvidence = captureGroupedCompletionEvidence(repoRoot, TASK_ID);
+        assert.ok(groupedEvidence);
+        const completion = appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', {
+            preflight_path: preflightPath, timeline_path: timelinePath,
+            grouped_follow_up_closeout: true, grouped_completion_evidence: groupedEvidence
+        });
+        // A completion-gate stopped after its grouped PASS and before the prepublication audit authorized publication:
+        // the navigator resumes that same completion instead of offering the materialization.
+        const interrupted = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(interrupted.next_gate, 'completion-gate', interrupted.reason);
+        assert.equal(interrupted.title, 'Resume grouped completion validation.');
+        assert.equal(interrupted.commands.length, 1, interrupted.reason);
+        assert.match(interrupted.commands[0].command, /gate completion-gate .*--preflight-path "[^"]*-preflight\.json"/u);
+        appendEvent(repoRoot, TASK_ID, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS', {
+            task_id: TASK_ID, completion_event_sha256: completion.event_sha256, queue_status_before: 'IN_REVIEW'
+        });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        const beforeMaterialization = resolveGroupedFollowUpMaterializationRoute({
+            repoRoot, reviewsRoot: reviewsRoot(repoRoot), taskId: TASK_ID, cliPrefix: 'garda',
+            reviewStates: ['code', 'security'].map(lane => readReviewArtifactState(reviewsRoot(repoRoot), TASK_ID,
+                lane, preflightPath, fileSha256(preflightPath), preflight, repoRoot))
+        }, true)!;
+        assert.equal(beforeMaterialization.nextGate, 'materialize-review-follow-up-tasks', beforeMaterialization.reason);
+        assert.equal(beforeMaterialization.commands.length, 1);
+        const command = beforeMaterialization.commands[0].command;
+        assert.match(command, /--review-types "code,security"/u);
+        assert.doesNotMatch(command, /--review-type "/u);
+        assert.match(beforeMaterialization.reason, /Add 3 deferred item\(s\) from 'code', 'security'/u);
+
+        const materialized = runMaterializeReviewFollowUpTasksCommand({
+            taskId: TASK_ID, reviewTypes: 'code,security', repoRoot
+        });
+        assert.equal(materialized.exitCode, 0, materialized.outputLines.join('\n'));
+        const taskQueue = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
+        assert.equal((taskQueue.match(new RegExp(`\\| ${TASK_ID}-F[0-9]+ \\|`, 'gu')) || []).length, 1, taskQueue);
+        assert.match(taskQueue, /review_follow_up_lane_binding=code:1:/u);
+        assert.match(taskQueue, /review_follow_up_lane_binding=security:2:/u);
+
+        const afterMaterialization = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.notEqual(
+            afterMaterialization.next_gate,
+            'materialize-review-follow-up-tasks',
+            `${afterMaterialization.next_gate}: ${afterMaterialization.title} :: ${afterMaterialization.reason}`
+        );
+        assert.notEqual(afterMaterialization.status, 'FAILED', afterMaterialization.reason);
+    });
+
+    it('records a hand-written grouped follow-up row refusal only when removing the row changes the attempt fingerprint', () => {
+        const groupedRoute = (repoRoot: string) => {
+            const { preflightPath } = groupedCompletionPaths(repoRoot, TASK_ID);
+            const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+            return resolveGroupedFollowUpMaterializationRoute({
+                repoRoot, reviewsRoot: reviewsRoot(repoRoot), taskId: TASK_ID, cliPrefix: 'garda',
+                reviewStates: ['code', 'security'].map(lane => readReviewArtifactState(reviewsRoot(repoRoot), TASK_ID,
+                    lane, preflightPath, fileSha256(preflightPath), preflight, repoRoot))
+            }, true)!;
+        };
+        const seedGroupedCompletion = (): string => {
+            const repoRoot = makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] });
+            seedStartedTask(repoRoot, TASK_ID);
+            writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
+                reviewFindingPolicy: {
+                    schema_version: 1, policy_id: 'balanced',
+                    findings: { critical: 'fix_now', high: 'fix_now', medium: 'create_follow_up', low: 'create_follow_up' },
+                    residual_risk: 'create_follow_up'
+                },
+                reviewFollowUpPolicy: { schema_version: 1, materialization_mode: 'grouped_by_parent' }
+            });
+            seedCompilePass(repoRoot, TASK_ID);
+            writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'code', { currentSkillBinding: true });
+            writeAcceptedFindingsDispositionReviewEvidence(repoRoot, TASK_ID, 'security', {
+                currentSkillBinding: true, followUpFindingCount: 2
+            });
+            for (const lane of ['code', 'security']) {
+                const receiptPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '-receipt.json');
+                const artifactPath = path.join(reviewsRoot(repoRoot), TASK_ID + '-' + lane + '.md');
+                const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+                const receiptHash = fileSha256(receiptPath);
+                const artifactHash = fileSha256(artifactPath);
+                const receiptSnapshot = receiptPath.replace(/\.json$/u, '-' + receiptHash + '.json');
+                const artifactSnapshot = artifactPath.replace(/\.md$/u, '-artifact-' + artifactHash + '.md');
+                fs.copyFileSync(receiptPath, receiptSnapshot);
+                fs.copyFileSync(artifactPath, artifactSnapshot);
+                appendEvent(repoRoot, TASK_ID, 'REVIEW_RECORDED', 'PASS', {
+                    ...receipt, receipt_path: receiptPath, receipt_sha256: receiptHash,
+                    receipt_snapshot_path: receiptSnapshot, receipt_snapshot_sha256: receiptHash,
+                    review_artifact_path: artifactPath, review_artifact_sha256: artifactHash,
+                    review_artifact_snapshot_path: artifactSnapshot, review_artifact_snapshot_sha256: artifactHash
+                });
+            }
+            assert.equal(syncTaskQueueStatusDetailed(repoRoot, TASK_ID, 'IN_REVIEW').outcome, 'updated');
+            const { preflightPath, timelinePath } = groupedCompletionPaths(repoRoot, TASK_ID);
+            const groupedEvidence = captureGroupedCompletionEvidence(repoRoot, TASK_ID);
+            assert.ok(groupedEvidence);
+            const completion = appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', {
+                preflight_path: preflightPath, timeline_path: timelinePath,
+                grouped_follow_up_closeout: true, grouped_completion_evidence: groupedEvidence
+            });
+            appendEvent(repoRoot, TASK_ID, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS', {
+                task_id: TASK_ID, completion_event_sha256: completion.event_sha256, queue_status_before: 'IN_REVIEW'
+            });
+            return repoRoot;
+        };
+        const fields = '| TODO | P2 | workflow/review | Hand-written follow-up | operator | 2026-07-14 | balanced |';
+        // Every such row is refused with a recorded reason: malformed and case-mismatched rows are part of the attempt
+        // fingerprint too, so removing any of them prescribes the materialization again.
+        const cases: Array<[string, string, RegExp, RegExp]> = [
+            ['exact-case id', `| ${TASK_ID}-F1 ${fields} Written by hand. |`,
+                new RegExp(`row\\(s\\) ${TASK_ID}-F1 use this parent's follow-up id`, 'u'), /Only the operator may remove or rename them/u],
+            ['case-mismatched id', `| ${TASK_ID}-f1 ${fields} Written by hand. |`,
+                new RegExp(`row\\(s\\) ${TASK_ID}-f1 use this parent's follow-up id`, 'u'), /Only the operator may remove or rename them/u],
+            ['malformed row', `| ${TASK_ID}-F1 ${fields} Written | by hand. |`,
+                /TASK\.md line \d+ has 10 cells instead of 9\./u, /Only the operator may correct or remove those rows/u]
+        ];
+        for (const [label, row, rowReason, operatorReason] of cases) {
+            const repoRoot = seedGroupedCompletion();
+            const blockedAttemptPath = path.join(reviewsRoot(repoRoot),
+                `${TASK_ID}-review-follow-up-materialization-blocked-attempt.json`);
+            const command = groupedRoute(repoRoot).commands[0]?.command || '';
+            assert.match(command, /materialize-review-follow-up-tasks --task-id/u, label);
+            const taskPath = path.join(repoRoot, 'TASK.md');
+            const queue = fs.readFileSync(taskPath, 'utf8');
+            const lines = queue.split('\n');
+            lines.splice(lines.findIndex(line => line.startsWith(`| ${TASK_ID} |`)) + 1, 0, row);
+            fs.writeFileSync(taskPath, lines.join('\n'));
+
+            const refused = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+            const output = refused.outputLines.join('\n');
+            assert.notEqual(refused.exitCode, 0, label);
+            assert.match(output, /Existing follow-up child does not match the current grouped publication cycle/u, label);
+            assert.equal(fs.existsSync(blockedAttemptPath), true, `${label}: ${output}`);
+            const route = groupedRoute(repoRoot);
+            assert.equal(route.nextGate, 'operator-maintenance', label);
+            assert.match(route.reason, rowReason, label);
+            assert.match(route.reason, operatorReason, label);
+            assert.doesNotMatch(route.reason, /earlier review cycle/u, label);
+
+            // Once the operator removes the row, the materialization is prescribed again and publishes.
+            fs.writeFileSync(taskPath, queue);
+            const retryRoute = groupedRoute(repoRoot);
+            assert.equal(retryRoute.nextGate, 'materialize-review-follow-up-tasks', `${label}: ${retryRoute.reason}`);
+            const published = runMaterializeReviewFollowUpTasksCommand({ taskId: TASK_ID, reviewTypes: 'code,security', repoRoot });
+            assert.equal(published.exitCode, 0, `${label}: ${published.outputLines.join('\n')}`);
+        }
     });
 
     it('continues to downstream reviews after valid materialized follow-up tasks satisfy accepted dispositions', () => {
@@ -2345,8 +1050,8 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.match(result.title, /Prepare 'security' review context/);
     });
 
-    it('shares one TASK.md observation across review lanes while retaining native parent audit reads', () => {
-        const repoRoot = makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] });
+    it('shares one TASK.md observation across review lanes and native parent audit input', () => {
+        const repoRoot = fs.realpathSync.native(makeTempRepo({ currentSkillBinding: true, currentSkillIds: ['code-review', 'security-review'] }));
         seedStartedTask(repoRoot, TASK_ID);
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true }, {
             reviewFindingPolicy: {
@@ -2391,10 +1096,12 @@ describe('gates/next-step', { concurrency: 2 }, () => {
             assert.notEqual(result.next_gate, 'materialize-review-follow-up-tasks');
             assert.notEqual(result.status, 'FAILED', `${result.next_gate}: ${result.title} :: ${result.reason}`);
             assert.ok(measurement);
-            // Q2 hashes one shared queue observation regardless of lanes/fingerprints.
-            // Native parent-obligation qualification separately reads its input and
-            // lifecycle facts; retain and count both, rather than hiding descriptor I/O.
-            assert.equal(measurement.work['payload_read:' + taskPath], 3);
+            // The invocation observation hashes one shared queue observation regardless of lanes/fingerprints.
+            // Native parent-obligation input and lifecycle facts reuse those
+            // descriptor-verified bytes after a live transaction-path authority check;
+            // the invocation revalidates them at exit. Only a qualifying parent adds
+            // live transaction checkpoints (task-audit-parent-read-cost.test.ts).
+            assert.equal(measurement.work['payload_read:' + taskPath], 1);
             assert.equal(measurement.work['file_hash:' + taskPath], 1);
         }
     });
@@ -2485,7 +1192,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(state.reviewFindingsFollowUpSatisfied, false);
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'materialize-review-follow-up-tasks', `${result.next_gate}: ${result.title} :: ${result.reason}`);
         assert.equal(result.review.next_review_type, 'code');
     });
@@ -2586,7 +1293,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(state.reviewFindingsFollowUpSatisfied, false);
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'materialize-review-follow-up-tasks', `${result.next_gate}: ${result.title} :: ${result.reason}`);
         assert.equal(result.review.next_review_type, 'code');
     });
@@ -2688,7 +1395,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(state.reviewFindingsFollowUpSatisfied, false);
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'materialize-review-follow-up-tasks', `${result.next_gate}: ${result.title} :: ${result.reason}`);
         assert.equal(result.review.next_review_type, 'code');
     });
@@ -2790,7 +1497,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(state.reviewFindingsFollowUpSatisfied, false);
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'materialize-review-follow-up-tasks', `${result.next_gate}: ${result.title} :: ${result.reason}`);
         assert.equal(result.review.next_review_type, 'code');
     });
@@ -2896,7 +1603,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.equal(state.reviewFindingsFollowUpSatisfied, false);
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'materialize-review-follow-up-tasks', `${result.next_gate}: ${result.title} :: ${result.reason}`);
         assert.equal(result.review.next_review_type, 'code');
     });
@@ -2917,16 +1624,14 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
             const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-            assert.equal(result.status, 'BLOCKED');
+            assert.equal(result.status, 'READY');
             assert.equal(result.next_gate, 'reviewer-launch-retry');
             assert.equal(result.review.next_review_type, 'code');
             assert.match(result.title, /Retry 'code' reviewer launch package/);
             assert.match(result.reason, /Preserve the failed review artifact and receipt/);
             assert.match(result.reason, /do not make fake implementation changes/);
             assert.ok(result.commands[0].command.includes('gate restart-review-cycle'));
-            assert.ok(result.commands[0].command.includes('--impact-analysis'));
-            assert.equal(result.commands[0].command.match(/<analysis>/gu)?.length, 8);
-            assert.ok(!result.commands[0].command.includes('reviewer finding; intended fix; affected files/contracts'));
+            assert.doesNotMatch(result.commands[0].command, /--impact-analysis|<[^>]+>/u);
             assert.ok(!result.commands[0].command.includes('record-review-result'));
             assert.ok(!result.commands[0].command.includes('compile-gate'));
         }
@@ -2947,7 +1652,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'review-evidence-refresh');
         assert.equal(result.review.next_review_type, 'test');
         assert.match(result.title, /Refresh 'test' review evidence attachments/);
@@ -3470,13 +2175,13 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'compile-gate');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Refresh validation evidence for 'code' review/);
-        assert.match(result.reason, /stale compile\/full-suite validation evidence/);
+        assert.match(result.reason, /stale compile\/task test validation evidence/);
         assert.match(result.reason, /do not make fake implementation changes/);
-        assert.match(result.reason, /configured full-suite validation/);
+        assert.match(result.reason, /configured task test validation/);
         assert.equal(result.commands[0].label, 'Run compile gate to refresh validation evidence');
         assert.ok(result.commands[0].command.includes('gate compile-gate'));
         assert.ok(!result.commands[0].command.includes('record-review-result'));
@@ -3509,6 +2214,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
             assert.equal(result.next_gate, 'restart-coherent-cycle', `${lost}: ${result.reason}`);
             assert.match(result.reason, /compile-gate.*would refuse/u);
             assert.match(result.commands[0].command, /gate restart-coherent-cycle/u);
+            assert.doesNotMatch(result.commands[0].command, /--review-restart-approved/u);
         }
     });
 
@@ -3531,10 +2237,10 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'compile-gate');
         assert.equal(result.review.next_review_type, 'code');
-        assert.match(result.reason, /stale compile\/full-suite validation evidence/);
+        assert.match(result.reason, /stale compile\/task test validation evidence/);
         assert.ok(result.commands[0].command.includes('gate compile-gate'));
         assert.ok(!result.commands[0].command.includes('record-review-result'));
     });
@@ -3565,7 +2271,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'review-evidence-refresh');
         assert.equal(result.review.next_review_type, 'test');
         assert.match(result.reason, /missing attached validation evidence/);
@@ -3597,7 +2303,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'review-evidence-refresh');
         assert.equal(result.review.next_review_type, 'test');
         assert.match(result.reason, /missing attached validation evidence/);
@@ -3629,7 +2335,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'review-evidence-refresh');
         assert.equal(result.review.next_review_type, 'test');
         assert.match(result.reason, /missing attached validation evidence/);
@@ -3661,7 +2367,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'review-evidence-refresh');
         assert.equal(result.review.next_review_type, 'test');
         assert.match(result.reason, /missing attached validation evidence/);
@@ -3686,7 +2392,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -3713,7 +2419,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -3725,6 +2431,8 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         seedStartedTask(repoRoot, TASK_ID);
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true, test: true });
         seedCompilePass(repoRoot, TASK_ID);
+        // Security waits for a passed code review under code_first_optional.
+        writeReviewEvidence(repoRoot, TASK_ID, 'code');
         writeReviewEvidence(repoRoot, TASK_ID, 'security', {
             verdict: 'fail',
             body: [
@@ -3739,7 +2447,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'security');
         assert.match(result.title, /Fix failed 'security' review findings/);
@@ -3751,6 +2459,8 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         seedStartedTask(repoRoot, TASK_ID);
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true, security: true, test: true });
         seedCompilePass(repoRoot, TASK_ID);
+        // Security waits for a passed code review under code_first_optional.
+        writeReviewEvidence(repoRoot, TASK_ID, 'code');
         writeReviewEvidence(repoRoot, TASK_ID, 'security', {
             verdict: 'fail',
             body: [
@@ -3765,7 +2475,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'security');
         assert.match(result.title, /Fix failed 'security' review findings/);
@@ -3787,7 +2497,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'security');
         assert.match(result.title, /Fix failed 'security' review findings/);
@@ -3808,7 +2518,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'implementation');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Fix failed 'code' review findings/);
@@ -3816,7 +2526,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.ok(!result.commands[0].command.includes('restart-review-cycle'));
     });
 
-    it('routes T-004-2-style failed-review rework to restart-review-cycle before stale preflight refresh', () => {
+    it('routes failed-review rework to restart-review-cycle before a stale preflight refresh', () => {
         const repoRoot = makeTempRepo();
         seedStartedTask(repoRoot, TASK_ID);
         markTaskInProgress(repoRoot, TASK_ID);
@@ -3831,7 +2541,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle');
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Restart failed 'code' review remediation cycle/);
@@ -3846,10 +2556,54 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         ));
         assert.ok(!result.commands[0].command.includes('--task-intent "Seeded next-step task"'));
         assert.ok(result.commands[0].command.includes(`--preflight-path "garda-agent-orchestrator/runtime/reviews/${TASK_ID}-preflight.json"`));
-        assert.ok(result.commands[0].command.includes('--impact-analysis'));
+        assert.doesNotMatch(result.commands[0].command, /--impact-analysis|<[^>]+>/u);
         assert.ok(!result.commands[0].command.includes('gate classify-change'));
         assert.ok(!result.commands[0].command.includes('gate restart-coherent-cycle'));
         assert.ok(!result.commands[0].command.includes('compile-gate'));
+    });
+
+    it('keeps the task-entry review boundary after failed completion, reclassification and compile', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        markTaskInProgress(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_GATE_PASSED', 'PASS');
+        appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_FAILED', 'FAIL');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedCompilePass(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'code' });
+        writeReviewEvidence(repoRoot, TASK_ID, 'code', { verdict: 'fail' });
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.next_gate, 'restart-coherent-cycle', result.reason);
+        assert.match(result.reason, /already crossed REVIEW_GATE_PASSED/u);
+        assert.doesNotMatch(result.reason, /only after the user approves/u);
+        assert.doesNotMatch(result.commands[0].command, /--review-restart-approved/u);
+        assert.match(result.commands[0].command, /gate restart-coherent-cycle/u);
+        assert.match(result.commands[0].command, /src\/app\.ts/u);
+    });
+
+    it('keeps the approved restart command when shell smoke is lost after a post-review edit', () => {
+        const repoRoot = makeTempRepo();
+        fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# Fixture entrypoint\n');
+        fs.appendFileSync(path.join(repoRoot, '.git', 'info', 'exclude'), '\n/AGENTS.md\n');
+        seedStartedTask(repoRoot, TASK_ID);
+        runHandshakeForTask(repoRoot, TASK_ID);
+        runShellSmokeForTask(repoRoot, TASK_ID);
+        markTaskInProgress(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedCompilePass(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'code' });
+        writeReviewEvidence(repoRoot, TASK_ID, 'code', { verdict: 'fail' });
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_GATE_PASSED', 'PASS');
+        fs.writeFileSync(path.join(repoRoot, 'src/app.ts'), 'export const value = 2;\n');
+        const before = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(before.next_gate, 'restart-coherent-cycle', before.reason);
+        assert.match(before.commands[0].command, /--review-restart-approved yes/u);
+        fs.writeFileSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-shell-smoke.json`), '{broken');
+        const after = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(after.status, 'WAITING_FOR_OPERATOR', after.reason);
+        assert.deepEqual(after.commands, before.commands);
     });
 
     it('preserves current task intent when closed-review remediation requires a coherent restart', () => {
@@ -3869,9 +2623,11 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const command = result.commands[0]?.command || '';
 
-        assert.equal(result.status, 'BLOCKED');
+        // Every review was already accepted, so a new review cycle needs the operator's approval.
+        assert.equal(result.status, 'WAITING_FOR_OPERATOR');
         assert.equal(result.next_gate, 'restart-coherent-cycle', result.reason);
         assert.ok(command.includes('gate restart-coherent-cycle'), command);
+        assert.ok(command.includes('--review-restart-approved yes'), command);
         assert.ok(command.includes("--task-intent 'Exercise failed review routing'"), command);
         assert.ok(!command.includes("--task-intent 'Seeded next-step task'"), command);
     });
@@ -3897,7 +2653,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const command = result.commands[0]?.command || '';
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Restart failed 'code' review remediation cycle/);
@@ -3939,7 +2695,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const command = result.commands[0]?.command || '';
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.match(result.title, /Restart failed 'code' review remediation cycle/);
         assert.match(command, /--changed-file ['"]src\/app\.ts['"]/u);
@@ -3995,7 +2751,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const command = result.commands[0]?.command || '';
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.title, /Restart failed 'code' review remediation cycle/);
@@ -4008,7 +2764,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.ok(!command.includes('gate required-reviews-check'), command);
     });
 
-    it('routes T-004-3-style frontend code-review remediation to restart-review-cycle', () => {
+    it('routes frontend code-review remediation to restart-review-cycle', () => {
         const repoRoot = makeTempRepo();
         const frontendPath = path.join(repoRoot, 'frontend', 'src', 'App.tsx');
         fs.mkdirSync(path.dirname(frontendPath), { recursive: true });
@@ -4029,7 +2785,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.review.next_review_type, 'code');
         assert.match(result.reason, /Stale failed review detected: 'code'/);
@@ -4038,7 +2794,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
         assert.ok(!result.commands[0].command.includes('gate classify-change'));
     });
 
-    it('routes T-004-3-style db migration remediation to restart-review-cycle', () => {
+    it('routes database migration remediation to restart-review-cycle', () => {
         const repoRoot = makeTempRepo();
         const migrationPath = path.join(repoRoot, 'db', 'migrations', '001-init.sql');
         fs.mkdirSync(path.dirname(migrationPath), { recursive: true });
@@ -4059,7 +2815,7 @@ describe('gates/next-step', { concurrency: 2 }, () => {
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-        assert.equal(result.status, 'BLOCKED');
+        assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'restart-review-cycle', result.reason);
         assert.equal(result.review.next_review_type, 'db');
         assert.match(result.reason, /Stale failed review detected: 'db'/);

@@ -1,3 +1,5 @@
+import * as path from 'node:path';
+import { pathExists, readTextFile } from '../../core/filesystem';
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import { normalizeLineEndings } from '../../core/line-endings';
 import { resolveBundleName } from '../../core/constants';
@@ -82,7 +84,7 @@ export function buildQwenSettingsContent(
     existingContent: string | null | undefined,
     requiredEntries: string[] | null | undefined
 ): SettingsBuildResult {
-    const entries = (requiredEntries || [TASK_QUEUE_FILENAME, 'AGENTS.md']).filter((entry: string) => Boolean(entry && entry.trim()));
+    const entries = (requiredEntries || ['AGENTS.md']).filter((entry: string) => Boolean(entry && entry.trim()));
     const unique = [...new Set(entries)];
     let settingsMap: Record<string, unknown> = {};
     let needsUpdate = false;
@@ -118,7 +120,12 @@ export function buildQwenSettingsContent(
     if (Array.isArray(fileNameValue)) {
         for (const item of fileNameValue) {
             if (item != null && String(item).trim()) {
-                currentEntries.push(String(item).trim());
+                const entry = String(item).trim();
+                if (entry.toLowerCase() === TASK_QUEUE_FILENAME.toLowerCase() && !unique.includes(TASK_QUEUE_FILENAME)) {
+                    needsUpdate = true;
+                } else {
+                    currentEntries.push(entry);
+                }
             }
         }
     }
@@ -199,6 +206,20 @@ export function buildClaudeLocalSettingsContent(
         needsUpdate,
         parseMode
     };
+}
+
+/**
+ * AGENTS.md with text outside the Garda block belongs to the user (for example a team file for Codex),
+ * so it stays out of the managed .gitignore.
+ */
+export function excludeUserOwnedAgentsFile(targetRoot: string, entries: readonly string[]): string[] {
+    const filePath = path.join(targetRoot, 'AGENTS.md');
+    if (!entries.includes('AGENTS.md') || !pathExists(filePath)) return [...entries];
+    const content = readTextFile(filePath);
+    const start = content.indexOf(MANAGED_START);
+    const end = start >= 0 ? content.indexOf(MANAGED_END, start) : -1;
+    const outside = end >= 0 ? content.slice(0, start) + content.slice(end + MANAGED_END.length) : content;
+    return outside.trim() ? entries.filter((entry) => entry !== 'AGENTS.md') : [...entries];
 }
 
 /**
@@ -398,6 +419,10 @@ export function syncManagedGitignoreBlockInContent(
             }
             let j = i + 1;
             while (j < lines.length && cleanupEntrySet.has(lines[j])) {
+                // Garda writes the block sorted, so an out-of-order Claude ignore was appended by the user.
+                if (lines[j].startsWith('.claude/') && j > i + 1 && lines[j] <= lines[j - 1]) {
+                    break;
+                }
                 existingManagedEntries.push(lines[j]);
                 j++;
             }

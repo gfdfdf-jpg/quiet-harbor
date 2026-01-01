@@ -1,13 +1,18 @@
-import * as childProcess from 'node:child_process';
+import { readGitIgnoredPathSet } from './next-step-protected-scope';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 
+import { fileSha256 } from '../../gate-runtime/hash';
+import { buildCoherentCycleRestartCommand } from '../completion/completion-reporting';
 import {
     computeTaskPlanDigest,
     validateTaskPlan
 } from '../../schemas/task-plan';
 import { isPlainRecord } from '../../core/records';
+import { extractGroupedFingerprint } from '../review/review-follow-up-queue-rows';
 import {
     normalizePath,
+    isOrchestratorSourceCheckout,
     isPathRealpathInsideRoot,
     resolvePathInsideRepo,
     testPathPrefix
@@ -16,7 +21,9 @@ import {
     getClassificationConfig
 } from '../preflight/classify-change';
 import {
-    formatNextStepInlineList
+    buildGatePathCommandParts,
+    formatNextStepInlineList,
+    quoteCommandValue
 } from './next-step-command-formatters';
 import {
     buildOrchestratorWorkRestartCommand,
@@ -29,8 +36,36 @@ import {
 import type {
     TaskQueueEntry
 } from './next-step-task-queue';
+import type { ProtectedScopeSelection } from '../task-mode/task-mode-plan-protection';
+import {
+    hasTestFirstExpectedRedDeclaration,
+    TEST_FIRST_EXPECTED_RED_MARKER
+} from '../test-first/test-first-declaration';
+import { getWorkflowConfigChangedFiles } from '../workflow-config/workflow-config-work';
 
-const GIT_CHECK_IGNORE_TIMEOUT_MS = 5000;
+
+export const EXPECTED_RED_TEST_FIRST_TITLE = 'Write the failing test first for this expected-red task.';
+
+/**
+ * Before any diff exists an expected-red task must start with the failing test alone, or its RED can no longer be bound.
+ * A planned scope would widen the refreshed preflight to the planned product files, so there the test is classified alone.
+ */
+export function expectedRedTestFirstGuidance(plannedScope: boolean): string {
+    return `TASK.md declares ${TEST_FIRST_EXPECTED_RED_MARKER}: write only the failing test first, with no implementation, then `
+        + (plannedScope ? 'classify only that test with the command below, not the other planned files' : 'rerun next-step')
+        + '. When classify-change treats the preflight as test-only, next-step gives the '
+        + '`gate run-intermediate-command ... --expect-failure` command. Record RED, and only then implement the fix.';
+}
+
+/** The same test-only classification the test-first route offers for a missing changed test. */
+export function buildExpectedRedTestFirstCommand(options: {
+    cliPrefix: string; taskId: string; preflightCommandPath?: string | null; rulePackCommandPath?: string | null;
+}): { label: string; command: string } {
+    return { label: 'Classify only the failing task test', command: `${options.cliPrefix} gate classify-change`
+        + ` --task-id ${quoteCommandValue(options.taskId)} --changed-files "<task-test-source>"`
+        + ` ${buildGatePathCommandParts({ output_path: options.preflightCommandPath ?? null,
+            rule_pack_path: options.rulePackCommandPath ?? null }).join(' ')} --repo-root "."` };
+}
 
 interface StructuredPlannedScope {
     files: string[];
@@ -47,13 +82,16 @@ export interface NextStepPreImplementationRoute {
 export interface BaselineOnlyPreImplementationRouteOptions {
     repoRoot: string;
     cliPrefix: string;
+    defaultExecutionProvider?: string | null;
     taskEntry: TaskQueueEntry | null;
     taskMode: Record<string, unknown> | null;
     preflight: Record<string, unknown> | null;
     auditedNoOpPassed: boolean;
+    preflightCommandPath?: string | null;
+    rulePackCommandPath?: string | null;
 }
 
-function preflightRequiresAuditedNoOp(preflight: Record<string, unknown> | null): boolean {
+export function preflightRequiresAuditedNoOp(preflight: Record<string, unknown> | null): boolean {
     if (!preflight || !isPlainRecord(preflight.zero_diff_guard)) {
         return false;
     }
@@ -174,25 +212,7 @@ function getStructuredPlannedScope(
 }
 
 function getIgnoredPlannedFiles(repoRoot: string, plannedFiles: readonly string[]): string[] {
-    const candidates = normalizePlannedFiles(plannedFiles);
-    if (candidates.length === 0) {
-        return [];
-    }
-    try {
-        const result = childProcess.spawnSync('git', ['check-ignore', '--no-index', '--stdin'], {
-            cwd: repoRoot,
-            input: `${candidates.join('\n')}\n`,
-            encoding: 'utf8',
-            timeout: GIT_CHECK_IGNORE_TIMEOUT_MS,
-            windowsHide: true
-        });
-        if (result.status !== 0 || !result.stdout) {
-            return [];
-        }
-        return normalizePlannedFiles(result.stdout.split(/\r?\n/u));
-    } catch {
-        return [];
-    }
+    return normalizePlannedFiles([...readGitIgnoredPathSet(repoRoot, plannedFiles)]);
 }
 
 const EXPLICIT_NO_OP_AREA_PATTERN = /^(?:audit-only|no-op|noop)$/u;
@@ -234,6 +254,47 @@ function taskIntentLooksCodeChanging(taskEntry: TaskQueueEntry | null, taskMode:
         return true;
     }
     return Boolean(taskEntry?.taskId);
+}
+
+/**
+ * Protected scope that an authenticated grouped review follow-up already names before its first task-mode entry, or
+ * null when it names none (or is not a valid follow-up). The first entry command then declares --orchestrator-work
+ * and those files, so the operator is asked once at start instead of after the code exists.
+ */
+export function readFreshEntryFollowUpScopeProtection(
+    repoRoot: string,
+    taskEntry: TaskQueueEntry | null
+): ProtectedScopeSelection | null {
+    const followUpScope = resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, taskEntry);
+    if (followUpScope.status !== 'valid') return null;
+    // The same files and roots as the upgrade route below, which would otherwise demand the re-entry after entry.
+    const files = normalizePlannedFiles(followUpScope.files);
+    const workflowConfigFiles = new Set(getWorkflowConfigChangedFiles(files));
+    const plannedFiles = files.filter(file => !workflowConfigFiles.has(file));
+    const protectedRoots = getClassificationConfig(repoRoot).protected_control_plane_roots;
+    const protectedFiles = plannedFiles.filter(file => testPathPrefix(file, protectedRoots));
+    return protectedFiles.length > 0 ? { protectedFiles, workflowConfigFiles: [], plannedFiles } : null;
+}
+
+/** Before the first edit of a confirmed follow-up: how to add a new test itself, and what only the operator may add. */
+function buildFollowUpScopeExpansionHint(params: BaselineOnlyPreImplementationRouteOptions, taskId: string): string {
+    const preflightSha256 = params.preflightCommandPath
+        ? fileSha256(path.resolve(params.repoRoot, params.preflightCommandPath)) : null;
+    if (!params.preflightCommandPath || !preflightSha256 || params.taskMode?.workflow_config_work === true) return '';
+    const diagnosis = { '<new test path>': { preflight: preflightSha256, reason: '<why required>', change: '<case to add>' } };
+    const automatic = extractGroupedFingerprint(params.taskEntry?.notes ?? '')
+        && (params.taskMode?.orchestrator_work !== true || isOrchestratorSourceCheckout(params.repoRoot))
+        ? ' If the fix needs a new ordinary test file in the same module, add it to the scope before creating it. '
+            + 'Repeat the path flag and JSON entry per file: '
+            + `${params.cliPrefix} gate restart-coherent-cycle --task-id ${quoteCommandValue(taskId)}`
+            + ` --planned-changed-file "<new test path>" --allow-plan-drift-reason ${quoteCommandValue(JSON.stringify(diagnosis))} --repo-root "."`
+        : '';
+    return automatic + ' Git configuration such as .gitattributes, alone or together with tests, always needs operator approval '
+        + 'of the exact files. List them all in one command, repeating the path flag, and run it only after that approval: '
+        + buildCoherentCycleRestartCommand(params.repoRoot, taskId, params.preflightCommandPath, null, null, null, {
+            requiresOperatorConfirmation: true, changedFiles: [], preservePreflightScope: true,
+            plannedScopeExpansion: ['<exact added path>']
+        });
 }
 
 export function buildBaselineOnlyPreImplementationRoute(
@@ -288,7 +349,9 @@ export function buildBaselineOnlyPreImplementationRoute(
                         params.cliPrefix,
                         activeTaskId,
                         params.taskMode,
-                        structuredPlannedFiles
+                        structuredPlannedFiles,
+                        false,
+                        params.defaultExecutionProvider
                     )
                 }]
             };
@@ -319,16 +382,23 @@ export function buildBaselineOnlyPreImplementationRoute(
     const taskPlanDiagnosticsNote = structuredPlannedScope.diagnostics.length > 0
         ? ` ${structuredPlannedScope.diagnostics.join(' ')}`
         : '';
+    const expectedRed = hasTestFirstExpectedRedDeclaration(params.taskEntry);
     return {
         nextGate: structuredPlannedFiles.length > 0 ? 'materialize-planned-scope' : 'implementation',
-        title: structuredPlannedFiles.length > 0
-            ? 'Materialize planned task changes before compile.'
-            : 'Implement task changes before compile.',
+        title: expectedRed
+            ? EXPECTED_RED_TEST_FIRST_TITLE
+            : structuredPlannedFiles.length > 0
+                ? 'Materialize planned task changes before compile.'
+                : 'Implement task changes before compile.',
         reason:
             'The current preflight is BASELINE_ONLY with no reviewable diff, but this task has implementation intent. ' +
             'Do not run compile-gate against a clean pre-implementation baseline. ' +
             `${plannedFilesNote}${ignoredFilesNote}${taskPlanDiagnosticsNote} ` +
-            'Implement or create the planned files first, then rerun next-step so classify-change can bind the real workspace scope before compile/review.',
-        commands: []
+            (expectedRed
+                ? expectedRedTestFirstGuidance(structuredPlannedFiles.length > 0)
+                : 'Implement or create the planned files first, then rerun next-step so classify-change can bind the real workspace scope before compile/review.'
+                    + (followUpScope.status === 'valid' ? buildFollowUpScopeExpansionHint(params, activeTaskId) : '')),
+        commands: expectedRed && structuredPlannedFiles.length > 0 ? [buildExpectedRedTestFirstCommand({ cliPrefix: params.cliPrefix, taskId: activeTaskId,
+            preflightCommandPath: params.preflightCommandPath, rulePackCommandPath: params.rulePackCommandPath })] : []
     };
 }

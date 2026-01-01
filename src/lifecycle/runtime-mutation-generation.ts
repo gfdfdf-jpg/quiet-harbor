@@ -14,8 +14,6 @@ export const CANONICAL_RUNTIME_MUTATION_SUBTREES = Object.freeze([
     'update-rollbacks'
 ] as const);
 
-export type CanonicalRuntimeMutationSubtree = typeof CANONICAL_RUNTIME_MUTATION_SUBTREES[number];
-
 function commitLifecycleMutationWithRetry(ticket: RuntimeMutationGenerationTicket): void {
     try {
         commitRuntimeMutationGeneration(ticket);

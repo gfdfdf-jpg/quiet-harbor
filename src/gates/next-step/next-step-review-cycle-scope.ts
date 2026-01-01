@@ -1,3 +1,4 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -7,6 +8,7 @@ import {
     type DomainScopeFingerprints
 } from '../scope/domain-scope-fingerprints';
 import { isPlainRecord } from '../../core/records';
+import { resolveReviewExecutionPolicyModeFromPreflight } from '../../core/review-execution-policy';
 
 export type { DomainScopeFingerprints };
 
@@ -23,21 +25,34 @@ function getTimelineCodeScopeHash(details: Record<string, unknown> | null): stri
     return normalizeReviewCycleScopeHash(details?.code_scope_sha256 ?? details?.codeScopeSha256);
 }
 
-export function readCurrentReviewCyclePreflightFingerprints(
+function readCurrentReviewCyclePreflight<T>(
     eventsRoot: string,
-    taskId: string
-): DomainScopeFingerprints | null {
+    taskId: string,
+    read: (preflight: Record<string, unknown>) => T | null
+): T | null {
     const preflightPath = path.resolve(eventsRoot, '..', 'reviews', `${taskId}-preflight.json`);
     if (!fs.existsSync(preflightPath) || !fs.statSync(preflightPath).isFile()) {
         return null;
     }
     try {
-        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-        const metrics = isPlainRecord(preflight.metrics) ? preflight.metrics : {};
-        return normalizeDomainScopeFingerprints(metrics.domain_scope_fingerprints);
+        return read(JSON.parse(readInvocationTextFile(preflightPath)) as Record<string, unknown>);
     } catch {
         return null;
     }
+}
+
+export function readCurrentReviewCyclePreflightFingerprints(
+    eventsRoot: string,
+    taskId: string
+): DomainScopeFingerprints | null {
+    return readCurrentReviewCyclePreflight(eventsRoot, taskId, (preflight) => normalizeDomainScopeFingerprints(
+        (isPlainRecord(preflight.metrics) ? preflight.metrics : {}).domain_scope_fingerprints
+    ));
+}
+
+/** The review execution mode frozen in the task preflight, or null without a readable one. */
+export function readCurrentReviewCyclePreflightReviewExecutionMode(eventsRoot: string, taskId: string): string | null {
+    return readCurrentReviewCyclePreflight(eventsRoot, taskId, (preflight) => resolveReviewExecutionPolicyModeFromPreflight(preflight));
 }
 
 export function reviewCycleAttemptMatchesCurrentScope(

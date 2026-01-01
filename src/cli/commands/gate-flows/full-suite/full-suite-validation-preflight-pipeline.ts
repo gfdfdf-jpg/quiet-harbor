@@ -140,7 +140,7 @@ export function runFullSuiteValidationPreflightPipeline(
                 timelinePath: parsed.timelinePath,
                 requirements: [{
                     eventType: 'COMPILE_GATE_PASSED',
-                    recoveryInstruction: 'Run compile-gate before full-suite validation.'
+                    recoveryInstruction: 'Run compile-gate before task-test validation.'
                 }]
             });
             const compileReadiness = readCompileReadiness(
@@ -152,7 +152,7 @@ export function runFullSuiteValidationPreflightPipeline(
             );
             const violations = [...readiness.violations];
             if (!compileReadiness.ready) {
-                violations.push(`${compileReadiness.reason} Run compile-gate before full-suite validation.`);
+                violations.push(`${compileReadiness.reason} Run compile-gate before task-test validation.`);
             }
             const compileEvidenceCurrent = violations.length === 0;
             return {

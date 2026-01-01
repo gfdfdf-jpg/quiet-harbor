@@ -8,6 +8,21 @@ reviewer launch on every CLI, IDE, desktop or cloud surface. Documentation is
 separate evidence: see the dated [client contract and probe matrix](provider-client-evidence.md#dated-native-contract-matrix).
 For a shorter human-readable list, see [Supported Providers](providers.md).
 
+## Node Runtime Compatibility
+
+Garda 2.0 requires `Node.js >=24.0.0`. The configured CI and release matrix uses
+Node 24 and Node 26.
+
+| Runtime | Garda 2.0 contract |
+|---|---|
+| Node 24 LTS | Primary runtime; configured for typecheck, tests, release validation, and lifecycle smoke. |
+| Node 26 | Configured for the same matrix checks as Node 24. |
+| Node 22.13+ | Use Garda 1.4.x, which retains this compatibility line. |
+| Other versions below Node 24 | Outside the engine range; doctor warns without blocking solely on the version. |
+
+The engine range admits newer versions without claiming test coverage beyond the
+two configured matrix entries. See the [runtime contract](node-runtime-contract.md).
+
 ## Garda Materialization Overview
 
 | Provider | Entrypoint | Bridge Profile | Config Bootstrap |
@@ -18,40 +33,21 @@ For a shorter human-readable list, see [Supported Providers](providers.md).
 | DeepSeek | `AGENTS.md` (shared model-provider entrypoint) | — | — |
 | Gemini | `GEMINI.md` | — | — |
 | Qwen | `QWEN.md` | — | optional `.qwen/settings.json` |
-| GitHub Copilot | `.github/copilot-instructions.md` | `.github/agents/orchestrator.md` | — |
+| GitHub Copilot | `.github/copilot-instructions.md` | — | — |
 | Windsurf | `.windsurf/rules/rules.md` | `.windsurf/agents/orchestrator.md` | — |
-| Junie | `.junie/guidelines.md` | `.junie/agents/orchestrator.md` | — |
+| Junie | `.junie/guidelines.md` | — | — |
 | Antigravity | `.antigravity/rules.md` | `.antigravity/agents/orchestrator.md` | — |
 
 `Codex`, `Cursor`, and historical `DeepSeek` intentionally share a root entrypoint.
-DeepSeek client-context resolution requires an explicit concrete host; the
-legacy instruction identity and aliases are retained.
+The legacy DeepSeek instruction identity and aliases are retained.
 
 Antigravity's `.antigravity` paths are historical Garda materialization, not
 proof of the current native `agy` / `.agents` contract. Any mandatory review
 requires a real current-session launch and authenticated receipts.
 
-## Desktop Identity Declaration Coverage
-
-The consumed client catalog matches exact Desktop revision `2026-09-29.1`:
-16 named CLI declarations plus one generic declaration, separate from 19 model
-APIs. The repository-only fixture `tests/fixtures/providers/desktop-cli-catalog-2026-09-29.json`
-preserves its source commit/hash and original labels, executables and managed
-adapter restrictions. These declarations do not extend the materialization table
-above or prove runtime permission.
-
-| Declaration boundary | Deterministic contract | Native evidence |
-| --- | --- | --- |
-| Existing named Desktop clients | Desktop IDs/labels resolve to their retained client identities; Gemini and Windsurf legacy entries remain separate. | Existing versioned observations and remaining limits are listed in [client evidence](provider-client-evidence.md). |
-| Grok, OpenCode, Kimi, CodeBuddy, IFlow, Auggie, Kiro, Goose, Cline | Explicit IDs resolve to distinct clients, with unknown version/loading/launch. Model and instruction aliases do not select them. | Nine executables absent from local PATH; loading and fresh-launch probes unverified. iFlow primary source announces service shutdown. |
-| Generic CLI | Explicit name and rule paths required; no Codex fallback. Complete metadata snapshots are frozen and remain unverified. | No native generic configuration, path-loading or session probe. |
-| DeepSeek host | Explicit named or completely declared generic host; missing/non-concrete hosts remain refused. | Host identity metadata never certifies a standalone DeepSeek client or real launch. |
-
 ProviderMinimalism remains the current selected-provider materialization default;
 legacy all-provider installs are a distinct retained scenario. The owning
-`provider-entrypoint-minimalism` regression still covers those behaviors. Neither
-this metadata catalog nor a shared AGENTS filename silently installs every client,
-chooses a two-file layout or certifies profile/skill discovery.
+`provider-entrypoint-minimalism` regression covers those behaviors.
 
 ## Core Structural Fixture Matrix
 
@@ -93,7 +89,7 @@ Required reviews run as independent fresh-context delegated sub-agents only on p
 | Claude | Actual declared tool and clean-context option; exact launch input and receipt | Unknown; client version/settings/loading/launch not probed |
 | Codex | Actual declared tool; `fork_turns="none"` when `collaboration.spawn_agent` is exposed | Real owned session launches observed; desktop version unknown; local CLI loading/launch unprobed |
 | Cursor | Actual fresh isolated delegation, not a registry policy tier | Unknown; no installed-client probe |
-| DeepSeek | Explicit concrete host and that host's real session evidence | Refused without host; no standalone client claim |
+| DeepSeek | Actual current client tool and isolation | Unknown; no standalone client claim |
 | GitHub Copilot | Actual surface-specific delegated tool and isolation | Unknown; CLI/IDE/cloud evidence is not interchangeable |
 | Windsurf | Actual current client tool and isolation | Unknown; documentation redirect does not rename stored identity |
 | Junie | Actual current client tool and isolation | Unknown; no installed-client probe |
@@ -173,10 +169,9 @@ Additional provider-relevant test suites:
 | Provider constants and entrypoint map | `src/core/constants.ts` |
 | Bridge and skill-bridge profile definitions | `src/materialization/common.ts` |
 | Reviewer routing and delegation policy | `src/gates/review/reviewer-routing.ts` |
-| Delegation rules | `garda-agent-orchestrator/live/skills/orchestration/SKILL.md` |
+| Delegation rules | `garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md` (`Reviewer Independence`) |
 | Dated native primary sources and probe limits | [Provider client evidence](provider-client-evidence.md) |
-| Explicit client / host / negative-evidence contract | `src/core/provider/provider-client-context.ts`, `tests/node/core/provider-client-context.test.ts` |
-| Execution-path tests (T-011) | `tests/node/gates/shared/provider-workflow-execution.test.ts` |
+| Execution-path tests | `tests/node/gates/shared/provider-workflow-execution.test.ts` |
 | Cross-provider router tests | `tests/node/materialization/cross-provider-router-matrix.test.ts` |
 | Provider compliance tests | `tests/node/validators/provider-compliance.test.ts` |
 | Review capabilities config | `garda-agent-orchestrator/live/config/review-capabilities.json` |

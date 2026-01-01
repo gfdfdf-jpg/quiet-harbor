@@ -15,9 +15,9 @@ import {
 } from '../../../../../../src/cli/commands/gates';
 import { serializeTaskPlan } from '../../../../../../src/schemas/task-plan';
 import {
-    assertGateChainDecision,
     runCliWithCapturedOutput,
-    writeBudgetOutputFilters
+    writeBudgetOutputFilters,
+    writeReviewFollowUpMaterializationArtifact
 } from '../../gate-test-helpers';
 import {
     appendTaskEvent,
@@ -42,8 +42,7 @@ import {
     runHandshakeForTask,
     runShellSmokeForTask,
     seedInitAnswers,
-    seedTaskQueue,
-    writeHandshakeArtifact
+    seedTaskQueue
 } from './gates-preflight-fixtures';
 
 
@@ -1019,9 +1018,14 @@ describe('cli/commands/gates — preflight', () => {
                     `| ${taskId} | ${status} | P1 | test | Follow-up review task | unassigned | 2026-03-28 | ${profile} | ${childNotes} |`
                 ].join('\n'), 'utf8');
             };
+            const laneBinding = writeReviewFollowUpMaterializationArtifact(repoRoot, {
+                parentTaskId, taskId, itemFingerprint: 'e'.repeat(64), groupFingerprint: 'd'.repeat(64),
+                artifactRelativePath: `garda-agent-orchestrator/runtime/reviews/${parentTaskId}-review-follow-up-tasks.json`
+            });
             const notes = [
                 `Child of \`${parentTaskId}\`.`,
                 `review_follow_up_group_fingerprint=${'d'.repeat(64)}.`,
+                laneBinding,
                 formatReviewFollowUpTaskClosurePolicyMetadata({
                     skip_low_findings: true,
                     forbid_child_tasks: false
@@ -1212,6 +1216,7 @@ describe('cli/commands/gates — preflight', () => {
             fs.writeFileSync(taskModePath, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
 
             updateLatestTaskModeEventDetails(repoRoot, taskId, (details) => {
+                delete details.artifact_sha256;
                 delete details.profile_policy_snapshot_required;
                 delete details.profile_policy_snapshot_hash;
                 delete details.profile_policy_snapshot_config_hash;
@@ -1228,6 +1233,7 @@ describe('cli/commands/gates — preflight', () => {
             }));
             assert.match(error.message, /profile policy snapshot is required/i);
             assert.match(error.message, /missing/i);
+            assert.match(error.message, /garda gate task-reset/u);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
@@ -1688,7 +1694,7 @@ describe('cli/commands/gates — preflight', () => {
                 'tests/node/cli/commands/gates-preflight.test.ts',
                 'garda-agent-orchestrator/runtime/reports/garda-report.html',
                 'garda-agent-orchestrator/runtime/task-events/T-930-generated-runtime-artifacts.jsonl',
-                'runtime/task-events/all-tasks.jsonl',
+                'garda-agent-orchestrator/runtime/task-events/all-tasks.jsonl',
                 'garda-agent-orchestrator/runtime/locks/task-lock/owner.json'
             ],
             taskId,
@@ -1706,7 +1712,7 @@ describe('cli/commands/gates — preflight', () => {
             'garda-agent-orchestrator/runtime/locks/task-lock/owner.json',
             'garda-agent-orchestrator/runtime/reports/garda-report.html',
             'garda-agent-orchestrator/runtime/task-events/T-930-generated-runtime-artifacts.jsonl',
-            'runtime/task-events/all-tasks.jsonl'
+            'garda-agent-orchestrator/runtime/task-events/all-tasks.jsonl'
         ]);
         assert.equal(payload.required_reviews.code, false);
         assert.equal(payload.required_reviews.security, false);
@@ -1821,6 +1827,46 @@ describe('cli/commands/gates — preflight', () => {
             payload.profile_guardrails.decisions.find((decision: Record<string, unknown>) => decision.review_type === 'code')?.decision,
             'zero_diff_no_reviewable_scope'
         );
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('classify-change requires no declared review for an empty diff', { concurrency: false }, () => {
+        // Declared lanes review a diff. An empty diff has nothing to read, so it closes
+        // through audited no-op evidence instead of an unreachable review or test selection.
+        const repoRoot = createTempRepo();
+        const outputPath = path.join(repoRoot, 'preflight-declared-zero-diff.json');
+        const taskId = 'T-930-declared-zero-diff';
+        seedStrictProfileConfig(repoRoot);
+        fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/runtime/\n', 'utf8');
+        seedInitAnswers(repoRoot);
+        initializeGitRepo(repoRoot);
+        seedTaskQueue(repoRoot, taskId, 'TODO', 'strict', 'Reviews: api, db.');
+        runEnterTaskMode({
+            repoRoot,
+            taskId,
+            requestedDepth: 2,
+            effectiveDepth: 2,
+            taskSummary: 'Close out work that is already in the baseline'
+        });
+        assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
+        runHandshakeForTask(repoRoot, taskId);
+        runShellSmokeForTask(repoRoot, taskId);
+
+        const result = runClassifyChangeCommand({
+            repoRoot,
+            taskId,
+            taskIntent: 'Close out work that is already in the baseline',
+            outputPath,
+            emitMetrics: false
+        });
+
+        const payload = JSON.parse(result.outputText);
+        assert.deepEqual(payload.task_required_review_declaration.applied_reviews, ['api', 'db']);
+        assert.equal(payload.zero_diff_guard.status, 'BASELINE_ONLY');
+        assert.equal(payload.profile_guardrails.zero_diff_no_reviewable_scope, true);
+        assert.deepEqual(Object.entries(payload.required_reviews).filter(([, required]) => required === true), []);
+        assert.equal(payload.budget_forecast.required_reviews.length, 0);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -2220,70 +2266,6 @@ describe('cli/commands/gates — preflight', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('classify-change accepts a legacy handshake artifact when the corroborating task-mode evidence is on a custom path', { concurrency: false }, () => {
-        const repoRoot = createTempRepo();
-        const outputPath = path.join(repoRoot, 'preflight-custom-task-mode-legacy-handshake.json');
-        const taskId = 'T-930-custom-task-mode-legacy-handshake';
-        const customTaskModePath = path.join(repoRoot, 'custom-artifacts', `${taskId}-task-mode.json`);
-        seedTaskQueue(repoRoot, taskId);
-        seedInitAnswers(repoRoot);
-        runEnterTaskMode({
-            repoRoot,
-            taskId,
-            requestedDepth: 2,
-            effectiveDepth: 2,
-            taskSummary: 'Honor a custom task-mode path when legacy handshake launchability must be corroborated.',
-            artifactPath: customTaskModePath
-        });
-        assert.equal(loadTaskEntryRulePack(repoRoot, taskId, customTaskModePath).exitCode, 0);
-
-        writeHandshakeArtifact(repoRoot, taskId, 'Codex');
-        const orchestratorRoot = getOrchestratorRoot(repoRoot);
-        const handshakePath = path.join(getReviewsRoot(repoRoot), `${taskId}-handshake.json`);
-        const handshakeArtifact = JSON.parse(fs.readFileSync(handshakePath, 'utf8')) as Record<string, unknown>;
-        delete handshakeArtifact.reviewer_subagent_launch_status;
-        delete handshakeArtifact.reviewer_subagent_launch_route;
-        const handshakeContent = JSON.stringify(handshakeArtifact, null, 2);
-        fs.writeFileSync(handshakePath, handshakeContent, 'utf8');
-        const handshakeHash = createHash('sha256').update(handshakeContent).digest('hex');
-        appendTaskEvent(
-            orchestratorRoot,
-            taskId,
-            'HANDSHAKE_DIAGNOSTICS_RECORDED',
-            'PASS',
-            'Legacy handshake diagnostics recorded for custom task-mode path compatibility coverage.',
-            {
-                provider: 'Codex',
-                execution_provider: 'Codex',
-                canonical_source_of_truth: 'Codex',
-                execution_provider_source: 'provider_entrypoint',
-                execution_context: 'materialized-bundle',
-                cli_path: 'node garda-agent-orchestrator/bin/garda.js',
-                passed: true,
-                artifact_hash: handshakeHash
-            },
-            { actor: 'gate', passThru: true }
-        );
-        runShellSmokeForTask(repoRoot, taskId);
-
-        const result = runClassifyChangeCommand({
-            repoRoot,
-            changedFiles: ['src/app.ts'],
-            taskId,
-            taskIntent: 'Honor a custom task-mode path when legacy handshake launchability must be corroborated.',
-            taskModePath: customTaskModePath,
-            outputPath,
-            emitMetrics: false
-        });
-
-        const payload = JSON.parse(result.outputText);
-        assert.equal(payload.task_id, taskId);
-        assert.equal(payload.required_reviews.code, true);
-        assert.equal(fs.existsSync(outputPath), true);
-
-        fs.rmSync(repoRoot, { recursive: true, force: true });
-    });
-
     it('classifies explicit changed files and writes preflight artifact', () => {
         const repoRoot = createTempRepo();
         const outputPath = path.join(repoRoot, 'preflight.json');
@@ -2476,19 +2458,18 @@ describe('cli/commands/gates — preflight', () => {
 
         assert.equal(result.exitCode, EXIT_GATE_FAILURE);
         assert.equal(result.outputLines[0], 'RULE_PACK_LOAD_FAILED');
-        assertGateChainDecision(result.outputLines, {
-            edgeId: 'preflight-to-post-preflight-rules',
-            status: 'block',
-            reason: 'Run classify-change to completion before load-rule-pack --stage POST_PREFLIGHT',
-            remediation: 'node bin/garda.js gate classify-change --task-id'
-        });
+        const output = result.outputLines.join('\n');
+        assert.match(output, /Task timeline .* is missing PREFLIGHT_CLASSIFIED for /u);
+        assert.ok(output.endsWith(`Run node garda-agent-orchestrator/bin/garda.js next-step "${taskId}" --repo-root ".".`), output);
+        assert.equal(output.match(/\snext-step\s/gu)?.length, 1);
+        assert.doesNotMatch(output, /(?:^|\s)gate\s+[\w-]+|GateChain |(?:Run|Re-run) (?:classify-change|load-rule-pack|shell-smoke-preflight)/u);
         assert.equal(artifact.stages.post_preflight.status, 'FAILED');
         assert.equal(artifact.stages.post_preflight.preflight_event_sequence, null);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('fails compile gate with gate-chain remediation when POST_PREFLIGHT rule-pack evidence is missing', async () => {
+    it('fails compile gate with navigator guidance when POST_PREFLIGHT rule-pack evidence is missing', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-post-preflight-missing-artifact';
         seedTaskQueue(repoRoot, taskId);
@@ -2528,12 +2509,12 @@ describe('cli/commands/gates — preflight', () => {
 
         assert.equal(result.exitCode, EXIT_GATE_FAILURE);
         assert.equal(result.outputLines[0], 'COMPILE_GATE_FAILED');
-        assertGateChainDecision(result.outputLines, {
-            edgeId: 'post-preflight-rules-to-compile',
-            status: 'block',
-            reason: 'missing POST_PREFLIGHT RULE_PACK_LOADED evidence',
-            remediation: 'node bin/garda.js gate load-rule-pack --task-id'
-        });
+        const output = result.outputLines.join('\n');
+        assert.match(output, /Task timeline .* is missing POST_PREFLIGHT RULE_PACK_LOADED evidence for /u);
+        assert.match(output, /These same-task transitions are not safe to parallelize\./u);
+        assert.ok(output.endsWith(`Run node garda-agent-orchestrator/bin/garda.js next-step "${taskId}" --repo-root ".".`), output);
+        assert.equal(output.match(/\snext-step\s/gu)?.length, 1);
+        assert.doesNotMatch(output, /(?:^|\s)gate\s+[\w-]+|GateChain |(?:Run|Re-run) (?:classify-change|load-rule-pack|shell-smoke-preflight)/u);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -2574,12 +2555,11 @@ describe('cli/commands/gates — preflight', () => {
 
         assert.equal(result.exitCode, EXIT_GATE_FAILURE);
         assert.equal(result.outputLines[0], 'COMPILE_GATE_FAILED');
-        assertGateChainDecision(result.outputLines, {
-            edgeId: 'preflight-to-post-preflight-rules',
-            status: 'block',
-            reason: 'Run classify-change to completion before load-rule-pack --stage POST_PREFLIGHT',
-            remediation: 'node bin/garda.js gate classify-change --task-id'
-        });
+        const output = result.outputLines.join('\n');
+        assert.match(output, /Task timeline .* is missing PREFLIGHT_CLASSIFIED for /u);
+        assert.ok(output.endsWith(`Run node garda-agent-orchestrator/bin/garda.js next-step "${taskId}" --repo-root ".".`), output);
+        assert.equal(output.match(/\snext-step\s/gu)?.length, 1);
+        assert.doesNotMatch(output, /(?:^|\s)gate\s+[\w-]+|GateChain |(?:Run|Re-run) (?:classify-change|load-rule-pack|shell-smoke-preflight)/u);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

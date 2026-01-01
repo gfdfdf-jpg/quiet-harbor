@@ -5,13 +5,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
-    TOXIN_METRIC_TYPES,
     DEFAULT_METRICS_MAX_LINES,
-    collectDiskArtifactSummaries,
     countStaleLocks,
-    collectNoisyArtifacts,
-    estimateGateEventCount,
-    countCleanupCandidates,
     collectToxinSnapshot,
     recordToxinMetricsSnapshot,
     shouldRecordToxinMetricsSnapshot,
@@ -20,10 +15,8 @@ import {
     pruneMetricsFile,
     snapshotToMetricEntries,
     appendMetricJsonLines,
-    appendToxinMetrics,
     countFileLinesStreaming,
-    type ToxinSnapshot,
-    type ToxinMetricEntry
+    type ToxinSnapshot
 } from '../../../src/runtime/toxin-metrics';
 
 function makeTmpDir(): string {
@@ -36,74 +29,10 @@ function makeRuntimeDir(tmpDir: string): string {
     return runtimeRoot;
 }
 
-// ── Constants & Exports ──────────────────────────────────────────────
-
-test('TOXIN_METRIC_TYPES exposes exactly five metric types', () => {
-    assert.equal(TOXIN_METRIC_TYPES.length, 5);
-    assert.ok(TOXIN_METRIC_TYPES.includes('disk_artifact_growth'));
-    assert.ok(TOXIN_METRIC_TYPES.includes('stale_locks'));
-    assert.ok(TOXIN_METRIC_TYPES.includes('cleanup_candidates'));
-    assert.ok(TOXIN_METRIC_TYPES.includes('gate_overhead'));
-    assert.ok(TOXIN_METRIC_TYPES.includes('noisy_outputs'));
-});
-
-test('TOXIN_METRIC_TYPES is frozen', () => {
-    assert.ok(Object.isFrozen(TOXIN_METRIC_TYPES));
-});
-
 test('DEFAULT_METRICS_MAX_LINES is a positive number', () => {
     assert.equal(typeof DEFAULT_METRICS_MAX_LINES, 'number');
     assert.ok(DEFAULT_METRICS_MAX_LINES > 0);
 });
-
-// ── collectDiskArtifactSummaries ─────────────────────────────────────
-
-test('collectDiskArtifactSummaries returns empty array for empty runtime', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const result = collectDiskArtifactSummaries(runtimeRoot);
-        assert.ok(Array.isArray(result));
-        assert.equal(result.length, 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('collectDiskArtifactSummaries counts files and bytes in known subdirs', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const reviewsDir = path.join(runtimeRoot, 'reviews');
-        fs.mkdirSync(reviewsDir, { recursive: true });
-        fs.writeFileSync(path.join(reviewsDir, 'test.json'), '{"ok":true}', 'utf8');
-        fs.writeFileSync(path.join(reviewsDir, 'other.json'), '{"data":"value"}', 'utf8');
-
-        const result = collectDiskArtifactSummaries(runtimeRoot);
-        assert.equal(result.length, 1);
-        assert.equal(result[0].directory, 'reviews');
-        assert.equal(result[0].file_count, 2);
-        assert.ok(result[0].total_bytes > 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('collectDiskArtifactSummaries ignores non-standard subdirs', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        fs.mkdirSync(path.join(runtimeRoot, 'custom-dir'), { recursive: true });
-        fs.writeFileSync(path.join(runtimeRoot, 'custom-dir', 'data.txt'), 'hello', 'utf8');
-
-        const result = collectDiskArtifactSummaries(runtimeRoot);
-        assert.equal(result.length, 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-// ── countStaleLocks ──────────────────────────────────────────────────
 
 test('countStaleLocks returns 0 when no locks exist', () => {
     const tmpDir = makeTmpDir();
@@ -131,126 +60,6 @@ test('countStaleLocks returns 0 for missing task-events dir', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── collectNoisyArtifacts ────────────────────────────────────────────
-
-test('collectNoisyArtifacts returns zeros when no oversized artifacts', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const reviewsDir = path.join(runtimeRoot, 'reviews');
-        fs.mkdirSync(reviewsDir, { recursive: true });
-        fs.writeFileSync(path.join(reviewsDir, 'small.json'), '{}', 'utf8');
-
-        const result = collectNoisyArtifacts(runtimeRoot);
-        assert.equal(result.count, 0);
-        assert.equal(result.bytes, 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('collectNoisyArtifacts detects oversized files', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const reviewsDir = path.join(runtimeRoot, 'reviews');
-        fs.mkdirSync(reviewsDir, { recursive: true });
-        // Create a file larger than 512KB
-        const bigContent = 'x'.repeat(600 * 1024);
-        fs.writeFileSync(path.join(reviewsDir, 'big.json'), bigContent, 'utf8');
-        fs.writeFileSync(path.join(reviewsDir, 'small.json'), '{}', 'utf8');
-
-        const result = collectNoisyArtifacts(runtimeRoot);
-        assert.equal(result.count, 1);
-        assert.ok(result.bytes >= 600 * 1024);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('collectNoisyArtifacts returns zeros for missing reviews dir', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const result = collectNoisyArtifacts(runtimeRoot);
-        assert.equal(result.count, 0);
-        assert.equal(result.bytes, 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-// ── estimateGateEventCount ────────────────────────────────────────────
-
-test('estimateGateEventCount returns 0 for empty task-events', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        fs.mkdirSync(path.join(runtimeRoot, 'task-events'), { recursive: true });
-        assert.equal(estimateGateEventCount(runtimeRoot), 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('estimateGateEventCount estimates line count from file size', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const eventsDir = path.join(runtimeRoot, 'task-events');
-        fs.mkdirSync(eventsDir, { recursive: true });
-        // Write content large enough for estimation
-        const event = JSON.stringify({ timestamp_utc: '2026-01-01T00:00:00Z', task_id: 'T-001', event_type: 'TEST', outcome: 'PASS', actor: 'gate', message: 'test event', details: {} });
-        fs.writeFileSync(path.join(eventsDir, 'T-001.jsonl'), event + '\n' + event + '\n', 'utf8');
-        fs.writeFileSync(path.join(eventsDir, 'all-tasks.jsonl'), event + '\n', 'utf8');
-
-        const result = estimateGateEventCount(runtimeRoot);
-        assert.ok(result >= 1); // Estimation is approximate
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-// ── countCleanupCandidates ───────────────────────────────────────────
-
-test('countCleanupCandidates returns zeros when no old items', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const backupsDir = path.join(runtimeRoot, 'backups');
-        fs.mkdirSync(backupsDir, { recursive: true });
-        fs.writeFileSync(path.join(backupsDir, 'recent.json'), '{}', 'utf8');
-
-        const result = countCleanupCandidates(runtimeRoot, 30);
-        assert.equal(result.count, 0);
-        assert.equal(result.bytes, 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('countCleanupCandidates detects old items beyond max age', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        const backupsDir = path.join(runtimeRoot, 'backups');
-        fs.mkdirSync(backupsDir, { recursive: true });
-        const filePath = path.join(backupsDir, 'old.json');
-        fs.writeFileSync(filePath, '{"old":true}', 'utf8');
-        // Set mtime to 60 days ago
-        const oldTime = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
-        fs.utimesSync(filePath, oldTime, oldTime);
-
-        const result = countCleanupCandidates(runtimeRoot, 30);
-        assert.equal(result.count, 1);
-        assert.ok(result.bytes > 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-// ── collectToxinSnapshot ─────────────────────────────────────────────
 
 test('collectToxinSnapshot returns all fields for a minimal repo', () => {
     const tmpDir = makeTmpDir();
@@ -309,7 +118,7 @@ test('collectToxinSnapshot respects explicit legacy bundle root and metrics path
     }
 });
 
-test('collectToxinSnapshot fast path preserves helper semantics across mixed runtime tree', () => {
+test('collectToxinSnapshot counts a mixed runtime tree and ignores what is not a toxin', () => {
     const tmpDir = makeTmpDir();
     try {
         fs.writeFileSync(path.join(tmpDir, 'MANIFEST.md'), '# Manifest', 'utf8');
@@ -348,19 +157,29 @@ test('collectToxinSnapshot fast path preserves helper semantics across mixed run
         fs.writeFileSync(oldReportPath, '# old report', 'utf8');
         fs.utimesSync(oldReportPath, oldBackupTime, oldBackupTime);
 
+        const recentReportPath = path.join(reportsDir, 'recent-report.md');
+        fs.writeFileSync(recentReportPath, '# new', 'utf8');
+        fs.mkdirSync(path.join(runtimeRoot, 'custom-dir'), { recursive: true });
+        fs.writeFileSync(path.join(runtimeRoot, 'custom-dir', 'data.txt'), 'hello', 'utf8');
+
         const snapshot = collectToxinSnapshot(tmpDir);
-        const expectedDisk = collectDiskArtifactSummaries(runtimeRoot);
-        const expectedNoisy = collectNoisyArtifacts(runtimeRoot);
-        const expectedGateEvents = estimateGateEventCount(runtimeRoot);
-        const expectedCleanup = countCleanupCandidates(runtimeRoot, 30);
+        const bigBytes = 600 * 1024;
+        const eventBytes = Buffer.byteLength(`${event}\n`, 'utf8');
+        const expectedDisk = [
+            { directory: 'reviews', file_count: 2, total_bytes: 2 * bigBytes },
+            { directory: 'task-events', file_count: 3, total_bytes: 5 * eventBytes },
+            { directory: 'backups', file_count: 1, total_bytes: 'backup-data'.length },
+            { directory: 'update-reports', file_count: 2, total_bytes: '# old report'.length + '# new'.length }
+        ];
 
         assert.deepEqual(snapshot.runtime_disk, expectedDisk);
         assert.equal(snapshot.runtime_total_bytes, expectedDisk.reduce((sum, item) => sum + item.total_bytes, 0));
-        assert.equal(snapshot.noisy_artifact_count, expectedNoisy.count);
-        assert.equal(snapshot.noisy_artifact_bytes, expectedNoisy.bytes);
-        assert.equal(snapshot.gate_event_count, expectedGateEvents);
-        assert.equal(snapshot.cleanup_candidate_count, expectedCleanup.count);
-        assert.equal(snapshot.cleanup_candidate_bytes, expectedCleanup.bytes);
+        assert.equal(snapshot.noisy_artifact_count, 1);
+        assert.equal(snapshot.noisy_artifact_bytes, bigBytes);
+        // The estimate counts only the task's own top-level event file.
+        assert.equal(snapshot.gate_event_count, Math.round((2 * eventBytes) / 350));
+        assert.equal(snapshot.cleanup_candidate_count, 2);
+        assert.equal(snapshot.cleanup_candidate_bytes, 'backup-data'.length + '# old report'.length);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -392,8 +211,6 @@ test('recordToxinMetricsSnapshot appends toxin entries and prunes metrics file',
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── buildToxinStatusSummary ──────────────────────────────────────────
 
 test('buildToxinStatusSummary returns clean summary for healthy snapshot', () => {
     const snapshot: ToxinSnapshot = {
@@ -490,8 +307,6 @@ test('buildToxinStatusSummary emits warnings when metrics file exceeds limit', (
     assert.ok(summary.warnings.some(w => w.includes('metrics.jsonl')));
 });
 
-// ── formatToxinSummaryLines ──────────────────────────────────────────
-
 test('formatToxinSummaryLines produces expected structure', () => {
     const snapshot: ToxinSnapshot = {
         timestamp_utc: new Date().toISOString(),
@@ -516,8 +331,6 @@ test('formatToxinSummaryLines produces expected structure', () => {
     assert.ok(lines[2].includes('MetricsLines:'));
     assert.ok(summary.warnings.some((warning) => warning.includes('run garda gc to preview')));
 });
-
-// ── pruneMetricsFile ─────────────────────────────────────────────────
 
 test('pruneMetricsFile returns pruned=false for missing file', () => {
     const result = pruneMetricsFile('/nonexistent/path/metrics.jsonl', 100);
@@ -561,7 +374,23 @@ test('pruneMetricsFile keeps only last N lines when over limit', () => {
     }
 });
 
-// ── snapshotToMetricEntries ──────────────────────────────────────────
+test('pruneMetricsFile leaves no temporary file when the replacement fails', (t) => {
+    const tmpDir = makeTmpDir();
+    try {
+        const metricsPath = path.join(tmpDir, 'metrics.jsonl');
+        const content = Array.from({ length: 20 }, (_, i) => JSON.stringify({ index: i })).join('\n') + '\n';
+        fs.writeFileSync(metricsPath, content, 'utf8');
+        t.mock.method(require('node:fs') as typeof fs, 'renameSync', () => {
+            throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        });
+
+        assert.deepEqual(pruneMetricsFile(metricsPath, 5), { pruned: false, linesBefore: 20, linesAfter: 20 });
+        assert.deepEqual(fs.readdirSync(tmpDir), ['metrics.jsonl']);
+        assert.equal(fs.readFileSync(metricsPath, 'utf8'), content);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
 
 test('snapshotToMetricEntries produces one entry per metric type', () => {
     const snapshot: ToxinSnapshot = {
@@ -596,18 +425,16 @@ test('snapshotToMetricEntries produces one entry per metric type', () => {
     }
 });
 
-// ── appendToxinMetrics ───────────────────────────────────────────────
-
-test('appendToxinMetrics writes JSONL entries to file', () => {
+test('appendMetricJsonLines writes JSONL entries to file', () => {
     const tmpDir = makeTmpDir();
     try {
         const metricsPath = path.join(tmpDir, 'metrics.jsonl');
-        const entries: ToxinMetricEntry[] = [
+        const entries: Record<string, unknown>[] = [
             { timestamp_utc: '2026-01-01T00:00:00Z', metric_type: 'stale_locks', value: 2, unit: 'count', metadata: {} },
             { timestamp_utc: '2026-01-01T00:00:00Z', metric_type: 'gate_overhead', value: 10, unit: 'events', metadata: {} }
         ];
 
-        appendToxinMetrics(metricsPath, entries);
+        appendMetricJsonLines(metricsPath, entries);
 
         const content = fs.readFileSync(metricsPath, 'utf8');
         const lines = content.split('\n').filter(Boolean);
@@ -620,44 +447,42 @@ test('appendToxinMetrics writes JSONL entries to file', () => {
     }
 });
 
-test('appendToxinMetrics creates parent directories', () => {
+test('appendMetricJsonLines creates parent directories', () => {
     const tmpDir = makeTmpDir();
     try {
         const metricsPath = path.join(tmpDir, 'nested', 'dir', 'metrics.jsonl');
-        const entries: ToxinMetricEntry[] = [
+        const entries: Record<string, unknown>[] = [
             { timestamp_utc: '2026-01-01T00:00:00Z', metric_type: 'stale_locks', value: 0, unit: 'count', metadata: {} }
         ];
 
-        appendToxinMetrics(metricsPath, entries);
+        appendMetricJsonLines(metricsPath, entries);
         assert.ok(fs.existsSync(metricsPath));
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
 
-test('appendToxinMetrics is a no-op for empty entries', () => {
+test('appendMetricJsonLines is a no-op for empty entries', () => {
     const tmpDir = makeTmpDir();
     try {
         const metricsPath = path.join(tmpDir, 'metrics.jsonl');
-        appendToxinMetrics(metricsPath, []);
+        appendMetricJsonLines(metricsPath, []);
         assert.ok(!fs.existsSync(metricsPath));
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
 
-// ── Additional coverage: append semantics ────────────────────────────
-
-test('appendToxinMetrics appends to existing file without overwriting', () => {
+test('appendMetricJsonLines appends to existing file without overwriting', () => {
     const tmpDir = makeTmpDir();
     try {
         const metricsPath = path.join(tmpDir, 'metrics.jsonl');
         fs.writeFileSync(metricsPath, '{"existing":"line"}\n', 'utf8');
 
-        const entries: ToxinMetricEntry[] = [
+        const entries: Record<string, unknown>[] = [
             { timestamp_utc: '2026-01-01T00:00:00Z', metric_type: 'stale_locks', value: 1, unit: 'count', metadata: {} }
         ];
-        appendToxinMetrics(metricsPath, entries);
+        appendMetricJsonLines(metricsPath, entries);
 
         const lines = fs.readFileSync(metricsPath, 'utf8').split('\n').filter(Boolean);
         assert.equal(lines.length, 2);
@@ -667,8 +492,6 @@ test('appendToxinMetrics appends to existing file without overwriting', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── Additional coverage: snapshotToMetricEntries value mapping ───────
 
 test('snapshotToMetricEntries maps values correctly per metric type', () => {
     const snapshot: ToxinSnapshot = {
@@ -704,21 +527,6 @@ test('snapshotToMetricEntries maps values correctly per metric type', () => {
     assert.equal((byType['noisy_outputs'].metadata as Record<string, unknown>).total_bytes, 1500);
 });
 
-// ── Additional coverage: estimateGateEventCount missing dir ──────────
-
-test('estimateGateEventCount returns 0 for missing task-events dir', () => {
-    const tmpDir = makeTmpDir();
-    try {
-        const runtimeRoot = makeRuntimeDir(tmpDir);
-        // No task-events dir created
-        assert.equal(estimateGateEventCount(runtimeRoot), 0);
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-// ── Additional coverage: pruneMetricsFile on empty file ──────────────
-
 test('pruneMetricsFile handles empty file gracefully', () => {
     const tmpDir = makeTmpDir();
     try {
@@ -733,8 +541,6 @@ test('pruneMetricsFile handles empty file gracefully', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── Additional coverage: pruneMetricsFile at exact boundary ──────────
 
 test('pruneMetricsFile does not prune when exactly at limit', () => {
     const tmpDir = makeTmpDir();
@@ -751,8 +557,6 @@ test('pruneMetricsFile does not prune when exactly at limit', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── countFileLinesStreaming ───────────────────────────────────────────
 
 test('countFileLinesStreaming returns 0 for non-existent file', () => {
     assert.equal(countFileLinesStreaming('/nonexistent/path/metrics.jsonl'), 0);
@@ -837,8 +641,6 @@ test('countFileLinesStreaming returns 0 for directory path', () => {
     }
 });
 
-// ── pruneMetricsFile with knownLineCount ─────────────────────────────
-
 test('pruneMetricsFile skips re-count when knownLineCount is under limit', () => {
     const tmpDir = makeTmpDir();
     try {
@@ -912,8 +714,6 @@ test('pruneMetricsFile prunes to maxLines=1 correctly', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── recordToxinMetricsSnapshot prune integration ─────────────────────
 
 test('recordToxinMetricsSnapshot prunes after append using current metrics file count', () => {
     const tmpDir = makeTmpDir();
@@ -999,8 +799,6 @@ test('recordToxinMetricsSnapshot does not prune when under limit', () => {
     }
 });
 
-// ── Streaming prune: large file correctness ──────────────────────────
-
 test('pruneMetricsFile handles large file spanning many chunks', () => {
     const tmpDir = makeTmpDir();
     try {
@@ -1024,8 +822,6 @@ test('pruneMetricsFile handles large file spanning many chunks', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
-
-// ── Status integration regression ────────────────────────────────────
 
 test('collectToxinSnapshot uses streaming count for metrics_file_lines', () => {
     const tmpDir = makeTmpDir();

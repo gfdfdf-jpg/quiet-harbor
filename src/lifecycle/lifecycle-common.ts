@@ -445,35 +445,6 @@ export function restoreSyncedItemsFromBackup(
     }
 }
 
-export function syncWorkingTreeBundleItems(
-    sourceBundleRoot: string,
-    targetBundleRoot: string,
-    relativeItems: readonly string[]
-): void {
-    const unique = [...new Set(relativeItems)].sort();
-    const resolvedTargetRoot = path.resolve(targetBundleRoot);
-    const selected: string[] = [];
-    for (const item of unique) {
-        if (!item) continue;
-        ensureRelativeSafe(item, 'Sync item');
-        const sourcePath = path.join(sourceBundleRoot, item);
-        if (bindContainedDestination(sourceBundleRoot, sourcePath).missingAt) continue;
-        bindContainedDestination(resolvedTargetRoot, path.join(targetBundleRoot, item));
-        assertCopySourceTree(sourcePath);
-        selected.push(item);
-    }
-    for (const item of selected) {
-        const sourcePath = path.join(sourceBundleRoot, item);
-        assertCopySourceTree(sourcePath);
-
-        const destinationPath = path.join(targetBundleRoot, item);
-        ensureWithinRoot(resolvedTargetRoot, destinationPath, 'Sync destination');
-        removeContainedPath(resolvedTargetRoot, destinationPath, true);
-        ensureContainedDirectory(resolvedTargetRoot, path.dirname(destinationPath));
-        copyPathRecursive(sourcePath, destinationPath, resolvedTargetRoot);
-    }
-}
-
 export function getUpdateSentinelPath(bundleRoot: string): string {
     return path.join(bundleRoot, 'runtime', UPDATE_SENTINEL_FILE_NAME);
 }

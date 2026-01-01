@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { readJsonFile as readCanonical } from '../../../../src/cli/commands/gate-review-handlers/launch/review-artifact-path-support';
+import { readJsonFile as readCanonical, resolveCanonicalPreflightArtifactPath, resolveCanonicalReviewPaths } from '../../../../src/cli/commands/gate-review-handlers/launch/review-artifact-path-support';
 import { readJsonFile as readLaunch } from '../../../../src/cli/commands/gate-review-handlers/launch/review-launch-artifact-fields';
 import { resolveReviewerHandoffArtifactBinding, resolveReviewerPromptArtifactBinding } from '../../../../src/gates/review/review-prompt-artifact';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
@@ -13,9 +13,30 @@ import { findMatchingRoutingEvent } from '../../../../src/cli/commands/gate-revi
 import { findMatchingRoutingEvent as findRequiredRoutingEvent } from '../../../../src/gates/required-reviews/required-reviews-check-dependencies';
 import { findReviewGateStaleUpstreamRecovery } from '../../../../src/gates/next-step/next-step-review-evidence';
 
+test('task-local compile N/A can replay only with the same justified applicability declaration', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-compile-na-replay-'));
+    try {
+        for (const changed of [false, true]) {
+            const taskId = 'T-N-A', bundle = path.join(root, String(changed));
+            const details = { task_id: taskId, status: 'PASSED', exit_code: 0,
+                preflight_path: 'runtime/reviews/T-N-A-preflight.json', preflight_hash_sha256: 'a'.repeat(64),
+                scope_changed_files_sha256: 'b'.repeat(64), scope_sha256: 'c'.repeat(64), scope_content_sha256: 'd'.repeat(64),
+                command_descriptors: [], compile_commands: [], compile_command_source: 'task_local',
+                compile_declaration: { kind: 'not_applicable', reason: 'The orbital stack is interpreted without a separate compile phase.' } };
+            appendTaskEvent(bundle, taskId, 'COMPILE_GATE_PASSED', 'PASS', 'Compile applicability.', details);
+            appendTaskEvent(bundle, taskId, 'REVIEWER_DELEGATION_ROUTED', 'PASS', 'Review.', {});
+            appendTaskEvent(bundle, taskId, 'COMPILE_GATE_PASSED', 'PASS', 'Same scope.', changed
+                ? { ...details, compile_declaration: { ...details.compile_declaration, reason: 'A different applicability reason with different semantics.' } }
+                : details);
+            const timeline = path.join(bundle, 'runtime/task-events', taskId + '.jsonl');
+            assert.equal(Boolean(readAuthenticatedCompileReplay(timeline, taskId)), !changed);
+        }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 for (const [readerName, read] of [['canonical', readCanonical], ['launch', readLaunch]] as const) {
     for (const label of ['Reviewer launch artifact', 'Reviewer launch input artifact', 'Reviewer launch lane reservation']) {
-        test(`${readerName}: missing, corrupt and non-object ${label} refuse with an operator recovery`, () => {
+        test(`${readerName}: missing, corrupt and non-object ${label} refuse and name the repeat of this review`, () => {
             const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-lost-launch-'));
             const file = path.join(root, 'evidence.json');
             try {
@@ -24,8 +45,8 @@ for (const [readerName, read] of [['canonical', readCanonical], ['launch', readL
                     assert.throws(() => read(file, label), error => {
                         assert.ok(error instanceof Error);
                         assert.match(error.message, /evidence\.json/u);
-                        assert.match(error.message, /Ask the operator to reset this task with task-reset and enter it again/u);
-                        assert.doesNotMatch(error.message, /ENOENT:|^SyntaxError:/u);
+                        assert.match(error.message, /Run next-step: it repeats only this review .* restart-review-cycle --review-evidence-only/u);
+                        assert.doesNotMatch(error.message, /task-reset|ENOENT:|^SyntaxError:/u);
                         return true;
                     });
                     assert.equal(fs.existsSync(file), content !== null);
@@ -35,6 +56,21 @@ for (const [readerName, read] of [['canonical', readCanonical], ['launch', readL
         });
     }
 }
+
+test('a lost preflight is reported as missing with the way on, a linked one still as an escape', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-lost-preflight-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-outside-preflight-'));
+    const runtime = path.join(root, 'garda-agent-orchestrator', 'runtime'), reviews = path.join(runtime, 'reviews');
+    const preflight = path.join(reviews, 'T-1-preflight.json');
+    const readers = [() => resolveCanonicalPreflightArtifactPath(root, 'T-1'), () => resolveCanonicalReviewPaths(root, 'T-1', 'code', preflight, '')];
+    try {
+        fs.mkdirSync(reviews, { recursive: true });
+        for (const read of readers) assert.throws(read, /Preflight artifact not found: .*T-1-preflight\.json\. Run next-step to rebuild it\.$/u);
+        fs.rmSync(reviews, { recursive: true });
+        fs.symlinkSync(outside, reviews, 'junction');
+        for (const read of readers) assert.throws(read, /without symlink or junction escape/u);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); }
+});
 
 test('compile evidence replay keeps the original routing only with native proofs for identical policy, tree and commands', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-compile-replay-'));
@@ -46,7 +82,7 @@ test('compile evidence replay keeps the original routing only with native proofs
             scope_sha256: 'c'.repeat(64), scope_content_sha256: 'd'.repeat(64),
             command_descriptors: [{ executable: 'node', argv: ['compile.cjs'] }], compile_commands: ['node compile.cjs']
         };
-        for (const fault of ['none', 'criteria', 'content', 'scope', 'command', 'missing-proof', 'missing-commands', 'invalid-path', 'reset', 'failure', 'actor', 'tamper']) {
+        for (const fault of ['none', 'criteria', 'content', 'scope', 'command', 'missing-proof', 'missing-commands', 'invalid-path', 'reset', 'failure', 'actor', 'tamper', 'unproven-preservation']) {
             const bundle = path.join(root, fault);
             const timeline = path.join(bundle, 'runtime', 'task-events', taskId + '.jsonl');
             appendTaskEvent(bundle, taskId, 'COMPILE_GATE_PASSED', 'PASS', 'Original compile.', nativeDetails);
@@ -66,9 +102,17 @@ test('compile evidence replay keeps the original routing only with native proofs
             if (fault === 'invalid-path') changed.preflight_path = { path: nativeDetails.preflight_path };
             appendTaskEvent(bundle, taskId, 'COMPILE_GATE_PASSED', 'PASS', 'Rebuilt compile.', changed,
                 { actor: fault === 'actor' ? 'main-agent' : 'gate' });
+            if (fault === 'unproven-preservation') {
+                appendTaskEvent(bundle, taskId, 'REVIEW_CYCLE_RESTARTED', 'PASS', 'Unproven preservation.', {
+                    task_id: taskId, detection_source: 'review_evidence_only', detected_changed_files_count: 0,
+                    invalidated_review_types: ['security'], preserved_review_types: ['code'],
+                    preflight_sha256: nativeDetails.preflight_hash_sha256
+                });
+            }
             if (fault === 'tamper') fs.appendFileSync(timeline, '{"task_id":"T-REPLAY","event_type":"COMPILE_GATE_PASSED"}\n');
             const events = readDependencyTimelineEvents(timeline);
             assert.equal(Boolean(readAuthenticatedCompileReplay(timeline, taskId)), fault === 'none', fault);
+            assert.equal(Boolean(readAuthenticatedCompileReplay(timeline, taskId, 'code')), fault === 'none', fault);
             assert.equal(resolveReviewCompileFloorSequence(events, 2), fault === 'none' ? 0 : 2, fault);
             assert.equal(Boolean(findMatchingRoutingEvent(events, 'code', 'delegated_subagent', 'agent:code-reviewer', null)),
                 fault === 'none', fault);

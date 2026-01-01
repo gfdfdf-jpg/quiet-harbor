@@ -1,10 +1,12 @@
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as fs from 'node:fs';
 import { normalizeReviewCycleGuardConfig } from '../../core/review-cycle-guard';
 import { buildDefaultWorkflowConfig } from '../../core/workflow-config';
 import { validateWorkflowConfig } from '../../schemas/config-artifacts';
-import { resolveWorkflowConfigPath } from '../full-suite/full-suite-validation';
+import { resolveWorkflowConfigPath } from '../../core/full-suite-validation-config';
 import { toRepoDisplayPath } from './next-step-command-formatters';
 import { isPlainRecord } from '../../core/records';
+import { readCurrentReviewCyclePreflightReviewExecutionMode } from './next-step-review-cycle-scope';
 function fileExists(filePath: string): boolean {
     return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
 }
@@ -17,7 +19,7 @@ function readWorkflowConfigRecordForReviewCycleGuard(repoRoot: string): Record<s
 
     let workflowConfig: unknown;
     try {
-        workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8'));
+        workflowConfig = JSON.parse(readInvocationTextFile(workflowConfigPath));
     } catch (error: unknown) {
         throw new Error(
             `Workflow config at '${toRepoDisplayPath(repoRoot, workflowConfigPath)}' is not valid JSON: ${error instanceof Error ? error.message : String(error)}`
@@ -48,4 +50,12 @@ export function readNormalizedReviewCycleGuardConfig(repoRoot: string) {
     }
     const reviewCycleGuardConfig = normalizeReviewCycleGuardConfig(rawReviewCycleGuard);
     return reviewCycleGuardConfig;
+}
+
+/** The guard config of a task: the workflow settings plus the review execution mode frozen in its preflight. */
+export function readTaskReviewCycleGuardConfig(repoRoot: string, eventsRoot: string, taskId: string) {
+    return {
+        ...readNormalizedReviewCycleGuardConfig(repoRoot),
+        review_execution_mode: readCurrentReviewCyclePreflightReviewExecutionMode(eventsRoot, taskId)
+    };
 }

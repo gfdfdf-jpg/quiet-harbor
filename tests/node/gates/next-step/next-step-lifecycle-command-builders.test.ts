@@ -4,15 +4,71 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createWorkspaceSnapshotRequest } from '../../../../src/gates/workspace/workspace-snapshot-cache';
 
 import {
+    buildClassifyChangeInvocation,
     buildOrchestratorWorkRestartCommand,
     buildEnterTaskModeCommand,
+    buildPostPreflightRulePackBindInvocation,
+    buildPostPreflightRulePackCommandForFiles,
     buildReviewPolicyAdoptionCommand,
     withNextStepCommandWorkspaceReadSnapshot
 } from '../../../../src/gates/next-step/next-step-lifecycle-command-builders';
 
 describe('gates/next-step lifecycle command builders', () => {
+    it('uses the current provider on re-entry and asks for it when undetected', () => {
+        const root = process.cwd();
+        const taskMode = { provider: 'Antigravity', routed_to: 'antigravity-reviewer', requested_depth: 2,
+            start_banner: 'Original task banner' };
+        for (const provider of ['Codex', null]) {
+            const commands = [
+                buildEnterTaskModeCommand(root, 'garda', 'T-496', null, provider, taskMode, [], ['src/file.ts']),
+                buildReviewPolicyAdoptionCommand(root, 'garda', 'T-496', null, provider, taskMode, 'digest'),
+                buildOrchestratorWorkRestartCommand(root, 'garda', 'T-496', taskMode, [], false, provider)
+            ];
+            for (const command of commands) {
+                assert.ok(command.includes(`--provider "${provider || '<provider>'}"`));
+                assert.doesNotMatch(command, /--routed-to|Antigravity/u);
+                assert.match(command, /--start-banner "Original task banner"/u);
+            }
+        }
+    });
+    it('keeps a not-yet-written planned file and a planned deletion in a mid-implementation classify', (context) => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-unmaterialized-plan-'));
+        context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe' });
+        git('init');
+        fs.writeFileSync(path.join(root, 'deleted.txt'), 'tracked\n');
+        git('add', 'deleted.txt');
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'seed');
+        fs.unlinkSync(path.join(root, 'deleted.txt'));
+        fs.writeFileSync(path.join(root, 'created.txt'), 'new\n');
+        const invocation = buildClassifyChangeInvocation({
+            repoRoot: root, cliPrefix: 'garda', taskId: 'T-446', taskModePath: null,
+            preflightCommandPath: 'preflight.json', includePlannedScope: true, taskIntent: 'Update files',
+            taskMode: { planned_changed_files: ['absent.txt', 'created.txt', 'deleted.txt'] }
+        });
+        assert.deepEqual(invocation.arguments?.changed_files, ['absent.txt', 'created.txt', 'deleted.txt']);
+    });
+    it('keeps not-yet-written planned files at task start and in a mid-implementation restart', (context) => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-unwritten-plan-'));
+        context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe' });
+        git('init');
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+            'commit', '--allow-empty', '-m', 'seed');
+        const taskMode = { planned_changed_files: ['first.txt', 'second.txt'] };
+        const initial = buildClassifyChangeInvocation({
+            repoRoot: root, cliPrefix: 'garda', taskId: 'T-446', taskModePath: null,
+            preflightCommandPath: 'preflight.json', includePlannedScope: true, taskIntent: 'Add files', taskMode
+        });
+        assert.deepEqual(initial.arguments?.changed_files, ['first.txt', 'second.txt']);
+        fs.writeFileSync(path.join(root, 'first.txt'), 'new\n');
+        const restart = buildOrchestratorWorkRestartCommand(root, 'garda', 'T-446', taskMode);
+        assert.match(restart, /--planned-changed-file "first\.txt"/u);
+        assert.match(restart, /--planned-changed-file "second\.txt"/u);
+    });
     it('builds an operator-confirmed scope upgrade while preserving planned files and protected authorizations', () => {
         const command = buildEnterTaskModeCommand(process.cwd(), 'garda', 'T-UPGRADE', null, 'Codex', {
             planned_changed_files: ['tests/task.test.ts'], task_summary: 'Verify task behavior', provider: 'Codex',
@@ -24,6 +80,27 @@ describe('gates/next-step lifecycle command builders', () => {
             assert.ok(command.includes(flag), command);
         }
         assert.equal(command.split('--planned-changed-file "tests/task.test.ts"').length, 2);
+    });
+    it('declares the authenticated follow-up files, never a scope placeholder, in a fresh protected overlap entry', () => {
+        const plannedFiles = ['src/gates/review/example.ts', 'tests/node/gates/review/example.test.ts'];
+        const command = buildEnterTaskModeCommand(process.cwd(), 'garda', 'T-FOLLOW-UP', null, 'Codex', null, ['T-OTHER'],
+            undefined, { protectedFiles: ['src/gates/review/example.ts'], workflowConfigFiles: [], plannedFiles });
+        assert.doesNotMatch(command, /<task-owned-file>/u, command);
+        for (const file of plannedFiles) assert.equal(command.split(`--planned-changed-file "${file}"`).length, 2, command);
+        for (const flag of ['--allow-active-task "T-OTHER"', '--orchestrator-work', '--operator-confirmed yes']) {
+            assert.ok(command.includes(flag), command);
+        }
+        assert.equal(command.split('--operator-confirmed yes').length, 2, 'The confirmation is requested once: ' + command);
+    });
+    it('builds the POST_PREFLIGHT reload and bind for the preflight the navigator evaluated', () => {
+        const custom = 'garda-agent-orchestrator/runtime/reviews/T-CUSTOM-custom-preflight.json';
+        const load = buildPostPreflightRulePackCommandForFiles(process.cwd(), 'garda', 'T-CUSTOM', ['00-core.md'], null, custom);
+        const bind = buildPostPreflightRulePackBindInvocation(process.cwd(), 'garda', 'T-CUSTOM', null, custom);
+        for (const command of [load, bind.command]) {
+            assert.ok(command.includes(`--preflight-path "${custom}"`), command);
+            assert.ok(!command.includes('T-CUSTOM-preflight.json'), command);
+        }
+        assert.equal(bind.arguments.preflight_path, custom);
     });
     it('retains Git failure fallback within an invocation and retries in the next invocation', (context) => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-command-read-failure-'));
@@ -94,6 +171,15 @@ describe('gates/next-step lifecycle command builders', () => {
             }), /abort/u);
             build(roots[0]);
             assert.equal(commands.filter((args) => args.includes('--others')).length, 5);
+            const request = createWorkspaceSnapshotRequest(roots[0]);
+            request.read('git_auto', true, []);
+            const beforeReuse = commands.length;
+            withNextStepCommandWorkspaceReadSnapshot(() => {
+                assert.match(build(roots[0]), /--planned-changed-file "src\/second.ts"/u);
+                // A branded request for another repository cannot supply its scope.
+                assert.doesNotMatch(build(roots[1]), /--planned-changed-file "src\/second.ts"/u);
+            }, request);
+            assert.equal(commands.slice(beforeReuse).filter(args => args.includes('--name-only') || args.includes('--others')).length, 0);
         } finally {
             childProcess.execFileSync = original;
             for (const root of roots) fs.rmSync(root, { recursive: true, force: true });

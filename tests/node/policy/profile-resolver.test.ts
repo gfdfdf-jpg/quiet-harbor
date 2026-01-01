@@ -17,10 +17,7 @@ import {
     getProfileEntry,
     getProfileSource,
     resolveConfigPaths,
-    formatEffectivePolicy,
-    formatEffectivePolicyJson,
     applyProfileGuardrails,
-    formatProfileGuardrailDiagnostics,
     resolveReviewFollowUpPolicy,
     resolveReviewFollowUpTaskProfileAssignment,
     resolveProfileTaskDecompositionPolicy,
@@ -157,6 +154,16 @@ test('follow-up task profile assignment follows the built-in lowering ladder', (
     assert.equal(resolveReviewFollowUpTaskProfileAssignment(policy, 'strict', available).profile, 'balanced');
     assert.equal(resolveReviewFollowUpTaskProfileAssignment(policy, 'balanced', available).profile, 'fast');
     assert.equal(resolveReviewFollowUpTaskProfileAssignment(policy, 'fast', available).profile, 'fast');
+});
+
+test('by_severity defers the assignment only with a complete profile set', () => {
+    const policy = resolveReviewFollowUpPolicy({
+        schema_version: 1, materialization_mode: 'grouped_by_parent',
+        task_profile: { mode: 'by_severity', fixed_profile: null }
+    }, 'balanced').policy;
+    const resolve = (...profiles: string[]) => resolveReviewFollowUpTaskProfileAssignment(policy, 'balanced', profiles);
+    assert.equal(resolve('balanced', 'free', 'fast').source, 'by_severity');
+    assert.equal(resolve('balanced', 'fast').source, 'safe_inherit_parent');
 });
 
 test('follow-up task profile assignment supports inherit and fixed modes', () => {
@@ -537,6 +544,7 @@ test('shipped template profiles and review capabilities use profile-driven revie
         Object.entries(profiles.built_in_profiles).map(([name, entry]) => [name, entry.task_decomposition.enabled])
     ), {
         balanced: true,
+        free: false,
         fast: false,
         strict: true,
         'docs-only': false
@@ -552,13 +560,14 @@ test('shipped template profiles and review capabilities use profile-driven revie
         infra: 'auto',
         dependency: 'auto'
     });
+    // New projects send MEDIUM findings to follow-ups; the balanced preset itself is unchanged for existing projects.
     assert.deepEqual(profiles.built_in_profiles.balanced.review_finding_policy, {
         schema_version: 1,
-        policy_id: 'balanced',
+        policy_id: 'custom',
         findings: {
             critical: 'fix_now',
             high: 'fix_now',
-            medium: 'fix_now',
+            medium: 'create_follow_up',
             low: 'create_follow_up'
         },
         residual_risk: 'create_follow_up'
@@ -1433,70 +1442,6 @@ test('resolveEffectivePolicy: config files are not modified after resolution', (
 });
 
 
-test('formatEffectivePolicy produces readable text', () => {
-    const bundleRoot = makeTempBundle({});
-    try {
-        const policy = resolveEffectivePolicy(bundleRoot);
-        const text = formatEffectivePolicy(policy);
-        assert.ok(text.includes('EFFECTIVE_POLICY'));
-        assert.ok(text.includes('Profile: balanced'));
-        assert.ok(text.includes('Depth: 2'));
-        assert.ok(text.includes('ReviewPolicy:'));
-        assert.ok(text.includes('TokenEconomy:'));
-    } finally {
-        cleanUp(bundleRoot);
-    }
-});
-
-test('formatEffectivePolicy includes safety floors section when floors applied', () => {
-    const profiles = {
-        version: 1, active_profile: 'docs-only',
-        built_in_profiles: {
-            'docs-only': {
-                description: 'Docs only.',
-                depth: 1,
-                review_policy: { code: false, db: false, security: false, refactor: false },
-                token_economy: { enabled: true, strip_examples: true, strip_code_blocks: true, scoped_diffs: false, compact_reviewer_output: true },
-                skills: { auto_suggest: false }
-            }
-        },
-        user_profiles: {}
-    };
-    const bundleRoot = makeTempBundle({ profiles });
-    try {
-        const policy = resolveEffectivePolicy(bundleRoot, { isCodeChangingTask: true });
-        const text = formatEffectivePolicy(policy);
-        assert.ok(text.includes('SafetyFloors:'));
-        assert.ok(text.includes('code'));
-    } finally {
-        cleanUp(bundleRoot);
-    }
-});
-
-test('formatEffectivePolicyJson produces valid JSON', () => {
-    const bundleRoot = makeTempBundle({});
-    try {
-        const policy = resolveEffectivePolicy(bundleRoot);
-        const json = formatEffectivePolicyJson(policy);
-        const parsed = JSON.parse(json);
-        assert.equal(parsed.profile_name, 'balanced');
-        assert.equal(parsed.depth, 2);
-    } finally {
-        cleanUp(bundleRoot);
-    }
-});
-
-test('formatEffectivePolicy: installed packs shown when present', () => {
-    const bundleRoot = makeTempBundle({ skillPacks: { version: 1, installed_packs: ['docs-process'] } });
-    try {
-        const policy = resolveEffectivePolicy(bundleRoot);
-        const text = formatEffectivePolicy(policy);
-        assert.ok(text.includes('installed_packs: [docs-process]'));
-    } finally {
-        cleanUp(bundleRoot);
-    }
-});
-
 test('resolveEffectivePolicy: paths config included in effective policy', () => {
     const bundleRoot = makeTempBundle({ paths: {
         metrics_path: 'test/metrics.jsonl',
@@ -1517,21 +1462,6 @@ test('resolveEffectivePolicy: paths config included in effective policy', () => 
         cleanUp(bundleRoot);
     }
 });
-
-test('formatEffectivePolicy: includes Paths section', () => {
-    const bundleRoot = makeTempBundle({});
-    try {
-        const policy = resolveEffectivePolicy(bundleRoot);
-        const text = formatEffectivePolicy(policy);
-        assert.ok(text.includes('Paths:'));
-        assert.ok(text.includes('runtime_roots: [src/]'));
-        assert.ok(text.includes('fast_path_roots: [frontend/]'));
-        assert.ok(text.includes('trigger_categories: [db, security]'));
-    } finally {
-        cleanUp(bundleRoot);
-    }
-});
-
 
 test('resolveEffectivePolicy: isCodeChangingTask defaults to true', () => {
     const profiles = {
@@ -1945,36 +1875,6 @@ test('applyProfileGuardrails: auto profile values show as capability_default', (
 });
 
 
-test('formatProfileGuardrailDiagnostics: includes all diagnostic fields', () => {
-    const profile: ProfileReviewPolicy = { code: false, db: false, security: false, refactor: false };
-    const caps: ReviewCapabilities = {
-        code: true, db: true, security: true, refactor: true,
-        api: false, test: false, performance: false, infra: false, dependency: false
-    };
-    const result = applyProfileGuardrails(profile, caps, 'code', 'docs-only');
-    const text = formatProfileGuardrailDiagnostics(result);
-    assert.ok(text.includes('PROFILE_REVIEW_DECISIONS'));
-    assert.ok(text.includes('Profile: docs-only'));
-    assert.ok(text.includes('ScopeCategory: code'));
-    assert.ok(text.includes('GuardrailsActive: true'));
-    assert.ok(text.includes('safety_floor_enforced'));
-    assert.ok(text.includes('SafetyFloors:'));
-});
-
-test('formatProfileGuardrailDiagnostics: shows lightened decisions for docs-only', () => {
-    const profile: ProfileReviewPolicy = { code: false, db: false, security: false, refactor: false };
-    const caps: ReviewCapabilities = {
-        code: true, db: true, security: true, refactor: true,
-        api: false, test: false, performance: false, infra: false, dependency: false
-    };
-    const result = applyProfileGuardrails(profile, caps, 'docs-only', 'docs-only');
-    const text = formatProfileGuardrailDiagnostics(result);
-    assert.ok(text.includes('LighteningEligible: true'));
-    assert.ok(text.includes('lightened_by_profile'));
-    assert.ok(!text.includes('SafetyFloors:'), 'no safety floors for docs-only');
-});
-
-
 test('resolveEffectivePolicy: scopeCategory docs-only allows profile to disable code review', () => {
     const bundleRoot = makeTempBundle({
         profiles: {
@@ -2063,34 +1963,6 @@ test('resolveEffectivePolicy: no guardrail diagnostics without scopeCategory', (
         const policy = resolveEffectivePolicy(bundleRoot);
         assert.equal(policy.guardrail_diagnostics, null);
         assert.equal(policy.scope_category, null);
-    } finally {
-        cleanUp(bundleRoot);
-    }
-});
-
-test('formatEffectivePolicy: includes scope category and guardrail diagnostics', () => {
-    const bundleRoot = makeTempBundle({
-        profiles: {
-            version: 1,
-            active_profile: 'docs-only',
-            built_in_profiles: {
-                'docs-only': {
-                    description: 'Docs only.',
-                    depth: 1,
-                    review_policy: { code: false, db: false, security: false, refactor: false },
-                    token_economy: { enabled: true, strip_examples: true, strip_code_blocks: true, scoped_diffs: false, compact_reviewer_output: true },
-                    skills: { auto_suggest: false }
-                }
-            },
-            user_profiles: {}
-        }
-    });
-    try {
-        const policy = resolveEffectivePolicy(bundleRoot, { scopeCategory: 'docs-only' });
-        const text = formatEffectivePolicy(policy);
-        assert.ok(text.includes('ScopeCategory: docs-only'));
-        assert.ok(text.includes('PROFILE_REVIEW_DECISIONS'));
-        assert.ok(text.includes('LighteningEligible: true'));
     } finally {
         cleanUp(bundleRoot);
     }

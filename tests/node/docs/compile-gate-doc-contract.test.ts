@@ -8,10 +8,13 @@ function readRepoFile(relativePath: string): string {
 }
 
 test('task test selection docs invalidate production changes and retain only equivalent preflight refreshes', () => {
-    for (const relativePath of ['docs/cli-reference.md', 'template/skills/orchestration/SKILL.md']) {
-        const content = readRepoFile(relativePath);
-        assert.match(content, /Unchanged workspace scope and content retain the selection across equivalent preflight refreshes/u, relativePath);
-        assert.match(content, /[Pp]roduction or test changes, changed targets(?:,)? or a new task cycle require/u, relativePath);
+    const cliReference = readRepoFile('docs/cli-reference.md');
+    assert.match(cliReference, /Unchanged workspace scope and content retain the selection across equivalent preflight refreshes/u);
+    assert.match(cliReference, /[Pp]roduction or test changes, changed targets(?:,)? or a new task cycle require/u);
+    const workflow = readRepoFile('template/docs/agent-rules/80-task-workflow.md');
+    assert.match(workflow, /equivalent semantic scope and content keep it across preflight refreshes/u);
+    assert.match(workflow, /Changed production or test scope\/content or a new task cycle requires another choice/u);
+    for (const [relativePath, content] of [['docs/cli-reference.md', cliReference], ['template/docs/agent-rules/80-task-workflow.md', workflow]]) {
         assert.doesNotMatch(content, /unchanged test scope|changed tests or a new task cycle/iu, relativePath);
     }
 });
@@ -22,8 +25,8 @@ test('compile-gate docs and templates pin workflow-config fail-closed contract',
         'docs/control-plane-isolation.md',
         'docs/task-plan-workflow.md',
         'template/docs/agent-rules/40-commands.md',
-        'template/docs/agent-rules/90-skill-catalog.md',
-        'template/skills/orchestration/SKILL.md'
+        'template/docs/agent-rules/80-task-workflow.md',
+        'template/docs/agent-rules/90-skill-catalog.md'
     ] as const;
 
     for (const relativePath of surfaces) {
@@ -54,10 +57,6 @@ test('compile-gate docs and templates pin workflow-config fail-closed contract',
     );
     assert.match(
         readRepoFile('template/docs/agent-rules/90-skill-catalog.md'),
-        /node garda-agent-orchestrator\/bin\/garda\.js gate compile-gate --task-id "<task-id>" --preflight-path "garda-agent-orchestrator\/runtime\/reviews\/<task-id>-preflight\.json"/u
-    );
-    assert.match(
-        readRepoFile('template/skills/orchestration/SKILL.md'),
         /node garda-agent-orchestrator\/bin\/garda\.js gate compile-gate --task-id "<task-id>" --preflight-path "garda-agent-orchestrator\/runtime\/reviews\/<task-id>-preflight\.json"/u
     );
 });

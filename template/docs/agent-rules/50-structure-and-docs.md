@@ -15,12 +15,11 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 ├── GEMINI.md                     # Gemini entrypoint; canonical only when source-of-truth=Gemini
 ├── QWEN.md                       # Qwen entrypoint; canonical only when source-of-truth=Qwen
 ├── .claude/settings.local.json   # Optional (when ClaudeOrchestratorFullAccess=true): Claude Code local permission allowlist for the Node CLI
-├── .qwen/settings.json           # Optional (only when already present): Qwen context bootstrap (`TASK.md` + current canonical entrypoint)
+├── .qwen/settings.json           # Optional (only when already present): Qwen context bootstrap
 ├── TASK.md                       # Task queue for orchestration (recommended gitignore)
 ├── .agents/workflows/start-task.md # Shared start-task router for root entrypoints and provider bridges
 ├── .antigravity/rules.md         # Platform instruction file (recommended gitignore)
 ├── .github/copilot-instructions.md
-├── .github/agents/orchestrator.md # GitHub Agents orchestration profile
 ├── .github/agents/reviewer.md     # GitHub generic review bridge profile
 ├── .github/agents/code-review.md  # GitHub code-review bridge profile
 ├── .github/agents/db-review.md    # GitHub DB-review bridge profile
@@ -32,7 +31,6 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 ├── .github/agents/infra-review.md # GitHub optional infra-review bridge profile
 ├── .github/agents/dependency-review.md # GitHub optional dependency-review bridge profile
 ├── .junie/guidelines.md          # Platform instruction file (recommended gitignore)
-├── .junie/agents/orchestrator.md # Junie agent bridge profile
 ├── .windsurf/rules/rules.md      # Platform instruction file (recommended gitignore)
 ├── .windsurf/agents/orchestrator.md # Windsurf agent bridge profile
 ├── .antigravity/agents/orchestrator.md # Antigravity agent bridge profile
@@ -68,16 +66,14 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 <!-- garda:rule-section:core-documents:start -->
 ## Core Documents
 - Source-of-truth entrypoint file (selected at install): canonical routing index for agent rules.
-- `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `QWEN.md` - supported root entrypoint files; `AGENTS.md` is intentionally shared by Codex and Cursor, and only the selected source-of-truth file is canonical.
+- `AGENTS.md` - shared workflow entrypoint for all agents.
 - `.claude/settings.local.json` - optional (when `ClaudeOrchestratorFullAccess=true`): Claude Code local permission allowlist for the Node CLI.
-- `.qwen/settings.json` - optional Qwen context bootstrap for `TASK.md` plus the current canonical entrypoint (only updated when the file already exists).
+- `.qwen/settings.json` - optional Qwen context bootstrap for the current canonical entrypoint (updated when the file already exists).
 - `TASK.md` - canonical task list for agent execution workflow.
 - `.agents/workflows/start-task.md` - shared start-task router opened by root entrypoints and provider bridges before task execution.
-- `.github/agents/orchestrator.md` - mandatory orchestration profile for GitHub Agents task execution.
 - `.github/agents/reviewer.md` and `.github/agents/*-review.md` - GitHub review-profile bridges to canonical `live/skills/*`.
 - `.github/agents/api-review.md`, `.github/agents/test-review.md`, `.github/agents/performance-review.md`, `.github/agents/infra-review.md`, `.github/agents/dependency-review.md` - optional specialist bridges (enabled by capability flags).
 - `.windsurf/agents/orchestrator.md` - Windsurf orchestrator bridge profile.
-- `.junie/agents/orchestrator.md` - Junie orchestrator bridge profile.
 - `.antigravity/agents/orchestrator.md` - Antigravity orchestrator bridge profile.
 - `garda-agent-orchestrator/live/docs/changes/CHANGELOG.md` - feature and behavior change log.
 - `garda-agent-orchestrator/live/docs/reviews/TEMPLATE.md` - canonical review artifact template.
@@ -86,7 +82,7 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 - `garda-agent-orchestrator/live/config/output-filters.json` - shared compile/review output filter profiles for gate compaction.
 - `garda-agent-orchestrator/live/config/skill-packs.json` - installed built-in domain packs managed by `garda skills`.
 - `garda-agent-orchestrator/live/USAGE.md` - post-init usage instructions rendered in the selected assistant language.
-- `node garda-agent-orchestrator/bin/garda.js agent-init` - hard code-level onboarding gate that records active agent files and final validation state.
+- `node garda-agent-orchestrator/bin/garda.js agent-init` - hard code-level onboarding gate that records project initialization and final validation state.
 - `node garda-agent-orchestrator/bin/garda.js gate enter-task-mode` - explicit task-mode boundary gate before preflight and implementation.
 - `node garda-agent-orchestrator/bin/garda.js gate classify-change` - path mode and required review preflight gate.
 - `node garda-agent-orchestrator/bin/garda.js gate compile-gate` - mandatory compile gate before review phase.
@@ -99,7 +95,6 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 - `node garda-agent-orchestrator/bin/garda.js gate validate-manifest` - manifest duplicate-entry validator.
 - `garda-agent-orchestrator/live/project-discovery.md` - auto-detected stack signals and suggested command baselines.
 - `garda-agent-orchestrator/live/skills/README.md` - common skill format reference.
-- `garda-agent-orchestrator/live/skills/orchestration/SKILL.md` - orchestration skill.
 - `garda-agent-orchestrator/live/skills/skill-builder/SKILL.md` - optional live-only specialist skill generator and wiring workflow.
 - `garda-agent-orchestrator/live/skills/code-review/SKILL.md` - code review skill.
 - `garda-agent-orchestrator/live/skills/db-review/SKILL.md` - DB review skill.

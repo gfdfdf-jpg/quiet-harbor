@@ -5,6 +5,13 @@
     "nativeLabel": "Nederlands"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Systeemstatus controleren",
+    "systemStateCheckHelp": "Deze controle leest alle taken en kan even duren.",
+    "systemStateCollecting": "Informatie verzamelen…",
+    "systemStateCheckingIntegrity": "Systeemintegriteit controleren…",
+    "systemStateCheckError": "De systeemstatus kon niet worden gecontroleerd.",
+    "systemStateRetry": "Opnieuw proberen",
+    "taskDetailLoadError": "De taakdetails konden niet worden geladen.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Werkruimterapport laden...",
     "tasksTab": "Taken",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Gemiddeld",
     "profileFindingLow": "Laag",
     "profileFindingResidualRisk": "Restrisico",
+    "profileFindingFixTogether": "Bij een blokkerende bevinding alle bevindingen van die beoordeling samen oplossen",
     "profileFollowUpTaskProfileTitle": "Profiel voor vervolgtaken",
     "profileFollowUpTaskProfileHelp": "Kies het profiel voor gegenereerde F-taken. Eén niveau lichter gebruikt strikt → gebalanceerd → snel; snel blijft snel. Aangepaste en alleen-documentatieprofielen nemen veilig het bovenliggende profiel over.",
     "profileFollowUpTaskProfileMode": "Selectiemodus",
@@ -252,9 +260,13 @@
     "events": "Evenementen",
     "gatePass": "Geslaagde gates",
     "gateFail": "Mislukte gates",
-    "fullSuiteState": "Status van volledige validatie",
-    "fullSuiteDuration": "Duur van volledige validatie",
-    "fullSuiteTitle": "Volledige validatie",
+    "fullSuiteState": "Status van de taaktests",
+    "fullSuiteDuration": "Duur van de taaktests",
+    "fullSuiteTitle": "Validatie van de taaktests",
+    "fullSuiteTimelinePassed": "De taaktests zijn geslaagd.",
+    "fullSuiteTimelineFailed": "De taaktests zijn mislukt.",
+    "fullSuiteTimelineWarned": "De validatie van de taaktests heeft een waarschuwing geregistreerd.",
+    "fullSuiteTimelineSkipped": "De validatie van de taaktests is overgeslagen.",
     "fullSuiteCommand": "Opdracht",
     "fullSuitePlacement": "Plaatsing",
     "fullSuiteFreshness": "Actualiteit",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Herstel:",
     "taskCommandDiscard": "Sluiten zonder uitvoering",
     "taskCommandDiscardDescription": "Sluit deze taak als DONE via de beveiligde task-reset-gate nadat runtime-artefacten zijn gewist. Indien nodig bereidt de lokale UI geaudite task-reset-gereedheid voor deze bevestigde actie voor en herstelt de eerder uitgeschakelde instelling.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Aanbevolen time-out voor de full-suite-opdracht:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Aanbevolen time-out voor de taaktestopdracht:",
     "fullSuiteTimeoutForecastRecentRuns": "laatste",
     "fullSuiteTimeoutForecastRunsAverage": "run(s) gemiddeld",
     "fullSuiteTimeoutForecastMaximum": "maximum",
     "fullSuiteTimeoutForecastSafetyMargin": "veiligheidsmarge boven maximum",
     "fullSuiteTimeoutForecastMinimum": "20%, maar minimaal 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "geen recente passende full-suite-duurhistorie; geconfigureerde time-out wordt gebruikt",
+    "fullSuiteTimeoutForecastConfiguredReason": "Er zijn geen recente overeenkomende taaktestduren; de ingestelde time-out wordt gebruikt",
     "fullSuiteTimeoutBlocker": "Time-out blokkeert taak",
     "fullSuiteTimeoutRetryCount": "Aantal time-outpogingen opnieuw",
     "fullSuiteTimeoutMaxAttempts": "Maximale time-outpogingen",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "Gewijzigde bestanden",
     "qualityGateAnswers": "Regelantwoorden",
     "qualityGateTimelineEvents": "Tijdlijngebeurtenissen"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Herhaalde taaktesttime-outs worden als waarschuwing gemeld en blokkeren afronding niet."
+        },
+        "false": {
+          "description": "Herhaalde taaktesttime-outs blokkeren afronding en stellen een reparatietaak voor."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

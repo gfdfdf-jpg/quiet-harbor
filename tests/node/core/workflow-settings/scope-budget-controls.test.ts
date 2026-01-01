@@ -85,7 +85,7 @@ test('boolean and compatibility action preserve their separate typed and present
     for (const value of ['unknown', '', 'warn-only', true, [], null]) {
         assert.throws(() => registry.materialize(action.id, value, { target: 'live' }), /Invalid value/);
     }
-    // The new typed candidate API does not replace the existing permissive legacy parser.
+    // The typed candidate API does not replace the permissive legacy parser.
     assert.equal(normalizeScopeBudgetGuardConfig({ action: 'warn-only' }).action, 'WARN_ONLY');
 });
 

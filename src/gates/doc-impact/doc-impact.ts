@@ -1,10 +1,15 @@
-import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { buildBundleRelativePath } from '../../core/constants';
-import { buildExactTaskIdReferencePattern } from '../../core/task-ids';
 import { assertValidTaskId } from '../../gate-runtime/task-events';
 import { fileSha256, normalizePath, parseBool, toStringArray } from '../shared/helpers';
+import {
+    INTERNAL_CHANGELOG_PATH,
+    describeInternalCloseoutEvidencePath,
+    getInternalCloseoutEvidenceKind,
+    readInternalCloseoutEvidence
+} from './doc-impact-internal-evidence';
+
+export { getInternalCloseoutEvidenceKind, normalizeDocImpactInputPath } from './doc-impact-internal-evidence';
 
 /** Valid decision values for the doc-impact gate. */
 export const VALID_DOC_IMPACT_DECISIONS: readonly string[] = Object.freeze([
@@ -48,9 +53,6 @@ function buildUnknownDecisionViolation(decision: string): string {
     );
 }
 
-/**
- * Validate preflight for doc-impact gate.
- */
 export function validatePreflightForDocImpact(preflightPath: string, explicitTaskId: string) {
     let preflight;
     try {
@@ -115,98 +117,117 @@ export interface AssessDocImpactOptions {
     repoRoot?: string;
 }
 
-export function normalizeDocImpactInputPath(input: string, repoRoot?: string): string {
-    const inputPath = normalizePath(input);
-    if (!inputPath) return '';
-    const normalized = path.posix.normalize(inputPath);
-    if (!repoRoot) {
-        return normalized;
-    }
-    const relative = path.relative(path.resolve(repoRoot), path.resolve(repoRoot, normalized));
-    if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-        return normalizePath(relative);
-    }
-    return normalized;
-}
-
-export function getInternalCloseoutEvidenceKind(
-    input: string,
-    repoRoot?: string
-): 'task-queue' | 'internal-changelog' | 'project-memory' | null {
-    const normalized = normalizeDocImpactInputPath(input, repoRoot).toLowerCase();
-    if (normalized === TASK_QUEUE_FILENAME.toLowerCase()) return 'task-queue';
-    if (normalized === INTERNAL_CHANGELOG_PATH.toLowerCase()) return 'internal-changelog';
-    if (normalized.startsWith(`${PROJECT_MEMORY_ROOT.toLowerCase()}/`)) return 'project-memory';
-    return null;
-}
-
-function describeInternalCloseoutEvidencePath(input: string, repoRoot?: string): string {
-    const normalized = normalizeDocImpactInputPath(input, repoRoot);
-    const kind = getInternalCloseoutEvidenceKind(input, repoRoot);
-    if (kind === 'task-queue') {
-        return `${normalized} (task queue closeout evidence)`;
-    }
-    if (kind === 'internal-changelog') {
-        return `${normalized} (use --internal-changelog-updated true)`;
-    }
-    if (kind === 'project-memory') {
-        return `${normalized} (use --project-memory-updated true)`;
-    }
-    return normalized;
-}
-
-const INTERNAL_CHANGELOG_PATH = buildBundleRelativePath('live/docs/changes/CHANGELOG.md');
-const PROJECT_MEMORY_ROOT = buildBundleRelativePath('live/docs/project-memory');
-
-function readTaskScopedFileEvidence(filePath: string, taskId: string): { path: string; sha256: string | null } | null {
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-        return null;
-    }
-    const content = fs.readFileSync(filePath, 'utf8');
-    if (!content.trim() || (taskId && !buildExactTaskIdReferencePattern(taskId).test(content))) {
-        return null;
-    }
-    return {
-        path: normalizePath(filePath),
-        sha256: fileSha256(filePath)
-    };
-}
-
-function collectTaskScopedProjectMemoryEvidence(
-    directoryPath: string,
-    taskId: string,
-    maxFiles = 25
-): Array<{ path: string; sha256: string | null }> {
-    if (!fs.existsSync(directoryPath) || !fs.statSync(directoryPath).isDirectory()) {
-        return [];
-    }
-    const evidence: Array<{ path: string; sha256: string | null }> = [];
-    const visit = (currentPath: string): void => {
-        if (evidence.length >= maxFiles) return;
-        const entries = fs.readdirSync(currentPath, { withFileTypes: true })
-            .sort((a, b) => a.name.localeCompare(b.name));
-        for (const entry of entries) {
-            if (evidence.length >= maxFiles) return;
-            const childPath = path.join(currentPath, entry.name);
-            if (entry.isDirectory()) {
-                visit(childPath);
-                continue;
-            }
-            if (!entry.isFile()) continue;
-            const fileEvidence = readTaskScopedFileEvidence(childPath, taskId);
-            if (fileEvidence) evidence.push(fileEvidence);
-        }
-    };
-    visit(directoryPath);
-    return evidence;
-}
-
-function hasInternalBehaviorEvidence(options: {
+/** The operator's normalized answers. */
+interface DocImpactClaims {
+    decision: string;
+    behaviorChanged: boolean;
+    changelogUpdated: boolean;
     internalChangelogUpdated: boolean;
     projectMemoryUpdated: boolean;
     projectMemoryUpdateNotNeeded: boolean;
-}): boolean {
-    return options.internalChangelogUpdated || options.projectMemoryUpdated || options.projectMemoryUpdateNotNeeded;
+    sensitiveReviewed: boolean;
+    docsUpdated: string[];
+    rationale: string;
+}
+
+function normalizeDocImpactClaims(options: AssessDocImpactOptions): DocImpactClaims {
+    return {
+        decision: (options.decision || 'NO_DOC_UPDATES').trim().toUpperCase(),
+        behaviorChanged: parseBool(options.behaviorChanged),
+        changelogUpdated: parseBool(options.changelogUpdated),
+        internalChangelogUpdated: parseBool(options.internalChangelogUpdated),
+        projectMemoryUpdated: parseBool(options.projectMemoryUpdated),
+        projectMemoryUpdateNotNeeded: parseBool(options.projectMemoryUpdateNotNeeded),
+        sensitiveReviewed: parseBool(options.sensitiveReviewed),
+        docsUpdated: [...new Set(toStringArray(options.docsUpdated, { trimValues: true }).filter(Boolean))].sort(),
+        rationale: (options.rationale || '').trim()
+    };
+}
+
+function collectDecisionViolations(decision: string, rationale: string): string[] {
+    const violations: string[] = [];
+    // Reject unknown decision values (fail-closed).
+    if (!VALID_DOC_IMPACT_DECISIONS.includes(decision)) {
+        violations.push(buildUnknownDecisionViolation(decision));
+    }
+    if (!rationale || rationale.length < 12) {
+        violations.push('Rationale is required (>= 12 chars).');
+    }
+    return violations;
+}
+
+function collectInternalEvidenceViolations(
+    claims: DocImpactClaims, internalChangelogFound: boolean, taskId: string
+): string[] {
+    const violations: string[] = [];
+    if (claims.projectMemoryUpdated && claims.projectMemoryUpdateNotNeeded) {
+        violations.push('ProjectMemoryUpdated=true is incompatible with ProjectMemoryUpdateNotNeeded=true.');
+    }
+    if (claims.internalChangelogUpdated && !internalChangelogFound) {
+        violations.push(
+            `InternalChangelogUpdated=true requires task-scoped durable evidence in ${INTERNAL_CHANGELOG_PATH} containing task id '${taskId}'.`
+        );
+    }
+    return violations;
+}
+
+function collectDocsUpdatedViolations(
+    decision: string, docsUpdated: readonly string[], repoRoot: string | undefined
+): string[] {
+    const violations: string[] = [];
+    if (decision === 'DOCS_UPDATED' && !docsUpdated.length) {
+        violations.push('Decision DOCS_UPDATED requires non-empty docs_updated list.');
+    }
+    const internalCloseoutDocsUpdated = docsUpdated.filter((entry) => (
+        getInternalCloseoutEvidenceKind(entry, repoRoot) !== null
+    ));
+    if (internalCloseoutDocsUpdated.length > 0) {
+        violations.push(
+            'docs_updated is reserved for user-facing documentation. Internal closeout evidence must use explicit fields: ' +
+            internalCloseoutDocsUpdated.map((entry) => describeInternalCloseoutEvidencePath(entry, repoRoot)).join(', ') + '.'
+        );
+    }
+    return violations;
+}
+
+function collectBehaviorViolations(claims: DocImpactClaims, internalChangelogFound: boolean): string[] {
+    const { decision, behaviorChanged, changelogUpdated } = claims;
+    const violations: string[] = [];
+    // Internal closeout evidence documents behavior only for a known decision.
+    const documentedInternally = VALID_DOC_IMPACT_DECISIONS.includes(decision)
+        && (internalChangelogFound || claims.projectMemoryUpdated || claims.projectMemoryUpdateNotNeeded);
+    if (behaviorChanged && decision !== 'DOCS_UPDATED' && !documentedInternally) {
+        violations.push('BehaviorChanged=true requires Decision=DOCS_UPDATED or internal closeout evidence.');
+    }
+    if (behaviorChanged && !changelogUpdated && !documentedInternally) {
+        violations.push('BehaviorChanged=true requires ChangelogUpdated=true or internal closeout evidence.');
+    }
+
+    // NO_DOC_UPDATES contract: docs_updated, changelog_updated, and
+    // behavior_changed must all be unset / false unless behavior is documented
+    // through explicit internal closeout evidence.
+    if (decision === 'NO_DOC_UPDATES') {
+        if (claims.docsUpdated.length > 0) {
+            violations.push('Decision NO_DOC_UPDATES is incompatible with a non-empty docs_updated list.');
+        }
+        if (changelogUpdated) {
+            violations.push('Decision NO_DOC_UPDATES is incompatible with ChangelogUpdated=true.');
+        }
+        if (behaviorChanged && !documentedInternally) {
+            violations.push('Decision NO_DOC_UPDATES is incompatible with BehaviorChanged=true.');
+        }
+    }
+    return violations;
+}
+
+function collectSensitiveScopeViolations(claims: DocImpactClaims, sensitiveTriggers: readonly string[]): string[] {
+    if (sensitiveTriggers.length === 0 || claims.decision !== 'NO_DOC_UPDATES' || claims.sensitiveReviewed) {
+        return [];
+    }
+    return [
+        `Sensitive scope triggers detected (${sensitiveTriggers.join(', ')}): NO_DOC_UPDATES requires ` +
+        '--sensitive-scope-reviewed true with rationale explaining why no documentation updates are needed.'
+    ];
 }
 
 /**
@@ -214,110 +235,25 @@ function hasInternalBehaviorEvidence(options: {
  * Produces the canonical doc-impact gate output shape.
  */
 export function assessDocImpact(options: AssessDocImpactOptions) {
-    const preflightPath = options.preflightPath;
+    const { repoRoot } = options;
     const taskId = options.taskId || '';
-    const decision = (options.decision || 'NO_DOC_UPDATES').trim().toUpperCase();
-    const behaviorChanged = parseBool(options.behaviorChanged);
-    const changelogUpdated = parseBool(options.changelogUpdated);
-    const internalChangelogUpdated = parseBool(options.internalChangelogUpdated);
-    const projectMemoryUpdated = parseBool(options.projectMemoryUpdated);
-    const projectMemoryUpdateNotNeeded = parseBool(options.projectMemoryUpdateNotNeeded);
-    const sensitiveReviewed = parseBool(options.sensitiveReviewed);
-    const docsUpdated = [...new Set(toStringArray(options.docsUpdated, { trimValues: true }).filter(Boolean))].sort();
-    const rationale = (options.rationale || '').trim();
-    const validated = validatePreflightForDocImpact(preflightPath, taskId);
+    const claims = normalizeDocImpactClaims(options);
+    const validated = validatePreflightForDocImpact(options.preflightPath, taskId);
     const resolvedTaskId = validated.resolved_task_id;
-    const errors = [...validated.errors];
-    const normalizedRepoRoot = options.repoRoot ? path.resolve(options.repoRoot) : '';
-    const internalChangelogEvidencePath = normalizedRepoRoot ? path.join(normalizedRepoRoot, INTERNAL_CHANGELOG_PATH) : '';
-    const projectMemoryEvidenceRoot = normalizedRepoRoot ? path.join(normalizedRepoRoot, PROJECT_MEMORY_ROOT) : '';
-    const internalChangelogEvidence = internalChangelogUpdated && internalChangelogEvidencePath
-        ? readTaskScopedFileEvidence(internalChangelogEvidencePath, resolvedTaskId || '')
-        : null;
-    const projectMemoryEvidence = projectMemoryUpdated && projectMemoryEvidenceRoot
-        ? collectTaskScopedProjectMemoryEvidence(projectMemoryEvidenceRoot, resolvedTaskId || '')
-        : [];
+    const internalEvidence = readInternalCloseoutEvidence(repoRoot, resolvedTaskId || '', claims);
+    const internalChangelogFound = internalEvidence.internal_changelog_path !== null;
 
-    const sensitiveTriggersFired = [];
-    const preflightObj = validated.preflight || {};
-    const triggersObj = preflightObj.triggers || {};
-    for (const triggerName of ['api', 'security', 'infra', 'dependency', 'db']) {
-        if (triggersObj[triggerName]) sensitiveTriggersFired.push(triggerName);
-    }
+    const triggers = (validated.preflight || {}).triggers || {};
+    const sensitiveTriggersFired = ['api', 'security', 'infra', 'dependency', 'db'].filter((name) => triggers[name]);
 
-    // Reject unknown decision values (fail-closed).
-    if (!VALID_DOC_IMPACT_DECISIONS.includes(decision)) {
-        errors.push(buildUnknownDecisionViolation(decision));
-    }
-
-    if (!rationale || rationale.length < 12) {
-        errors.push('Rationale is required (>= 12 chars).');
-    }
-    const internalBehaviorEvidencePresent = hasInternalBehaviorEvidence({
-        internalChangelogUpdated,
-        projectMemoryUpdated,
-        projectMemoryUpdateNotNeeded
-    });
-    const internalBehaviorEvidenceMaterialized = (
-        !!internalChangelogEvidence
-        || projectMemoryUpdated
-        || projectMemoryUpdateNotNeeded
-    );
-    const internalOnlyBehaviorEvidencePresent = decision === 'NO_DOC_UPDATES' && internalBehaviorEvidencePresent;
-    const internalOnlyBehaviorEvidenceMaterialized = internalOnlyBehaviorEvidencePresent && internalBehaviorEvidenceMaterialized;
-    const behaviorEvidenceMaterialized = decision === 'DOCS_UPDATED'
-        ? internalBehaviorEvidenceMaterialized
-        : internalOnlyBehaviorEvidenceMaterialized;
-    if (projectMemoryUpdated && projectMemoryUpdateNotNeeded) {
-        errors.push('ProjectMemoryUpdated=true is incompatible with ProjectMemoryUpdateNotNeeded=true.');
-    }
-    if (internalChangelogUpdated && !internalChangelogEvidence) {
-        errors.push(
-            `InternalChangelogUpdated=true requires task-scoped durable evidence in ${INTERNAL_CHANGELOG_PATH} containing task id '${resolvedTaskId || taskId}'.`
-        );
-    }
-    if (decision === 'DOCS_UPDATED' && !docsUpdated.length) {
-        errors.push('Decision DOCS_UPDATED requires non-empty docs_updated list.');
-    }
-    const internalCloseoutDocsUpdated = docsUpdated.filter((entry) => (
-        getInternalCloseoutEvidenceKind(entry, options.repoRoot) !== null
-    ));
-    if (internalCloseoutDocsUpdated.length > 0) {
-        errors.push(
-            'docs_updated is reserved for user-facing documentation. Internal closeout evidence must use explicit fields: ' +
-            internalCloseoutDocsUpdated.map((entry) => describeInternalCloseoutEvidencePath(entry, options.repoRoot)).join(', ') + '.'
-        );
-    }
-    if (behaviorChanged && decision !== 'DOCS_UPDATED' && !internalOnlyBehaviorEvidenceMaterialized) {
-        errors.push('BehaviorChanged=true requires Decision=DOCS_UPDATED or internal closeout evidence.');
-    }
-    if (behaviorChanged && !changelogUpdated && !behaviorEvidenceMaterialized) {
-        errors.push('BehaviorChanged=true requires ChangelogUpdated=true or internal closeout evidence.');
-    }
-
-    // NO_DOC_UPDATES contract: docs_updated, changelog_updated, and
-    // behavior_changed must all be unset / false unless behavior is documented
-    // through explicit internal closeout evidence.
-    if (decision === 'NO_DOC_UPDATES') {
-        if (docsUpdated.length > 0) {
-            errors.push('Decision NO_DOC_UPDATES is incompatible with a non-empty docs_updated list.');
-        }
-        if (changelogUpdated) {
-            errors.push('Decision NO_DOC_UPDATES is incompatible with ChangelogUpdated=true.');
-        }
-        if (behaviorChanged && !internalOnlyBehaviorEvidenceMaterialized) {
-            errors.push('Decision NO_DOC_UPDATES is incompatible with BehaviorChanged=true.');
-        }
-    }
-
-    if (sensitiveTriggersFired.length > 0 && decision === 'NO_DOC_UPDATES' && !sensitiveReviewed) {
-        const triggersStr = sensitiveTriggersFired.join(', ');
-        errors.push(
-            `Sensitive scope triggers detected (${triggersStr}): NO_DOC_UPDATES requires ` +
-            '--sensitive-scope-reviewed true with rationale explaining why no documentation updates are needed.'
-        );
-    }
-
+    const errors = [
+        ...validated.errors,
+        ...collectDecisionViolations(claims.decision, claims.rationale),
+        ...collectInternalEvidenceViolations(claims, internalChangelogFound, resolvedTaskId || taskId),
+        ...collectDocsUpdatedViolations(claims.decision, claims.docsUpdated, repoRoot),
+        ...collectBehaviorViolations(claims, internalChangelogFound),
+        ...collectSensitiveScopeViolations(claims, sensitiveTriggersFired)
+    ];
     const status = errors.length > 0 ? 'FAILED' : 'PASSED';
     const outcome = errors.length > 0 ? 'FAIL' : 'PASS';
 
@@ -329,29 +265,22 @@ export function assessDocImpact(options: AssessDocImpactOptions) {
         outcome,
         preflight_path: normalizePath(validated.preflight_path),
         preflight_hash_sha256: validated.preflight_hash,
-        decision,
-        behavior_changed: behaviorChanged,
-        changelog_updated: changelogUpdated,
-        internal_changelog_updated: internalChangelogUpdated,
-        project_memory_updated: projectMemoryUpdated,
-        project_memory_update_not_needed: projectMemoryUpdateNotNeeded,
+        decision: claims.decision,
+        behavior_changed: claims.behaviorChanged,
+        changelog_updated: claims.changelogUpdated,
+        internal_changelog_updated: claims.internalChangelogUpdated,
+        project_memory_updated: claims.projectMemoryUpdated,
+        project_memory_update_not_needed: claims.projectMemoryUpdateNotNeeded,
         internal_closeout_evidence: {
-            internal_changelog_updated: internalChangelogUpdated,
-            project_memory_updated: projectMemoryUpdated,
-            project_memory_update_not_needed: projectMemoryUpdateNotNeeded,
-            internal_changelog_path: internalChangelogEvidence
-                ? normalizeDocImpactInputPath(internalChangelogEvidence.path, options.repoRoot)
-                : null,
-            internal_changelog_sha256: internalChangelogEvidence?.sha256 || null,
-            project_memory_files: projectMemoryEvidence.map((entry) => ({
-                path: normalizeDocImpactInputPath(entry.path, options.repoRoot),
-                sha256: entry.sha256
-            }))
+            internal_changelog_updated: claims.internalChangelogUpdated,
+            project_memory_updated: claims.projectMemoryUpdated,
+            project_memory_update_not_needed: claims.projectMemoryUpdateNotNeeded,
+            ...internalEvidence
         },
         sensitive_triggers_detected: sensitiveTriggersFired,
-        sensitive_scope_reviewed: sensitiveReviewed,
-        docs_updated: docsUpdated,
-        rationale,
+        sensitive_scope_reviewed: claims.sensitiveReviewed,
+        docs_updated: claims.docsUpdated,
+        rationale: claims.rationale,
         violations: errors
     };
 }

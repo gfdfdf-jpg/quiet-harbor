@@ -43,7 +43,7 @@ export const COMPACT_SETTING_REGISTRY = createWorkflowSettingRegistry(FIELDS.map
     };
 }));
 
-export const COMPACT_CLI_OPTIONS = Object.fromEntries(COMPACT_SETTING_REGISTRY.entries.map(entry => [entry.cli.flag, { key: entry.id, type: 'string' as const }]));
+export const COMPACT_CLI_OPTIONS = Object.fromEntries(COMPACT_SETTING_REGISTRY.entries.map(entry => [entry.cli.flag, { key: entry.id, type: 'string' as const, ...(entry.value_type === 'boolean' ? { values: ['true', 'false'] as const } : {}) }]));
 
 export function compactSettingsToConfig(settings: Readonly<CompactSettings> = DEFAULT_COMPACT_SETTINGS): Record<string, boolean | number> {
     return Object.fromEntries(FIELDS.map(([internal, key]) => [key, settings[internal]]));
@@ -60,14 +60,18 @@ export function compactSettingsFromConfig(input: unknown): CompactSettings {
     return validateCompactSettings(internal);
 }
 
-export function applyCompactSettingOptions(current: unknown, options: Record<string, unknown>): { config: Record<string, boolean | number>; changed: string[] } {
+/** parseBoolean is the `workflow set` boolean parser, so compact switches accept the spellings every boolean setting accepts. */
+export function applyCompactSettingOptions(
+    current: unknown,
+    options: Record<string, unknown>,
+    parseBoolean: (value: string, flag: string) => boolean
+): { config: Record<string, boolean | number>; changed: string[] } {
     const config = compactSettingsToConfig(compactSettingsFromConfig(current ?? {}));
     const changed: string[] = [];
     for (const entry of COMPACT_SETTING_REGISTRY.entries) {
         const option = options[entry.id];
         if (option === undefined) continue;
-        if (entry.value_type === 'boolean' && option !== 'true' && option !== 'false') throw new Error(`${entry.cli.flag} requires true or false.`);
-        const value = entry.value_type === 'boolean' ? option === 'true' : Number(option);
+        const value = entry.value_type === 'boolean' ? parseBoolean(String(option), entry.cli.flag) : Number(option);
         COMPACT_SETTING_REGISTRY.validate(entry.id, value);
         config[entry.key.split('.')[1]] = value;
         changed.push(entry.key);

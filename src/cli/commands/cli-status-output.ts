@@ -1,7 +1,7 @@
 import { formatStatusSnapshot, type StatusSnapshot as DetailedStatusSnapshot } from '../../validators/status';
-import { bold, cyan, dim, green, padRight, red, yellow } from './cli-colors';
+import { bold, cyan, dim, green, padRight, yellow } from './cli-colors';
 import { printCommandSummary } from './cli-help-output';
-import type { PackageJsonLike, StatusSnapshot } from './cli-types';
+import type { PackageJsonLike } from './cli-types';
 
 export function printBanner(
     packageJson: PackageJsonLike,
@@ -46,21 +46,6 @@ export function buildBannerText(
     if (title) lines.push(title);
     if (subtitle) lines.push(subtitle);
     return lines.join('\n');
-}
-
-export function getStageBadge(completed: boolean, options?: { warning?: boolean }): string {
-    const warning = (options && options.warning) || false;
-    const label = completed ? '[x]' : '[ ]';
-    if (completed) return green(label);
-    if (warning) return yellow(label);
-    return dim(label);
-}
-
-export function getWorkspaceHeadline(snapshot: StatusSnapshot): string {
-    if (snapshot.readyForTasks) return green('Workspace ready');
-    if (snapshot.primaryInitializationComplete) return yellow('Agent setup required');
-    if (snapshot.bundlePresent) return yellow('Primary setup required');
-    return red('Not installed');
 }
 
 function getLineFormattingType(line: string): 'headline' | 'section' | 'badge' | 'kvpair' | 'other' {
@@ -119,10 +104,11 @@ export function applyStatusFormatting(text: string): string {
     return formatted.join('\n');
 }
 
-export function printStatus(snapshot: DetailedStatusSnapshot, options?: { heading?: string }): void {
+export function printStatus(snapshot: DetailedStatusSnapshot, options?: { heading?: string; commandSummary?: boolean }): void {
     const formatted = formatStatusSnapshot(snapshot, options);
     const withColors = applyStatusFormatting(formatted);
     console.log(withColors);
+    if (options?.commandSummary === false) return;
     console.log('');
     printCommandSummary();
 }

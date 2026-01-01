@@ -17,10 +17,21 @@ import {
     buildReviewRemediationReviewContract,
     type ReviewRemediationReviewContract
 } from '../../../../src/gates/review-remediation/review-remediation-review-contract';
-import { buildReviewerFindingsOutputTemplateJson } from '../../../../src/gates/review/reviewer-findings-prompt-contract';
 import {
+    buildReviewerFindingsOutputTemplateJson,
+    buildReviewerFindingsPromptContractMarkdown
+} from '../../../../src/gates/review/reviewer-findings-prompt-contract';
+import {
+    findJsonReviewMissingFocusedValidationTestPaths,
     validateReviewFindingsContract
 } from '../../../../src/gates/review/review-findings-artifact-verdict';
+import { buildReviewFindingsValidationArtifact, findReviewFindingsValidationMissingFocusedValidationTestPaths }
+    from '../../../../src/gates/review/review-findings-validation-artifact';
+import { buildCopyPasteReviewerLaunchPrompt } from '../../../../src/cli/commands/gate-review-handlers/launch/reviewer-handoff-support';
+import { readReviewerReportTemplate } from '../../cli/commands/gates/review-launch/reviewer-report-from-prompt';
+import { getSafeWorktreePathState } from '../../../../src/gates/workspace/worktree-path-state';
+import { writeReviewedTreeDeltaBase } from '../../../../src/gates/review-remediation/reviewed-tree-delta-base';
+import { validateFindingsOnlyReviewOutput } from '../../../../src/cli/commands/gate-review-handlers/result/review-findings-output-validation';
 
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
@@ -270,6 +281,15 @@ test('review findings JSON schema models nested sections for machine validation'
     assert.ok(violations.some((entry) => entry.includes('$.residual_risks[0].id must match')));
 });
 
+test('the published schema refuses a coverage entry without evidence', () => {
+    const report = validReport();
+    const [entry] = (report.coverage_ledger as { entries: Array<Record<string, unknown>> }).entries;
+    entry.obligation_id = 'CATEGORY-INPUT-VALIDATION';
+    assert.deepEqual(jsonSchemaViolations(report), []);
+    entry.evidence = [];
+    assert.ok(jsonSchemaViolations(report).some((violation) => violation.includes('entries[0].evidence must contain at least 1 item')));
+});
+
 test('validateReviewFindingsReport accepts empty findings only with complete coverage evidence', () => {
     const result = validateReviewFindingsReport(validReport(), validationOptions);
 
@@ -286,7 +306,7 @@ test('validateReviewFindingsReport accepts empty findings only with complete cov
     assert.deepEqual(result.violations, []);
 });
 
-test('validateReviewFindingsReport authenticates complete DELTA execution coverage', () => {
+test('validateReviewFindingsReport authenticates complete DELTA execution coverage from the launch prompt', () => {
     const coverageContract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'] });
     const reviewExecutionContract: ReviewRemediationReviewContract = {
         ...INITIAL_REVIEW_EXECUTION_CONTRACT,
@@ -304,10 +324,22 @@ test('validateReviewFindingsReport authenticates complete DELTA execution covera
             resolvable_finding_ids_sha256: HASH_A
         }
     };
-    const template = JSON.parse(buildReviewerFindingsOutputTemplateJson({
+    const reportTemplateJson = buildReviewerFindingsOutputTemplateJson({
         taskId: 'T-979-1', reviewType: 'code', reviewContextSha256: HASH_A,
         treeStateSha256: HASH_B, coverageContract, reviewExecutionContract
-    }));
+    });
+    const prompt = buildCopyPasteReviewerLaunchPrompt({
+        repoRoot: process.cwd(), taskId: 'T-979-1', reviewType: 'code',
+        rolePromptPath: null, rolePromptSha256: null,
+        reviewerPromptPath: 'reviewer-prompt.md', reviewerPromptSha256: HASH_A,
+        promptTemplatePath: 'prompt-template.md', promptTemplateSha256: HASH_A,
+        outputTemplatePath: 'output-template.json', outputTemplateSha256: HASH_B,
+        evidenceManifestPath: 'evidence-manifest.json', evidenceManifestSha256: HASH_B,
+        reviewContextPath: 'context.json', reviewOutputPath: 'review.json', reportTemplateJson
+    });
+    const template = readReviewerReportTemplate(prompt);
+    assert.deepEqual(Object.keys(template), Object.keys(reviewFindingsReportJsonSchema.properties));
+    assert.deepEqual(Object.keys(template.findings as object), Object.keys(reviewFindingsReportJsonSchema.definitions.findings_by_severity.properties));
     const report = validReport();
     report.review_execution = template.review_execution;
     const result = validateReviewFindingsReport(report, {
@@ -383,12 +415,85 @@ test('validateReviewFindingsReport rejects a missing review execution declaratio
     assert.ok(result.violations.includes('review_execution is required.'));
 });
 
+test('reviewer instructions and the JSON example explain ordinary and reserved finding ids', () => {
+    const options = {
+        taskId: 'T-979-1', reviewType: 'code', reviewContextSha256: HASH_A, treeStateSha256: HASH_B,
+        coverageContract: buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'] })
+    };
+    const rule = 'Number ordinary findings F-001 through F-999. F-000 is reserved exclusively for the canonical missing-focused-validation marker.';
+    const prompt = buildReviewerFindingsPromptContractMarkdown(options);
+    assert.ok(prompt.includes(rule));
+    const { reviewer_notes: notes } = JSON.parse(buildReviewerFindingsOutputTemplateJson(options));
+    assert.match(notes[0], /Active finding object shape: \{"id":"F-001"/u);
+    assert.equal(notes[1], rule);
+    assert.doesNotMatch(prompt, /Do not renumber prior findings/u);
+});
+
+test('DELTA reviewer instructions name the prior finding ids to keep and the ids new findings must avoid', () => {
+    const coverageContract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'] });
+    const reviewExecutionContract = {
+        ...INITIAL_REVIEW_EXECUTION_CONTRACT,
+        mode: 'DELTA' as const,
+        finding_reconciliation: {
+            ...INITIAL_REVIEW_EXECUTION_CONTRACT.finding_reconciliation,
+            baseline_finding_ids: ['F-001', 'F-002', 'F-003'],
+            resolvable_finding_ids: ['F-002', 'F-003'],
+            protected_open_finding_ids: ['F-001']
+        }
+    };
+    const prompt = buildReviewerFindingsPromptContractMarkdown({
+        taskId: 'T-979-1', reviewType: 'code', reviewContextSha256: HASH_A, treeStateSha256: HASH_B,
+        coverageContract, reviewExecutionContract
+    });
+    assert.ok(prompt.includes('Do not renumber prior findings: keep the prior id for each inspected prior finding that remains open '
+        + '(F-002, F-003) and give each new finding an id that no prior finding uses (prior ids: F-001, F-002, F-003).'), prompt);
+});
+
+test('preserves the reviewer minimum fix profile and rejects unknown values', () => {
+    const report = validReport();
+    const findings = report.findings as Record<string, Array<Record<string, unknown>>>;
+    findings.low = [{
+        id: 'F-001', title: 'Typo in help', description: 'Help contains a typo.',
+        evidence: [evidence()], coverage_obligation_ids: ['FILE-001'], minimum_fix_profile: 'free'
+    }];
+    const ledger = report.coverage_ledger as { entries: Array<Record<string, unknown>> };
+    ledger.entries[0].finding_ids = ['F-001'];
+    const result = validateReviewFindingsReport(report, validationOptions);
+    assert.equal(result.valid, true, result.violations.join('\n'));
+    assert.equal(result.report?.findings.low[0].minimum_fix_profile, 'free');
+    findings.low[0].minimum_fix_profile = 'unknown';
+    assert.equal(validateReviewFindingsReport(report, validationOptions).valid, false);
+});
+
+test('ordinary finding ids accept F-001 through F-999 and reject F-000 without renumbering', () => {
+    for (const id of ['F-001', 'F-999', 'F-000']) {
+        const report = validReport();
+        const findings = report.findings as Record<string, Array<Record<string, unknown>>>;
+        findings.medium = [{
+            id, title: 'Parser drops invalid rows', description: 'Malformed input is silently discarded.',
+            evidence: [evidence()], coverage_obligation_ids: ['FILE-001']
+        }];
+        const ledger = report.coverage_ledger as { entries: Array<Record<string, unknown>> };
+        ledger.entries[0].finding_ids = [id];
+        const result = validateReviewFindingsReport(report, validationOptions);
+        assert.equal(findings.medium[0].id, id);
+        if (id === 'F-000') {
+            assert.equal(result.valid, false);
+            assert.ok(result.violations.some(entry => entry.includes('F-000 is reserved for the exact canonical')));
+        } else {
+            assert.equal(result.valid, true, result.violations.join('\n'));
+            assert.equal(result.report?.findings.medium[0].id, id);
+        }
+    }
+});
+
 test('validateReviewFindingsReport accepts F-000 only with post-attempt focused command evidence', () => {
     const result = validateReviewFindingsReport(missingFocusedValidationReport(), validationOptions);
 
     assert.equal(result.valid, true, result.violations.join('\n'));
     assert.equal(result.report?.validation_notes[0]?.command, 'node --test tests/node/example.test.ts');
     assert.equal(result.report?.validation_notes[0]?.command_outcome, 'unavailable');
+    assert.equal(result.report?.findings.medium[0].id, 'F-000');
 });
 
 test('validateReviewFindingsReport accepts a non-test focused validation target', () => {
@@ -504,17 +609,14 @@ test('validateReviewFindingsReport keeps the canonical F-000 marker case-sensiti
     assert.ok(result.violations.some((entry) => entry.includes('exact canonical missing-focused-validation marker')));
 });
 
-test('validateReviewFindingsReport rejects focused commands with unrelated additional targets', () => {
+test('validateReviewFindingsReport rejects unsafe or unresolved focused target operands', () => {
     const commands = [
-        'node --test tests/node/example.test.ts tests/node/other.test.ts',
-        'node tools/validate-contract.js api/openapi.yaml api/other.yaml',
         'node --test tests/node/example.test.ts tests/node/*.test.ts',
         'node --test tests/node/example.test.ts not-a-target',
         'node --test "./" tests/node/example.test.ts',
         'node --test "" tests/node/example.test.ts',
         'node --test tests/node/example.test.ts tests/../outside.test.ts',
-        'node --test tests/node/example.test.ts C:outside.test.ts',
-        'node --test --test-name-pattern="parser branch|schema branch" tests/node/example.test.ts tests/node/other.test.ts'
+        'node --test tests/node/example.test.ts C:outside.test.ts'
     ];
     const results = commands.map((command) => {
         const report = validReport();
@@ -537,6 +639,20 @@ test('validateReviewFindingsReport rejects focused commands with unrelated addit
         };
     });
     assert.deepEqual(results, commands.map((command) => ({ command, valid: false, targetViolation: true })));
+});
+
+test('focused command syntax permits more than one declared concrete target', () => {
+    for (const command of [
+        'node --test tests/node/example.test.ts tests/node/other.test.ts',
+        'node tools/validate-contract.js api/openapi.yaml api/other.yaml',
+        'node --test --test-name-pattern="parser branch|schema branch" tests/node/example.test.ts tests/node/other.test.ts'
+    ]) {
+        const report = validReport();
+        report.validation_notes = [{ id: 'N-001', topic: 'focused-self-validation', note: 'Check both related task targets.',
+            command, command_outcome: 'passed', diagnostics: 'The command returned zero for both task targets.', evidence: [evidence()] }];
+        const result = validateReviewFindingsReport(report, validationOptions);
+        assert.equal(result.valid, true, result.violations.join('\n'));
+    }
 });
 
 test('validateReviewFindingsReport accepts one focused target with selector option values', () => {
@@ -1666,7 +1782,29 @@ for (const channel of ['finding', 'risk'] as const) {
     });
 }
 
-test('validateReviewFindingsReport rejects conflicting F-000 marker targets across title and description', () => {
+test('canonical focused markers retain every target in one JSON evidence-only finding', () => {
+    const targets = ['probes/Покупка.orbit', 'satellites/Refund.quasar', 'archives/Related.nebula'];
+    const markers = targets.map(target => `[garda:evidence-only:missing-focused-validation] target=${target}; action=run-and-record-focused-validation`);
+    const report = missingFocusedValidationReport();
+    const finding = (report.findings as Record<string, Array<Record<string, unknown>>>).medium[0];
+    finding.title = markers[0]; finding.description = markers.slice(1).join('\n');
+    const note = (report.validation_notes as Array<Record<string, unknown>>)[0];
+    note.command = `node --test ${targets.map(target => JSON.stringify(target)).join(' ')}`;
+    note.evidence = targets.map(target => evidence('src/example.ts:10', `The changed parser branch is covered by ${target}, which motivated this focused attempt.`));
+    const result = validateReviewFindingsReport(report, validationOptions);
+    assert.equal(result.valid, true, result.violations.join('\n'));
+    assert.ok(result.report);
+    assert.deepEqual(findJsonReviewMissingFocusedValidationTestPaths(result.report), targets);
+    const artifact = buildReviewFindingsValidationArtifact({ taskId: 'T-979-1', reviewType: 'code',
+        validation: { ...result, detected: true, coverage_validation: null } });
+    assert.deepEqual(findReviewFindingsValidationMissingFocusedValidationTestPaths(artifact), [...targets].sort());
+    note.command = `node --test ${JSON.stringify(targets[0])}`;
+    const partial = validateReviewFindingsReport(report, validationOptions);
+    assert.equal(partial.valid, false, 'Every declared marker needs its own associated attempt.');
+    assert.ok(partial.violations.some(reason => reason.includes(targets[2])));
+});
+
+test('validateReviewFindingsReport requires an associated attempt for every F-000 marker target', () => {
     const sameTargetReport = missingFocusedValidationReport();
     const sameTargetFinding = (sameTargetReport.findings as Record<string, Array<Record<string, unknown>>>).medium[0];
     sameTargetFinding.description = sameTargetFinding.title;
@@ -1681,7 +1819,6 @@ test('validateReviewFindingsReport rejects conflicting F-000 marker targets acro
     const conflictingResult = validateReviewFindingsReport(conflictingReport, validationOptions);
 
     assert.equal(conflictingResult.valid, false);
-    assert.ok(conflictingResult.violations.some((entry) => entry.includes('must not declare different')));
     assert.ok(conflictingResult.violations.some((entry) => entry.includes("target 'api/openapi.yaml'")));
 });
 
@@ -2496,6 +2633,38 @@ test('validateReviewFindingsReport rejects unauthenticated validation-note evide
     assert.ok(result.violations.some((entry) => entry.includes(
         "validation_notes[0].evidence[0].location 'tests/example.test.ts:20' is outside the code review evidence domain"
     )));
+});
+
+test('finished review uses the reviewed lines for both findings and coverage after the file shrinks', t => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-reviewed-lines-'));
+    t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+    const taskId = 'T-979-1', reviewType = 'code', file = 'src/example.ts';
+    fs.mkdirSync(path.join(repoRoot, 'src'));
+    fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, file), 'run();\n'.repeat(20));
+    const reviewContext = { tree_state: { use_staged: false, tree_state_sha256: HASH_B,
+        entries: [{ path: file, worktree: getSafeWorktreePathState(repoRoot, file) }] } };
+    writeReviewedTreeDeltaBase({ repoRoot, taskId, reviewType, changedFiles: [file], reviewContext });
+    fs.writeFileSync(path.join(repoRoot, file), 'run();\n');
+    const coverageContract = buildReviewCoverageContract({ reviewType, changedFiles: [file], categoryIds: ['schema'] });
+    const report = validReport();
+    report.coverage_ledger = { coverage_contract_sha256: coverageContract.contract_sha256,
+        entries: coverageContract.obligations.map((obligation, index) => ({
+            obligation_id: obligation.id,
+            evidence: [evidence('src/example.ts:10', `Reviewed file evidence covers ${obligation.kind} obligation ${index + 1}.`)],
+            finding_ids: []
+        })) };
+    const content = JSON.stringify(report);
+    const check = (reviewContent: string) => validateFindingsOnlyReviewOutput({
+        repoRoot, taskId, reviewType, reviewContext, reviewContent, coverageContract, reviewContextSha256: HASH_A,
+        reviewTreeStateSha256: HASH_B, expectedReviewExecutionContract: INITIAL_REVIEW_EXECUTION_CONTRACT,
+        preflight: { changed_files: [file] }, artifactPath: 'review.json'
+    });
+    const valid = check(content);
+    assert.ok(valid.valid, valid.violations.join('\n'));
+    const invalid = check(content.replaceAll('example.ts:10', 'example.ts:21'));
+    assert.ok(invalid.violations.some(message => message.includes('validation_notes') && message.includes('reviewed file line count 20')));
+    assert.ok(invalid.violations.some(message => message.includes('Coverage obligation') && message.includes('reviewed file line count 20')));
 });
 
 test('validateReviewFindingsContract authenticates non-ledger evidence line numbers', () => {

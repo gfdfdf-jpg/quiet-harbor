@@ -3,9 +3,16 @@ import * as path from 'node:path';
 import { formatActiveTaskQueueTable, parseCanonicalActiveTaskQueue, parseTaskMdTableRow, replaceTaskMdTableCell } from '../../core/task-md-table';
 import { formatTaskQueueStatusCell } from '../../core/active-task-state';
 import { readTaskQueueStatusToken } from '../../core/task-queue/task-queue-status';
-import { assertValidTaskId, inspectTaskEventFile } from '../../gate-runtime/task-events';
+import {
+    assertValidTaskId, inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, isSignedTaskEvent, signedTaskHistoryEvents
+} from '../../gate-runtime/task-events';
+import { parseKnownReviewArtifactTaskId, isCanonicalTaskId } from '../../core/task-ids';
+import { collectSnapshotBackedReviewTypeIdsByTask, parseSnapshotAuthorizedReviewArtifactFileName } from '../../gate-runtime/reviews-index';
+import { sha256CanonicalJson } from '../../policy/effective-review-canonical-hash';
+import { resolveEffectiveReviewLaneSetOrLegacy } from '../../policy/effective-review-lane-set';
 import { isPlainRecord } from '../../core/records';
-import { serializeSemanticCycleValue } from '../semantic-cycle-resume/semantic-cycle-snapshot';
+import { statFileIdentitySync } from '../../core/file-stat';
+import { readNativeRealpath } from '../../core/paths';
 import { readCurrentGitWorkspaceSnapshot } from '../scope/docs-only-delta-readiness';
 import { getWorkspaceSnapshot } from '../compile/compile-gate';
 import { readHeadSha } from '../workspace/workspace-snapshot-cache';
@@ -38,9 +45,15 @@ export interface CloseoutRecoveryEventSignature {
 const recoveryOutput = /-(?:final-closeout|final-user-report|completion-gate)(?:\.|-)/u;
 const recoveryBindingChanged = 'Closeout metadata recovery bindings changed during finalization.';
 
-function bindReferencedFiles(repoRoot: string, taskId: string, value: unknown, files: Record<string, string>): void {
+function artifactIdentity(file: string): string {
+    const stat = statFileIdentitySync(file, { bigint: true });
+    return stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : readNativeRealpath(file);
+}
+
+function bindReferencedFiles(repoRoot: string, taskId: string, value: unknown, files: Record<string, string>,
+    onReferencedFile: (file: string) => void): void {
     if (Array.isArray(value)) {
-        for (const entry of value) bindReferencedFiles(repoRoot, taskId, entry, files);
+        for (const entry of value) bindReferencedFiles(repoRoot, taskId, entry, files, onReferencedFile);
     } else if (isPlainRecord(value)) {
         for (const [key, entry] of Object.entries(value)) {
             if ((key === 'path' || key.endsWith('_path')) && typeof entry === 'string' && entry) {
@@ -55,8 +68,9 @@ function bindReferencedFiles(repoRoot: string, taskId: string, value: unknown, f
                     const hash = fileSha256(filePath);
                     if (!hash) throw new Error('Referenced evidence changed or is unreadable.');
                     files[relativePath] = hash;
+                    onReferencedFile(filePath);
                 }
-            } else bindReferencedFiles(repoRoot, taskId, entry, files);
+            } else bindReferencedFiles(repoRoot, taskId, entry, files, onReferencedFile);
         }
     }
 }
@@ -70,7 +84,9 @@ function readTaskDocumentBinding(repoRoot: string, taskId: string, originalRows?
     const content = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
     const rows = new Map(parseCanonicalActiveTaskQueue(content).rows.map(row => [row.lineIndex, row]));
     const events = collectOrderedTimelineEvents(joinOrchestratorPath(repoRoot, `runtime/task-events/${taskId}.jsonl`), []);
-    const records = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId, events: events.map(event => ({ ...event })) }).records;
+    // Defect records come from signed events only: an edited legacy prefix must not plant a follow-up id.
+    const records = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId,
+        events: signedTaskHistoryEvents(events).map(event => ({ ...event })) }).records;
     const followUps = new Set(records.map(record => record.follow_up_task_id));
     let problemSectionLevel: number | null = null;
     let problemSectionFound = false;
@@ -120,6 +136,19 @@ function readTaskRows(repoRoot: string): Record<string, string> {
     return rows;
 }
 
+function isDescendantArtifact(name: string, taskId: string, lanes: ReadonlyMap<string, readonly string[]>,
+    projectMemory: boolean): boolean {
+    const owner = projectMemory
+        ? parseKnownReviewArtifactTaskId(name, ['-impact.json', '-update.json'])
+        : parseSnapshotAuthorizedReviewArtifactFileName(name, lanes)?.taskId;
+    // A custom parent lane can also spell a descendant's lane. Neither filename nor mutable JSON settles that tie.
+    if (!projectMemory && !owner && parseSnapshotAuthorizedReviewArtifactFileName(name, lanes, taskId)?.taskId === taskId) {
+        throw new Error('Recovery artifact ownership is ambiguous.');
+    }
+    // Unknown formats stay bound. Explicit path references are always bound separately by bindReferencedFiles.
+    return Boolean(owner?.startsWith(`${taskId}-`) && isCanonicalTaskId(owner));
+}
+
 function readRecoveryState(repoRoot: string, taskId: string, preflightPath: string,
     taskBinding: { verifiedDocument?: string; originalRows?: Record<string, string> } = {}): string {
     const observedWorkspace = readCurrentGitWorkspaceSnapshot(repoRoot, true);
@@ -146,17 +175,48 @@ function readRecoveryState(repoRoot: string, taskId: string, preflightPath: stri
         joinOrchestratorPath(repoRoot, 'live/config/'), joinOrchestratorPath(repoRoot, 'live/skills/')];
     const protectedFiles = scanProtectedPathHashes(repoRoot, roots, { readOnly: true, noCache: true });
     const artifacts: Record<string, string> = {};
-    for (const directory of [path.dirname(preflightPath), joinOrchestratorPath(repoRoot, 'runtime/project-memory')]) {
+    const pendingJson = new Set<string>();
+    const descendantJson = new Set<string>();
+    const reviewsRoot = path.dirname(path.resolve(preflightPath));
+    const reviewNames = fs.readdirSync(reviewsRoot).sort();
+    const lanes = new Map([[taskId, resolveEffectiveReviewLaneSetOrLegacy(preflight).all_review_ids]]);
+    if (reviewNames.some(name => name.startsWith(`${taskId}-`) && name.endsWith('-preflight.json') && name !== `${taskId}-preflight.json`)) {
+        for (const [owner, ids] of collectSnapshotBackedReviewTypeIdsByTask(reviewsRoot)) {
+            if (owner.startsWith(`${taskId}-`)) lanes.set(owner, ids);
+        }
+    }
+    const memoryRoot = joinOrchestratorPath(repoRoot, 'runtime/project-memory');
+    const directories = [reviewsRoot, memoryRoot];
+    for (const directory of directories) {
         if (!fs.existsSync(directory)) continue;
-        for (const name of fs.readdirSync(directory).sort()) {
+        for (const name of directory === reviewsRoot ? reviewNames : fs.readdirSync(directory).sort()) {
             if (!name.startsWith(`${taskId}-`) || recoveryOutput.test(name) || !/\.(?:json|md|log)$/u.test(name)) continue;
             const artifactPath = path.join(directory, name);
+            if (isDescendantArtifact(name, taskId, lanes, directory === memoryRoot)) {
+                if (name.endsWith('.json') && isPathRealpathInsideRoot(artifactPath, repoRoot) && fs.existsSync(artifactPath)) {
+                    descendantJson.add(artifactIdentity(artifactPath));
+                }
+                continue;
+            }
             if (!isPathRealpathInsideRoot(artifactPath, repoRoot)) throw new Error('Recovery artifact escapes the workspace.');
             const hash = fileSha256(artifactPath);
             if (!hash) throw new Error('Recovery artifact is unreadable or changed while hashing.');
             artifacts[normalizePath(path.relative(repoRoot, artifactPath))] = hash;
-            if (name.endsWith('.json')) bindReferencedFiles(repoRoot, taskId, JSON.parse(fs.readFileSync(artifactPath, 'utf8')), artifacts);
+            if (name.endsWith('.json')) pendingJson.add(artifactPath);
         }
+    }
+    // Match the file, not the spelling of an explicit link (case variants, symlinks or hard links).
+    // Only descendants from the original scan may extend the queue. Set iteration terminates even for cycles.
+    const enqueueReferenced = (file: string) => {
+        if (descendantJson.size && descendantJson.has(artifactIdentity(file))) pendingJson.add(file);
+    };
+    for (const file of pendingJson) {
+        if (!isPathRealpathInsideRoot(file, repoRoot)) throw new Error('Recovery artifact escapes the workspace.');
+        const contents = fs.readFileSync(file, 'utf8');
+        if (stringSha256(contents) !== artifacts[normalizePath(path.relative(repoRoot, file))]) {
+            throw new Error('Recovery artifact changed before reference binding.');
+        }
+        bindReferencedFiles(repoRoot, taskId, JSON.parse(contents), artifacts, enqueueReferenced);
     }
     const preflightHash = fileSha256(preflightPath);
     if (!preflightHash) throw new Error('Recovery preflight is unreadable.');
@@ -164,7 +224,7 @@ function readRecoveryState(repoRoot: string, taskId: string, preflightPath: stri
     const runtime = { root: runtimeRoot, node: process.version, platform: process.platform, architecture: process.arch,
         files: scanProtectedPathHashes(runtimeRoot, ['.'], { readOnly: true, noCache: true }) };
     const taskDocument = taskBinding.verifiedDocument ?? readTaskDocumentBinding(repoRoot, taskId, taskBinding.originalRows);
-    return stringSha256(serializeSemanticCycleValue({ head, workspace, checkedFiles, protectedFiles, runtime, artifacts, preflightHash, taskDocument })) as string;
+    return sha256CanonicalJson({ head, workspace, checkedFiles, protectedFiles, runtime, artifacts, preflightHash, taskDocument });
 }
 function assertRecoveryTimeline(repoRoot: string, proof: LinkageRecoveryProof, prefix: string,
     expectedEvents: readonly CloseoutRecoveryEventSignature[]): void {
@@ -172,8 +232,9 @@ function assertRecoveryTimeline(repoRoot: string, proof: LinkageRecoveryProof, p
     const content = fs.readFileSync(timelinePath, 'utf8');
     const suffix = content.slice(prefix.length).split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
     const capture = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId: proof.task_id,
-        events: content.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>) });
-    if (!content.startsWith(prefix) || inspectTaskEventFile(timelinePath, proof.task_id).status !== 'PASS'
+        events: signedTaskHistoryEvents(content.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)) });
+    // The checked suffix is appended after the signed chain began, so a legacy-prefixed history is a genuine PASS.
+    if (!content.startsWith(prefix) || !isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timelinePath, proof.task_id).status)
         || suffix.length !== expectedEvents.length || suffix.some((event, index) => {
             const expected = expectedEvents[index];
             const details = isPlainRecord(event.details) ? event.details : {};
@@ -225,7 +286,8 @@ export function captureCloseoutRecoverySnapshot(repoRoot: string, taskId: string
         assertValidTaskId(taskId);
         if (requireInvalidLinkage) {
             const events = collectOrderedTimelineEvents(joinOrchestratorPath(repoRoot, `runtime/task-events/${taskId}.jsonl`), []);
-            if (buildOrchestratorDefectCaptureSummary({ repoRoot, taskId, events: events.map(event => ({ ...event })) }).status !== 'INVALID') return null;
+            if (buildOrchestratorDefectCaptureSummary({ repoRoot, taskId,
+                events: signedTaskHistoryEvents(events).map(event => ({ ...event })) }).status !== 'INVALID') return null;
         }
         return { schema_version: 1, task_id: taskId, preflight_path: normalizePath(path.resolve(preflightPath)),
             state_sha256: readRecoveryState(repoRoot, taskId, preflightPath, { originalRows }), task_rows: readTaskRows(repoRoot) };
@@ -235,7 +297,9 @@ export function captureCloseoutRecoverySnapshot(repoRoot: string, taskId: string
 }
 export function buildCloseoutFailure(message: string, summary: TaskAuditSummaryResult): Error {
     const capture = summary.final_closeout.orchestrator_defect_capture;
-    return summary.integrity_status === 'PASS' && summary.gates.every(gate => gate.status === 'PASS') && summary.blockers.length === 1
+    // The audit reads defect records from signed events only, so a legacy-prefixed history keeps the linkage recovery.
+    return isAuthenticatedTaskHistoryStatus(summary.integrity_status) && summary.gates.every(gate => gate.status === 'PASS')
+        && summary.blockers.length === 1
         && summary.blockers[0].gate === 'orchestrator-defect-capture' && capture?.status === 'INVALID'
         ? new CloseoutLinkageFailure(message, capture.records)
         : new Error(message);
@@ -244,7 +308,7 @@ export function getCloseoutLinkageRecoveryProof(error: unknown, snapshot: Recove
     repoRoot: string): LinkageRecoveryProof | null {
     if (!(error instanceof CloseoutLinkageFailure) || !snapshot) return null;
     const current = captureCloseoutRecoverySnapshot(repoRoot, snapshot.task_id, snapshot.preflight_path, false, snapshot.task_rows);
-    return current && serializeSemanticCycleValue(current) === serializeSemanticCycleValue(snapshot)
+    return current && sha256CanonicalJson(current) === sha256CanonicalJson(snapshot)
         ? { ...snapshot, defects: error.defects }
         : null;
 }
@@ -268,10 +332,11 @@ export function readCloseoutLinkageRecovery(repoRoot: string, taskId: string, pr
 function readCloseoutLinkageRecoveryFromSnapshot(repoRoot: string, taskId: string, preflightPath: string,
     timelinePath: string): LinkageRecoveryProof | null {
     try {
-        if (inspectTaskEventFile(timelinePath, taskId).status !== 'PASS') return null;
+        if (!isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timelinePath, taskId).status)) return null;
         const errors: string[] = [];
         const events = collectOrderedTimelineEvents(timelinePath, errors);
-        const failure = [...events].reverse().find(event => event.event_type === 'COMPLETION_GATE_FAILED');
+        // Only a signed failure carries the recovery proof; an unsigned legacy prefix authenticates nothing.
+        const failure = [...events].reverse().find(event => event.event_type === 'COMPLETION_GATE_FAILED' && isSignedTaskEvent(event));
         const proof = failure?.details?.closeout_linkage_recovery;
         if (errors.length || !failure || failure.details?.outcome !== 'FINALIZATION_FAILED' || !isPlainRecord(proof)
             || proof.schema_version !== 1 || proof.task_id !== taskId
@@ -281,7 +346,8 @@ function readCloseoutLinkageRecoveryFromSnapshot(repoRoot: string, taskId: strin
         const later = events.filter(event => event.sequence > failure.sequence);
         if (!later.some(event => event.event_type === 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED')
             || later.some(event => !['ORCHESTRATOR_DEFECT_ACKNOWLEDGED', 'CLOSEOUT_METADATA_RETRY_STARTED'].includes(event.event_type))) return null;
-        const capture = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId, events: events.map(event => ({ ...event })) });
+        const capture = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId,
+            events: signedTaskHistoryEvents(events).map(event => ({ ...event })) });
         if (capture.status !== 'CAPTURED' || !correctedRecordsAreBound(proof.defects as OrchestratorDefectCaptureRecord[], capture.records)) return null;
         const current = captureCloseoutRecoverySnapshot(repoRoot, taskId, preflightPath, false, proof.task_rows as Record<string, string>);
         if (!current || current.state_sha256 !== proof.state_sha256) return null;

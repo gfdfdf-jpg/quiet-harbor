@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import type { ReviewCycleGuardEvaluation } from '../../core/review-cycle-guard';
-import { collectOrderedTimelineEvents } from '../completion/completion-evidence';
+import { collectOrderedTimelineEvents, type TimelineEventEntry } from '../completion/completion-evidence';
 import {
     fileSha256,
     isPathInsideRoot,
@@ -71,16 +71,34 @@ export interface ReviewCycleContinuationReviewPhase {
     pending_required_review_types: string[];
 }
 
-const EXPIRING_EVENT_TYPES = new Set([
+const TERMINAL_EVENT_TYPES = new Set([
     'TASK_DONE',
     'TASK_BLOCKED',
     'TASK_RESET',
     'TASK_DISCARDED',
-    'COHERENT_CYCLE_RESTARTED',
-    'REVIEW_CYCLE_RESTARTED',
-    'PREFLIGHT_CLASSIFIED',
     'COMPLETION_GATE_PASSED'
 ]);
+const CYCLE_RESTART_EVENT_TYPES = new Set(['COHERENT_CYCLE_RESTARTED', 'REVIEW_CYCLE_RESTARTED']);
+
+// The approval covers the rework it was given for and the one review cycle that rework opens. Preflight
+// refreshes and the first cycle restart after the approval are part of that cycle; a second restart starts
+// another cycle. Failed reviews and review counts expire the approval separately.
+function findExpiringEvent<T extends { sequence: number; event_type: string }>(timeline: T[], approvalSequence: number): T | undefined {
+    let restarts = 0;
+    return timeline.find((event) => {
+        if (event.sequence <= approvalSequence) {
+            return false;
+        }
+        if (TERMINAL_EVENT_TYPES.has(event.event_type)) {
+            return true;
+        }
+        if (CYCLE_RESTART_EVENT_TYPES.has(event.event_type)) {
+            restarts += 1;
+            return restarts > 1;
+        }
+        return false;
+    });
+}
 
 function asNonNegativeInteger(value: unknown): number | null {
     return typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -251,22 +269,26 @@ function normalizeArtifact(payload: Record<string, unknown>): ReviewCycleContinu
     return artifact;
 }
 
-export function findReviewCycleContinuationApprovalInCurrentAttempt(params: {
-    eventsRoot: string;
-    taskId: string;
-}): ReviewCycleContinuationApprovalEventState {
-    const timelineErrors: string[] = [];
-    const timeline = collectOrderedTimelineEvents(path.join(params.eventsRoot, `${params.taskId}.jsonl`), timelineErrors);
+function currentApproval(timeline: TimelineEventEntry[]): TimelineEventEntry | undefined {
     let latestTaskModeSequence = 0;
     for (const event of timeline) {
         if (event.event_type === 'TASK_MODE_ENTERED') {
             latestTaskModeSequence = event.sequence;
         }
     }
-    const approvalEvent = [...timeline].reverse().find((event) => {
+    return [...timeline].reverse().find((event) => {
         return event.sequence > latestTaskModeSequence
             && event.event_type === REVIEW_CYCLE_CONTINUATION_EVENT;
     });
+}
+
+export function findReviewCycleContinuationApprovalInCurrentAttempt(params: {
+    eventsRoot: string;
+    taskId: string;
+}): ReviewCycleContinuationApprovalEventState {
+    const timelineErrors: string[] = [];
+    const timeline = collectOrderedTimelineEvents(path.join(params.eventsRoot, `${params.taskId}.jsonl`), timelineErrors);
+    const approvalEvent = currentApproval(timeline);
     if (!approvalEvent) {
         return {
             exists: false,
@@ -284,6 +306,88 @@ export function findReviewCycleContinuationApprovalInCurrentAttempt(params: {
     };
 }
 
+function readContinuationArtifact(artifactPath: string): { artifact: ReviewCycleContinuationArtifact } | { violation: string } {
+    let payload: unknown;
+    try {
+        payload = JSON.parse(fs.readFileSync(artifactPath, 'utf8')) as unknown;
+    } catch (error: unknown) {
+        return { violation: `review-cycle continuation artifact is unreadable JSON: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    if (!isPlainRecord(payload)) {
+        return { violation: 'review-cycle continuation artifact is not a JSON object' };
+    }
+    let artifact: ReviewCycleContinuationArtifact | null;
+    try {
+        artifact = normalizeArtifact(payload);
+    } catch (error: unknown) {
+        return { violation: `review-cycle continuation artifact decision is invalid: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    return artifact ? { artifact } : { violation: 'review-cycle continuation artifact does not match the one-shot schema' };
+}
+
+interface ContinuationUsage {
+    status: 'ACTIVE' | 'EXPIRED';
+    reason: string;
+    remainingTotal: number;
+    remainingFailed: number;
+}
+
+function expiredUsage(reason: string, remainingTotal = 0): ContinuationUsage {
+    return { status: 'EXPIRED', reason, remainingTotal, remainingFailed: 0 };
+}
+
+/** What is left of the approved extra cycle after the reviews recorded since the approval. */
+function assessContinuationUsage(
+    { baseline, allowance }: Pick<ReviewCycleContinuationArtifact, 'baseline' | 'allowance'>,
+    evaluation: Pick<ReviewCycleGuardEvaluation, 'total_non_test_review_count' | 'failed_non_test_review_count'>,
+    reviewPhase: ReviewCycleContinuationReviewPhase | undefined
+): ContinuationUsage {
+    const allowedTotal = baseline.total_non_test_review_count + allowance.additional_total_non_test_review_attempts;
+    const allowedFailed = baseline.failed_non_test_review_count + allowance.additional_failed_non_test_reviews;
+    const currentTotal = evaluation.total_non_test_review_count;
+    const currentFailed = evaluation.failed_non_test_review_count;
+    if (currentTotal < baseline.total_non_test_review_count || currentFailed < baseline.failed_non_test_review_count) {
+        return expiredUsage('review-cycle continuation expired because current review counts are below its approval baseline');
+    }
+    if (currentFailed >= allowedFailed) {
+        return expiredUsage(
+            `review-cycle continuation expired after a failed non-test review cycle: ` +
+            `failed_non_test_reviews=${currentFailed}/${allowedFailed}`,
+            Math.max(0, allowedTotal - currentTotal)
+        );
+    }
+    if (reviewPhase && normalizeStringList(reviewPhase.required_review_types).length > 0) {
+        const pendingRequiredReviewTypes = normalizeStringList(reviewPhase.pending_required_review_types);
+        return pendingRequiredReviewTypes.length > 0 ? {
+            status: 'ACTIVE',
+            reason:
+                'one-shot review-cycle continuation is active for the current required review phase: ' +
+                `pending_required_reviews=${pendingRequiredReviewTypes.join(',')}`,
+            remainingTotal: Math.max(0, allowedTotal - currentTotal),
+            remainingFailed: Math.max(0, allowedFailed - currentFailed)
+        } : {
+            status: 'ACTIVE',
+            reason: 'one-shot review-cycle continuation completed the required review phase; closeout may continue',
+            remainingTotal: 0,
+            remainingFailed: 0
+        };
+    }
+    if (currentTotal >= allowedTotal) {
+        return expiredUsage(
+            `review-cycle continuation was already used: current total_non_test_reviews=${currentTotal}/${allowedTotal}; ` +
+            `failed_non_test_reviews=${currentFailed}/${allowedFailed}`
+        );
+    }
+    return {
+        status: 'ACTIVE',
+        reason:
+            `one-shot review-cycle continuation is active: remaining_total_non_test_review_attempts=${allowedTotal - currentTotal}; ` +
+            `remaining_failed_non_test_reviews=${allowedFailed - currentFailed}`,
+        remainingTotal: allowedTotal - currentTotal,
+        remainingFailed: allowedFailed - currentFailed
+    };
+}
+
 export function assessReviewCycleContinuationEvidence(params: {
     repoRoot: string;
     reviewsRoot: string;
@@ -292,12 +396,29 @@ export function assessReviewCycleContinuationEvidence(params: {
     evaluation: ReviewCycleGuardEvaluation;
     reviewPhase?: ReviewCycleContinuationReviewPhase;
 }): ReviewCycleContinuationAssessment {
-    const artifactPath = resolveReviewCycleContinuationArtifactPath(params.repoRoot, params.taskId);
-    if (!fs.existsSync(artifactPath) || !fs.statSync(artifactPath).isFile()) {
+    const timelineErrors: string[] = [];
+    const timeline = collectOrderedTimelineEvents(path.join(params.eventsRoot, `${params.taskId}.jsonl`), timelineErrors);
+    const approvalEvent = currentApproval(timeline);
+    const details = approvalEvent?.details;
+    const recordedPath = String(details?.artifact_path || '');
+    let artifactPath: string;
+    try {
+        artifactPath = resolveReviewCycleContinuationArtifactPath(params.repoRoot, params.taskId, recordedPath);
+    } catch (error) {
+        return invalidAssessment(recordedPath, error instanceof Error ? error.message : String(error), null);
+    }
+    const normalizedArtifactPath = normalizePath(artifactPath);
+    const present = fs.existsSync(artifactPath) && fs.statSync(artifactPath).isFile();
+    const artifactSha256 = present ? fileSha256(artifactPath) : null;
+    const previousAttempt = !approvalEvent && !timelineErrors.length && artifactSha256 && timeline.some(event =>
+        event.event_type === REVIEW_CYCLE_CONTINUATION_EVENT
+        && normalizePath(event.details?.artifact_path) === normalizedArtifactPath
+        && event.details?.artifact_sha256 === artifactSha256);
+    if (!present || previousAttempt) {
         return {
             status: 'MISSING',
-            reason: `review-cycle continuation artifact is missing at ${normalizePath(artifactPath)}`,
-            artifact_path: normalizePath(artifactPath),
+            reason: `review-cycle continuation artifact is missing for the current attempt at ${normalizedArtifactPath}`,
+            artifact_path: normalizedArtifactPath,
             artifact_sha256: null,
             artifact: null,
             remaining_total_non_test_review_attempts: null,
@@ -305,48 +426,18 @@ export function assessReviewCycleContinuationEvidence(params: {
         };
     }
 
-    const artifactSha256 = fileSha256(artifactPath);
-    let payload: unknown;
-    try {
-        payload = JSON.parse(fs.readFileSync(artifactPath, 'utf8')) as unknown;
-    } catch (error: unknown) {
-        return invalidAssessment(
-            artifactPath,
-            `review-cycle continuation artifact is unreadable JSON: ${error instanceof Error ? error.message : String(error)}`,
-            artifactSha256
-        );
+    const read = readContinuationArtifact(artifactPath);
+    if ('violation' in read) {
+        return invalidAssessment(artifactPath, read.violation, artifactSha256);
     }
-    if (!isPlainRecord(payload)) {
-        return invalidAssessment(artifactPath, 'review-cycle continuation artifact is not a JSON object', artifactSha256);
-    }
-    let artifact: ReviewCycleContinuationArtifact | null;
-    try {
-        artifact = normalizeArtifact(payload);
-    } catch (error: unknown) {
-        return invalidAssessment(
-            artifactPath,
-            `review-cycle continuation artifact decision is invalid: ${error instanceof Error ? error.message : String(error)}`,
-            artifactSha256
-        );
-    }
-    if (!artifact) {
-        return invalidAssessment(artifactPath, 'review-cycle continuation artifact does not match the one-shot schema', artifactSha256);
-    }
+    const { artifact } = read;
     if (artifact.task_id !== params.taskId) {
         return invalidAssessment(artifactPath, 'review-cycle continuation artifact task_id does not match the requested task', artifactSha256, artifact);
     }
 
-    const timelineErrors: string[] = [];
-    const timeline = collectOrderedTimelineEvents(path.join(params.eventsRoot, `${params.taskId}.jsonl`), timelineErrors);
-    const normalizedArtifactPath = normalizePath(artifactPath);
-    const approvalEvent = [...timeline].reverse().find((event) => {
-        const details = event.details || {};
-        return event.event_type === REVIEW_CYCLE_CONTINUATION_EVENT
-            && String(details.decision || '') === artifact.decision
-            && String(details.artifact_sha256 || '').toLowerCase() === artifactSha256
-            && normalizePath(String(details.artifact_path || '')) === normalizedArtifactPath;
-    });
-    if (!approvalEvent) {
+    if (!approvalEvent || details?.decision !== artifact.decision
+        || String(details?.artifact_sha256 || '').toLowerCase() !== artifactSha256
+        || normalizePath(recordedPath) !== normalizedArtifactPath) {
         return invalidAssessment(
             artifactPath,
             timelineErrors.length > 0
@@ -357,100 +448,17 @@ export function assessReviewCycleContinuationEvidence(params: {
         );
     }
 
-    const expiringEvent = timeline.find((event) => event.sequence > approvalEvent.sequence && EXPIRING_EVENT_TYPES.has(event.event_type));
-    if (expiringEvent) {
-        return {
-            status: 'EXPIRED',
-            reason: `review-cycle continuation expired after ${expiringEvent.event_type}`,
-            artifact_path: normalizedArtifactPath,
-            artifact_sha256: artifactSha256,
-            artifact,
-            remaining_total_non_test_review_attempts: 0,
-            remaining_failed_non_test_reviews: 0
-        };
-    }
-
-    const allowedTotal = artifact.baseline.total_non_test_review_count + artifact.allowance.additional_total_non_test_review_attempts;
-    const allowedFailed = artifact.baseline.failed_non_test_review_count + artifact.allowance.additional_failed_non_test_reviews;
-    const currentTotal = params.evaluation.total_non_test_review_count;
-    const currentFailed = params.evaluation.failed_non_test_review_count;
-    if (currentTotal < artifact.baseline.total_non_test_review_count || currentFailed < artifact.baseline.failed_non_test_review_count) {
-        return {
-            status: 'EXPIRED',
-            reason: 'review-cycle continuation expired because current review counts are below its approval baseline',
-            artifact_path: normalizedArtifactPath,
-            artifact_sha256: artifactSha256,
-            artifact,
-            remaining_total_non_test_review_attempts: 0,
-            remaining_failed_non_test_reviews: 0
-        };
-    }
-    if (currentFailed >= allowedFailed) {
-        return {
-            status: 'EXPIRED',
-            reason:
-                `review-cycle continuation expired after a failed non-test review cycle: ` +
-                `failed_non_test_reviews=${currentFailed}/${allowedFailed}`,
-            artifact_path: normalizedArtifactPath,
-            artifact_sha256: artifactSha256,
-            artifact,
-            remaining_total_non_test_review_attempts: Math.max(0, allowedTotal - currentTotal),
-            remaining_failed_non_test_reviews: 0
-        };
-    }
-    const pendingRequiredReviewTypes = params.reviewPhase?.pending_required_review_types
-        .map((reviewType) => reviewType.trim().toLowerCase())
-        .filter(Boolean) || [];
-    const requiredReviewTypes = params.reviewPhase?.required_review_types
-        .map((reviewType) => reviewType.trim().toLowerCase())
-        .filter(Boolean) || [];
-    if (params.reviewPhase && requiredReviewTypes.length > 0) {
-        if (pendingRequiredReviewTypes.length > 0) {
-            return {
-                status: 'ACTIVE',
-                reason:
-                    'one-shot review-cycle continuation is active for the current required review phase: ' +
-                    `pending_required_reviews=${pendingRequiredReviewTypes.join(',')}`,
-                artifact_path: normalizedArtifactPath,
-                artifact_sha256: artifactSha256,
-                artifact,
-                remaining_total_non_test_review_attempts: Math.max(0, allowedTotal - currentTotal),
-                remaining_failed_non_test_reviews: Math.max(0, allowedFailed - currentFailed)
-            };
-        }
-        return {
-            status: 'ACTIVE',
-            reason: 'one-shot review-cycle continuation completed the required review phase; closeout may continue',
-            artifact_path: normalizedArtifactPath,
-            artifact_sha256: artifactSha256,
-            artifact,
-            remaining_total_non_test_review_attempts: 0,
-            remaining_failed_non_test_reviews: 0
-        };
-    }
-    if (currentTotal >= allowedTotal) {
-        return {
-            status: 'EXPIRED',
-            reason:
-                `review-cycle continuation was already used: current total_non_test_reviews=${currentTotal}/${allowedTotal}; ` +
-                `failed_non_test_reviews=${currentFailed}/${allowedFailed}`,
-            artifact_path: normalizedArtifactPath,
-            artifact_sha256: artifactSha256,
-            artifact,
-            remaining_total_non_test_review_attempts: 0,
-            remaining_failed_non_test_reviews: 0
-        };
-    }
-
+    const expiringEvent = findExpiringEvent(timeline, approvalEvent.sequence);
+    const usage = expiringEvent
+        ? expiredUsage(`review-cycle continuation expired after ${expiringEvent.event_type}`)
+        : assessContinuationUsage(artifact, params.evaluation, params.reviewPhase);
     return {
-        status: 'ACTIVE',
-        reason:
-            `one-shot review-cycle continuation is active: remaining_total_non_test_review_attempts=${allowedTotal - currentTotal}; ` +
-            `remaining_failed_non_test_reviews=${allowedFailed - currentFailed}`,
+        status: usage.status,
+        reason: usage.reason,
         artifact_path: normalizedArtifactPath,
         artifact_sha256: artifactSha256,
         artifact,
-        remaining_total_non_test_review_attempts: allowedTotal - currentTotal,
-        remaining_failed_non_test_reviews: allowedFailed - currentFailed
+        remaining_total_non_test_review_attempts: usage.remainingTotal,
+        remaining_failed_non_test_reviews: usage.remainingFailed
     };
 }

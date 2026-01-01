@@ -8,7 +8,6 @@ export type {
     LockInspectionResult,
     LockOptions,
     LockOwnerMetadata,
-    LockWaitDiagnostics,
     TaskEventLockCleanupResult,
     TaskEventLockHealth,
     TaskEventLockScanResult,
@@ -24,4 +23,3 @@ export {
 export { removeLockPathWithRetry, renameLockPathWithRetry } from './task-events-locking-release';
 export { acquireFilesystemLock, acquireFilesystemLockAsync, releaseFilesystemLock, withFilesystemLock, withFilesystemLockAsync } from './task-events-locking-acquire';
 export { cleanupStaleTaskEventLocks, scanTaskEventLocks } from './task-events-locking-health';
-export { buildLockWaitDiagnostics } from './task-events-locking-diagnostics';

@@ -15,11 +15,15 @@ import {
     asObjectRecord,
     getPackTemplateRoot,
     getBuiltinSkillPackDefinition,
-    listBuiltinSkillPacks,
-    readBaselineSkillManifest,
-    readSkillManifest,
-    collectMissingReferenceIssues
+    isRetiredBaselineSkillDirectory,
+    listBuiltinSkillPacks
 } from './skill-manifest';
+import {
+    collectBaselineSkillIssues,
+    collectInstalledPackIssues,
+    collectReservedPackIdIssues,
+    scanLiveSkillContent
+} from './skill-pack-validation';
 
 import {
     getSkillsIndexConfigPath,
@@ -74,7 +78,10 @@ export interface SkillPackListing {
     indexPath: string;
     headlinesPath: string;
     baselineSkillDirectories: string[];
+    /** Live skill directories that count as available; retired baseline ids are never listed here. */
     liveSkillDirectories: string[];
+    /** Leftover copies of retired baseline skills: kept on disk and content-scanned, never offered. */
+    ignoredRetiredSkillDirectories: string[];
     installedPackIds: string[];
     installedOptionalSkillDirectories: string[];
     builtinPacks: ListedBuiltinPack[];
@@ -141,9 +148,12 @@ export function syncReviewCapabilities(bundleRoot: string): { configPath: string
     };
 }
 
-/** Capabilities implied by the template and the live skills that are ready, without writing them. */
+/** Respect workspace opt-outs even when a skill pack is installed or removed. */
 export function computeReviewCapabilities(bundleRoot: string): ReviewCapabilities {
-    const capabilities = readTemplateReviewCapabilities(bundleRoot);
+    const configPath = getReviewCapabilitiesConfigPath(bundleRoot);
+    const capabilities = pathExists(configPath)
+        ? readReviewCapabilitiesConfigFile(configPath)
+        : readTemplateReviewCapabilities(bundleRoot);
     const readyLiveSkillDirectorySet = new Set(
         listLiveSkillDirectories(bundleRoot).filter((skillDir) => {
             return hasSkillEntrypoint(path.join(getLiveSkillsRoot(bundleRoot), skillDir));
@@ -152,7 +162,7 @@ export function computeReviewCapabilities(bundleRoot: string): ReviewCapabilitie
 
     for (const capabilityKey of OPTIONAL_REVIEW_CAPABILITY_KEYS) {
         const candidateDirectories = getReviewSkillCandidates(capabilityKey);
-        capabilities[capabilityKey] = candidateDirectories.some((candidate: string) => readyLiveSkillDirectorySet.has(candidate));
+        capabilities[capabilityKey] &&= candidateDirectories.some((candidate: string) => readyLiveSkillDirectorySet.has(candidate));
     }
     return capabilities;
 }
@@ -206,7 +216,9 @@ export function listSkillPacks(bundleRoot: string, options: ListSkillPacksOption
         ? ensureSkillsHeadlinesCurrent(bundleRoot).headlinesPath
         : getSkillsHeadlinesConfigPath(bundleRoot);
     const installed = readInstalledSkillPacks(bundleRoot);
-    const liveSkillDirectories = listLiveSkillDirectories(bundleRoot);
+    const allLiveSkillDirectories = listLiveSkillDirectories(bundleRoot);
+    const liveSkillDirectories = allLiveSkillDirectories.filter((skillDir) => !isRetiredBaselineSkillDirectory(skillDir));
+    const ignoredRetiredSkillDirectories = allLiveSkillDirectories.filter(isRetiredBaselineSkillDirectory);
     const builtinPacks = listBuiltinSkillPacks(bundleRoot);
     const managedPackSkillDirs = new Set<string>();
 
@@ -231,6 +243,7 @@ export function listSkillPacks(bundleRoot: string, options: ListSkillPacksOption
         headlinesPath,
         baselineSkillDirectories: [...BASELINE_SKILL_DIRECTORIES],
         liveSkillDirectories,
+        ignoredRetiredSkillDirectories,
         installedPackIds: installed.installedPackIds,
         installedOptionalSkillDirectories,
         builtinPacks: builtinPacks.map((pack) => ({
@@ -294,6 +307,10 @@ export function addSkillPack(bundleRoot: string, packId: string) {
     const pack = getBuiltinSkillPackDefinition(bundleRoot, packId);
     if (!pack) {
         throw new Error(`Unknown skill pack '${packId}'.`);
+    }
+    const retiredSkillIds = [pack.id, ...pack.skillDirectories].filter(isRetiredBaselineSkillDirectory);
+    if (retiredSkillIds.length > 0) {
+        throw new Error(`Cannot install skill pack '${packId}' because it uses reserved retired baseline skill id '${retiredSkillIds[0]}'.`);
     }
 
     const templateRoot = getPackTemplateRoot(bundleRoot, packId);
@@ -403,10 +420,6 @@ export function removeSkillPack(bundleRoot: string, packId: string) {
     };
 }
 
-function getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}
-
 export function validateSkillPacks(bundleRoot: string) {
     const listing = listSkillPacks(bundleRoot, { refreshHeadlines: false });
     const issues: string[] = [];
@@ -418,92 +431,24 @@ export function validateSkillPacks(bundleRoot: string) {
     }
 
     for (const skillDir of BASELINE_SKILL_DIRECTORIES) {
-        const skillRoot = path.join(liveSkillsRoot, skillDir);
-        const skillPath = path.join(skillRoot, 'SKILL.md');
-        const skillManifestPath = path.join(skillRoot, 'skill.json');
-
-        if (!pathExists(skillRoot)) {
-            issues.push(`Baseline skill directory is missing: ${skillRoot}`);
-            continue;
-        }
-
-        if (!pathExists(skillManifestPath)) {
-            issues.push(`Baseline skill '${skillDir}' is missing '${skillDir}/skill.json'.`);
-        } else {
-            try {
-                const manifest = readBaselineSkillManifest(skillRoot);
-                if (manifest.id !== skillDir) {
-                    issues.push(`Baseline skill '${skillDir}' declares id '${manifest.id}' instead of '${skillDir}'.`);
-                }
-                issues.push(...collectMissingReferenceIssues(skillRoot, manifest, `Baseline skill '${skillDir}'`));
-            } catch (error) {
-                issues.push(`Baseline skill '${skillDir}' has an invalid manifest: ${getErrorMessage(error)}`);
-            }
-        }
-
-        if (!pathExists(skillPath)) {
-            issues.push(`Baseline skill '${skillDir}' is missing '${skillDir}/SKILL.md'.`);
-        }
+        issues.push(...collectBaselineSkillIssues(liveSkillsRoot, skillDir));
     }
-
     for (const pack of listing.builtinPacks) {
-        if (pack.collidesWithBaseline) {
-            issues.push(`Optional skill pack '${pack.id}' collides with baseline skill id '${pack.id}'. Optional packs must not duplicate baseline skills.`);
-        }
-        for (const skillDir of pack.skillDirectories) {
-            if (BASELINE_SKILL_DIRECTORIES.includes(skillDir)) {
-                issues.push(`Optional skill pack '${pack.id}' includes skill directory '${skillDir}' that duplicates a baseline skill.`);
-            }
-        }
+        issues.push(...collectReservedPackIdIssues(pack));
     }
-
     for (const packId of listing.installedPackIds) {
-        const pack = getBuiltinSkillPackDefinition(bundleRoot, packId);
-        if (!pack) {
-            issues.push(`Installed skill pack '${packId}' is not a known built-in pack.`);
-            continue;
-        }
-
-        for (const skillDir of pack.skillDirectories) {
-            const skillRoot = path.join(getLiveSkillsRoot(bundleRoot), skillDir);
-            const skillPath = path.join(skillRoot, 'SKILL.md');
-            const skillManifestPath = path.join(skillRoot, 'skill.json');
-
-            if (!pathExists(skillRoot)) {
-                issues.push(`Installed skill pack '${packId}' is missing live skill directory '${skillDir}'.`);
-                continue;
-            }
-
-            if (!pathExists(skillManifestPath)) {
-                issues.push(`Installed skill pack '${packId}' is missing '${skillDir}/skill.json'.`);
-            } else {
-                try {
-                    const manifest = readSkillManifest(skillRoot, packId);
-                    if (manifest.id !== skillDir) {
-                        issues.push(`Installed skill '${skillDir}' declares id '${manifest.id}' instead of '${skillDir}'.`);
-                    }
-                    if (manifest.pack !== packId) {
-                        issues.push(`Installed skill '${skillDir}' declares pack '${manifest.pack}' instead of '${packId}'.`);
-                    }
-                    issues.push(...collectMissingReferenceIssues(skillRoot, manifest, `Installed skill '${skillDir}'`));
-                } catch (error) {
-                    issues.push(`Installed skill '${skillDir}' has an invalid manifest: ${getErrorMessage(error)}`);
-                }
-            }
-
-            if (!pathExists(skillPath)) {
-                issues.push(`Installed skill pack '${packId}' is missing '${skillDir}/SKILL.md'.`);
-            }
-        }
+        issues.push(...collectInstalledPackIssues(bundleRoot, liveSkillsRoot, packId));
     }
+    issues.push(...validateSkillsIndex(bundleRoot).issues);
+    issues.push(...validateSkillsHeadlines(bundleRoot).issues);
 
-    const skillsIndexValidation = validateSkillsIndex(bundleRoot);
-    issues.push(...skillsIndexValidation.issues);
-    const skillsHeadlinesValidation = validateSkillsHeadlines(bundleRoot);
-    issues.push(...skillsHeadlinesValidation.issues);
-
+    // Leftover retired copies are never offered, but their content is still scanned.
+    const scannedSkillDirectories = [...listing.liveSkillDirectories, ...listing.ignoredRetiredSkillDirectories].sort();
+    const contentScan = scanLiveSkillContent(liveSkillsRoot, scannedSkillDirectories);
+    issues.push(...contentScan.issues);
     return {
         ...listing,
+        contentFindings: contentScan.contentFindings,
         issues,
         passed: issues.length === 0
     };

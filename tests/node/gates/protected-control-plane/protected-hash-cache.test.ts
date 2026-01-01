@@ -371,13 +371,11 @@ describe('gates/protected-hash-cache', () => {
             fs.mkdirSync(srcDir, { recursive: true });
             fs.writeFileSync(path.join(srcDir, 'stable.ts'), 'stable content', 'utf8');
 
-            // First scan — populates cache
             const r1 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             const cachePath = resolveProtectedHashCachePath(tempDir);
             const cacheAfterFirst = readProtectedHashCache(cachePath);
             assert.ok(cacheAfterFirst);
 
-            // Second scan — should use cache (results must be identical)
             const r2 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             assert.deepStrictEqual(r1, r2);
         });
@@ -391,7 +389,6 @@ describe('gates/protected-hash-cache', () => {
             const r1 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             const hash1 = r1['src/gates/changing.ts'];
 
-            // Modify the file
             fs.writeFileSync(filePath, 'version2', 'utf8');
             const futureTime = new Date(Date.now() + 60000);
             fs.utimesSync(filePath, futureTime, futureTime);
@@ -411,7 +408,6 @@ describe('gates/protected-hash-cache', () => {
             const r1 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             assert.equal(Object.keys(r1).length, 1);
 
-            // Add a new file
             fs.writeFileSync(path.join(srcDir, 'added.ts'), 'added', 'utf8');
 
             const r2 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
@@ -428,7 +424,6 @@ describe('gates/protected-hash-cache', () => {
             const r1 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             assert.equal(Object.keys(r1).length, 2);
 
-            // Delete one file
             fs.unlinkSync(path.join(srcDir, 'delete-me.ts'));
 
             const r2 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
@@ -436,7 +431,6 @@ describe('gates/protected-hash-cache', () => {
             assert.ok(r2['src/gates/keep.ts']);
             assert.ok(!r2['src/gates/delete-me.ts']);
 
-            // Cache should be pruned too
             const cachePath = resolveProtectedHashCachePath(tempDir);
             const cache = readProtectedHashCache(cachePath);
             assert.ok(cache);
@@ -448,12 +442,10 @@ describe('gates/protected-hash-cache', () => {
             fs.mkdirSync(srcDir, { recursive: true });
             fs.writeFileSync(path.join(srcDir, 'file.ts'), 'content', 'utf8');
 
-            // Write garbage to cache
             const cachePath = resolveProtectedHashCachePath(tempDir);
             fs.mkdirSync(path.dirname(cachePath), { recursive: true });
             fs.writeFileSync(cachePath, '{{{{corrupted!!!!', 'utf8');
 
-            // Scan should still succeed
             const result = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             assert.ok(result['src/gates/file.ts']);
             assert.equal(result['src/gates/file.ts'], sha256(Buffer.from('content', 'utf8')));
@@ -488,34 +480,29 @@ describe('gates/protected-hash-cache', () => {
             fs.writeFileSync(path.join(srcDir, 'a.ts'), 'aaa', 'utf8');
             fs.writeFileSync(path.join(srcDir, 'b.ts'), 'bbb', 'utf8');
 
-            // First scan creates cache
             scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
 
-            // Modify one file, add another, delete one
             fs.writeFileSync(path.join(srcDir, 'a.ts'), 'aaa-modified', 'utf8');
             fs.writeFileSync(path.join(srcDir, 'c.ts'), 'ccc', 'utf8');
             fs.unlinkSync(path.join(srcDir, 'b.ts'));
 
-            // Second scan should reflect all changes accurately
             const r2 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             assert.equal(r2['src/gates/a.ts'], sha256(Buffer.from('aaa-modified', 'utf8')));
             assert.equal(r2['src/gates/c.ts'], sha256(Buffer.from('ccc', 'utf8')));
             assert.ok(!r2['src/gates/b.ts']);
         });
 
-        it('proves cache hit avoids file re-read by checking cache file is not rewritten for unchanged set', () => {
+        it('keeps the hash of an unchanged file on a second scan in the default writable mode', () => {
             const srcDir = path.join(tempDir, 'src', 'gates');
             fs.mkdirSync(srcDir, { recursive: true });
             fs.writeFileSync(path.join(srcDir, 'stable.ts'), 'immutable content', 'utf8');
 
-            // First scan
             scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             // Brief wait for mtime resolution
             const start = Date.now();
             while (Date.now() - start < 50) { /* busy wait */ }
 
-            // Second scan with no file changes (readOnly=false, the default) —
-            // cache gets rewritten but the content/hashes should be identical
+            // The default mode may rewrite the cache file.
             const r2 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/']);
             assert.ok(r2['src/gates/stable.ts']);
             assert.equal(r2['src/gates/stable.ts'], sha256(Buffer.from('immutable content', 'utf8')));
@@ -526,7 +513,6 @@ describe('gates/protected-hash-cache', () => {
             fs.mkdirSync(srcDir, { recursive: true });
             fs.writeFileSync(path.join(srcDir, 'v.ts'), 'versioned', 'utf8');
 
-            // Write cache with future version
             const cachePath = resolveProtectedHashCachePath(tempDir);
             fs.mkdirSync(path.dirname(cachePath), { recursive: true });
             fs.writeFileSync(cachePath, JSON.stringify({
@@ -572,7 +558,6 @@ describe('gates/protected-hash-cache', () => {
             fs.mkdirSync(srcDir, { recursive: true });
             fs.writeFileSync(path.join(srcDir, 'cached.ts'), 'cached content', 'utf8');
 
-            // First scan with readOnly=false to populate cache
             scanProtectedPathHashesIncremental(tempDir, ['src/gates/'], false);
             const cachePath = resolveProtectedHashCachePath(tempDir);
             assert.ok(fs.existsSync(cachePath));
@@ -582,7 +567,6 @@ describe('gates/protected-hash-cache', () => {
             const start = Date.now();
             while (Date.now() - start < 50) { /* busy wait */ }
 
-            // Second scan with readOnly=true should not rewrite the cache
             const r2 = scanProtectedPathHashesIncremental(tempDir, ['src/gates/'], true);
             assert.equal(r2['src/gates/cached.ts'], sha256(Buffer.from('cached content', 'utf8')));
 

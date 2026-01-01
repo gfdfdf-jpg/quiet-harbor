@@ -1,6 +1,7 @@
 import { resolveNextStep, type NextStepResult } from '../../../gates/next-step/next-step';
 import { buildCliPrefix } from '../../../gates/next-step/next-step-resolution-context';
 import { buildNavigatorCommand } from '../../../gates/next-step/next-step-command-formatters';
+import { formatNextStepRecommendedActionLabel, selectNextStepRecommendedAction } from '../../../gates/next-step/next-step-recommended-action';
 import { getGateHelpEntry } from '../gate-command-help';
 
 export interface PrepromptContinuation {
@@ -44,7 +45,11 @@ export function buildTaskContinuation(repoRoot: string, taskId: string): Preprom
 }
 
 export function projectTaskContinuation(route: NextStepResult): PrepromptContinuation {
-    const command = route.commands.length === 1 ? route.commands[0] : null;
+    const recommended = route.commands.length === 1 ? selectNextStepRecommendedAction(route) : null;
+    // A returned review is recorded by one command everywhere: the one next-step states.
+    const command = recommended?.kind === 'reviewer-returned'
+        ? { label: formatNextStepRecommendedActionLabel(recommended), command: recommended.command }
+        : route.commands.length === 1 ? route.commands[0] : null;
     return {
         schema_version: 1,
         task_id: route.task_id,

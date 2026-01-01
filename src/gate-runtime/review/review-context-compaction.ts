@@ -3,18 +3,25 @@ export interface CompactMarkdownOptions {
     stripCodeBlocks?: boolean;
 }
 
-export interface CompactMarkdownResult {
+export interface CompactMarkdownResult extends MarkdownRemovalCounts {
     content: string;
     original_line_count: number;
     output_line_count: number;
     original_char_count: number;
     output_char_count: number;
+}
+
+interface MarkdownRemovalCounts {
     removed_code_blocks: number;
     retained_structural_code_blocks: number;
     removed_example_sections: number;
     removed_example_labels: number;
     removed_example_content_lines: number;
 }
+
+const HEADING_PATTERN = /^(#{1,6})\s+(.+?)\s*$/;
+const EXAMPLE_LABEL_PATTERN = /^\s*(?:bad|good)?\s*examples?\s*:\s*$/i;
+const CODE_FENCE_PATTERN = /^\s*```/;
 
 /**
  * Classify whether the preceding context of a code block indicates
@@ -44,79 +51,70 @@ function isIllustrativeCodeBlock(outputLines: readonly string[], currentHeadingT
     return false;
 }
 
-/**
- * Compact markdown content by stripping examples and/or code blocks.
- * When stripCodeBlocks is enabled, classification is context-aware:
- * only illustrative code blocks are removed; structural ones are retained.
- */
-export function compactMarkdownContent(content: unknown, options: CompactMarkdownOptions = {}): CompactMarkdownResult {
-    const stripExamples = options.stripExamples || false;
-    const stripCodeBlocks = options.stripCodeBlocks || false;
+function pushAfterBlankLine(outputLines: string[], ...newLines: string[]): void {
+    if (outputLines.length > 0 && outputLines[outputLines.length - 1] !== '') {
+        outputLines.push('');
+    }
+    outputLines.push(...newLines);
+}
 
-    let sourceText = content == null ? '' : String(content);
-    sourceText = sourceText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    const lines = sourceText.split('\n');
+/** An example section ends at the next heading of the same or a higher level. */
+function findExampleSectionEnd(lines: readonly string[], start: number, headingLevel: number): number {
+    let index = start;
+    while (index < lines.length) {
+        const headingMatch = HEADING_PATTERN.exec(lines[index]);
+        if (headingMatch && headingMatch[1].length <= headingLevel) break;
+        index++;
+    }
+    return index;
+}
+
+/** Returns the index after the closing fence; an unclosed block runs to the end. */
+function findCodeBlockEnd(lines: readonly string[], openingFence: number): number {
+    let index = openingFence + 1;
+    while (index < lines.length && !CODE_FENCE_PATTERN.test(lines[index])) index++;
+    return Math.min(index + 1, lines.length);
+}
+
+/** An example label covers the lines up to the next code block or heading, including further labels. */
+function scanLabelledExample(lines: readonly string[], start: number): { end: number; labels: number; contentLines: number } {
+    let labels = 0;
+    let contentLines = 0;
+    let index = start;
+    while (index < lines.length && !CODE_FENCE_PATTERN.test(lines[index]) && !HEADING_PATTERN.test(lines[index])) {
+        if (EXAMPLE_LABEL_PATTERN.test(lines[index])) labels++;
+        else if (lines[index].trim()) contentLines++;
+        index++;
+    }
+    return { end: index, labels, contentLines };
+}
+
+function compactLines(lines: readonly string[], options: CompactMarkdownOptions): {
+    outputLines: string[];
+    removals: MarkdownRemovalCounts;
+} {
+    const { stripExamples, stripCodeBlocks } = options;
     const outputLines: string[] = [];
-    let exampleHeadingLevel = null;
+    const removals: MarkdownRemovalCounts = {
+        removed_code_blocks: 0,
+        retained_structural_code_blocks: 0,
+        removed_example_sections: 0,
+        removed_example_labels: 0,
+        removed_example_content_lines: 0
+    };
     let currentHeadingText: string | null = null;
-    let insideRemovedCodeBlock = false;
-    let pendingExampleLabel = false;
-    let removedCodeBlocks = 0;
-    let retainedStructuralCodeBlocks = 0;
-    let removedExampleSections = 0;
-    let removedExampleLabels = 0;
-    let removedExampleContentLines = 0;
     let insertedExamplePlaceholder = false;
-    let insertedCodeBlockPlaceholder = false;
 
-    const headingPattern = /^(#{1,6})\s+(.+?)\s*$/;
-    const exampleLabelPattern = /^\s*(?:bad|good)?\s*examples?\s*:\s*$/i;
-    const codeFencePattern = /^\s*```/;
-
-    function ensureBlankLine() {
-        if (outputLines.length > 0 && outputLines[outputLines.length - 1] !== '') {
-            outputLines.push('');
-        }
-    }
-
-    function addExamplePlaceholder() {
-        if (insertedExamplePlaceholder) return;
-        ensureBlankLine();
-        outputLines.push('> Example content omitted due to token economy.');
-        insertedExamplePlaceholder = true;
-    }
-
-    function addCodeBlockPlaceholder() {
-        if (insertedCodeBlockPlaceholder) return;
-        ensureBlankLine();
-        outputLines.push('> Code block omitted due to token economy.');
-        insertedCodeBlockPlaceholder = true;
+    function removeCodeBlock(openingFence: number): number {
+        pushAfterBlankLine(outputLines, '> Code block omitted due to token economy.');
+        removals.removed_code_blocks++;
+        return findCodeBlockEnd(lines, openingFence);
     }
 
     let index = 0;
     while (index < lines.length) {
         const line = lines[index];
-        const headingMatch = headingPattern.exec(line);
-
-        if (exampleHeadingLevel != null) {
-            if (headingMatch && headingMatch[1].length <= exampleHeadingLevel) {
-                exampleHeadingLevel = null;
-                insertedExamplePlaceholder = false;
-                continue; // re-process this line
-            }
-            removedExampleContentLines++;
-            index++;
-            continue;
-        }
-
-        if (insideRemovedCodeBlock) {
-            if (codeFencePattern.test(line)) {
-                insideRemovedCodeBlock = false;
-                insertedCodeBlockPlaceholder = false;
-            }
-            index++;
-            continue;
-        }
+        const headingMatch = HEADING_PATTERN.exec(line);
 
         // Track the current heading text for context-aware classification
         if (headingMatch) {
@@ -124,72 +122,48 @@ export function compactMarkdownContent(content: unknown, options: CompactMarkdow
         }
 
         if (stripExamples && headingMatch && headingMatch[2].toLowerCase().includes('example')) {
-            ensureBlankLine();
-            outputLines.push(line);
-            outputLines.push('> Example section omitted due to token economy.');
-            removedExampleSections++;
-            exampleHeadingLevel = headingMatch[1].length;
-            insertedExamplePlaceholder = true;
-            index++;
-            continue;
-        }
-
-        if (stripExamples && exampleLabelPattern.test(line)) {
-            addExamplePlaceholder();
-            removedExampleLabels++;
-            pendingExampleLabel = true;
-            index++;
-            continue;
-        }
-
-        if (pendingExampleLabel) {
-            if (codeFencePattern.test(line)) {
-                addCodeBlockPlaceholder();
-                removedCodeBlocks++;
-                insideRemovedCodeBlock = true;
-                pendingExampleLabel = false;
-                index++;
-                continue;
+            pushAfterBlankLine(outputLines, line, '> Example section omitted due to token economy.');
+            const sectionEnd = findExampleSectionEnd(lines, index + 1, headingMatch[1].length);
+            removals.removed_example_sections++;
+            removals.removed_example_content_lines += sectionEnd - index - 1;
+            insertedExamplePlaceholder = false;
+            index = sectionEnd;
+        } else if (stripExamples && EXAMPLE_LABEL_PATTERN.test(line)) {
+            if (!insertedExamplePlaceholder) {
+                pushAfterBlankLine(outputLines, '> Example content omitted due to token economy.');
+                insertedExamplePlaceholder = true;
             }
-            if (!line.trim()) {
-                index++;
-                continue;
-            }
-            if (headingMatch) {
-                pendingExampleLabel = false;
-                continue; // re-process
-            }
-            removedExampleContentLines++;
-            index++;
-            continue;
-        }
-
-        if (stripCodeBlocks && codeFencePattern.test(line)) {
+            const example = scanLabelledExample(lines, index);
+            removals.removed_example_labels += example.labels;
+            removals.removed_example_content_lines += example.contentLines;
+            index = example.end;
+            if (index < lines.length && CODE_FENCE_PATTERN.test(lines[index])) index = removeCodeBlock(index);
+        } else if (stripCodeBlocks && CODE_FENCE_PATTERN.test(line)) {
             if (isIllustrativeCodeBlock(outputLines, currentHeadingText)) {
-                addCodeBlockPlaceholder();
-                removedCodeBlocks++;
-                insideRemovedCodeBlock = true;
-                index++;
+                index = removeCodeBlock(index);
                 continue;
             }
-            // Structural code block: retain it and skip through to closing fence
-            retainedStructuralCodeBlocks++;
+            removals.retained_structural_code_blocks++;
+            const blockEnd = findCodeBlockEnd(lines, index);
+            for (; index < blockEnd; index++) outputLines.push(lines[index]);
+        } else {
             outputLines.push(line);
             index++;
-            while (index < lines.length) {
-                outputLines.push(lines[index]);
-                if (codeFencePattern.test(lines[index])) {
-                    index++;
-                    break;
-                }
-                index++;
-            }
-            continue;
         }
-
-        outputLines.push(line);
-        index++;
     }
+    return { outputLines, removals };
+}
+
+/**
+ * Compact markdown content by stripping examples and/or code blocks.
+ * When stripCodeBlocks is enabled, classification is context-aware:
+ * only illustrative code blocks are removed; structural ones are retained.
+ */
+export function compactMarkdownContent(content: unknown, options: CompactMarkdownOptions = {}): CompactMarkdownResult {
+    let sourceText = content == null ? '' : String(content);
+    sourceText = sourceText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = sourceText.split('\n');
+    const { outputLines, removals } = compactLines(lines, options);
 
     let sanitizedText = outputLines.join('\n').replace(/^\n+/, '').replace(/\n+$/, '');
     if (sourceText.endsWith('\n')) {
@@ -202,17 +176,10 @@ export function compactMarkdownContent(content: unknown, options: CompactMarkdow
         output_line_count: sanitizedText ? sanitizedText.split('\n').length : 0,
         original_char_count: sourceText.length,
         output_char_count: sanitizedText.length,
-        removed_code_blocks: removedCodeBlocks,
-        retained_structural_code_blocks: retainedStructuralCodeBlocks,
-        removed_example_sections: removedExampleSections,
-        removed_example_labels: removedExampleLabels,
-        removed_example_content_lines: removedExampleContentLines
+        ...removals
     };
 }
 
-/**
- * Get compact review budget, matching Python get_compact_review_budget.
- */
 export function getCompactReviewBudget(failTailLines: unknown): Record<string, number> {
     let resolvedFailTailLines = 50;
     if (typeof failTailLines === 'boolean') {
@@ -271,9 +238,7 @@ function isStructuredJsonObject(content: string): boolean {
     }
 }
 
-/**
- * Audit review artifact compaction, matching Python audit_review_artifact_compaction.
- */
+/** Advisory only: an exceeded budget adds warnings and never rejects the artifact. */
 export function auditReviewArtifactCompaction(options: AuditReviewArtifactOptions): AuditReviewArtifactResult {
     const artifactPath = options.artifactPath;
     const content = options.content;

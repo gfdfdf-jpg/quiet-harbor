@@ -7,7 +7,7 @@ const structuralPatterns = reviewRemediationDeltaInternals.compilePatterns(
     DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_structural_path_regexes, 'structural test path regexes'
 );
 
-function categoryOf(filePath: string, operation: 'modified' | 'added' = 'modified'): string {
+function categoryOf(filePath: string, operation: 'modified' | 'added' = 'modified', fileRoles?: Readonly<Record<string, 'source' | 'test'>>): string {
     return reviewRemediationDeltaInternals.categorizeFile({
         filePath,
         operation,
@@ -15,11 +15,101 @@ function categoryOf(filePath: string, operation: 'modified' | 'added' = 'modifie
         lineDeltaUnavailableReason: null,
         baselineStatus: 'text',
         currentStatus: 'text',
+        fileRoles,
         testPathRegexes: DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes,
         structuralPatterns,
         structuralThreshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
     }).category;
 }
+
+test('modified-51 without source evidence cannot claim assertion-only preservation', () => {
+    for (const structuralThreshold of [20, 50]) {
+        const result = reviewRemediationDeltaInternals.categorizeFile({
+            filePath: 'tests/invoice.test.ts', operation: 'modified', changedLines: 51,
+            lineDeltaUnavailableReason: null, baselineStatus: 'text', currentStatus: 'text',
+            testPathRegexes: DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes,
+            structuralPatterns, structuralThreshold
+        });
+        assert.equal(result.category, 'structural_test');
+    }
+});
+
+test('Jest snapshots in test context are test support; other snapshot paths stay generated', () => {
+    assert.equal(categoryOf('tests/__snapshots__/orders.test.ts.snap'), 'shared_test_helper_or_harness');
+    assert.equal(categoryOf('tests/__snapshots__/orders.test.ts.snap', 'added'), 'shared_test_helper_or_harness');
+    assert.equal(categoryOf('src/__snapshots__/orders.test.ts.snap'), 'shared_test_helper_or_harness');
+    assert.equal(categoryOf('src/__snapshots__/orders.ts.snap'), 'generated_churn');
+    assert.equal(categoryOf('generated/tests/__snapshots__/orders.test.ts.snap'), 'generated_churn');
+    assert.equal(categoryOf('tests/__snapshots__/orders.test.ts.snap', 'modified', { 'tests/orders.test.ts': 'source' }), 'generated_churn');
+    assert.equal(categoryOf('src/order.snap'), 'generated_churn');
+    assert.equal(categoryOf('tests/generated/order.min.js'), 'generated_churn');
+});
+
+test('fixture data uses the leaf-test route and shared fixture code uses the refactor route', () => {
+    for (const extension of ['json', 'yaml', 'yml', 'csv', 'tsv']) {
+        assert.equal(categoryOf(`tests/fixtures/orders.${extension}`), 'leaf_test', extension);
+    }
+    assert.equal(categoryOf('tests/fixtures/load-orders.py'), 'shared_test_helper_or_harness');
+    assert.equal(categoryOf('tests/fixtures/load-orders.py', 'added'), 'shared_test_helper_or_harness');
+    assert.equal(categoryOf('tests/fixtures/orders.json', 'modified', { 'tests/fixtures/orders.json': 'source' }), 'production');
+    const largeEdit = (filePath: string, patterns = structuralPatterns) => reviewRemediationDeltaInternals.categorizeFile({
+        filePath, operation: 'modified', changedLines: 200, lineDeltaUnavailableReason: null,
+        baselineStatus: 'text', currentStatus: 'text', testPathRegexes: DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes,
+        structuralPatterns: patterns, structuralThreshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
+    }).category;
+    for (const file of [
+        'tests/fixtures/order.json', 'tests/data/users.csv', 'src/test/resources/sample.yaml',
+        'tests/expected/x.json', 'tests/test_data/x.csv'
+    ]) {
+        assert.equal(largeEdit(file), 'leaf_test', file);
+    }
+    // Harness configuration named as such and known runner configuration are not data.
+    for (const file of [
+        'tests/test-config.json', 'tests/jestconfig.json', 'tests/myconfig.yaml', 'tests/karma.conf.json',
+        'tests/wdio.conf.json', 'src/test/resources/test-config.yml'
+    ]) {
+        assert.equal(largeEdit(file), 'shared_test_helper_or_harness', file);
+        assert.equal(categoryOf(file), 'shared_test_helper_or_harness', file);
+    }
+    for (const file of ['tests/testng.xml', 'tests/phpunit.xml', 'tests/e2e/cypress.json']) {
+        assert.equal(largeEdit(file), 'structural_test', file);
+    }
+    const projectPatterns = [...structuralPatterns, /(^|\/)fixtures\/shared\//iu];
+    assert.equal(largeEdit('tests/fixtures/shared/orders.json', projectPatterns), 'shared_test_helper_or_harness');
+    assert.equal(largeEdit('tests/fixtures/orders.json', projectPatterns), 'leaf_test');
+    // A project's own refactor pattern also keeps its data out of the leaf-test route.
+    const refactorEdit = (filePath: string, operation: 'modified' | 'added') => reviewRemediationDeltaInternals.categorizeFile({
+        filePath, operation, changedLines: 200, lineDeltaUnavailableReason: null,
+        baselineStatus: operation === 'added' ? 'missing' : 'text', currentStatus: 'text',
+        testPathRegexes: DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes, structuralPatterns,
+        projectRefactorPatterns: [/(^|\/)tests\/fixtures\/contracts\//iu],
+        structuralThreshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
+    }).category;
+    assert.equal(refactorEdit('tests/fixtures/contracts/order.json', 'modified'), 'shared_test_helper_or_harness');
+    assert.equal(refactorEdit('tests/fixtures/contracts/order.json', 'added'), 'leaf_test');
+    assert.equal(refactorEdit('tests/fixtures/orders.json', 'modified'), 'leaf_test');
+    // A small edit below the line threshold still reaches the refactor review through a project refactor pattern.
+    const smallEdit = (filePath: string, options: { previousPath?: string; operation?: 'modified' | 'added' } = {}) =>
+        reviewRemediationDeltaInternals.categorizeFile({
+            filePath, operation: options.operation ?? 'modified', changedLines: 3, lineDeltaUnavailableReason: null,
+            baselineStatus: options.operation === 'added' ? 'missing' : 'text', currentStatus: 'text',
+            testPathRegexes: DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes, structuralPatterns,
+            projectRefactorPatterns: reviewRemediationDeltaInternals.compileProjectRefactorPatterns(
+                [...DEFAULT_REVIEW_TRIGGER_POLICY.refactor_path_regexes, '(^|/)samples/']),
+            previousPath: options.previousPath,
+            structuralThreshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
+        }).category;
+    assert.equal(smallEdit('tests/samples/orders.tsv'), 'shared_test_helper_or_harness');
+    assert.equal(smallEdit('tests/orders.tsv'), 'leaf_test');
+    // Test code keeps the line threshold: the project refactor pattern routes only its test data.
+    assert.equal(smallEdit('tests/samples/orders.test.ts'), 'leaf_test');
+    // A refactor pattern routes test paths only; a production file it names stays production.
+    assert.equal(smallEdit('src/samples/orders.ts'), 'production');
+    // A code file renamed into a test-data path is no new test data; the refactor review stays.
+    assert.equal(smallEdit('tests/fixtures/orders.json', { operation: 'added' }), 'leaf_test');
+    assert.equal(smallEdit('tests/fixtures/orders.json', { operation: 'added', previousPath: 'src/orders.ts' }),
+        'shared_test_helper_or_harness');
+});
 
 test('production features and source directories remain production when modified or added', () => {
     for (const file of [
@@ -62,26 +152,26 @@ test('production features and source directories remain production when modified
 test('root and package framework files follow leaf and shared helper remediation rules', () => {
     for (const file of [
         'spec/models/definition.rb', 'cypress/tree.ts', 'Billing.Spec/format.cs',
-        'Billing.Specs/format.cs', 'packages/billing/Billing.Specs/format.cs'
+        'Billing.Specs/format.cs', 'packages/billing/Billing.Specs/format.cs',
+        'spec/fixtures/invoices.yml', 'crates/features/spec/fixtures/invoices.yml'
     ]) {
         assert.equal(categoryOf(file), 'leaf_test', file);
         assert.equal(categoryOf(file, 'added'), 'leaf_test', file);
     }
     for (const file of [
-        'spec/support/order.rb', 'spec/spec_helper.rb', 'spec/fixtures/invoices.yml',
+        'spec/support/order.rb', 'spec/spec_helper.rb',
         'spec/factories/users.rb', 'spec/features/support/world.rb', 'client/spec/support/order.rb',
         'packages/web/spec/fixtures/loader.rb', 'cypress/support/commands.js', 'cypress/plugins/index.js',
         'client/cypress/plugins/index.ts', 'Billing.Spec/Steps/Flow.cs', 'Billing.Specs/Steps/FooSteps.cs',
         'packages/billing/Billing.Specs/Support/Steps/Workflow.cs', 'packages/features/spec/support/order.rb',
-        'apps/features/cypress/plugins/index.js', 'services/features/Billing.Specs/Steps/Flow.cs',
-        'crates/features/spec/fixtures/invoices.yml'
+        'apps/features/cypress/plugins/index.js', 'services/features/Billing.Specs/Steps/Flow.cs'
     ]) {
         assert.equal(categoryOf(file), 'shared_test_helper_or_harness', file);
-        assert.equal(categoryOf(file, 'added'), 'leaf_test', file);
+        assert.equal(categoryOf(file, 'added'), 'shared_test_helper_or_harness', file);
     }
 });
 
-test('Cucumber and behave support remain shared test helpers, with new files treated as leaf tests', () => {
+test('Cucumber and behave support code stays in the shared test helper category', () => {
     for (const file of [
         'features/support/env.rb', 'features/steps/login_steps.py', 'features/environment.py',
         'features/support/hooks/world.rb', 'features/step_definitions/invoice_steps.rb',
@@ -89,7 +179,7 @@ test('Cucumber and behave support remain shared test helpers, with new files tre
         'apps/api/features/steps/login.py', 'deep/packages/web/features/support/env.rb'
     ]) {
         assert.equal(categoryOf(file), 'shared_test_helper_or_harness', file);
-        assert.equal(categoryOf(file, 'added'), 'leaf_test', file);
+        assert.equal(categoryOf(file, 'added'), 'shared_test_helper_or_harness', file);
     }
     assert.equal(categoryOf('src/features/support/SupportChat.test.tsx', 'added'), 'leaf_test');
     assert.equal(categoryOf('src/features/cart/testutils/render.test.ts', 'added'), 'leaf_test');
@@ -105,19 +195,23 @@ test('configured Cucumber-JS support remains a test and shared helper', () => {
         structuralPatterns, structuralThreshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
     }).category;
     assert.equal(categorize('modified'), 'shared_test_helper_or_harness');
-    assert.equal(categorize('added'), 'leaf_test');
+    assert.equal(categorize('added'), 'shared_test_helper_or_harness');
 });
 
 test('project test patterns opt source-root framework layouts into test remediation', () => {
     const testPathRegexes = [...DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes,
         '(^|/)spec/', '(^|/)cypress/', '(^|/)[^/]+\\.Specs/'];
-    for (const filePath of ['app/spec/support/money.rb', 'src/cypress/plugins/index.js', 'src/Billing.Specs/Steps/Flow.cs']) {
+    for (const [filePath, expected] of [
+        ['app/spec/support/money.rb', 'shared_test_helper_or_harness'],
+        ['src/cypress/plugins/index.js', 'leaf_test'],
+        ['src/Billing.Specs/Steps/Flow.cs', 'leaf_test']
+    ]) {
         const category = reviewRemediationDeltaInternals.categorizeFile({
             filePath, operation: 'added', changedLines: 10, lineDeltaUnavailableReason: null,
             baselineStatus: 'text', currentStatus: 'text', testPathRegexes, structuralPatterns,
             structuralThreshold: DEFAULT_REVIEW_TRIGGER_POLICY.test_refactor_changed_lines_threshold
         }).category;
-        assert.equal(category, 'leaf_test', filePath);
+        assert.equal(category, expected, filePath);
     }
 });
 
@@ -151,7 +245,7 @@ test('documentation re-opens every review wherever it lives, including under sou
     for (const file of [
         'src/README.md', 'src/docs/guide.md', 'CONTRIBUTING.md', 'docs/setup.md', 'docs/support/faq.md', 'LICENSE',
         'docs/test-setup.md', 'docs/test_helpers.md', 'docs/jest.setup.md', 'docs/tests/guide.md',
-        'src/docs/index.html', 'packages/ui/docs/example.ts', 'doc/guide.rb'
+        'src/docs/index.html', 'packages/ui/docs/example.ts', 'doc/guide.rb', 'requirements/base.txt'
     ]) {
         assert.equal(categoryOf(file), 'global', file);
     }
@@ -179,16 +273,23 @@ test('configuration inside test paths configures the test harness', () => {
     assert.equal(categoryOf('cypress/tsconfig.json'), 'shared_test_helper_or_harness');
 });
 
-test('non-configuration files under src, bin and scripts stay production and unknown files elsewhere stay ambiguous', () => {
-    for (const file of ['src/reports/ui/lang-packs/en.json', 'src/assets/logo.svg', 'bin/garda']) {
+test('reviewable unfamiliar task files use the same generic production fallback as preflight', () => {
+    for (const file of ['src/reports/ui/lang-packs/en.json', 'src/assets/logo.svg', 'bin/garda',
+        'assets/logo.svg', 'components/orders/behavior.qz', 'realm/partners/behavior.neb']) {
         assert.equal(categoryOf(file), 'production', file);
-    }
-    for (const file of ['assets/logo.svg']) {
-        assert.equal(categoryOf(file), 'ambiguous', file);
     }
     assert.equal(categoryOf('Dockerfile'), 'production');
     assert.equal(categoryOf('docs/examples/invoice.ts'), 'global');
     assert.equal(categoryOf('tests/fixtures/workspace/package.json'), 'shared_test_helper_or_harness');
+});
+
+test('generic remediation still requires readable line evidence and rejects symbolic or unreviewable sources', () => {
+    const options = { filePath: 'components/orders/behavior.qz', operation: 'modified' as const, changedLines: 2,
+        lineDeltaUnavailableReason: null, baselineStatus: 'text' as const, currentStatus: 'text' as const,
+        testPathRegexes: DEFAULT_REVIEW_TRIGGER_POLICY.test_path_regexes, structuralPatterns, structuralThreshold: 50 };
+    for (const currentStatus of ['symbolic_link', 'unreviewable'] as const)
+        assert.equal(reviewRemediationDeltaInternals.categorizeFile({ ...options, currentStatus }).category, 'ambiguous');
+    assert.equal(reviewRemediationDeltaInternals.categorizeFile({ ...options, changedLines: null }).category, 'ambiguous');
 });
 
 test('helper-named production folders stay production while test helpers keep their structural category', () => {

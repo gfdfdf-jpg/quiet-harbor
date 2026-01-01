@@ -43,9 +43,7 @@ export {
     SKILLS_HEADLINES_VERSION,
     getSkillsHeadlinesConfigPath,
     buildSkillsHeadlines,
-    computeSkillsHeadlinesSourceStateHintSha256,
     writeSkillsHeadlines,
-    readSkillsHeadlines,
     readSkillsHeadlinesIfPresent,
     validateSkillsHeadlines
 } from './skill-headlines';
@@ -126,8 +124,6 @@ export {
     emitSkillTelemetryEvent,
     emitSkillTelemetryEventAsync,
     emitSkillSuggestedEvent,
-    emitSkillSelectedEvent,
     emitSkillSelectedEventAsync,
-    emitSkillReferenceLoadedEvent,
     emitSkillReferenceLoadedEventAsync
 } from './skill-telemetry';

@@ -7,9 +7,10 @@ function isRuntimeSubtree(normalizedPath: string, segment: string): boolean {
         || normalizedPath.startsWith(segment);
 }
 
-export function isGeneratedRuntimeControlPlaneArtifactPath(pathValue: string | null | undefined): boolean {
+export function isGeneratedRuntimeControlPlaneArtifactPath(pathValue: string | null | undefined, isSourceCheckout = false): boolean {
     const inputPath = path.posix.normalize(normalizePath(String(pathValue || '')));
     const bundlePrefix = `${DEFAULT_BUNDLE_NAME}/`;
+    if (!isSourceCheckout && !inputPath.startsWith(bundlePrefix)) return false;
     const normalizedPath = inputPath.startsWith(bundlePrefix) ? inputPath.slice(bundlePrefix.length) : inputPath;
     // These are supported bundle-relative namespaces, not arbitrary nested path segments.
     if (!normalizedPath.startsWith('runtime/')) {
@@ -90,7 +91,7 @@ export function splitGeneratedRuntimeControlPlaneArtifacts(
             continue;
         }
         if (
-            isGeneratedRuntimeControlPlaneArtifactPath(normalizedPath)
+            isGeneratedRuntimeControlPlaneArtifactPath(normalizedPath, options.isSourceCheckout)
             || isSourceCheckoutGeneratedRuntimeArtifactPath(normalizedPath, options.isSourceCheckout === true)
         ) {
             if (!seenIgnoredGeneratedRuntimeFiles.has(normalizedPath)) {

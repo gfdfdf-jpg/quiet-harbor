@@ -175,7 +175,12 @@ function invokeTestFailureParser(
         '^Error:',
         String.raw`[0-9]+\s+failed`,
         'Test Run Failed',
-        '[✕×]'
+        '[✕×]',
+        // node:test spec reporter marks a failing test with U+2716; its "failing tests:" heading names no test.
+        String.raw`^\s*✖(?!\s*failing tests:)`,
+        // TAP reporters, including node:test --test-reporter=tap, which indents subtests. A `# TODO` or `# SKIP`
+        // directive (case-insensitive; `\#` is an escaped name character) marks a result that is not a failure.
+        String.raw`^\s*not ok\b(?!.*(?<!\\)#\s*(?:[Tt][Oo][Dd][Oo]|[Ss][Kk][Ii][Pp]))`
     ];
     const grouping = groupMatchingLines(lines, patterns, maxMatches);
     if (grouping.total_matches > 0) {
@@ -184,7 +189,8 @@ function invokeTestFailureParser(
         addUniqueLines(summaryLines, seen, [
             `CompactSummary: FULL | strategy=test | ${grouping.unique_groups} group(s), ${grouping.total_matches} match(es)`
         ]);
-        addUniqueLines(summaryLines, seen, formatGroupedLines(grouping), { limit: maxMatches + 1 });
+        // Header, at most max_matches groups and the closing "... and N more" marker: a truncated list keeps its count.
+        addUniqueLines(summaryLines, seen, formatGroupedLines(grouping), { limit: maxMatches + 2 });
         if (tailCount > 0) {
             addUniqueLines(summaryLines, seen, selectTailLines(lines, tailCount));
         }

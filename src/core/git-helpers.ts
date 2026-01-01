@@ -1,4 +1,7 @@
 import * as childProcess from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { parseNameStatusZ } from './git-path-output';
 
 export interface RunGitOptions {
     allowFailure?: boolean;
@@ -21,7 +24,7 @@ const GIT_TREE_METADATA_MIN_BUFFER_BYTES = 1024 * 1024;
 const GIT_TREE_METADATA_BYTES_PER_REQUEST = 512;
 const GIT_TREE_BATCH_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 
-class GitCommandError extends Error {
+export class GitCommandError extends Error {
     constructor(args: readonly string[], cause: unknown) {
         const message = cause instanceof Error ? cause.message : String(cause);
         super(`git ${args.join(' ')} failed: ${message}`, { cause });
@@ -79,6 +82,149 @@ export function runGitBinary(
         }
         throw new GitCommandError(args, error);
     }
+}
+
+export function hasUnbornGitHead(repoRoot: string, options: RunGitOptions): boolean {
+    const reference = runGit(repoRoot, ['symbolic-ref', '--quiet', 'HEAD'], {
+        ...options, allowFailure: true, allowedFailureExitCodes: [1]
+    }).trim();
+    if (!reference.startsWith('refs/heads/')) return false;
+    try {
+        runGit(repoRoot, ['show-ref', '--verify', '--quiet', reference], options);
+        return false;
+    } catch (error) {
+        if (isGitExitFailure(error, 1)) return true;
+        throw error;
+    }
+}
+
+export function hasGitWorktreeMetadata(repoRoot: string): boolean {
+    if (process.env.GIT_DIR) return true;
+    let directory = path.resolve(repoRoot);
+    for (;;) {
+        try {
+            fs.lstatSync(path.join(directory, '.git'));
+            return true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        const parent = path.dirname(directory);
+        if (parent === directory) return false;
+        directory = parent;
+    }
+}
+
+export function readEmptyGitTreeId(repoRoot: string, options: RunGitOptions): string {
+    return runGit(repoRoot, ['hash-object', '-t', 'tree', '--stdin'], options).trim();
+}
+
+export function runGitDiffWithHeadFallback(repoRoot: string, args: string[], options: RunGitOptions): string {
+    try {
+        return runGit(repoRoot, args, options);
+    } catch (error) {
+        const endOfOptions = args.indexOf('--');
+        const head = args.indexOf('HEAD');
+        if (head < 0 || (endOfOptions >= 0 && head > endOfOptions)
+            || !isGitExitFailure(error, 128) || !hasUnbornGitHead(repoRoot, options)) throw error;
+        const retryArgs = [...args];
+        retryArgs[head] = readEmptyGitTreeId(repoRoot, options);
+        return runGit(repoRoot, retryArgs, options);
+    }
+}
+
+// Git diff and ls-files take no pathspec file, and Windows limits a whole command line to 32767 characters.
+const GIT_PATHSPEC_BATCH_MAX_CHARS = 8000;
+
+/** Whole-repository path listings are read within the bound of the existing whole-index and status reads. */
+export const GIT_PATH_LISTING_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Selects what literal pathspecs for these paths select: each path and everything below it. Listing queries run on
+ * the whole repository and filter with this, so a long path list never reaches the command line.
+ */
+export function createGitPathSelector(paths: Iterable<string>): (gitPath: string) => boolean {
+    const selected = new Set<string>();
+    for (const value of paths) {
+        const normalized = value.replace(/\\/gu, '/').replace(/^(?:\.\/)+|\/+$/gu, '');
+        if (normalized) selected.add(normalized);
+    }
+    if (selected.has('.')) return () => true;
+    // Outside Windows a backslash is an ordinary file name character, which a literal pathspec did not treat as `/`.
+    const windows = process.platform === 'win32';
+    return (gitPath) => {
+        for (let candidate = windows ? gitPath.replace(/\\/gu, '/') : gitPath; ;
+            candidate = candidate.slice(0, candidate.lastIndexOf('/'))) {
+            if (selected.has(candidate)) return true;
+            if (!candidate.includes('/')) return false;
+        }
+    };
+}
+
+export type GitRenamePair = readonly [source: string, destination: string];
+
+/**
+ * Reads the rename and copy pairs of one diff with a single whole-repository name-status query. `diffArgs` are the
+ * diff's own arguments up to and including its targets, without an output format or pathspecs; paths come back
+ * relative to `repoRoot`, like the pathspecs of a query run there.
+ */
+export function readGitRenamePairs(repoRoot: string, diffArgs: readonly string[], options: RunGitOptions = {}): GitRenamePair[] {
+    const diff = diffArgs.indexOf('diff');
+    const args = [...diffArgs.slice(0, diff + 1), '--relative', '--name-status', '-z', ...diffArgs.slice(diff + 1)];
+    return parseNameStatusZ(runGitDiffWithHeadFallback(repoRoot, args, { maxBuffer: GIT_PATH_LISTING_MAX_BUFFER_BYTES, ...options }))
+        .flatMap((entry) => entry.previousPath === null ? [] : [[entry.previousPath, entry.path] as const]);
+}
+
+function packGitPathspecBatches(groups: readonly (readonly string[])[]): string[][] {
+    const batches: string[][] = [[]];
+    let size = 0;
+    for (const group of groups) {
+        const groupSize = group.reduce((total, pathspec) => total + pathspec.length + 3, 0);
+        if (batches[batches.length - 1].length > 0 && size + groupSize > GIT_PATHSPEC_BATCH_MAX_CHARS) {
+            batches.push([]);
+            size = 0;
+        }
+        batches[batches.length - 1].push(...group);
+        size += groupSize;
+    }
+    return batches;
+}
+
+/**
+ * Splits pathspecs into command-line-sized batches for patch queries, whose size budgets cover only selected paths.
+ * When the list needs more than one batch, the pathspecs that select the two sides of a rename or copy of
+ * `readRenamePairs` share a batch, so Git never shows that rename as an addition and a deletion.
+ */
+export function batchGitPathspecs(pathspecs: readonly string[], readRenamePairs?: () => Iterable<GitRenamePair>): string[][] {
+    const batches = packGitPathspecBatches(pathspecs.map((pathspec) => [pathspec]));
+    if (batches.length < 2 || !readRenamePairs) return batches;
+    const indexByPath = new Map<string, number>();
+    pathspecs.forEach((pathspec, index) => {
+        const key = pathspec.replace(/^:\(literal\)/u, '').replace(/\\/gu, '/').replace(/^(?:\.\/)+|\/+$/gu, '') || '.';
+        if (!indexByPath.has(key)) indexByPath.set(key, index);
+    });
+    const indexOf = (gitPath: string): number | undefined => {
+        for (let candidate = gitPath; ; candidate = candidate.slice(0, candidate.lastIndexOf('/'))) {
+            const index = indexByPath.get(candidate);
+            if (index !== undefined) return index;
+            if (!candidate.includes('/')) return indexByPath.get('.');
+        }
+    };
+    const parent = pathspecs.map((_, index) => index);
+    const root = (index: number): number => {
+        while (parent[index] !== index) index = parent[index] = parent[parent[index]];
+        return index;
+    };
+    for (const [source, destination] of readRenamePairs()) {
+        const sourceIndex = indexOf(source), destinationIndex = indexOf(destination);
+        if (sourceIndex !== undefined && destinationIndex !== undefined) parent[root(sourceIndex)] = root(destinationIndex);
+    }
+    const groups = new Map<number, string[]>();
+    pathspecs.forEach((pathspec, index) => {
+        const group = groups.get(root(index));
+        if (group) group.push(pathspec);
+        else groups.set(root(index), [pathspec]);
+    });
+    return packGitPathspecBatches([...groups.values()]);
 }
 
 export function splitNulList(value: string | Buffer): string[] {

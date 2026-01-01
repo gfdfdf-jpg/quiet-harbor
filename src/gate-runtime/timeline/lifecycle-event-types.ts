@@ -43,7 +43,9 @@ export const LIFECYCLE_EVENT_TYPES = Object.freeze({
     PROJECT_MEMORY_IMPACT_BLOCKED: 'PROJECT_MEMORY_IMPACT_BLOCKED',
     COMPLETION_GATE_PASSED: 'COMPLETION_GATE_PASSED',
     COMPLETION_GATE_FAILED: 'COMPLETION_GATE_FAILED',
+    COHERENT_CYCLE_RESTART_FAILED: 'COHERENT_CYCLE_RESTART_FAILED',
     STATUS_CHANGED: 'STATUS_CHANGED',
+    STATUS_CHANGE_NOT_WRITTEN: 'STATUS_CHANGE_NOT_WRITTEN',
     PROVIDER_ROUTING_DECISION: 'PROVIDER_ROUTING_DECISION',
     HANDSHAKE_DIAGNOSTICS_RECORDED: 'HANDSHAKE_DIAGNOSTICS_RECORDED',
     SHELL_SMOKE_PREFLIGHT_RECORDED: 'SHELL_SMOKE_PREFLIGHT_RECORDED',
@@ -301,7 +303,7 @@ export function validateTimelineCompleteness(
             result.events_missing.push(expectedEvent);
             if (expectedEvent === 'FULL_SUITE_VALIDATION_COMPLETE') {
                 result.violations.push(
-                    `Task timeline '${normalizedPath}' is missing mandatory full-suite validation event `
+                    `Task timeline '${normalizedPath}' is missing mandatory task-test validation event `
                     + '(one of FULL_SUITE_VALIDATION_PASSED, FULL_SUITE_VALIDATION_WARNED, '
                     + 'FULL_SUITE_VALIDATION_FAILED, or FULL_SUITE_VALIDATION_SKIPPED).'
                 );

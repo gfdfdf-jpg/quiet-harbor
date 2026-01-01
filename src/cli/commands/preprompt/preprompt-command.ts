@@ -3,14 +3,26 @@ import {
     PackageJsonLike,
     parseOptions
 } from '../cli-helpers';
+import { buildDefinedCommandHelpText } from '../cli-help-output';
 import { resolveTargetRoot } from '../workspace-helpers';
 import type { ParsedOptionsRecord } from '../shared-command-utils';
 import { buildTaskBrief } from './preprompt-task-context';
 import {
-    buildPrepromptHelpText,
     formatTaskBriefText,
     getOptionalSkillTaskStartBlocker
 } from './preprompt-task-format';
+
+export const prepromptDefinitions = {
+    '--task-id': { key: 'taskId', type: 'string' },
+    '--json': { key: 'json', type: 'boolean' },
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' }
+};
+
+export function buildPrepromptHelpText(): string {
+    return buildDefinedCommandHelpText('preprompt', 'preprompt task --task-id "<task-id>" [options]',
+        'preprompt task --task-id T-006 --json', prepromptDefinitions);
+}
 
 export function handlePreprompt(commandArgv: string[], packageJson: PackageJsonLike): void {
     if (commandArgv.length === 0 || commandArgv[0] === '--help' || commandArgv[0] === '-h') {
@@ -23,13 +35,7 @@ export function handlePreprompt(commandArgv: string[], packageJson: PackageJsonL
         throw new Error(`Unsupported preprompt subcommand: ${commandArgv[0]}`);
     }
 
-    const definitions = {
-        '--task-id': { key: 'taskId', type: 'string' },
-        '--json': { key: 'json', type: 'boolean' },
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' }
-    };
-    const { options: rawOptions } = parseOptions(commandArgv.slice(1), definitions);
+    const { options: rawOptions } = parseOptions(commandArgv.slice(1), prepromptDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 
     if (options.help === true) {

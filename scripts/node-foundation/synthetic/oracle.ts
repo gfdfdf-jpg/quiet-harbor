@@ -1,3 +1,5 @@
+import { hasReviewTestFileName } from '../../../src/core/file-role-bindings';
+import { DEFAULT_TEST_PATH_REGEXES } from '../../../src/policy/default-path-regexes';
 import { REVIEW_LANES, type FileRole, type ReviewLane } from './model';
 
 /**
@@ -58,6 +60,10 @@ export function expectedRefactorPathScope(filePath: string): boolean {
         || /(?:config|settings|paths)[^/]*\.(?:json|ya?ml|toml|xml)$/iu.test(filename);
 }
 
+function addedTestNamedFile(operation: FileOperation, filePath: string): boolean {
+    return operation === 'added' && filePath !== '' && hasReviewTestFileName(filePath, DEFAULT_TEST_PATH_REGEXES);
+}
+
 export interface RoleExpectation {
     isTest: boolean;
     /** Domain review the file must raise; null when it must raise none. */
@@ -79,9 +85,13 @@ export function expectedForRole(role: FileRole, operation: FileOperation, change
                     ? 'refactor_test'
                     : 'current_lane'
             };
+        // Shared test helper code reaches the refactor review even when added, unless the new file has a test file
+        // name (new test files reach only the test review); fixture data alone reaches only the current review
+        // (data-only fixtures skip the refactor review).
         case 'TEST_HELPER':
+            return { isTest: true, domainLane: null, effect: addedTestNamedFile(operation, filePath) ? 'current_lane' : 'refactor_test' };
         case 'TEST_FIXTURE':
-            return { isTest: true, domainLane: null, effect: operation === 'added' ? 'current_lane' : 'refactor_test' };
+            return { isTest: true, domainLane: null, effect: 'current_lane' };
         case 'DOCS':
             return { isTest: false, domainLane: null, effect: /\.(?:ts|html)$/iu.test(filePath) ? 'all_required' : 'current_lane' };
         case 'CONFIG':
@@ -108,7 +118,8 @@ const TEST_CATEGORY_ORDER: readonly RemediationCategory[] = ['leaf_test', 'struc
 /** Remediation category the contract assigns to one changed file of a role. */
 export function expectedFileCategory(role: FileRole, operation: FileOperation, changedLines: number, filePath = ''): RemediationCategory {
     if (role === 'GENERATED') return 'generated_churn';
-    if (role === 'TEST_HELPER' || role === 'TEST_FIXTURE') return operation === 'added' ? 'leaf_test' : 'shared_test_helper_or_harness';
+    if (role === 'TEST_HELPER') return addedTestNamedFile(operation, filePath) ? 'leaf_test' : 'shared_test_helper_or_harness';
+    if (role === 'TEST_FIXTURE') return 'leaf_test';
     switch (expectedForRole(role, operation, changedLines, filePath).effect) {
         case 'current_lane':
             return expectedForRole(role, operation, changedLines).isTest ? 'leaf_test' : 'production';

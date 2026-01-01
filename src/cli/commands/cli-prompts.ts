@@ -2,6 +2,18 @@ import * as readline from 'node:readline';
 import { green, red, yellow } from './cli-colors';
 import type { PromptSingleSelectConfig, PromptSingleSelectOption } from './cli-types';
 
+export function claudeOrchestratorAccessPrompt(enabled: boolean): PromptSingleSelectConfig {
+    return {
+        title: 'Allow Claude Code to run Garda, git diff/log and grep without asking each time?',
+        defaultLabel: enabled ? 'Yes' : 'No',
+        defaultValue: enabled ? 'true' : 'false',
+        options: [
+            { label: 'No', value: 'false' },
+            { label: 'Yes', value: 'true' }
+        ]
+    };
+}
+
 export function supportsInteractivePrompts(): boolean {
     return Boolean(process.stdin && process.stdout && process.stdin.isTTY && process.stdout.isTTY);
 }

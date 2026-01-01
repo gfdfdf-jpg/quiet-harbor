@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
+import { DEFAULT_UNTRACKED_BUILD_OUTPUT_REGEXES } from '../../../src/core/build-output-paths';
 
 import { getClassificationRenameCount } from '../../../src/cli/commands/gate-flows/compile/compile-flow-shared-evidence';
 import { createWorkspaceSnapshotGitGeneration, getWorkspaceSnapshot } from '../../../src/gates/compile/compile-gate';
@@ -32,14 +33,17 @@ function diffSummary(root: string, files: string[], source = 'explicit_changed_f
         path.join(root, 'garda-agent-orchestrator/runtime/reviews/T-413-preflight.json'));
 }
 
-function legacyCacheFingerprint(root: string, filePath: string, content: string | null, source: string, version = 'v9'): string {
+function legacyCacheFingerprint(root: string, filePath: string, content: string | null, source: string, version = 'v13'): string {
     const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
     const normalizedRoot = path.resolve(root).replace(/\\/gu, '/');
     const params = {
         detection_source: source,
         explicit_changed_files_hash: sha256(source === 'explicit_changed_files' ? filePath : ''),
         include_untracked: false,
-        repo_root: process.platform === 'win32' ? normalizedRoot.toLowerCase() : normalizedRoot
+        planned_source_visibility_sha256: '', // No native task/planned-source entry in this fixture.
+        repo_root: process.platform === 'win32' ? normalizedRoot.toLowerCase() : normalizedRoot,
+        // The filter binding matches the current version, so ASCII equality still detects path-serialization drift.
+        untracked_build_output_regexes_sha256: sha256(JSON.stringify([...DEFAULT_UNTRACKED_BUILD_OUTPUT_REGEXES].sort()))
     };
     const state = content === null ? 'missing' : `file|${Buffer.byteLength(content)}|${sha256(content)}`;
     const descriptor = source === 'explicit_changed_files'
@@ -150,16 +154,18 @@ describe('Git path consumers', () => {
             for (const source of ['git_auto', 'explicit_changed_files']) {
                 const files = source === 'explicit_changed_files' ? [filePath] : [];
                 const current = computeSnapshotFingerprint(root, source, false, files).fingerprint;
-                // Compare old path parsing within the current envelope version. Version 7
-                // is independently invalidated even for ordinary ASCII by the v9 migration.
+                // Old path parsing is compared within the current version; older versions never match, even for ASCII.
                 const legacy = legacyCacheFingerprint(root, filePath, content, source);
-                assert.notEqual(current, legacyCacheFingerprint(root, filePath, content, source, 'v7'));
+                for (const version of ['v7', 'v10', 'v11', 'v12']) {
+                    assert.notEqual(current, legacyCacheFingerprint(root, filePath, content, source, version));
+                }
                 if (filePath === 'ascii.txt') assert.equal(current, legacy);
                 else assert.notEqual(current, legacy);
             }
         }
         const root = createRepository(context, 'ascii.txt');
-        // The literal-arrow ASCII exception is operator-approved; neither name needs a Windows file.
+        // The literal arrow is the one accepted exception to unchanged ASCII fingerprints. Neither name can exist as a
+        // Windows file, so only the fingerprints are compared.
         for (const filePath of ['literal => name.txt', 'quote"name.txt']) {
             const current = computeSnapshotFingerprint(root, 'explicit_changed_files', false, [filePath]).fingerprint;
             assert.notEqual(current, legacyCacheFingerprint(root, filePath, null, 'explicit_changed_files'));
@@ -169,8 +175,7 @@ describe('Git path consumers', () => {
     it('invalidates legacy quoted-name index cache fingerprints for previously miscounted files', (context) => {
         const root = createRepository(context, 'ascii.txt');
         const filePath = 'quote"name.txt';
-        // Card step 5 protects ASCII without quotes and permits changed hashes for quoted names.
-        // An index-only file exercises that original allowance without creating an invalid Windows name.
+        // An index-only entry, because Windows cannot create a file with this name.
         runGitFixtureCommand(root, ['config', 'core.protectNTFS', 'false']);
         const blob = runGitFixtureCommand(root, ['rev-parse', 'HEAD:ascii.txt']).stdout.trim();
         runGitFixtureCommand(root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${filePath}`]);

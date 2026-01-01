@@ -140,6 +140,120 @@ function makeFinalUserReportCloseout(overrides: FinalUserReportCloseoutOverrides
 }
 
 describe('gates/task-audit-summary final user report rendering', () => {
+    type Audit = NonNullable<FinalCloseoutArtifact['review_findings_audit']>;
+    const cleanLane: Audit['lanes'][number] = {
+        review_type: 'code', source_mode: 'fresh', validation_status: 'ACCEPTED', validation_violations: [],
+        disposition_status: 'SATISFIED', disposition_violations: [], remaining_blocker_ids: [], findings: [],
+        disposition_counts: { fix_now: 0, create_follow_up: 0, ignore: 0 }
+    };
+    const cleanAudit: Audit = {
+        status: 'CLEAR', lanes: [cleanLane], finding_count: 0, residual_risk_count: 0,
+        disposition_counts: cleanLane.disposition_counts, remaining_blocker_count: 0,
+        validation_failures: [], remediation_cycles: [], fresh_review_count: 2,
+        reused_review_count: 0, visible_summary_line: ''
+    };
+    const attempts = {
+        total_attempts: 2, review_types: [], source_mode: 'task_events' as const, visible_summary_line: null
+    };
+
+    it('shows zero current items for both clean and fully remediated reviews', () => {
+        for (const [counts, total] of [
+            [undefined, '0'],
+            [{ critical: 0, high: 0, medium: 3, low: 1 }, '4 (0C 0H 3M 1L)']
+        ] as const) {
+            const report = formatFinalUserReport(makeFinalUserReportCloseout({
+                review_attempt_summary: { ...attempts, findings_by_severity: counts },
+                review_findings_audit: cleanAudit
+            }));
+            assert.ok(report.includes(`Findings across all rounds: ${total}\nCurrent review items: blocking 0, deferred 0, residual risks 0\n`));
+            assert.doesNotMatch(report, /^Find:/mu);
+        }
+    });
+
+    it('marks historical counts as partial when another attempt is missing or invalid', () => {
+        const report = formatFinalUserReport(makeFinalUserReportCloseout({
+            review_attempt_summary: {
+                ...attempts,
+                review_types: [{
+                    review_type: 'code', total_attempts: 2, pass_count: 0, fail_count: 1,
+                    reused_count: 0, missing_or_invalid_count: 1
+                }],
+                findings_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }
+            },
+            review_findings_audit: cleanAudit
+        }));
+        assert.ok(report.includes('Known findings (incomplete history): 1 (0C 1H 0M 0L)'));
+        assert.doesNotMatch(report, /Findings across all rounds/u);
+        assert.ok(report.includes('Current review items: blocking 0, deferred 0, residual risks 0'));
+    });
+
+    it('does not infer resolution from missing current evidence', () => {
+        const report = formatFinalUserReport(makeFinalUserReportCloseout({
+            review_attempt_summary: { ...attempts, findings_by_severity: { critical: 0, high: 1, medium: 0, low: 0 } }
+        }));
+        assert.match(report, /Current review items: unavailable/u);
+    });
+
+    const deferred: Audit['lanes'][number]['findings'][number] = {
+        id: 'F-001', kind: 'finding', severity: 'low', title: 'Follow up', description: 'Deferred work',
+        evidence_locations: [], coverage_obligation_ids: [], action: 'create_follow_up',
+        materialization_status: 'MATERIALIZED', follow_up_task_id: 'T-535-1-F1', blocking: false
+    };
+
+    it('qualifies observed counts when the current audit has an incomplete lane', () => {
+        for (const deferredCount of [0, 1]) {
+            const counts = { fix_now: 0, create_follow_up: deferredCount, ignore: 0 };
+            const report = formatFinalUserReport(makeFinalUserReportCloseout({
+                status: 'NOT_READY', audit_status: 'BLOCKED',
+                review_findings_audit: {
+                    ...cleanAudit, status: 'INCOMPLETE', remaining_blocker_count: 1,
+                    finding_count: deferredCount, disposition_counts: counts,
+                    lanes: [{
+                        ...cleanLane, disposition_counts: counts, findings: deferredCount ? [deferred] : []
+                    }, {
+                        ...cleanLane, review_type: 'test', validation_status: 'MISSING_OR_INVALID',
+                        validation_violations: ['Missing review receipt'], disposition_status: 'NOT_AVAILABLE'
+                    }]
+                }
+            }));
+            assert.deepEqual(report.match(/^Current review items.*$/gmu), [
+                `Current review items (incomplete audit): blocking 0, deferred ${deferredCount}, residual risks 0`
+            ]);
+        }
+    });
+
+    it('counts current items per lane and lists each materialized task once', () => {
+        const report = formatFinalUserReport(makeFinalUserReportCloseout({
+            status: 'NOT_READY', audit_status: 'BLOCKED', blocker: 'Task completion pending',
+            review_attempt_summary: { ...attempts, findings_by_severity: { critical: 0, high: 3, medium: 0, low: 2 } },
+            review_findings_audit: {
+                ...cleanAudit, status: 'BLOCKED', finding_count: 3, residual_risk_count: 1,
+                remaining_blocker_count: 1, disposition_counts: { fix_now: 0, create_follow_up: 3, ignore: 1 },
+                lanes: [{
+                    ...cleanLane, disposition_status: 'BLOCKED', remaining_blocker_ids: ['F-001'],
+                    disposition_counts: { fix_now: 0, create_follow_up: 2, ignore: 0 },
+                    findings: [
+                        { ...deferred, severity: 'high', materialization_status: 'PENDING', follow_up_task_id: null },
+                        { ...deferred, id: 'F-002' }
+                    ]
+                }, {
+                    ...cleanLane, review_type: 'test', disposition_counts: { fix_now: 0, create_follow_up: 1, ignore: 1 },
+                    findings: [deferred, {
+                        ...deferred, kind: 'residual_risk', severity: 'residual_risk', id: 'R-001', title: null,
+                        description: 'Monitor latency', action: 'ignore', follow_up_task_id: null, materialization_status: null
+                    }]
+                }]
+            }
+        }));
+        assert.ok(report.includes('Findings across all rounds: 5 (0C 3H 0M 2L)'));
+        assert.ok(report.includes('Current review items: blocking 1, deferred 2, residual risks 1'));
+        assert.equal(report.match(/code\/F-001/gu)?.length, 1);
+        assert.ok(report.includes('code/F-001 has no materialized follow-up'));
+        assert.ok(report.includes('test/F-001 (low): Follow up -> T-535-1-F1'));
+        assert.ok(report.includes('Follow-ups:\nT-535-1-F1\n\n'));
+        assert.ok(report.includes('Residual risks:\ntest/R-001: Monitor latency'));
+    });
+
     it('renders no-review-required final user reports without review timing warnings', () => {
         const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
             implementation_summary: {
@@ -306,6 +420,34 @@ describe('gates/task-audit-summary final user report rendering', () => {
         assert.ok(!renderedReport.includes('1m 10s'));
     });
 
+    it('measures reviewer work from the prepared launch when delegation start was recorded after a blocking reviewer returned', () => {
+        // Order in time: prepared 17:04:47, output 17:06:33, delegation start 17:07:31, result recorded 17:07:49.
+        const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            review_timing_audit: {
+                entries: [makeFinalUserReportTimingEntry('code', 18_000, {
+                    launch_prepared_at_utc: '2026-12-08T17:04:47.000Z',
+                    delegation_started_at_utc: '2026-12-08T17:07:31.000Z',
+                    review_result_recorded_at_utc: '2026-12-08T17:07:49.000Z'
+                })],
+                visible_summary_line: 'Review timing audit: code(TRUSTED).'
+            }
+        }));
+
+        assert.ok(renderedReport.includes('code(1): passed (3m 02s)'), renderedReport);
+        assert.ok(!renderedReport.includes('0m 18s'));
+
+        const skewedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            review_timing_audit: {
+                entries: [makeFinalUserReportTimingEntry('code', 18_000, {
+                    launch_prepared_at_utc: '2026-12-08T17:09:00.000Z',
+                    review_result_recorded_at_utc: '2026-12-08T17:07:49.000Z'
+                })],
+                visible_summary_line: 'Review timing audit: code(TRUSTED).'
+            }
+        }));
+        assert.ok(skewedReport.includes('code(1): passed (0m 18s)'), skewedReport);
+    });
+
     it('renders zero attempts when neither attempt nor timing evidence exists', () => {
         const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
             review_timing_audit: {
@@ -389,6 +531,59 @@ describe('gates/task-audit-summary final user report rendering', () => {
         assert.ok(!renderedReport.includes('0m 01s'));
     });
 
+    it('shows the declared reviewer provider and model on the review line and keeps lines without them unchanged', () => {
+        const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            implementation_summary: {
+                review_verdicts: { api: 'API REVIEW PASSED', code: 'CODE REVIEW PASSED', test: 'TEST REVIEW PASSED' },
+                docs_updated: false,
+                changed_files_count: 2,
+                changed_lines_total: 20,
+                scope_category: 'mixed',
+                active_profile: 'strict'
+            },
+            review_timing_audit: {
+                entries: [
+                    makeFinalUserReportTimingEntry('code', 60_000, { reviewer_provider: 'Codex', reviewer_model: 'gpt-6.2-sol' }),
+                    makeFinalUserReportTimingEntry('code', 90_000, { reviewer_provider: 'Codex', reviewer_model: 'gpt-6.2-sol' }),
+                    makeFinalUserReportTimingEntry('test', 30_000, { reviewer_provider: 'Gemini', reviewer_model: 'gemini-3-pro' }),
+                    makeFinalUserReportTimingEntry('test', 45_000, { reviewer_model: 'gemini-3-flash' }),
+                    makeFinalUserReportTimingEntry('api', 125_000)
+                ],
+                visible_summary_line: 'Review timing audit: fixture.'
+            }
+        }));
+
+        assert.ok(renderedReport.split('\n').includes('api(1): passed (2m 05s)'), renderedReport);
+        assert.ok(renderedReport.includes('code(2): passed (1m 00s / 1m 30s); reviewer: Codex gpt-6.2-sol'), renderedReport);
+        assert.ok(renderedReport.includes('test(2): passed (0m 30s / 0m 45s); reviewer: Gemini gemini-3-pro / gemini-3-flash'),
+            renderedReport);
+    });
+
+    it('always names the accepted reviewer even when it first appears after the previewed attempts', () => {
+        const recordedAt = (minute: number) => `2026-11-24T10:${String(minute).padStart(2, '0')}:00.000Z`;
+        const entries = Array.from({ length: 11 }, (_, index) => makeFinalUserReportTimingEntry('code', 60_000, {
+            review_result_recorded_at_utc: recordedAt(index),
+            ...(index === 10
+                ? { reviewer_provider: 'Claude', reviewer_model: 'opus-5.5' }
+                : { reviewer_provider: 'Codex', reviewer_model: 'gpt-6.2-sol' })
+        }));
+        const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
+            implementation_summary: {
+                review_verdicts: { code: 'CODE REVIEW PASSED' },
+                docs_updated: false,
+                changed_files_count: 2,
+                changed_lines_total: 20,
+                scope_category: 'mixed',
+                active_profile: 'strict'
+            },
+            // The newest (accepted) attempt is listed first, so only its timestamp makes it the latest.
+            review_timing_audit: { entries: [entries[10], ...entries.slice(0, 10)], visible_summary_line: 'Review timing audit: fixture.' }
+        }));
+        const line = renderedReport.split('\n').find((entry) => entry.startsWith('code(11): '));
+        assert.ok(line, renderedReport);
+        assert.ok(line.endsWith('; reviewer: Codex gpt-6.2-sol / Claude opus-5.5'), line);
+    });
+
     it('renders all fresh review timings after a failed-then-passed review lifecycle', () => {
         const renderedReport = formatFinalUserReport(makeFinalUserReportCloseout({
             implementation_summary: {
@@ -443,7 +638,7 @@ describe('gates/task-audit-summary final user report rendering', () => {
             }
         }));
 
-        assert.ok(renderedReport.includes('Full suite: warned'));
+        assert.ok(renderedReport.includes('Full test suite: warned'));
         assert.ok(renderedReport.includes('Process warnings:'));
         assert.ok(renderedReport.includes('status=WARNED; timed\\_out=true; blocker=false'));
         assert.ok(renderedReport.includes('Warning: Full suite validation timed out, but timeout\\_blocker=false.'));

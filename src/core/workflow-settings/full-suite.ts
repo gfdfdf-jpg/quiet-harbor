@@ -51,25 +51,25 @@ const fullSuitePlacementOptions: WorkflowSettingOption[] = FULL_SUITE_VALIDATION
             return {
                 value: placement,
                 label: 'After compile, before reviews',
-                description: 'Runs the full suite after compile passes and before reviewer work starts.'
+                description: 'Runs the task tests after compile passes and before reviewer work starts.'
             };
         case 'before_test_review':
             return {
                 value: placement,
                 label: 'Before test review',
-                description: 'Runs the full suite immediately before the test-review lane needs its evidence.'
+                description: 'Runs the task tests immediately before the test-review lane needs its evidence.'
             };
         case 'before_completion':
             return {
                 value: placement,
                 label: 'Before completion',
-                description: 'Defers the full suite until the final completion path.'
+                description: 'Defers the task tests until the final completion path.'
             };
         default:
             return {
                 value: placement,
                 label: placement,
-                description: 'Full-suite placement mode.'
+                description: 'Task-test placement mode.'
             };
     }
 });
@@ -101,20 +101,20 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
     {
         id: 'full-suite-enabled',
         field: 'enabled',
-        label: 'Mandatory full-suite validation',
-        description: 'Controls whether the configured full-suite test command is part of the task lifecycle.',
+        label: 'Mandatory task-test validation',
+        description: 'Controls whether the configured task-test command is part of the task lifecycle.',
         flag: '--full-suite-enabled',
         value_type: 'boolean',
         options: booleanOptions(
-            'The configured full-suite command is required in the task lifecycle.',
-            'The full-suite gate is skipped unless another workflow path requires it.'
+            'The configured task-test command is required in the task lifecycle.',
+            'The task-test validation gate is skipped unless another workflow path requires it.'
         )
     },
     {
         id: 'full-suite-command',
         field: 'command',
-        label: 'Full-suite command',
-        description: 'Command the full-suite gate runs when mandatory full-suite validation is enabled. Local UI edits use the same audited `garda workflow set` path and require explicit confirmation.',
+        label: 'Task-test command',
+        description: 'Command the task-test validation gate runs when mandatory task-test validation is enabled. Local UI edits use the same audited `garda workflow set` path and require explicit confirmation.',
         flag: '--full-suite-command',
         value_type: 'string',
         options: [],
@@ -123,8 +123,8 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
     {
         id: 'full-suite-timeout-ms',
         field: 'timeout_ms',
-        label: 'Full-suite timeout',
-        description: 'Maximum runtime for the full-suite command, in milliseconds.',
+        label: 'Task-test timeout',
+        description: 'Maximum runtime for the task-test command, in milliseconds.',
         flag: '--full-suite-timeout-ms',
         value_type: 'integer',
         min: 1000,
@@ -134,20 +134,20 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
     {
         id: 'full-suite-timeout-blocker',
         field: 'timeout_blocker',
-        label: 'Full-suite timeout blocker',
-        description: 'Controls whether repeated full-suite timeouts block the task and propose a repair task, or continue as a final warning.',
+        label: 'Task-test timeout blocker',
+        description: 'Controls whether repeated task-test timeouts block the task and propose a repair task, or continue as a final warning.',
         flag: '--full-suite-timeout-blocker',
         value_type: 'boolean',
         options: booleanOptions(
-            'Repeated full-suite timeouts block task completion and propose a repair task.',
-            'Repeated full-suite timeouts are reported as a warning and do not block completion.'
+            'Repeated task-test timeouts block task completion and propose a repair task.',
+            'Repeated task-test timeouts are reported as a warning and do not block completion.'
         )
     },
     {
         id: 'full-suite-timeout-retry-count',
         field: 'timeout_retry_count',
-        label: 'Full-suite timeout retries',
-        description: 'How many times the full-suite command is retried after a timeout before timeout policy is applied.',
+        label: 'Task-test timeout retries',
+        description: 'How many times the task-test command is retried after a timeout before timeout policy is applied.',
         flag: '--full-suite-timeout-retry-count',
         value_type: 'integer',
         min: 0,
@@ -157,8 +157,8 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
     {
         id: 'full-suite-green-summary-max-lines',
         field: 'green_summary_max_lines',
-        label: 'Green full-suite summary length',
-        description: 'How many successful full-suite output lines stay visible in compact task evidence.',
+        label: 'Green task-test summary length',
+        description: 'How many successful task-test output lines stay visible in compact task evidence.',
         flag: '--full-suite-green-summary-max-lines',
         value_type: 'integer',
         min: 1,
@@ -169,7 +169,7 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
         id: 'full-suite-red-failure-chunk-lines',
         field: 'red_failure_chunk_lines',
         label: 'Failure output chunk length',
-        description: 'How many failing full-suite lines are kept per compact failure chunk.',
+        description: 'How many failing task-test lines are kept per compact failure chunk.',
         flag: '--full-suite-red-failure-chunk-lines',
         value_type: 'integer',
         min: 10,
@@ -180,7 +180,7 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
         id: 'full-suite-out-of-scope-failure-policy',
         field: 'out_of_scope_failure_policy',
         label: 'Out-of-scope failure handling',
-        description: 'What the workflow does when full-suite output shows a failure outside the current task scope.',
+        description: 'What the workflow does when task-test output shows a failure outside the current task scope.',
         flag: '--full-suite-out-of-scope-failure-policy',
         value_type: 'enum',
         options: outOfScopeFailurePolicyOptions
@@ -188,8 +188,8 @@ const definitions: readonly FullSuiteSettingDefinition[] = [
     {
         id: 'full-suite-placement',
         field: 'placement',
-        label: 'Full-suite placement',
-        description: 'Where the mandatory full-suite gate runs in the task lifecycle.',
+        label: 'Task-test placement',
+        description: 'Where the mandatory task-test validation gate runs in the task lifecycle.',
         flag: '--full-suite-placement',
         value_type: 'enum',
         options: fullSuitePlacementOptions

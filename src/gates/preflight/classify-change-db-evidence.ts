@@ -1,9 +1,33 @@
+import { readInvocationPathObservation, readInvocationTextFile } from '../../core/invocation-file-observation';
+import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead,
+    registerInvocationDependency } from '../../core/invocation-read-observation';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
 import { normalizePath } from '../shared/helpers';
 import { DEFAULT_DB_AMBIENT_SIGNAL_REGEX, DEFAULT_DB_WEAK_SIGNAL_REGEX } from '../../policy/default-path-regexes';
+
+const SQL_IDENTIFIER = String.raw`(?:[\w$#]+|"[^"]+"|\x60[^\x60]+\x60|\[[^\]]+\])`;
+const SQL_TABLE = `${SQL_IDENTIFIER}(?:\\.${SQL_IDENTIFIER})*`;
+const SQL_END = "(?=\\s*(?:[;'\"`]|$))";
+const SQL_TABLE_END = `(?:${SQL_END}|\\s+(?:where|join|left|right|inner|outer|cross|group\\s+by|order\\s+by|having|limit|offset|fetch|union|returning|as)\\b)`;
+const EMBEDDED_SQL = new RegExp([
+    `select\\s+[^;]+?\\s+from\\s+${SQL_TABLE}${SQL_TABLE_END}`,
+    `insert\\s+into\\s+${SQL_TABLE}\\s*(?:\\(|values\\b|select\\b|default\\s+values\\b)`,
+    `update\\s+${SQL_TABLE}\\s+set\\s+${SQL_IDENTIFIER}\\s*=`,
+    `delete\\s+from\\s+${SQL_TABLE}${SQL_TABLE_END}`,
+    `create\\s+table\\s+(?:if\\s+not\\s+exists\\s+)?${SQL_TABLE}(?:\\s*(?:\\(|as\\b)|${SQL_END})`,
+    `alter\\s+table\\s+${SQL_TABLE}\\s+(?:add|drop|alter|rename|modify)\\s+${SQL_IDENTIFIER}`
+].map((statement) => `(?:^|['\"\x60])\\s*${statement}`).join('|'), 'i');
+
+export function hasAddedEmbeddedSql(lines: readonly string[]): boolean {
+    return lines.some((line) => {
+        if (!line.startsWith('+')) return false;
+        const content = line.slice(1).trimStart();
+        return !/^(?:\/\/|\/\*|\*(?:\s|\/)|#|--|<!--)/u.test(content) && EMBEDDED_SQL.test(content);
+    });
+}
 
 // Signals are recognized by exact configured pattern; keep the legacy managed
 // spellings so projects that still carry them retain weak/ambient semantics.
@@ -113,15 +137,16 @@ const DB_MANIFEST_FILES = Object.freeze([
 ]);
 
 const DB_MANIFEST_MAX_BYTES = 512 * 1024;
+const DATABASE_ROOT_EVIDENCE = createInvocationReadMemoKey<readonly string[]>('database-project-evidence-root');
 
-function readPackageJsonDatabaseEvidence(repoRoot: string): string[] {
+function readPackageJsonDatabaseEvidence(repoRoot: string, exists: (file: string) => boolean): string[] {
     const packageJsonPath = path.join(repoRoot, 'package.json');
-    if (!fs.existsSync(packageJsonPath)) {
+    if (!exists(packageJsonPath)) {
         return [];
     }
 
     try {
-        const raw = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as Record<string, unknown>;
+        const raw = JSON.parse(readInvocationTextFile(packageJsonPath)) as Record<string, unknown>;
         const dependencySections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
         const packageNames = new Set<string>();
         for (const sectionName of dependencySections) {
@@ -141,18 +166,21 @@ function readPackageJsonDatabaseEvidence(repoRoot: string): string[] {
     }
 }
 
-function readManifestDatabaseEvidence(rootPath: string, relativeRoot: string, manifestFile: string): string[] {
+function readManifestDatabaseEvidence(rootPath: string, relativeRoot: string, manifestFile: string,
+    exists: (file: string) => boolean): string[] {
     const manifestPath = path.join(rootPath, manifestFile);
-    if (!fs.existsSync(manifestPath)) {
+    if (!exists(manifestPath)) {
         return [];
     }
 
     try {
+        // Retain size/kind observations even for manifests too large to read.
+        readInvocationPathObservation(manifestPath);
         const stat = fs.statSync(manifestPath);
         if (!stat.isFile() || stat.size > DB_MANIFEST_MAX_BYTES) {
             return [];
         }
-        const content = fs.readFileSync(manifestPath, 'utf8').toLowerCase();
+        const content = readInvocationTextFile(manifestPath).toLowerCase();
         const matchedMarkers = DB_MANIFEST_MARKERS.filter((marker) => content.includes(marker));
         if (matchedMarkers.length === 0) {
             return [];
@@ -185,23 +213,42 @@ export function collectDatabaseProjectEvidence(repoRoot?: string, normalizedFile
     const evidence = new Set<string>();
     for (const relativeRoot of collectCandidateDatabaseEvidenceRoots(normalizedFiles)) {
         const rootPath = path.join(repoRoot, relativeRoot);
-        if (!fs.existsSync(rootPath)) {
-            continue;
-        }
-        for (const relativePath of DB_PROJECT_EVIDENCE_PATHS) {
-            const evidencePath = relativeRoot ? `${relativeRoot}/${relativePath}` : relativePath;
-            if (fs.existsSync(path.join(rootPath, relativePath))) {
-                evidence.add(normalizePath(evidencePath));
+        const found = memoizeInvocationRead(DATABASE_ROOT_EVIDENCE, JSON.stringify([path.resolve(rootPath), relativeRoot]), () => {
+            const checks: Array<{ file: string; present: boolean }> = [];
+            const active = isInvocationReadObservationActive();
+            const exists = (file: string): boolean => {
+                const observedFile = active ? path.resolve(file) : file;
+                const present = fs.existsSync(observedFile);
+                if (active) checks.push({ file: observedFile, present });
+                return present;
+            };
+            if (active) {
+                readInvocationPathObservation(rootPath);
+                // A cached negative probe must not hide a newly created marker (or vice versa).
+                registerInvocationDependency(checks, () => {
+                    for (const check of checks) {
+                        if (fs.existsSync(check.file) !== check.present) {
+                            throw new Error('Invocation database evidence changed: ' + check.file);
+                        }
+                    }
+                });
             }
-        }
-        for (const dependencyEvidence of readPackageJsonDatabaseEvidence(rootPath)) {
-            evidence.add(relativeRoot ? `${relativeRoot}/${dependencyEvidence}` : dependencyEvidence);
-        }
-        for (const manifestFile of DB_MANIFEST_FILES) {
-            for (const manifestEvidence of readManifestDatabaseEvidence(rootPath, relativeRoot, manifestFile)) {
-                evidence.add(manifestEvidence);
+            const rootEvidence: string[] = [];
+            if (exists(rootPath)) {
+                for (const relativePath of DB_PROJECT_EVIDENCE_PATHS) {
+                    const evidencePath = relativeRoot ? `${relativeRoot}/${relativePath}` : relativePath;
+                    if (exists(path.join(rootPath, relativePath))) rootEvidence.push(normalizePath(evidencePath));
+                }
+                for (const dependencyEvidence of readPackageJsonDatabaseEvidence(rootPath, exists)) {
+                    rootEvidence.push(relativeRoot ? `${relativeRoot}/${dependencyEvidence}` : dependencyEvidence);
+                }
+                for (const manifestFile of DB_MANIFEST_FILES) {
+                    rootEvidence.push(...readManifestDatabaseEvidence(rootPath, relativeRoot, manifestFile, exists));
+                }
             }
-        }
+            return Object.freeze(rootEvidence);
+        }).value;
+        for (const item of found) evidence.add(item);
     }
     return [...evidence].sort();
 }

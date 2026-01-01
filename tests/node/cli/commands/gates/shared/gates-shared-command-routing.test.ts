@@ -102,7 +102,7 @@ function seedNodeBackendOptionalSkillFixture(repoRoot: string, policyMode: 'advi
     return path.join(skillRoot, 'SKILL.md');
 }
 
-describe('cli/commands/gates', () => {
+describe('optional skill commands and task event admission', () => {
     it('activate-optional-skill records telemetry only for currently selected skills', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-optional-skill-activate';
@@ -616,9 +616,9 @@ describe('cli/commands/gates', () => {
                 '| ID | Status | Priority | Area | Title | Assignee | Updated | Profile | Notes |',
                 '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
                 `| ${taskId} | IN_REVIEW | P1 | test | Current review task | unassigned | 2026-03-28 | default | fixture |`,
-                `| ${activeForeignTaskId} | DONE | P1 | test | Active foreign review task with stale queue status | unassigned | 2026-03-28 | default | fixture |`,
+                `| ${activeForeignTaskId} | IN_REVIEW | P1 | test | Active foreign review task | unassigned | 2026-03-28 | default | fixture |`,
                 `| ${staleForeignTaskId} | DONE | P1 | test | Stale foreign review task | unassigned | 2026-03-28 | default | fixture |`,
-                `| ${reviewTypeSegmentTaskId} | DONE | P1 | test | Review-type segment active sibling with stale queue status | unassigned | 2026-03-28 | default | fixture |`
+                `| ${reviewTypeSegmentTaskId} | IN_REVIEW | P1 | test | Review-type segment active sibling | unassigned | 2026-03-28 | default | fixture |`
             ].join('\n'), 'utf8');
             const compileOutputPath = path.join(reviewsRoot, `${taskId}-compile-output.log`);
             fs.writeFileSync(compileOutputPath, 'temporary compile output\n', 'utf8');

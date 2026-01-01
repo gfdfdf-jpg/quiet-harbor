@@ -1,25 +1,19 @@
 import { countNextStepWork, describeProcessInputs } from '../../core/next-step-measurement';
-import { readTaskTimelineValidationQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import * as path from 'node:path';
-import { createHash } from 'node:crypto';
 import { createInvocationReadMemoKey, isInvocationReadObservationActive } from '../../core/invocation-read-observation';
-import {
-    readReviewValidationBytes, readQualityArtifactLstat,
-    readQualityArtifactStat, readReviewValidationNode, parseObservedQualityArtifactJson
-} from './review-validation-invocation';
+import { isPlainRecord } from '../../core/records';
+import { readReviewValidationNode } from './review-validation-invocation';
+import { readQualityChecklistArtifact, readQualityChecklistArtifactBinding } from './review-context-quality-artifact';
 import { currentProjectValidationAuthority } from '../project-validation/authority';
+import { ProjectValidationAuthorityError, type ProjectValidationAuthorityIssue } from '../../core/project-validation-errors';
 import { validationDigest } from '../../core/project-validation-identity';
 import { inspectQualityValidationPhases, type QualityValidationPhases } from '../quality-checklist/quality-checklist-validation-phases';
 import type { ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
 
 import {
-    forEachJsonlLine,
-    inspectTaskEventFile
-} from '../../gate-runtime/task-events';
-
-import {
     assessTrustBoundaryAnalysisApplicability,
     assessBoundTrustBoundaryMatrix,
+    normalizeQualityCheckRuleId,
     TRUST_BOUNDARY_ANALYSIS_RULE_ID,
     type TrustBoundaryMatrixEntry
 } from '../../core/trust-boundary-analysis';
@@ -27,10 +21,7 @@ import {
     QUALITY_CHECKLIST_ID,
     resolveDefaultQualityChecklistArtifactPath
 } from '../quality-checklist';
-import {
-    isPathRealpathInsideRoot,
-    normalizePath
-} from '../shared/helpers';
+import { normalizePath } from '../shared/helpers';
 
 export interface ReviewContextTrustBoundaryAnalysis {
     required: boolean;
@@ -45,6 +36,11 @@ export interface ReviewContextTrustBoundaryAnalysis {
     matrix: TrustBoundaryMatrixEntry[];
     validation_phases?: QualityValidationPhases;
     violations: string[];
+    /**
+     * Set when Garda's own typed authority error rejected the declared validation, so consumers route on the type and
+     * never on the violation text (which also carries user-supplied case ids and paths).
+     */
+    authority_issue?: ProjectValidationAuthorityIssue;
 }
 
 type ReviewContextTrustBoundaryAnalysisBase = Omit<
@@ -52,8 +48,8 @@ type ReviewContextTrustBoundaryAnalysisBase = Omit<
     'status' | 'matrix_sha256' | 'matrix' | 'violations'
 >;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
+function authorityIssueOf(error: unknown): Pick<ReviewContextTrustBoundaryAnalysis, 'authority_issue'> {
+    return error instanceof ProjectValidationAuthorityError ? { authority_issue: error.issue } : {};
 }
 
 function invalidAnalysis(
@@ -65,97 +61,6 @@ function invalidAnalysis(
         status: 'invalid',
         matrix_sha256: null,
         matrix: [],
-        violations
-    };
-}
-
-interface QualityChecklistArtifactBinding {
-    recordedArtifactSha256: string | null;
-    bindingEventSha256: string | null;
-    violations: string[];
-}
-
-function normalizeSha256(value: unknown): string | null {
-    const normalized = String(value || '').trim().toLowerCase();
-    return /^[a-f0-9]{64}$/u.test(normalized) ? normalized : null;
-}
-
-function readQualityChecklistArtifactBinding(options: {
-    artifactPath: string;
-    taskId: string;
-    preflightSha256: string | null;
-}): QualityChecklistArtifactBinding {
-    const taskEventsPath = path.resolve(
-        path.dirname(options.artifactPath),
-        '..',
-        'task-events',
-        `${options.taskId}.jsonl`
-    );
-    const inspection = inspectTaskEventFile(taskEventsPath, options.taskId);
-    if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') {
-        return {
-            recordedArtifactSha256: null,
-            bindingEventSha256: null,
-            violations: [`Quality-checklist task timeline integrity is not current: ${inspection.status}.`]
-        };
-    }
-
-    let latestEvent: Record<string, unknown> | null = null;
-    try {
-        const projection = readTaskTimelineValidationQuery(taskEventsPath, options.taskId);
-        if (projection && !projection.query.qualityNormalizationFailed) {
-            latestEvent = projection.query.latestQuality?.event as Record<string, unknown> | undefined ?? null;
-        } else {
-        countNextStepWork('quality_timeline_parse');
-        forEachJsonlLine(taskEventsPath, (rawLine: string) => {
-            countNextStepWork('visit:quality_timeline_event');
-            const event = JSON.parse(rawLine) as Record<string, unknown>;
-            if (String(event.event_type || '').trim().toUpperCase() === 'QUALITY_CHECKLIST_RECORDED') {
-                latestEvent = event;
-            }
-        });
-        }
-    } catch (error: unknown) {
-        return {
-            recordedArtifactSha256: null,
-            bindingEventSha256: null,
-            violations: [
-                `Quality-checklist task timeline is unreadable: ${error instanceof Error ? error.message : String(error)}`
-            ]
-        };
-    }
-    if (!latestEvent) {
-        return {
-            recordedArtifactSha256: null,
-            bindingEventSha256: null,
-            violations: ['Quality-checklist artifact has no gate-recorded task timeline binding.']
-        };
-    }
-
-    const event = latestEvent as Record<string, unknown>;
-    const details = isRecord(event.details) ? event.details : {};
-    const integrity = isRecord(event.integrity) ? event.integrity : {};
-    const recordedArtifactSha256 = normalizeSha256(details.artifact_hash);
-    const bindingEventSha256 = normalizeSha256(integrity.event_sha256);
-    const violations: string[] = [];
-    if (normalizePath(details.artifact_path) !== normalizePath(options.artifactPath)) {
-        violations.push('Latest quality-checklist timeline binding points to a different artifact path.');
-    }
-    if (details.checklist_id !== QUALITY_CHECKLIST_ID) {
-        violations.push('Latest quality-checklist timeline binding belongs to a foreign checklist.');
-    }
-    if (normalizeSha256(details.preflight_sha256) !== normalizeSha256(options.preflightSha256)) {
-        violations.push('Latest quality-checklist timeline binding is stale for the current preflight hash.');
-    }
-    if (!recordedArtifactSha256) {
-        violations.push('Latest quality-checklist timeline binding has no valid artifact hash.');
-    }
-    if (!bindingEventSha256) {
-        violations.push('Latest quality-checklist timeline binding has no valid integrity event hash.');
-    }
-    return {
-        recordedArtifactSha256,
-        bindingEventSha256,
         violations
     };
 }
@@ -173,6 +78,8 @@ type BoundQualityEvidence = {
 } | {
     base: ReviewContextTrustBoundaryAnalysisBase;
     violations: string[];
+    /** Garda's typed authority rejection behind the violations, if any; reported only with them. */
+    authorityIssue: ProjectValidationAuthorityIssue | undefined;
     observedExecutionViolationIndex: number | null;
     matrixSha256: string | null;
     matrix: TrustBoundaryMatrixEntry[];
@@ -187,8 +94,18 @@ function qualityEvidenceIdentity(options: QualityAnalysisOptions): unknown[] {
         options.preflight, options.inspection ?? 'active'];
 }
 
-function captureBoundQualityEvidence(options: QualityAnalysisOptions): BoundQualityEvidence {
-    countNextStepWork('derive:readBoundQualityAnalysis');
+type QualityAnalysisRequirement = {
+    terminal: ReviewContextTrustBoundaryAnalysis;
+} | {
+    base: ReviewContextTrustBoundaryAnalysisBase;
+    declared: boolean;
+    /** The preflight itself calls for the matrix; a declared contract alone calls only for its phases. */
+    matrixRequired: boolean;
+};
+
+function resolveQualityAnalysisRequirement(
+    options: Pick<QualityAnalysisOptions, 'repoRoot' | 'preflight'>
+): QualityAnalysisRequirement {
     const applicability = assessTrustBoundaryAnalysisApplicability(options.preflight);
     const base: ReviewContextTrustBoundaryAnalysisBase = {
         required: applicability.required,
@@ -203,7 +120,10 @@ function captureBoundQualityEvidence(options: QualityAnalysisOptions): BoundQual
     try {
         declared = currentProjectValidationAuthority(options.repoRoot, options.preflight) !== null;
     }
-    catch (error) { return { terminal: invalidAnalysis({ ...base, required: true }, [`Declared validation authority rejected: ${String(error)}`]) }; }
+    catch (error) {
+        return { terminal: invalidAnalysis({ ...base, required: true, ...authorityIssueOf(error) },
+            [`Declared validation authority rejected: ${String(error)}`]) };
+    }
     if (declared) {
         base.required = true;
         base.applicability_reasons = [...base.applicability_reasons, 'declared-validation-contract'];
@@ -217,6 +137,66 @@ function captureBoundQualityEvidence(options: QualityAnalysisOptions): BoundQual
             violations: []
         } };
     }
+    return { base, declared, matrixRequired: applicability.required };
+}
+
+function collectArtifactBindingViolations(
+    artifact: Record<string, unknown>,
+    artifactSha256: string,
+    recordedArtifactSha256: string | null,
+    options: Pick<QualityAnalysisOptions, 'taskId' | 'preflightSha256'>
+): string[] {
+    const violations: string[] = [];
+    if (recordedArtifactSha256 && artifactSha256 !== recordedArtifactSha256) {
+        violations.push('Quality-checklist artifact sha256 does not match its gate-recorded task timeline binding.');
+    }
+    if (artifact.task_id !== options.taskId || artifact.checklist_id !== QUALITY_CHECKLIST_ID) {
+        violations.push('Quality-checklist artifact belongs to a foreign task or checklist.');
+    }
+    const expectedPreflightSha256 = String(options.preflightSha256 || '').trim().toLowerCase();
+    const artifactPreflightSha256 = String(artifact.preflight_sha256 || '').trim().toLowerCase();
+    if (!expectedPreflightSha256 || artifactPreflightSha256 !== expectedPreflightSha256) {
+        violations.push('Quality-checklist artifact is missing or stale for the current preflight hash.');
+    }
+    return violations;
+}
+
+function findTrustBoundaryEntry(entries: unknown, ruleIdField: 'id' | 'rule_id'): Record<string, unknown> | undefined {
+    return Array.isArray(entries)
+        ? entries.find((entry) => (
+            isPlainRecord(entry) && normalizeQualityCheckRuleId(entry[ruleIdField]) === TRUST_BOUNDARY_ANALYSIS_RULE_ID
+        ))
+        : undefined;
+}
+
+/** Validation phases, declared or native, replace the plain checklist status as the readiness evidence. */
+function assessArtifactReadiness(
+    artifact: Record<string, unknown>,
+    declared: boolean,
+    phases: QualityValidationPhases | null
+): { violations: string[]; awaitsObservedExecution: boolean } {
+    const status = String(artifact.status || '').trim().toUpperCase();
+    const violations: string[] = [];
+    let awaitsObservedExecution = false;
+    if (declared || phases) {
+        if (!phases || !isPlainRecord(artifact.validation_phases)
+            || validationDigest(artifact.validation_phases) !== validationDigest(phases))
+            violations.push('Quality-checklist validation phases are missing, changed or stale for the current canonical obligations.');
+        if (status !== 'PENDING_VALIDATION') violations.push('Declared validation phases require PENDING_VALIDATION quality evidence.');
+        if (phases && (phases.structural !== 'BOUND' || phases.execution === 'REJECTED'))
+            violations.push('Declared validation phases require bound structure and genuine current execution before review.');
+        else awaitsObservedExecution = phases !== null && phases.execution !== 'OBSERVED';
+    } else if (status !== 'PASS' && status !== 'WARN') {
+        violations.push(`Quality-checklist artifact status '${status || '<missing>'}' is not reviewer-ready.`);
+    }
+    return { violations, awaitsObservedExecution };
+}
+
+function captureBoundQualityEvidence(options: QualityAnalysisOptions): BoundQualityEvidence {
+    countNextStepWork('derive:readBoundQualityAnalysis');
+    const requirement = resolveQualityAnalysisRequirement(options);
+    if ('terminal' in requirement) return requirement;
+    const { base, declared, matrixRequired } = requirement;
     if (!options.taskId) {
         return { terminal: invalidAnalysis(base, ['Applicable trust-boundary analysis has no task id.']) };
     }
@@ -229,22 +209,11 @@ function captureBoundQualityEvidence(options: QualityAnalysisOptions): BoundQual
     const boundBase: ReviewContextTrustBoundaryAnalysisBase = {
         ...base,
         artifact_path: normalizePath(artifactPath),
-        artifact_sha256: null,
         recorded_artifact_sha256: binding.recordedArtifactSha256,
         binding_event_sha256: binding.bindingEventSha256
     };
-    let artifactEntryExists = false;
-    try {
-        readQualityArtifactLstat(artifactPath);
-        artifactEntryExists = true;
-    } catch (error: unknown) {
-        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-            return { terminal: invalidAnalysis(boundBase, [
-                `Quality-checklist artifact path is unreadable: ${error instanceof Error ? error.message : String(error)}`
-            ]) };
-        }
-    }
-    if (!artifactEntryExists) {
+    const artifactRead = readQualityChecklistArtifact(artifactPath, options);
+    if (artifactRead.status === 'missing') {
         return { terminal: {
             ...boundBase,
             status: 'missing',
@@ -256,96 +225,35 @@ function captureBoundQualityEvidence(options: QualityAnalysisOptions): BoundQual
             ]
         } };
     }
-    if (!isPathRealpathInsideRoot(artifactPath, options.repoRoot)) {
-        return { terminal: invalidAnalysis(boundBase, ['Quality-checklist artifact escapes the repository through a symlink or junction.']) };
-    }
-    let artifactIsFile = false;
-    try {
-        artifactIsFile = readQualityArtifactStat(artifactPath).isFile();
-    } catch (error: unknown) {
-        return { terminal: invalidAnalysis(boundBase, [
-            `Quality-checklist artifact metadata is unreadable: ${error instanceof Error ? error.message : String(error)}`
-        ]) };
-    }
-    if (!artifactIsFile) {
-        return { terminal: invalidAnalysis(boundBase, ['Quality-checklist artifact must be a regular file.']) };
-    }
-    let artifactBytes: Buffer;
-    try {
-        artifactBytes = readReviewValidationBytes(artifactPath);
-    } catch (error: unknown) {
-        return { terminal: invalidAnalysis(boundBase, [
-            `Quality-checklist artifact is unreadable: ${error instanceof Error ? error.message : String(error)}`
-        ]) };
-    }
-    const artifactSha256 = createHash('sha256').update(artifactBytes).digest('hex');
-    const hashedBoundBase: ReviewContextTrustBoundaryAnalysisBase = {
-        ...boundBase,
-        artifact_sha256: artifactSha256
-    };
-    let artifact: Record<string, unknown>;
-    try {
-        const parsed = parseObservedQualityArtifactJson(artifactPath, artifactBytes, artifactSha256);
-        if (!isRecord(parsed)) {
-            return { terminal: invalidAnalysis(hashedBoundBase, ['Quality-checklist artifact must be a JSON object.']) };
-        }
-        artifact = parsed;
-    } catch (error: unknown) {
-        return { terminal: invalidAnalysis(hashedBoundBase, [
-            `Quality-checklist artifact is unreadable: ${error instanceof Error ? error.message : String(error)}`
-        ]) };
-    }
-    const violations: string[] = [...binding.violations];
-    if (binding.recordedArtifactSha256 && artifactSha256 !== binding.recordedArtifactSha256) {
-        violations.push('Quality-checklist artifact sha256 does not match its gate-recorded task timeline binding.');
-    }
-    if (artifact.task_id !== options.taskId || artifact.checklist_id !== QUALITY_CHECKLIST_ID) {
-        violations.push('Quality-checklist artifact belongs to a foreign task or checklist.');
-    }
-    const expectedPreflightSha256 = String(options.preflightSha256 || '').trim().toLowerCase();
-    const artifactPreflightSha256 = String(artifact.preflight_sha256 || '').trim().toLowerCase();
-    if (!expectedPreflightSha256 || artifactPreflightSha256 !== expectedPreflightSha256) {
-        violations.push('Quality-checklist artifact is missing or stale for the current preflight hash.');
-    }
-    const rule = Array.isArray(artifact.rules)
-        ? artifact.rules.find((entry) => (
-            isRecord(entry) && String(entry.id || '').trim().toLowerCase() === TRUST_BOUNDARY_ANALYSIS_RULE_ID
-        ))
-        : null;
-    if (applicability.required && (!isRecord(rule) || rule.scope_applicability !== 'active')) {
+    boundBase.artifact_sha256 = artifactRead.artifactSha256;
+    if (artifactRead.status === 'invalid') return { terminal: invalidAnalysis(boundBase, [artifactRead.violation]) };
+    const { artifact, artifactSha256 } = artifactRead;
+    const violations = [...binding.violations,
+        ...collectArtifactBindingViolations(artifact, artifactSha256, binding.recordedArtifactSha256, options)];
+    if (matrixRequired && findTrustBoundaryEntry(artifact.rules, 'id')?.scope_applicability !== 'active') {
         violations.push('Applicable trust-boundary rule is missing or not active in the quality-checklist artifact.');
     }
-    const answer = Array.isArray(artifact.answers)
-        ? artifact.answers.find((entry) => (
-            isRecord(entry) && String(entry.rule_id || '').trim().toLowerCase() === TRUST_BOUNDARY_ANALYSIS_RULE_ID
-        ))
-        : null;
-    if (applicability.required && !isRecord(answer)) {
+    const answer = findTrustBoundaryEntry(artifact.answers, 'rule_id');
+    if (matrixRequired && !answer) {
         violations.push('Applicable trust-boundary rule has no recorded answer.');
     }
     let validation: ReturnType<typeof inspectQualityValidationPhases> = null;
+    let authorityIssue: ProjectValidationAuthorityIssue | undefined;
     try {
         validation = inspectQualityValidationPhases({ ...options, taskId: options.taskId,
-            matrixRequired: applicability.required, matrix: answer?.trust_boundary_matrix });
-    } catch (error) { violations.push(`Declared validation phases rejected: ${String(error)}`); }
-    const status = String(artifact.status || '').trim().toUpperCase();
-    let observedExecutionViolationIndex: number | null = null;
-    if (declared || validation) {
-        if (!validation || !isRecord(artifact.validation_phases)
-            || validationDigest(artifact.validation_phases) !== validationDigest(validation.phases))
-            violations.push('Quality-checklist validation phases are missing, changed or stale for the current canonical obligations.');
-        if (status !== 'PENDING_VALIDATION') violations.push('Declared validation phases require PENDING_VALIDATION quality evidence.');
-        if (validation && (validation.phases.structural !== 'BOUND' || validation.phases.execution === 'REJECTED'))
-            violations.push('Declared validation phases require bound structure and genuine current execution before review.');
-        else if (validation && validation.phases.execution !== 'OBSERVED')
-            observedExecutionViolationIndex = violations.length;
-    } else if (status !== 'PASS' && status !== 'WARN') {
-        violations.push(`Quality-checklist artifact status '${status || '<missing>'}' is not reviewer-ready.`);
+            matrixRequired, matrix: answer?.trust_boundary_matrix });
+        if (validation && 'authorityIssue' in validation) authorityIssue = validation.authorityIssue;
+    } catch (error) {
+        violations.push(`Declared validation phases rejected: ${String(error)}`);
+        authorityIssue = authorityIssueOf(error).authority_issue;
     }
-    const matrixAssessment = validation?.matrixAssessment ?? (applicability.required
+    const readiness = assessArtifactReadiness(artifact, declared, validation?.phases ?? null);
+    violations.push(...readiness.violations);
+    const observedExecutionViolationIndex = readiness.awaitsObservedExecution ? violations.length : null;
+    const matrixAssessment = validation?.matrixAssessment ?? (matrixRequired
         ? assessBoundTrustBoundaryMatrix(answer?.trust_boundary_matrix, { repoRoot: options.repoRoot }) : null);
     violations.push(...(matrixAssessment?.violations ?? []));
-    return { base: hashedBoundBase, violations, observedExecutionViolationIndex,
+    return { base: boundBase, violations, authorityIssue, observedExecutionViolationIndex,
         matrixSha256: matrixAssessment?.matrix_sha256 ?? null, matrix: matrixAssessment?.matrix ?? [],
         phases: validation?.phases ?? null };
 }
@@ -360,7 +268,8 @@ function deriveBoundQualityAnalysis(evidence: BoundQualityEvidence, requireObser
             'Declared validation phases require bound structure and genuine current execution before review.');
     }
     if (violations.length > 0) {
-        return invalidAnalysis(evidence.base, [...new Set(violations)]);
+        return invalidAnalysis({ ...evidence.base, ...(evidence.authorityIssue ? { authority_issue: evidence.authorityIssue } : {}) },
+            [...new Set(violations)]);
     }
     return {
         ...evidence.base,

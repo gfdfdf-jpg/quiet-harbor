@@ -21,6 +21,8 @@ import {
     type TimelineSummaryEntry
 } from '../../../src/gate-runtime/timeline/timeline-summary';
 import { acquireFilesystemLock, releaseFilesystemLock } from '../../../src/gate-runtime/timeline/task-events-locking';
+import { withInvocationReadObservation } from '../../../src/core/invocation-read-observation';
+import { readInvocationFileContent } from '../../../src/core/invocation-file-observation';
 import { buildEventIntegrityHash } from '../../../src/gate-runtime/timeline/task-events';
 
 function createTempDir(): string {
@@ -175,7 +177,7 @@ describe('gate-runtime/timeline-summary', () => {
         beforeEach(() => { tempDir = createTempDir(); });
         afterEach(() => { removeTempDir(tempDir); });
 
-        it('returns null when file does not exist', () => {
+        it('returns null when the summary file does not exist', () => {
             assert.equal(readTimelineSummaryIndex(tempDir), null);
         });
 
@@ -414,7 +416,7 @@ describe('gate-runtime/timeline-summary', () => {
             assert.ok(entry!.events_missing.length > 0);
         });
 
-        it('returns null when file does not exist', () => {
+        it('returns null when the timeline file does not exist', () => {
             const result = buildTimelineSummaryEntry(path.join(tempDir, 'missing.jsonl'), 'T-003', false);
             assert.equal(result, null);
         });
@@ -460,7 +462,6 @@ describe('gate-runtime/timeline-summary', () => {
             let index = readTimelineSummaryIndex(eventsRoot);
             assert.equal(index!.entries['T-001'].completeness_status, 'INCOMPLETE');
 
-            // Rewrite the timeline with all mandatory events
             writeTimeline(tempDir, 'T-001', ALL_MANDATORY_NON_CODE);
             updateTimelineSummaryForTask(eventsRoot, 'T-001', false);
 
@@ -597,6 +598,21 @@ describe('gate-runtime/timeline-summary', () => {
         let tempDir: string;
         beforeEach(() => { tempDir = createTempDir(); });
         afterEach(() => { removeTempDir(tempDir); });
+
+        it('reads the workflow of the bundle that owns the timeline without searching for another installation', () => {
+            const bundlePath = path.join(tempDir, 'garda-agent-orchestrator');
+            const config = path.join(bundlePath, 'live', 'config', 'workflow-config.json');
+            fs.mkdirSync(path.dirname(config), { recursive: true });
+            fs.writeFileSync(config, '{invalid');
+            const nested = path.join(bundlePath, 'garda-agent-orchestrator');
+            fs.mkdirSync(path.join(nested, 'live', 'config'), { recursive: true });
+            fs.writeFileSync(path.join(nested, 'MANIFEST.md'), 'installed');
+            fs.writeFileSync(path.join(nested, 'VERSION'), '1.0.0');
+            fs.writeFileSync(path.join(nested, 'live', 'config', 'workflow-config.json'), '{}');
+            assert.throws(() => collectTimelineSummaryForStatus(bundlePath), /workflow-config|JSON/iu);
+            fs.writeFileSync(config, '{}');
+            assert.equal(collectTimelineSummaryForStatus(bundlePath).taskCount, 0);
+        });
 
         it('returns zero counts when no events directory exists', () => {
             const bundlePath = path.join(tempDir, 'garda-agent-orchestrator');
@@ -814,7 +830,7 @@ describe('gate-runtime/timeline-summary', () => {
             assert.equal(result.taskCount, 0);
         });
 
-        it('classifies invalid timeline file names and ignores reserved indexes', () => {
+        it('status names invalid timeline file names and ignores reserved indexes', () => {
             const bundlePath = tempDir;
             const eventsRoot = path.join(tempDir, 'runtime', 'task-events');
             fs.mkdirSync(eventsRoot, { recursive: true });
@@ -873,7 +889,7 @@ describe('gate-runtime/timeline-summary', () => {
             assert.equal(result.evidence[0].completeness_status, 'COMPLETE');
         });
 
-        it('classifies invalid timeline file names and ignores reserved indexes', () => {
+        it('doctor names invalid timeline file names and ignores reserved indexes', () => {
             const bundlePath = tempDir;
             const eventsRoot = path.join(tempDir, 'runtime', 'task-events');
             fs.mkdirSync(eventsRoot, { recursive: true });
@@ -955,6 +971,21 @@ describe('gate-runtime/timeline-summary', () => {
             assert.equal(result.evidence[0].code_changed, false);
             assert.equal(result.warnings.length, 0);
         });
+
+        it('never caches code_changed from observed preflight bytes under a replaced file stat', () => {
+            const bundlePath = tempDir;
+            writeTimeline(tempDir, 'T-001', ALL_MANDATORY_NON_CODE);
+            writeDocsOnlyPreflight(tempDir, 'T-001');
+            const preflightPath = path.join(tempDir, 'runtime', 'reviews', 'T-001-preflight.json');
+            assert.throws(() => withInvocationReadObservation(() => {
+                assert.ok(readInvocationFileContent(preflightPath));
+                writePreflight(tempDir, 'T-001', 5); // replaced mid-call: new size, code changed
+                // The call keeps its observed docs-only bytes and the invocation refuses at exit.
+                assert.equal(collectTimelineSummaryForDoctor(bundlePath).evidence[0].code_changed, false);
+            }), /Invocation file observation changed/u);
+            assert.equal(collectTimelineSummaryForDoctor(bundlePath).evidence[0].code_changed, true,
+                'The replaced preflight is evaluated, not a result cached from the earlier bytes');
+        });
     });
 
     describe('read-only contract', () => {
@@ -968,7 +999,6 @@ describe('gate-runtime/timeline-summary', () => {
             const eventsRoot = path.join(tempDir, 'runtime', 'task-events');
             const summaryPath = path.join(eventsRoot, '.timeline-summary.json');
 
-            // Ensure no summary exists before
             assert.equal(fs.existsSync(summaryPath), false);
 
             collectTimelineSummaryForStatus(bundlePath);
@@ -1020,7 +1050,6 @@ describe('gate-runtime/timeline-summary', () => {
             updateTimelineSummaryForTask(eventsRoot, 'T-001', false);
             updateTimelineSummaryForTask(eventsRoot, 'T-002', false);
 
-            // Remove T-002 timeline
             fs.unlinkSync(path.join(eventsRoot, 'T-002.jsonl'));
 
             const result = collectTimelineSummaryForStatus(bundlePath);
@@ -1030,7 +1059,6 @@ describe('gate-runtime/timeline-summary', () => {
 
         it('code_changed flag does not downgrade a timeline that already satisfies the canonical lifecycle', () => {
             const bundlePath = tempDir;
-            // Write a timeline with only non-code mandatory events
             writeTimeline(tempDir, 'T-001', ALL_MANDATORY_NON_CODE);
 
             // No preflight = code_changed=false → should be COMPLETE

@@ -14,8 +14,6 @@ import {
     serializeInitAnswers
 } from '../../../src/schemas/init-answers';
 
-// getManagedGitignoreEntries — provider minimalism scoping
-
 describe('getManagedGitignoreEntries with activeEntryFiles (provider minimalism)', () => {
     it('includes only the canonical provider when scoped to a single active file', () => {
         const entries = getManagedGitignoreEntries(false, ['.github/copilot-instructions.md']);
@@ -64,9 +62,10 @@ describe('getManagedGitignoreEntries with activeEntryFiles (provider minimalism)
         assert.ok(full.includes('.github/copilot-instructions.md'));
     });
 
-    it('includes .claude/ when enableClaudeOrchestratorFullAccess is true', () => {
+    it('includes the local Claude settings when enableClaudeOrchestratorFullAccess is true', () => {
         const entries = getManagedGitignoreEntries(true, ['CLAUDE.md']);
-        assert.ok(entries.includes('.claude/'));
+        assert.ok(entries.includes('.claude/settings.local.json'));
+        assert.ok(!entries.includes('.claude/'));
         assert.ok(entries.includes('CLAUDE.md'));
     });
 });
@@ -79,8 +78,6 @@ describe('getManagedGitignoreCleanupEntries with activeEntryFiles', () => {
         assert.ok(cleanup.includes('.antigravity/rules.md'));
     });
 });
-
-// buildGitignoreEntries — providerMinimalism flag
 
 describe('buildGitignoreEntries with providerMinimalism', () => {
     const allProfiles = getProviderOrchestratorProfileDefinitions();
@@ -123,8 +120,6 @@ describe('buildGitignoreEntries with providerMinimalism', () => {
     });
 });
 
-// validateInitAnswers — ProviderMinimalism field
-
 describe('validateInitAnswers ProviderMinimalism', () => {
     const baseAnswers = {
         AssistantLanguage: 'English',
@@ -151,8 +146,6 @@ describe('validateInitAnswers ProviderMinimalism', () => {
         assert.equal(result.ProviderMinimalism, false);
     });
 });
-
-// serializeInitAnswers — ProviderMinimalism round-trip
 
 describe('serializeInitAnswers ProviderMinimalism', () => {
     const baseAnswers = {

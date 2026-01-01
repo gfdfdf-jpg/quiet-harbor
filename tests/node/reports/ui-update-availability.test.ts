@@ -122,7 +122,12 @@ test('production UI snapshot rejects synchronous source and cache reads', async 
     fs.writeFileSync(path.join(bundleRoot, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }));
     const enabledBefore = process.env.GARDA_UPDATE_CHECK;
     process.env.GARDA_UPDATE_CHECK = '1';
+    // A busy machine can start the real cache reader process slower than the limit that users get.
+    const limits = require('../../../src/lifecycle/update-availability/update-availability-types') as { UPDATE_CHECK_TIMEOUT_MS: number };
+    const timeoutBefore = limits.UPDATE_CHECK_TIMEOUT_MS;
+    limits.UPDATE_CHECK_TIMEOUT_MS = 60_000;
     t.after(() => {
+        limits.UPDATE_CHECK_TIMEOUT_MS = timeoutBefore;
         if (enabledBefore === undefined) delete process.env.GARDA_UPDATE_CHECK; else process.env.GARDA_UPDATE_CHECK = enabledBefore;
     });
     await createUpdateAvailabilityService(repoRoot, {

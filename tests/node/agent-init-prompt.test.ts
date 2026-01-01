@@ -21,27 +21,12 @@ function findRepoRoot() {
     throw new Error('Cannot find repo root');
 }
 
-test('AGENT_INIT_PROMPT requires explicit active-agent-files confirmation', () => {
+test('agent initialization uses the workspace rules without a provider or file picker', () => {
     const content = fs.readFileSync(path.join(findRepoRoot(), 'AGENT_INIT_PROMPT.md'), 'utf8');
-    assert.match(content, /you must ask the user which agent entrypoint files are actively used/i);
-    assert.match(content, /Never silently infer or expand `ActiveAgentFiles`\./);
-    assert.match(content, /present supported entrypoint files as explicit ready-made selectable options/i);
-    assert.match(content, /QWEN\.md/i);
-    assert.match(content, /do not collapse this required question into only `Only <canonical>` plus a generic `Type your answer` fallback/i);
-    assert.doesNotMatch(content, /decide yourself whether additional managed entrypoint files are actually needed/i);
-});
-
-test('AGENT_INIT_PROMPT avoids duplicate active-agent-files follow-up after step-2 confirmation', () => {
-    const content = fs.readFileSync(path.join(findRepoRoot(), 'AGENT_INIT_PROMPT.md'), 'utf8');
-    assert.match(content, /treat that answer as satisfying the mandatory `ActiveAgentFiles` question in step 3 and do not ask the identical file-list prompt again/i);
-    assert.match(content, /Only ask the `ActiveAgentFiles` question in this step if `<active-agent-files>` has not already been explicitly confirmed in step 2\./i);
-    assert.match(content, /If step 2 already collected `<active-agent-files>`, reuse that answer here and continue to the next missing mandatory question instead of repeating the same list-selection prompt\./i);
-    assert.match(content, /the agent may ask at most one follow-up selection question after `multiple`; once the user has provided the supported file list, do not repeat the identical file-list prompt\./i);
-});
-
-test('AGENT_INIT_PROMPT promotes CollectedVia to AGENT_INIT_PROMPT on language or agent-file clarification', () => {
-    const content = fs.readFileSync(path.join(findRepoRoot(), 'AGENT_INIT_PROMPT.md'), 'utf8');
-    assert.match(content, /set `CollectedVia` to `AGENT_INIT_PROMPT\.md` if the agent had to collect one or more missing mandatory answers, clarify `AssistantLanguage`, or ask\/confirm `ActiveAgentFiles`\./);
+    assert.match(content, /Use `AGENTS.md` automatically for new workspaces/);
+    assert.doesNotMatch(content, /SourceOfTruth|ActiveAgentFiles/);
+    assert.doesNotMatch(content, /Which agent entrypoint files|Which source-of-truth file|--active-agent-files|explicitly ask the user to confirm which agent/i);
+    assert.match(content, /missing mandatory answers or clarify `AssistantLanguage`/);
 });
 
 test('AGENT_INIT_PROMPT requires the hard agent-init command before declaring readiness', () => {
@@ -128,7 +113,17 @@ test('AGENT_INIT_PROMPT explains ordinary document paths before confirmation', (
     assert.match(content, /`agent-init --ordinary-doc-paths` argument/i);
     assert.match(content, /Scan the repository yourself before asking/);
     assert.match(content, /Show the found candidates as a numbered list with a short note for each, mark your recommended set/);
-    assert.match(content, /gets a light documentation check instead of code and test reviews/);
+    const benefit = content.indexOf('gets a light documentation check instead of code and test reviews');
+    const recommended = content.indexOf('Recommended for lighter checks');
+    const optional = content.indexOf('Needs your decision');
+    const required = content.indexOf('Full checks required');
+    const confirmation = content.indexOf('confirm the proposed `ordinary_doc_paths` list');
+    assert.ok(benefit >= 0 && benefit < recommended && recommended < optional && optional < required && required < confirmation);
+    assert.match(content, /Count distinct files, not patterns/);
+    assert.match(content, /Keep it under normal checks unless explicitly selected/);
+    assert.match(content, /Do not offer these for selection/);
+    assert.match(content, /Keep configuration keys, commands and internal checkpoint names out of the question/);
+    assert.match(content, /Never interpret silence as confirmation/);
 });
 
 test('AGENT_INIT_PROMPT distinguishes optional packs from already available skills', () => {
@@ -148,8 +143,14 @@ test('AGENT_INIT_PROMPT distinguishes optional packs from already available skil
     assert.match(content, /If the user answers `no`, do not install anything; record that the question was shown by using `--skills-prompted yes`/i);
     assert.match(content, /`--skills-prompted false` or `--skills-prompted no` means the specialist-skills question was not completed/i);
     assert.match(content, /show the `Suggested Optional Packs To Add` from `skills suggest` as a numbered list/);
-    assert.match(content, /Never ask the bare yes\/no question without the numbered list/);
+    assert.match(content, /Present the numbered recommendations and the install choice together before recording `--skills-prompted yes`/);
     assert.match(content, /if the user answers `yes` without numbers, install the recommended set/);
+});
+
+test('agent-init names source docs and their contributions before populating project memory', () => {
+    const content = fs.readFileSync(path.join(findRepoRoot(), 'AGENT_INIT_PROMPT.md'), 'utf8');
+    assert.match(content, /Before updating memory, tell the operator which existing project docs you will use, with their repository-relative paths and what each contributes/);
+    assert.match(content, /Scan the root README and documentation directories for architecture notes, ADRs, and other durable project docs/);
 });
 
 test('AGENT_INIT_PROMPT keeps the task execution contract navigator-first', () => {
@@ -161,7 +162,18 @@ test('AGENT_INIT_PROMPT keeps the task execution contract navigator-first', () =
     assert.ok(content.includes('next-step "<task-id>" --repo-root "."'));
     assert.ok(content.includes('garda-agent-orchestrator/live/config/profiles.json'));
     assert.ok(content.includes('profile current|list|use|create --target-root "."'));
-    assert.ok(content.includes('workflow set --full-suite-enabled true --full-suite-command "<project test command>"'));
+    assert.ok(content.includes('workflow set --task-test-enabled true --task-test-command "<project test command>"'));
     assert.ok(content.includes('garda-agent-orchestrator/'));
     assert.doesNotMatch(content, /default depth when omitted:\s*`2`/i);
+});
+
+test('memory enrichment and validation precede setup recommendations', () => {
+    const content = fs.readFileSync(path.join(findRepoRoot(), 'AGENT_INIT_PROMPT.md'), 'utf8');
+    const memory = content.indexOf('Enrich project memory');
+    const validation = content.indexOf('Validate memory before asking');
+    assert.ok(memory > 0 && validation > memory);
+    for (const step of ['Configure the actual compile', 'Ask the user a mandatory code-style', 'Scan the repository yourself before asking', 'Required optional-specialist']) {
+        assert.ok(content.indexOf(step) > validation, step);
+    }
+    assert.match(content, /Check every member, split mixed groups/);
 });

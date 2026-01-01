@@ -11,7 +11,6 @@ import {
     runCompletionGate,
     buildReviewContext,
     getWorkspaceSnapshot,
-    buildReviewTreeState,
     appendTaskEvent,
     createTempRepo,
     writeReviewCapabilitiesConfig,
@@ -38,13 +37,11 @@ import {
     manualReviewContextTaskScopeFixture,
     manualReviewContextBindingFixture,
     reviewContextScopedDiffFixture,
-    writeManualReviewerHandoffFixture,
     attestReviewerInvocationForTest,
     buildNoFindingsJsonReviewReport,
     buildFailedJsonReviewReport,
     seedPromptBoundReviewFixture} from './gates-command-review-result-fixtures';
 import { writeBudgetOutputFilters } from '../../gate-test-helpers';
-import { buildTaskProfilePolicySnapshot } from '../../../../../../src/policy/task-profile-policy-snapshot';
 
 describe('gates command review receipt - routing', () => {
 
@@ -364,7 +361,7 @@ describe('gates command review receipt - routing', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('record-review-receipt accepts delegated_subagent for Qwen after fallback removal', async () => {
+    it('record-review-receipt accepts delegated_subagent for Qwen', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-904y-receipt-single-agent';
         seedTaskQueue(repoRoot, taskId);
@@ -1097,219 +1094,6 @@ describe('gates command review receipt - routing', () => {
         );
         assert.equal(fs.existsSync(path.join(fixture.reviewsRoot, `${taskId}-code.md`)), false);
         assert.equal(readTaskTimelineEvents(repoRoot, taskId).some((event) => event.event_type === 'REVIEW_RECORDED'), false);
-
-        fs.rmSync(repoRoot, { recursive: true, force: true });
-    });
-
-    it('record-review-result accepts legacy review-context identity when task-mode runtime identity is backfilled safely', async () => {
-        const repoRoot = createTempRepo();
-        const taskId = 'T-904a-result-legacy-backfill';
-        seedTaskQueue(repoRoot, taskId);
-        seedInitAnswers(repoRoot, 'Codex');
-        const preflightPath = writePreflight(repoRoot, taskId, {
-            required_reviews: {
-                code: true,
-                db: false,
-                security: false,
-                refactor: false,
-                api: false,
-                test: false,
-                performance: false,
-                infra: false,
-                dependency: false
-            }
-        });
-        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
-        const profilePolicySnapshot = buildTaskProfilePolicySnapshot(
-            getOrchestratorRoot(repoRoot),
-            'balanced',
-            {
-                reviewExecutionPolicyMode: 'strict_sequential',
-                reviewExecutionPolicyConfigured: true,
-                fullSuiteValidationEnabled: false,
-                fullSuiteValidationPlacement: 'after_compile_before_reviews'
-            }
-        );
-        preflight.profile_policy_snapshot = profilePolicySnapshot;
-        fs.writeFileSync(preflightPath, `${JSON.stringify(preflight, null, 2)}\n`, 'utf8');
-        const reviewsRoot = getReviewsRoot(repoRoot);
-        const taskModePath = path.join(reviewsRoot, `${taskId}-task-mode.json`);
-        fs.mkdirSync(reviewsRoot, { recursive: true });
-        fs.writeFileSync(taskModePath, JSON.stringify({
-            timestamp_utc: '2026-04-16T09:00:00.000Z',
-            event_source: 'enter-task-mode',
-            task_id: taskId,
-            status: 'PASSED',
-            outcome: 'PASS',
-            entry_mode: 'EXPLICIT_TASK_EXECUTION',
-            requested_depth: 2,
-            effective_depth: 2,
-            task_summary: 'Record a review against a legacy provider-bridge review-context after upgrade',
-            provider: 'Codex',
-            routed_to: '.antigravity/agents/orchestrator.md',
-            task_profile: profilePolicySnapshot.source.task_profile,
-            profile_selection_source: profilePolicySnapshot.source.profile_selection_source,
-            active_profile: profilePolicySnapshot.source.effective_profile,
-            profile_source: profilePolicySnapshot.source.effective_profile_source,
-            runtime_active_profile: profilePolicySnapshot.source.runtime_active_profile,
-            runtime_profile_source: profilePolicySnapshot.source.runtime_profile_source,
-            profile_policy_snapshot_required: true,
-            profile_policy_snapshot: profilePolicySnapshot
-        }, null, 2) + '\n', 'utf8');
-        appendTaskEvent(getOrchestratorRoot(repoRoot), taskId, 'TASK_MODE_ENTERED', 'PASS', 'Legacy provider-bridge task-mode entry before runtime identity split.', {
-            artifact_path: taskModePath.replace(/\\/g, '/'),
-            entry_mode: 'EXPLICIT_TASK_EXECUTION',
-            requested_depth: 2,
-            effective_depth: 2,
-            task_summary: 'Record a review against a legacy provider-bridge review-context after upgrade',
-            provider: 'Codex',
-            routed_to: '.antigravity/agents/orchestrator.md',
-            task_profile: profilePolicySnapshot.source.task_profile,
-            profile_selection_source: profilePolicySnapshot.source.profile_selection_source,
-            active_profile: profilePolicySnapshot.source.effective_profile,
-            profile_source: profilePolicySnapshot.source.effective_profile_source,
-            runtime_active_profile: profilePolicySnapshot.source.runtime_active_profile,
-            runtime_profile_source: profilePolicySnapshot.source.runtime_profile_source,
-            profile_policy_snapshot_required: true,
-            profile_policy_snapshot_hash: profilePolicySnapshot.snapshot_hash,
-            profile_policy_snapshot_config_hash: profilePolicySnapshot.config_hash
-        });
-        initializeGitRepo(repoRoot);
-        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'const a = 2;\nconst b = 2;\nconsole.log(a + b);\nconsole.log(\'done\');\n', 'utf8');
-
-        assert.equal(loadTaskEntryRulePack(repoRoot, taskId, taskModePath).exitCode, 0);
-        runHandshakeForTask(repoRoot, taskId, 'Antigravity');
-        runShellSmokeForTask(repoRoot, taskId, 'Antigravity');
-
-        const postPreflightRulePack = loadPostPreflightRulePack(
-            repoRoot,
-            taskId,
-            preflightPath,
-            true,
-            '',
-            taskModePath
-        );
-        assert.equal(postPreflightRulePack.exitCode, 0, postPreflightRulePack.outputLines.join('\n'));
-        appendTaskEvent(
-            getOrchestratorRoot(repoRoot),
-            taskId,
-            'IMPLEMENTATION_STARTED',
-            'INFO',
-            'Implementation resumed after upgrade on a legacy provider-bridge task-mode artifact.',
-            {}
-        );
-        writeCompilePassEvidence(repoRoot, taskId, preflightPath);
-
-        const crypto = require('node:crypto');
-        const preflightText = fs.readFileSync(preflightPath, 'utf8');
-        const preflightSha256 = crypto.createHash('sha256').update(preflightText).digest('hex');
-        const reviewSnapshot = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, ['src/app.ts']);
-        const reviewTreeState = buildReviewTreeState({
-            repoRoot,
-            detectionSource: 'explicit_changed_files',
-            includeUntracked: true,
-            changedFiles: ['src/app.ts'],
-            metrics: {
-                changed_files_sha256: reviewSnapshot.changed_files_sha256,
-                scope_content_sha256: reviewSnapshot.scope_content_sha256,
-                scope_sha256: reviewSnapshot.scope_sha256
-            }
-        });
-        const reviewContextPath = path.join(reviewsRoot, `${taskId}-code-review-context.json`);
-        fs.writeFileSync(reviewContextPath, JSON.stringify({
-            schema_version: 2,
-            task_id: taskId,
-            ...manualReviewContextBindingFixture(repoRoot, taskId, 'code'),
-            task_scope: manualReviewContextTaskScopeFixture(repoRoot, taskId),
-            tree_state: reviewTreeState,
-            scoped_diff: reviewContextScopedDiffFixture(repoRoot, taskId, 'code'),
-            reviewer_handoff: writeManualReviewerHandoffFixture(repoRoot, taskId, 'code'),
-            preflight_path: preflightPath.replace(/\\/g, '/'),
-            preflight_sha256: preflightSha256,
-            reviewer_routing: {
-                source_of_truth: 'Codex',
-                actual_execution_mode: null,
-                reviewer_session_id: null,
-                fallback_reason: null
-            }
-        }, null, 2) + '\n', 'utf8');
-
-        const reviewOutputDir = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'tmp', 'reviews');
-        const reviewOutputPath = path.join(reviewOutputDir, `${taskId}-code-output.md`);
-        fs.mkdirSync(reviewOutputDir, { recursive: true });
-        fs.writeFileSync(reviewOutputPath, [
-            '# Review',
-            '',
-            'Validated `src/cli/commands/gate-review-handlers.ts`, `src/gates/review-context-routing.ts`, and the legacy provider-bridge resume path, confirming that legacy review-context routing metadata can still be materialized after runtime identity is safely backfilled from a provider bridge while receipt, routing telemetry, and canonical artifact writes remain bound to the active preflight and task-mode evidence.',
-            '',
-            '## Findings by Severity',
-            'none',
-            '',
-            '## Residual Risks',
-            'none',
-            '',
-            '## Verdict',
-            'REVIEW PASSED'
-        ].join('\n'), 'utf8');
-
-        const previousExitCode = process.exitCode;
-        const previousCwd = process.cwd();
-        process.exitCode = 0;
-        let observedExitCode = 0;
-        let resultOutput: string[] = [];
-        try {
-            process.chdir(repoRoot);
-            const routedReview = await runCliWithCapturedOutput([
-                'gate',
-                'record-review-routing',
-                '--task-id', taskId,
-                '--review-type', 'code',
-                '--review-context-path', reviewContextPath,
-                '--repo-root', repoRoot,
-                '--reviewer-execution-mode', 'delegated_subagent',
-                '--reviewer-identity', 'agent:code-reviewer'
-            ], { cwd: repoRoot });
-            assert.equal(
-                routedReview.exitCode,
-                0,
-                [...routedReview.logs, ...routedReview.errors].join('\n')
-            );
-            attestReviewerInvocationForTest({
-                repoRoot,
-                taskId,
-                reviewType: 'code',
-                reviewContextPath,
-                reviewerIdentity: 'agent:code-reviewer'
-            });
-            const recordedResult = await runCliWithCapturedOutput([
-                'gate',
-                'record-review-result',
-                '--task-id', taskId,
-                '--review-type', 'code',
-                '--preflight-path', preflightPath,
-                '--review-output-path', reviewOutputPath,
-                '--review-context-path', reviewContextPath,
-                '--repo-root', repoRoot,
-                '--reviewer-execution-mode', 'delegated_subagent',
-                '--reviewer-identity', 'agent:code-reviewer'
-            ], { cwd: repoRoot });
-            observedExitCode = recordedResult.exitCode;
-            resultOutput = [...recordedResult.logs, ...recordedResult.errors];
-        } finally {
-            process.chdir(previousCwd);
-            process.exitCode = previousExitCode;
-        }
-
-        assert.equal(observedExitCode, 0, resultOutput.join('\n'));
-        const artifactPath = path.join(reviewsRoot, `${taskId}-code.md`);
-        const receiptPath = artifactPath.replace(/\.md$/, '-receipt.json');
-        const reviewContext = JSON.parse(fs.readFileSync(reviewContextPath, 'utf8'));
-        const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
-        assert.equal(reviewContext.reviewer_routing.source_of_truth, 'Codex');
-        assert.equal(reviewContext.reviewer_routing.actual_execution_mode, 'delegated_subagent');
-        assert.equal(reviewContext.reviewer_routing.reviewer_session_id, 'agent:code-reviewer');
-        assert.equal(receipt.reviewer_execution_mode, 'delegated_subagent');
-        assert.equal(receipt.reviewer_identity, 'agent:code-reviewer');
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

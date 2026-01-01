@@ -42,6 +42,21 @@ describe('core/preflight-code-change', () => {
         assert.equal(result, false);
     });
 
+    it('counts a txt file outside documentation as a code change without recorded scope evidence', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-core-preflight-txt-'));
+        try {
+            const changed = (file: string) => detectCodeChanged({ changed_files: [file], metrics: { changed_lines_total: 1 } }, repoRoot);
+            for (const file of ['meson_options.txt', 'robots.txt', 'security.txt', 'src/prompts/system.txt']) {
+                assert.equal(changed(file), true, file);
+            }
+            for (const file of ['documentation/guide.txt', 'README.ru.txt', 'LICENSE-MIT.txt', 'COPYING.txt', 'notes.txt', 'guide.md']) {
+                assert.equal(changed(file), false, file);
+            }
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
     it('preserves canonical legacy classification precedence in the dependency-safe fallback', () => {
         const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-core-preflight-code-change-'));
         try {

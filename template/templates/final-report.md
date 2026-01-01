@@ -2,6 +2,8 @@
 
 Use this template for task closeout wording. User overrides may add wording, but protected sections remain mandatory in the effective template.
 
+When you noticed problems outside the task scope, add a short "Noticed outside the task" section to your own closeout summary. Translate the heading and write the observations in the same language as the rest of your summary. Omit the section when there are no observations.
+
 <!-- garda:protected-start gate-status -->
 Gate status: {{GATE_STATUS}}
 Task: {{TASK_ID}}

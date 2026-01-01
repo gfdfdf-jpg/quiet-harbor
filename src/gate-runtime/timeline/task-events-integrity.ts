@@ -1,27 +1,21 @@
-import { beginVerifiedEventIndexPass, type VerifiedTaskEventIndex } from './task-verified-event-index';
-import { beginClosedReviewVerifiedPass, type ClosedReviewVerifiedCapture } from './task-closed-review-query';
-import { beginCadenceVerifiedPass } from './task-cadence-runtime';
-import type { ReviewCadenceWindow } from '../review/review-cadence-window';
-import { beginValidationTimelineQueryPass, bindValidationTimelineQuery, type ValidationTimelineQuery } from './validation-timeline-query';
-import { beginNavigationTimelineQueryPass, type NavigationTimelineQuery } from './task-navigation-query';
-import { beginRouteVerifiedPass, type TaskRouteQuery } from './task-route-query';
 import { isInvocationReadObservationActive } from '../../core/invocation-read-observation';
 import { measureNextStepPhase } from '../../core/next-step-measurement';
+import type { ReviewCadenceWindow } from '../review/review-cadence-window';
+import { isMissingPathError } from './snapshot-file-identity';
+import type { ClosedReviewVerifiedCapture } from './task-closed-review-query';
+import { createTaskEventIntegrityChain, type InspectTaskEventResult, verifyTaskEventIntegrity } from './task-event-integrity-chain';
 import {
-    buildEventIntegrityHash,
     forEachTaskTimelineJsonlEntry,
     readTaskTimelineEntryStartByte,
     readTaskTimelineValidationJsonLinesCompatible,
-    LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION,
-    TASK_EVENT_INTEGRITY_SCHEMA_VERSION,
-    toTrimmedLowerCaseString,
     toTrimmedString
 } from './task-events-helpers';
+import type { NavigationTimelineQuery } from './task-navigation-query';
+import type { TaskRouteQuery } from './task-route-query';
+import { beginTimelineQueryPasses, type CapturedTimelineQueries } from './task-timeline-query-passes';
 import {
     assertTaskTimelineReadSnapshotCurrent,
     captureTaskTimelineReadSnapshotSha256,
-    captureTaskTimelineReadSnapshotByteLength,
-    readTaskTimelineSnapshotByteLength,
     createTaskTimelineMemoizationKey,
     isTaskTimelineReadSnapshotActive,
     memoizeTaskTimelineSnapshot,
@@ -31,21 +25,10 @@ import {
     type TaskTimelineMemoizedRead,
     withTaskTimelineFileReadSnapshot
 } from './task-timeline-read-snapshot';
+import type { VerifiedTaskEventIndex } from './task-verified-event-index';
+import { bindValidationTimelineQuery, type ValidationTimelineQuery } from './validation-timeline-query';
 
-export interface InspectTaskEventResult {
-    source_path: string;
-    status: string;
-    events_scanned: number;
-    matching_events: number;
-    parse_errors: number;
-    task_id_mismatches: number;
-    legacy_event_count: number;
-    integrity_event_count: number;
-    first_integrity_sequence: number | null;
-    last_integrity_sequence: number | null;
-    duplicate_event_hashes: string[];
-    violations: string[];
-}
+export type { InspectTaskEventResult } from './task-event-integrity-chain';
 
 export interface InspectTaskEventOptions {
     onIntegrityEvent?: (event: Readonly<Record<string, unknown>>, lineNumber: number) => void;
@@ -55,14 +38,10 @@ interface IntegrityEvent {
     event: Readonly<Record<string, unknown>>;
     lineNumber: number;
 }
-interface CapturedIntegrityInspection {
+
+interface CapturedIntegrityInspection extends CapturedTimelineQueries {
     result: InspectTaskEventResult;
     events: IntegrityEvent[];
-    closedReviews: ClosedReviewVerifiedCapture | null;
-    cadence: ReviewCadenceWindow | null;
-    validationQueries: ValidationTimelineQuery | null;
-    navigationQueries: NavigationTimelineQuery | null;
-    routeQueries: TaskRouteQuery | null;
 }
 
 // The canonical parser has already frozen/bounded source records. Keep optional index
@@ -72,13 +51,6 @@ const verifiedEventIndices = new WeakMap<object, VerifiedTaskEventIndex>();
 const INTEGRITY_INSPECTION_MEMOIZATION_KEY = createTaskTimelineMemoizationKey<CapturedIntegrityInspection>(
     'integrity-inspection'
 );
-
-function isMissingPathError(error: unknown): boolean {
-    const code = error && typeof error === 'object' && 'code' in error
-        ? String((error as NodeJS.ErrnoException).code || '')
-        : '';
-    return code === 'ENOENT' || code === 'ENOTDIR';
-}
 
 function recordTaskTimelineReadFailure(
     result: InspectTaskEventResult,
@@ -107,47 +79,30 @@ function recordTaskTimelineReadFailure(
     );
 }
 
-export function normalizeIntegrityValue(value: unknown): unknown {
-    if (value == null) {
-        return value;
-    }
-
-    if (value instanceof Date) {
-        return value.toISOString();
-    }
-
-    if (Array.isArray(value)) {
-        return value.map(normalizeIntegrityValue);
-    }
-
-    if (typeof value === 'object') {
-        const sorted: Record<string, unknown> = {};
-        const obj = value as Record<string, unknown>;
-        const keys = Object.keys(obj).sort();
-        for (const key of keys) {
-            Object.defineProperty(sorted, key, {
-                configurable: true,
-                enumerable: true,
-                value: normalizeIntegrityValue(obj[key]),
-                writable: true
-            });
+function isTimelineAvailableForInspection(result: InspectTaskEventResult, taskEventFile: string): boolean {
+    try {
+        if (taskTimelineAwareFileExists(taskEventFile)) {
+            return true;
         }
-        return sorted;
+        const snapshotMetadata = readTaskTimelineFileMetadataSnapshot(taskEventFile);
+        if (snapshotMetadata.active && !snapshotMetadata.valid) {
+            result.status = 'FAILED';
+            result.violations.push('Task timeline snapshot changed or became unavailable during this invocation.');
+        } else {
+            result.status = 'MISSING';
+            result.violations.push(`Task events file not found: ${result.source_path}`);
+        }
+    } catch (error: unknown) {
+        recordTaskTimelineReadFailure(result, taskEventFile, error);
     }
-
-    if (typeof value === 'string' && value.includes('\\')) {
-        return value.replace(/\\/g, '/');
-    }
-
-    return value;
+    return false;
 }
 
 function inspectTaskEventFileUncached(
     taskEventFile: string,
     taskId: string,
     options: InspectTaskEventOptions = {},
-    capturedEvents?: IntegrityEvent[],
-    capturedQueries?: Omit<CapturedIntegrityInspection, 'result' | 'events'>
+    captured?: { events: IntegrityEvent[]; queries: CapturedTimelineQueries }
 ): InspectTaskEventResult {
     return measureNextStepPhase('timeline_verify', () => {
     const result: InspectTaskEventResult = {
@@ -164,37 +119,13 @@ function inspectTaskEventFileUncached(
         duplicate_event_hashes: [],
         violations: []
     };
-
-    try {
-        if (!taskTimelineAwareFileExists(taskEventFile)) {
-            const snapshotMetadata = readTaskTimelineFileMetadataSnapshot(taskEventFile);
-            if (snapshotMetadata.active && !snapshotMetadata.valid) {
-                result.status = 'FAILED';
-                result.violations.push('Task timeline snapshot changed or became unavailable during this invocation.');
-            } else {
-                result.status = 'MISSING';
-                result.violations.push(`Task events file not found: ${result.source_path}`);
-            }
-            return result;
-        }
-    } catch (error: unknown) {
-        recordTaskTimelineReadFailure(result, taskEventFile, error);
+    if (!isTimelineAvailableForInspection(result, taskEventFile)) {
         return result;
     }
 
-    let lastEventHash: string | null = null;
-    let expectedSequence: number | null = null;
-    let integrityStarted = false;
-    let latestIntegritySchemaVersion: number | null = null;
-    const seenHashes = new Set<string>();
-    const validatedIntegrityEvents = capturedEvents ?? [];
-    let closedReviews = capturedQueries ? beginClosedReviewVerifiedPass(taskId) : null;
-    let cadence = capturedQueries ? beginCadenceVerifiedPass(taskEventFile, taskId) : null;
-    let validationQueries = capturedQueries ? beginValidationTimelineQueryPass() : null;
-    let navigation = capturedQueries ? beginNavigationTimelineQueryPass() : null;
-    let routePass = capturedQueries ? beginRouteVerifiedPass() : null;
-    let indexed = capturedQueries && isInvocationReadObservationActive() ? beginVerifiedEventIndexPass() : null;
-    let cadenceOffsetsAvailable = true;
+    const chain = createTaskEventIntegrityChain();
+    const validatedIntegrityEvents = captured?.events ?? [];
+    const queryPasses = captured ? beginTimelineQueryPasses(taskEventFile, taskId) : null;
 
     try {
         forEachTaskTimelineJsonlEntry(taskEventFile, (timelineEntry) => {
@@ -202,20 +133,8 @@ function inspectTaskEventFileUncached(
             result.events_scanned++;
 
             const event = timelineEntry.record;
-            // These field updates are fused into the one mandatory timeline_events pass.
-            // All collectors receive the same native nonempty ordinal, including malformed rows.
-            const nonemptyOrdinal = result.events_scanned - 1;
             const startByte = readTaskTimelineEntryStartByte(timelineEntry);
-            // Optional projection coercions must not change canonical integrity acceptance.
-            // A failed collector is discarded; its consumers retain their native fallback.
-            try { closedReviews?.accept(event, nonemptyOrdinal); } catch { closedReviews = null; }
-            try { validationQueries?.accept(event, nonemptyOrdinal); } catch { validationQueries = null; }
-            try { navigation?.accept(event); } catch { navigation = null; }
-            try { routePass?.accept(event, nonemptyOrdinal, startByte); } catch { routePass = null; }
-            if (cadence) {
-                if (startByte === undefined) cadenceOffsetsAvailable = false;
-                else { try { cadence.accept(startByte, event, !event); } catch { cadence = null; } }
-            }
+            queryPasses?.acceptRecord(event, result.events_scanned - 1, startByte);
             if (!event) {
                 result.parse_errors++;
                 result.violations.push(`Task timeline contains invalid JSON at line ${lineNumber}.`);
@@ -234,105 +153,10 @@ function inspectTaskEventFileUncached(
             }
 
             result.matching_events++;
-            try { indexed?.accept(event, startByte ?? -1); } catch { indexed = null; }
-            const integrity = event.integrity;
-            if (!integrity || typeof integrity !== 'object') {
-                if (integrityStarted) {
-                    result.violations.push(
-                        `Task timeline contains legacy/unverified event after integrity chain start at line ${lineNumber}.`
-                    );
-                } else {
-                    result.legacy_event_count++;
-                }
-                return;
-            }
-
-            const integrityRecord = integrity as Record<string, unknown>;
-            const schemaVersion = integrityRecord.schema_version;
-            const taskSequence = integrityRecord.task_sequence;
-            let prevEventSha256 = integrityRecord.prev_event_sha256;
-            const eventSha256 = toTrimmedLowerCaseString(integrityRecord.event_sha256);
-
-            if (
-                schemaVersion !== LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION
-                && schemaVersion !== TASK_EVENT_INTEGRITY_SCHEMA_VERSION
-            ) {
-                result.violations.push(
-                    `Task timeline integrity schema mismatch at line ${lineNumber}: expected `
-                    + `${LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION} or `
-                    + `${TASK_EVENT_INTEGRITY_SCHEMA_VERSION}, got '${schemaVersion}'.`
-                );
-                return;
-            }
-            if (
-                latestIntegritySchemaVersion === TASK_EVENT_INTEGRITY_SCHEMA_VERSION
-                && schemaVersion === LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION
-            ) {
-                result.violations.push(
-                    `Task timeline integrity schema downgrade at line ${lineNumber}: `
-                    + `${TASK_EVENT_INTEGRITY_SCHEMA_VERSION} to ${LEGACY_TASK_EVENT_INTEGRITY_SCHEMA_VERSION}.`
-                );
-                return;
-            }
-            if (typeof taskSequence !== 'number' || taskSequence <= 0) {
-                result.violations.push(`Task timeline has invalid task_sequence at line ${lineNumber}.`);
-                return;
-            }
-            if (prevEventSha256 != null && !String(prevEventSha256).trim()) {
-                prevEventSha256 = null;
-            }
-            if (!eventSha256) {
-                result.violations.push(`Task timeline missing event_sha256 at line ${lineNumber}.`);
-                return;
-            }
-
-            if (!integrityStarted) {
-                integrityStarted = true;
-                expectedSequence = result.legacy_event_count + 1;
-                if (prevEventSha256 != null) {
-                    result.violations.push(
-                        `Task timeline first integrity event must have null prev_event_sha256 (line ${lineNumber}).`
-                    );
-                }
-            }
-
-            if (taskSequence !== expectedSequence) {
-                result.violations.push(
-                    `Task timeline sequence mismatch at line ${lineNumber}: expected ${expectedSequence}, got ${taskSequence}.`
-                );
-            }
-
-            const expectedPrevHash = lastEventHash;
-            const normalizedPrevHash = prevEventSha256 != null
-                ? String(prevEventSha256).trim().toLowerCase()
-                : null;
-            if (normalizedPrevHash !== expectedPrevHash) {
-                result.violations.push(`Task timeline prev_event_sha256 mismatch at line ${lineNumber}.`);
-            }
-
-            const recalculatedHash = buildEventIntegrityHash(event);
-            if (recalculatedHash !== eventSha256) {
-                result.violations.push(`Task timeline event_sha256 mismatch at line ${lineNumber}.`);
-            }
-
-            if (seenHashes.has(eventSha256)) {
-                result.duplicate_event_hashes.push(eventSha256);
-                result.violations.push(`Task timeline duplicate/replayed event detected at line ${lineNumber}.`);
-            }
-            seenHashes.add(eventSha256);
-
-            if (options.onIntegrityEvent || capturedEvents) {
+            queryPasses?.acceptTaskEvent(event, startByte);
+            if (verifyTaskEventIntegrity(chain, result, event, lineNumber) && (options.onIntegrityEvent || captured)) {
                 validatedIntegrityEvents.push({ event, lineNumber });
             }
-
-            result.integrity_event_count++;
-            if (result.first_integrity_sequence == null) {
-                result.first_integrity_sequence = taskSequence;
-            }
-            result.last_integrity_sequence = taskSequence;
-            lastEventHash = eventSha256;
-            expectedSequence = taskSequence + 1;
-            latestIntegritySchemaVersion = schemaVersion;
         });
     } catch (error: unknown) {
         recordTaskTimelineReadFailure(result, taskEventFile, error);
@@ -340,17 +164,10 @@ function inspectTaskEventFileUncached(
     }
 
     const delivered = deliverIntegrityEvents(result, taskEventFile, validatedIntegrityEvents, options);
-    if (capturedQueries) {
-        const authenticated = ['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(delivered.status);
-        capturedQueries.closedReviews = closedReviews?.finish(authenticated) ?? null;
-        capturedQueries.cadence = cadence && cadenceOffsetsAvailable
-            ? cadence.finish(captureTaskTimelineReadSnapshotByteLength(taskEventFile), delivered.status.startsWith('PASS')) : null;
-        capturedQueries.validationQueries = validationQueries?.finish(authenticated) ?? null;
-        capturedQueries.navigationQueries = navigation?.finish(delivered.status.startsWith('PASS')) ?? null;
-        capturedQueries.routeQueries = routePass?.finish(delivered.status, readTaskTimelineSnapshotByteLength(taskEventFile)) ?? null;
-        const index = indexed?.finish(authenticated);
+    if (captured && queryPasses) {
+        const { queries, index } = queryPasses.finish(delivered.status);
+        Object.assign(captured.queries, queries);
         if (index) verifiedEventIndices.set(delivered, index);
-
     }
     return delivered;
 
@@ -422,6 +239,12 @@ function cloneInspectTaskEventResult(
     };
 }
 
+/**
+ * Reports a missing or invalid timeline through `status` and `violations`, so check `status`. An unsafe events root may
+ * throw. Inside an invocation read observation a later change is detected only when the observation ends.
+ * `onIntegrityEvent` sees signed events only, runs on every call even when the inspection itself is cached, and is
+ * skipped when the timeline has violations.
+ */
 export function inspectTaskEventFile(
     taskEventFile: string,
     taskId: string,
@@ -462,11 +285,11 @@ function captureIntegrityInspection(taskEventFile: string, taskId: string): Task
         `integrity-inspection-v3:${taskId}`,
         () => {
             const events: IntegrityEvent[] = [];
-            const queries: Omit<CapturedIntegrityInspection, 'result' | 'events'> = {
+            const queries: CapturedTimelineQueries = {
                 closedReviews: null, cadence: null, validationQueries: null,
                 navigationQueries: null, routeQueries: null
             };
-            const result = inspectTaskEventFileUncached(taskEventFile, taskId, {}, events, queries);
+            const result = inspectTaskEventFileUncached(taskEventFile, taskId, {}, { events, queries });
             return { result, events, ...queries };
         }
     );
@@ -478,7 +301,11 @@ export interface InvocationVerifiedTaskEventTimeline {
     readonly events: TaskTimelineDeepReadonly<IntegrityEvent[]>;
 }
 
-/** Internal immutable view: no observer replay or event copy, and only within A1's lifetime. */
+/**
+ * Shared immutable view of the inspection, without event copies or observer calls. Returns null outside an active
+ * invocation read observation and when the timeline cannot be read. A later change is detected only when the observation
+ * ends. A returned view may still have a FAILED `result.status`, so check it before trusting `events`.
+ */
 export function readInvocationVerifiedTaskEventTimeline(
     taskEventFile: string, taskId: string
 ): InvocationVerifiedTaskEventTimeline | null {
@@ -557,7 +384,7 @@ export function readTaskTimelineRouteQuery(taskEventFile: string, taskId: string
     } catch { return null; }
 }
 
-/** Fully verified immutable view retained within A1's dependency-check lifetime. */
+/** Immutable index of a verified timeline; null outside an active invocation read observation or without verification. */
 export function readInvocationVerifiedEventIndex(file: string, taskId: string): VerifiedTaskEventIndex | null {
     if (!isInvocationReadObservationActive()) return null;
     if (!isTaskTimelineReadSnapshotActive(file)) return withTaskTimelineFileReadSnapshot(file,

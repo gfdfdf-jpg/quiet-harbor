@@ -1,5 +1,5 @@
 /**
- * T-110: Regression tests proving that the canonical provider registry stays
+ * Regression tests proving that the canonical provider registry stays
  * in sync with derived helpers (constants, materialization profiles, reviewer routing).
  */
 import { describe, it } from 'node:test';
@@ -23,11 +23,13 @@ import {
     getRequiredProviderEntryByBridgePath,
     getRequiredReviewSkillBridgeHostEntry,
     normalizeProviderId,
-    resolveProviderFromEnvironment,
-    getReviewSkillBridgeHostEntry,
-    getReviewerCapabilityTier,
-    formatProviderIdList
+    normalizeExecutionProviderId,
+    EXECUTION_PROVIDER_NAME_MAX_LENGTH,
+    getProviderEnvironmentDetectionMarkers,
+    formatProviderIdList,
+    RETIRED_PROVIDER_ORCHESTRATOR_PROFILES
 } from '../../../src/core/provider-registry';
+import { redactSecretText } from '../../../src/core/redaction';
 import {
     SOURCE_OF_TRUTH_VALUES,
     SOURCE_TO_ENTRYPOINT_MAP,
@@ -45,13 +47,10 @@ import {
 import { getUpdateRollbackItems } from '../../../src/lifecycle/update';
 import { PROVIDER_AGENT_FILES } from '../../../src/lifecycle/uninstall-helpers';
 
-// ===========================================================================
-// 1. Registry internal consistency
-// ===========================================================================
-
 describe('provider-registry: internal consistency', () => {
     it('has no duplicate provider ids', () => {
         const ids = getProviderIds();
+        assert.strictEqual(ids.length, 10);
         assert.strictEqual(ids.length, new Set(ids).size);
     });
 
@@ -75,36 +74,13 @@ describe('provider-registry: internal consistency', () => {
         assert.deepStrictEqual(getProviderEntries().filter((entry) => entry.requiresHostClient).map((entry) => entry.id), ['DeepSeek']);
         assert.strictEqual(normalizeProviderId('deepseek-reasoner'), 'DeepSeek');
         assert.strictEqual(getProviderEntrypointMap().DeepSeek, 'AGENTS.md');
-        assert.strictEqual(getReviewerCapabilityTier('DeepSeek'), 'delegation_required');
     });
 
-    it('delegation-required providers always expose launch metadata', () => {
-        for (const entry of getProviderEntries().filter((provider) => provider.reviewerCapabilityTier === 'delegation_required')) {
-            assert.ok(entry.reviewerLaunchLabel?.trim(), `${entry.id} is missing reviewerLaunchLabel`);
-            assert.ok(
-                entry.delegatedReviewerLaunchInstruction?.trim(),
-                `${entry.id} is missing delegatedReviewerLaunchInstruction`
-            );
+    it('does not prescribe client tools for a mandatory review', () => {
+        for (const entry of getProviderEntries()) {
+            assert.ok(!('delegatedReviewerLaunchInstruction' in entry));
+            assert.ok(!('reviewOutputCorrectionCapabilities' in entry));
         }
-    });
-
-    it('Codex reviewer launch guidance names the real subagent handoff contract', () => {
-        const codex = getProviderEntryById('Codex');
-        assert.ok(codex);
-        const instruction = codex.delegatedReviewerLaunchInstruction;
-        assert.ok(instruction);
-        assert.match(instruction, /current Codex client's declared subagent tool and schema/);
-        assert.match(instruction, /when collaboration\.spawn_agent is exposed/);
-        assert.ok(instruction.includes('fork_turns="none"'));
-        assert.ok(instruction.includes('fork_context=false only if exposed'));
-        assert.doesNotMatch(instruction, /multi_agent_v1\.spawn_agent/);
-        assert.ok(instruction.includes('never infer launch capability from the provider label'));
-        assert.ok(instruction.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
-        assert.ok(instruction.includes('not ReviewerLaunchArtifactPath control metadata'));
-        assert.ok(instruction.includes('if no fresh isolated launch is available, stop'));
-        assert.strictEqual(codex.id, 'Codex');
-        assert.strictEqual(codex.entrypointFile, 'AGENTS.md');
-        assert.strictEqual(codex.reviewerCapabilityTier, 'delegation_required');
     });
 
     it('registry entries are deeply frozen and immutable', () => {
@@ -176,18 +152,40 @@ describe('provider-registry: internal consistency', () => {
         assert.strictEqual(normalizeProviderId('OtherProvider'), null);
     });
 
-    it('resolves runtime provider from registry-owned environment markers', () => {
-        assert.strictEqual(resolveProviderFromEnvironment({ GARDA_EXECUTION_PROVIDER: 'codex' }), 'Codex');
-        assert.strictEqual(
-            resolveProviderFromEnvironment({ GITHUB_COPILOT_CLI: '1', CLAUDE_CODE_SSE_PORT: '1' }),
-            'GitHubCopilot'
-        );
-        assert.strictEqual(
-            resolveProviderFromEnvironment({ QWEN_CODE: '1', CODEX_HOME: '/tmp/codex' }),
-            'Qwen'
-        );
-        assert.strictEqual(resolveProviderFromEnvironment({ CURSOR_AGENT: '1' }), 'Cursor');
-        assert.strictEqual(resolveProviderFromEnvironment({}), null);
+    it('preserves the declared runtime name independently of setup aliases', () => {
+        for (const entry of getProviderEntries()) {
+            assert.strictEqual(normalizeExecutionProviderId(entry.id), entry.id);
+        }
+        assert.strictEqual(normalizeExecutionProviderId('  claude '), 'claude');
+        assert.strictEqual(normalizeExecutionProviderId('Dot'), 'Dot');
+        assert.strictEqual(normalizeExecutionProviderId('  Muse  '), 'Muse');
+        assert.strictEqual(normalizeExecutionProviderId('qwen-opencode.local_2'), 'qwen-opencode.local_2');
+        assert.strictEqual(normalizeExecutionProviderId('A'.repeat(EXECUTION_PROVIDER_NAME_MAX_LENGTH)), 'A'.repeat(EXECUTION_PROVIDER_NAME_MAX_LENGTH));
+        // SourceOfTruth normalization stays registry-only.
+        assert.strictEqual(normalizeProviderId('Dot'), null);
+        assert.strictEqual(normalizeProviderId('AGENTS.md'), 'Codex');
+    });
+
+    it('normalizeExecutionProviderId rejects empty and unsafe names', () => {
+        for (const value of [
+            undefined, null, 42, {}, '', '   ', '1Dot', '-Dot', '.Dot', 'Dot Agent', 'Dot;rm', 'Dot"', "Dot'", 'Dot/x',
+            'Dot\\x', '$(Dot)', 'Dot`x', 'Dot\nx', 'Dôt', 'A'.repeat(EXECUTION_PROVIDER_NAME_MAX_LENGTH + 1)
+        ]) {
+            assert.strictEqual(normalizeExecutionProviderId(value), null, JSON.stringify(value));
+        }
+    });
+
+    it('normalizeExecutionProviderId rejects a safe-looking name that secret redaction would change', () => {
+        const tokenLikeName = `npm_${'A'.repeat(20)}`;
+        assert.notStrictEqual(redactSecretText(tokenLikeName), tokenLikeName);
+        assert.strictEqual(normalizeExecutionProviderId(tokenLikeName), null);
+        assert.strictEqual(redactSecretText('qwen-opencode.local_2'), 'qwen-opencode.local_2');
+    });
+
+    it('keeps both session and host markers for the agent-shell guards', () => {
+        for (const marker of ['CODEX_HOME', 'CLAUDE_CODE_SSE_PORT', 'CODEX_THREAD_ID', 'CLAUDECODE']) {
+            assert.ok(getProviderEnvironmentDetectionMarkers().includes(marker), marker);
+        }
     });
 
     it('formats provider id lists from the registry', () => {
@@ -211,23 +209,13 @@ describe('provider-registry: internal consistency', () => {
         );
     });
 
-    it('review-skill bridge host stays anchored in the registry', () => {
-        const hostEntry = getReviewSkillBridgeHostEntry();
-        assert.ok(hostEntry, 'expected a review-skill bridge host');
-        assert.strictEqual(hostEntry.id, 'GitHubCopilot');
-        assert.strictEqual(hostEntry.bridge?.reviewSkillBridgeHost, true);
-    });
-
     it('required review-skill bridge host lookup enforces uniqueness at access time', () => {
         const hostEntry = getRequiredReviewSkillBridgeHostEntry();
         assert.strictEqual(hostEntry.id, 'GitHubCopilot');
-        assert.strictEqual(hostEntry.bridge?.reviewSkillBridgeHost, true);
+        assert.strictEqual(hostEntry.reviewSkillBridgeHost, true);
+        assert.strictEqual(hostEntry.bridge, null);
     });
 });
-
-// ===========================================================================
-// 2. Derived constants stay in sync with registry
-// ===========================================================================
 
 describe('provider-registry: derived constants sync', () => {
     it('SOURCE_OF_TRUTH_VALUES matches registry provider ids', () => {
@@ -248,10 +236,6 @@ describe('provider-registry: derived constants sync', () => {
         assert.deepStrictEqual([...ALL_AGENT_ENTRYPOINT_FILES], [...getProviderEntrypointFiles()]);
     });
 });
-
-// ===========================================================================
-// 3. Materialization profiles stay in sync
-// ===========================================================================
 
 describe('provider-registry: materialization profiles sync', () => {
     it('orchestrator profiles cover all providers with bridges', () => {
@@ -277,15 +261,8 @@ describe('provider-registry: materialization profiles sync', () => {
         assert.strictEqual(antigravityProfile.entrypointCoveredByDirectoryIgnore, true);
         assert.strictEqual(antigravityProfile.profileVariant, 'compact_router');
         assert.strictEqual(antigravityProfile.selfReferenceRequirement, 'bridge_path');
-        assert.strictEqual(antigravityProfile.reviewSkillBridgeHost, false);
-
-        const skillBridgeHostProfile = getProviderOrchestratorProfileDefinitions().find(
-            (profile) => profile.reviewSkillBridgeHost
-        );
-        assert.ok(skillBridgeHostProfile);
-        assert.strictEqual(skillBridgeHostProfile.orchestratorRelativePath, '.github/agents/orchestrator.md');
-        assert.strictEqual(skillBridgeHostProfile.managedDirectoryRelativePath, '.github/agents');
-        assert.strictEqual(skillBridgeHostProfile.entrypointCoveredByDirectoryIgnore, false);
+        assert.ok(!getProviderBridgeRelativePaths().includes('.github/agents/orchestrator.md'));
+        assert.ok(!getProviderBridgeRelativePaths().includes('.junie/agents/orchestrator.md'));
     });
 
     it('getCanonicalEntrypointFile resolves all registered providers', () => {
@@ -346,55 +323,27 @@ describe('provider-registry: materialization profiles sync', () => {
     });
 });
 
-// ===========================================================================
-// 4. Reviewer routing stays in sync with capability tiers
-// ===========================================================================
-
 describe('provider-registry: reviewer routing sync', () => {
-    it('resolveReviewerRoutingPolicy capability_level matches registry tier for all providers', () => {
-        for (const entry of getProviderEntries()) {
-            const policy = resolveReviewerRoutingPolicy(entry.id);
-            const expectedTier = entry.reviewerCapabilityTier;
-            assert.strictEqual(
-                policy.capability_level, expectedTier,
-                `Routing policy mismatch for '${entry.id}': got '${policy.capability_level}', expected '${expectedTier}'`
-            );
+    it('requires the same independent review for registered and self-declared clients', () => {
+        for (const id of [...getProviderEntries().map(entry => entry.id), 'Grok', 'NewClient']) {
+            const policy = resolveReviewerRoutingPolicy(normalizeExecutionProviderId(id));
+            assert.strictEqual(policy.capability_level, 'delegation_required');
+            assert.strictEqual(policy.delegation_required, true);
+            assert.strictEqual(policy.fallback_allowed, false);
+            assert.strictEqual(policy.fallback_reason_required, false);
+            assert.strictEqual(policy.expected_execution_mode, 'delegated_subagent');
         }
     });
+});
 
-    it('getReviewerCapabilityTier returns correct tier for each provider', () => {
-        for (const entry of getProviderEntries()) {
-            assert.strictEqual(getReviewerCapabilityTier(entry.id), entry.reviewerCapabilityTier);
+describe('provider-registry: retired orchestrator profiles', () => {
+    it('shipped Copilot instructions no longer point to a retired orchestrator profile', () => {
+        const text = fs.readFileSync(
+            path.resolve(__dirname, '../../../../template/.github/copilot-instructions.md'), 'utf8'
+        );
+        for (const retired of Object.keys(RETIRED_PROVIDER_ORCHESTRATOR_PROFILES)) {
+            assert.ok(!text.includes(retired), retired);
         }
-    });
-
-    it('getReviewerCapabilityTier returns null for unknown provider', () => {
-        assert.strictEqual(getReviewerCapabilityTier('UnknownProvider'), null);
-    });
-
-    it('delegation_required providers expose reviewer launch metadata', () => {
-        for (const entry of getProviderEntries().filter((e) => e.reviewerCapabilityTier === 'delegation_required')) {
-            assert.ok(entry.reviewerLaunchLabel?.trim(), `${entry.id} must define reviewerLaunchLabel`);
-            assert.ok(
-                entry.delegatedReviewerLaunchInstruction?.trim(),
-                `${entry.id} must define delegatedReviewerLaunchInstruction`
-            );
-        }
-    });
-
-    it('delegation_conditional providers are no longer present in the strict delegated review contract', () => {
-        const delegationConditional = getProviderEntries()
-            .filter((e) => e.reviewerCapabilityTier === 'delegation_conditional')
-            .map((e) => e.id)
-            .sort();
-        assert.deepStrictEqual(delegationConditional, []);
-    });
-
-    it('single_agent_only providers are no longer present in the strict delegated review contract', () => {
-        const singleAgent = getProviderEntries()
-            .filter((e) => e.reviewerCapabilityTier === 'single_agent_only')
-            .map((e) => e.id)
-            .sort();
-        assert.deepStrictEqual(singleAgent, []);
+        assert.ok(text.includes('`AGENTS.md`'));
     });
 });

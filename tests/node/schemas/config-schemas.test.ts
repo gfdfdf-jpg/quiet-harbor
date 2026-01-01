@@ -5,11 +5,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { EXIT_VALIDATION_FAILURE } from '../../../src/cli/exit-codes';
+import { REVIEW_FINDING_POLICY_PRESETS } from '../../../src/policy/profile-resolver';
 import { runCliWithCapturedOutput } from '../cli/commands/gate-test-helpers';
 
 import {
-    getConfigSchemas,
-    getConfigSchemaByName,
+    CONFIG_SCHEMAS,
     validateAgainstSchema,
     validateAllConfigs,
     formatValidationReport,
@@ -90,7 +90,7 @@ function assertTempBundleConfigMap(bundleRoot: string, configDir: string): void 
     assert.notEqual(configs, null, tempBundleDiagnostics(bundleRoot, configDir, rootConfigPath, configs));
 
     const configMap = configs as Record<string, unknown>;
-    for (const entry of getConfigSchemas()) {
+    for (const entry of CONFIG_SCHEMAS) {
         const configuredRelativePath = configMap[entry.name];
         if (configuredRelativePath === undefined && OPTIONAL_ROOT_CONFIG_NAMES.has(entry.name)) {
             continue;
@@ -154,8 +154,8 @@ function cleanupTempBundleRoot(tmpDir: string): void {
 }
 
 
-test('getConfigSchemas returns entries for all eleven managed configs', () => {
-    const schemas = getConfigSchemas();
+test('CONFIG_SCHEMAS has entries for all eleven managed configs', () => {
+    const schemas = CONFIG_SCHEMAS;
     assert.equal(schemas.length, 11);
     const names = schemas.map((s) => s.name);
     assert.ok(names.includes('review-capabilities'));
@@ -171,17 +171,6 @@ test('getConfigSchemas returns entries for all eleven managed configs', () => {
     assert.ok(names.includes('workflow-config'));
 });
 
-test('getConfigSchemaByName returns correct schema entry', () => {
-    const entry = getConfigSchemaByName('token-economy');
-    assert.ok(entry);
-    assert.equal(entry.name, 'token-economy');
-    assert.equal(entry.fileName, 'token-economy.json');
-});
-
-test('getConfigSchemaByName returns undefined for unknown name', () => {
-    assert.equal(getConfigSchemaByName('nonexistent'), undefined);
-});
-
 test('makeTempBundleRoot materializes required managed config map deterministically', () => {
     const { tmpDir, bundleRoot, configDir } = makeTempBundleRoot();
     try {
@@ -190,7 +179,7 @@ test('makeTempBundleRoot materializes required managed config map deterministica
         ) as Record<string, unknown>;
         const configs = rootConfig.configs as Record<string, unknown>;
 
-        for (const entry of getConfigSchemas()) {
+        for (const entry of CONFIG_SCHEMAS) {
             if (configs[entry.name] === undefined && OPTIONAL_ROOT_CONFIG_NAMES.has(entry.name)) {
                 continue;
             }
@@ -229,6 +218,23 @@ test('all schema objects have $schema, $id, title, and type', () => {
     }
 });
 
+
+test('validateAgainstSchema reports tuple overflow through maxItems and additionalItems', () => {
+    const schema = {
+        type: 'object',
+        properties: {
+            stages: { type: 'array', items: [{ type: 'string' }], maxItems: 1, additionalItems: false }
+        }
+    };
+    assert.equal(validateAgainstSchema({ stages: ['one'] }, schema).valid, true);
+
+    const result = validateAgainstSchema({ stages: ['one', 'two'] }, schema);
+    assert.equal(result.valid, false);
+    assert.ok(result.errors.some((error) => error.path === '.stages'
+        && error.message === 'Array has 2 items, maximum is 1.'));
+    assert.ok(result.errors.some((error) => error.path === '.stages[1]'
+        && error.message === 'Additional array items are not allowed.'));
+});
 
 test('template review-capabilities.json validates against schema', () => {
     const data = readTemplateConfig('review-capabilities.json');
@@ -402,10 +408,10 @@ test('profiles schema rejects named review_finding_policy preset mismatches', ()
     const data = readTemplateConfig('profiles.json') as Record<string, unknown>;
     const clone = JSON.parse(JSON.stringify(data)) as Record<string, unknown>;
     const builtInProfiles = clone.built_in_profiles as Record<string, Record<string, unknown>>;
-    const balancedProfile = builtInProfiles.balanced;
-    const reviewFindingPolicy = balancedProfile.review_finding_policy as Record<string, unknown>;
-    const findings = reviewFindingPolicy.findings as Record<string, unknown>;
-    findings.high = 'create_follow_up';
+    const policy = structuredClone(REVIEW_FINDING_POLICY_PRESETS.balanced);
+    builtInProfiles.balanced.review_finding_policy = policy;
+    assert.equal(validateAgainstSchema(clone, profilesSchema).valid, true);
+    policy.findings.high = 'create_follow_up';
 
     const result = validateAgainstSchema(clone, profilesSchema);
     assert.equal(result.valid, false);
@@ -667,7 +673,7 @@ test('workflow-config schema accepts project memory maintenance, task reset, and
         enabled: true,
         mode: 'update',
         run_before_final_closeout: true,
-        require_user_approval_for_writes: true,
+        require_user_approval_for_writes: false,
         max_compact_summary_chars: 12000,
         read_strategy: 'index_first',
         impact_artifact_retention_days: 30

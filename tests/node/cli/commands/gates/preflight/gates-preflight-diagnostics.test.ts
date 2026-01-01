@@ -18,6 +18,7 @@ import {
     runShellSmokePreflightCommand
 } from '../../../../../../src/cli/commands/gates';
 import { appendTaskEvent } from '../../../../../../src/gate-runtime/task-events';
+import { dropRecordedTaskModeDigest } from '../../gate-test-helpers';
 import {
     captureExpectedError,
     createTempRepo,
@@ -68,7 +69,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('allows shell-smoke-preflight when runtime identity is resolved from a custom task-mode path and the handshake is legacy-compatible', () => {
+    it('blocks shell-smoke-preflight when a new custom task-mode path has no handshake confirmation', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-shell-smoke-custom-task-mode-legacy-handshake';
         const customTaskModePath = path.join(repoRoot, 'custom-artifacts', `${taskId}-task-mode.json`);
@@ -79,15 +80,16 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         initializeGitRepo(repoRoot);
 
         runEnterTaskMode({
             repoRoot,
             taskId,
+            provider: 'Codex',
             taskSummary: 'Allow shell-smoke-preflight from a custom task-mode path without repeating provider flags',
             artifactPath: customTaskModePath
         });
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         assert.equal(loadTaskEntryRulePack(repoRoot, taskId, customTaskModePath).exitCode, 0);
 
         writeHandshakeArtifact(repoRoot, taskId, 'Codex');
@@ -124,11 +126,60 @@ describe('cli/commands/gates — preflight diagnostics', () => {
             taskModePath: customTaskModePath
         });
 
-        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
-        assert.match(result.outputLines.join('\n'), /SHELL_SMOKE_PREFLIGHT_PASSED/);
+        assert.notEqual(result.exitCode, 0, result.outputLines.join('\n'));
+        assert.match(result.outputLines.join('\n'), /handshake/i);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
+
+    for (const gate of ['shell-smoke-preflight', 'handshake-diagnostics']) {
+        it(`directs a refused ${gate} with an explicit provider only to next-step for a corrupt entry`, (t) => {
+            const repoRoot = createTempRepo();
+            t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+            const taskId = 'T-ENTRY';
+            seedTaskQueue(repoRoot, taskId);
+            seedInitAnswers(repoRoot);
+            const entry = runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Check startup diagnostics' });
+            assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
+            const entryPath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
+            const { provider } = JSON.parse(fs.readFileSync(entryPath, 'utf8'));
+            assert.ok(provider);
+            if (gate === 'handshake-diagnostics') {
+                runHandshakeForTask(repoRoot, taskId);
+                runShellSmokeForTask(repoRoot, taskId);
+            }
+            fs.writeFileSync(entryPath, '{broken');
+            const result = gate === 'handshake-diagnostics'
+                ? runHandshakeDiagnosticsCommand({ repoRoot, taskId, provider, canLaunchSubagents: 'yes' })
+                : runShellSmokePreflightCommand({ repoRoot, taskId, provider });
+            const message = result.outputLines.join('\n');
+            assert.equal(result.exitCode, EXIT_GATE_FAILURE, message);
+            assert.equal(message.match(/Run next-step/gu)?.length, 1, message);
+            assert.doesNotMatch(message, /Suggested rerun|gate (?:enter-task-mode|handshake-diagnostics|shell-smoke-preflight)/iu);
+        });
+
+        it(`directs ${gate} only to next-step for a corrupt task-mode entry`, (t) => {
+            const repoRoot = createTempRepo();
+            t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+            const taskId = 'T-ENTRY';
+            seedTaskQueue(repoRoot, taskId);
+            seedInitAnswers(repoRoot);
+            const entry = runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Check startup diagnostics' });
+            assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
+            fs.writeFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), '{broken');
+            let message: string;
+            if (gate === 'shell-smoke-preflight') {
+                message = captureExpectedError(() => runShellSmokePreflightCommand({ repoRoot, taskId })).message;
+            } else {
+                const result = runHandshakeDiagnosticsCommand({ repoRoot, taskId, canLaunchSubagents: 'yes' });
+                assert.equal(result.exitCode, EXIT_GATE_FAILURE);
+                message = result.outputLines.join('\n');
+            }
+            assert.match(message, /Run next-step/u);
+            assert.doesNotMatch(message, /Re-enter task mode|gate enter-task-mode|\bRun enter-task-mode/iu);
+            assert.equal(message.match(/Run next-step/gu)?.length, 1);
+        });
+    }
 
     it('rejects shell-smoke-preflight when runtime identity is missing instead of inferring SourceOfTruth', () => {
         const repoRoot = createTempRepo();
@@ -179,7 +230,6 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         initializeGitRepo(repoRoot);
         runEnterTaskMode({
             repoRoot,
@@ -187,6 +237,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
             taskSummary: 'Allow shell-smoke-preflight after explicit provider task-mode entry',
             provider: 'Codex'
         });
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         runHandshakeForTask(repoRoot, taskId, 'Codex');
 
         const result = runShellSmokePreflightCommand({
@@ -197,6 +248,16 @@ describe('cli/commands/gates — preflight diagnostics', () => {
 
         assert.equal(result.exitCode, 0);
         assert.match(result.outputLines.join('\n'), /SHELL_SMOKE_PREFLIGHT_PASSED/);
+
+        const entryPath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
+        const { provider } = JSON.parse(fs.readFileSync(entryPath, 'utf8'));
+        fs.writeFileSync(entryPath, '{broken');
+        const handshake = runHandshakeDiagnosticsCommand({
+            repoRoot, taskId, provider, canLaunchSubagents: 'yes', allowCurrentShellSmokePrecheck: true
+        });
+        assert.equal(handshake.exitCode, 0, handshake.outputLines.join('\n'));
+        const smoke = runShellSmokePreflightCommand({ repoRoot, taskId, provider });
+        assert.equal(smoke.exitCode, 0, smoke.outputLines.join('\n'));
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -211,7 +272,6 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         initializeGitRepo(repoRoot);
         runEnterTaskMode({
             repoRoot,
@@ -219,6 +279,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
             taskSummary: 'Block shell-smoke-preflight when persisted reviewer launchability is unavailable',
             provider: 'Codex'
         });
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         runHandshakeForTask(repoRoot, taskId, 'Codex');
 
         const taskModePath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
@@ -227,6 +288,8 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         taskModeArtifact.reviewer_subagent_launch_reason = 'Reviewer subagent launch is blocked for the persisted task-mode runtime.';
         taskModeArtifact.reviewer_subagent_launch_remediation = 'Re-enter task mode with a runtime session that can launch delegated reviewer subagents.';
         fs.writeFileSync(taskModePath, JSON.stringify(taskModeArtifact, null, 2), 'utf8');
+        // The hand-made artifact stands for an earlier version, whose entry event recorded no digest.
+        dropRecordedTaskModeDigest(repoRoot, taskId);
 
         const error = captureExpectedError(() => runShellSmokePreflightCommand({
             repoRoot,
@@ -250,7 +313,6 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         initializeGitRepo(repoRoot);
         runEnterTaskMode({
             repoRoot,
@@ -259,6 +321,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
             provider: 'Codex',
             artifactPath: customTaskModePath
         });
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         runHandshakeForTask(repoRoot, taskId, 'Codex');
 
         const taskModeArtifact = JSON.parse(fs.readFileSync(customTaskModePath, 'utf8')) as Record<string, unknown>;
@@ -266,6 +329,8 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         taskModeArtifact.reviewer_subagent_launch_reason = 'Reviewer subagent launch is blocked for the persisted task-mode runtime.';
         taskModeArtifact.reviewer_subagent_launch_remediation = 'Re-enter task mode with a runtime session that can launch delegated reviewer subagents.';
         fs.writeFileSync(customTaskModePath, JSON.stringify(taskModeArtifact, null, 2), 'utf8');
+        // The hand-made artifact stands for an earlier version, whose entry event recorded no digest.
+        dropRecordedTaskModeDigest(repoRoot, taskId);
 
         const error = captureExpectedError(() => runShellSmokePreflightCommand({
             repoRoot,
@@ -291,7 +356,6 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
         initializeGitRepo(repoRoot);
         runEnterTaskMode({
             repoRoot,
@@ -299,6 +363,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
             taskSummary: 'Fail handshake-diagnostics when persisted reviewer launchability is unavailable',
             provider: 'Codex'
         });
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
 
         const taskModePath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
         const taskModeArtifact = JSON.parse(fs.readFileSync(taskModePath, 'utf8')) as Record<string, unknown>;
@@ -306,8 +371,10 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         taskModeArtifact.reviewer_subagent_launch_reason = 'Reviewer subagent launch is blocked for the persisted task-mode runtime.';
         taskModeArtifact.reviewer_subagent_launch_remediation = 'Re-enter task mode with a runtime session that can launch delegated reviewer subagents.';
         fs.writeFileSync(taskModePath, JSON.stringify(taskModeArtifact, null, 2), 'utf8');
+        // The hand-made artifact stands for an earlier version, whose entry event recorded no digest.
+        dropRecordedTaskModeDigest(repoRoot, taskId);
 
-        const result = runHandshakeDiagnosticsCommand({
+        const result = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot,
             taskId
         });
@@ -376,6 +443,43 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
+    it('reads recorded commands from a list or a commands field and refuses an unreadable records file', () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-901-command-timeout-records';
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot, 'Codex');
+        const recordsPath = path.join(repoRoot, 'command-records.json');
+        const artifactPath = path.join(getReviewsRoot(repoRoot), `${taskId}-command-timeout.json`);
+        const run = (records: string | null) => {
+            fs.rmSync(recordsPath, { force: true });
+            fs.rmSync(artifactPath, { force: true });
+            if (records !== null) fs.writeFileSync(recordsPath, records, 'utf8');
+            return runCommandTimeoutDiagnosticsCommand({
+                repoRoot, taskId, provider: 'Codex', commandRecordsPath: 'command-records.json'
+            });
+        };
+        const command = { command_label: 'build', command_text: 'npm run build', timeout_phase: 'completed', timed_out: false };
+
+        for (const [records, expectedLabels] of [
+            [null, []],
+            ['{}', []],
+            [JSON.stringify([command]), ['build']],
+            [JSON.stringify({ commands: [command] }), ['build']]
+        ] as const) {
+            assert.equal(run(records).exitCode, 0, String(records));
+            const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8')) as { commands: { command_label: string }[] };
+            assert.deepEqual(artifact.commands.map((entry) => entry.command_label), expectedLabels, String(records));
+        }
+
+        assert.deepEqual(run('{broken'), {
+            outputLines: ["ERROR: Failed to parse command records from 'command-records.json'."],
+            exitCode: 3
+        });
+        assert.equal(fs.existsSync(artifactPath), false);
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
     it('serializes pre-preflight gates behind a shared task lock', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-pre-preflight-sequence-lock';
@@ -423,7 +527,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
 
         try {
             assert.throws(
-                () => runHandshakeDiagnosticsCommand({
+                () => runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
                     repoRoot,
                     taskId
                 }),
@@ -492,7 +596,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         runHandshakeForTask(repoRoot, taskId);
         runShellSmokeForTask(repoRoot, taskId);
 
-        const handshakeResult = runHandshakeDiagnosticsCommand({
+        const handshakeResult = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot,
             taskId
         });
@@ -531,7 +635,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
             { actor: 'gate', passThru: true }
         );
 
-        const handshakeResult = runHandshakeDiagnosticsCommand({
+        const handshakeResult = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot,
             taskId
         });
@@ -559,7 +663,7 @@ describe('cli/commands/gates — preflight diagnostics', () => {
         runHandshakeForTask(repoRoot, taskId);
         runShellSmokeForTask(repoRoot, taskId);
 
-        const handshakeResult = runHandshakeDiagnosticsCommand({
+        const handshakeResult = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot,
             taskId,
             taskModePath: customTaskModePath

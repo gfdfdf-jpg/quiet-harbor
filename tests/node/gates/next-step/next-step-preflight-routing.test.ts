@@ -26,8 +26,11 @@ import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
 import {
     seedGitAutoCompilePass,
-    writeNoOpEvidence
+    seedStagedCompilePass,
+    writeNoOpEvidence,
+    writeStagedPreflight
 } from './next-step-completion-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -44,6 +47,15 @@ const ALL_REVIEW_FLAGS = Object.freeze({
 });
 
 let tempRoots: string[] = [];
+
+/** One typed classification command that the agent completes with its own files; the operator is not asked. */
+function assertAgentNamesFiles(result: ReturnType<typeof resolveNextStep>, foreignFiles: number): void {
+    assert.deepEqual([result.status, result.next_gate, result.title, result.commands.length],
+        ['READY', 'classify-change', 'Name the files of this task.', 1], result.reason);
+    assert.match(result.commands[0].command, /gate classify-change .*--changed-file "<task-owned-file>"/u);
+    assert.match(result.reason, new RegExp(`${foreignFiles} files? (?:was|were) already changed when ${TASK_ID} started\\. `
+        + 'Replace <task-owned-file>.*Do not ask the operator about these files\\.$', 'u'));
+}
 
 
 function makeTempRepo(): string {
@@ -342,6 +354,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -379,6 +392,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -740,6 +754,8 @@ describe('gates/next-step preflight routing', () => {
         writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, { seedPostPreflight: false });
         const missingPostPreflight = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.equal(missingPostPreflight.next_gate, 'load-rule-pack');
+        assert.match(missingPostPreflight.reason, /missing POST_PREFLIGHT RULE_PACK_LOADED evidence/u);
+        assert.doesNotMatch(missingPostPreflight.reason, /\snext-step\s/u);
         assert.ok(missingPostPreflight.commands[0].command.includes('--stage "POST_PREFLIGHT"'));
         assert.ok(!missingPostPreflight.commands[0].command.includes('<task-specific-rule-file>'));
         assert.deepEqual(getLoadedRuleFileBasenames(missingPostPreflight.commands[0].command), [
@@ -1022,12 +1038,12 @@ describe('gates/next-step preflight routing', () => {
         assert.equal(text.includes('gate classify-change'), false);
     });
 
-    it('blocks dirty-baseline preflight failure when task scope cannot be inferred', () => {
+    it('asks the agent, not the operator, for its files after a dirty-baseline preflight failure', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
         seedStartedTask(repoRoot, TASK_ID);
         fs.mkdirSync(path.join(repoRoot, 'docs'), { recursive: true });
-        const dirtyFiles = Array.from({ length: 14 }, (_, index) => `docs/dirty-${index + 1}.md`);
+        const dirtyFiles = Array.from({ length: 14 }, (_, index) => `docs/dirty,${index + 1}.md`);
         for (const dirtyFile of dirtyFiles) {
             fs.writeFileSync(path.join(repoRoot, dirtyFile), `dirty ${dirtyFile}\n`, 'utf8');
         }
@@ -1036,29 +1052,21 @@ describe('gates/next-step preflight routing', () => {
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
         const text = formatNextStepText(result);
 
-        assert.equal(result.next_gate, 'manual-scope-selection', result.reason);
-        assert.equal(result.commands.length, 0);
-        assert.match(result.reason, /cannot safely infer/u);
-        assert.match(result.reason, /Candidate dirty paths/u);
-        assert.match(result.reason, /\+2 more/u);
-        assert.equal(text.includes('gate classify-change'), false);
+        assertAgentNamesFiles(result, 14);
+        assert.equal(text.includes('gate classify-change'), true);
     });
 
-    it('blocks legacy text-only dirty-baseline preflight failure without repeating unscoped classify', () => {
+    it('asks for the files after a legacy text-only dirty-baseline preflight failure without repeating unscoped classify', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
         seedStartedTask(repoRoot, TASK_ID);
         fs.mkdirSync(path.join(repoRoot, 'docs'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, 'docs', 'legacy-dirty.md'), 'legacy dirty\n', 'utf8');
-        seedDirtyBaselinePreflightFailure(repoRoot, TASK_ID, ['docs/legacy-dirty.md'], { structured: false });
+        fs.writeFileSync(path.join(repoRoot, 'docs', 'legacy,dirty.md'), 'legacy dirty\n', 'utf8');
+        seedDirtyBaselinePreflightFailure(repoRoot, TASK_ID, ['docs/legacy,dirty.md'], { structured: false });
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
-        const text = formatNextStepText(result);
 
-        assert.equal(result.next_gate, 'manual-scope-selection', result.reason);
-        assert.equal(result.commands.length, 0);
-        assert.ok(result.reason.includes('docs/legacy-dirty.md'));
-        assert.equal(text.includes('gate classify-change'), false);
+        assertAgentNamesFiles(result, 1);
     });
 
     it('surfaces ignored structured planned files before compile', () => {
@@ -1150,7 +1158,7 @@ describe('gates/next-step preflight routing', () => {
                 status: 'approved',
                 taskModeSha256: 'computed',
                 expectedGate: 'task-plan-integrity',
-                expectedDiagnostic: /frozen attached JSON task plan is attachment_invalid/u
+                expectedDiagnostic: /frozen attached JSON task plan garda-agent-orchestrator\/runtime\/plans\/wrong-task-id\.json is attachment_invalid\./u
             },
             {
                 name: 'draft plan',
@@ -1158,7 +1166,7 @@ describe('gates/next-step preflight routing', () => {
                 status: 'draft',
                 taskModeSha256: 'computed',
                 expectedGate: 'task-plan-integrity',
-                expectedDiagnostic: /frozen attached JSON task plan is attachment_invalid/u
+                expectedDiagnostic: /frozen attached JSON task plan garda-agent-orchestrator\/runtime\/plans\/draft-plan\.json is attachment_invalid\./u
             },
             {
                 name: 'missing task-mode sha',
@@ -1219,7 +1227,7 @@ describe('gates/next-step preflight routing', () => {
 
             const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
-            assert.equal(result.status, 'BLOCKED', testCase.name);
+            assert.equal(result.status, 'READY', testCase.name);
             assert.equal(result.next_gate, testCase.expectedGate, testCase.name);
             if (testCase.expectedGate === 'task-plan-integrity') {
                 assert.equal(result.commands.length, 0);
@@ -1852,6 +1860,39 @@ describe('gates/next-step preflight routing', () => {
         assert.equal(result.next_gate, 'classify-change');
         assert.ok(command.includes('--use-staged'));
         assert.ok(!command.includes('CHANGELOG.md'));
+    });
+
+    it('classifies the worktree files again when a staged task file has later unstaged edits', () => {
+        const repoRoot = makeTempRepo();
+        fs.writeFileSync(path.join(repoRoot, 'CHANGELOG.md'), '# Changelog\n', 'utf8');
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const taskFile = path.join(repoRoot, 'src', 'app.ts');
+        fs.appendFileSync(taskFile, 'export const stagedTaskChange = true;\n', 'utf8');
+        runGitFixtureCommand(repoRoot, ['add', 'src/app.ts']);
+        writeStagedPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedStagedCompilePass(repoRoot, TASK_ID);
+        fs.appendFileSync(path.join(repoRoot, 'CHANGELOG.md'), '- unrelated unstaged note\n', 'utf8');
+
+        const foreignEdit = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.notEqual(foreignEdit.next_gate, 'classify-change', foreignEdit.reason);
+
+        fs.appendFileSync(taskFile, 'export const laterUnstagedEdit = true;\n', 'utf8');
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'classify-change', result.reason);
+        assert.match(result.reason, /src\/app\.ts/u);
+        const command = result.commands[0].command;
+        assert.match(command, /gate classify-change .*--changed-file "src\/app\.ts"/u);
+        assert.ok(!command.includes('--use-staged'), command);
+        assert.ok(!command.includes('CHANGELOG.md'), command);
+
+        // A staged closeout update must not hide the later edit of the source file.
+        runGitFixtureCommand(repoRoot, ['add', 'TASK.md', 'CHANGELOG.md']);
+        fs.appendFileSync(path.join(repoRoot, 'CHANGELOG.md'), '- second note\n', 'utf8');
+        const masked = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(masked.next_gate, 'classify-change', masked.reason);
+        assert.match(masked.commands[0].command, /--changed-file "src\/app\.ts"/u);
     });
 
     it('uses staged scope for split child classify-change when sibling drift is present', () => {
@@ -2531,6 +2572,9 @@ describe('gates/next-step preflight routing', () => {
         const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as Record<string, unknown>;
         workflowConfig.orchestrator_work_policy = { mode: 'require_operator_confirmation' };
         writeJson(workflowConfigPath, workflowConfig);
+        // This file needs orchestrator work, and its content is no longer the one recorded at the entry.
+        const protectedFile = 'garda-agent-orchestrator/live/docs/agent-rules/70-security.md';
+        const baselineFiles = [protectedFile, 'src/older-task.ts'];
         writeJson(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), buildTaskModeArtifact({
             taskId: TASK_ID,
             entryMode: 'EXPLICIT_TASK_EXECUTION',
@@ -2547,10 +2591,10 @@ describe('gates/next-step preflight routing', () => {
             dirtyWorkspaceBaseline: {
                 detection_source: 'git_auto',
                 include_untracked: true,
-                changed_files: ['src/older-task.ts'],
-                changed_files_sha256: sha256Text('src/older-task.ts'),
-                scope_sha256: sha256Text('src/older-task.ts'),
-                file_hashes: {}
+                changed_files: baselineFiles,
+                changed_files_sha256: sha256Text(baselineFiles.join('\n')),
+                scope_sha256: sha256Text(baselineFiles.join('\n')),
+                file_hashes: { [protectedFile]: sha256Text('# former content\n') }
             }
         }));
         appendEvent(repoRoot, TASK_ID, 'TASK_MODE_ENTERED');
@@ -2559,7 +2603,7 @@ describe('gates/next-step preflight routing', () => {
         seedShellSmoke(repoRoot, TASK_ID);
         appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL', {
             error:
-                'Protected pre-existing workspace edits changed outside task scope: src/older-task.ts. ' +
+                `Protected pre-existing workspace edits changed outside task scope: ${protectedFile}. ` +
                 'These files no longer match the task-mode baseline. Clean/stash the local baseline drift or restart task mode with the intended files in scope before continuing.'
         });
 
@@ -2571,6 +2615,7 @@ describe('gates/next-step preflight routing', () => {
         assert.ok(command.includes('--orchestrator-work'), command);
         assert.ok(command.includes('--planned-changed-file "src/app.ts"'), command);
         assert.ok(!command.includes('src/older-task.ts'), command);
+        assert.ok(!command.includes(protectedFile), command);
         assert.equal((command.match(/--planned-changed-file /gu) || []).length, 1, command);
     });
 

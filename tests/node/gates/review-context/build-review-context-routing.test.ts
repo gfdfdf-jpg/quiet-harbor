@@ -1,5 +1,6 @@
-import { admitLegacyFullSuiteFixture, appendFixtureCompileEvent } from '../../task-test-selection-fixtures';
+import { admitLegacyFullSuiteFixture, appendFixtureCompileEvent, recordFixtureFullSuiteArtifact } from '../../task-test-selection-fixtures';
 import { describe, it } from 'node:test';
+import { assertElidedReviewContextReferencesResolve } from './review-context-elision-assertions';
 import {
     assert,
     fs,
@@ -15,6 +16,7 @@ import {
     sha256Text,
     writeTaskModeArtifactFixture
 } from './build-review-context-fixtures';
+import { resolveReviewContextRoutingIdentity } from '../../../../src/gates/review-context/review-context-routing';
 
     describe('resolveReviewerRoutingPolicy', () => {
         it('marks Codex as delegation-required', () => {
@@ -46,7 +48,7 @@ import {
 
         it('marks unknown providers as delegated-only until proven otherwise', () => {
             const policy = resolveReviewerRoutingPolicy('UnknownProvider');
-            assert.equal(policy.capability_level, 'unknown');
+            assert.equal(policy.capability_level, 'delegation_required');
             assert.equal(policy.delegation_required, true);
             assert.equal(policy.fallback_allowed, false);
             assert.equal(policy.fallback_reason_required, false);
@@ -106,6 +108,52 @@ import {
             assert.equal(result.reviewer_routing.delegation_required, true);
             assert.equal(result.reviewer_routing.expected_execution_mode, 'delegated_subagent');
             assert.equal(result.reviewer_routing.fallback_allowed, false);
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        });
+
+        it('routes an unregistered task-mode execution provider by its own name with the common delegated policy', () => {
+            const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-build-review-context-'));
+            const orchestratorRoot = path.join(repoRoot, 'garda-agent-orchestrator');
+            fs.mkdirSync(path.join(orchestratorRoot, 'runtime', 'reviews'), { recursive: true });
+            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'init-answers.json'), JSON.stringify({
+                SourceOfTruth: 'Codex'
+            }, null, 2), 'utf8');
+            const preflightPath = path.join(orchestratorRoot, 'runtime', 'reviews', 'T-902-preflight.json');
+            fs.writeFileSync(preflightPath, JSON.stringify({
+                task_id: 'T-902',
+                required_reviews: { code: true }
+            }, null, 2), 'utf8');
+            writeTaskModeArtifactFixture(repoRoot, 'T-902', {
+                provider: 'Dot',
+                canonicalSourceOfTruth: 'Codex',
+                executionProviderSource: 'explicit_provider',
+                runtimeIdentityStatus: 'resolved'
+            });
+
+            const result = buildReviewContext({
+                reviewType: 'code',
+                depth: 3,
+                preflightPath,
+                tokenEconomyConfigPath: path.join(orchestratorRoot, 'live', 'config', 'token-economy.json'),
+                scopedDiffMetadataPath: path.join(orchestratorRoot, 'runtime', 'reviews', 'T-902-code-scoped.json'),
+                outputPath: path.join(orchestratorRoot, 'runtime', 'reviews', 'T-902-code-review-context.json'),
+                repoRoot
+            });
+
+            assert.equal(result.reviewer_routing.execution_provider, 'Dot');
+            assert.equal(result.reviewer_routing.canonical_source_of_truth, 'Codex');
+            assert.equal(result.reviewer_routing.identity_status, 'resolved');
+            assert.equal(result.reviewer_routing.capability_level, 'delegation_required');
+            assert.equal(result.reviewer_routing.delegation_required, true);
+            assert.equal(result.reviewer_routing.expected_execution_mode, 'delegated_subagent');
+            assert.equal(result.reviewer_routing.fallback_allowed, false);
+            const routingIdentity = resolveReviewContextRoutingIdentity({
+                reviewerRouting: result.reviewer_routing as unknown as Record<string, unknown>,
+                canonicalSourceOfTruth: 'Codex',
+                executionProvider: 'Dot'
+            });
+            assert.equal(routingIdentity.execution_provider, 'Dot');
+            assert.equal(routingIdentity.identity_status, 'resolved');
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -231,6 +279,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-920-test-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-920');
             const result = buildReviewContext({
                 reviewType: 'test',
                 depth: 3,
@@ -254,10 +303,12 @@ import {
             assert.equal(result.full_suite_validation?.cycle_binding_valid, true);
             assert.equal(result.full_suite_validation?.output_artifact_path, outputArtifactPath.replace(/\\/g, '/'));
             assert.deepEqual(result.full_suite_validation?.compact_summary, ['# tests 91', '# pass 91']);
+            // Real full-suite evidence: the manifest references at least one of its bodies in the written review context JSON.
+            assertElidedReviewContextReferencesResolve(result.reviewer_handoff.evidence_manifest.artifact_path, ['full_suite_validation']);
 
             const promptArtifactPath = outputPath.replace(/\.json$/, '.md');
             const promptArtifactText = fs.readFileSync(promptArtifactPath, 'utf8');
-            assert.ok(promptArtifactText.includes('## Full-Suite Validation Evidence'));
+            assert.ok(promptArtifactText.includes('## Task-test validation evidence'));
             assert.ok(promptArtifactText.includes('- Status: PASSED'));
             assert.ok(promptArtifactText.includes('- Placement: before_test_review'));
             assert.ok(promptArtifactText.includes('- Command: npm test'));
@@ -266,8 +317,8 @@ import {
             assert.ok(promptArtifactText.includes('- Matches current preflight: true'));
             assert.ok(promptArtifactText.includes('- Matches current compile gate: true'));
             assert.ok(promptArtifactText.includes('- Cycle binding valid: true'));
-            assert.ok(promptArtifactText.includes('Do not duplicate a relevant current test run.'));
-            assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
+            assert.match(promptArtifactText, /Garda already ran the task tests for this cycle \(see the command and result above\); do not run tests yourself; if you doubt coverage, report a finding\./u);
+            assert.match(promptArtifactText, /focused test did not run, report `F-000` with the canonical `test=` marker and a `focused-self-validation` note with the exact configured command, `command_outcome` set to `prohibited`/u);
             assert.ok(promptArtifactText.includes('never invoke Garda or write task-owned validation logs'));
             assert.equal(promptArtifactText.includes('gate run-intermediate-command'), false);
             const rolePrompt = result.reviewer_handoff.role_prompt;
@@ -275,7 +326,7 @@ import {
             assert.ok(promptArtifactText.includes(`Role prompt artifact: ${rolePrompt.artifact_path.replace(/\\/g, '/')}`));
             assert.equal(rolePrompt.artifact_sha256, sha256Text(rolePromptText));
             assert.ok(rolePromptText.includes('Missing prior focused execution evidence is not by itself a finding or residual risk'));
-            assert.ok(rolePromptText.includes('execute the smallest safe relevant local test or validation command yourself'));
+            assert.ok(rolePromptText.includes('Do not run tests yourself. For a relevant focused non-test check'));
             assert.ok(rolePromptText.includes('Record the exact attempted command, command_outcome'));
             assert.ok(rolePromptText.includes('must not invoke Garda'));
             assert.ok(!promptArtifactText.includes('## Commands Run'));
@@ -999,6 +1050,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-927-code-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-927');
             const result = buildReviewContext({
                 reviewType: 'code',
                 depth: 3,
@@ -1017,12 +1069,11 @@ import {
             assert.equal(result.full_suite_validation?.artifact_freshness, 'current');
 
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
-            assert.ok(promptArtifactText.includes('## Full-Suite Validation Evidence'));
+            assert.ok(promptArtifactText.includes('## Task-test validation evidence'));
             assert.ok(promptArtifactText.includes('- Required before this review: yes'));
             assert.ok(promptArtifactText.includes('- Placement: after_compile_before_reviews'));
             assert.ok(promptArtifactText.includes('- Duration: 1m 30s (90000 ms)'));
-            assert.ok(promptArtifactText.includes('Do not duplicate a relevant current test run.'));
-            assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
+            assert.match(promptArtifactText, /Garda already ran the task tests for this cycle \(see the command and result above\); do not run tests yourself; if you doubt coverage, report a finding\./u);
             assert.equal(promptArtifactText.includes('gate run-intermediate-command'), false);
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
@@ -1094,6 +1145,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-928-code-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-928');
             const result = buildReviewContext({
                 reviewType: 'code',
                 depth: 3,
@@ -1110,8 +1162,7 @@ import {
             assert.equal(result.full_suite_validation?.artifact_freshness, 'current');
 
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
-            assert.ok(promptArtifactText.includes('The configured test command passed for this cycle; this does not prove it covers the task.'));
-            assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
+            assert.match(promptArtifactText, /Garda already ran the task tests for this cycle \(see the command and result above\); do not run tests yourself; if you doubt coverage, report a finding\./u);
             assert.equal(promptArtifactText.includes('gate run-intermediate-command'), false);
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
@@ -1166,6 +1217,8 @@ import {
             const preflightPath = path.join(reviewsRoot, 'T-930-preflight.json');
             fs.writeFileSync(preflightPath, JSON.stringify({
                 task_id: 'T-930',
+                // The classified intent comes before the task-mode fallback.
+                task_intent: 'Include skeleton-only acceptance criteria in review context',
                 required_reviews: { test: true },
                 changed_files: []
             }, null, 2), 'utf8');
@@ -1182,6 +1235,7 @@ import {
             const promptText = fs.readFileSync(String(result.rule_context.artifact_path), 'utf8');
 
             assert.equal(result.task_criteria.task_intent.text, 'Include skeleton-only acceptance criteria in review context');
+            assert.equal(result.task_criteria.task_intent.source, 'preflight');
             assert.equal(result.task_criteria.task_row.title, 'Carry task criteria into reviewer context');
             assert.equal(result.task_criteria.plan.available, true);
             assert.equal(result.task_criteria.plan.plan_sha256, planSha256);
@@ -1385,7 +1439,7 @@ import {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
-        it('fails task decision context closed when the task-scoped record is missing', () => {
+        it('reports no operator decision when the task-scoped record is missing', () => {
             const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-task-decision-missing-'));
             const taskPath = path.join(repoRoot, 'TASK.md');
             fs.writeFileSync(taskPath, [
@@ -1413,9 +1467,9 @@ import {
                 scopedDiffMetadataPath: '', outputPath: path.join(reviewsRoot, 'T-955-code-review-context.json'), repoRoot
             });
 
-            assert.equal(result.task_criteria.operator_decisions.status, 'missing');
+            assert.equal(result.task_criteria.operator_decisions.status, 'none');
             assert.equal(result.task_criteria.operator_decisions.current, null);
-            assert.match(result.task_criteria.operator_decisions.violations.join(' '), /no task-scoped operator decision.*T-955/i);
+            assert.deepEqual(result.task_criteria.operator_decisions.violations, []);
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -1591,7 +1645,13 @@ import {
             assert.deepEqual(manifest.task_evidence.plan.warnings, []);
             assert.ok(promptText.includes('Plan status: not_provided (neutral; no task-mode plan was attached)'));
             assert.ok(promptText.includes('No attached task-mode plan means no plan-guided criteria were provided'));
-            assert.ok(promptText.includes('absent task-mode JSON plans in non-plan-guided tasks are neutral'));
+            // Both neutral-absence rules are carried once, by the prompt template.
+            const promptTemplateText = fs.readFileSync(result.reviewer_handoff.prompt_template.artifact_path, 'utf8');
+            assert.ok(promptTemplateText.includes('treat that absence as neutral for non-plan-guided tasks'));
+            assert.ok(promptTemplateText.includes(
+                'Missing optional Markdown working plans and absent task-mode JSON plans in non-plan-guided tasks are neutral'
+            ));
+            assert.equal(promptText.includes('Missing optional Markdown working plans'), false);
             assert.ok(!promptText.includes('Plan warnings:'));
             assert.ok(!promptText.includes('No approved plan was attached at task-mode entry'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -1733,7 +1793,7 @@ import {
                 '|---|---|---|---|---|---|---|---|---|',
                 '| T-931 | IN_PROGRESS | P1 | workflow/review-context | Missing plan handoff | gpt-5.3 | 2026-05-15 | strict | Missing plan should not become acceptance evidence. |'
             ].join('\n'), 'utf8');
-            writeTaskModeArtifactFixture(repoRoot, 'T-931', {
+            const enterWithMissingPlan = (requiresValidation: boolean) => writeTaskModeArtifactFixture(repoRoot, 'T-931', {
                 provider: 'Codex',
                 canonicalSourceOfTruth: 'Codex',
                 routedTo: 'AGENTS.md',
@@ -1742,9 +1802,11 @@ import {
                 plan: {
                     plan_path: path.join(reviewsRoot, 'missing-task-plan.json'),
                     plan_sha256: 'a'.repeat(64),
-                    plan_summary: 'Missing plan'
+                    plan_summary: 'Missing plan',
+                    has_required_validation_commands: requiresValidation
                 }
             });
+            enterWithMissingPlan(false);
             fs.writeFileSync(path.join(orchestratorRoot, 'live', 'config', 'token-economy.json'), JSON.stringify({
                 enabled: false
             }, null, 2), 'utf8');
@@ -1754,7 +1816,7 @@ import {
                 required_reviews: { code: true }
             }, null, 2), 'utf8');
 
-            const result = buildReviewContext({
+            const build = () => buildReviewContext({
                 reviewType: 'code',
                 depth: 2,
                 preflightPath,
@@ -1763,6 +1825,7 @@ import {
                 outputPath: path.join(reviewsRoot, 'T-931-code-review-context.json'),
                 repoRoot
             });
+            const result = build();
 
             assert.equal(result.task_criteria.plan.available, false);
             assert.equal(result.task_criteria.plan.status, 'missing');
@@ -1772,6 +1835,10 @@ import {
             assert.equal(manifest.task_evidence.plan.status, 'missing');
             assert.equal(manifest.task_evidence.plan.plan_sha256, 'a'.repeat(64));
             assert.deepEqual(manifest.task_evidence.plan.acceptance_criteria, []);
+
+            // A plan that required commands at entry cannot be replaced by an unavailable marker.
+            enterWithMissingPlan(true);
+            assert.throws(build, /approved JSON plan \(attachment_missing\)/u);
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -1874,10 +1941,7 @@ import {
                 task_id: 'T-924',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-924.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:10:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-924', '2026-05-05T00:10:00.000Z');
             fs.writeFileSync(path.join(reviewsRoot, 'T-924-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:10:00.250Z',
                 status: 'PASSED'
@@ -1902,10 +1966,10 @@ import {
             assert.equal(result.full_suite_validation?.mismatch_reason, null);
 
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
-            assert.ok(promptArtifactText.includes('## Full-Suite Validation Evidence'));
+            assert.ok(promptArtifactText.includes('## Task-test validation evidence'));
             assert.ok(promptArtifactText.includes('- Required before this review: no'));
             assert.ok(promptArtifactText.includes('- Enabled: false'));
-            assert.ok(!promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(!promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -1939,10 +2003,7 @@ import {
                 task_id: 'T-925',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-925.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:20:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-925', '2026-05-05T00:20:00.000Z');
             fs.writeFileSync(path.join(reviewsRoot, 'T-925-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:20:00.250Z',
                 status: 'PASSED'
@@ -1966,13 +2027,13 @@ import {
             assert.equal(result.full_suite_validation?.mismatch_reason, null);
 
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
-            assert.ok(promptArtifactText.includes('## Full-Suite Validation Evidence'));
+            assert.ok(promptArtifactText.includes('## Task-test validation evidence'));
             assert.ok(promptArtifactText.includes('- Required before this review: no'));
             assert.ok(promptArtifactText.includes('- Placement: before_completion'));
-            assert.ok(promptArtifactText.includes('completion still enforces full-suite validation later'));
-            assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
+            assert.ok(promptArtifactText.includes('completion still enforces task test validation later'));
+            assert.match(promptArtifactText, /Do not run tests yourself\. Report concrete coverage gaps as findings\./u);
             assert.ok(promptArtifactText.includes('never invoke Garda or write task-owned validation logs'));
-            assert.ok(!promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(!promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -2002,10 +2063,7 @@ import {
                 task_id: 'T-928',
                 required_reviews: { code: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-928.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:35:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-928', '2026-05-05T00:35:00.000Z');
 
             const outputPath = path.join(reviewsRoot, 'T-928-code-review-context.json');
             const result = buildReviewContext({
@@ -2026,11 +2084,11 @@ import {
 
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
             assert.ok(promptArtifactText.includes('- Required before this review: no'));
-            assert.ok(promptArtifactText.includes('before_test_review placement reserves full-suite evidence for the test review'));
-            assert.ok(promptArtifactText.includes('must not demand pre-review full-suite evidence or run it manually'));
-            assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
+            assert.ok(promptArtifactText.includes('before_test_review placement reserves task-test evidence for the test review'));
+            assert.ok(promptArtifactText.includes('must not demand pre-review task-test evidence or run it manually'));
+            assert.match(promptArtifactText, /Do not run tests yourself\. Report concrete coverage gaps as findings\./u);
             assert.ok(promptArtifactText.includes('never invoke Garda or write task-owned validation logs'));
-            assert.ok(!promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(!promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -2060,10 +2118,7 @@ import {
                 task_id: 'T-926',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-926.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:25:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-926', '2026-05-05T00:25:00.000Z');
 
             const outputPath = path.join(reviewsRoot, 'T-926-test-review-context.json');
             const result = buildReviewContext({
@@ -2084,7 +2139,7 @@ import {
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
             assert.ok(promptArtifactText.includes('- Required before this review: yes'));
             assert.ok(promptArtifactText.includes('- Placement: after_compile_before_reviews'));
-            assert.ok(promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -2115,10 +2170,7 @@ import {
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
             const preflightSha256 = sha256Text(fs.readFileSync(preflightPath, 'utf8'));
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-921.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:05:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-921', '2026-05-05T00:05:00.000Z');
             fs.writeFileSync(path.join(reviewsRoot, 'T-921-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:05:00.250Z',
                 status: 'PASSED'
@@ -2247,6 +2299,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-922-test-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-922');
             const result = buildReviewContext({
                 reviewType: 'test',
                 depth: 3,
@@ -2292,17 +2345,13 @@ import {
             const newChangedFilesSha = '4'.repeat(64);
             const newScopeSha = '5'.repeat(64);
             const newScopeContentSha = '6'.repeat(64);
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-923.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:05:00.000Z',
-                details: {
-                    preflight_path: preflightPath,
-                    preflight_hash_sha256: 'new-cycle',
-                    preflight_changed_files_sha256: newChangedFilesSha,
-                    preflight_scope_sha256: newScopeSha,
-                    preflight_scope_content_sha256: newScopeContentSha
-                }
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-923', '2026-05-05T00:05:00.000Z', {
+                preflight_path: preflightPath,
+                preflight_hash_sha256: 'new-cycle',
+                preflight_changed_files_sha256: newChangedFilesSha,
+                preflight_scope_sha256: newScopeSha,
+                preflight_scope_content_sha256: newScopeContentSha
+            });
             fs.writeFileSync(path.join(reviewsRoot, 'T-923-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:00:00.250Z',
                 status: 'PASSED',
@@ -2390,7 +2439,7 @@ import {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
-        it('does not inherit task-mode routed_to when an explicit provider override omits --routed-to', () => {
+        it('keeps the identity declared at entry when a later command names a provider without --routed-to', () => {
             const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-build-review-context-explicit-provider-override-'));
             const orchestratorRoot = path.join(repoRoot, 'garda-agent-orchestrator');
             fs.mkdirSync(path.join(orchestratorRoot, 'runtime', 'reviews'), { recursive: true });
@@ -2405,13 +2454,29 @@ import {
                 runtimeIdentityStatus: 'resolved'
             });
 
+            // The client name is declared once at entry; a later command may run in another client.
+            for (const executionProvider of ['Codex', 'Claude']) {
+                const pinned = resolveRuntimeReviewerIdentity({
+                    repoRoot,
+                    taskId: 'T-901-explicit-provider-override',
+                    executionProvider,
+                    allowLegacyFallback: false
+                });
+                assert.equal(pinned.execution_provider, 'Codex');
+                assert.equal(pinned.execution_provider_source, 'provider_entrypoint');
+                assert.equal(pinned.routed_to, 'AGENTS.md');
+                assert.equal(pinned.identity_status, 'resolved');
+                assert.equal(pinned.reviewer_subagent_launch_status, 'launchable');
+                assert.equal(pinned.reviewer_subagent_launch_route, 'AGENTS.md');
+                assert.deepEqual(pinned.violations, []);
+            }
+
+            // Without an entry the explicit provider is the identity and carries no route of its own.
             const result = resolveRuntimeReviewerIdentity({
                 repoRoot,
-                taskId: 'T-901-explicit-provider-override',
                 executionProvider: 'Codex',
                 allowLegacyFallback: false
             });
-
             assert.equal(result.execution_provider, 'Codex');
             assert.equal(result.execution_provider_source, 'explicit_provider');
             assert.equal(result.routed_to, null);

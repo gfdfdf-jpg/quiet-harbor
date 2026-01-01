@@ -185,6 +185,26 @@ test('every installed language localizes timeline controls while event descripti
     }
 });
 
+test('task-test timeline descriptions are localized while the recorded event ids and messages remain visible', () => {
+    const history = buildReportTaskTimeline(summary([{ event_type: 'TASK_MODE_ENTERED' },
+        { event_type: 'FULL_SUITE_VALIDATION_PASSED', outcome: 'PASS', message: 'Full-suite validation passed.' },
+        { event_type: 'FULL_SUITE_VALIDATION_FAILED', outcome: 'FAIL' },
+        { event_type: 'FULL_SUITE_VALIDATION_WARNED', outcome: 'WARN' },
+        { event_type: 'FULL_SUITE_VALIDATION_SKIPPED', outcome: 'SKIP' }]));
+    assert.equal(history.events[1].description, 'Task-test validation passed.');
+    assert.equal(history.events[2].description, 'Task-test validation failed.');
+
+    for (const { id } of LOCAL_UI_LANGUAGES) {
+        const html = renderTimeline(history, id);
+        for (const key of ['fullSuiteTimelinePassed', 'fullSuiteTimelineFailed',
+            'fullSuiteTimelineWarned', 'fullSuiteTimelineSkipped'] as const) {
+            assert.ok(html.includes(`<p>${LOCAL_UI_TEXT[id][key]}</p>`), `${id}.${key}`);
+        }
+        assert.match(html, /<code>FULL_SUITE_VALIDATION_PASSED<\/code>/u);
+        assert.match(html, /Full-suite validation passed\./u);
+    }
+});
+
 test('missing or foreign-task histories are unavailable and cannot expose foreign events or links', () => {
     const history = buildReportTaskTimeline(summary([{ event_type: 'TASK_MODE_ENTERED', message: 'Foreign text' }]));
     for (const value of [undefined, null, { ...history, task_id: 'T-101' }]) {

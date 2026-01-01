@@ -4,6 +4,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { execFileSync } from 'node:child_process';
+import { buildScopeContentFingerprint } from '../../../../src/gates/compile/compile-gate';
+import { getScopedContentFingerprint } from '../../../../src/gates/review-reuse/review-scope-content-fingerprint';
 import { getSafeWorktreePathState } from '../../../../src/gates/workspace/worktree-path-state';
 
 describe('worktree path state', () => {
@@ -191,4 +194,39 @@ describe('worktree path state', () => {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
     });
+});
+
+it('binds build and review to the checked-out gitlink commit', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nested-worktree-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const nested = path.join(root, 'component');
+    fs.mkdirSync(nested);
+    const git = (cwd: string, ...args: string[]) => execFileSync('git',
+        ['-c', 'user.name=Tests', '-c', 'user.email=test@example.com', ...args], { cwd, stdio: 'ignore' });
+    git(root, 'init');
+    git(nested, 'init');
+    const advance = () => git(nested, 'commit', '--allow-empty', '-m', 'advance');
+    advance();
+    git(root, 'add', 'component');
+    git(root, 'commit', '-m', 'base');
+    advance();
+    const build = () => buildScopeContentFingerprint(root, 'explicit_changed_files', ['component']);
+    const review = () => getScopedContentFingerprint(root, {}, 'component').fingerprint;
+    const before = [build(), review()];
+    advance();
+    assert.notEqual(build(), before[0]);
+    assert.notEqual(review(), before[1]);
+});
+
+it('binds an execution bit change to build and review evidence', { skip: process.platform === 'win32' }, t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'file-mode-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const file = path.join(root, 'run.sh');
+    fs.writeFileSync(file, 'exit 0\n', { mode: 0o644 });
+    const build = () => buildScopeContentFingerprint(root, 'explicit_changed_files', ['run.sh']);
+    const review = () => getScopedContentFingerprint(root, {}, 'run.sh').fingerprint;
+    const before = [build(), review()];
+    fs.chmodSync(file, 0o755);
+    assert.notEqual(build(), before[0]);
+    assert.notEqual(review(), before[1]);
 });

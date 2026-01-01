@@ -2,6 +2,7 @@ import * as path from 'node:path';
 
 import type { CompiledReviewDependencyGraph } from '../../core/review-dependency-graph';
 import {
+    collectLostRecordedReviewEvidenceTypes,
     collectUnpassedRestartInvalidatedReviewTypes,
     describeReviewEvidenceOnlyRestartRepeats,
     resolveReviewEvidenceOnlyRestartScope
@@ -9,6 +10,8 @@ import {
 import { fileSha256 } from '../shared/helpers';
 import { safeReadJson } from '../task-audit/task-audit-summary-collectors';
 import type { WorkspaceSnapshotRequest } from '../workspace/workspace-snapshot-cache';
+import type { NextStepCommand } from './next-step';
+import { buildCommand } from './next-step-command-formatters';
 import { readCompileReadiness } from './next-step-compile-readiness';
 import {
     getTaskModeDirtyWorkspaceBaselineChangedFiles,
@@ -16,6 +19,10 @@ import {
     getTaskModePlannedChangedFiles
 } from './next-step-lifecycle-command-builders';
 import { readPreflightWorkspaceReadiness } from './next-step-preflight-workspace-readiness';
+import type { RequiredReviewLanes } from './next-step-required-review-lanes';
+import type { NextStepResolutionContext } from './next-step-resolution-context';
+import { buildRestartReviewCycleCommand } from './next-step-review-command-builders';
+import { reviewStateHasSatisfiedEvidence } from './next-step-review-evidence';
 
 export const REVIEW_EVIDENCE_ONLY_FLAG = '--review-evidence-only';
 
@@ -78,6 +85,62 @@ export function readReviewEvidenceOnlyRestartReadiness(
     }
     const laneReadiness = readWorkspaceReadiness(null);
     return { ready: laneReadiness.ready, reason: laneReadiness.ready ? laneReadiness.reason : failedLaneReadiness.reason };
+}
+
+/**
+ * The first required review whose current recorded result lost its immutable report, receipt or validation evidence:
+ * that is lost evidence of this review only, recovered by Garda through the evidence-only restart, never a task reset.
+ */
+export function findReviewWithLostEvidence(
+    { repoRoot, reviewsRoot, eventsRoot, taskId }: NextStepResolutionContext,
+    { requiredReviewTypes, reviewStates }: RequiredReviewLanes,
+    lostCurrentResultReviewTypes: readonly string[]
+): string | undefined {
+    const incompleteReview = reviewStates.some(state => !state.ready);
+    const invalidatedReviewTypes = incompleteReview || lostCurrentResultReviewTypes.length
+        ? collectUnpassedRestartInvalidatedReviewTypes({ reviewsRoot, taskId, requiredReviewTypes }) : [];
+    const lostRecordedReviewTypes = incompleteReview
+        ? collectLostRecordedReviewEvidenceTypes({ repoRoot, reviewsRoot, taskId }).filter(reviewType => {
+            // A complete-looking receipt with invalid provenance must reach the existing trust check. If its
+            // provenance is valid, changed recorded bytes are still lost evidence and must trigger recovery.
+            const state = reviewStates.find(candidate => candidate.reviewType === reviewType);
+            return !state || !state.ready || reviewStateHasSatisfiedEvidence(repoRoot, eventsRoot, taskId, state);
+        }) : [];
+    return requiredReviewTypes.find(reviewType => !invalidatedReviewTypes.includes(reviewType)
+        && (lostCurrentResultReviewTypes.includes(reviewType) || lostRecordedReviewTypes.includes(reviewType)));
+}
+
+/** The restart that repeats only this review and keeps the current preflight and compile. */
+export function buildEvidenceOnlyRestartCommand(
+    { repoRoot, cliPrefix, taskId, preflightCommandPath, taskModePath }: NextStepResolutionContext,
+    label: string,
+    taskIntent: string,
+    reviewType: string
+): NextStepCommand {
+    return buildCommand(label, buildRestartReviewCycleCommand(
+        repoRoot, cliPrefix, taskId, taskIntent, preflightCommandPath, taskModePath, [],
+        { includeChangedFileScope: false, reviewType, reviewEvidenceOnly: true }
+    ));
+}
+
+/** What finalizeReviewEvidenceOnlyRestartRoute reads for this review, with the ordinary restart it falls back to. */
+export function buildEvidenceOnlyRestartOptions(
+    context: NextStepResolutionContext,
+    { requiredReviewTypes, dependencyGraph }: RequiredReviewLanes,
+    { taskIntent, workspaceSnapshotRequest }: { taskIntent: string; workspaceSnapshotRequest: WorkspaceSnapshotRequest },
+    reviewType: string
+): ReturnType<Parameters<typeof finalizeReviewEvidenceOnlyRestartRoute>[1]> {
+    const { repoRoot, reviewsRoot, eventsRoot, cliPrefix, taskId, taskMode, taskModePath, preflight, preflightPath,
+        preflightCommandPath } = context;
+    return {
+        repoRoot, reviewsRoot, eventsRoot, taskId, reviewType, preflightPath, taskMode, workspaceSnapshotRequest,
+        preflight: preflight as Record<string, unknown>,
+        requiredReviewTypes,
+        dependencyGraph,
+        ordinaryRestart: buildCommand('Restart review cycle', buildRestartReviewCycleCommand(
+            repoRoot, cliPrefix, taskId, taskIntent, preflightCommandPath, taskModePath, [], { reviewType }
+        ))
+    };
 }
 
 interface EvidenceOnlyRestartRoute {

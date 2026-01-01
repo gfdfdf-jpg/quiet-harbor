@@ -1,6 +1,5 @@
 import '../../../../src/bin/garda/derivation-source-receipts';
 import { publishClosedReviewAfterGate } from '../../../../src/gates/review-attempts/review-closed-cycle-gate-hooks';
-/** Native verifier and real producing-gate integration. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -15,7 +14,8 @@ import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../s
 import { beginClosedReviewVerifiedPass } from '../../../../src/gate-runtime/timeline/task-closed-review-query';
 import { joinOrchestratorPath } from '../../../../src/core/orchestrator-paths';
 import { resolveNextStep } from '../../../../src/gates/next-step';
-import { captureClosedReviewGate } from '../../../../src/gates/review-attempts/review-closed-cycle-capture';
+import { captureClosedReviewGate, readCapturedClosedReviewGuard } from '../../../../src/gates/review-attempts/review-closed-cycle-capture';
+import { readTaskReviewCycleGuardConfig } from '../../../../src/gates/next-step/next-step-review-cycle-guard-config';
 import { publishClosedReviewHistory, closedReviewPaths } from '../../../../src/gates/review-attempts/review-closed-cycle-storage';
 import { createAuthenticatedNextStepHistoryFixture } from '../next-step/next-step-authenticated-history-fixture';
 import { buildTaskAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary';
@@ -32,7 +32,7 @@ function sample(repoRoot: string, taskId: string) {
     return { result, work: measure.work };
 }
 
-test('Q5 query heads share the mandatory native verifier pass and have no lookup event replay', t => {
+test('the closed review query is read in the same pass that verifies the task history', t => {
     const f = unitTask(t);
     appendMandatoryTaskEvent(f.bundle, f.taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', 'Unit query event.', {});
     let measure!: NextStepMeasurement;
@@ -49,14 +49,43 @@ test('Q5 query heads share the mandatory native verifier pass and have no lookup
     assert.equal(measure.work.timeline_events, 1);
 });
 
-test('Q5 invalid canonical hash discards every tentative query fact', t => {
+test('a changed history event discards the whole closed review query', t => {
     const f = unitTask(t);
     appendMandatoryTaskEvent(f.bundle, f.taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', 'original', {});
     fs.writeFileSync(f.timeline, fs.readFileSync(f.timeline, 'utf8').replace('original', 'modified'));
     assert.equal(readTaskTimelineClosedReviewQuery(f.timeline, f.taskId), null);
 });
 
-test('Q5 query digest binds legacy content and nonempty ordinals; publication is not a semantic cancellation', () => {
+test('the review-cycle guard reads the verified history without copying it', { timeout: 180_000 }, async t => {
+    const fixture = await createAuthenticatedNextStepHistoryFixture(1, 1);
+    t.after(() => fs.rmSync(fixture.repoRoot, { recursive: true, force: true }));
+    const eventsRoot = path.join(fixture.repoRoot, 'garda-agent-orchestrator/runtime/task-events');
+    const input = { repoRoot: fixture.repoRoot, taskId: fixture.taskId, eventsRoot,
+        config: readTaskReviewCycleGuardConfig(fixture.repoRoot, eventsRoot, fixture.taskId) };
+    let measurement!: NextStepMeasurement;
+    let copiedCanonicalGraph = 0;
+    const result = withNextStepMeasurement(() => withInvocationReadObservation(() => {
+        const canonical = readTaskTimelineClosedReviewQuery(path.join(input.eventsRoot, input.taskId + '.jsonl'), input.taskId);
+        assert.ok(canonical && Object.isFrozen(canonical));
+        const json = require('../../../../src/core/immutable-json') as typeof import('../../../../src/core/immutable-json');
+        const clone = json.cloneJson;
+        json.cloneJson = value => { if (value === canonical) copiedCanonicalGraph++; return clone(value); };
+        try {
+            // Calibrate the observer against a genuine copy, without changing native evidence.
+            json.cloneJson(canonical);
+            assert.equal(copiedCanonicalGraph, 1);
+            copiedCanonicalGraph = 0;
+            return readCapturedClosedReviewGuard(input);
+        } finally { json.cloneJson = clone; }
+    }),
+        value => { measurement = value; });
+    assert.ok(result, 'the real native publication must remain authenticated');
+    assert.equal(measurement.work['closed-review-summary:accepted'], 1);
+    assert.equal(copiedCanonicalGraph, 0,
+        'current guard acquisition must not copy full authenticated event graphs');
+});
+
+test('the query digest changes with event content and restarts but not with a published summary', () => {
     const preflight = { task_id: 'T', event_type: 'PREFLIGHT_CLASSIFIED', outcome: 'INFO', details: { scope: 'a' } };
     const first = beginClosedReviewVerifiedPass('T'); first.accept(preflight, 0);
     const a = first.finish(true)!;
@@ -72,7 +101,7 @@ test('Q5 query digest binds legacy content and nonempty ordinals; publication is
     assert.equal(b.latestRestart!.lineOrdinal, 1);
 });
 
-test('Q5 real record/preflight/restart hooks publish a compact result and a same-source retry is idempotent', async t => {
+test('recording a review, classifying and restarting publish a summary, and a repeat for the same event changes nothing', async t => {
     const fixture = await createAuthenticatedNextStepHistoryFixture(2, 3);
     t.after(() => fs.rmSync(fixture.repoRoot, { recursive: true, force: true }));
     const paths = closedReviewPaths(fixture.repoRoot, fixture.taskId);
@@ -90,7 +119,7 @@ test('Q5 real record/preflight/restart hooks publish a compact result and a same
     assert.throws(() => captureClosedReviewGate({ repoRoot: fixture.repoRoot, taskId: fixture.taskId, kind: 'record', sourceEventSha256: '0'.repeat(64) }), /source|superseded/u);
 });
 
-test('Q5 real source binding stays fresh and full audit still authenticates every closed immutable report', async t => {
+test('a changed preflight stops the stored summary, and a changed closed report still blocks the full audit', async t => {
     const fixture = await createAuthenticatedNextStepHistoryFixture(2, 3);
     t.after(() => fs.rmSync(fixture.repoRoot, { recursive: true, force: true }));
     const root = path.dirname(fixture.preflightPath), timeline = joinOrchestratorPath(fixture.repoRoot, 'runtime/task-events/' + fixture.taskId + '.jsonl');
@@ -108,14 +137,15 @@ test('Q5 real source binding stays fresh and full audit still authenticates ever
     try {
         fs.appendFileSync(oldReport, '\ninvalidated archived immutable bytes\n');
         const audit = buildTaskAuditSummary({ repoRoot: fixture.repoRoot, taskId: fixture.taskId });
-        assert.notEqual(audit.status, 'PASS');
-        assert.ok(audit.blockers.some(blocker => /history integrity|committed report|snapshot/iu.test(blocker.reason)));
+        // A later passing review replaced this result, so the audit names the damaged file without blocking on it.
+        assert.ok(audit.final_closeout.known_non_blocking_signals?.some(signal => signal.summary.includes(path.basename(oldReport))));
+        assert.equal(audit.blockers.some(blocker => blocker.gate === 'review-history-integrity'), false);
     } finally { fs.writeFileSync(oldReport, bytes); }
     assert.ok(fs.existsSync(path.join(root, fixture.taskId + '-review-history-navigation.json')));
 });
 
 
-test('Q5 acceleration unavailable after real native admission preserves the admitted operation', t => {
+test('a recorded event stays recorded when the optional summary cannot be published', t => {
     const f = unitTask(t); // Deliberately no Git repository/key; native append supports this.
     const admitted = appendMandatoryTaskEvent(f.bundle, f.taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', 'Native admission remains successful.', {});
     assert.equal(admitted.canonical_committed, true);
@@ -129,7 +159,7 @@ test('Q5 acceleration unavailable after real native admission preserves the admi
     assert.deepEqual(fs.readFileSync(f.timeline), before);
 });
 
-test('Q5 original native admission errors remain outside optional acceleration catch', t => {
+test('an invalid event is refused before the optional summary is tried', t => {
     const f = unitTask(t);
     let reachedOptionalHook = false;
     assert.throws(() => {
@@ -141,7 +171,7 @@ test('Q5 original native admission errors remain outside optional acceleration c
 });
 
 
-test('Q5 cold preflight producer loads and authenticates its policy closure before publication', t => {
+test('a new process publishes the review summary after classification', t => {
     const f = unitTask(t);
     execFileSync('git', ['init', '-q', f.repoRoot]);
     const reviews = path.join(f.bundle, 'runtime/reviews');
@@ -165,7 +195,7 @@ test('Q5 cold preflight producer loads and authenticates its policy closure befo
     assert.equal(fs.existsSync(closedReviewPaths(f.repoRoot, f.taskId).navigation), true);
 });
 
-test('Q5 restart publishes its authenticated outcome before active review', async t => {
+test('a restart publishes its review summary before the next review starts', async t => {
     const captureModule = require('../../../../src/gates/review-attempts/review-closed-cycle-capture') as { captureClosedReviewGate: typeof captureClosedReviewGate };
     const storageModule = require('../../../../src/gates/review-attempts/review-closed-cycle-storage') as { publishClosedReviewHistory: typeof publishClosedReviewHistory };
     const originalCapture = captureModule.captureClosedReviewGate, originalPublish = storageModule.publishClosedReviewHistory;
@@ -190,7 +220,7 @@ test('Q5 restart publishes its authenticated outcome before active review', asyn
 });
 
 
-test('Q5 native publisher rejects loaded reducer A after its executable becomes B', t => {
+test('a summary is not published when the loaded code differs from its file on disk', t => {
     const f = unitTask(t);
     execFileSync('git', ['init', '-q', f.repoRoot]);
     const reviews = path.join(f.bundle, 'runtime/reviews'), runtime = path.join(f.repoRoot, 'copied-runtime');
@@ -221,7 +251,7 @@ test('Q5 native publisher rejects loaded reducer A after its executable becomes 
 });
 
 
-test('Q5 cold preflight summary survives boundary checklist reads in the next native navigation', t => {
+test('navigation without reviews does not read the summary and still requires the checklist', t => {
     const f = unitTask(t);
     const fixtureModule = require.resolve('../../cli/commands/gates/review-cycle/gates-review-cycle-fixtures');
     const bootstrapModule = require.resolve('../../cli/commands/gate-test-repo-bootstrap');
@@ -251,17 +281,21 @@ test('Q5 cold preflight summary survives boundary checklist reads in the next na
         'const {resolveNextStep}=require(' + JSON.stringify(require.resolve('../../../../src/gates/next-step')) + ');',
         'const {withNextStepMeasurement}=require(' + JSON.stringify(require.resolve('../../../../src/core/next-step-measurement')) + ');',
         'let work;const result=withNextStepMeasurement(()=>resolveNextStep(' + JSON.stringify({ repoRoot: f.repoRoot, taskId: f.taskId }) + '),value=>work=value.work);',
-        'process.stdout.write(JSON.stringify({nextGate:result.next_gate,accepted:work["closed-review-summary:accepted"]||0,bindings:work["visit:closed-review-summary:binding"]||0}));'
+        'process.stdout.write(JSON.stringify({nextGate:result.next_gate,reason:result.reason,accepted:work["closed-review-summary:accepted"]||0,bindings:work["visit:closed-review-summary:binding"]||0}));'
     ].join('\n');
     const navigated = spawnSync(process.execPath, ['-r', bootstrap, '-e', consumer],
         { encoding: 'utf8', timeout: 60_000, windowsHide: true });
     assert.equal(navigated.status, 0, navigated.stdout + navigated.stderr);
-    assert.deepEqual(JSON.parse(navigated.stdout), { nextGate: 'quality-checklist', accepted: 1, bindings: 13 },
-        'native checklist reads must preserve the producer code binding while checklist validation still blocks');
-    assert.deepEqual(fs.readFileSync(navigationPath), originalSummary, 'navigation must not rewrite a rejected or accepted summary');
+    // A workflow config without a rule list uses the shipped defaults and gets no rule-set diagnostic, so the checklist
+    // blocks through the effect that materializes its answers template.
+    const { reason, ...cold } = JSON.parse(navigated.stdout);
+    assert.deepEqual(cold, { nextGate: 'next-step-effect', accepted: 0, bindings: 0 },
+        'verified empty review history needs no summary binding and checklist validation still blocks');
+    assert.match(reason, /effect\(s\): Materialize the quality-checklist answers template for /u, reason);
+    assert.deepEqual(fs.readFileSync(navigationPath), originalSummary, 'navigation leaves the published bytes intact');
 });
 
-test('Q5 cold navigation consumes the native producer outcome across processes', async t => {
+test('a new process uses the published review summary, and a damaged closed receipt still blocks the full audit', async t => {
     const cold = (state: { repoRoot: string; taskId: string }, nextGate: string) => {
         const script = [
             'const {resolveNextStep}=require(' + JSON.stringify(require.resolve('../../../../src/gates/next-step')) + ');',
@@ -283,6 +317,6 @@ test('Q5 cold navigation consumes the native producer outcome across processes',
     try {
         fs.appendFileSync(receipt, ' ');
         cold(fixture, 'required-reviews-check');
-        assert.equal(buildTaskAuditSummary(fixture).status, 'BLOCKED', 'A8 archive corruption remains rejected by full audit');
+        assert.equal(buildTaskAuditSummary(fixture).status, 'BLOCKED', 'archive corruption remains rejected by full audit');
     } finally { fs.writeFileSync(receipt, bytes); }
 });

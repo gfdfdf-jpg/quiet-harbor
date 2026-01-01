@@ -4,8 +4,11 @@ import { readCompactOutput, withCompactStore } from '../../core/compact/store';
 import { runCompactInspection, type CompactInspection } from '../../core/compact/inspection';
 import { compactPreview, compactTextPage, displayCompactText, COMPACT_ENVELOPE_CHARS } from '../../core/compact/contract';
 import { readCompactSettings } from '../../core/compact/settings';
+import { describeUnknownCommand, describeUnknownOption } from './cli-parsing';
 
 export const COMPACT_HELP = `garda compact <git status|git diff|file|rg|read|search|usage> --task-id <id> [options]
+
+Options
   --repo-root <path>          Workspace (default .)
   git diff --path <path>      Scoped diff; optional --staged
   git status                 Short changed-path listing; optional --path
@@ -21,11 +24,20 @@ Cleanup runs at task start/completion, never on a timer. Short output stays inli
 
 const VALUE_OPTIONS = new Set(['repo-root', 'task-id', 'path', 'query', 'from', 'lines', 'ref', 'stream', 'offset', 'max-bytes', 'from-line', 'context']);
 const FLAG_OPTIONS = new Set(['staged', 'metadata', 'regex', 'tail']);
+const OPERATION_OPTIONS: Record<string, string[]> = {
+    'git status': ['path'], 'git diff': ['path', 'staged'], file: ['path', 'from', 'lines', 'metadata'],
+    rg: ['path', 'query', 'regex'], read: ['ref', 'stream', 'offset', 'tail', 'max-bytes', 'from-line', 'lines'],
+    search: ['ref', 'stream', 'offset', 'query', 'context'], usage: []
+};
 
 export function parseCompactArguments(argv: string[]): { operation: string; values: Record<string, string>; flags: Set<string>; queries: string[] } {
     const args = [...argv];
     let operation = args.shift() || '';
     if (operation === 'git') operation += ` ${args.shift() || ''}`;
+    if (!Object.hasOwn(OPERATION_OPTIONS, operation)) {
+        throw new Error(describeUnknownCommand(operation, Object.keys(OPERATION_OPTIONS), 'garda compact', 'Unsupported compact operation'));
+    }
+    const allowed = ['repo-root', 'task-id', ...OPERATION_OPTIONS[operation]];
     const values: Record<string, string> = {};
     const flags = new Set<string>();
     const queries: string[] = [];
@@ -37,18 +49,14 @@ export function parseCompactArguments(argv: string[]): { operation: string; valu
             if (queries.length > 8) throw new Error('Search accepts at most 8 queries.');
             continue;
         }
-        if (!option.startsWith('--') || Object.hasOwn(values, name) || flags.has(name)) throw new Error(`Invalid or repeated compact option: ${option}`);
+        if (!option.startsWith('--') || !allowed.includes(name)) {
+            const definitions = Object.fromEntries(allowed.map(key => [`--${key}`, { key, type: FLAG_OPTIONS.has(key) ? 'boolean' : 'string' }]));
+            throw new Error(describeUnknownOption(option, definitions));
+        }
+        if (Object.hasOwn(values, name) || flags.has(name)) throw new Error(`Invalid or repeated compact option: ${option}`);
         if (FLAG_OPTIONS.has(name)) flags.add(name);
         else if (VALUE_OPTIONS.has(name) && args.length) values[name] = args.shift()!;
         else throw new Error(`Unknown or missing compact option: ${option}`);
-    }
-    const allowed: Record<string, string[]> = {
-        'git status': ['path'], 'git diff': ['path', 'staged'], file: ['path', 'from', 'lines', 'metadata'],
-        rg: ['path', 'query', 'regex'], read: ['ref', 'stream', 'offset', 'tail', 'max-bytes', 'from-line', 'lines'], search: ['ref', 'stream', 'offset', 'query', 'context'], usage: []
-    };
-    if (!Object.hasOwn(allowed, operation)) throw new Error('Unsupported compact operation. Use compact --help.');
-    for (const key of [...Object.keys(values), ...flags]) {
-        if (!['repo-root', 'task-id', ...allowed[operation]].includes(key)) throw new Error(`Option --${key} is unsupported for ${operation}.`);
     }
     return { operation, values, flags, queries };
 }

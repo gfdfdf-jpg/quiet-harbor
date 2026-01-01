@@ -1,4 +1,5 @@
-import { selectVerifiedEvents, verifiedEventPosition } from '../../gate-runtime/timeline/task-verified-event-index';
+import { selectVerifiedEvents, verifiedEventPosition, readVerifiedQualityBindingWitness,
+    readVerifiedQualityRepairCandidate, type QualityBindingWitness } from '../../gate-runtime/timeline/task-verified-event-index';
 import { readInvocationVerifiedEventIndex, readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import { routeLatestSequence } from '../../gate-runtime/timeline/task-route-query';
 import { countNextStepWork } from '../../core/next-step-measurement';
@@ -154,6 +155,33 @@ export function getLatestReviewEventSequence(
     return latestSequence;
 }
 
+function readCurrentQualityBindingWindow(eventsRoot: string, taskId: string) {
+    const file = path.join(eventsRoot, `${taskId}.jsonl`), indexed = readInvocationVerifiedEventIndex(file, taskId);
+    if (!indexed) return null;
+    const limits = NEXT_STEP_REVIEW_TIMELINE_READ_LIMITS;
+    const total = captureTaskTimelineReadSnapshotByteLength(file);
+    // A single latest matching position can be checked against all native tail bounds
+    // directly; selecting/copying the retained history or binary searching it is unnecessary.
+    return { indexed, window: {
+        minimumPosition: Math.max(0, indexed.events.length - limits.maxLines,
+            indexed.events.length - Math.min(limits.maxEvents, limits.maxParseAttempts)),
+        afterStartByte: total > limits.maxBytes ? total - limits.maxBytes : -1
+    } };
+}
+
+/** Exact current binding witness under the same native tail bounds, without materializing a window. */
+export function readImmutableQualityBindingWitness(eventsRoot: string, taskId: string,
+    input: QualityBindingWitness): boolean | null {
+    const captured = readCurrentQualityBindingWindow(eventsRoot, taskId);
+    return captured ? readVerifiedQualityBindingWitness(captured.indexed, input, captured.window) : null;
+}
+
+export function readImmutableQualityRepairCandidate(eventsRoot: string, taskId: string,
+    repairPrefix: string): { answersPath: string | null } | null {
+    const captured = readCurrentQualityBindingWindow(eventsRoot, taskId);
+    return captured ? readVerifiedQualityRepairCandidate(captured.indexed, repairPrefix, captured.window) : null;
+}
+
 /** Internal view; the public window continues to deliver mutable copies. */
 export function readImmutableTaskTimelineEventWindow(eventsRoot: string, taskId: string): Omit<TaskTimelineEventWindow, 'events'> & { readonly events: readonly ReviewReuseTelemetryEventLike[] } {
     const file = path.join(eventsRoot, `${taskId}.jsonl`);
@@ -185,5 +213,5 @@ export function readImmutableTaskTimelineEventLikes(eventsRoot: string, taskId: 
     if (!indexed) return readTaskTimelineEventLikes(eventsRoot, taskId);
     const window = readImmutableTaskTimelineEventWindow(eventsRoot, taskId);
     const first = window.events[0], floor = first ? verifiedEventPosition(first) ?? 0 : indexed.events.length;
-    return selectVerifiedEvents(indexed, [eventType], { trimmed: matching === 'trimmed', normalized: matching === 'normalized' }).filter(event => verifiedEventPosition(event)! >= floor);
+    return selectVerifiedEvents(indexed, [eventType], { trimmed: matching === 'trimmed', normalized: matching === 'normalized', fromPosition: floor });
 }

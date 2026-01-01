@@ -1,10 +1,4 @@
-/**
- * Test helpers: CLI output capture and async-error assertion.
- *
- * Extracted from gate-test-helpers.ts to isolate capture/assertion
- * utilities from repo bootstrapping and evidence seeding.
- * All exports are test-only.
- */
+/** CLI output capture and async-error assertions for CLI tests. */
 
 import assert from 'node:assert/strict';
 import * as path from 'node:path';

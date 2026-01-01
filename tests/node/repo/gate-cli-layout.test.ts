@@ -178,7 +178,7 @@ function collectLegacyGateCliResolutions(
         .map((specifier) => `${path.relative(repoRoot, sourcePath)} -> ${specifier}`);
 }
 
-test('gate CLI helpers use the canonical owner path with one-release compatibility shims', () => {
+test('gate CLI helpers exist only at the canonical owner path', () => {
     const repoRoot = getRepoRoot();
     const canonicalRoot = path.join(repoRoot, 'src', 'cli', 'gate-cli');
     const legacyRoot = path.join(repoRoot, 'src', 'cli', 'commands', 'gates');
@@ -187,10 +187,7 @@ test('gate CLI helpers use the canonical owner path with one-release compatibili
         const canonicalPath = path.join(canonicalRoot, `${helperName}.ts`);
         const legacyPath = path.join(legacyRoot, `${helperName}.ts`);
         assert.equal(fs.existsSync(canonicalPath), true, `missing canonical helper: ${helperName}`);
-        assert.equal(
-            fs.readFileSync(legacyPath, 'utf8').trim(),
-            `export * from '../../gate-cli/${helperName}';`
-        );
+        assert.equal(fs.existsSync(legacyPath), false, `unexpected legacy helper: ${helperName}`);
     }
 });
 

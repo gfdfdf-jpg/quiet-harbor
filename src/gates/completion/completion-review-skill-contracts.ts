@@ -1,4 +1,5 @@
 import { buildBuiltInReviewTypeDefinitions } from '../../core/review-catalog';
+import type { ReviewReceipt } from '../../gate-runtime/review-context';
 import { resolveEffectiveReviewLaneSetOrLegacy } from '../../policy/effective-review-lane-set';
 
 export type ReviewContract = readonly [string, string];
@@ -17,8 +18,6 @@ export const REVIEW_SKILL_CANDIDATES: ReviewSkillCandidatesByType = Object.freez
     ]))
 );
 
-export type ReviewContractKey = string;
-
 export function resolveCompletionReviewContracts(
     preflight: Record<string, unknown> | null | undefined
 ): readonly ReviewContract[] {
@@ -36,6 +35,14 @@ export function resolveCompletionReviewSkillCandidates(
             Object.freeze([...lane.definition.skill_ids])
         ])
     ));
+}
+
+export interface ReviewSkillArtifact {
+    path: string;
+    content?: string;
+    reviewContextPath?: string;
+    reviewContext?: Record<string, unknown> | null;
+    receipt?: ReviewReceipt | null;
 }
 
 export interface ReviewSkillEvidenceResult {

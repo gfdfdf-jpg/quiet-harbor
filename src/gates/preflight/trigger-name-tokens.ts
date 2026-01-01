@@ -29,12 +29,21 @@ export const DEFAULT_TRIGGER_NAME_TOKENS: Readonly<Record<TriggerNameTokenLane, 
 /** Splits a file name into lower-case words across camelCase, PascalCase, snake_case, kebab-case and dotted names. */
 export function splitFileNameWords(filePath: string): string[] {
     const baseName = String(filePath || '').replace(/\\/g, '/').split('/').pop() || '';
-    return baseName
+    return splitTriggerWords(baseName);
+}
+
+function splitTriggerWords(text: string): string[] {
+    return text
         .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
         .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .split(/[^A-Za-z0-9]+/)
-        .map((word) => word.toLowerCase())
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
         .filter((word) => word.length > 0);
+}
+
+export function mentionsReviewSecurityWord(lines: readonly string[], tokens: readonly string[]): boolean {
+    const words = new Set(tokens.map((token) => token.toLowerCase()));
+    return lines.some((line) => splitTriggerWords(line).some((word) => words.has(word)));
 }
 
 export function matchesTriggerNameTokens(filePath: string, tokens: readonly string[] | undefined): boolean {

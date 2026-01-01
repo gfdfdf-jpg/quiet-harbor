@@ -217,10 +217,12 @@ test('remaining timeline implementations live under the canonical subpackage', (
 
     for (const moduleName of COMPLETED_TIMELINE_MIGRATIONS) {
         const canonicalSource = fs.readFileSync(path.join(canonicalRoot, `${moduleName}.ts`), 'utf8');
-        assert.equal(
-            fs.readFileSync(path.join(runtimeRoot, `${moduleName}.ts`), 'utf8').trim(),
-            `export * from './timeline/${moduleName}';`
-        );
+        const rootPath = path.join(runtimeRoot, `${moduleName}.ts`);
+        if (moduleName === 'task-events-locking-support') {
+            assert.equal(fs.existsSync(rootPath), false);
+        } else {
+            assert.equal(fs.readFileSync(rootPath, 'utf8').trim(), `export * from './timeline/${moduleName}';`);
+        }
         assert.doesNotMatch(
             canonicalSource.trim(),
             /^export \* from '\.\.\/[^']+';$/,
@@ -243,7 +245,7 @@ test('rejects forged canonical gate-runtime imports through root compatibility f
     ];
     const scan = scanRootFacadeImports(repoRoot, runtimeRoot, canonicalRoots);
 
-    assert.ok(scan.rootFacadeCount >= 30, 'expected the stable root compatibility surface to be detected');
+    assert.equal(scan.rootFacadeCount, 15, 'expected the stable root compatibility surface to be detected');
     assert.deepEqual(scan.resolutions, []);
 });
 

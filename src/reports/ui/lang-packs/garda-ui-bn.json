@@ -5,6 +5,13 @@
     "nativeLabel": "বাংলা"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "সিস্টেমের অবস্থা পরীক্ষা করুন",
+    "systemStateCheckHelp": "এই পরীক্ষায় সব কাজ পড়া হয়, তাই কিছুটা সময় লাগতে পারে।",
+    "systemStateCollecting": "তথ্য সংগ্রহ করা হচ্ছে…",
+    "systemStateCheckingIntegrity": "সিস্টেমের অখণ্ডতা পরীক্ষা করা হচ্ছে…",
+    "systemStateCheckError": "সিস্টেমের অবস্থা পরীক্ষা করা যায়নি।",
+    "systemStateRetry": "আবার চেষ্টা করুন",
+    "taskDetailLoadError": "টাস্কের বিস্তারিত লোড করা যায়নি।",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "ওয়ার্কস্পেস রিপোর্ট লোড হচ্ছে...",
     "tasksTab": "কাজ",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "মাঝারি",
     "profileFindingLow": "নিম্ন",
     "profileFindingResidualRisk": "অবশিষ্ট ঝুঁকি",
+    "profileFindingFixTogether": "একটি সমস্যা পর্যালোচনা আটকে দিলে সব সমস্যা একসঙ্গে ঠিক করুন",
     "profileFollowUpTaskProfileTitle": "ফলো-আপ টাস্ক প্রোফাইল",
     "profileFollowUpTaskProfileHelp": "তৈরি হওয়া F টাস্কের প্রোফাইল বেছে নিন। এক স্তর হালকা ক্রম হলো কঠোর → ভারসাম্যপূর্ণ → দ্রুত; দ্রুত দ্রুতই থাকে। কাস্টম ও শুধু-ডকুমেন্টেশন প্রোফাইল নিরাপদে মূল প্রোফাইল উত্তরাধিকার করে।",
     "profileFollowUpTaskProfileMode": "নির্বাচন মোড",
@@ -252,9 +260,13 @@
     "events": "ঘটনা",
     "gatePass": "সফল gate",
     "gateFail": "ব্যর্থ gate",
-    "fullSuiteState": "পূর্ণ যাচাইয়ের অবস্থা",
-    "fullSuiteDuration": "পূর্ণ যাচাইয়ের সময়কাল",
-    "fullSuiteTitle": "পূর্ণ যাচাই",
+    "fullSuiteState": "কাজের পরীক্ষার অবস্থা",
+    "fullSuiteDuration": "কাজের পরীক্ষার সময়কাল",
+    "fullSuiteTitle": "কাজের পরীক্ষার যাচাই",
+    "fullSuiteTimelinePassed": "কাজের পরীক্ষাগুলি সফল হয়েছে।",
+    "fullSuiteTimelineFailed": "কাজের পরীক্ষাগুলি ব্যর্থ হয়েছে।",
+    "fullSuiteTimelineWarned": "কাজের পরীক্ষার যাচাইয়ে একটি সতর্কতা নথিভুক্ত হয়েছে।",
+    "fullSuiteTimelineSkipped": "কাজের পরীক্ষার যাচাই এড়িয়ে যাওয়া হয়েছে।",
     "fullSuiteCommand": "কমান্ড",
     "fullSuitePlacement": "অবস্থান",
     "fullSuiteFreshness": "আপডেট অবস্থা",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "সমাধান:",
     "taskCommandDiscard": "নির্বাহ ছাড়া বন্ধ করুন",
     "taskCommandDiscardDescription": "runtime artifacts পরিষ্কার করার পরে সুরক্ষিত task-reset gate দিয়ে এই task DONE হিসেবে বন্ধ করে। প্রয়োজন হলে local UI এই নিশ্চিত action-এর জন্য audited task-reset readiness প্রস্তুত করে এবং আগের disabled setting ফিরিয়ে দেয়।",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "সুপারিশকৃত পূর্ণ পরীক্ষার কমান্ড টাইমআউট:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "কাজের পরীক্ষার কমান্ডের সুপারিশকৃত সময়সীমা:",
     "fullSuiteTimeoutForecastRecentRuns": "শেষ",
     "fullSuiteTimeoutForecastRunsAverage": "রান গড়",
     "fullSuiteTimeoutForecastMaximum": "সর্বোচ্চ",
     "fullSuiteTimeoutForecastSafetyMargin": "সর্বোচ্চের ওপরে নিরাপত্তা মার্জিন",
     "fullSuiteTimeoutForecastMinimum": "20%, তবে অন্তত 30 সেকেন্ড",
-    "fullSuiteTimeoutForecastConfiguredReason": "সাম্প্রতিক মিল থাকা পূর্ণ পরীক্ষার সময়ের ইতিহাস নেই; কনফিগার করা টাইমআউট ব্যবহার করা হচ্ছে",
+    "fullSuiteTimeoutForecastConfiguredReason": "কাজের পরীক্ষার সময়কালের কোনো সাম্প্রতিক মিল নেই; কনফিগার করা সময়সীমা ব্যবহৃত হচ্ছে",
     "fullSuiteTimeoutBlocker": "টাইমআউট কাজটি ব্লক করে",
     "fullSuiteTimeoutRetryCount": "টাইমআউট পুনরায় চেষ্টা সংখ্যা",
     "fullSuiteTimeoutMaxAttempts": "টাইমআউট সর্বোচ্চ চেষ্টা",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "পরিবর্তিত ফাইল",
     "qualityGateAnswers": "নিয়মের উত্তর",
     "qualityGateTimelineEvents": "টাইমলাইন ঘটনা"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "পুনরাবৃত্ত কাজের পরীক্ষার টাইমআউট সতর্কতা হিসেবে রিপোর্ট হয় এবং সম্পন্ন করা ব্লক করে না।"
+        },
+        "false": {
+          "description": "পুনরাবৃত্ত কাজের পরীক্ষার টাইমআউট কাজ শেষ করা ব্লক করে এবং মেরামত কাজ প্রস্তাব করে।"
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

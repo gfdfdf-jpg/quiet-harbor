@@ -1,16 +1,11 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
-    buildReviewReceiptReviewerProvenance,
     assertReviewLifecycleGuard,
-    assertReviewTreeStateFresh,
     assertValidTaskId,
     emitReviewerDelegationStartedEventAsync,
     fileSha256,
     gateHelpers,
     normalizePath,
-    resolveCanonicalReviewContextPath,
-    resolveReviewerPromptArtifactBinding,
     taskEventAppendHasBlockingFailure,
     writeReviewArtifactJson
 } from './review-launch-entrypoints';
@@ -19,8 +14,15 @@ import {
 } from '../../../../gate-runtime/review/reviewer-identity-contract';
 import { writeFileAtomically } from '../../../../core/filesystem';
 import {
+    findReviewerProviderModelConflict,
+    formatReviewerAttempt,
+    parseReviewerProviderModelOptions,
+    readReviewerProviderModel
+} from '../../../../gate-runtime/review/reviewer-provider-model';
+import {
     resolveRuntimeReviewerIdentity
 } from '../../../../gates/review/reviewer-routing';
+import { LOST_LAUNCH_CONTROL_RECOVERY } from '../../../../gates/review/review-artifact-recovery';
 import { parseOptions, normalizePathValue } from '../../cli-helpers';
 import {
     type ParsedOptionsRecord
@@ -31,25 +33,41 @@ import {
     buildCompleteReviewerLaunchCommand,
     buildRecordReviewerLaunchFailedCommand
 } from './reviewer-handoff-support';
+import { withReviewerLaunchLaneTransaction } from './reviewer-launch-lane-transaction';
 import {
-    getReviewerLaunchLaneReservationPath,
-    withReviewerLaunchLaneTransaction
-} from './reviewer-launch-lane-transaction';
-import { bindReviewerHandoffInputsOrRecordRejection } from './reviewer-handoff-input-rejection';
-import {
+    assertReviewerLaunchPublicationRecovery,
+    type ReviewerLaunchPublicationDigest,
     findMatchingReviewerDelegationStartedEvent,
+    getStringField,
     isValidUtcIso8601Timestamp,
     PREPARED_REVIEWER_LAUNCH_EVIDENCE_TYPE
 } from './review-launch-artifact-fields';
+import { assertCanonicalReviewTypeId } from '../review-lane-contract';
 import {
-    assertArtifactReviewLaneEvidence,
-    assertCanonicalReviewTypeId,
-    resolveAuthenticatedReviewLaneContract
-} from '../review-lane-contract';
+    getPlannedReviewerIdentity,
+    resolveExistingReviewContextPath,
+    type ReviewerLaunchGateRequest
+} from './reviewer-launch-gate-context';
 import {
-    assertReviewExecutionRuntimeBindings,
-    resolveReviewExecutionRuntimeBindings
-} from '../context/review-context-runtime-validation';
+    attestTransitionLaunchInput,
+    authenticateReviewerLaunchTransition,
+    authenticateTransitionRouting,
+    buildTransitionEventFields,
+    hasLaunchAttemptEvent,
+    parseCleanLaunchAttestationSource,
+    recordTransitionAttestation,
+    type ReviewerLaunchInvocation,
+    type ReviewerLaunchTransition,
+    type ReviewerLaunchTransitionDependencies,
+    type ReviewerLaunchTransitionEvidence,
+    type ReviewerLaunchTransitionGate,
+    type ReviewerLaunchTransitionRouting
+} from './reviewer-launch-transition';
+
+const DELEGATION_START_GATE: ReviewerLaunchTransitionGate = {
+    name: 'record-reviewer-delegation-started',
+    subject: 'Reviewer delegation start'
+};
 
 function getErrorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -58,6 +76,7 @@ function getErrorMessage(error: unknown): string {
 export async function persistReviewerDelegationStartedTransition(options: {
     artifactPath: string;
     originalArtifactText: string;
+    recoveryDigest?: ReviewerLaunchPublicationDigest | null;
     startedArtifact: Record<string, unknown>;
     recoveringPersistedDelegationStart: boolean;
     reviewType: string;
@@ -70,7 +89,8 @@ export async function persistReviewerDelegationStartedTransition(options: {
     if (!options.recoveringPersistedDelegationStart) {
         writeReviewArtifactJson(options.artifactPath, options.startedArtifact);
     }
-    const startedArtifactSha256 = fileSha256(options.artifactPath) || '';
+    options.recoveryDigest?.assertCurrent();
+    const startedArtifactSha256 = options.recoveryDigest?.sha256 ?? (fileSha256(options.artifactPath) || '');
     if (!startedArtifactSha256) {
         if (!options.recoveringPersistedDelegationStart) {
             writeFileAtomically(options.artifactPath, options.originalArtifactText, { encoding: 'utf8' });
@@ -127,42 +147,20 @@ export async function persistReviewerDelegationStartedTransition(options: {
     );
 }
 
-export interface ReviewerDelegationStartedHandlerDependencies {
+export interface ReviewerDelegationStartedHandlerDependencies extends ReviewerLaunchTransitionDependencies {
     assertPreparedReviewerLaunchArtifact: typeof import('../index').assertPreparedReviewerLaunchArtifact;
     buildRecordReviewInvocationCommand: typeof import('../index').buildRecordReviewInvocationCommand;
-    findMatchingRoutingEvent: typeof import('../index').findMatchingRoutingEvent;
-    getReviewTreeStateSha256: typeof import('../index').getReviewTreeStateSha256;
-    getStringField: typeof import('../index').getStringField;
-    isForbiddenReviewerLaunchAttestationSource: typeof import('../index').isForbiddenReviewerLaunchAttestationSource;
-    normalizeReviewerLaunchAttestationSource: typeof import('../index').normalizeReviewerLaunchAttestationSource;
     parseReviewerIdentity: typeof import('../index').parseReviewerIdentity;
-    readJsonFile: typeof import('../index').readJsonFile;
     resolveCanonicalPreflightArtifactPath: typeof import('../index').resolveCanonicalPreflightArtifactPath;
-    resolveReviewerHandoffBindings: typeof import('../index').resolveReviewerHandoffBindings;
-    resolveReviewerLaunchArtifactPathForWrite: typeof import('../index').resolveReviewerLaunchArtifactPathForWrite;
-    resolveReviewerLaunchInputArtifactPath: typeof import('../index').resolveReviewerLaunchInputArtifactPath;
-    resolveReviewerLaunchInputAttestation: typeof import('../index').resolveReviewerLaunchInputAttestation;
 }
 
-export function createReviewerDelegationStartedHandler(deps: ReviewerDelegationStartedHandlerDependencies) {
-    const {
-        assertPreparedReviewerLaunchArtifact,
-        buildRecordReviewInvocationCommand,
-        findMatchingRoutingEvent,
-        getReviewTreeStateSha256,
-        getStringField,
-        isForbiddenReviewerLaunchAttestationSource,
-        normalizeReviewerLaunchAttestationSource,
-        parseReviewerIdentity,
-        readJsonFile,
-        resolveCanonicalPreflightArtifactPath,
-        resolveReviewerHandoffBindings,
-        resolveReviewerLaunchArtifactPathForWrite,
-        resolveReviewerLaunchInputArtifactPath,
-        resolveReviewerLaunchInputAttestation
-    } = deps;
+type ReviewerProviderModel = ReturnType<typeof parseReviewerProviderModelOptions>;
 
-return async function handleRecordReviewerDelegationStarted(gateArgv: string[]): Promise<void> {
+interface ReviewerDelegationStartRequest extends ReviewerLaunchGateRequest {
+    readonly reviewerProviderModel: ReviewerProviderModel;
+}
+
+function parseReviewerDelegationStartRequest(gateArgv: string[]): ReviewerDelegationStartRequest {
     const defs = {
         '--task-id': { key: 'taskId', type: 'string' },
         '--review-type': { key: 'reviewType', type: 'string' },
@@ -170,7 +168,10 @@ return async function handleRecordReviewerDelegationStarted(gateArgv: string[]):
         '--reviewer-execution-mode': { key: 'reviewerExecutionMode', type: 'string' },
         '--reviewer-identity': { key: 'reviewerIdentity', type: 'string' },
         '--reviewer-fallback-reason': { key: 'reviewerFallbackReason', type: 'string' },
+        '--reviewer-provider': { key: 'reviewerProvider', type: 'string' },
+        '--reviewer-model': { key: 'reviewerModel', type: 'string' },
         '--reviewer-launch-artifact-path': { key: 'reviewerLaunchArtifactPath', type: 'string' },
+        '--recover-publication-sha256': { key: 'recoverPublicationSha256', type: 'string' },
         '--provider-invocation-id': { key: 'providerInvocationId', type: 'string' },
         '--controller-invocation-id': { key: 'controllerInvocationId', type: 'string' },
         '--delegation-started-at-utc': { key: 'delegationStartedAtUtc', type: 'string' },
@@ -188,28 +189,11 @@ return async function handleRecordReviewerDelegationStarted(gateArgv: string[]):
     const options = rawOptions as ParsedOptionsRecord;
     const taskId = assertValidTaskId(options.taskId);
     const reviewType = assertCanonicalReviewTypeId(options.reviewType);
+    const reviewerProviderModel = parseReviewerProviderModelOptions(options);
+    return { options, taskId, reviewType, reviewerProviderModel, repoRoot: normalizePathValue(options.repoRoot || '.') };
+}
 
-    const repoRoot = normalizePathValue(options.repoRoot || '.');
-    assertReviewLifecycleGuard(repoRoot, taskId, 'record-reviewer-delegation-started', 'review_phase');
-    const canonicalLaunchArtifactPath = resolveReviewerLaunchArtifactPathForWrite({
-        repoRoot,
-        taskId,
-        reviewType,
-        artifactPathValue: undefined
-    });
-    return await withReviewerLaunchLaneTransaction(canonicalLaunchArtifactPath, async () => {
-    const preflightPath = resolveCanonicalPreflightArtifactPath(repoRoot, taskId);
-    const reviewsRoot = path.dirname(preflightPath);
-    const contextPath = resolveCanonicalReviewContextPath({
-        reviewsRoot,
-        taskId,
-        reviewType,
-        explicitPath: options.reviewContextPath ? String(options.reviewContextPath) : '',
-        repoRoot
-    });
-    if (!fs.existsSync(contextPath) || !fs.statSync(contextPath).isFile()) {
-        throw new Error(`Review context artifact not found: ${normalizePath(contextPath)}. Run next-step to recover through fresh ordered reviews; do not reconstruct authenticated context by hand.`);
-    }
+function assertReviewerSubagentLaunchable({ options, taskId, reviewType, repoRoot }: ReviewerLaunchGateRequest): void {
     const runtimeIdentity = resolveRuntimeReviewerIdentity({
         repoRoot,
         taskId,
@@ -235,12 +219,9 @@ return async function handleRecordReviewerDelegationStarted(gateArgv: string[]):
             `'${runtimeIdentity.reviewer_subagent_launch_status}'. ${launchReason}${launchRemediation}`
         );
     }
-    const { reviewerExecutionMode, reviewerIdentity } = parseReviewerIdentity(
-        options,
-        "ReviewerExecutionMode is required. Expected 'delegated_subagent'.",
-        { requireResolvedIdentity: true }
-    );
+}
 
+function parseStartedInvocation(options: ParsedOptionsRecord): ReviewerLaunchInvocation {
     const providerInvocationId = String(options.providerInvocationId || '').trim();
     const controllerInvocationId = String(options.controllerInvocationId || '').trim();
     if (!providerInvocationId && !controllerInvocationId) {
@@ -252,129 +233,18 @@ return async function handleRecordReviewerDelegationStarted(gateArgv: string[]):
     if (Object.prototype.hasOwnProperty.call(options, 'delegationStartedAtUtc')) {
         throw new Error(
             'Caller-supplied --delegation-started-at-utc is not accepted. ' +
-            'Omit the flag so the gate records its own UTC timestamp immediately after provider launch.'
+            'Omit the flag so the gate records its own UTC timestamp.'
         );
     }
-    const attestationSource = normalizeReviewerLaunchAttestationSource(options.attestationSource);
-    if (!attestationSource) {
-        throw new Error('AttestationSource is required (provider/controller source).');
-    }
-    if (isForbiddenReviewerLaunchAttestationSource(attestationSource)) {
-        throw new Error(
-            `AttestationSource '${attestationSource}' is not a valid provider/controller-owned attestation source. ` +
-            'Use the actual provider or controller identifier (e.g., claude_task_tool_launch, codex_agent_launch).'
-        );
-    }
-    const freshContext = options.freshContext === true || options.isolatedContext === true || options.forkContext === false;
-    if (!freshContext) {
-        throw new Error(
-            'At least one of --fresh-context, --isolated-context, or --fork-context false must attest clean reviewer context.'
-        );
-    }
+    return { providerInvocationId, controllerInvocationId };
+}
 
-    const launchArtifactPath = resolveReviewerLaunchArtifactPathForWrite({
-        repoRoot,
-        taskId,
-        reviewType,
-        artifactPathValue: options.reviewerLaunchArtifactPath
-    });
-    const launchInputArtifactPath = resolveReviewerLaunchInputArtifactPath(launchArtifactPath);
-    if (!fs.existsSync(launchArtifactPath) || !fs.statSync(launchArtifactPath).isFile()) {
-        throw new Error(
-            `Reviewer launch artifact not found: ${normalizePath(launchArtifactPath)}. ` +
-            'Run prepare-reviewer-launch first.'
-        );
-    }
-
-    const contextSha256 = fileSha256(contextPath);
-    if (!contextSha256) {
-        throw new Error(`Reviewer delegation start requires a hashable review-context artifact: ${normalizePath(contextPath)}.`);
-    }
-    const parsedReviewContext = JSON.parse(fs.readFileSync(contextPath, 'utf8')) as Record<string, unknown>;
-    const reviewExecutionBindings = resolveReviewExecutionRuntimeBindings(parsedReviewContext);
-    const reviewLaneContract = resolveAuthenticatedReviewLaneContract({
-        preflight: readJsonFile(preflightPath, 'Preflight artifact'),
-        reviewContext: parsedReviewContext,
-        reviewType
-    });
-    assertReviewTreeStateFresh({
-        repoRoot,
-        reviewContext: parsedReviewContext,
-        contextPath,
-        gateName: 'record-reviewer-delegation-started'
-    });
-    const { promptBinding, handoffBindings } = await bindReviewerHandoffInputsOrRecordRejection({
-        repoRoot,
-        taskId,
-        reviewType,
-        contextPath,
-        contextSha256,
-        gateName: 'record-reviewer-delegation-started',
-        reviewContext: parsedReviewContext
-    }, () => {
-        const bindingOptions = {
-            repoRoot, contextPath, reviewContext: parsedReviewContext, gateName: 'record-reviewer-delegation-started'
-        };
-        return {
-            promptBinding: resolveReviewerPromptArtifactBinding(bindingOptions),
-            handoffBindings: resolveReviewerHandoffBindings(bindingOptions)
-        };
-    });
-    const reviewTreeStateSha256 = getReviewTreeStateSha256(parsedReviewContext);
-    const originalArtifactText = fs.readFileSync(launchArtifactPath, 'utf8');
-    const preparedArtifact = readJsonFile(launchArtifactPath, 'Reviewer launch artifact');
-    const launchInputArtifact = readJsonFile(launchInputArtifactPath, 'Reviewer launch input artifact');
-    const laneReservation = readJsonFile(
-        getReviewerLaunchLaneReservationPath(canonicalLaunchArtifactPath),
-        'Reviewer launch lane reservation'
-    );
-    assertArtifactReviewLaneEvidence(preparedArtifact, reviewLaneContract, 'Reviewer launch artifact');
-    assertArtifactReviewLaneEvidence(
-        launchInputArtifact,
-        reviewLaneContract,
-        'Reviewer launch input artifact'
-    );
-    assertArtifactReviewLaneEvidence(
-        laneReservation,
-        reviewLaneContract,
-        'Reviewer launch lane reservation'
-    );
-    assertReviewExecutionRuntimeBindings(
-        preparedArtifact,
-        reviewExecutionBindings,
-        'Reviewer launch artifact'
-    );
-    assertReviewExecutionRuntimeBindings(
-        launchInputArtifact,
-        reviewExecutionBindings,
-        'Reviewer launch input artifact'
-    );
-    assertReviewExecutionRuntimeBindings(
-        laneReservation,
-        reviewExecutionBindings,
-        'Reviewer launch lane reservation'
-    );
-    const recoveringPersistedDelegationStart =
-        getStringField(preparedArtifact, 'evidence_type', 'evidenceType', 'artifact_type', 'artifactType')
-            === PREPARED_REVIEWER_LAUNCH_EVIDENCE_TYPE
-        && getStringField(preparedArtifact, 'attestation_state', 'attestationState')
-            === 'delegation_started';
-    const reviewerLaunchAttemptId = getStringField(
-        preparedArtifact,
-        'reviewer_launch_attempt_id',
-        'reviewerLaunchAttemptId'
-    );
-    const plannedReviewerIdentity = getStringField(
-        preparedArtifact,
-        'planned_reviewer_identity',
-        'plannedReviewerIdentity'
-    ) || getStringField(
-        preparedArtifact,
-        'reviewer_identity',
-        'reviewerIdentity',
-        'reviewer_session_id',
-        'reviewerSessionId'
-    );
+/** The started reviewer is the prepared one, or the resolved identity of a pending one. */
+function requirePlannedIdentityOfStartedReviewer(
+    preparedArtifact: Record<string, unknown>,
+    reviewerIdentity: string
+): string {
+    const plannedReviewerIdentity = getPlannedReviewerIdentity(preparedArtifact);
     if (!plannedReviewerIdentity) {
         throw new Error('Reviewer launch artifact is missing planned reviewer identity metadata.');
     }
@@ -389,104 +259,81 @@ return async function handleRecordReviewerDelegationStarted(gateArgv: string[]):
             'planned pending identities are not valid here.'
         );
     }
+    return plannedReviewerIdentity;
+}
 
-    const timelinePath = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${taskId}.jsonl`));
-    const timelineEvents = readDependencyTimelineEvents(timelinePath);
-    const routingReviewerIdentity = isPlannedReviewerIdentity(plannedReviewerIdentity)
-        ? plannedReviewerIdentity
-        : reviewerIdentity;
-    const routingEvent = findMatchingRoutingEvent(
-        timelineEvents,
-        reviewType,
-        reviewerExecutionMode,
-        routingReviewerIdentity,
-        null
-    );
-    if (!routingEvent) {
-        throw new Error(
-            `Reviewer delegation start requires current-cycle REVIEWER_DELEGATION_ROUTED telemetry for '${reviewType}' ` +
-            `and reviewer '${routingReviewerIdentity}'.`
-        );
-    }
-    const routingEventProvenance = buildReviewReceiptReviewerProvenance(routingEvent.event_type, routingEvent.integrity);
-    if (!routingEventProvenance) {
-        throw new Error(
-            `Reviewer delegation start requires integrity-backed REVIEWER_DELEGATION_ROUTED telemetry for '${reviewType}'.`
-        );
-    }
-    assertPreparedReviewerLaunchArtifact({
-        artifactPath: launchArtifactPath,
-        taskId,
-        reviewType,
-        reviewerExecutionMode,
-        reviewerIdentity: routingReviewerIdentity,
-        ...(reviewerIdentity !== routingReviewerIdentity
+/** A new start needs an intact prepared attempt; a recovery needs the start it republishes to be intact. */
+function assertLaunchReadyForStart(
+    reviewerIdentity: string,
+    evidence: ReviewerLaunchTransitionEvidence,
+    { identity, timelineEvents }: ReviewerLaunchTransitionRouting,
+    recovering: boolean,
+    deps: Pick<ReviewerDelegationStartedHandlerDependencies, 'assertPreparedReviewerLaunchArtifact'>
+): void {
+    deps.assertPreparedReviewerLaunchArtifact({
+        ...identity,
+        ...evidence.inputDigests,
+        artifactPath: evidence.launchArtifactPath,
+        recoveryArtifact: evidence.recoveryDigest ? evidence.artifact : undefined,
+        ...(reviewerIdentity !== identity.reviewerIdentity
             ? { resolvedReviewerIdentity: reviewerIdentity }
             : {}),
-        reviewContextSha256: contextSha256,
-        routingEventSha256: routingEventProvenance.event_sha256,
-        reviewerPromptSha256: promptBinding.reviewerPromptSha256,
-        rolePromptSha256: handoffBindings.rolePromptSha256,
-        promptTemplateSha256: handoffBindings.promptTemplateSha256,
-        outputTemplateSha256: handoffBindings.outputTemplateSha256,
-        evidenceManifestSha256: handoffBindings.evidenceManifestSha256,
-        reviewerLaunchInputArtifactPath: launchInputArtifactPath,
-        reviewTreeStateSha256,
-        allowedAttestationStates: recoveringPersistedDelegationStart
+        reviewerLaunchInputArtifactPath: evidence.launchInputArtifactPath,
+        reviewTreeStateSha256: evidence.reviewTreeStateSha256,
+        allowedAttestationStates: recovering
             ? ['delegation_started']
             : ['prepared'],
         timelineEvents
     });
-    const preparedLaunchArtifactSha256 = fileSha256(launchArtifactPath) || '';
-    const artifactProviderInvocationId = getStringField(
-        preparedArtifact,
-        'provider_invocation_id',
-        'providerInvocationId'
-    );
-    const artifactControllerInvocationId = getStringField(
-        preparedArtifact,
-        'controller_invocation_id',
-        'controllerInvocationId'
-    );
+}
+
+/** A recovery republishes the persisted start, so it must name the same invocation, source and provider/model. */
+function assertDelegationStartRecoveryMatches(
+    persistedArtifact: Record<string, unknown>,
+    { providerInvocationId, controllerInvocationId }: ReviewerLaunchInvocation,
+    attestationSource: string,
+    reviewerProviderModel: ReviewerProviderModel
+): void {
     if (
-        recoveringPersistedDelegationStart
-        && (
-            providerInvocationId !== artifactProviderInvocationId
-            || controllerInvocationId !== artifactControllerInvocationId
-        )
+        providerInvocationId !== getStringField(persistedArtifact, 'provider_invocation_id', 'providerInvocationId')
+        || controllerInvocationId !== getStringField(persistedArtifact, 'controller_invocation_id', 'controllerInvocationId')
     ) {
         throw new Error(
             'Delegation start recovery invocation identity must exactly match the persisted attempt.'
         );
     }
-    if (
-        recoveringPersistedDelegationStart
-        && getStringField(preparedArtifact, 'attestation_source', 'attestationSource') !== attestationSource
-    ) {
+    if (getStringField(persistedArtifact, 'attestation_source', 'attestationSource') !== attestationSource) {
         throw new Error(
             'Delegation start recovery attestation source must match the persisted attempt.'
         );
     }
-    const persistedFreshContext = preparedArtifact.fresh_context === true
-        || preparedArtifact.freshContext === true
-        || preparedArtifact.isolated_context === true
-        || preparedArtifact.isolatedContext === true
-        || preparedArtifact.fork_context === false
-        || preparedArtifact.forkContext === false;
-    if (recoveringPersistedDelegationStart && !persistedFreshContext) {
+    const reviewerProviderModelConflict = findReviewerProviderModelConflict(
+        readReviewerProviderModel(persistedArtifact), reviewerProviderModel
+    );
+    if (reviewerProviderModelConflict) {
+        throw new Error(`Delegation start recovery reviewer provider/model must match the persisted attempt: ${reviewerProviderModelConflict}`);
+    }
+    const persistedFreshContext = persistedArtifact.fresh_context === true
+        || persistedArtifact.freshContext === true
+        || persistedArtifact.isolated_context === true
+        || persistedArtifact.isolatedContext === true
+        || persistedArtifact.fork_context === false
+        || persistedArtifact.forkContext === false;
+    if (!persistedFreshContext) {
         throw new Error(
             'Delegation start recovery requires persisted clean-context attestation.'
         );
     }
-    const launchInputAttestation = resolveReviewerLaunchInputAttestation({
-        repoRoot,
-        launchArtifactPath,
-        preparedArtifact,
-        preparedLaunchArtifactSha256,
-        rawMode: options.launchInputMode || preparedArtifact.launch_input_mode,
-        rawSha256: options.launchInputSha256 || preparedArtifact.launch_input_sha256,
-        rawArtifactPath: options.launchInputArtifactPath || preparedArtifact.launch_input_artifact_path
-    });
+}
+
+/** A recovery republishes the persisted start as it is; otherwise the start is stamped now. */
+function createReviewerDelegationStart(
+    preparedArtifact: Record<string, unknown>,
+    transition: Omit<ReviewerLaunchTransition, 'artifact' | 'delegationStartedAtUtc'>,
+    reviewerIdentity: string,
+    recoveringPersistedDelegationStart: boolean
+): ReviewerLaunchTransition {
+    const { attestationSource, launchInputAttestation } = transition;
     const delegationStartedAtUtc = recoveringPersistedDelegationStart
         ? getStringField(
             preparedArtifact,
@@ -502,209 +349,287 @@ return async function handleRecordReviewerDelegationStarted(gateArgv: string[]):
             'Delegation start recovery requires a valid persisted delegation_started_at_utc timestamp.'
         );
     }
-    const isPlannedIdentityRebind = isPlannedReviewerIdentity(plannedReviewerIdentity)
-        && reviewerIdentity !== plannedReviewerIdentity;
-    const startedArtifact: Record<string, unknown> = recoveringPersistedDelegationStart
-        ? preparedArtifact
-        : {
-            ...preparedArtifact,
-            reviewer_identity: reviewerIdentity,
-            attestation_state: 'delegation_started',
-            attestation_source: attestationSource,
-            launch_input_mode: launchInputAttestation.mode,
-            launch_input_sha256: launchInputAttestation.sha256,
-            launch_input_attestation_source: 'record-reviewer-delegation-started',
-            launch_input_verified_at_utc: delegationStartedAtUtc,
-            launch_input_copy_paste_reviewer_launch_prompt_sha256: launchInputAttestation.copyPasteReviewerLaunchPromptSha256,
-            delegation_started_at_utc: delegationStartedAtUtc,
-            launched_at_utc: delegationStartedAtUtc
-        };
-    if (!recoveringPersistedDelegationStart) {
-        if (isPlannedIdentityRebind) {
-            startedArtifact.planned_reviewer_identity = plannedReviewerIdentity;
-            startedArtifact.reviewer_identity_resolved_at_utc = delegationStartedAtUtc;
-        }
-        if (launchInputAttestation.artifactPath) {
-            startedArtifact.launch_input_artifact_path = normalizePath(launchInputAttestation.artifactPath);
-        }
-        if (launchInputAttestation.artifactSha256) {
-            startedArtifact.launch_input_artifact_sha256 = launchInputAttestation.artifactSha256;
-            startedArtifact.prepared_reviewer_launch_artifact_sha256 = launchInputAttestation.artifactSha256;
-        }
-        if (providerInvocationId) {
-            startedArtifact.provider_invocation_id = providerInvocationId;
-        } else {
-            startedArtifact.controller_invocation_id = controllerInvocationId;
-        }
-        if (options.freshContext === true) {
-            startedArtifact.fresh_context = true;
-        }
-        if (options.isolatedContext === true) {
-            startedArtifact.isolated_context = true;
-        }
-        if (options.forkContext !== undefined) {
-            startedArtifact.fork_context = options.forkContext;
-        }
-        startedArtifact.record_invocation_command = buildRecordReviewInvocationCommand({
-            repoRoot,
-            taskId,
-            reviewType,
-            reviewerExecutionMode: 'delegated_subagent',
-            reviewerIdentity,
-            reviewContextPath: contextPath,
-            reviewerLaunchArtifactPath: launchArtifactPath
-        });
+    return {
+        ...transition,
+        delegationStartedAtUtc,
+        artifact: recoveringPersistedDelegationStart
+            ? preparedArtifact
+            : {
+                ...preparedArtifact,
+                reviewer_identity: reviewerIdentity,
+                attestation_state: 'delegation_started',
+                attestation_source: attestationSource,
+                launch_input_mode: launchInputAttestation.mode,
+                launch_input_sha256: launchInputAttestation.sha256,
+                launch_input_attestation_source: DELEGATION_START_GATE.name,
+                launch_input_verified_at_utc: delegationStartedAtUtc,
+                launch_input_copy_paste_reviewer_launch_prompt_sha256: launchInputAttestation.copyPasteReviewerLaunchPromptSha256,
+                delegation_started_at_utc: delegationStartedAtUtc,
+                launched_at_utc: delegationStartedAtUtc
+            }
+    };
+}
+
+/** Bind a new start to the reviewer that was launched for it; the field order is part of the artifact bytes. */
+function recordStartedReviewer(
+    start: ReviewerLaunchTransition,
+    { options, reviewerProviderModel }: ReviewerDelegationStartRequest,
+    plannedReviewerIdentity: string,
+    reviewerIdentity: string
+): void {
+    const { artifact } = start;
+    // Only this start attempt declares the reviewer provider/model; nothing is inherited from a prepared artifact.
+    delete artifact.reviewer_provider;
+    delete artifact.reviewer_model;
+    Object.assign(artifact, reviewerProviderModel);
+    if (isPlannedReviewerIdentity(plannedReviewerIdentity) && reviewerIdentity !== plannedReviewerIdentity) {
+        artifact.planned_reviewer_identity = plannedReviewerIdentity;
+        artifact.reviewer_identity_resolved_at_utc = start.delegationStartedAtUtc;
     }
-    const invocationId = providerInvocationId || controllerInvocationId;
-    const invocationIdLabel = providerInvocationId ? 'ProviderInvocationId' : 'ControllerInvocationId';
-    const completeReviewerLaunchCommand = buildCompleteReviewerLaunchCommand({
+    recordTransitionAttestation(start, options);
+}
+
+function buildStartedReviewerCommands(
+    { options, taskId, reviewType, repoRoot }: ReviewerLaunchGateRequest,
+    reviewerIdentity: string,
+    paths: { reviewContextPath: string; reviewerLaunchArtifactPath: string },
+    { providerInvocationId, controllerInvocationId, attestationSource, launchInputAttestation }: ReviewerLaunchTransition
+): { completeReviewerLaunch: string; recordReviewerLaunchFailed: string } {
+    const launch = {
         repoRoot,
         taskId,
         reviewType,
-        reviewerExecutionMode: 'delegated_subagent',
+        reviewerExecutionMode: 'delegated_subagent' as const,
         reviewerIdentity,
-        reviewContextPath: contextPath,
-        reviewerLaunchArtifactPath: launchArtifactPath,
+        ...paths,
         providerInvocationId: providerInvocationId || null,
-        controllerInvocationId: controllerInvocationId || null,
-        attestationSource,
-        launchInputMode: launchInputAttestation.mode,
-        launchInputArtifactPath: launchInputAttestation.artifactPath,
-        launchInputSha256: launchInputAttestation.sha256,
-        forkContext: options.forkContext === true,
-        recordInvocation: true
-    });
-    const recordReviewerLaunchFailedCommand = buildRecordReviewerLaunchFailedCommand({
-        repoRoot,
-        taskId,
-        reviewType,
-        reviewerExecutionMode: 'delegated_subagent',
-        reviewerIdentity,
-        reviewContextPath: contextPath,
-        reviewerLaunchArtifactPath: launchArtifactPath,
-        providerInvocationId: providerInvocationId || null,
-        controllerInvocationId: controllerInvocationId || null,
-        failureReason: '<replace with provider/controller failure reason>'
-    });
-    startedArtifact.complete_reviewer_launch_command = completeReviewerLaunchCommand;
-    const effectiveInvocationId = providerInvocationId || controllerInvocationId;
-    const findPersistedStartedEvent = (startedArtifactSha256?: string) => findMatchingReviewerDelegationStartedEvent(
-        readDependencyTimelineEvents(timelinePath),
+        controllerInvocationId: controllerInvocationId || null
+    };
+    return {
+        completeReviewerLaunch: buildCompleteReviewerLaunchCommand({
+            ...launch,
+            attestationSource,
+            launchInputMode: launchInputAttestation.mode,
+            launchInputArtifactPath: launchInputAttestation.artifactPath,
+            launchInputSha256: launchInputAttestation.sha256,
+            forkContext: options.forkContext === true,
+            recordInvocation: true
+        }),
+        recordReviewerLaunchFailed: buildRecordReviewerLaunchFailedCommand({
+            ...launch,
+            failureReason: '<replace with provider/controller failure reason>'
+        })
+    };
+}
+
+/** Persist the started artifact and its telemetry as one transition; returns the published artifact digest. */
+async function publishReviewerDelegationStart(
+    repoRoot: string,
+    reviewerIdentity: string,
+    evidence: ReviewerLaunchTransitionEvidence,
+    routing: ReviewerLaunchTransitionRouting,
+    start: ReviewerLaunchTransition,
+    attempt: { reviewerLaunchAttemptId: string; preparedLaunchArtifactSha256: string; recovering: boolean }
+): Promise<string> {
+    const { launchArtifactPath } = evidence;
+    const { identity } = routing;
+    const { reviewerLaunchAttemptId } = attempt;
+    const findPersistedStartedEvent = (reviewerLaunchArtifactSha256: string) => findMatchingReviewerDelegationStartedEvent(
+        readDependencyTimelineEvents(routing.timelinePath),
         {
-            taskId,
-            reviewType,
-            reviewerExecutionMode,
-            reviewerIdentity: routingReviewerIdentity,
-            reviewContextSha256: contextSha256,
-            routingEventSha256: routingEventProvenance.event_sha256,
+            ...identity,
             reviewerLaunchAttemptId,
-            launchBindingSha256: getStringField(
-                startedArtifact,
-                'launch_binding_sha256',
-                'launchBindingSha256'
-            ),
+            launchBindingSha256: getStringField(start.artifact, 'launch_binding_sha256', 'launchBindingSha256'),
             preparedLaunchEventSha256: getStringField(
-                startedArtifact,
+                start.artifact,
                 'prepared_launch_event_sha256',
                 'preparedLaunchEventSha256'
             ),
-            reviewerLaunchArtifactSha256: startedArtifactSha256 || null,
-            providerInvocationId: effectiveInvocationId,
-            delegationStartedAtUtc,
-            minSequenceExclusive: routingEvent.sequence
+            reviewerLaunchArtifactSha256,
+            providerInvocationId: start.providerInvocationId || start.controllerInvocationId,
+            delegationStartedAtUtc: start.delegationStartedAtUtc,
+            minSequenceExclusive: routing.routingEventSequence
         }
     );
-    const existingStartedEventForAttempt = timelineEvents.find((event) => (
-        event.event_type === 'REVIEWER_DELEGATION_STARTED'
-        && event.sequence > routingEvent.sequence
-        && getStringField(
-            event.details || {},
-            'reviewer_launch_attempt_id',
-            'reviewerLaunchAttemptId'
-        ).toLowerCase() === reviewerLaunchAttemptId.toLowerCase()
-    ));
     if (
-        existingStartedEventForAttempt
-        && !findPersistedStartedEvent(preparedLaunchArtifactSha256)
+        hasLaunchAttemptEvent(routing, 'REVIEWER_DELEGATION_STARTED', reviewerLaunchAttemptId)
+        && !findPersistedStartedEvent(attempt.preparedLaunchArtifactSha256)
     ) {
         throw new Error(
-            'Delegation start recovery found conflicting REVIEWER_DELEGATION_STARTED telemetry for the same immutable launch attempt.'
+            'Delegation start recovery found conflicting REVIEWER_DELEGATION_STARTED telemetry for the same immutable launch attempt. '
+            + LOST_LAUNCH_CONTROL_RECOVERY
         );
     }
-    const { startedArtifactSha256: startedLaunchArtifactSha256 } =
-        await persistReviewerDelegationStartedTransition({
-            artifactPath: launchArtifactPath,
-            originalArtifactText,
-            startedArtifact,
-            recoveringPersistedDelegationStart,
-            reviewType,
-            hasMatchingStartedEvent: (startedArtifactSha256) =>
-                Boolean(findPersistedStartedEvent(startedArtifactSha256)),
-            emitStartedEvent: async (startedArtifactSha256) => {
-                const startedEvent = await emitReviewerDelegationStartedEventAsync(
-                    gateHelpers.joinOrchestratorPath(repoRoot, ''),
-                    taskId,
-                    reviewType,
-                    reviewerExecutionMode,
-                    reviewerIdentity,
-                    contextSha256,
-                    routingEventProvenance.event_sha256,
-                    {
-                        launchDetails: {
-                            reviewer_launch_artifact_path: normalizePath(launchArtifactPath),
-                            reviewer_launch_attempt_id: reviewerLaunchAttemptId,
-                            reviewer_launch_artifact_sha256: startedArtifactSha256,
-                            reviewer_launch_input_artifact_path: normalizePath(launchInputArtifactPath),
-                            reviewer_launch_attestation_source: attestationSource,
-                            launch_tool: getStringField(startedArtifact, 'launch_tool', 'launchTool'),
-                            provider_invocation_id: providerInvocationId || null,
-                            controller_invocation_id: controllerInvocationId || null,
-                            launch_input_mode: launchInputAttestation.mode,
-                            launch_input_sha256: launchInputAttestation.sha256,
-                            launch_input_artifact_path: launchInputAttestation.artifactPath
-                                ? normalizePath(launchInputAttestation.artifactPath)
-                                : null,
-                            launch_input_artifact_sha256: launchInputAttestation.artifactSha256,
-                            copy_paste_reviewer_launch_prompt_sha256: launchInputAttestation.copyPasteReviewerLaunchPromptSha256,
-                            launch_prepared_at_utc: getStringField(startedArtifact, 'launch_prepared_at_utc', 'launchPreparedAtUtc'),
-                            delegation_started_at_utc: delegationStartedAtUtc,
-                            launched_at_utc: delegationStartedAtUtc,
-                            review_tree_state_sha256: reviewTreeStateSha256 || null,
-                            ...reviewExecutionBindings
-                        }
+    const { startedArtifactSha256 } = await persistReviewerDelegationStartedTransition({
+        artifactPath: launchArtifactPath,
+        originalArtifactText: evidence.originalArtifactText,
+        recoveryDigest: evidence.recoveryDigest,
+        startedArtifact: start.artifact,
+        recoveringPersistedDelegationStart: attempt.recovering,
+        reviewType: identity.reviewType,
+        hasMatchingStartedEvent: (artifactSha256) =>
+            Boolean(findPersistedStartedEvent(artifactSha256)),
+        emitStartedEvent: async (artifactSha256) => {
+            const startedEvent = await emitReviewerDelegationStartedEventAsync(
+                gateHelpers.joinOrchestratorPath(repoRoot, ''),
+                identity.taskId,
+                identity.reviewType,
+                identity.reviewerExecutionMode,
+                reviewerIdentity,
+                identity.reviewContextSha256,
+                identity.routingEventSha256,
+                {
+                    launchDetails: {
+                        reviewer_launch_artifact_path: normalizePath(launchArtifactPath),
+                        reviewer_launch_attempt_id: reviewerLaunchAttemptId,
+                        reviewer_launch_artifact_sha256: artifactSha256,
+                        reviewer_launch_input_artifact_path: normalizePath(evidence.launchInputArtifactPath),
+                        ...buildTransitionEventFields(start),
+                        review_tree_state_sha256: evidence.reviewTreeStateSha256 || null,
+                        ...evidence.reviewExecutionBindings
                     }
-                );
-                return Boolean(
-                    startedEvent
-                    && !taskEventAppendHasBlockingFailure(startedEvent, false)
-                );
-            }
-        });
+                }
+            );
+            return Boolean(
+                startedEvent
+                && !taskEventAppendHasBlockingFailure(startedEvent, false)
+            );
+        }
+    });
+    return startedArtifactSha256;
+}
+
+function printReviewerDelegationStart(
+    reviewType: string,
+    reviewerIdentity: string,
+    launchArtifact: { path: string; sha256: string; reviewerLaunchAttemptId: string },
+    start: ReviewerLaunchTransition,
+    commands: ReturnType<typeof buildStartedReviewerCommands>
+): void {
+    const { launchInputAttestation, providerInvocationId } = start;
     console.log(buildOperatorNextActionBlock({
         status: 'PASSED',
-        gate: 'record-reviewer-delegation-started',
+        gate: DELEGATION_START_GATE.name,
         action: 'Wait for delegated reviewer completion',
         reason: `Delegated reviewer start recorded for '${reviewType}'.`,
-        command: completeReviewerLaunchCommand,
-        detailsPath: launchArtifactPath,
+        command: commands.completeReviewerLaunch,
+        detailsPath: launchArtifact.path,
         detailsHint: 'Delegation identity, invocation id, and launch-input evidence are listed below.'
     }).join('\n'));
     console.log('');
     console.log(`REVIEWER_DELEGATION_STARTED: ${reviewType}`);
+    const { reviewer_provider } = readReviewerProviderModel(start.artifact);
+    console.log(`ReviewerAttempt: ${formatReviewerAttempt(reviewer_provider, start.attestationSource)}`);
     console.log(`ReviewerIdentity: ${reviewerIdentity}`);
-    console.log(`ReviewerLaunchAttemptId: ${reviewerLaunchAttemptId}`);
-    console.log(`LaunchArtifactPath: ${normalizePath(launchArtifactPath)}`);
-    console.log(`LaunchArtifactSha256: ${startedLaunchArtifactSha256}`);
-    console.log(`${invocationIdLabel}: ${invocationId}`);
-    console.log(`DelegationStartedAtUtc: ${delegationStartedAtUtc}`);
+    console.log(`ReviewerLaunchAttemptId: ${launchArtifact.reviewerLaunchAttemptId}`);
+    console.log(`LaunchArtifactPath: ${normalizePath(launchArtifact.path)}`);
+    console.log(`LaunchArtifactSha256: ${launchArtifact.sha256}`);
+    console.log(providerInvocationId
+        ? `ProviderInvocationId: ${providerInvocationId}`
+        : `ControllerInvocationId: ${start.controllerInvocationId}`);
+    console.log(`DelegationStartedAtUtc: ${start.delegationStartedAtUtc}`);
     console.log(`LaunchInputMode: ${launchInputAttestation.mode}`);
     console.log(`LaunchInputSha256: ${launchInputAttestation.sha256}`);
     if (launchInputAttestation.artifactPath) {
         console.log(`LaunchInputArtifactPath: ${normalizePath(launchInputAttestation.artifactPath)}`);
     }
-    console.log(`CompleteReviewerLaunchCommand: ${completeReviewerLaunchCommand}`);
-    console.log(`RecordReviewerLaunchFailedCommand: ${recordReviewerLaunchFailedCommand}`);
+    console.log(`CompleteReviewerLaunchCommand: ${commands.completeReviewerLaunch}`);
+    console.log(`RecordReviewerLaunchFailedCommand: ${commands.recordReviewerLaunchFailed}`);
     console.log('NextStep: if the reviewer returns valid review output, ensure it is available at ReviewOutputPath and run complete-reviewer-launch. If the reviewer returns a transport or runtime error without valid review output, run record-reviewer-launch-failed and do not run complete-reviewer-launch.');
-    });
-};
+}
+
+async function recordReviewerDelegationStartInLane(
+    request: ReviewerDelegationStartRequest,
+    canonicalLaunchArtifactPath: string,
+    deps: ReviewerDelegationStartedHandlerDependencies
+): Promise<void> {
+    const { options, taskId, reviewType, repoRoot } = request;
+    const preflightPath = deps.resolveCanonicalPreflightArtifactPath(repoRoot, taskId);
+    const contextPath = resolveExistingReviewContextPath(request, path.dirname(preflightPath));
+    assertReviewerSubagentLaunchable(request);
+    const reviewer = deps.parseReviewerIdentity(
+        options,
+        "ReviewerExecutionMode is required. Expected 'delegated_subagent'.",
+        { requireResolvedIdentity: true }
+    );
+    const { reviewerIdentity } = reviewer;
+    const invocation = parseStartedInvocation(options);
+    const attestationSource = parseCleanLaunchAttestationSource(options);
+    const evidence = await authenticateReviewerLaunchTransition(
+        DELEGATION_START_GATE, request, { preflightPath, contextPath, canonicalLaunchArtifactPath }, deps
+    );
+    const { artifact: preparedArtifact, launchArtifactPath, recoveryDigest } = evidence;
+    const recovering =
+        getStringField(preparedArtifact, 'evidence_type', 'evidenceType', 'artifact_type', 'artifactType')
+            === PREPARED_REVIEWER_LAUNCH_EVIDENCE_TYPE
+        && getStringField(preparedArtifact, 'attestation_state', 'attestationState')
+            === 'delegation_started';
+    if (recoveryDigest) {
+        assertReviewerLaunchPublicationRecovery(
+            'delegation_started', recovering
+        );
+    }
+    const plannedReviewerIdentity = requirePlannedIdentityOfStartedReviewer(preparedArtifact, reviewerIdentity);
+    const routing = authenticateTransitionRouting(
+        DELEGATION_START_GATE, request, reviewer, plannedReviewerIdentity, evidence.contextSha256, deps
+    );
+    assertLaunchReadyForStart(reviewerIdentity, evidence, routing, recovering, deps);
+    const preparedLaunchArtifactSha256 = recoveryDigest?.sha256 ?? (fileSha256(launchArtifactPath) || '');
+    if (recovering) {
+        assertDelegationStartRecoveryMatches(
+            preparedArtifact, invocation, attestationSource, request.reviewerProviderModel
+        );
+    }
+    const start = createReviewerDelegationStart(preparedArtifact, {
+        ...invocation,
+        attestationSource,
+        launchInputAttestation: attestTransitionLaunchInput(request, evidence, preparedLaunchArtifactSha256, deps)
+    }, reviewerIdentity, recovering);
+    const launchPaths = { reviewContextPath: contextPath, reviewerLaunchArtifactPath: launchArtifactPath };
+    if (!recovering) {
+        recordStartedReviewer(start, request, plannedReviewerIdentity, reviewerIdentity);
+        start.artifact.record_invocation_command = deps.buildRecordReviewInvocationCommand({
+            repoRoot,
+            taskId,
+            reviewType,
+            reviewerExecutionMode: 'delegated_subagent',
+            reviewerIdentity,
+            ...launchPaths
+        });
+    }
+    const commands = buildStartedReviewerCommands(request, reviewerIdentity, launchPaths, start);
+    start.artifact.complete_reviewer_launch_command = commands.completeReviewerLaunch;
+    const reviewerLaunchAttemptId = getStringField(
+        preparedArtifact,
+        'reviewer_launch_attempt_id',
+        'reviewerLaunchAttemptId'
+    );
+    const startedLaunchArtifactSha256 = await publishReviewerDelegationStart(
+        repoRoot, reviewerIdentity, evidence, routing, start,
+        { reviewerLaunchAttemptId, preparedLaunchArtifactSha256, recovering }
+    );
+    printReviewerDelegationStart(
+        reviewType,
+        reviewerIdentity,
+        { path: launchArtifactPath, sha256: startedLaunchArtifactSha256, reviewerLaunchAttemptId },
+        start,
+        commands
+    );
+}
+
+export function createReviewerDelegationStartedHandler(deps: ReviewerDelegationStartedHandlerDependencies) {
+    return async function handleRecordReviewerDelegationStarted(gateArgv: string[]): Promise<void> {
+        const request = parseReviewerDelegationStartRequest(gateArgv);
+        const { taskId, reviewType, repoRoot } = request;
+        assertReviewLifecycleGuard(repoRoot, taskId, 'record-reviewer-delegation-started', 'review_phase');
+        const canonicalLaunchArtifactPath = deps.resolveReviewerLaunchArtifactPathForWrite({
+            repoRoot,
+            taskId,
+            reviewType,
+            artifactPathValue: undefined
+        });
+        return await withReviewerLaunchLaneTransaction(canonicalLaunchArtifactPath, () => recordReviewerDelegationStartInLane(
+            request, canonicalLaunchArtifactPath, deps
+        ));
+    };
 }

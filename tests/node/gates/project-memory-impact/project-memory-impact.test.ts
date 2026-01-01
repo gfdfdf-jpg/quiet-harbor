@@ -14,6 +14,7 @@ import {
     PROJECT_MEMORY_REQUIRED_FILE_NAMES
 } from '../../../../src/core/project-memory';
 import { buildDefaultWorkflowConfig } from '../../../../src/core/workflow-config';
+import { createProjectMemoryImpactLifecycleReader } from '../../../../src/gates/project-memory-impact/project-memory-impact';
 
 function withTempRepo(callback: (repoRoot: string) => void): void {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-pm-impact-'));
@@ -119,12 +120,14 @@ describe('assessProjectMemoryImpact', () => {
                 });
 
                 assert.match(result.artifact.next_step, /existing user approval or the active task instruction requiring project-memory maintenance/);
-                assert.match(result.artifact.next_step, /necessary in-scope updates; do not ask again/);
-                assert.match(result.artifact.next_step, /Obtain user approval before writes outside that authorization/);
-                assert.match(result.artifact.next_step, /Task start, memory-file existence, or suggested candidates alone do not authorize writes/);
+                assert.match(result.artifact.next_step, /current authenticated task and preflight evidence verify their scope and workflow policy allows them; do not ask for the same approval again/);
+                assert.match(result.artifact.next_step, /obtain approval for changes outside existing authority only where policy permits them/);
+                assert.match(result.artifact.next_step, /Task start, memory-file existence, and candidate suggestions alone do not authorize writes/);
+                assert.match(result.artifact.next_step, /Check or read-only mode does not authorize edits/);
                 assert.match(result.artifact.next_step, /--confirm-updated/);
                 assert.equal(result.artifact.writes_allowed, false);
-                assert.equal(result.artifact.require_user_approval_for_writes, true);
+                assert.equal(result.artifact.require_user_approval_for_writes, false);
+                assert.equal(result.artifact.next_step.includes('No additional approval is required'), mode === 'update');
                 assert.equal(result.updateEvidenceToWrite, null);
                 if (mode === 'check') {
                     assert.equal(result.artifact.status, 'UPDATE_NEEDED');
@@ -136,6 +139,7 @@ describe('assessProjectMemoryImpact', () => {
                     assert.equal(result.artifact.outcome, 'FAIL');
                     assert.ok(result.artifact.update_evidence.invalid_reasons.length > 0);
                     assert.match(result.artifact.next_step, /--skip-unchanged-candidates-rationale/);
+                    assert.match(result.artifact.next_step, /update evidence blocks this closeout; it does not decide write authorization/);
                     assert.match(result.artifact.next_step, /Authorization does not replace valid preflight or update evidence/);
                 }
             });
@@ -233,6 +237,8 @@ describe('assessProjectMemoryImpact', () => {
             assert.equal(result.artifact.status, 'BLOCKED');
             assert.equal(result.artifact.outcome, 'FAIL');
             assert.ok(result.artifact.violations.some((violation) => violation.includes('Preflight artifact')));
+            assert.match(result.artifact.next_step, /correct the current preflight/u);
+            assert.doesNotMatch(result.artifact.next_step, /--confirm-updated/u);
         });
     });
 
@@ -342,6 +348,55 @@ describe('assessProjectMemoryImpact', () => {
             assert.equal(result.artifact.status, 'BLOCKED');
             assert.ok(result.artifact.violations.some((violation) => violation.includes('do not exactly match the affected list')));
             assert.equal(result.updateEvidenceToWrite, null);
+        });
+    });
+
+    it('reports no update for fully skipped templates and revalidates the persisted skips', () => {
+        withTempRepo((repoRoot) => {
+            const options = { repoRoot, taskId: 'T-skip', modeOverride: 'strict' as const,
+                changedFiles: ['src/gates/project-memory-impact.ts'] };
+            const candidates = assessProjectMemoryImpact(options).artifact.affected_memory_files;
+            assert.ok(candidates.length > 0);
+            for (const file of candidates) fs.writeFileSync(path.join(repoRoot, file), '# ' + path.basename(file) + '\n');
+            initializeGitRepo(repoRoot);
+            const confirmed = assessProjectMemoryImpact({
+                ...options, confirmUpdated: true, skippedMemoryFiles: candidates,
+                skipUnchangedCandidatesRationale: 'The empty template headings contain no workflow details affected by this change.'
+            });
+            assert.equal(confirmed.artifact.status, 'NO_UPDATE_NEEDED');
+            assert.equal(confirmed.artifact.update_needed, false);
+            assert.equal(confirmed.artifact.update_evidence.status, 'VALID');
+            assert.deepEqual(confirmed.artifact.update_evidence.updated_memory_files, []);
+            assert.deepEqual(confirmed.artifact.update_evidence.skipped_memory_files, candidates);
+            const evidence = confirmed.updateEvidenceToWrite;
+            assert.ok(evidence);
+            fs.mkdirSync(path.dirname(confirmed.updateArtifactPath), { recursive: true });
+            const persist = (patch: Partial<typeof evidence>) =>
+                fs.writeFileSync(confirmed.updateArtifactPath, JSON.stringify({ ...evidence, ...patch }));
+            persist({});
+            assert.equal(assessProjectMemoryImpact(options).artifact.status, 'NO_UPDATE_NEEDED');
+            for (const patch of [
+                { skip_unchanged_candidates_rationale: '' },
+                { impact_fingerprint_sha256: '0'.repeat(64) },
+                { skipped_memory_files: candidates.slice(1) },
+                { skipped_file_hashes: {} }
+            ]) {
+                persist(patch);
+                assert.equal(assessProjectMemoryImpact(options).artifact.status, 'BLOCKED');
+            }
+            for (const patch of [
+                { skipped_memory_files: candidates.map(file => [file]) },
+                { skipped_file_hashes: Object.fromEntries(Object.entries(evidence.skipped_file_hashes ?? {}).map(([k, v]) => [k, [v]])) },
+                { skip_unchanged_candidates_rationale: { toString: null } }
+            ]) {
+                fs.writeFileSync(confirmed.updateArtifactPath, JSON.stringify({ ...evidence, ...patch }));
+                assert.equal(assessProjectMemoryImpact(options).artifact.status, 'BLOCKED');
+            }
+            persist({});
+            fs.appendFileSync(path.join(repoRoot, candidates[0]), 'Changed after confirmation.\n');
+            const stale = assessProjectMemoryImpact(options).artifact;
+            assert.equal(stale.status, 'BLOCKED');
+            assert.equal(stale.update_evidence.status, 'TAMPERED');
         });
     });
 
@@ -713,6 +768,29 @@ describe('assessProjectMemoryImpact', () => {
             assert.equal(evidence.compact_refreshed, false);
             assert.ok(evidence.visible_summary_line.includes('compact=OVERFLOW'));
             assert.equal(evidence.visible_summary_line.includes('compact=REFRESHED_OVERFLOW_ACKNOWLEDGED'), false);
+        });
+    });
+
+    it('keeps the assessment of a finished cycle after later memory updates; without that record the live check stays', () => {
+        withTempRepo((repoRoot) => {
+            writeProjectMemoryWorkflowConfig(repoRoot);
+            const taskId = 'T-115';
+            const reviewsDir = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+            fs.mkdirSync(reviewsDir, { recursive: true });
+            const preflightPath = path.join(reviewsDir, `${taskId}-preflight.json`);
+            fs.writeFileSync(preflightPath, JSON.stringify({ changed_files: ['docs/notes.md'] }), 'utf8');
+            const { artifact, artifactPath } = assessProjectMemoryImpact({ repoRoot, taskId, preflightPath });
+            fs.mkdirSync(path.dirname(artifactPath), { recursive: true });
+            fs.writeFileSync(artifactPath, JSON.stringify(artifact), 'utf8');
+            const recorded: unknown = JSON.parse(JSON.stringify(artifact));
+            const reader = createProjectMemoryImpactLifecycleReader({ repoRoot, taskId, preflightPath });
+            const atFinish = reader.read();
+            assert.equal(atFinish.evidence_status, 'CURRENT');
+            fs.appendFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'docs', 'project-memory', 'compact.md'), '\nLater.\n');
+            assert.equal(reader.read().evidence_status, 'STALE', 'an unfinished task has to assess it again');
+            assert.deepEqual(reader.read(recorded), atFinish);
+            fs.writeFileSync(artifactPath, JSON.stringify({ ...artifact, reasons: [], next_step: 'Edited later.' }), 'utf8');
+            assert.equal(reader.read(recorded).evidence_status, 'STALE', 'an edited artifact is not the recorded result');
         });
     });
 

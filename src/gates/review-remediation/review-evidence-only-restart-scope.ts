@@ -1,7 +1,7 @@
-import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fileSha256 } from '../../core/file-hashing';
 
+import { readJsonFile } from '../../core/json';
 import { isPlainRecord } from '../../core/records';
 import { isPathRealpathInsideRoot } from '../../core/orchestrator-paths';
 import {
@@ -13,6 +13,8 @@ import {
 import { inspectTaskEventFile } from '../../gate-runtime/task-events';
 import { readInvocationVerifiedTaskEventTimeline } from '../../gate-runtime/timeline/task-events-integrity';
 import { readRestartReviewClassification } from './review-remediation-classification-evidence';
+import { getReviewFindingsValidationArtifactSnapshotPath } from '../review/review-findings-validation-artifact';
+import { validateReviewRemediationBaselineArtifact } from './review-remediation-baseline';
 import {
     resolvePersistedReviewRemediationLaneDecision,
     type ReviewRemediationDecisionClassification,
@@ -118,21 +120,61 @@ export function collectUnpassedRestartInvalidatedReviewTypes(options: {
 
 function fileMatchesSha256(filePath: string, expectedSha256: string): boolean {
     try {
-        return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex') === expectedSha256;
+        return fileSha256(filePath) === expectedSha256;
     } catch {
         return false;
     }
 }
 
 /**
- * Reviews whose latest gate REVIEW_RECORDED in the current task entry passed, but its receipt or review artifact is
- * missing or no longer holds the recorded bytes. A later failed record supersedes an earlier pass. A coherent restart
- * records lost evidence, so the next cycle cannot bring the old result back from an immutable snapshot.
+ * A DELTA pass covers only the fix. The rest of the scope stands on earlier results: the lane's own back to its last
+ * FULL review, and the failed review the fix was measured from. Without their evidence the pass proves nothing.
+ */
+function standsOnLostReview(
+    options: { repoRoot: string; taskId: string },
+    records: readonly Readonly<Record<string, unknown>>[],
+    recorded: Readonly<Record<string, unknown>>
+): boolean {
+    const reviewType = String(recorded.review_type);
+    let index = records.indexOf(recorded);
+    while (index >= 0 && records[index].reused_existing_review === true) {
+        const reusedFrom = records[index].reused_from_receipt_sha256;
+        index = records.slice(0, index).map(entry => entry.review_type === reviewType && entry.receipt_sha256 === reusedFrom)
+            .lastIndexOf(true);
+    }
+    if (records[index]?.review_execution_mode !== 'DELTA') return false;
+    const isLost = (artifactPath: unknown, expectedArtifactSha256: unknown, expectedReviewType: unknown): boolean =>
+        !!artifactPath && !validateReviewRemediationBaselineArtifact({
+            artifactPath: path.resolve(options.repoRoot, String(artifactPath)), expectedTaskId: options.taskId,
+            expectedArtifactSha256: String(expectedArtifactSha256), expectedReviewType: String(expectedReviewType)
+        }).valid;
+    for (index -= 1; index >= 0; index -= 1) {
+        const earlier = records[index];
+        if (earlier.review_type !== reviewType || earlier.reused_existing_review === true) continue;
+        if (isLost(earlier.remediation_baseline_snapshot_path, earlier.remediation_baseline_snapshot_sha256, reviewType)) return true;
+        if (earlier.review_execution_mode === 'FULL') break;
+    }
+    let context: unknown = null;
+    try {
+        context = readJsonFile(path.resolve(options.repoRoot, String(recorded.review_context_path || '')));
+    } catch { /* A lost context has its own recovery. */ }
+    const execution = isPlainRecord(context) && isPlainRecord(context.review_execution) ? context.review_execution : {};
+    return isPlainRecord(execution.base) && isPlainRecord(execution.delta)
+        && isLost(execution.base.baseline_artifact_path, execution.base.baseline_artifact_sha256, execution.delta.origin_review_type);
+}
+
+/**
+ * Reviews whose latest gate REVIEW_RECORDED in the current task entry passed, but its receipt, review artifact or an
+ * immutable copy of them is missing or no longer holds the recorded bytes, or it is a DELTA result that stands on such
+ * a loss. A later failed record supersedes an earlier pass. A coherent restart records lost evidence, so the next
+ * cycle cannot bring the old result back from an immutable snapshot.
  */
 export function collectLostRecordedReviewEvidenceTypes(options: {
     repoRoot: string;
     reviewsRoot: string;
     taskId: string;
+    /** Names only DELTA results that stand on a lost earlier result; the result's own files are left to the caller. */
+    earlierResultsOnly?: boolean;
 }): string[] {
     const timelinePath = path.join(path.dirname(options.reviewsRoot), 'task-events', `${options.taskId}.jsonl`);
     const events = readVerifiedTaskEvents(timelinePath, options.taskId);
@@ -148,6 +190,8 @@ export function collectLostRecordedReviewEvidenceTypes(options: {
             latest.set(String(details.review_type || '').trim().toLowerCase(), event);
         }
     }
+    const records = events.filter(event => event.event_type === 'REVIEW_RECORDED' && event.actor === 'gate')
+        .map(event => isPlainRecord(event.details) ? event.details : {});
     const lost: string[] = [];
     const matchesBoundFile = (value: unknown, sha256: string): boolean => {
         const resolved = path.resolve(options.repoRoot, String(value).trim());
@@ -158,17 +202,45 @@ export function collectLostRecordedReviewEvidenceTypes(options: {
     for (const [reviewType, event] of latest) {
         if (!isPassedReviewRecordedEvent(event)) continue;
         const details = isPlainRecord(event.details) ? event.details : {};
-        const bound = [['receipt_path', 'receipt_sha256'], ['review_artifact_path', 'review_artifact_sha256']].filter(([pathKey, shaKey]) => (
+        if (options.earlierResultsOnly) {
+            if (standsOnLostReview(options, records, details)) lost.push(reviewType);
+            continue;
+        }
+        const bound = [['receipt_path', 'receipt_sha256'], ['review_artifact_path', 'review_artifact_sha256'],
+            ['receipt_snapshot_path', 'receipt_snapshot_sha256'], ['review_artifact_snapshot_path', 'review_artifact_snapshot_sha256']
+        ].filter(([pathKey, shaKey]) => (
             String(details[pathKey] || '').trim() && /^[0-9a-f]{64}$/u.test(String(details[shaKey] || '').trim().toLowerCase())
         ));
         const validation = isPlainRecord(details.review_findings_validation) ? details.review_findings_validation : null;
         const validationPath = String(validation?.artifact_path || '').trim();
         const validationSha = String(validation?.artifact_sha256 || '').trim().toLowerCase();
+        // A later rejected recording rewrites the canonical validation; the hash-named snapshot keeps the bound bytes.
+        // Only the expected hash-named snapshot of that canonical validation, bound to the same digest, counts.
+        const validationSnapshotPath = String(validation?.snapshot_path || '').trim();
+        const recordedIndex = events.indexOf(event);
+        const correction = events.slice(recordedIndex + 1).reverse().find(later =>
+            (later.event_type === 'REVIEW_OUTPUT_CORRECTION_REQUIRED'
+                || later.event_type === 'REVIEW_OUTPUT_CORRECTION_FULL_REVIEW_REQUIRED')
+            // A transport change can request a full review without writing another validation.
+            && isPlainRecord(later.details) && later.details.validation_artifact_path
+            && String(later.details.review_type || '').trim().toLowerCase() === reviewType);
+        const replacement = correction?.details;
+        const rewrittenByRejectedRecording = isPlainRecord(replacement)
+            && typeof replacement.validation_artifact_path === 'string'
+            && path.resolve(options.repoRoot, replacement.validation_artifact_path) === path.resolve(options.repoRoot, validationPath)
+            && typeof replacement.validation_artifact_sha256 === 'string'
+            && matchesBoundFile(validationPath, replacement.validation_artifact_sha256);
+        const snapshotBound = rewrittenByRejectedRecording && !!validationSnapshotPath
+            && String(validation?.snapshot_sha256 || '').trim().toLowerCase() === validationSha
+            && path.resolve(options.repoRoot, validationSnapshotPath) === path.resolve(options.repoRoot,
+                getReviewFindingsValidationArtifactSnapshotPath(validationPath, validationSha))
+            && matchesBoundFile(validationSnapshotPath, validationSha);
         const validationLost = !!validationPath && /^[0-9a-f]{64}$/u.test(validationSha)
-            && !matchesBoundFile(validationPath, validationSha);
+            && (!matchesBoundFile(validationPath, validationSha) && !snapshotBound
+                || !!validationSnapshotPath && !matchesBoundFile(validationSnapshotPath, validationSha));
         if (reviewType && (validationLost || bound.some(([pathKey, shaKey]) => !matchesBoundFile(
             details[pathKey], String(details[shaKey]).trim().toLowerCase()
-        )))) {
+        )) || standsOnLostReview(options, records, details))) {
             lost.push(reviewType);
         }
     }

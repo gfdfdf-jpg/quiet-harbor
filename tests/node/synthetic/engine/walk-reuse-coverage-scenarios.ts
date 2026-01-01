@@ -78,6 +78,8 @@ function upstreamReuseAfterEvidenceLoss(loseScoped: boolean): WalkScenario {
         disturbanceReason: 'Lose the compile report twice, compiling as next-step names and approving each further cycle; lose the refactor context while an authenticated security reuse belongs to the preceding compile'
             + (loseScoped ? ', also losing its scoped metadata.' : '.'),
         expectedBlockedGate: loseScoped ? 'build-scoped-diff' : 'build-review-context',
+        // The upstream rebind instruction is specific to strict sequential review.
+        mode: 'strict_sequential', expectedTerminalStatus: 'READY',
         expectedGuidance: loseScoped ? /requires lane-domain-current 'security' PASS evidence to be rebound/u
             : /current-cycle 'security' binding before downstream 'refactor' review-context preparation/u,
         prepare

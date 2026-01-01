@@ -1,9 +1,12 @@
+import { readRulePackStageSha256 } from '../../../../gates/rule-pack/rule-pack-stage-digest';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { runCliWithCapturedOutput } from '../../gate-test-cli-capture';
+import { splitCommandLine } from '../../../../../../src/core/command-line';
 
 import { syncTaskQueueStatus, syncTaskQueueStatusDetailed } from '../../../../../../src/cli/commands/gate-flows/task/task-queue-sync';
 import {
@@ -31,6 +34,7 @@ import {
     initializeGitRepo
 } from '../../gate-test-seed-helpers';
 import { createManagedTestTempDirectory, removeTempRepoWithRetry } from '../../gate-test-temp-manager';
+import { createTempRepo as createConfiguredRepo, seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import {
     buildRuleFileHashes,
     getLegacyPostPreflightRulePackFiles,
@@ -43,6 +47,7 @@ import {
 import {
     runCliMain
 } from '../../../../../../src/cli/main';
+import { resolveRuntimeReviewerIdentity } from '../../../../../../src/gates/review/reviewer-routing';
 import {
     OPERATOR_CONFIRMATION_MAX_AGE_MS,
     OPERATOR_CONFIRMATION_MAX_FUTURE_SKEW_MS
@@ -160,11 +165,11 @@ function getOrchestratorRoot(repoRoot: string): string {
     return path.join(repoRoot, 'garda-agent-orchestrator');
 }
 
-function seedTaskQueue(repoRoot: string, taskId: string, status = 'TODO'): void {
+function seedTaskQueue(repoRoot: string, taskId: string, status = 'TODO', profile = 'default'): void {
     fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
         '| ID | Status | Priority | Area | Title | Assignee | Updated | Profile | Notes |',
         '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
-        `| ${taskId} | ${status} | P1 | test | Update app flow | unassigned | 2026-03-28 | default | fixture |`
+        `| ${taskId} | ${status} | P1 | test | Update app flow | unassigned | 2026-03-28 | ${profile} | fixture |`
     ].join('\n'), 'utf8');
 }
 
@@ -430,6 +435,7 @@ function writeLegacyPostPreflightRulePackArtifact(
         'Legacy POST_PREFLIGHT rule-pack loaded.',
         {
             stage: 'POST_PREFLIGHT',
+            stage_sha256: readRulePackStageSha256(artifactPath, 'POST_PREFLIGHT'),
             preflight_path: normalizedPreflightPath,
             artifact_path: artifactPath.replace(/\\/g, '/')
         }
@@ -437,6 +443,42 @@ function writeLegacyPostPreflightRulePackArtifact(
 }
 
 describe('cli/commands/gates — task-start', () => {
+    for (const [area, files, suggest, profile = 'default', summary = 'Fix a typo in the wording'] of [
+        ['ordinary documentation', ['README.md'], true],
+        ['auth', ['src/auth/login.ts'], false],
+        ['SQL and migrations', ['db/migrations/001.sql'], false],
+        ['public API', ['api/openapi.yaml'], false],
+        ['infrastructure and CI', ['.github/workflows/check.yml'], false],
+        ['dependencies', ['package.json'], false],
+        ['multiple files', ['README.md', 'CONTRIBUTING.md'], false],
+        ['explicit profile', ['README.md'], false, 'balanced'],
+        ['authentication intent in a docs-only scope', ['README.md'], false, 'default', 'Fix a typo and change authentication behavior'],
+        ['SQL intent in a docs-only scope', ['README.md'], false, 'default', 'Fix a typo and change the SQL query'],
+        ['migration intent in a docs-only scope', ['README.md'], false, 'default', 'Fix a typo and change the migration order'],
+        ['public API intent in a docs-only scope', ['README.md'], false, 'default', 'Fix a typo and change the public API response']
+    ] as const) {
+        it(`only suggests fast at task entry for small low-risk scope: ${area}`, () => {
+            const repoRoot = createTempRepo();
+            const taskId = 'T-900fast-advice';
+            try {
+                seedTaskQueue(repoRoot, taskId, 'TODO', profile);
+                seedInitAnswers(repoRoot);
+                seedProfilePolicyConfigs(repoRoot);
+                const profilesPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'profiles.json');
+                const profilesBefore = fs.readFileSync(profilesPath, 'utf8');
+                const result = runEnterTaskMode({
+                    repoRoot, taskId, taskSummary: summary, plannedChangedFiles: [...files]
+                });
+                assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+                assert.equal(result.outputLines.some(line => line.includes('Suggested profile: fast')), suggest, result.outputLines.join('\n'));
+                assert.ok(result.outputLines.includes('ActiveProfile: balanced (built_in)'));
+                assert.equal(fs.readFileSync(profilesPath, 'utf8'), profilesBefore);
+            } finally {
+                removeTempRepoWithRetry(repoRoot);
+            }
+        });
+    }
+
     it('blocks app-workspace protected orchestrator scope when garda self-guard is on', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-900planned-protected-handoff';
@@ -448,7 +490,7 @@ describe('cli/commands/gates — task-start', () => {
                 repoRoot,
                 taskId,
                 taskSummary: 'Require explicit orchestrator-work handoff for protected planned scope',
-                plannedChangedFiles: ['.github/agents/orchestrator.md']
+                plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
             }));
         assert.match(
             error.message,
@@ -625,16 +667,16 @@ describe('cli/commands/gates — task-start', () => {
             '--start-banner', 'Garda captures my mind',
             '--provider', 'Codex',
             '--routed-to', 'AGENTS.md',
-            '--planned-changed-files', '.github/agents/orchestrator.md'
+            '--planned-changed-files', '.windsurf/agents/orchestrator.md'
         ]));
         assert.match(
             error.message,
             new RegExp(
-                `Planned task scope includes protected orchestrator files: \\.github/agents/orchestrator\\.md\\.` +
+                `Planned task scope includes protected orchestrator files: \\.windsurf/agents/orchestrator\\.md\\.` +
                 `.*Suggested command: node bin/garda\\.js gate enter-task-mode` +
                 `.*--repo-root '${escapeRegExp(path.resolve(repoRoot))}'` +
                 `.*--orchestrator-work` +
-                `.*--planned-changed-file '\\.github/agents/orchestrator\\.md'`,
+                `.*--planned-changed-file '\\.windsurf/agents/orchestrator\\.md'`,
                 'i'
             )
         );
@@ -659,15 +701,15 @@ describe('cli/commands/gates — task-start', () => {
             '--start-banner', 'Garda captures my mind',
             '--provider', 'Codex',
             '--routed-to', 'AGENTS.md',
-            '--planned-changed-file', '.github/agents/orchestrator.md',
-            '--planned-changed-files', 'src/app.ts,.github/agents/orchestrator.md',
+            '--planned-changed-file', '.windsurf/agents/orchestrator.md',
+            '--planned-changed-files', 'src/app.ts,.windsurf/agents/orchestrator.md',
             '--planned-changed-file', 'src/app.ts'
         ]));
         assert.match(
             error.message,
             new RegExp(
                 `Suggested command: node bin/garda\\.js gate enter-task-mode` +
-                `.*--planned-changed-file '\\.github/agents/orchestrator\\.md'` +
+                `.*--planned-changed-file '\\.windsurf/agents/orchestrator\\.md'` +
                 `.*--planned-changed-file 'src/app\\.ts'`,
                 'i'
             )
@@ -716,7 +758,7 @@ describe('cli/commands/gates — task-start', () => {
             orchestratorWork: true,
             operatorConfirmed: 'yes',
             operatorConfirmedAtUtc: new Date().toISOString(),
-            plannedChangedFiles: ['.github/agents/orchestrator.md']
+            plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
         });
         const artifactPath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
         const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
@@ -743,7 +785,7 @@ describe('cli/commands/gates — task-start', () => {
                 taskSummary: 'Require fresh operator approval timestamp for protected planned scope',
                 orchestratorWork: true,
                 operatorConfirmed: 'yes',
-                plannedChangedFiles: ['.github/agents/orchestrator.md']
+                plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
             }),
             /enter-task-mode --orchestrator-work requires --operator-confirmed-at-utc/
         );
@@ -767,7 +809,7 @@ describe('cli/commands/gates — task-start', () => {
                 orchestratorWork: true,
                 operatorConfirmed: 'yes',
                 operatorConfirmedAtUtc: 'not-a-timestamp',
-                plannedChangedFiles: ['.github/agents/orchestrator.md']
+                plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
             }),
             /--operator-confirmed-at-utc must be a valid ISO-8601 timestamp/
         );
@@ -789,7 +831,7 @@ describe('cli/commands/gates — task-start', () => {
                 taskId,
                 taskSummary: 'Require operator approval for protected planned scope',
                 orchestratorWork: true,
-                plannedChangedFiles: ['.github/agents/orchestrator.md']
+                plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
             }),
             /enter-task-mode --orchestrator-work requires explicit operator confirmation/
         );
@@ -813,7 +855,7 @@ describe('cli/commands/gates — task-start', () => {
                 orchestratorWork: true,
                 operatorConfirmed: 'yes',
                 operatorConfirmedAtUtc: staleConfirmation,
-                plannedChangedFiles: ['.github/agents/orchestrator.md']
+                plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
             }),
             /enter-task-mode --orchestrator-work operator confirmation is stale/
         );
@@ -840,7 +882,7 @@ describe('cli/commands/gates — task-start', () => {
                 orchestratorWork: true,
                 operatorConfirmed: 'yes',
                 operatorConfirmedAtUtc: futureConfirmation,
-                plannedChangedFiles: ['.github/agents/orchestrator.md']
+                plannedChangedFiles: ['.windsurf/agents/orchestrator.md']
             }),
             /enter-task-mode --orchestrator-work operator confirmation timestamp is in the future/
         );
@@ -896,6 +938,29 @@ describe('cli/commands/gates — task-start', () => {
         );
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('points to an explicit navigator call without executing a hidden preview after rule loading', async t => {
+        const repoRoot = createTempRepo();
+        t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        const taskId = 'T-LOAD-HINT';
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot);
+        runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Check the navigation hint' });
+        const navigator = require('../../../../../../src/gates/next-step/next-step') as typeof import('../../../../../../src/gates/next-step/next-step');
+        const preview = t.mock.method(navigator, 'resolveNextStep');
+        const files = ['00-core.md', '15-project-memory.md', '40-commands.md', '80-task-workflow.md', '90-skill-catalog.md'];
+        const result = await runCliWithCapturedOutput(['gate', 'load-rule-pack', '--task-id', taskId, '--stage', 'TASK_ENTRY',
+            ...files.flatMap(file => ['--loaded-rule-file', file])], { cwd: repoRoot });
+        assert.equal(result.exitCode, 0, result.errors.join('\n'));
+        assert.equal(preview.mock.callCount(), 0);
+        const output = result.logs.join('\n');
+        assert.doesNotMatch(output, /^NextGate:/mu);
+        const command = /^Next action: (node .+)$/mu.exec(output)?.[1];
+        assert.ok(command, output);
+        const follow = await runCliWithCapturedOutput(splitCommandLine(command).slice(2), { cwd: repoRoot });
+        assert.equal(follow.exitCode, 0, follow.errors.join('\n'));
+        assert.match(follow.logs.join('\n'), /NextGate: handshake-diagnostics/u);
     });
 
     it('loads rule-pack evidence and writes artifact', () => {
@@ -1036,10 +1101,11 @@ describe('cli/commands/gates — task-start', () => {
     });
 
     it('accepts legacy full POST_PREFLIGHT rule-pack evidence for depth 1 as a verified superset', () => {
-        const repoRoot = createTempRepo();
+        const repoRoot = createConfiguredRepo();
         const taskId = 'T-900a-legacy-post-depth1';
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
+        seedCompletedAgentInitialization(repoRoot);
         seedProfilePolicyConfigs(repoRoot);
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.writeFileSync(
@@ -1051,16 +1117,17 @@ describe('cli/commands/gates — task-start', () => {
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(
             path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'),
-            '#!/usr/bin/env node\n',
+            '#!/usr/bin/env node\nconsole.log(\'1.0.0\');\n',
             'utf8'
         );
         initializeGitRepo(repoRoot);
-        runEnterTaskMode({
+        const entry = runEnterTaskMode({
             repoRoot,
             taskId,
             requestedDepth: 1,
             taskSummary: 'Update app flow'
         });
+        assert.equal(entry.exitCode, 0, entry.outputLines.join('\n'));
         runLoadRulePackCommand({
             repoRoot,
             taskId,
@@ -1072,7 +1139,7 @@ describe('cli/commands/gates — task-start', () => {
             ],
             emitMetrics: false
         });
-        runHandshakeDiagnosticsCommand({
+        runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot,
             taskId,
             emitMetrics: false
@@ -1286,12 +1353,49 @@ describe('cli/commands/gates — task-start', () => {
 
         assert.match(error.message, /Runtime execution identity is 'missing' at task-mode entry/i);
         assert.match(error.message, /--provider\s+['"]?<provider>['"]?/i);
-        assert.match(error.message, /--routed-to ['"]?AGENTS\.md['"]?/i);
+        assert.doesNotMatch(error.message, /--routed-to ['"]?AGENTS\.md['"]?/i);
         const staleArtifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
         assert.equal(staleArtifact.provider, 'Qwen');
         assert.equal(staleArtifact.routed_to, 'QWEN.md');
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('missing-identity suggestion passes once the provider is filled in (Claude and an AGENTS.md provider)', () => {
+        for (const provider of ['Claude', 'Codex']) {
+            const repoRoot = createTempRepo();
+            const taskId = `T-900c-missing-identity-follow-${provider.toLowerCase()}`;
+            seedTaskQueue(repoRoot, taskId, 'TODO');
+            seedInitAnswers(repoRoot, provider);
+            fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# canonical entry\n', 'utf8');
+            if (provider === 'Claude') {
+                fs.writeFileSync(path.join(repoRoot, 'CLAUDE.md'), '@AGENTS.md\n', 'utf8');
+            }
+
+            const error = captureExpectedError(() => runEnterTaskModeCommand({
+                repoRoot,
+                taskId,
+                taskSummary: 'Follow the missing-identity suggestion'
+            }));
+            assert.match(error.message, /Runtime execution identity is 'missing' at task-mode entry/i);
+            const suggestion = /Suggested command: (.*)$/u.exec(error.message)?.[1] ?? '';
+            assert.match(suggestion, /--provider "<provider>"/);
+            assert.doesNotMatch(suggestion, /--routed-to/);
+
+            const result = runEnterTaskMode({
+                repoRoot,
+                taskId,
+                taskSummary: 'Follow the missing-identity suggestion',
+                provider
+            });
+            assert.equal(result.exitCode, 0, provider);
+            const taskModeArtifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8'));
+            assert.equal(taskModeArtifact.status, 'PASSED', provider);
+            assert.equal(taskModeArtifact.provider, provider);
+            assert.equal(taskModeArtifact.runtime_identity_status, 'resolved', provider);
+
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
     });
 
     it('keeps custom task-mode artifact paths in task-mode entry missing-identity remediation', () => {
@@ -1335,30 +1439,119 @@ describe('cli/commands/gates — task-start', () => {
         assert.match(error.message, /contradicts routed path 'QWEN\.md'/i);
         assert.match(error.message, /--task-summary "<task-summary>"/i);
         assert.doesNotMatch(error.message, /--routed-to ['"]?QWEN\.md['"]?/i);
+        assert.match(error.message, /--provider ['"]?Codex['"]?/i);
+        assert.doesNotMatch(error.message, /--provider ['"]?Qwen['"]?/i);
         assert.equal(fs.existsSync(artifactPath), false);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('rejects enter-task-mode when an explicit provider override is unrecognized even if routed identity resolves', () => {
+    it('rejects enter-task-mode when an explicit provider override is not a safe provider name even if routed identity resolves', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-900c-invalid-provider-override';
         seedTaskQueue(repoRoot, taskId, 'TODO');
         seedInitAnswers(repoRoot, 'Codex');
 
         const artifactPath = path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`);
+        for (const provider of ['Not A Provider', 'Dot;rm -rf', 'X'.repeat(65)]) {
+            const error = captureExpectedError(() => runEnterTaskMode({
+                repoRoot,
+                taskId,
+                taskSummary: 'Reject malformed explicit provider override at task-mode entry',
+                provider,
+                routedTo: 'AGENTS.md'
+            }));
+
+            assert.match(error.message, /Runtime execution identity is 'contradictory' at task-mode entry/i);
+            assert.ok(error.message.includes(`provider override '${provider}' is not a safe provider name`), error.message);
+            assert.match(error.message, /--task-summary "<task-summary>"/i);
+            assert.equal(fs.existsSync(artifactPath), false);
+        }
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('rejects an unregistered provider name that artifacts would store redacted', () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-900c-token-like-provider';
+        seedTaskQueue(repoRoot, taskId, 'TODO');
+        seedInitAnswers(repoRoot, 'Codex');
+
+        const provider = `npm_${'A'.repeat(20)}`;
         const error = captureExpectedError(() => runEnterTaskMode({
             repoRoot,
             taskId,
-            taskSummary: 'Reject malformed explicit provider override at task-mode entry',
-            provider: 'NotAProvider',
-            routedTo: 'AGENTS.md'
+            taskSummary: 'A provider name that looks like a secret token cannot be stored and read back',
+            provider
         }));
 
         assert.match(error.message, /Runtime execution identity is 'contradictory' at task-mode entry/i);
-        assert.match(error.message, /provider override 'NotAProvider' is not recognized/i);
-        assert.match(error.message, /--task-summary "<task-summary>"/i);
-        assert.equal(fs.existsSync(artifactPath), false);
+        assert.match(error.message, /is not a safe provider name/i);
+        assert.match(error.message, /does not look like a secret token/i);
+        assert.equal(fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`)), false);
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('rejects an unregistered provider that pins a registered provider route', () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-900c-unregistered-provider-registered-route';
+        seedTaskQueue(repoRoot, taskId, 'TODO');
+        seedInitAnswers(repoRoot, 'Codex');
+
+        const error = captureExpectedError(() => runEnterTaskMode({
+            repoRoot,
+            taskId,
+            taskSummary: 'An unregistered provider has no registered route of its own',
+            provider: 'Dot',
+            routedTo: 'CLAUDE.md'
+        }));
+
+        assert.match(error.message, /Runtime execution identity is 'contradictory' at task-mode entry/i);
+        assert.match(error.message, /Runtime execution provider 'Dot' contradicts routed path 'CLAUDE\.md'/i);
+        assert.equal(fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`)), false);
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('records an unregistered execution provider as written with the common delegated review policy', () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-900c-unregistered-provider';
+        seedTaskQueue(repoRoot, taskId, 'TODO');
+        seedInitAnswers(repoRoot, 'Codex');
+
+        const result = runEnterTaskMode({
+            repoRoot,
+            taskId,
+            taskSummary: 'An agent outside the provider registry records who it is',
+            provider: '  Dot '
+        });
+
+        assert.equal(result.exitCode, 0);
+        const taskModeArtifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8'));
+        assert.equal(taskModeArtifact.provider, 'Dot');
+        assert.equal(taskModeArtifact.canonical_source_of_truth, 'Codex');
+        assert.equal(taskModeArtifact.execution_provider_source, 'explicit_provider');
+        assert.equal(taskModeArtifact.runtime_identity_status, 'resolved');
+        assert.deepEqual(taskModeArtifact.runtime_identity_violations, []);
+        assert.equal(taskModeArtifact.routed_to, null);
+        assert.equal(taskModeArtifact.reviewer_capability_level, 'delegation_required');
+        assert.equal(taskModeArtifact.reviewer_expected_execution_mode, 'delegated_subagent');
+        assert.equal(taskModeArtifact.reviewer_fallback_allowed, false);
+        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'unknown');
+
+        const identity = resolveRuntimeReviewerIdentity({ repoRoot, taskId, allowLegacyFallback: false });
+        assert.equal(identity.execution_provider, 'Dot');
+        assert.equal(identity.identity_status, 'resolved');
+        assert.equal(identity.capability_level, 'delegation_required');
+        assert.equal(identity.delegation_required, true);
+        assert.equal(identity.fallback_allowed, false);
+        assert.equal(identity.provider_bridge, null);
+        assert.deepEqual(identity.violations, []);
+
+        // A later client cannot change who opened the task.
+        const switched = resolveRuntimeReviewerIdentity({ repoRoot, taskId, executionProvider: 'Muse', allowLegacyFallback: false });
+        assert.deepEqual(switched, identity);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1404,8 +1597,8 @@ describe('cli/commands/gates — task-start', () => {
         const taskModeArtifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8'));
         assert.equal(taskModeArtifact.provider, 'Codex');
         assert.equal(taskModeArtifact.execution_provider_source, 'explicit_provider');
-        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'launchable');
-        assert.match(String(taskModeArtifact.reviewer_subagent_launch_reason || ''), /explicit provider selection/i);
+        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'unknown');
+        assert.match(String(taskModeArtifact.reviewer_subagent_launch_reason || ''), /pending agent confirmation/i);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1429,29 +1622,29 @@ describe('cli/commands/gates — task-start', () => {
         assert.equal(taskModeArtifact.provider, 'GitHubCopilot');
         assert.equal(taskModeArtifact.execution_provider_source, 'provider_entrypoint');
         assert.equal(taskModeArtifact.routed_to, '.github/copilot-instructions.md');
-        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'launchable');
+        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'unknown');
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('normalizes explicit provider tool aliases before writing task-mode evidence', () => {
+    it('preserves the agent declaration verbatim on the shared entrypoint', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-900c-provider-tool-alias';
         seedTaskQueue(repoRoot, taskId, 'TODO');
-        seedInitAnswers(repoRoot, 'GitHubCopilot');
+        seedInitAnswers(repoRoot, 'Codex');
 
         const result = runEnterTaskMode({
             repoRoot,
             taskId,
-            taskSummary: 'Normalize provider tool alias at task-mode entry',
+            taskSummary: 'Preserve agent name at task-mode entry',
             provider: 'github-copilot-cli',
-            routedTo: '.github/copilot-instructions.md'
+            routedTo: 'AGENTS.md'
         });
 
         assert.equal(result.exitCode, 0);
         const taskModeArtifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8'));
-        assert.equal(taskModeArtifact.provider, 'GitHubCopilot');
-        assert.equal(taskModeArtifact.canonical_source_of_truth, 'GitHubCopilot');
+        assert.equal(taskModeArtifact.provider, 'github-copilot-cli');
+        assert.equal(taskModeArtifact.canonical_source_of_truth, 'Codex');
         assert.equal(taskModeArtifact.execution_provider_source, 'provider_entrypoint');
         assert.equal(taskModeArtifact.runtime_identity_status, 'resolved');
         assert.deepEqual(taskModeArtifact.runtime_identity_violations, []);

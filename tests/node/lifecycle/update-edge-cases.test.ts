@@ -5,13 +5,14 @@
  * typical on Windows with AV scanners, multi-run orchestration, and
  * file-system contention (EBUSY, EPERM, partial writes).
  */
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
-import { runUpdate } from '../../../src/lifecycle/update';
+import { getUpdateRollbackItems, runUpdate } from '../../../src/lifecycle/update';
 import {
     runRollback
 } from '../../../src/lifecycle/rollback';
@@ -94,6 +95,8 @@ function setupUpdateWorkspace(repoRoot: string) {
     fs.mkdirSync(path.join(bundle, 'live', 'config'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.mkdirSync(path.join(bundle, 'runtime'), { recursive: true });
+    // A real repository: the installed-bundle guard queries Git and refuses a fake .git directory.
+    execFileSync('git', ['init', '-q', tmpDir]);
     fs.mkdirSync(path.join(tmpDir, '.git', 'hooks'), { recursive: true });
 
     const answers = {
@@ -140,10 +143,6 @@ function snapshotKeyFiles(projectRoot: string, fileList: string[]): Record<strin
     return snapshot;
 }
 
-// =========================================================================
-// 1. LOCKED-FILE TESTS DURING UPDATE
-// =========================================================================
-
 describe('Update locked-file edge cases', () => {
     const repoRoot = findRepoRoot();
 
@@ -175,6 +174,84 @@ describe('Update locked-file edge cases', () => {
             assert.deepEqual(after, before, 'Files must be restored after EBUSY install failure');
             assert.ok(!fs.existsSync(getUpdateSentinelPath(bundleRoot)),
                 'Sentinel must be cleaned after EBUSY rollback');
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('snapshots and rolls back an update in a linked Git worktree whose .git is a gitdir file', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            const gitPointer = 'gitdir: ../primary/.git/worktrees/linked\n';
+            fs.rmSync(path.join(projectRoot, '.git'), { recursive: true });
+            fs.writeFileSync(path.join(projectRoot, '.git'), gitPointer);
+            fs.writeFileSync(path.join(projectRoot, 'CLAUDE.md'), 'original-linked');
+
+            assert.throws(
+                () => runUpdate({
+                    targetRoot: projectRoot,
+                    bundleRoot,
+                    initAnswersPath: answersPath,
+                    skipVerify: true,
+                    skipManifestValidation: true,
+                    installRunner: () => {
+                        throw new Error('linked worktree install stopped');
+                    }
+                }),
+                /rollback completed successfully.*linked worktree install stopped/
+            );
+
+            assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8'), 'original-linked');
+            assert.equal(fs.readFileSync(path.join(projectRoot, '.git'), 'utf8'), gitPointer);
+            assert.ok(!getUpdateRollbackItems(projectRoot, path.join(projectRoot, answersPath)).includes('.git/hooks/pre-commit'),
+                'the shared hook of a linked worktree is outside the root-relative snapshot');
+        } finally {
+            removePathRecursive(projectRoot);
+        }
+    });
+
+    it('restores the shared commit guard hook of a linked worktree when the update rolls back', () => {
+        const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        const primary = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-edge-primary-'));
+        try {
+            const git = (...args: string[]): string => execFileSync('git', ['-C', primary, ...args], { encoding: 'utf8' }).trim();
+            execFileSync('git', ['init', '-q', primary]);
+            git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init');
+            const linked = path.join(primary, 'linked');
+            git('worktree', 'add', '-q', '--detach', linked);
+            // The project becomes that linked worktree: its .git is the gitdir pointer, its hooks are the primary's.
+            fs.rmSync(path.join(projectRoot, '.git'), { recursive: true });
+            fs.copyFileSync(path.join(linked, '.git'), path.join(projectRoot, '.git'));
+            const sharedHook = path.join(git('rev-parse', '--absolute-git-dir'), 'hooks', 'pre-commit');
+            for (const original of ['#!/bin/sh\necho original\n', null]) {
+                if (original === null) fs.rmSync(sharedHook, { force: true });
+                else fs.writeFileSync(sharedHook, original);
+                assert.throws(
+                    () => runUpdate({
+                        targetRoot: projectRoot,
+                        bundleRoot,
+                        initAnswersPath: answersPath,
+                        skipVerify: true,
+                        skipManifestValidation: true,
+                        installRunner: () => {
+                            fs.writeFileSync(sharedHook, '#!/bin/sh\necho changed by install\n');
+                            throw new Error('linked worktree install stopped');
+                        }
+                    }),
+                    /rollback completed successfully.*linked worktree install stopped/
+                );
+                assert.equal(fs.existsSync(sharedHook) ? fs.readFileSync(sharedHook, 'utf8') : null, original);
+            }
+        } finally {
+            removePathRecursive(projectRoot);
+            removePathRecursive(primary);
+        }
+    });
+
+    it('keeps the commit guard hook in the update snapshot of an ordinary Git directory', () => {
+        const { projectRoot, answersPath } = setupUpdateWorkspace(repoRoot);
+        try {
+            assert.ok(getUpdateRollbackItems(projectRoot, path.join(projectRoot, answersPath)).includes('.git/hooks/pre-commit'));
         } finally {
             removePathRecursive(projectRoot);
         }
@@ -325,10 +402,6 @@ describe('Update locked-file edge cases', () => {
     });
 });
 
-// =========================================================================
-// 2. LOCKED-FILE TESTS DURING ROLLBACK
-// =========================================================================
-
 describe('Rollback locked-file edge cases', () => {
     const repoRoot = findRepoRoot();
 
@@ -411,10 +484,6 @@ describe('Rollback locked-file edge cases', () => {
         }
     });
 });
-
-// =========================================================================
-// 3. UPDATE SENTINEL / INTERRUPTION DETECTION
-// =========================================================================
 
 describe('Update sentinel interruption detection', () => {
     const repoRoot = findRepoRoot();
@@ -548,10 +617,6 @@ describe('Update sentinel interruption detection', () => {
     });
 });
 
-// =========================================================================
-// 4. PARTIAL ROLLBACK SNAPSHOT TESTS
-// =========================================================================
-
 describe('Partial rollback snapshot edge cases', () => {
     it('restoreRollbackSnapshot throws for missing snapshot entry of an existed=true record', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-partial-snap-'));
@@ -606,10 +671,8 @@ describe('Partial rollback snapshot edge cases', () => {
             fs.mkdirSync(rootPath, { recursive: true });
             fs.mkdirSync(snapshotRoot, { recursive: true });
 
-            // Create snapshot entry
             fs.writeFileSync(path.join(snapshotRoot, 'existing.txt'), 'original-content');
 
-            // Overwrite the working copy
             fs.writeFileSync(path.join(rootPath, 'existing.txt'), 'modified-content');
 
             const records = [
@@ -653,7 +716,6 @@ describe('Partial rollback snapshot edge cases', () => {
             const rootPath = path.join(tmpDir, 'project');
             const snapshotRoot = path.join(rootPath, 'snapshot');
 
-            // Create a nested directory tree
             const subDir = path.join(rootPath, 'config', 'nested');
             fs.mkdirSync(subDir, { recursive: true });
             fs.writeFileSync(path.join(rootPath, 'config', 'a.json'), '{"a":1}');
@@ -728,10 +790,6 @@ describe('Partial rollback snapshot edge cases', () => {
         }
     });
 });
-
-// =========================================================================
-// 5. LIFECYCLE LOCK CONTENTION DURING UPDATE/ROLLBACK
-// =========================================================================
 
 describe('Lifecycle lock contention during update/rollback', () => {
     const repoRoot = findRepoRoot();
@@ -961,10 +1019,6 @@ describe('Lifecycle lock contention during update/rollback', () => {
     });
 });
 
-// =========================================================================
-// 6. copyPathRecursive EDGE CASES
-// =========================================================================
-
 describe('copyPathRecursive edge cases', () => {
     it('copies single file', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-copy-edge-'));
@@ -1015,10 +1069,6 @@ describe('copyPathRecursive edge cases', () => {
     });
 });
 
-// =========================================================================
-// 7. FULL UPDATE THEN ROLLBACK WITH FILESYSTEM VERIFICATION
-// =========================================================================
-
 describe('Full update-then-rollback filesystem integrity', () => {
     const repoRoot = findRepoRoot();
 
@@ -1033,7 +1083,6 @@ describe('Full update-then-rollback filesystem integrity', () => {
             const keyFiles = ['CLAUDE.md', 'AGENTS.md', '.gitignore'];
             const before = snapshotKeyFiles(projectRoot, keyFiles);
 
-            // Run update
             const updateResult = runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1047,7 +1096,6 @@ describe('Full update-then-rollback filesystem integrity', () => {
             // Snapshot should be written
             assert.ok(fs.existsSync(path.join(projectRoot, updateResult.rollbackRecordsPath)));
 
-            // Now rollback
             const rollbackResult = await runRollback({
                 targetRoot: projectRoot,
                 bundleRoot
@@ -1070,12 +1118,11 @@ describe('Full update-then-rollback filesystem integrity', () => {
     it('removes files introduced by update when they did not exist before', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Ensure CLAUDE.md does NOT exist before update
-            const claudePath = path.join(projectRoot, 'CLAUDE.md');
-            if (fs.existsSync(claudePath)) fs.rmSync(claudePath);
-            assert.ok(!fs.existsSync(claudePath));
+            const agentsPath = path.join(projectRoot, 'AGENTS.md');
+            if (fs.existsSync(agentsPath)) fs.rmSync(agentsPath);
+            assert.ok(!fs.existsSync(agentsPath));
 
-            // Run update (will create CLAUDE.md)
+            // Run update (will create AGENTS.md)
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1084,8 +1131,7 @@ describe('Full update-then-rollback filesystem integrity', () => {
                 skipManifestValidation: true
             });
 
-            // CLAUDE.md should now exist
-            assert.ok(fs.existsSync(claudePath), 'Update should create CLAUDE.md');
+            assert.ok(fs.existsSync(agentsPath), 'Update should create AGENTS.md');
 
             // Rollback should remove it since it didn't exist before
             const rollbackResult = await runRollback({
@@ -1094,8 +1140,8 @@ describe('Full update-then-rollback filesystem integrity', () => {
             });
             assert.equal(rollbackResult.restoreStatus, 'SUCCESS');
 
-            // CLAUDE.md should be gone — it was not present pre-update
-            assert.ok(!fs.existsSync(claudePath),
+            // AGENTS.md should be gone — it was not present pre-update
+            assert.ok(!fs.existsSync(agentsPath),
                 'Files that did not exist before update must be removed by rollback');
         } finally {
             removePathRecursive(projectRoot);

@@ -5,7 +5,6 @@ import {
     buildBudgetForecast,
     buildBudgetComparison,
     resolveDepthEscalation,
-    formatBudgetForecastText,
     computeEffectiveDepth,
     resolveCompressionProfile,
     resolveRiskAwareDepth,
@@ -312,62 +311,6 @@ test('buildBudgetComparison with zero actuals', () => {
     assert.equal(comparison.forecast_accuracy_ratio, null);
     assert.equal(comparison.depth_escalated, true);
     assert.ok(comparison.summary_line.includes('escalated'));
-});
-
-
-test('formatBudgetForecastText includes key fields', () => {
-    const forecast = buildBudgetForecast({
-        taskId: 'T-030',
-        requestedDepth: 1,
-        effectiveDepth: 2,
-        pathMode: 'FULL_PATH',
-        changedFilesCount: 3,
-        changedLinesTotal: 80,
-        requiredReviews: { code: true, security: true },
-        tokenEconomyEnabled: true,
-        tokenEconomyEnabledDepths: [1, 2]
-    });
-    const text = formatBudgetForecastText(forecast);
-    assert.ok(text.includes('Budget Forecast:'));
-    assert.ok(text.includes('1 -> 2 (escalated)'));
-    assert.ok(text.includes('FULL_PATH'));
-    assert.ok(text.includes('code:'));
-    assert.ok(text.includes('security:'));
-    assert.ok(text.includes('Total forecast:'));
-    assert.ok(text.includes('Token economy savings estimate:'));
-    assert.ok(text.includes('Effective forecast:'));
-});
-
-test('formatBudgetForecastText no escalation and no token economy', () => {
-    const forecast = buildBudgetForecast({
-        taskId: 'T-031',
-        requestedDepth: 3,
-        effectiveDepth: 3,
-        pathMode: 'FULL_PATH',
-        changedFilesCount: 1,
-        changedLinesTotal: 10,
-        requiredReviews: { code: true },
-        tokenEconomyEnabled: true,
-        tokenEconomyEnabledDepths: [1, 2]
-    });
-    const text = formatBudgetForecastText(forecast);
-    assert.ok(text.includes('Depth: 3'));
-    assert.ok(!text.includes('escalated'));
-    assert.ok(!text.includes('Token economy savings'));
-});
-
-test('formatBudgetForecastText no reviews', () => {
-    const forecast = buildBudgetForecast({
-        taskId: 'T-032',
-        requestedDepth: 2,
-        effectiveDepth: 2,
-        pathMode: 'FAST_PATH',
-        changedFilesCount: 1,
-        changedLinesTotal: 5,
-        requiredReviews: {}
-    });
-    const text = formatBudgetForecastText(forecast);
-    assert.ok(text.includes('Required reviews: none'));
 });
 
 

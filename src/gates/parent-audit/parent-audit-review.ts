@@ -1,5 +1,6 @@
 import { parentRecordDigest, publishParentRecord, readParentRecord, withParentAuditMutation } from './parent-audit-auth';
 import { readParentCompletionContract } from './parent-audit-contract';
+import * as parentGraph from './parent-audit-graph';
 import { assertParentReviewInputCurrent, type ParentReviewerStart } from './parent-audit-inputs';
 import { readAcceptedParentAuditResult, readParentOutput, readParentReviewObservation, type ParentReviewObservation } from './parent-audit-evidence';
 import { materializeParentAuditFollowUp } from './parent-audit-follow-up';
@@ -9,7 +10,7 @@ export function completeParentAuditReview(root: string, taskId: string, identity
     return withParentAuditMutation(root, taskId, () => {
         const contract = readParentCompletionContract(root, taskId);
         if (!contract?.policy.audit_enabled) throw new Error('This parent has no aggregate review obligation.');
-        const existing = readAcceptedParentAuditResult(root, contract);
+        const existing = readAcceptedParentAuditResult(parentGraph, root, contract);
         if (existing) return existing;
         const input = readParentRecord<ParentReviewInput>(root, taskId, 'review-input');
         const started = readParentRecord<ParentReviewerStart>(root, taskId, 'review-start');
@@ -17,7 +18,7 @@ export function completeParentAuditReview(root: string, taskId: string, identity
             || started.input_sha256 !== parentRecordDigest(input) || started.reviewer_identity !== identity) {
             throw new Error('The current actual independent reviewer must return before aggregate finalization.');
         }
-        let observation = readParentReviewObservation(root, taskId, true);
+        let observation = readParentReviewObservation(parentGraph, root, taskId, true);
         assertParentReviewInputCurrent(root, input, observation !== null);
         if (!observation) {
             const result = readParentOutput(root, input);

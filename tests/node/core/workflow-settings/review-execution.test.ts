@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import test from 'node:test';
 import { buildDefaultWorkflowConfig } from '../../../../src/core/workflow-config';
 import { buildWorkflowSettingMetadata } from '../../../../src/core/workflow-setting-metadata';
 import { REVIEW_EXECUTION_SETTING_REGISTRY } from '../../../../src/core/workflow-settings/review-execution';
+import { resolveReviewExecutionPolicyConfigFromWorkflowConfig } from '../../../../src/core/review-execution-policy';
 
 const registry = REVIEW_EXECUTION_SETTING_REGISTRY;
 const id = 'review-execution-policy';
@@ -15,7 +18,7 @@ test('review-execution family retains its single workflow setting, four ordered 
     assert.equal(entry.value_type, 'enum');
     assert.equal(entry.exposure, 'operator-visible');
     assert.deepEqual(entry.owner, { kind: 'workflow', section: 'review-execution-policy' });
-    assert.equal(entry.default_value, 'strict_sequential');
+    assert.equal(entry.default_value, 'code_first_optional');
     assert.equal(entry.default_value, buildDefaultWorkflowConfig().review_execution_policy.mode);
     assert.deepEqual(entry.ui.options!.map(option => option.value), modes);
     assert.equal(entry.cli.flag, '--review-execution-policy');
@@ -52,10 +55,20 @@ test('presentation mutation cannot expand canonical modes or change frozen owner
     const entry = registry.require(id);
     assert.deepEqual(entry.ui.options!.map(option => option.value), modes);
     assert.equal(entry.ui.options![0].label, 'parallel all');
-    assert.equal(entry.default_value, 'strict_sequential');
+    assert.equal(entry.default_value, 'code_first_optional');
     assert.throws(() => registry.validate(id, 'legacy_test_downstream'), /Invalid value/);
     assert.throws(() => registry.validate(id, 'unknown'), /Invalid value/);
     for (const object of [registry.entries, entry, entry.owner, entry.ui, entry.ui.options, ...entry.ui.options!]) {
         assert.ok(Object.isFrozen(object));
     }
+});
+
+test('the default workflow config and the shipped template resolve to code_first_optional; explicit modes stay', () => {
+    const templateWorkflowConfig = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'template/config/workflow-config.json'), 'utf8'));
+    assert.equal(buildDefaultWorkflowConfig().review_execution_policy.mode, 'code_first_optional');
+    assert.equal(templateWorkflowConfig.review_execution_policy.mode, 'code_first_optional');
+    assert.deepEqual(resolveReviewExecutionPolicyConfigFromWorkflowConfig({}), { mode: 'code_first_optional' });
+    assert.deepEqual(resolveReviewExecutionPolicyConfigFromWorkflowConfig(templateWorkflowConfig), { mode: 'code_first_optional' });
+    assert.deepEqual(resolveReviewExecutionPolicyConfigFromWorkflowConfig({ review_execution_policy: { mode: 'strict_sequential' } }),
+        { mode: 'strict_sequential' });
 });

@@ -227,10 +227,6 @@ const LEGACY_INDENTED_CONTINUATION_30 = TEMPLATE_30.replace(
     '- Prefer intent-first helper names such as `resolve*`, `read*`, `parse*`,\n  `build*`, `format*`, and `print*`.\n  Keep transport adapters suffixed with `Gateway` so boundary wiring stays obvious.'
 );
 
-// ──────────────────────────────────────────────────
-// Unit tests for detection helpers
-// ──────────────────────────────────────────────────
-
 describe('getMeaningfulLines', () => {
     test('strips HTML comments and empty lines', () => {
         const text = '# Heading\n\n<!-- comment -->\n\nReal content here.\n';
@@ -405,10 +401,6 @@ describe('extractMigrationContent', () => {
     });
 });
 
-// ──────────────────────────────────────────────────
-// Integration tests via migrateContextRulesToProjectMemory
-// ──────────────────────────────────────────────────
-
 describe('migrateContextRulesToProjectMemory', () => {
     const repoRoot = findRepoRoot();
 
@@ -471,11 +463,9 @@ describe('migrateContextRulesToProjectMemory', () => {
     test('migrates user-authored content from legacy context rules', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // Seed project-memory with templates
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             copyDirRecursive(path.join(bundleRoot, 'template', 'docs', 'project-memory'), pmDir);
 
-            // Place user-authored legacy rule
             const legacyDir = path.join(projectRoot, 'docs', 'agent-rules');
             fs.mkdirSync(legacyDir, { recursive: true });
             fs.writeFileSync(path.join(legacyDir, '10-project-context.md'), USER_AUTHORED_10, 'utf8');
@@ -494,7 +484,6 @@ describe('migrateContextRulesToProjectMemory', () => {
             assert.equal(migrated10.memoryFile, 'context.md');
             assert.equal(migrated10.origin, 'legacy-docs');
 
-            // Verify content was written
             const contextContent = fs.readFileSync(path.join(pmDir, 'context.md'), 'utf8');
             assert.ok(contextContent.includes('e-commerce platform'), 'migrated content must be present');
             assert.ok(contextContent.includes('Migrated from agent-rules'), 'provenance comment must be present');
@@ -506,7 +495,6 @@ describe('migrateContextRulesToProjectMemory', () => {
     test('migrates from live-existing context rules', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // Seed project-memory with templates
             const pmDir = path.join(bundleRoot, 'live', 'docs', 'project-memory');
             copyDirRecursive(path.join(bundleRoot, 'template', 'docs', 'project-memory'), pmDir);
 
@@ -804,17 +792,12 @@ describe('migrateContextRulesToProjectMemory', () => {
     });
 });
 
-// ──────────────────────────────────────────────────
-// Integration: migration through runInit
-// ──────────────────────────────────────────────────
-
 describe('runInit with project-memory migration', () => {
     const repoRoot = findRepoRoot();
 
     test('includes migration in init report', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // First init to seed project-memory
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -823,7 +806,6 @@ describe('runInit with project-memory migration', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // Place legacy user-authored rule
             const legacyDir = path.join(projectRoot, 'docs', 'agent-rules');
             fs.mkdirSync(legacyDir, { recursive: true });
             fs.writeFileSync(path.join(legacyDir, '10-project-context.md'), USER_AUTHORED_10, 'utf8');
@@ -855,7 +837,6 @@ describe('runInit with project-memory migration', () => {
     test('migration runs exactly once across multiple inits', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // First init — seeds project-memory
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -864,7 +845,6 @@ describe('runInit with project-memory migration', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // Place legacy user-authored rule
             const legacyDir = path.join(projectRoot, 'docs', 'agent-rules');
             fs.mkdirSync(legacyDir, { recursive: true });
             fs.writeFileSync(path.join(legacyDir, '10-project-context.md'), USER_AUTHORED_10, 'utf8');
@@ -901,7 +881,6 @@ describe('runInit with project-memory migration', () => {
     test('migrated content appears in 15-project-memory.md summary', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            // First init — seeds project-memory
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -910,7 +889,6 @@ describe('runInit with project-memory migration', () => {
                 sourceOfTruth: 'Claude'
             });
 
-            // Place legacy user-authored rule
             const legacyDir = path.join(projectRoot, 'docs', 'agent-rules');
             fs.mkdirSync(legacyDir, { recursive: true });
             fs.writeFileSync(path.join(legacyDir, '10-project-context.md'), USER_AUTHORED_10, 'utf8');
@@ -939,10 +917,6 @@ describe('runInit with project-memory migration', () => {
         }
     });
 });
-
-// ──────────────────────────────────────────────────
-// Report builder
-// ──────────────────────────────────────────────────
 
 describe('buildMigrationReportLines', () => {
     test('reports already_migrated status', () => {

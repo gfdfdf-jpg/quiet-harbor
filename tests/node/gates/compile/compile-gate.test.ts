@@ -7,6 +7,10 @@ import {
     getCompileCommands,
     getCompileCommandContractHints,
     validateCompileGateCommand,
+    retainedTaskCompileDeclaration,
+    taskCompileDeclaration,
+    taskCompileCommands,
+    hasConfiguredCompileAuthority,
     getOutputStats,
     getWorkspaceSnapshot,
     extractNewPathFromNumstat
@@ -18,6 +22,45 @@ import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../../../src/core/constant
 import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
 
 describe('gates/compile-gate', () => {
+    it('adds task compilation to the configured mandatory build, including after refresh', () => {
+        const configured = 'mvn -q compile';
+        const additional = 'opaque-compiler other/module';
+        assert.deepEqual(taskCompileDeclaration(configured, undefined, configured), { kind: 'command', command: configured });
+        const declaration = taskCompileDeclaration(additional, undefined, configured);
+        assert.deepEqual(declaration, { kind: 'command', command: additional });
+        assert.deepEqual(taskCompileCommands(configured, declaration), [configured, additional]);
+        assert.deepEqual(taskCompileCommands(configured, taskCompileDeclaration(configured, undefined, configured)), [configured]);
+        const native = { actor: 'gate', event_type: 'COMPILE_GATE_PASSED', integrity: { task_sequence: 10 }, details: {
+            compile_command_source: 'task_local', compile_declaration: declaration } };
+        const refreshed = [native, { actor: 'gate', event_type: 'PREFLIGHT_CLASSIFIED' }];
+        const retained = retainedTaskCompileDeclaration(refreshed, configured);
+        assert.deepEqual(taskCompileCommands(configured, retained), [configured, additional]);
+        assert.deepEqual(taskCompileCommands('mvn -q test-compile', retained), ['mvn -q test-compile', additional]);
+        assert.deepEqual(taskCompileCommands(null, retained), [additional]);
+        const evidence = { ...native.details, compile_commands: [configured, additional] };
+        assert.equal(hasConfiguredCompileAuthority(evidence, configured), true);
+        for (const compile_commands of [[additional], [configured], [additional, configured]])
+            assert.equal(hasConfiguredCompileAuthority({ ...evidence, compile_commands }, configured), false);
+        assert.equal(hasConfiguredCompileAuthority(evidence, 'mvn -q test-compile'), false);
+    });
+
+    it('retains a native task compile declaration across coherent refreshes without reusing success', () => {
+        const declaration = { kind: 'command', command: 'opaque-compiler product/behavior.zsrc' };
+        const native = { actor: 'gate', event_type: 'COMPILE_GATE_PASSED', integrity: { task_sequence: 10 }, details: {
+            compile_command_source: 'task_local', compile_declaration: declaration } };
+        const refreshed = [native, { actor: 'gate', event_type: 'TASK_MODE_ENTERED' }, { actor: 'gate', event_type: 'PREFLIGHT_CLASSIFIED' }];
+        assert.deepEqual(retainedTaskCompileDeclaration(refreshed), declaration);
+        assert.deepEqual(retainedTaskCompileDeclaration([{ ...native, event_type: 'COMPILE_GATE_FAILED' }]), declaration,
+            'A declaration can be retried; its result is never reused');
+        for (const event_type of ['TASK_RESET', 'TASK_DISCARDED'])
+            assert.equal(retainedTaskCompileDeclaration([...refreshed, { actor: 'gate', event_type }]), null);
+        assert.equal(retainedTaskCompileDeclaration([{ ...native, actor: 'agent' }]), null);
+        assert.equal(retainedTaskCompileDeclaration([{ ...native, integrity: undefined }]), null, 'Unsigned legacy prefixes cannot declare a command');
+        assert.equal(retainedTaskCompileDeclaration([native, { ...native, details: {} }]), null);
+        assert.throws(() => retainedTaskCompileDeclaration([{ ...native, details: {
+            compile_command_source: 'task_local', compile_declaration: { kind: 'command', command: 'opaque | other' } } }]));
+    });
+
     it('uses the configured compile purpose consistently for known and opaque task names', () => {
         for (const command of ['gradle build', 'loom build', 'mvn package', 'proof-driver --stage package']) {
             assert.doesNotThrow(() => validateCompileGateCommand(command, 'configured compile slot', {
@@ -419,17 +462,17 @@ describe('gates/compile-gate', () => {
             }
         });
 
-        it('rejects configured full-suite shell-call segments before expanding their commands', () => {
+        it('rejects configured task-test shell-call segments before expanding their commands', () => {
             assert.ok(getCompileCommandContractHints('npm run build && npm exec --call custom-suite',
                 { fullSuiteCommand: 'npm exec --call custom-suite' })
-                .includes('matches the configured full-suite validation command'));
+                .includes('matches the configured task-test validation command'));
             for (const suite of ['npm exec --call custom-suite', 'npm x -c custom-suite', 'npx -c custom-suite',
                 'corepack npm exec --call custom-suite', 'pnpm -c exec custom-suite', 'pnpx -c custom-suite']) {
                 for (const command of [suite + ' && custom-builder', 'custom-builder && ' + suite]) {
                     assert.ok(getCompileCommandContractHints(command, { fullSuiteCommand: suite })
-                        .includes('matches the configured full-suite validation command'), command);
+                        .includes('matches the configured task-test validation command'), command);
                     assert.throws(() => validateCompileGateCommand(command, 'test', { fullSuiteCommand: suite }),
-                        /configured full-suite validation command/i);
+                        /configured task-test validation command/i);
                     assert.doesNotThrow(() => validateCompileGateCommand(command, 'test',
                         { fullSuiteCommand: suite, allowFullTestCompileCommand: true,
                             allowFullTestCompileCommandReason: 'explicit approved override' }));
@@ -561,13 +604,13 @@ describe('gates/compile-gate', () => {
             assert.ok(getCompileCommandContractHints('wsl -e mvn -DskipTests package && wsl -e mvn verify').length > 0);
         });
 
-        it('rejects configured full-suite identities through transparent executable wrappers', () => {
+        it('rejects configured task-test identities through transparent executable wrappers', () => {
             const suite = 'custom-suite --mode verify';
             for (const prefix of ['npm exec --', 'npx --yes', 'corepack npm exec --', 'env MODE=build nice -n 5',
                 'wsl --exec', 'wsl --distribution Ubuntu -e npm exec --']) {
                 for (const command of [prefix + ' ' + suite, 'npm run build && ' + prefix + ' ' + suite]) {
                     assert.ok(getCompileCommandContractHints(command, { fullSuiteCommand: suite })
-                        .includes('matches the configured full-suite validation command'), command);
+                        .includes('matches the configured task-test validation command'), command);
                 }
             }
             assert.deepEqual(getCompileCommandContractHints('wsl -e custom-builder --label "' + suite + '"',
@@ -579,12 +622,12 @@ describe('gates/compile-gate', () => {
         it('rejects configured runner suites at intermediate executable boundaries', () => {
             const suite = 'npm exec -- custom-suite --mode verify';
             assert.ok(getCompileCommandContractHints('corepack ' + suite, { fullSuiteCommand: suite })
-                .includes('matches the configured full-suite validation command'));
+                .includes('matches the configured task-test validation command'));
             for (const prefix of ['corepack', 'env MODE=build nice -n 5', 'npx --yes', 'pnpm exec --',
                 'wsl --distribution Ubuntu -e corepack']) {
                 for (const command of [prefix + ' ' + suite, 'custom-builder && ' + prefix + ' ' + suite]) {
                     assert.throws(() => validateCompileGateCommand(command, 'test', { fullSuiteCommand: suite }),
-                        /configured full-suite validation command/i, command);
+                        /configured task-test validation command/i, command);
                     assert.doesNotThrow(() => validateCompileGateCommand(command, 'test', {
                         fullSuiteCommand: suite, allowFullTestCompileCommand: true,
                         allowFullTestCompileCommandReason: 'explicit approved override'
@@ -601,13 +644,13 @@ describe('gates/compile-gate', () => {
         it('rejects configured executable-string suites at intermediate runner boundaries', () => {
             assert.ok(getCompileCommandContractHints('corepack npm exec --call custom-suite',
                 { fullSuiteCommand: 'npm exec --call custom-suite' })
-                .includes('matches the configured full-suite validation command'));
+                .includes('matches the configured task-test validation command'));
             for (const suite of ['npm exec --call custom-suite', 'npm x -c custom-suite', 'npx -c custom-suite',
                 'pnpm -c exec custom-suite', 'pnpx -c custom-suite']) {
                 for (const prefix of ['corepack', 'env MODE=build nice -n 5', 'wsl --exec corepack']) {
                     const command = prefix + ' ' + suite;
                     assert.throws(() => validateCompileGateCommand(command, 'test', { fullSuiteCommand: suite }),
-                        /configured full-suite validation command/i, command);
+                        /configured task-test validation command/i, command);
                 }
                 assert.deepEqual(getCompileCommandContractHints('custom-builder "' + suite + '"',
                     { fullSuiteCommand: suite }), [], suite);
@@ -630,10 +673,10 @@ describe('gates/compile-gate', () => {
             ));
         });
 
-        it('checks the configured full-suite command inside every chain segment', () => {
+        it('checks the configured task-test command inside every chain segment', () => {
             assert.ok(getCompileCommandContractHints('npm run build && npm run verify', {
                 fullSuiteCommand: 'npm run verify'
-            }).some((violation) => violation.includes('configured full-suite')));
+            }).some((violation) => violation.includes('configured task-test')));
         });
 
         for (const command of ['npm run build | npm run typecheck', 'npm run build;', 'npm run build &&',
@@ -828,7 +871,7 @@ describe('gates/compile-gate', () => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         });
 
-        it('rejects commands matching configured full-suite validation command', () => {
+        it('rejects commands matching configured task-test validation command', () => {
             const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compile-gate-'));
             const filePath = path.join(tmpDir, 'commands.md');
             fs.writeFileSync(filePath, [
@@ -840,7 +883,7 @@ describe('gates/compile-gate', () => {
 
             assert.throws(
                 () => getCompileCommands(filePath, { fullSuiteCommand: 'npm run verify' }),
-                /matches the configured full-suite validation command/i
+                /matches the configured task-test validation command/i
             );
             fs.rmSync(tmpDir, { recursive: true, force: true });
         });

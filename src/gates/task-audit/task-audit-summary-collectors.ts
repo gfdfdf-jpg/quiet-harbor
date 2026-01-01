@@ -3,19 +3,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
 import { joinOrchestratorPath, resolvePathInsideRepo, toPosix } from '../shared/helpers';
-import {
-    computeOptionalSkillTaskTextSha256,
-    buildCurrentCycleOptionalSkillActivationIndex,
-    buildCurrentCycleOptionalSkillDeclineIndex,
-    getActivatedCurrentCycleOptionalSkillReferenceLoads,
-    getOptionalSkillSelectionArtifactViolations,
-    isOptionalSkillSelectionPolicyConfigured,
-    normalizeOptionalSkillPathEvidenceSource,
-    normalizeOptionalSkillSelectionPhase,
-    readOptionalSkillSelectionPolicyConfig,
-    type OptionalSkillSelectionArtifactData,
-    type OptionalSkillSelectionTimelineEvidence
-} from '../../runtime/optional-skill-selection';
 import type { DomainScopeFingerprints } from '../scope/domain-scope-fingerprints';
 import type { TaskQueueEntry } from '../../core/task-queue-read';
 
@@ -36,6 +23,10 @@ export {
     readReviewTrustSummaryFromReviewGate,
     type FinalCloseoutReviewTrustSummary
 } from './task-audit-summary-review-trust';
+export {
+    readOptionalSkillsSummary,
+    type FinalCloseoutOptionalSkillsSummary
+} from './task-audit-summary-optional-skills';
 export {
     buildReviewIntegrityAttestation,
     collectReviewAuthorshipAttestationIssues,
@@ -77,6 +68,8 @@ export interface FinalReportContract {
     commit_command_template: string;
     commit_command_suggestion: string;
     commit_question: string;
+    /** Present only when the project allows local commits, so the commit needs no question and no approval. */
+    local_commit_enabled?: true;
 }
 
 export interface FinalCloseoutArtifactPaths {
@@ -153,20 +146,6 @@ export interface FinalCloseoutAuditedScopeProvenance {
         scope_content_sha256: string | null;
         scope_sha256: string | null;
     } | null;
-}
-
-export interface FinalCloseoutOptionalSkillsSummary {
-    policy_mode: string | null;
-    decision: string | null;
-    selection_phase?: string | null;
-    path_evidence_source?: string | null;
-    post_diff_self_check?: boolean;
-    selected_skill_ids: string[];
-    used_skill_ids: string[];
-    declined_skill_ids?: string[];
-    recommended_missing_pack_ids: string[];
-    as_is_reason: string | null;
-    visible_summary_line: string | null;
 }
 
 export interface ProfileReviewDecisionSummary {
@@ -265,168 +244,6 @@ export function readDocImpactSummary(docImpact: Record<string, unknown> | null):
         behavior_changed: docImpact?.behavior_changed === true,
         changelog_updated: docImpact?.changelog_updated === true,
         docs_updated: docsUpdated
-    };
-}
-
-export function readOptionalSkillsSummary(
-    bundleRoot: string,
-    preflightPath: string,
-    preflightSha256: string | null,
-    currentTaskText: string | null,
-    invalidateOnMissingTaskRow: boolean,
-    optionalSkillsPath: string,
-    optionalSkills: Record<string, unknown> | null,
-    timelineEvidence: OptionalSkillSelectionTimelineEvidence
-): FinalCloseoutOptionalSkillsSummary | null {
-    if (!optionalSkills) {
-        if (isOptionalSkillSelectionPolicyConfigured(bundleRoot)) {
-            const policyMode = readOptionalSkillSelectionPolicyConfig(bundleRoot).mode;
-            if (policyMode === 'off') {
-                return {
-                    policy_mode: policyMode,
-                    decision: 'as_is',
-                    selected_skill_ids: [],
-                    used_skill_ids: [],
-                    declined_skill_ids: [],
-                    recommended_missing_pack_ids: [],
-                    as_is_reason: 'policy_off',
-                    visible_summary_line: 'Optional skills: as_is (reason: policy_off)'
-                };
-            }
-        }
-        return null;
-    }
-    const artifactPolicyMode = String(optionalSkills.policy_mode || '').trim() || null;
-    if (!preflightSha256) {
-        return {
-            policy_mode: artifactPolicyMode,
-            decision: 'invalidated',
-            selected_skill_ids: [],
-            used_skill_ids: [],
-            declined_skill_ids: [],
-            recommended_missing_pack_ids: [],
-            as_is_reason: 'artifact_drift',
-            visible_summary_line: 'Optional skills: unavailable (reason: artifact_drift)'
-        };
-    }
-    const artifact = {
-        artifactPath: optionalSkillsPath,
-        payload: optionalSkills
-    } as unknown as OptionalSkillSelectionArtifactData;
-    const validationOptions: Parameters<typeof getOptionalSkillSelectionArtifactViolations>[2] = {
-        requireMaterializedArtifact: true,
-        expectedPreflightPath: preflightPath,
-        expectedPreflightSha256: preflightSha256,
-        validateAgainstCurrentHeadlines: false,
-        validateAgainstCurrentInventory: false
-    };
-    if (currentTaskText != null) {
-        validationOptions.expectedTaskTextSha256 = computeOptionalSkillTaskTextSha256(String(currentTaskText || ''));
-    } else if (invalidateOnMissingTaskRow) {
-        validationOptions.expectedTaskTextSha256 = null;
-    }
-    const violations = getOptionalSkillSelectionArtifactViolations(bundleRoot, artifact, validationOptions);
-    if (violations.length > 0) {
-        return {
-            policy_mode: artifactPolicyMode,
-            decision: 'invalidated',
-            selected_skill_ids: [],
-            used_skill_ids: [],
-            declined_skill_ids: [],
-            recommended_missing_pack_ids: [],
-            as_is_reason: 'artifact_drift',
-            visible_summary_line: 'Optional skills: unavailable (reason: artifact_drift)'
-        };
-    }
-    const selectedSkillIds = Array.isArray(optionalSkills.selected_installed_skills)
-        ? optionalSkills.selected_installed_skills
-            .map((entry) => {
-                if (!entry || typeof entry !== 'object') {
-                    return null;
-                }
-                return String((entry as Record<string, unknown>).id || '').trim() || null;
-            })
-            .filter((entry): entry is string => !!entry)
-        : [];
-    const recommendedMissingPackIds = Array.isArray(optionalSkills.recommended_missing_packs)
-        ? optionalSkills.recommended_missing_packs
-            .map((entry) => {
-                if (!entry || typeof entry !== 'object') {
-                    return null;
-                }
-                return String((entry as Record<string, unknown>).id || '').trim() || null;
-            })
-            .filter((entry): entry is string => !!entry)
-        : [];
-    const visibleSummaryLine = String(optionalSkills.visible_summary_line || '').trim() || null;
-    const selectionPhase = normalizeOptionalSkillSelectionPhase(
-        optionalSkills.selection_phase,
-        'pre_implementation'
-    );
-    const pathEvidenceSource = normalizeOptionalSkillPathEvidenceSource(
-        optionalSkills.path_evidence_source,
-        selectionPhase === 'post_diff' ? 'actual_changed_files' : 'none'
-    );
-    const postDiffSelfCheck = selectionPhase === 'post_diff' && selectedSkillIds.length > 0;
-    if (timelineEvidence.invalidJson) {
-        return {
-            policy_mode: artifactPolicyMode,
-            decision: 'unavailable',
-            selection_phase: selectionPhase,
-            path_evidence_source: pathEvidenceSource,
-            post_diff_self_check: postDiffSelfCheck,
-            selected_skill_ids: selectedSkillIds,
-            used_skill_ids: [],
-            declined_skill_ids: [],
-            recommended_missing_pack_ids: recommendedMissingPackIds,
-            as_is_reason: 'task_events_integrity',
-            visible_summary_line: 'Optional skills: unavailable (reason: task_events_integrity)'
-        };
-    }
-    const currentCycleReferenceLoads = getActivatedCurrentCycleOptionalSkillReferenceLoads(artifact.payload, timelineEvidence);
-    const currentCycleActivationIndex = buildCurrentCycleOptionalSkillActivationIndex(artifact.payload, timelineEvidence);
-    const currentCycleDeclineIndex = buildCurrentCycleOptionalSkillDeclineIndex(artifact.payload, timelineEvidence);
-    const usedSkillIds = selectedSkillIds.filter((entry) => (
-        currentCycleActivationIndex.has(entry)
-        || currentCycleReferenceLoads.some((load) => load.skillId === entry)
-    ));
-    const declinedSkillIds = selectedSkillIds.filter((entry) => (
-        currentCycleDeclineIndex.has(entry)
-        && !usedSkillIds.includes(entry)
-    ));
-    let usageSummaryLine = visibleSummaryLine;
-    const reasonMatch = visibleSummaryLine?.match(/\(reason:\s*([^)]+)\)\s*$/i);
-    const reasonSuffix = reasonMatch?.[1]?.trim();
-    if (selectedSkillIds.length > 0 && usedSkillIds.length === 0) {
-        usageSummaryLine = postDiffSelfCheck
-            ? reasonSuffix
-                ? `Optional skills: post_diff_self_check (suggested: ${selectedSkillIds.join(', ')}, reason: ${reasonSuffix})`
-                : `Optional skills: post_diff_self_check (suggested: ${selectedSkillIds.join(', ')})`
-            : reasonSuffix
-            && declinedSkillIds.length > 0
-            ? `Optional skills: none_used (declined: ${declinedSkillIds.join(', ')}, reason: ${reasonSuffix})`
-            : declinedSkillIds.length > 0
-            ? `Optional skills: none_used (declined: ${declinedSkillIds.join(', ')})`
-            : reasonSuffix
-            ? `Optional skills: none_used (selected: ${selectedSkillIds.join(', ')}, reason: ${reasonSuffix})`
-            : `Optional skills: none_used (selected: ${selectedSkillIds.join(', ')})`;
-    } else if (usedSkillIds.length > 0 && usedSkillIds.length !== selectedSkillIds.length) {
-        usageSummaryLine = reasonSuffix
-            ? `Optional skills: ${usedSkillIds.join(', ')} (reason: ${reasonSuffix})`
-            : `Optional skills: ${usedSkillIds.join(', ')}`;
-    }
-    return {
-        policy_mode: artifactPolicyMode,
-        decision: String(optionalSkills.decision || '').trim() || null,
-        selection_phase: selectionPhase,
-        path_evidence_source: pathEvidenceSource,
-        post_diff_self_check: postDiffSelfCheck,
-        selected_skill_ids: selectedSkillIds,
-        used_skill_ids: usedSkillIds,
-        declined_skill_ids: declinedSkillIds,
-        recommended_missing_pack_ids: recommendedMissingPackIds,
-        as_is_reason: String(optionalSkills.as_is_reason || '').trim() || null,
-        visible_summary_line: usageSummaryLine
     };
 }
 

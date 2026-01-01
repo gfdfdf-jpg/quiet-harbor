@@ -16,7 +16,7 @@ interface MarkerLease {
 // The JSON record is inspectable recovery metadata, never an issued handle.
 const leases = new WeakMap<object, MarkerLease>();
 const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
-function changed(): Error { return new Error('Full-suite run marker owner or generation changed; mutation rejected.'); }
+function changed(): Error { return new Error('Task-test run marker owner or generation changed; mutation rejected.'); }
 function sameObject(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
     return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode
         && left.birthtimeNs === right.birthtimeNs;
@@ -68,7 +68,7 @@ function openLease(root: string, file: string, content: string): MarkerLease {
     try { fd = fs.openSync(file, 'wx+', 0o600); }
     catch (error: unknown) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-            throw new Error('Full-suite run marker occupied; inspect it and use native recovery before retrying.', { cause: error });
+            throw new Error('Task-test run marker occupied; inspect it and use native recovery before retrying.', { cause: error });
         }
         throw error;
     }

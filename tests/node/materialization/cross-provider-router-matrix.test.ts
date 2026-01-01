@@ -57,10 +57,6 @@ const MANDATORY_GATE_SEQUENCE = [
     'gate completion-gate'
 ];
 
-// ===========================================================================
-// 1. Root-entrypoint-only flows
-// ===========================================================================
-
 describe('cross-provider-router-matrix: root-entrypoint canonical blocks', () => {
     for (const provider of ALL_PROVIDERS) {
         const canonicalFile = getCanonicalEntrypointFile(provider);
@@ -99,6 +95,7 @@ describe('cross-provider-router-matrix: root-entrypoint canonical blocks', () =>
             const block = buildCanonicalManagedBlock(canonicalFile, canonicalRuleIndexTemplateContent);
             assert.ok(block.includes('Execute task <task-id> from TASK.md strictly through the orchestrator.'));
             assert.ok(block.includes('Use `next-step` as the navigator'));
+            assert.ok(block.includes('recommended composite command when offered, otherwise its single-step command'));
             assert.ok(block.includes('launch a sub-agent using your internal tools'));
             assert.ok(block.includes('do not present `depth=<1|2|3>` as normal user task-start guidance'));
             assert.ok(!block.includes('strictly through all mandatory orchestrator gates'));
@@ -119,18 +116,19 @@ describe('cross-provider-router-matrix: root-entrypoint canonical blocks', () =>
             );
         });
 
-        it(`${provider}: canonical block renders provider list from registry`, () => {
+        it(`${provider}: canonical block accepts a self-declared client without listing providers`, () => {
             const block = buildCanonicalManagedBlock(canonicalFile, canonicalRuleIndexTemplateContent);
-            assert.ok(block.includes(`(\`${formatProviderIdList('`, `')}\`)`));
+            assert.match(block, /replace `<provider>` with your own client name/u);
+            assert.ok(!block.includes(`(\`${formatProviderIdList('`, `')}\`)`));
             assert.ok(!block.includes('{{SOURCE_OF_TRUTH_VALUES}}'));
         });
 
-        it(`${provider}: canonical block references all provider bridge paths`, () => {
+        it(`${provider}: canonical block omits retired bridge paths`, () => {
             const block = buildCanonicalManagedBlock(canonicalFile, canonicalRuleIndexTemplateContent);
             for (const bp of BRIDGE_PATHS) {
                 assert.ok(
-                    block.includes(bp),
-                    `${provider}: canonical block missing bridge path: ${bp}`
+                    !block.includes(bp),
+                    `${provider}: canonical block contains retired bridge path: ${bp}`
                 );
             }
         });
@@ -142,10 +140,6 @@ describe('cross-provider-router-matrix: root-entrypoint canonical blocks', () =>
         });
     }
 });
-
-// ===========================================================================
-// 2. Redirect (non-canonical) entrypoint flows
-// ===========================================================================
 
 describe('cross-provider-router-matrix: redirect entrypoint blocks', () => {
     for (const provider of ALL_PROVIDERS) {
@@ -195,10 +189,6 @@ describe('cross-provider-router-matrix: redirect entrypoint blocks', () => {
     });
 });
 
-// ===========================================================================
-// 3. Provider-bridge flows
-// ===========================================================================
-
 describe('cross-provider-router-matrix: provider orchestrator bridges', () => {
     for (const profile of PROVIDER_BRIDGE_PROFILES) {
         const { providerLabel, orchestratorRelativePath } = profile;
@@ -240,13 +230,17 @@ describe('cross-provider-router-matrix: provider orchestrator bridges', () => {
                 assert.ok(content.includes('Garda captures my mind'));
             });
 
-            it(`${providerLabel} bridge (SoT=${sot}): references orchestration skill`, () => {
+            it(`${providerLabel} bridge (SoT=${sot}): routes to the canonical workflow rules, not a retired skill`, () => {
                 const content = buildProviderOrchestratorAgentContent(
                     providerLabel, canonicalFile, orchestratorRelativePath
                 );
                 assert.ok(
-                    content.includes('garda-agent-orchestrator/live/skills/orchestration/SKILL.md'),
-                    `${providerLabel} bridge missing orchestration skill reference`
+                    content.includes('garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md'),
+                    `${providerLabel} bridge missing canonical workflow rules reference`
+                );
+                assert.ok(
+                    !/live\/skills\/orchestration(?:-depth1)?\//u.test(content),
+                    `${providerLabel} bridge still references a retired orchestration skill`
                 );
             });
         }
@@ -401,10 +395,6 @@ describe('cross-provider-router-matrix: provider orchestrator bridges', () => {
     });
 });
 
-// ===========================================================================
-// 4. Shared start-task workflow router
-// ===========================================================================
-
 describe('cross-provider-router-matrix: shared start-task workflow', () => {
     for (const provider of ALL_PROVIDERS) {
         const canonicalFile = getCanonicalEntrypointFile(provider);
@@ -457,17 +447,13 @@ describe('cross-provider-router-matrix: shared start-task workflow', () => {
     });
 });
 
-// ===========================================================================
-// 5. GitHub skill bridge coverage
-// ===========================================================================
-
 describe('cross-provider-router-matrix: GitHub skill bridges', () => {
     it('covers all 10 expected skill bridge profiles', () => {
         assert.equal(SKILL_BRIDGE_PROFILES.length, 10);
     });
 
     const expectedSkills = [
-        { keyword: 'reviewer', skillFragment: 'orchestration/SKILL.md' },
+        { keyword: 'reviewer', skillFragment: 'live/skills/<required-review-skill>/SKILL.md' },
         { keyword: 'code-review', skillFragment: 'code-review/SKILL.md' },
         { keyword: 'db-review', skillFragment: 'db-review/SKILL.md' },
         { keyword: 'security-review', skillFragment: 'security-review/SKILL.md' },
@@ -475,7 +461,7 @@ describe('cross-provider-router-matrix: GitHub skill bridges', () => {
         { keyword: 'api-review', skillFragment: 'api-contract-review/SKILL.md' },
         { keyword: 'test-review', skillFragment: 'testing-strategy/SKILL.md' },
         { keyword: 'performance-review', skillFragment: 'performance-review/SKILL.md' },
-        { keyword: 'infra-review', skillFragment: 'devops-k8s/SKILL.md' },
+        { keyword: 'infra-review', skillFragment: 'infra-review/SKILL.md' },
         { keyword: 'dependency-review', skillFragment: 'dependency-review/SKILL.md' }
     ];
 
@@ -533,13 +519,13 @@ describe('cross-provider-router-matrix: GitHub skill bridges', () => {
         }
     });
 
-    it('all skill bridges reference .github/agents/orchestrator.md', () => {
+    it('all skill bridges route through Copilot instructions', () => {
         for (const profile of SKILL_BRIDGE_PROFILES) {
             const content = buildGitHubSkillBridgeAgentContent(
                 profile.profileTitle, 'CLAUDE.md',
                 profile.skillPath, profile.reviewRequirement, profile.capabilityFlag
             );
-            assert.ok(content.includes('.github/agents/orchestrator.md'));
+            assert.ok(content.includes('.github/copilot-instructions.md'));
         }
     });
 
@@ -557,16 +543,11 @@ describe('cross-provider-router-matrix: GitHub skill bridges', () => {
     });
 });
 
-// ===========================================================================
-// 6. Mixed active-agent setups
-// ===========================================================================
-
 describe('cross-provider-router-matrix: mixed active-agent setups', () => {
-    it('single provider produces single-element active list', () => {
+    it('single provider activates its native entrypoint and any canonical import', () => {
         for (const sot of ALL_PROVIDERS) {
             const files = getActiveAgentEntrypointFiles('', sot);
-            assert.equal(files.length, 1);
-            assert.equal(files[0], getCanonicalEntrypointFile(sot));
+            assert.deepEqual(files, sot === 'Claude' ? ['CLAUDE.md', 'AGENTS.md'] : [getCanonicalEntrypointFile(sot)]);
         }
     });
 
@@ -587,12 +568,14 @@ describe('cross-provider-router-matrix: mixed active-agent setups', () => {
         const active = getActiveAgentEntrypointFiles(
             'CLAUDE.md, AGENTS.md, .github/copilot-instructions.md', 'Claude'
         );
-        const canonicalFile = 'CLAUDE.md';
+        const canonicalFile = 'AGENTS.md';
 
         for (const file of active) {
             if (file === canonicalFile) {
                 const block = buildCanonicalManagedBlock(file, canonicalRuleIndexTemplateContent);
                 assert.ok(block.includes(`# ${file}`));
+            } else if (file === 'CLAUDE.md') {
+                assert.equal(buildRedirectManagedBlock(file, canonicalFile, BRIDGE_PATHS), '@AGENTS.md');
             } else {
                 const redirect = buildRedirectManagedBlock(file, canonicalFile, BRIDGE_PATHS);
                 assert.ok(redirect.includes(`# ${file}`));
@@ -601,18 +584,18 @@ describe('cross-provider-router-matrix: mixed active-agent setups', () => {
         }
     });
 
-    it('canonical entrypoint always includes all bridge paths regardless of active set', () => {
+    it('canonical entrypoint uses the shared workflow without provider bridges', () => {
         const block = buildCanonicalManagedBlock('QWEN.md', canonicalRuleIndexTemplateContent);
         for (const bp of BRIDGE_PATHS) {
-            assert.ok(block.includes(bp), `Canonical QWEN.md missing bridge path: ${bp}`);
+            assert.ok(!block.includes(bp), `Canonical QWEN.md contains retired bridge path: ${bp}`);
         }
     });
 
     it('redirect entrypoints adapt bridge lines to provided bridge paths', () => {
-        const singleBridge = ['.github/agents/orchestrator.md'];
+        const singleBridge = ['.windsurf/agents/orchestrator.md'];
         const redirect = buildRedirectManagedBlock('AGENTS.md', 'CLAUDE.md', singleBridge);
-        assert.ok(redirect.includes('GitHub Copilot'));
-        assert.ok(!redirect.includes('Windsurf Agent'));
+        assert.ok(redirect.includes('Windsurf'));
+        assert.ok(!redirect.includes('GitHub Copilot'));
         assert.ok(!redirect.includes('Junie Agent'));
     });
 
@@ -635,7 +618,8 @@ describe('cross-provider-router-matrix: mixed active-agent setups', () => {
         assert.ok(files.includes('CLAUDE.md'));
         assert.ok(files.includes('GEMINI.md'));
         assert.ok(files.includes('QWEN.md'));
-        assert.equal(files.length, 3);
+        assert.ok(files.includes('AGENTS.md'));
+        assert.equal(files.length, 4);
     });
 
     it('mixed alias/path/number active agent selection resolves correctly', () => {
@@ -647,10 +631,6 @@ describe('cross-provider-router-matrix: mixed active-agent setups', () => {
         assert.equal(files.length, 4);
     });
 });
-
-// ===========================================================================
-// 7. Drift detection: structural invariants that prevent silent weakening
-// ===========================================================================
 
 describe('cross-provider-router-matrix: drift detection', () => {
     it('SOURCE_OF_TRUTH_VALUES is registry-derived and non-empty', () => {
@@ -667,8 +647,8 @@ describe('cross-provider-router-matrix: drift detection', () => {
         }
     });
 
-    it('ALL_AGENT_ENTRYPOINT_FILES matches unique SOURCE_TO_ENTRYPOINT_MAP values', () => {
-        const mapValues = [...new Set(Object.values(SOURCE_TO_ENTRYPOINT_MAP))];
+    it('ALL_AGENT_ENTRYPOINT_FILES includes canonical paths and the Claude import', () => {
+        const mapValues = [...new Set([...Object.values(SOURCE_TO_ENTRYPOINT_MAP), 'CLAUDE.md'])];
         assert.deepEqual([...ALL_AGENT_ENTRYPOINT_FILES].sort(), [...mapValues].sort());
     });
 
@@ -750,9 +730,9 @@ describe('cross-provider-router-matrix: drift detection', () => {
         const entrypointToBridge = new Map(
             PROVIDER_BRIDGE_PROFILES.map((p) => [p.entrypointFile, p.orchestratorRelativePath])
         );
-        assert.equal(entrypointToBridge.get('.github/copilot-instructions.md'), '.github/agents/orchestrator.md');
+        assert.equal(entrypointToBridge.has('.github/copilot-instructions.md'), false);
         assert.equal(entrypointToBridge.get('.windsurf/rules/rules.md'), '.windsurf/agents/orchestrator.md');
-        assert.equal(entrypointToBridge.get('.junie/guidelines.md'), '.junie/agents/orchestrator.md');
+        assert.equal(entrypointToBridge.has('.junie/guidelines.md'), false);
         assert.equal(entrypointToBridge.get('.antigravity/rules.md'), '.antigravity/agents/orchestrator.md');
     });
 
@@ -836,10 +816,6 @@ describe('cross-provider-router-matrix: drift detection', () => {
         }
     });
 });
-
-// ===========================================================================
-// 8. Cross-surface contract consistency
-// ===========================================================================
 
 describe('cross-provider-router-matrix: cross-surface contract consistency', () => {
     it('every surface references TASK.md', () => {

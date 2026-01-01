@@ -441,6 +441,48 @@ describe('split-required WIP restore planning', () => {
         });
     }
 
+    it('reports a failed rollback and closes the backup when a preimage is corrupted during rollback', (context) => {
+        const fixture = makeBackupRestoreFixture(callback => context.after(callback));
+        const originalOpen = mutableFs.openSync;
+        const originalRead = mutableFs.readSync;
+        const originalClose = mutableFs.closeSync;
+        const secondPreimageOffset = Buffer.byteLength(fixture.originalContent);
+        let spoolDescriptor: number | null = null;
+        let spoolClosed = false;
+        let secondPreimageReads = 0;
+        context.mock.method(mutableFs, 'openSync', (file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+            const descriptor = originalOpen(file, flags, mode);
+            if (String(file).includes('.garda-restore-backup-')
+                && typeof flags === 'number' && (flags & fs.constants.O_RDWR) !== 0) spoolDescriptor = descriptor;
+            return descriptor;
+        });
+        context.mock.method(mutableFs, 'readSync', (
+            descriptor: number, buffer: Buffer, offset: number, length: number, position: number
+        ) => {
+            const bytesRead = originalRead(descriptor, buffer, offset, length, position);
+            // The first readback authenticates the file before its replacement; the second one belongs to the rollback.
+            if (descriptor === spoolDescriptor && !spoolClosed && position === secondPreimageOffset
+                && ++secondPreimageReads === 2) buffer[offset] ^= 1;
+            return bytesRead;
+        });
+        context.mock.method(mutableFs, 'closeSync', (descriptor: number) => {
+            if (descriptor === spoolDescriptor) spoolClosed = true;
+            return originalClose(descriptor);
+        });
+
+        const violations = applyAdvancedRestorePlan(fixture.repoRoot, fixture.plan, fixture.files, []);
+
+        assert.deepEqual(violations, [
+            'three-way restore failed and rollback failed: restore backup digest mismatch: src/backup-1.ts'
+        ]);
+        assert.equal(secondPreimageReads, 2);
+        assert.equal(spoolClosed, true);
+        assert.deepEqual(
+            fixture.files.map(file => fs.readFileSync(path.join(fixture.repoRoot, file.path), 'utf8')),
+            [fixture.originalContent, 'restored candidate\n']
+        );
+    });
+
     it('never reopens or deletes a replacement at the detached backup name', (context) => {
         const fixture = makeBackupRestoreFixture(callback => context.after(callback));
         const originalOpen = mutableFs.openSync;

@@ -536,18 +536,11 @@ function normalizeIntegrityHashValue(value: unknown, normalizeLegacyPathSeparato
     }
 
     if (typeof value === 'object') {
-        const sorted: Record<string, unknown> = {};
         const obj = value as Record<string, unknown>;
-        const keys = Object.keys(obj).sort();
-        for (const key of keys) {
-            Object.defineProperty(sorted, key, {
-                configurable: true,
-                enumerable: true,
-                value: normalizeIntegrityHashValue(obj[key], normalizeLegacyPathSeparators),
-                writable: true
-            });
-        }
-        return sorted;
+        // fromEntries defines own data properties, including a literal __proto__.
+        return Object.fromEntries(Object.keys(obj).sort().map(key => [
+            key, normalizeIntegrityHashValue(obj[key], normalizeLegacyPathSeparators)
+        ]));
     }
 
     if (normalizeLegacyPathSeparators && typeof value === 'string' && value.includes('\\')) {

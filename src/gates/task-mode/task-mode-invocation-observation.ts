@@ -7,9 +7,8 @@ import {
 import { createInvocationReadMemoKey, memoizeInvocationRead, registerInvocationDependency } from '../../core/invocation-read-observation';
 
 const TASK_MODE_PATH = createInvocationReadMemoKey<string>('task-mode-resolved-path');
-const TASK_MODE_FILE_EXISTS = createInvocationReadMemoKey<boolean>('task-mode-native-file-exists');
 const TASK_MODE_TEXT = createInvocationReadMemoKey<string>('task-mode-native-text');
-// Q2 retains bytes up to this bound, but the legacy JSON readers never imposed it.
+// The invocation observation retains bytes up to this bound, but the legacy JSON readers never imposed it.
 const RETAINED_CONTENT_LIMIT = 128 * 1024 * 1024;
 
 /** Include lexical root identity; aliases retain their own final path checks. */
@@ -30,14 +29,6 @@ export function resolveTaskModeInvocationPath(key: string, resolve: () => string
             if (resolve() !== resolved) throw new Error('Task-mode input path resolution changed: ' + resolved);
         });
         return resolved;
-    }).value;
-}
-
-/** Preserve the native predicate and its stat-error boundary outside the JSON catch. */
-export function taskModeInvocationFileExists(filePath: string): boolean {
-    return memoizeInvocationRead(TASK_MODE_FILE_EXISTS, path.resolve(filePath), () => {
-        readInvocationPathObservation(filePath);
-        return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
     }).value;
 }
 

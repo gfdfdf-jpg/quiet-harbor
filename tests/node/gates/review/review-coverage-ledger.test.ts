@@ -163,6 +163,10 @@ test('validateReviewCoverageLedger distinguishes concrete quoted evidence from i
         ['FAIL', 'The patch has "no issues for callers" at all.'],
         ['FAIL', 'The patch "looks good; no issues" for callers.'],
         ['PASS', 'Test `no issues when optional config is omitted` in config.test.ts covers the absent-config branch.'],
+        ['PASS', 'All scanner values drive the byte count or the substring boundaries; the static analysis found no issues.'],
+        ['PASS', 'The analyzer found no issues. An empty input returns zero before the first division.'],
+        ['FAIL', 'The analyzer found no issues in the parser; everything else looks good as well.'],
+        ['FAIL', 'The analyzer found no issues in the parser; all checks passed.'],
         ['PASS', 'Test `returns everything when no filter is set` in filter.test.ts covers the empty-filter branch.'],
         ['PASS', 'The `returns everything when no filter is set` test in filter.test.ts covers the empty-filter branch.'],
         ['PASS', 'parseMode checks `everything > 0` before validation.'],
@@ -224,6 +228,8 @@ test('validateReviewCoverageLedger handles code operands and reference locations
         ['FAIL', 'LGTM for parser.ts#L88-L90, ship it.'],
         ['FAIL', 'LGTM for parser.ts(88,12), ship it.'],
         ['PASS', 'parseMode reads `everything[0]` before validation.'],
+        // Concrete code-heavy evidence with few whitespace-separated words.
+        ['PASS', 'isAvailable(String) checks providers.containsKey(normalizeProviderCode(providerCode)).'],
         ['PASS', 'parseMode reads `everything["active"]` before validation.'],
         ['PASS', 'parseMode reads `everything[key]` before validation.'],
         ['PASS', 'parseMode checks `everything === "all"` before validation.'],
@@ -601,7 +607,7 @@ test('validateReviewCoverageLedger rejects invalid result tokens and out-of-rang
 test('validateReviewCoverageLedger accepts deleted-file evidence from the bound HEAD snapshot', () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-coverage-deleted-'));
     fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(repoRoot, 'src', 'deleted.ts'), 'export const first = 1;\nexport const second = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repoRoot, 'src', 'deleted.ts'), '// ' + 'x'.repeat(1024 * 1024) + '\nexport const second = 2;\n', 'utf8');
     execFileSync('git', ['init', '--quiet'], { cwd: repoRoot });
     execFileSync('git', ['config', 'user.email', 'review-test@example.invalid'], { cwd: repoRoot });
     execFileSync('git', ['config', 'user.name', 'Review Test'], { cwd: repoRoot });
@@ -687,16 +693,31 @@ test('authenticated snapshot binding is propagated through result, trust, and re
         detection_source: `git_split_checkpoint:${baseCommit}:${checkpointCommit}`
     }), baseCommit);
 
+    const handlersRoot = 'src/cli/commands/gate-review-handlers/result';
     const consumers = [
         {
-            path: 'src/cli/commands/gate-review-handlers/result/review-result-handlers.ts',
+            path: `${handlersRoot}/review-submitted-findings.ts`,
+            preflight: 'preflightPayload',
+            validator: 'contract',
+            validatesSnapshotCommit: true,
+            validatesPersistedArtifactSnapshot: false
+        },
+        {
+            path: `${handlersRoot}/review-receipt-findings.ts`,
             preflight: 'preflight',
             validator: 'contract',
             validatesSnapshotCommit: true,
             validatesPersistedArtifactSnapshot: false
         },
         {
-            path: 'src/gates/required-reviews/required-reviews-check-trust.ts',
+            path: `${handlersRoot}/review-output-self-check.ts`,
+            preflight: 'preflight',
+            validator: 'contract',
+            validatesSnapshotCommit: true,
+            validatesPersistedArtifactSnapshot: false
+        },
+        {
+            path: 'src/gates/required-reviews/required-reviews-check-receipt.ts',
             preflight: 'preflightPayload',
             validator: 'validation_artifact',
             validatesSnapshotCommit: false,
@@ -710,12 +731,15 @@ test('authenticated snapshot binding is propagated through result, trust, and re
             validatesPersistedArtifactSnapshot: true
         }
     ] as const;
+    const sharedValidator = fs.readFileSync(path.resolve(`${handlersRoot}/review-findings-output-validation.ts`), 'utf8');
+    assert.match(sharedValidator,
+        /validateReviewFindingsContract\(\{[^}]*evidenceSnapshotCommit:\s*options\.evidenceSnapshotCommit\s*\}/u);
     for (const consumer of consumers) {
         const source = fs.readFileSync(path.resolve(consumer.path), 'utf8');
         assert.match(
             source,
             consumer.validator === 'contract'
-                ? /validate(?:Json)?ReviewFindings(?:Contract|Artifact|ValidationArtifact(?:ForReceipt)?)\(/u
+                ? /validateFindingsOnlyReviewOutput\(/u
                 : consumer.validator === 'validation_artifact'
                     ? /validateReviewFindingsValidationArtifactForReceipt\(/u
                 : /validateReviewCoverageLedger\(/u
@@ -950,4 +974,22 @@ test('acceptance criteria cannot be omitted from an otherwise complete reviewer 
     const result = validateReviewCoverageLedger(buildReviewOutput(lines), contract);
     assert.equal(result.status, 'FAIL');
     assert.ok(result.omitted_obligation_ids.includes('ACCEPTANCE-001'));
+});
+
+test('validateReviewCoverageLedger accepts line 1 of an empty changed file and still rejects line 2', (t) => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-coverage-empty-'));
+    t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(repoRoot, 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'pkg', '__init__.py'), '', 'utf8');
+    const contract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['pkg/__init__.py'], categoryIds: [] });
+    const validate = (line: number) => validateReviewCoverageLedger(buildReviewOutput(contract.obligations.map((obligation) => ledgerLine(
+        obligation.id,
+        `pkg/__init__.py:${line}`,
+        `Concrete ${obligation.kind} evidence covers the empty package marker`
+    ))), contract, { repoRoot });
+
+    assert.deepEqual(validate(1).violations, []);
+    assert.equal(validate(1).status, 'PASS');
+    assert.equal(validate(2).status, 'FAIL');
+    assert.ok(validate(2).violations.some((entry) => entry.includes('exceeds current file line count 1')));
 });

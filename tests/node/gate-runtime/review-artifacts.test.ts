@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { redactSecretText, sha256RedactedJsonPayload } from '../../../src/core/redaction';
+import { withInvocationReadObservation } from '../../../src/core/invocation-read-observation';
 import { fileSha256 } from '../../../src/gate-runtime/hash';
 
 import {
@@ -875,6 +876,49 @@ test('withReviewArtifactReadBarrier waits for a live external review transaction
         }
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
+});
+
+test('a read-only barrier waits for a live publication and creates no lock or directory', async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-read-only-barrier-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+    const missingReviewsDir = path.join(tempDir, 'absent', 'reviews');
+    assert.equal(withReviewArtifactReadBarrier(missingReviewsDir, () => 'read', { readOnly: true }), 'read');
+    assert.equal(fs.existsSync(path.dirname(missingReviewsDir)), false);
+
+    const reviewsDir = createReviewsDir(tempDir);
+    const transactionLockPath = getReviewArtifactTransactionLockPath(reviewsDir);
+    const cleanupChild = await holdReviewArtifactLock(transactionLockPath, 400);
+    try {
+        const created = t.mock.method(require('node:fs') as typeof fs, 'mkdirSync');
+        assert.throws(() => withReviewArtifactReadBarrier(reviewsDir, () => 'read',
+            { readOnly: true, lockTimeoutMs: 50, lockRetryMs: 10 }), /Timed out acquiring file lock:/u);
+        assert.equal(withReviewArtifactReadBarrier(reviewsDir, () => {
+            assert.equal(fs.existsSync(transactionLockPath), false);
+            // A nested reader without the option keeps the promise of the outer command.
+            return withReviewArtifactReadBarrier(reviewsDir, () => 'read');
+        }, { readOnly: true, lockTimeoutMs: 5_000, lockRetryMs: 10 }), 'read');
+        assert.equal(created.mock.callCount(), 0);
+        created.mock.restore();
+    } finally {
+        await cleanupChild();
+    }
+});
+
+test('a read-only barrier leaves an abandoned lock in place and still detects a concurrent publication', (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-read-only-stale-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+    const reviewsDir = createReviewsDir(tempDir);
+    const transactionLockPath = getReviewArtifactTransactionLockPath(reviewsDir);
+    fs.mkdirSync(transactionLockPath);
+    const finished = spawnSync(process.execPath, ['--version']);
+    fs.writeFileSync(path.join(transactionLockPath, 'owner.json'), JSON.stringify({
+        pid: finished.pid, hostname: os.hostname(), created_at_utc: new Date(Date.now() - 60_000).toISOString()
+    }));
+    assert.equal(withReviewArtifactReadBarrier(reviewsDir, () => 'read', { readOnly: true }), 'read');
+    assert.equal(fs.existsSync(transactionLockPath), true);
+    assert.throws(() => withReviewArtifactReadBarrier(reviewsDir, () => {
+        fs.writeFileSync(path.join(reviewsDir, 'T-023-code.md'), 'published elsewhere');
+    }, { readOnly: true }), /invalidated by a concurrent review publication/u);
 });
 
 test('slow review reads release the transaction lock before concurrent publication', async () => {
@@ -1835,6 +1879,91 @@ test('overlapping alias and physical participants share irreversible snapshot st
     }
 });
 
+test('one barrier shares contents and an observed absence between alias and canonical paths', (context) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-alias-one-barrier-'));
+    const reviewsDir = createReviewsDir(path.join(tempDir, 'physical'));
+    const aliasReviewsDir = path.join(tempDir, 'reviews-alias');
+    const [physicalArtifactPath, aliasArtifactPath] = [reviewsDir, aliasReviewsDir].map(root => path.join(root, 'artifact.json'));
+    const [physicalCreatedPath, aliasCreatedPath] = [reviewsDir, aliasReviewsDir].map(root => path.join(root, 'created.json'));
+    fs.writeFileSync(physicalArtifactPath, '{"version":1}\n', 'utf8');
+    try {
+        try {
+            fs.symlinkSync(reviewsDir, aliasReviewsDir, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch {
+            context.skip('Directory symlink or junction creation is unavailable in this environment.');
+            return;
+        }
+        for (const [root, otherRoutePath] of [[aliasReviewsDir, physicalArtifactPath], [reviewsDir, aliasArtifactPath]]) {
+            const read = withReviewArtifactReadBarrier(root, () => readReviewArtifactFileSnapshot(otherRoutePath));
+            assert.equal(read.valid, true, root);
+            assert.equal(read.content?.toString('utf8'), '{"version":1}\n', root);
+        }
+
+        const { before, after } = withReviewArtifactReadBarrier(aliasReviewsDir, () => {
+            const before = readReviewArtifactFileSnapshot(physicalCreatedPath);
+            writeReviewArtifactText(aliasCreatedPath, '{"created":true}\n', { lowNoiseRuntimeWrites: true });
+            return { before, after: readReviewArtifactFileSnapshot(aliasCreatedPath) };
+        });
+        assert.equal(before.active, true);
+        assert.equal(before.exists, false);
+        assert.equal(after.exists, true);
+        assert.equal(after.valid, false);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test('a barrier on a missing alias root reads canonical paths as absent and creates no directory', (context) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-missing-alias-'));
+    const physicalRuntimeDir = path.join(tempDir, 'physical-runtime');
+    const aliasRuntimeDir = path.join(tempDir, 'alias-runtime');
+    const physicalReviewsDir = path.join(physicalRuntimeDir, 'reviews');
+    const physicalArtifactPath = path.join(physicalReviewsDir, 'artifact.json');
+    fs.mkdirSync(physicalRuntimeDir);
+    try {
+        try {
+            fs.symlinkSync(physicalRuntimeDir, aliasRuntimeDir, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch {
+            context.skip('Directory symlink or junction creation is unavailable in this environment.');
+            return;
+        }
+        withReviewArtifactReadBarrier(path.join(aliasRuntimeDir, 'reviews'), () => {
+            assert.equal(isReviewArtifactReadBarrierParticipant(physicalArtifactPath), true);
+            const snapshot = readReviewArtifactFileSnapshot(physicalArtifactPath);
+            assert.equal(snapshot.active, true);
+            assert.equal(snapshot.exists, false);
+        });
+        assert.equal(fs.existsSync(physicalReviewsDir), false);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test('a read through an inner alias gives its nested directory no barrier authority', (context) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-inner-alias-'));
+    const reviewsDir = createReviewsDir(tempDir);
+    const nestedDir = path.join(reviewsDir, 'nested');
+    const aliasTargetDir = path.join(reviewsDir, 'alias-target');
+    const nestedAliasDir = path.join(nestedDir, 'alias');
+    fs.mkdirSync(nestedDir);
+    fs.mkdirSync(aliasTargetDir);
+    fs.writeFileSync(path.join(aliasTargetDir, 'probe.json'), '{"probe":true}\n', 'utf8');
+    try {
+        try {
+            fs.symlinkSync(aliasTargetDir, nestedAliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch {
+            context.skip('Directory symlink or junction creation is unavailable in this environment.');
+            return;
+        }
+        withReviewArtifactReadBarrier(reviewsDir, () => {
+            assert.equal(readReviewArtifactFileSnapshot(path.join(nestedAliasDir, 'probe.json')).valid, true);
+            assert.equal(isReviewArtifactReadBarrierParticipant(path.join(nestedDir, 'artifact.json')), false);
+        });
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
 test('canonical snapshot cleanup handles a joined participant exiting first', async (context) => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-alias-cleanup-order-'));
     const reviewsDir = createReviewsDir(path.join(tempDir, 'physical'));
@@ -1996,6 +2125,13 @@ test('retargeted lexical snapshot route stays invalid after the alias is restore
             assert.equal(restored.active, true);
             assert.equal(restored.valid, false);
         });
+        assert.throws(() => withInvocationReadObservation(() =>
+            withReviewArtifactReadSnapshot(aliasRoot, () => {
+                assert.equal(readReviewArtifactTextFile(path.join(aliasRoot, artifactName)), 'A\n');
+                fs.unlinkSync(aliasRoot);
+                fs.symlinkSync(physicalB, aliasRoot, process.platform === 'win32' ? 'junction' : 'dir');
+            })
+        ), /Invocation native realpath changed/u);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -2105,7 +2241,8 @@ for (const completion of ['sync', 'async'] as const) {
                 const retainedPath = `${receiptPath}.retained`;
                 fs.renameSync(receiptPath, retainedPath);
                 fs.writeFileSync(receiptPath, '{"version":2}\n', 'utf8');
-                assert.notEqual(fs.lstatSync(receiptPath).ino, fs.lstatSync(retainedPath).ino);
+                // Windows file IDs exceed 2^53; a Number ino can round two distinct files to one value.
+                assert.notEqual(fs.lstatSync(receiptPath, { bigint: true }).ino, fs.lstatSync(retainedPath, { bigint: true }).ino);
                 assert.equal(artifactIndex.readJsonSnapshot(receiptPath, receiptFileName, expectedSha256).valid, false);
                 return completion === 'async' ? Promise.resolve('divergent') : 'divergent';
             });
@@ -2465,6 +2602,27 @@ test('writeReviewArtifactsWithRollback rolls back visible artifacts when commit 
     }
 });
 
+test('writeReviewArtifactsWithRollback retries interrupted publication without recording an unindexed review', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-index-retry-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const reviewsDir = createReviewsDir(root);
+    const artifactPath = path.join(reviewsDir, 'T-018-code.md');
+    let recorded = 0;
+    const publish = () => writeReviewArtifactsWithRollback([
+        { artifactPath, contentType: 'text', content: 'REVIEW PASSED\n' }
+    ], async () => { recorded++; }, { indexBeforeEvent: true });
+
+    const index = require('../../../src/gate-runtime/review/reviews-index');
+    const failure = t.mock.method(index, 'rebuildAndPersistIndex', () => ({ status: 'failed', error: 'index busy' }), { times: 1 });
+    await assert.rejects(publish, /index commit failed: index busy/);
+    assert.equal(recorded, 0);
+    assert.equal(fs.existsSync(artifactPath), false);
+    failure.mock.restore();
+    await publish();
+    assert.equal(recorded, 1);
+    assert.ok(loadIndex(reviewsDir).index.entries.some(entry => entry.fileName === path.basename(artifactPath)));
+});
+
 test('writeReviewArtifactsWithRollback uses an async transaction lock for concurrent async callbacks', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-transaction-async-lock-'));
     const reviewsDir = createReviewsDir(tempDir);
@@ -2778,4 +2936,35 @@ test('parsed review payload clones preserve deeply nested JSON and own prototype
         assert.ok(Object.isFrozen(left.array)); assert.notEqual(left.array, right.array);
         assert.ok(Object.is((left.array as unknown[])[1], -0));
     });
+});
+
+test('a read without write permission is answered without a lock, but never during a live publication', async t => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-review-denied-read-'));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+    const reviewsDir = path.join(tempDir, 'reviews');
+    fs.mkdirSync(reviewsDir);
+    const lockPath = getReviewArtifactTransactionLockPath(reviewsDir);
+    const denyLockFolder = () => {
+        const original = fs.mkdirSync;
+        return t.mock.method(require('node:fs') as typeof import('node:fs'), 'mkdirSync', (...args: unknown[]) => {
+            if (path.dirname(String(args[0])) === path.dirname(lockPath)) {
+                throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+            }
+            return Reflect.apply(original, fs, args);
+        });
+    };
+    let denied = denyLockFolder();
+    const startedAt = Date.now();
+    assert.equal(withReviewArtifactReadBarrier(reviewsDir, () => 'read'), 'read');
+    assert.ok(Date.now() - startedAt < 2000);
+    denied.mock.restore();
+
+    const releasePublication = await holdReviewArtifactLock(lockPath, 5_000);
+    denied = denyLockFolder();
+    try {
+        assert.throws(() => withReviewArtifactReadBarrier(reviewsDir, () => 'read', { lockTimeoutMs: 100, lockRetryMs: 10 }), /Timed out acquiring file lock:/u);
+    } finally {
+        denied.mock.restore();
+        await releasePublication();
+    }
 });

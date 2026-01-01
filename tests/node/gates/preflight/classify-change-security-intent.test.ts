@@ -32,6 +32,17 @@ function classifyRuntimeIntent(
 }
 
 describe('security review task-intent classification', () => {
+    it('does not let a security-named test change the task security requirement', () => {
+        const source = 'src/workflow/recovery.ts';
+        const test = 'tests/security/guard.test.ts';
+        const classify = (files: string[]) => classifyRuntimeIntent('Handle an empty result', defaultCapabilities, files);
+        assert.equal(classify([source, test]).scope_review_requirements?.security, false);
+        assert.equal(classify([source, test]).required_reviews.security, false);
+        assert.equal(classify([test]).scope_review_requirements?.security, false);
+        assert.equal(classify([source, 'src/security/guard.ts', test]).scope_review_requirements?.security, true);
+        assert.equal(classify([source, 'tests/security/guard.ts']).scope_review_requirements?.security, true);
+    });
+
     it('keeps explicit security review intent on unfamiliar source outside runtime roots', () => {
         const result = classifyRuntimeIntent(
             'Require security review for trust boundary validation',
@@ -59,7 +70,7 @@ describe('security review task-intent classification', () => {
         assert.equal(result.required_reviews.code, true);
     });
 
-    it('recognizes the exact structured follow-up shape that created T-979-17-F1', () => {
+    it('requires security review for a structured security follow-up title about path containment', () => {
         const taskIntent =
             '[security] Follow up medium F-001: Dirty-baseline command scope preserves outside-root paths';
 
@@ -232,7 +243,7 @@ describe('security review task-intent classification', () => {
         }
     });
 
-    it('rejects the false-positive failure path for incidental junction boundary helper wording', () => {
+    it('does not require security review for incidental junction boundary helper wording', () => {
         const taskIntent = 'Fix the junction boundary helper used by layout rendering';
 
         assert.deepEqual(classifySecurityReviewIntent(taskIntent), {
@@ -242,7 +253,7 @@ describe('security review task-intent classification', () => {
         assert.equal(classifyRuntimeIntent(taskIntent).required_reviews.security, false);
     });
 
-    it('rejects action-qualified realpath-containment documentation wording', () => {
+    it('does not require security review for realpath containment wording in documentation tasks', () => {
         const taskIntent = 'Fix realpath containment validation wording in the operator guide';
 
         assert.deepEqual(classifySecurityReviewIntent(taskIntent), {
@@ -303,6 +314,21 @@ describe('security review task-intent classification', () => {
             'explicit_security_follow_up_prefix',
             'authorization_boundary_remediation'
         ]);
+        assert.equal(result.required_reviews.security, true);
+    });
+
+    it('keeps production code under an e2e-named source directory in security scope', () => {
+        const result = classifyRuntimeIntent('Refresh the implementation', defaultCapabilities,
+            ['src/e2e/security/authorization.ts', 'tests/security/guard.test.ts']);
+        assert.equal(result.scope_category, 'mixed');
+        assert.equal(result.scope_review_requirements?.security, true);
+        assert.equal(result.required_reviews.security, true);
+    });
+
+    it('honors an explicit project security pattern even in a conventional test path', () => {
+        const result = classifyChange({ normalizedFiles: ['tests/runtime-policy.ts'], reviewCapabilities: defaultCapabilities,
+            classificationConfig: makeConfig({ security_trigger_regexes: ['^tests/runtime-policy\\.ts$'] }) });
+        assert.equal(result.scope_category, 'test-only');
         assert.equal(result.required_reviews.security, true);
     });
 

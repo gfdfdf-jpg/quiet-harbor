@@ -932,11 +932,14 @@ test('validateProfilesConfig validates template profiles.json', () => {
     assert.ok(builtIn.fast);
     assert.ok(builtIn.strict);
     assert.ok(builtIn['docs-only']);
-    assert.equal(Object.keys(builtIn).length, 4);
+    assert.ok(builtIn.free);
+    assert.equal(builtIn.free.depth, 1);
+    assert.equal(Object.keys(builtIn).length, 5);
     const balancedFindingPolicy = builtIn.balanced.review_finding_policy as Record<string, unknown>;
+    assert.equal(balancedFindingPolicy.policy_id, 'custom');
     assert.equal(
         (balancedFindingPolicy.findings as Record<string, unknown>).medium,
-        'fix_now'
+        'create_follow_up'
     );
     assert.equal(
         (builtIn.balanced.review_follow_up_policy as Record<string, unknown>).materialization_mode,
@@ -1511,6 +1514,13 @@ test('validateRuntimeRetentionConfig defaults legacy daily maintenance dry_run t
 
 test('validateRuntimeRetentionConfig validates template config', () => {
     const config = readTemplateConfig('runtime-retention');
+    const active = config.active_tasks as Record<string, unknown>;
+    const healthy = config.healthy_done as Record<string, unknown>;
+    assert.equal(active.protect_current_cycle_artifacts, true);
+    assert.equal(healthy.retain_task_events_until_ledger_verified, true);
+    validateRuntimeRetentionConfig(config);
+    delete active.protect_current_cycle_artifacts;
+    delete healthy.retain_task_events_until_ledger_verified;
     const result = validateRuntimeRetentionConfig(config);
     assert.equal(result.version, 1);
     assert.equal((result.healthy_done as Record<string, unknown>).compact_after_days, 30);

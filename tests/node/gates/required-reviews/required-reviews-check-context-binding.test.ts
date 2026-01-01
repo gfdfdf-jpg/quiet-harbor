@@ -32,7 +32,6 @@ describe('gates/required-reviews-check', () => {
                 resolvedTaskId: 'T-272',
                 reviewKey: 'security',
                 required: true,
-                skippedByOverride: false,
                 preflightPath,
                 preflightSha256: 'abc123',
                 reviewArtifact: {
@@ -94,7 +93,6 @@ describe('gates/required-reviews-check', () => {
                 resolvedTaskId: 'T-053',
                 reviewKey: 'code',
                 required: true,
-                skippedByOverride: false,
                 preflightPath: '/repo/garda-agent-orchestrator/runtime/reviews/T-053-preflight.json',
                 preflightSha256: 'abc123',
                 reviewArtifact: {
@@ -142,7 +140,6 @@ describe('gates/required-reviews-check', () => {
                 resolvedTaskId: 'T-053',
                 reviewKey: 'code',
                 required: true,
-                skippedByOverride: false,
                 preflightPath: '/repo/garda-agent-orchestrator/runtime/reviews/T-053-preflight.json',
                 preflightSha256: 'abc123',
                 reviewArtifact: {
@@ -198,7 +195,6 @@ describe('gates/required-reviews-check', () => {
                     resolvedTaskId: 'T-272',
                     reviewKey: 'code',
                     required: true,
-                    skippedByOverride: false,
                     preflightPath,
                     preflightSha256: 'abc123',
                     reviewArtifact: {
@@ -256,7 +252,6 @@ describe('gates/required-reviews-check', () => {
                 resolvedTaskId: 'T-105',
                 reviewKey: 'code',
                 required: true,
-                skippedByOverride: false,
                 preflightPath: '/repo/garda-agent-orchestrator/runtime/reviews/T-105-preflight.json',
                 preflightSha256: 'abc123',
                 canonicalSourceOfTruth: 'Codex',
@@ -309,7 +304,6 @@ describe('gates/required-reviews-check', () => {
                 resolvedTaskId: 'T-105',
                 reviewKey: 'code',
                 required: true,
-                skippedByOverride: false,
                 preflightPath: '/repo/garda-agent-orchestrator/runtime/reviews/T-105-preflight.json',
                 preflightSha256: 'abc123',
                 canonicalSourceOfTruth: 'Codex',
@@ -406,7 +400,6 @@ describe('gates/required-reviews-check', () => {
                         resolvedTaskId: taskId,
                         reviewKey: reviewType,
                         required: true,
-                        skippedByOverride: false,
                         preflightPath,
                         preflightSha256: String(reviewPackage.context.preflight_sha256),
                         preflightPayload: preflight,

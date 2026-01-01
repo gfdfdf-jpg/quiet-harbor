@@ -6,9 +6,8 @@ import { WALK_SCENARIOS } from '../../synthetic/engine/walk-scenarios';
 import { removeWalkDirectory } from '../../synthetic/engine/walk-checkpoint';
 import type { SweepDisturbance } from '../../synthetic/engine/walk-sweep';
 
-// Sweep 5 (clean-pass s20): after the code review was recorded its reviewer-launch-input.json was lost. next-step
-// relaunched the code reviewer, then offered reuse of the superseded review; build-review-context accepted and
-// skipped the rebuild, and next-step offered the same reuse forever. The attested fresh launch must be recorded.
+// The reviewer-launch-input.json is lost after the code review was recorded. The relaunched review must be recorded:
+// offering reuse of the superseded review again would never end.
 test('a reviewer relaunched after losing its launch input records the fresh result instead of looping on reuse',
     { timeout: 1_800_000, concurrency: false }, async () => {
         const template = await createWalkTemplate(path.resolve('.'));

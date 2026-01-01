@@ -1,8 +1,16 @@
-import { TASK_TEST_SELECTION_GUIDANCE } from './next-step-full-suite-routing';
+import {
+    attachNextStepCommandExecution,
+    type NextStepPreflightGateArguments,
+    type NextStepProjectMemoryImpactArguments,
+    type NextStepRequiredReviewsCheckArguments,
+    type NextStepTaskTestValidationArguments
+} from './next-step-command-execution';
 import {
     getActiveTaskLifecycleGateIds,
     resolveFirstActiveTaskLifecycleGate
 } from '../../runtime/task-lifecycle-phase-runtime';
+import type { NextStepRouteDecision } from './next-step-progress-invariant';
+import { PROJECT_MEMORY_MANUAL_COMMAND_GUIDANCE } from '../project-memory-impact/project-memory-impact-next-step';
 
 export interface CloseoutRoutingCommand {
     label: string;
@@ -16,6 +24,8 @@ export interface CloseoutRoutingRoute {
     reason: string;
     commands: CloseoutRoutingCommand[];
     finalReport?: unknown | null;
+    /** An operator decision the gate name does not imply; carried to `route_decision` by every payload rebuild. */
+    decision?: NextStepRouteDecision | null;
 }
 
 export interface RequiredReviewsCheckCloseoutOptions {
@@ -26,6 +36,12 @@ export interface RequiredReviewsCheckCloseoutOptions {
 
 export interface DocImpactCloseoutOptions {
     docImpactGatePassed: boolean;
+    /**
+     * Claims of the passed doc-impact record that current closeout evidence contradicts (for example its
+     * project-memory flags against the recorded project-memory-impact status). The record stays in the timeline;
+     * a rerun with corrected flags supersedes it.
+     */
+    evidenceConflicts?: readonly string[];
     requiresProjectMemoryBeforeAssessment?: boolean;
     compatibilityHint: string;
     command: CloseoutRoutingCommand;
@@ -39,6 +55,7 @@ export interface FullSuiteCloseoutOptions {
     placement: string;
     configPath: string;
     commandText: string;
+    interruptedRunRoute?: CloseoutRoutingRoute | null;
     testSelectionRoute?: CloseoutRoutingRoute | null;
     timeoutForecastLine: string | null;
     command: CloseoutRoutingCommand;
@@ -51,6 +68,7 @@ export interface ProjectMemoryCloseoutOptions {
     affectedMemoryFiles: readonly string[];
     violations: readonly string[];
     command: CloseoutRoutingCommand;
+    reviewHint?: () => string;
 }
 
 export interface CompletionCloseoutOptions {
@@ -70,7 +88,13 @@ export interface PostReviewCloseoutRouteState {
     requiredReviewsGatePassed: boolean;
     zeroDiffNoReviewCloseout: boolean;
     requiredReviewsCommand: string;
+    /**
+     * The typed required-reviews step: mechanical when Garda's evidence decides the attestation (or none is needed),
+     * agent when the agent must state it. Absent: no descriptor (the route stays a plain stop).
+     */
+    requiredReviewsOperation?: { boundary: 'mechanical' | 'agent'; arguments: NextStepRequiredReviewsCheckArguments } | null;
     docImpactGatePassed: boolean;
+    docImpactEvidenceConflicts?: readonly string[];
     docImpactRequiresProjectMemoryBeforeAssessment?: boolean;
     docImpactCompatibilityHint: string;
     docImpactCommand: string;
@@ -81,27 +105,69 @@ export interface PostReviewCloseoutRouteState {
     fullSuitePlacement: string;
     fullSuiteConfigPath: string;
     fullSuiteCommandText: string;
+    fullSuiteInterruptedRunRoute?: CloseoutRoutingRoute | null;
     fullSuiteTestSelectionRoute?: CloseoutRoutingRoute | null;
     fullSuiteTimeoutForecastLine: string | null;
     fullSuiteCommand: string;
+    /**
+     * Set only when Garda's state decides the closeout task test step: the first run of the current selection, or the
+     * not-required record of a scope Garda classified as docs-only.
+     */
+    fullSuiteArguments?: NextStepTaskTestValidationArguments | null;
     projectMemoryRequired: boolean;
     projectMemoryEvidenceCurrent: boolean;
     projectMemoryVisibleSummaryLine: string;
     projectMemoryAffectedMemoryFiles: readonly string[];
     projectMemoryViolations: readonly string[];
     projectMemoryCommand: string;
+    /** Set only when Garda's own assessment says that nothing has to be updated. */
+    projectMemoryArguments?: NextStepProjectMemoryImpactArguments | null;
+    /** Review guidance that matches the suggested command; evaluated only on the project-memory route. */
+    projectMemoryReviewHint?: () => string;
     completionGatePassed: boolean;
     completionCommand: string;
+    completionArguments?: NextStepPreflightGateArguments | null;
 }
 
 function closeoutCommand(label: string, command: string): CloseoutRoutingCommand {
     return { label, command };
 }
 
+/**
+ * Typed closeout descriptors. Required reviews whose attestation Garda's evidence decides, the task test step Garda's
+ * state decides, a project memory without anything to update and completion are mechanical; an attestation only the
+ * agent can state, the documentation decision and a project-memory update are agent judgments.
+ */
+function typedCloseoutCommand(
+    label: string,
+    command: string,
+    typed: { operation_id: 'completion-gate'; arguments: NextStepPreflightGateArguments | null | undefined }
+        | { operation_id: 'task-test-validation'; arguments: NextStepTaskTestValidationArguments | null | undefined }
+        | { operation_id: 'required-reviews-check'; step: PostReviewCloseoutRouteState['requiredReviewsOperation'] }
+        | { operation_id: 'project-memory-impact'; arguments: NextStepProjectMemoryImpactArguments }
+        | { operation_id: null }
+): CloseoutRoutingCommand {
+    const built = closeoutCommand(label, command);
+    if (typed.operation_id === null) return attachNextStepCommandExecution(built, 'agent');
+    if (typed.operation_id === 'required-reviews-check') {
+        return typed.step
+            ? attachNextStepCommandExecution(built, typed.step.boundary, { operation_id: typed.operation_id, arguments: typed.step.arguments })
+            : built;
+    }
+    if (typed.operation_id === 'project-memory-impact') return attachNextStepCommandExecution(built, 'mechanical', typed);
+    if (!typed.arguments) return built;
+    return attachNextStepCommandExecution(built, 'mechanical', typed.operation_id === 'task-test-validation'
+        ? { operation_id: typed.operation_id, arguments: { ...typed.arguments, closeout: true } }
+        : { operation_id: typed.operation_id, arguments: typed.arguments });
+}
+
 function buildProjectMemoryImpactRoute(options: PostReviewCloseoutRoutingOptions): CloseoutRoutingRoute {
     const staleDetails = options.projectMemory.violations.length > 0
         ? ` Violations: ${options.projectMemory.violations.join('; ')}`
         : '';
+    const reviewHint = options.projectMemory.reviewHint?.() ?? '';
+    const command = options.projectMemory.command;
+    const hasCopyableCommand = command.command.length > 0;
     const affectedFiles = options.projectMemory.affectedMemoryFiles.length > 0
         ? ` Affected memory files: ${options.projectMemory.affectedMemoryFiles.join(', ')}.`
         : '';
@@ -109,10 +175,12 @@ function buildProjectMemoryImpactRoute(options: PostReviewCloseoutRoutingOptions
         status: 'BLOCKED',
         nextGate: 'project-memory-impact',
         title: 'Record project memory impact.',
-        reason:
+        reason: (
+            (hasCopyableCommand ? '' : PROJECT_MEMORY_MANUAL_COMMAND_GUIDANCE + ' ') +
             `Project memory maintenance is enabled before final closeout (${options.projectMemory.visibleSummaryLine}). ` +
-            `Record current project-memory impact evidence after upstream validation and before completion.${affectedFiles}${staleDetails}`,
-        commands: [options.projectMemory.command]
+            `Record current project-memory impact evidence after upstream validation and before completion.${affectedFiles}${staleDetails}`
+            + (reviewHint ? ` ${reviewHint}` : '')).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' '),
+        commands: hasCopyableCommand ? [command] : []
     };
 }
 
@@ -123,13 +191,15 @@ export function resolvePostReviewCloseoutRouteFromState(
         requiredReviews: {
             requiredReviewsGatePassed: state.requiredReviewsGatePassed,
             zeroDiffNoReviewCloseout: state.zeroDiffNoReviewCloseout,
-            command: closeoutCommand('Run required reviews check', state.requiredReviewsCommand)
+            command: typedCloseoutCommand('Run required reviews check', state.requiredReviewsCommand,
+                { operation_id: 'required-reviews-check', step: state.requiredReviewsOperation })
         },
         docImpact: {
             docImpactGatePassed: state.docImpactGatePassed,
+            evidenceConflicts: state.docImpactEvidenceConflicts,
             requiresProjectMemoryBeforeAssessment: state.docImpactRequiresProjectMemoryBeforeAssessment,
             compatibilityHint: state.docImpactCompatibilityHint,
-            command: closeoutCommand('Run doc impact gate', state.docImpactCommand)
+            command: typedCloseoutCommand('Run doc impact gate', state.docImpactCommand, { operation_id: null })
         },
         fullSuite: {
             enabled: state.fullSuiteEnabled,
@@ -138,12 +208,14 @@ export function resolvePostReviewCloseoutRouteFromState(
             notRequiredForDocsOnly: state.fullSuiteNotRequiredForDocsOnly,
             placement: state.fullSuitePlacement,
             configPath: state.fullSuiteConfigPath,
-            commandText: state.fullSuiteCommandText + ". " + TASK_TEST_SELECTION_GUIDANCE,
+            commandText: state.fullSuiteCommandText,
+            interruptedRunRoute: state.fullSuiteInterruptedRunRoute,
             testSelectionRoute: state.fullSuiteTestSelectionRoute,
             timeoutForecastLine: state.fullSuiteTimeoutForecastLine,
-            command: closeoutCommand(
-                state.fullSuiteNotRequiredForDocsOnly ? 'Record full-suite not required' : 'Run full-suite validation',
-                state.fullSuiteCommand
+            command: typedCloseoutCommand(
+                state.fullSuiteNotRequiredForDocsOnly ? 'Record task test not required' : 'Run task test validation',
+                state.fullSuiteCommand,
+                { operation_id: 'task-test-validation', arguments: state.fullSuiteArguments }
             )
         },
         projectMemory: {
@@ -152,11 +224,14 @@ export function resolvePostReviewCloseoutRouteFromState(
             visibleSummaryLine: state.projectMemoryVisibleSummaryLine,
             affectedMemoryFiles: state.projectMemoryAffectedMemoryFiles,
             violations: state.projectMemoryViolations,
-            command: closeoutCommand('Run project memory impact gate', state.projectMemoryCommand)
+            command: typedCloseoutCommand('Run project memory impact gate', state.projectMemoryCommand, state.projectMemoryArguments
+                ? { operation_id: 'project-memory-impact', arguments: state.projectMemoryArguments } : { operation_id: null }),
+            ...(state.projectMemoryReviewHint ? { reviewHint: state.projectMemoryReviewHint } : {})
         },
         completion: {
             completionGatePassed: state.completionGatePassed,
-            command: closeoutCommand('Run completion gate', state.completionCommand)
+            command: typedCloseoutCommand('Run completion gate', state.completionCommand,
+                { operation_id: 'completion-gate', arguments: state.completionArguments })
         }
     });
 }
@@ -185,6 +260,7 @@ export function resolvePostReviewCloseoutRoute(
                     commands: [options.requiredReviews.command]
                 },
             'full-suite-validation': () => {
+                if (options.fullSuite.interruptedRunRoute) return options.fullSuite.interruptedRunRoute;
                 if (!options.fullSuite.notRequiredForDocsOnly && options.fullSuite.testSelectionRoute) {
                     return options.fullSuite.testSelectionRoute;
                 }
@@ -195,10 +271,10 @@ export function resolvePostReviewCloseoutRoute(
                     return {
                         status: 'BLOCKED',
                         nextGate: 'full-suite-validation',
-                        title: 'Record full-suite validation as not required.',
+                        title: 'Record task test validation as not required.',
                         reason:
-                            `Effective workflow config enables full-suite validation at ${options.fullSuite.configPath}, ` +
-                            'but the current scope is docs-only. Record a SKIPPED/NOT_REQUIRED artifact instead of running the configured full-suite command.',
+                            `Effective workflow config enables task test validation at ${options.fullSuite.configPath}, ` +
+                            'but the current scope is docs-only. Record a SKIPPED/NOT_REQUIRED artifact instead of running the selected task test command.',
                         commands: [options.fullSuite.command]
                     };
                 }
@@ -206,11 +282,11 @@ export function resolvePostReviewCloseoutRoute(
                     status: 'BLOCKED',
                     nextGate: 'full-suite-validation',
                     title: options.fullSuite.placement === 'before_completion'
-                        ? 'Run full-suite validation before completion.'
-                        : 'Run full-suite validation.',
+                        ? 'Run task test validation before completion.'
+                        : 'Run task test validation.',
                     reason:
-                        `Effective workflow config enables full-suite validation at ${options.fullSuite.configPath} with placement '${options.fullSuite.placement}'. ` +
-                        `Command: ${options.fullSuite.commandText}. ${options.fullSuite.timeoutForecastLine || ''}`.trim(),
+                        `Effective workflow config enables task test validation at ${options.fullSuite.configPath} with placement '${options.fullSuite.placement}'. ` +
+                        `Selected task test command: ${options.fullSuite.commandText}. ${options.fullSuite.timeoutForecastLine || ''}`.trim(),
                     commands: [options.fullSuite.command]
                 };
             },
@@ -225,15 +301,28 @@ export function resolvePostReviewCloseoutRoute(
                     ? null
                     : buildProjectMemoryImpactRoute(options);
             },
-            'doc-impact-gate': () => options.docImpact.docImpactGatePassed
-                ? null
-                : {
+            'doc-impact-gate': () => {
+                const conflicts = options.docImpact.evidenceConflicts || [];
+                if (options.docImpact.docImpactGatePassed && conflicts.length > 0) {
+                    return {
+                        status: 'BLOCKED',
+                        nextGate: 'doc-impact-gate',
+                        title: 'Rerun documentation impact with corrected evidence.',
+                        reason:
+                            `The recorded doc-impact decision contradicts current closeout evidence: ${conflicts.join(' ')} ` +
+                            'Rerun doc-impact-gate with the corrected flags below, then completion-gate. The earlier record stays in the task timeline and the new record supersedes it; ' +
+                            'reviewed code and reviews are unchanged, so no review or cycle restart is needed.',
+                        commands: [options.docImpact.command]
+                    };
+                }
+                return options.docImpact.docImpactGatePassed ? null : {
                     status: 'BLOCKED',
                     nextGate: 'doc-impact-gate',
                     title: 'Record documentation impact.',
                     reason: `Completion requires an explicit docs decision. ${options.docImpact.compatibilityHint}`,
                     commands: [options.docImpact.command]
-                }
+                };
+            }
         }
     );
     if (closeoutRoute) {
@@ -268,22 +357,19 @@ export function resolvePostReviewCloseoutRoute(
 }
 
 export interface CompletedCloseoutRoutingOptions {
-    postDoneDrift: {
-        blocked: boolean;
-        reason: string;
-    };
     finalReportContractReady: boolean;
     finalReportContractBlocker: string;
     finalReport: unknown | null;
+    /** The project allows local commits: the approval exists, so the text does not ask for it. */
+    localCommitEnabled?: boolean;
     taskAuditCommand: CloseoutRoutingCommand;
 }
 
 export interface CompletedCloseoutRouteState {
-    postDoneDriftBlocked: boolean;
-    postDoneDriftReason: string;
     finalReportContractReady: boolean;
     finalReportContractBlocker: string;
     finalReport: unknown | null;
+    localCommitEnabled?: boolean;
     taskAuditCommand: string;
 }
 
@@ -291,35 +377,63 @@ export function resolveCompletedCloseoutRouteFromState(
     state: CompletedCloseoutRouteState
 ): CloseoutRoutingRoute {
     return resolveCompletedCloseoutRoute({
-        postDoneDrift: {
-            blocked: state.postDoneDriftBlocked,
-            reason: state.postDoneDriftReason
-        },
         finalReportContractReady: state.finalReportContractReady,
         finalReportContractBlocker: state.finalReportContractBlocker,
         finalReport: state.finalReport,
+        localCommitEnabled: state.localCommitEnabled,
         taskAuditCommand: closeoutCommand('Build final audit summary', state.taskAuditCommand)
+    });
+}
+
+/** A new audit can verify restored snapshots or a corrected reader without replaying completed work. */
+export function resolveCoverageAuditRepair(blockers: readonly { gate: string; reason: string }[],
+    taskAuditCommand: string): Omit<CloseoutRoutingRoute, 'finalReport'> | null {
+    if (blockers.length !== 1 || blockers[0].gate !== 'review-coverage') return null;
+    return {
+        status: 'BLOCKED', nextGate: 'task-audit-summary', decision: 'operator',
+        title: 'Repair review coverage and repeat only the final audit.',
+        reason: blockers[0].reason + ' Preserve the accepted completion and any published child. '
+            + 'Inspect the coverage violations for the named lane. Restore missing original snapshots from a verified backup '
+            + 'or correct the audit reader, then rerun only task-audit-summary. Never edit receipts or recreate evidence. '
+            + 'A genuine coverage gap still blocks closeout.',
+        commands: [closeoutCommand('Verify coverage after repair', taskAuditCommand)]
+    };
+}
+
+/**
+ * The grouped closeout is pending but its final audit is not PASS. Like the ungrouped final-report blocker, the reported
+ * closeout evidence is never rebuilt by an agent: the operator decides its repair, so the route says so.
+ */
+export function resolveGroupedFollowUpAuditBlockedRoute(blocker: string | null):
+    Omit<CloseoutRoutingRoute, 'commands' | 'finalReport'> & { commands: never[] } {
+    return {
+        status: 'BLOCKED', nextGate: 'task-audit-summary', title: 'Resolve the final grouped follow-up audit.',
+        decision: 'operator',
+        reason: `${blocker || 'Final audit is blocked.'} Preserve the accepted completion and grouped child. `
+            + 'Ask the operator to decide how the reported closeout evidence is repaired; '
+            + 'do not rebuild completion, review or audit evidence yourself.',
+        commands: []
+    };
+}
+
+export function resolveTerminalGroupedFollowUpRoute<T>(publicationPending: boolean, resolvePending: () => T | null): T | null {
+    return resolveFirstActiveTaskLifecycleGate(getActiveTaskLifecycleGateIds('terminal', {
+        grouped_follow_up_pending: publicationPending
+    }), {
+        'completion-gate': () => null,
+        'materialize-review-follow-up-tasks': resolvePending
     });
 }
 
 export function resolveCompletedCloseoutRoute(
     options: CompletedCloseoutRoutingOptions
 ): CloseoutRoutingRoute {
-    if (options.postDoneDrift.blocked) {
-        return {
-            status: 'BLOCKED',
-            nextGate: 'post-done-drift',
-            title: 'Resolve tracked post-DONE workspace drift.',
-            reason: options.postDoneDrift.reason,
-            commands: [],
-            finalReport: null
-        };
-    }
-
     if (!options.finalReportContractReady) {
         return {
             status: 'BLOCKED',
             nextGate: 'task-audit-summary',
+            // Lost review bindings are never rebuilt by an agent: the operator preserves the evidence and decides the reset.
+            decision: 'operator',
             title: 'Final report integrity attestation is not ready.',
             reason:
                 `${options.finalReportContractBlocker || 'Final report contract is not ready.'} ` +
@@ -335,7 +449,8 @@ export function resolveCompletedCloseoutRoute(
             status: 'DONE',
             nextGate: null,
             title: 'Task gate flow is complete.',
-            reason: 'Completion gate passed and the canonical final closeout is materialized. Deliver the final report in the required order below; do not auto-commit without explicit user approval.',
+            reason: 'Completion gate passed and the canonical final closeout is materialized. Deliver the final report in the required order below'
+                + (options.localCommitEnabled ? '.' : '; do not auto-commit without explicit user approval.'),
             commands: [],
             finalReport: options.finalReport
         };

@@ -41,7 +41,6 @@ test('reports repository-resolved candidates for relative containment escapes', 
         'T-relative-containment',
         {},
         {},
-        [],
         relativeEscape
     );
     assert.equal(reviewResult.reviews_root, expectedCandidate);

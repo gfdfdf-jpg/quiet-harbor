@@ -68,7 +68,7 @@
     "description": "Lệnh biên dịch, build hoặc type-check được gieo vào cấu hình workflow trong quá trình khởi tạo."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Lệnh full-suite đã gieo",
+    "label": "Lệnh kiểm thử tác vụ được đặt khi khởi tạo",
     "description": "Lệnh kiểm thử được gieo vào cấu hình workflow trong quá trình khởi tạo."
   },
   "reinit": {

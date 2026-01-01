@@ -1,5 +1,4 @@
 import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
-import { writeTaskQueueFile } from '../../core/task-queue/task-queue-repository';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -7,15 +6,6 @@ import * as path from 'node:path';
 import {
     withTaskQueueStatusSyncLock
 } from '../../cli/commands/gate-flows/task/task-queue-sync';
-import {
-    formatActiveTaskQueueTable,
-    parseCanonicalActiveTaskQueue,
-    replaceTaskMdTableCell
-} from '../../core/task-md-table';
-import {
-    formatTaskQueueStatusCell,
-    readTaskQueueStatusToken
-} from '../../core/task-queue/active-task-state';
 import {
     appendMandatoryTaskEvent
 } from '../../gate-runtime/task-events';
@@ -34,7 +24,9 @@ import type {
     CapturedUntrackedFileEvidence,
     FullSuiteRepairWipRestoreResult,
     ParentResumeStatusResult,
-    RestoreFullSuiteRepairWipParams
+    RepairWipManifest,
+    RestoreFullSuiteRepairWipParams,
+    RestorePatchSnapshots
 } from './full-suite-repair-contracts';
 import {
     hasPatchContent,
@@ -49,331 +41,120 @@ import {
 } from './full-suite-repair-manifest';
 import {
     readFullSuiteRepairTaskMaterializationEvidence
-} from './full-suite-repair-materialization';
+} from './full-suite-repair-materialization-evidence';
 import {
-    resolveFullSuiteRepairDecompositionState,
-    sameRepairChildTaskIds
+    resolveFullSuiteRepairDecompositionState
 } from './full-suite-repair-decomposition';
+import {
+    resumeParentTaskAfterWipRestore,
+    rollbackParentTaskStatusAfterWipRestore,
+    validateCurrentRepairHandoffForRestore,
+    validateParentCanResumeAfterWipRestore,
+    validateRepairChildrenDone
+} from './full-suite-repair-parent-status';
 import {
     inspectRestoreMutationState,
     rollbackFullSuiteRepairRestore
 } from './full-suite-repair-restore-validation';
 
-function isParentResumeStatus(status: string | null): boolean {
-    return status === 'SPLIT_REQUIRED' || status === 'DECOMPOSED' || status === 'IN_PROGRESS';
+const RESTORE_GATE = 'full-suite-repair-wip-restore';
+
+/** One restore request with its paths resolved inside the repository. */
+interface RestoreRequest {
+    readonly repoRoot: string;
+    readonly taskId: string;
+    readonly reviewsRoot: string;
+    readonly fullSuiteArtifactPath: string;
+    readonly manifestPath: string;
+    readonly childTaskId: string | null;
 }
 
-function validateCurrentRepairHandoffForRestore(
-    repoRoot: string,
-    taskId: string,
-    expectedChildTaskIds: readonly string[]
-): string[] {
-    const decomposition = resolveFullSuiteRepairDecompositionState(
-        repoRoot,
-        taskId,
-        { allowCompletedChildren: true }
-    );
-    const violations = decomposition.ready
-        ? []
-        : [`current full-suite repair decomposition is not valid: ${decomposition.violations.join(' ')}`];
-    if (
-        decomposition.ready
-        && !sameRepairChildTaskIds(decomposition.child_task_ids, expectedChildTaskIds)
-    ) {
-        violations.push('current full-suite repair decomposition child_task_ids do not match the suspended WIP manifest.');
-    }
-    violations.push(...validateRepairChildrenDone(repoRoot, [...expectedChildTaskIds]));
-    return violations;
+/** A request whose manifest and captured patches passed every check that precedes the first mutation. */
+interface ValidatedRestore extends RestoreRequest {
+    readonly manifest: RepairWipManifest;
+    readonly manifestSha256: string;
+    readonly patchSnapshots: RestorePatchSnapshots;
 }
 
-function resumeParentTaskAfterWipRestore(
-    repoRoot: string,
-    taskId: string,
-    expectedChildTaskIds: readonly string[]
-): ParentResumeStatusResult {
-    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
-    if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
-        return {
-            outcome: 'task_file_missing',
-            task_path: normalizePath(taskPath),
-            task_id: taskId,
-            previous_status: null,
-            next_status: 'IN_PROGRESS',
-            error_message: null
-        };
-    }
-
-    return withTaskQueueStatusSyncLock<ParentResumeStatusResult>(
-        taskPath,
-        (message) => ({
-            outcome: 'write_failed',
-            task_path: normalizePath(taskPath),
-            task_id: taskId,
-            previous_status: null,
-            next_status: 'IN_PROGRESS',
-            error_message: message
-        }),
-        () => {
-            const original = fs.readFileSync(taskPath, 'utf8');
-            const newline = original.includes('\r\n') ? '\r\n' : '\n';
-            const lines = original.split(/\r?\n/);
-            const row = parseCanonicalActiveTaskQueue(original).rows.find((candidate) => candidate.taskId === taskId);
-            if (!row) {
-                return {
-                    outcome: 'task_not_found',
-                    task_path: normalizePath(taskPath),
-                    task_id: taskId,
-                    previous_status: null,
-                    next_status: 'IN_PROGRESS',
-                    error_message: null
-                };
-            }
-            const previousStatus = readTaskQueueStatusToken(row.status);
-            if (!isParentResumeStatus(previousStatus)) {
-                return {
-                    outcome: 'blocked_status',
-                    task_path: normalizePath(taskPath),
-                    task_id: taskId,
-                    previous_status: previousStatus,
-                    next_status: 'IN_PROGRESS',
-                    error_message: `Expected parent status SPLIT_REQUIRED, DECOMPOSED, or IN_PROGRESS; found ${previousStatus || 'unknown'}.`
-                };
-            }
-            const handoffViolations = validateCurrentRepairHandoffForRestore(
-                repoRoot,
-                taskId,
-                expectedChildTaskIds
-            );
-            if (handoffViolations.length > 0) {
-                return {
-                    outcome: 'blocked_status',
-                    task_path: normalizePath(taskPath),
-                    task_id: taskId,
-                    previous_status: previousStatus,
-                    next_status: 'IN_PROGRESS',
-                    error_message: handoffViolations.join(' ')
-                };
-            }
-            if (previousStatus === 'IN_PROGRESS') {
-                return {
-                    outcome: 'already_synced',
-                    task_path: normalizePath(taskPath),
-                    task_id: taskId,
-                    previous_status: previousStatus,
-                    next_status: 'IN_PROGRESS',
-                    error_message: null
-                };
-            }
-            const updatedStatusCell = formatTaskQueueStatusCell(row.cells[1].raw, 'IN_PROGRESS');
-            const updatedLine = replaceTaskMdTableCell(row.rawLine, 1, updatedStatusCell);
-            if (!updatedLine) {
-                return {
-                    outcome: 'write_failed',
-                    task_path: normalizePath(taskPath),
-                    task_id: taskId,
-                    previous_status: previousStatus,
-                    next_status: 'IN_PROGRESS',
-                    error_message: 'Failed to replace TASK.md status cell.'
-                };
-            }
-            lines[row.lineIndex] = updatedLine;
-            writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
-            return {
-                outcome: 'updated',
-                task_path: normalizePath(taskPath),
-                task_id: taskId,
-                previous_status: previousStatus,
-                next_status: 'IN_PROGRESS',
-                error_message: null
-            };
-        }
-    );
+/** What was applied so far. A rollback undoes exactly this. */
+interface RestoreProgress {
+    readonly restoredFiles: Set<string>;
+    readonly createdUntrackedFiles: CapturedUntrackedFileEvidence[];
+    stagedApplied: boolean;
+    unstagedApplied: boolean;
 }
 
-function rollbackParentTaskStatusAfterWipRestore(
-    repoRoot: string,
-    taskId: string,
-    parentResume: ParentResumeStatusResult
-): string[] {
-    if (parentResume.outcome !== 'updated' || !parentResume.previous_status) {
-        return [];
-    }
-    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
-    try {
-        return withTaskQueueStatusSyncLock<string[]>(
-            taskPath,
-            (message) => [`failed to roll back parent task status: ${message}`],
-            () => {
-                if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
-                    return [`failed to roll back parent task status: TASK.md is missing at ${normalizePath(taskPath)}.`];
-                }
-                const original = fs.readFileSync(taskPath, 'utf8');
-                const newline = original.includes('\r\n') ? '\r\n' : '\n';
-                const lines = original.split(/\r?\n/);
-                const row = parseCanonicalActiveTaskQueue(original).rows.find((candidate) => candidate.taskId === taskId);
-                if (!row) {
-                    return [`failed to roll back parent task status: task ${taskId} is missing.`];
-                }
-                const currentStatus = readTaskQueueStatusToken(row.status);
-                if (currentStatus !== 'IN_PROGRESS') {
-                    return [
-                        `failed to roll back parent task status: expected IN_PROGRESS after restore sync; found ${currentStatus || 'unknown'}.`
-                    ];
-                }
-                const previousStatus = String(parentResume.previous_status || '');
-                if (!isParentResumeStatus(previousStatus) || previousStatus === 'IN_PROGRESS') {
-                    return [`failed to roll back parent task status: invalid previous status ${previousStatus}.`];
-                }
-                const previousStatusCell = formatTaskQueueStatusCell(row.cells[1].raw, previousStatus);
-                const restoredLine = replaceTaskMdTableCell(row.rawLine, 1, previousStatusCell);
-                if (!restoredLine) {
-                    return ['failed to roll back parent task status: TASK.md status cell replacement failed.'];
-                }
-                lines[row.lineIndex] = restoredLine;
-                writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
-                return [];
-            }
-        );
-    } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        return [`failed to roll back parent task status: ${message}`];
-    }
-}
-
-function validateParentCanResumeAfterWipRestore(repoRoot: string, taskId: string): string[] {
-    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
-    if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
-        return [`parent status sync precheck failed: task_file_missing (${normalizePath(taskPath)}).`];
-    }
-    const row = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8')).rows.find((candidate) => candidate.taskId === taskId);
-    if (!row) {
-        return [`parent status sync precheck failed: task_not_found (${taskId}).`];
-    }
-    const previousStatus = readTaskQueueStatusToken(row.status);
-    if (!isParentResumeStatus(previousStatus)) {
-        return [`parent status sync precheck failed: blocked_status (Expected parent status SPLIT_REQUIRED, DECOMPOSED, or IN_PROGRESS; found ${previousStatus || 'unknown'}.)`];
-    }
-    return [];
-}
-
-function validateRepairChildrenDone(repoRoot: string, childTaskIds: string[]): string[] {
-    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
-    if (childTaskIds.length < 1) {
-        return ['At least one repair child task id is required in the WIP manifest.'];
-    }
-    if (!fs.existsSync(taskPath) || !fs.statSync(taskPath).isFile()) {
-        return [`repair children completion check failed: TASK.md missing at ${normalizePath(taskPath)}.`];
-    }
-    const rows = parseCanonicalActiveTaskQueue(fs.readFileSync(taskPath, 'utf8')).rows;
-    const violations: string[] = [];
-    for (const childTaskId of childTaskIds) {
-        const row = rows.find((candidate) => candidate.taskId === childTaskId);
-        if (!row) {
-            violations.push(`repair child ${childTaskId} is missing from TASK.md.`);
-            continue;
-        }
-        const status = readTaskQueueStatusToken(row.status);
-        if (status !== 'DONE') {
-            violations.push(`repair child ${childTaskId} must be DONE before restoring parent WIP; found ${status || 'unknown'}.`);
-        }
-    }
-    return violations;
-}
-
-function buildRestoreTransactionBlockedResult(params: {
+function buildRestoreBlockedResult(params: {
     repoRoot: string;
     taskId: string;
     manifestPath: string;
-    restoredFiles: Set<string>;
+    action: string;
     violations: string[];
-    rollbackIncomplete: boolean;
+    restoredFiles?: string[];
+    detailsPath?: string | null;
 }): FullSuiteRepairWipRestoreResult {
+    const { violations } = params;
     return {
         status: 'BLOCKED',
         manifest_path: normalizePath(params.manifestPath),
-        restored_files: params.rollbackIncomplete ? [...params.restoredFiles].sort() : [],
-        violations: params.violations,
+        restored_files: params.restoredFiles ?? [],
+        violations,
         output_lines: formatFullSuiteRepairOutput({
             repoRoot: params.repoRoot,
             taskId: params.taskId,
-            gate: 'full-suite-repair-wip-restore',
+            gate: RESTORE_GATE,
             status: 'BLOCKED',
-            action: 'Fix restore transaction blockers before retrying WIP restore.',
-            reason: params.violations.join(' '),
-            detailsPath: params.manifestPath,
+            action: params.action,
+            reason: violations.join(' '),
+            detailsPath: params.detailsPath === undefined ? params.manifestPath : params.detailsPath,
             legacyLines: [
                 'FULL_SUITE_REPAIR_WIP_RESTORE_BLOCKED',
-                ...params.violations.map((violation) => `Violation: ${violation}`)
+                ...violations.map((violation) => `Violation: ${violation}`)
             ]
         })
     };
 }
 
-function restoreFullSuiteRepairWipUnlocked(params: RestoreFullSuiteRepairWipParams): FullSuiteRepairWipRestoreResult {
-    const repoRoot = path.resolve(params.repoRoot || '.');
-    let manifestPath = '';
-    let fullSuiteArtifactPath = '';
-    let reviewsRoot = '';
-    try {
-        manifestPath = resolveInputPathInsideRepo(repoRoot, params.manifestPath, 'ManifestPath');
-        fullSuiteArtifactPath = resolveInputPathInsideRepo(repoRoot, params.fullSuiteArtifactPath, 'FullSuiteArtifactPath');
-        reviewsRoot = params.reviewsRoot
-            ? resolveInputPathInsideRepo(repoRoot, params.reviewsRoot, 'ReviewsRoot')
-            : joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
-    } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-            status: 'BLOCKED',
-            manifest_path: normalizePath(path.resolve(repoRoot, String(params.manifestPath || ''))),
-            restored_files: [],
-            violations: [message],
-            output_lines: formatFullSuiteRepairOutput({
-                repoRoot,
-                taskId: params.taskId,
-                gate: 'full-suite-repair-wip-restore',
-                status: 'BLOCKED',
-                action: 'Fix the restore input paths before retrying WIP restore.',
-                reason: message,
-                detailsPath: params.manifestPath ? path.resolve(repoRoot, String(params.manifestPath)) : null,
-                legacyLines: ['FULL_SUITE_REPAIR_WIP_RESTORE_BLOCKED', `Violation: ${message}`]
-            })
-        };
-    }
-    const taskId = String(params.taskId || '').trim();
-    const violations: string[] = [];
-    let expectedManifestSha256 = '';
+/** The manifest hash that the current materialization evidence authenticates, or '' together with the violations. */
+function readAuthenticatedManifestSha256(request: RestoreRequest): { sha256: string; violations: string[] } {
+    const { repoRoot, taskId } = request;
     if (!taskId) {
-        violations.push('TaskId must not be empty.');
-    } else {
-        const decomposition = resolveFullSuiteRepairDecompositionState(
-            repoRoot,
-            taskId,
-            { allowCompletedChildren: true }
-        );
-        if (!decomposition.ready) {
-            violations.push(
-                `current full-suite repair decomposition is not valid: ${decomposition.violations.join(' ')}`
-            );
-        } else {
-            const materializationEvidence = readFullSuiteRepairTaskMaterializationEvidence({
-                repoRoot,
-                reviewsRoot,
-                taskId,
-                fullSuiteArtifactPath,
-                childTaskId: params.childTaskId || null,
-                childTaskIds: decomposition.child_task_ids
-            });
-            if (!materializationEvidence.materialized || !materializationEvidence.wip_manifest_path) {
-                violations.push(`current full-suite repair materialization evidence is not valid: ${materializationEvidence.reason}`);
-            } else {
-                const evidenceManifestPath = resolveInputPathInsideRepo(repoRoot, materializationEvidence.wip_manifest_path, 'WipManifestPath');
-                if (normalizePath(evidenceManifestPath) !== normalizePath(manifestPath)) {
-                    violations.push('ManifestPath is not the current materialized full-suite repair WIP manifest.');
-                }
-                expectedManifestSha256 = String(materializationEvidence.wip_manifest_sha256 || '').trim();
-            }
-        }
+        return { sha256: '', violations: ['TaskId must not be empty.'] };
     }
+    const decomposition = resolveFullSuiteRepairDecompositionState(
+        repoRoot,
+        taskId,
+        { allowCompletedChildren: true }
+    );
+    if (!decomposition.ready) {
+        return { sha256: '', violations: [
+            `current task-test repair decomposition is not valid: ${decomposition.violations.join(' ')}`
+        ] };
+    }
+    const evidence = readFullSuiteRepairTaskMaterializationEvidence({
+        repoRoot,
+        reviewsRoot: request.reviewsRoot,
+        taskId,
+        fullSuiteArtifactPath: request.fullSuiteArtifactPath,
+        childTaskId: request.childTaskId,
+        childTaskIds: decomposition.child_task_ids
+    });
+    if (!evidence.materialized || !evidence.wip_manifest_path) {
+        return { sha256: '', violations: [`current task-test repair materialization evidence is not valid: ${evidence.reason}`] };
+    }
+    const evidenceManifestPath = resolveInputPathInsideRepo(repoRoot, evidence.wip_manifest_path, 'WipManifestPath');
+    return {
+        sha256: String(evidence.wip_manifest_sha256 || '').trim(),
+        violations: normalizePath(evidenceManifestPath) === normalizePath(request.manifestPath)
+            ? [] : ['ManifestPath is not the current materialized task-test repair WIP manifest.']
+    };
+}
+
+function validateRestoreRequest(
+    request: RestoreRequest
+): { manifest: RepairWipManifest | null; manifestSha256: string; violations: string[] } {
+    const { repoRoot, taskId, manifestPath } = request;
+    const { sha256: expectedSha256, violations } = readAuthenticatedManifestSha256(request);
     let manifestValue: unknown = null;
     try {
         const manifestBytes = readImmutableRegularFileSnapshot({
@@ -382,9 +163,9 @@ function restoreFullSuiteRepairWipUnlocked(params: RestoreFullSuiteRepairWipPara
             label: 'WIP manifest restore snapshot'
         }).content;
         const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
-        if (!expectedManifestSha256 || manifestSha256 !== expectedManifestSha256) {
+        if (!expectedSha256 || manifestSha256 !== expectedSha256) {
             violations.push(
-                `WIP manifest changed after materialization validation: expected=${expectedManifestSha256 || 'missing'}; actual=${manifestSha256}.`
+                `WIP manifest changed after materialization validation: expected=${expectedSha256 || 'missing'}; actual=${manifestSha256}.`
             );
         } else {
             manifestValue = JSON.parse(manifestBytes.toString('utf8')) as unknown;
@@ -404,199 +185,133 @@ function restoreFullSuiteRepairWipUnlocked(params: RestoreFullSuiteRepairWipPara
         violations.push(...validateParentCanResumeAfterWipRestore(repoRoot, String(manifest.task_id || '')));
         violations.push(...inspectRestoreMutationState(repoRoot, manifest).violations);
     }
-    if (violations.length > 0 || !manifest) {
-        return {
-            status: 'BLOCKED',
-            manifest_path: normalizePath(manifestPath),
-            restored_files: [],
-            violations,
-            output_lines: formatFullSuiteRepairOutput({
-                repoRoot,
-                taskId,
-                gate: 'full-suite-repair-wip-restore',
-                status: 'BLOCKED',
-                action: 'Resolve WIP restore blockers before retrying restore.',
-                reason: violations.join(' '),
-                detailsPath: manifestPath,
-                legacyLines: ['FULL_SUITE_REPAIR_WIP_RESTORE_BLOCKED', ...violations.map((violation) => `Violation: ${violation}`)]
-            })
-        };
-    }
-    if (params.dryRun) {
-        return {
-            status: 'DRY_RUN_OK',
-            manifest_path: normalizePath(manifestPath),
-            restored_files: [],
-            violations: [],
-            output_lines: formatFullSuiteRepairOutput({
-                repoRoot,
-                taskId,
-                gate: 'full-suite-repair-wip-restore',
-                status: 'DRY_RUN_OK',
-                action: 'Run restore without --dry-run when ready to restore parent WIP.',
-                reason: 'Dry run verified the WIP manifest can be restored.',
-                command: buildRestoreFullSuiteRepairWipCommand({
-                    repoRoot,
-                    taskId,
-                    fullSuiteArtifactPath,
-                    manifestPath
-                }),
-                detailsPath: manifestPath,
-                legacyLines: [
-                    'FULL_SUITE_REPAIR_WIP_RESTORE_DRY_RUN_OK',
-                    `ManifestPath: ${normalizePath(manifestPath)}`,
-                    `TrackedFiles: ${manifest.tracked_files.length}`,
-                    `UntrackedFiles: ${manifest.untracked_files.length}`
-                ]
-            })
-        };
-    }
+    return { manifest, manifestSha256: expectedSha256, violations };
+}
 
-    const mutationInspection = inspectRestoreMutationState(repoRoot, manifest);
-    if (mutationInspection.violations.length > 0) {
-        return {
-            status: 'BLOCKED',
-            manifest_path: normalizePath(manifestPath),
-            restored_files: [],
-            violations: mutationInspection.violations,
-            output_lines: formatFullSuiteRepairOutput({
-                repoRoot,
-                taskId,
-                gate: 'full-suite-repair-wip-restore',
-                status: 'BLOCKED',
-                action: 'Resolve WIP restore blockers before retrying restore.',
-                reason: mutationInspection.violations.join(' '),
-                detailsPath: manifestPath,
-                legacyLines: [
-                    'FULL_SUITE_REPAIR_WIP_RESTORE_BLOCKED',
-                    ...mutationInspection.violations.map((violation) => `Violation: ${violation}`)
-                ]
-            })
-        };
+/** Recheck under the queue lock that the handoff is still the validated one. */
+function findChangedHandoff(restore: ValidatedRestore): string | null {
+    const { repoRoot, manifest } = restore;
+    const handoffViolations = validateCurrentRepairHandoffForRestore(
+        repoRoot,
+        manifest.task_id,
+        manifest.child_task_ids
+    );
+    if (handoffViolations.length > 0) {
+        return handoffViolations.join(' ');
     }
-    const patchSnapshots = mutationInspection.patchSnapshots;
+    const evidence = readFullSuiteRepairTaskMaterializationEvidence({
+        repoRoot,
+        reviewsRoot: restore.reviewsRoot,
+        taskId: manifest.task_id,
+        fullSuiteArtifactPath: restore.fullSuiteArtifactPath,
+        childTaskId: restore.childTaskId,
+        childTaskIds: manifest.child_task_ids
+    });
+    if (!evidence.materialized || !evidence.wip_manifest_path) {
+        return `current task-test repair materialization evidence is not valid: ${evidence.reason}`;
+    }
+    const currentManifestPath = resolveInputPathInsideRepo(repoRoot, evidence.wip_manifest_path, 'WipManifestPath');
+    return normalizePath(currentManifestPath) !== normalizePath(restore.manifestPath)
+        || String(evidence.wip_manifest_sha256 || '').trim() !== restore.manifestSha256
+        ? 'Current materialization evidence no longer matches the validated WIP manifest.'
+        : null;
+}
 
-    const restoredFiles = new Set<string>();
-    const createdUntrackedFiles: CapturedUntrackedFileEvidence[] = [];
-    let stagedApplied = false;
-    let unstagedApplied = false;
-    const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
-    try {
-        const restoreGuardResult = withTaskQueueStatusSyncLock<{
-            outcome: 'restored' | 'handoff_changed' | 'lock_failed';
-            error_message: string | null;
-        }>(
-            taskPath,
-            (message) => ({
-                outcome: 'lock_failed',
-                error_message: message
-            }),
-            () => {
-                const handoffViolations = validateCurrentRepairHandoffForRestore(
-                    repoRoot,
-                    manifest.task_id,
-                    manifest.child_task_ids
-                );
-                if (handoffViolations.length > 0) {
-                    return {
-                        outcome: 'handoff_changed',
-                        error_message: handoffViolations.join(' ')
-                    };
-                }
-                const currentMaterializationEvidence = readFullSuiteRepairTaskMaterializationEvidence({
-                    repoRoot,
-                    reviewsRoot,
-                    taskId: manifest.task_id,
-                    fullSuiteArtifactPath,
-                    childTaskId: params.childTaskId || null,
-                    childTaskIds: manifest.child_task_ids
-                });
-                if (
-                    !currentMaterializationEvidence.materialized
-                    || !currentMaterializationEvidence.wip_manifest_path
-                ) {
-                    return {
-                        outcome: 'handoff_changed',
-                        error_message:
-                            `current full-suite repair materialization evidence is not valid: `
-                            + currentMaterializationEvidence.reason
-                    };
-                }
-                const currentManifestPath = resolveInputPathInsideRepo(
-                    repoRoot,
-                    currentMaterializationEvidence.wip_manifest_path,
-                    'WipManifestPath'
-                );
-                if (
-                    normalizePath(currentManifestPath) !== normalizePath(manifestPath)
-                    || String(currentMaterializationEvidence.wip_manifest_sha256 || '').trim()
-                        !== expectedManifestSha256
-                ) {
-                    return {
-                        outcome: 'handoff_changed',
-                        error_message: 'Current materialization evidence no longer matches the validated WIP manifest.'
-                    };
-                }
-                if (hasPatchContent(manifest.patches.staged)) {
-                    const stagedPatch = patchSnapshots.staged;
-                    if (!stagedPatch) {
-                        throw new Error('staged patch validated content snapshot is unavailable.');
-                    }
-                    runGitWithInput(repoRoot, ['apply', '--check', '--index', '-'], stagedPatch);
-                    runGitWithInput(repoRoot, ['apply', '--index', '-'], stagedPatch);
-                    stagedApplied = true;
-                    for (const entry of manifest.tracked_files.filter((file) => file.staged)) {
-                        restoredFiles.add(entry.path);
-                    }
-                }
-                if (hasPatchContent(manifest.patches.unstaged)) {
-                    const unstagedPatch = patchSnapshots.unstaged;
-                    if (!unstagedPatch) {
-                        throw new Error('unstaged patch validated content snapshot is unavailable.');
-                    }
-                    runGitWithInput(repoRoot, ['apply', '--check', '-'], unstagedPatch);
-                    runGitWithInput(repoRoot, ['apply', '-'], unstagedPatch);
-                    unstagedApplied = true;
-                    for (const entry of manifest.tracked_files.filter((file) => file.unstaged)) {
-                        restoredFiles.add(entry.path);
-                    }
-                }
-                for (const entry of manifest.untracked_files) {
-                    restoreContainedUntrackedFile({ repoRoot, entry });
-                    createdUntrackedFiles.push(entry);
-                    restoredFiles.add(entry.path);
-                }
+function applyCapturedWip(
+    { repoRoot, manifest, patchSnapshots }: ValidatedRestore,
+    progress: RestoreProgress
+): void {
+    if (hasPatchContent(manifest.patches.staged)) {
+        const stagedPatch = patchSnapshots.staged;
+        if (!stagedPatch) {
+            throw new Error('staged patch validated content snapshot is unavailable.');
+        }
+        runGitWithInput(repoRoot, ['apply', '--check', '--index', '-'], stagedPatch);
+        runGitWithInput(repoRoot, ['apply', '--index', '-'], stagedPatch);
+        progress.stagedApplied = true;
+        for (const entry of manifest.tracked_files.filter((file) => file.staged)) {
+            progress.restoredFiles.add(entry.path);
+        }
+    }
+    if (hasPatchContent(manifest.patches.unstaged)) {
+        const unstagedPatch = patchSnapshots.unstaged;
+        if (!unstagedPatch) {
+            throw new Error('unstaged patch validated content snapshot is unavailable.');
+        }
+        runGitWithInput(repoRoot, ['apply', '--check', '-'], unstagedPatch);
+        runGitWithInput(repoRoot, ['apply', '-'], unstagedPatch);
+        progress.unstagedApplied = true;
+        for (const entry of manifest.tracked_files.filter((file) => file.unstaged)) {
+            progress.restoredFiles.add(entry.path);
+        }
+    }
+    for (const entry of manifest.untracked_files) {
+        restoreContainedUntrackedFile({ repoRoot, entry });
+        progress.createdUntrackedFiles.push(entry);
+        progress.restoredFiles.add(entry.path);
+    }
+}
+
+function restoreWipUnderQueueLock(restore: ValidatedRestore, progress: RestoreProgress): void {
+    const restoreGuardResult = withTaskQueueStatusSyncLock<{
+        outcome: 'restored' | 'handoff_changed' | 'lock_failed';
+        error_message: string | null;
+    }>(
+        path.join(restore.repoRoot, TASK_QUEUE_FILENAME),
+        (message) => ({
+            outcome: 'lock_failed',
+            error_message: message
+        }),
+        () => {
+            const changedHandoff = findChangedHandoff(restore);
+            if (changedHandoff !== null) {
                 return {
-                    outcome: 'restored',
-                    error_message: null
+                    outcome: 'handoff_changed',
+                    error_message: changedHandoff
                 };
             }
-        );
-        if (restoreGuardResult.outcome !== 'restored') {
-            throw new Error(
-                `repair handoff changed before WIP restore: ${restoreGuardResult.outcome}`
-                + `${restoreGuardResult.error_message ? ` (${restoreGuardResult.error_message})` : ''}.`
-            );
+            applyCapturedWip(restore, progress);
+            return {
+                outcome: 'restored',
+                error_message: null
+            };
         }
+    );
+    if (restoreGuardResult.outcome !== 'restored') {
+        throw new Error(
+            `repair handoff changed before WIP restore: ${restoreGuardResult.outcome}`
+            + `${restoreGuardResult.error_message ? ` (${restoreGuardResult.error_message})` : ''}.`
+        );
+    }
+}
+
+function runRestoreTransaction(restore: ValidatedRestore): FullSuiteRepairWipRestoreResult {
+    const { repoRoot, taskId, manifestPath, manifest, patchSnapshots } = restore;
+    const progress: RestoreProgress = {
+        restoredFiles: new Set<string>(), createdUntrackedFiles: [], stagedApplied: false, unstagedApplied: false
+    };
+    const rollBackWip = () => rollbackFullSuiteRepairRestore({
+        repoRoot,
+        manifest,
+        patchSnapshots,
+        stagedApplied: progress.stagedApplied,
+        unstagedApplied: progress.unstagedApplied,
+        createdUntrackedFiles: progress.createdUntrackedFiles
+    });
+    const block = (violations: string[], rollbackIncomplete: boolean) => buildRestoreBlockedResult({
+        repoRoot,
+        taskId,
+        manifestPath,
+        action: 'Fix restore transaction blockers before retrying WIP restore.',
+        violations,
+        restoredFiles: rollbackIncomplete ? [...progress.restoredFiles].sort() : []
+    });
+    try {
+        restoreWipUnderQueueLock(restore, progress);
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        const rollbackViolations = rollbackFullSuiteRepairRestore({
-            repoRoot,
-            manifest,
-            patchSnapshots,
-            stagedApplied,
-            unstagedApplied,
-            createdUntrackedFiles
-        });
-        const restoreViolations = [`restore transaction failed: ${message}`, ...rollbackViolations];
-        return buildRestoreTransactionBlockedResult({
-            repoRoot,
-            taskId,
-            manifestPath,
-            restoredFiles,
-            violations: restoreViolations,
-            rollbackIncomplete: rollbackViolations.length > 0
-        });
+        const rollbackViolations = rollBackWip();
+        return block([`restore transaction failed: ${message}`, ...rollbackViolations], rollbackViolations.length > 0);
     }
     let parentResume: ParentResumeStatusResult;
     try {
@@ -607,47 +322,24 @@ function restoreFullSuiteRepairWipUnlocked(params: RestoreFullSuiteRepairWipPara
         );
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        const rollbackViolations = rollbackFullSuiteRepairRestore({
-            repoRoot,
-            manifest,
-            patchSnapshots,
-            stagedApplied,
-            unstagedApplied,
-            createdUntrackedFiles
-        });
-        return buildRestoreTransactionBlockedResult({
-            repoRoot,
-            taskId,
-            manifestPath,
-            restoredFiles,
-            violations: [`parent status sync failed: ${message}`, ...rollbackViolations],
-            rollbackIncomplete: rollbackViolations.length > 0
-        });
+        const rollbackViolations = rollBackWip();
+        return block([`parent status sync failed: ${message}`, ...rollbackViolations], rollbackViolations.length > 0);
     }
+    const parentStatusSync = `${parentResume.outcome}${parentResume.error_message ? ` (${parentResume.error_message})` : ''}`;
     if (parentResume.outcome !== 'updated' && parentResume.outcome !== 'already_synced') {
-        const rollbackViolations = rollbackFullSuiteRepairRestore({
-            repoRoot,
-            manifest,
-            patchSnapshots,
-            stagedApplied,
-            unstagedApplied,
-            createdUntrackedFiles
-        });
-        const restoreViolations = [
-            `parent status sync failed: ${parentResume.outcome}${parentResume.error_message ? ` (${parentResume.error_message})` : ''}`,
-            ...rollbackViolations
-        ];
+        const rollbackViolations = rollBackWip();
+        const restoreViolations = [`parent status sync failed: ${parentStatusSync}`, ...rollbackViolations];
         try {
             appendMandatoryTaskEvent(
                 joinOrchestratorPath(repoRoot, ''),
                 manifest.task_id,
                 'FULL_SUITE_REPAIR_WIP_RESTORE_ROLLED_BACK',
                 'BLOCKED',
-                'Full-suite repair parent WIP restore rolled back after parent status sync failure.',
+                'Task-test repair parent WIP restore rolled back after parent status sync failure.',
                 {
                     manifest_path: normalizePath(manifestPath),
                     child_task_ids: manifest.child_task_ids,
-                    restored_files: [...restoredFiles].sort(),
+                    restored_files: [...progress.restoredFiles].sort(),
                     parent_status_sync: parentResume,
                     rollback_violations: rollbackViolations
                 },
@@ -657,112 +349,143 @@ function restoreFullSuiteRepairWipUnlocked(params: RestoreFullSuiteRepairWipPara
             const eventMessage = eventError instanceof Error ? eventError.message : String(eventError);
             restoreViolations.push(`failed to record rolled-back restore event: ${eventMessage}`);
         }
-        return buildRestoreTransactionBlockedResult({
-            repoRoot,
-            taskId,
-            manifestPath,
-            restoredFiles,
-            violations: restoreViolations,
-            rollbackIncomplete: rollbackViolations.length > 0
-        });
+        return block(restoreViolations, rollbackViolations.length > 0);
     }
+    const restoredFiles = [...progress.restoredFiles].sort();
     try {
         appendMandatoryTaskEvent(
             joinOrchestratorPath(repoRoot, ''),
             manifest.task_id,
             'FULL_SUITE_REPAIR_WIP_RESTORED',
             'PASS',
-            'Full-suite repair parent WIP restored after all repair children completed.',
+            'Task-test repair parent WIP restored after all repair children completed.',
             {
                 manifest_path: normalizePath(manifestPath),
                 child_task_ids: manifest.child_task_ids,
-                restored_files: [...restoredFiles].sort(),
+                restored_files: restoredFiles,
                 parent_status_sync: parentResume
             },
             { actor: 'orchestrator' }
         );
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        const wipRollbackViolations = rollbackFullSuiteRepairRestore({
-            repoRoot,
-            manifest,
-            patchSnapshots,
-            stagedApplied,
-            unstagedApplied,
-            createdUntrackedFiles
-        });
-        const statusRollbackViolations = rollbackParentTaskStatusAfterWipRestore(
-            repoRoot,
-            manifest.task_id,
-            parentResume
-        );
-        const rollbackViolations = [...wipRollbackViolations, ...statusRollbackViolations];
-        return buildRestoreTransactionBlockedResult({
-            repoRoot,
-            taskId,
-            manifestPath,
-            restoredFiles,
-            violations: [
-                `mandatory restored-event append failed: ${message}`,
-                ...rollbackViolations
-            ],
-            rollbackIncomplete: rollbackViolations.length > 0
-        });
+        const rollbackViolations = [
+            ...rollBackWip(),
+            ...rollbackParentTaskStatusAfterWipRestore(repoRoot, manifest.task_id, parentResume)
+        ];
+        return block([`mandatory restored-event append failed: ${message}`, ...rollbackViolations], rollbackViolations.length > 0);
     }
 
     return {
         status: 'RESTORED',
         manifest_path: normalizePath(manifestPath),
-        restored_files: [...restoredFiles].sort(),
+        restored_files: restoredFiles,
         violations: [],
         output_lines: formatFullSuiteRepairOutput({
             repoRoot,
             taskId,
-            gate: 'full-suite-repair-wip-restore',
+            gate: RESTORE_GATE,
             status: 'RESTORED',
             action: 'Continue the parent task through the navigator.',
-            reason: 'Full-suite repair parent WIP restored after all repair children completed.',
+            reason: 'Task-test repair parent WIP restored after all repair children completed.',
             detailsPath: manifestPath,
             legacyLines: [
                 'FULL_SUITE_REPAIR_WIP_RESTORED',
                 `ManifestPath: ${normalizePath(manifestPath)}`,
-                `RestoredFiles: ${[...restoredFiles].sort().join(', ') || 'none'}`,
-                `ParentStatusSync: ${parentResume.outcome}${parentResume.error_message ? ` (${parentResume.error_message})` : ''}`
+                `RestoredFiles: ${restoredFiles.join(', ') || 'none'}`,
+                `ParentStatusSync: ${parentStatusSync}`
             ]
         })
     };
 }
 
-function buildRestoreLockBlockedResult(params: {
-    repoRoot: string;
-    taskId: string;
-    manifestPath: string;
-    violation: string;
-}): FullSuiteRepairWipRestoreResult {
+function buildDryRunResult(
+    { repoRoot, taskId, fullSuiteArtifactPath, manifestPath }: RestoreRequest,
+    manifest: RepairWipManifest
+): FullSuiteRepairWipRestoreResult {
     return {
-        status: 'BLOCKED',
-        manifest_path: normalizePath(params.manifestPath),
+        status: 'DRY_RUN_OK',
+        manifest_path: normalizePath(manifestPath),
         restored_files: [],
-        violations: [params.violation],
+        violations: [],
         output_lines: formatFullSuiteRepairOutput({
-            repoRoot: params.repoRoot,
-            taskId: params.taskId,
-            gate: 'full-suite-repair-wip-restore',
-            status: 'BLOCKED',
-            action: 'Resolve the restore lock blocker before retrying WIP restore.',
-            reason: params.violation,
-            detailsPath: params.manifestPath,
+            repoRoot,
+            taskId,
+            gate: RESTORE_GATE,
+            status: 'DRY_RUN_OK',
+            action: 'Run restore without --dry-run when ready to restore parent WIP.',
+            reason: 'Dry run verified the WIP manifest can be restored.',
+            command: buildRestoreFullSuiteRepairWipCommand({
+                repoRoot,
+                taskId,
+                fullSuiteArtifactPath,
+                manifestPath
+            }),
+            detailsPath: manifestPath,
             legacyLines: [
-                'FULL_SUITE_REPAIR_WIP_RESTORE_BLOCKED',
-                `Violation: ${params.violation}`
+                'FULL_SUITE_REPAIR_WIP_RESTORE_DRY_RUN_OK',
+                `ManifestPath: ${normalizePath(manifestPath)}`,
+                `TrackedFiles: ${manifest.tracked_files.length}`,
+                `UntrackedFiles: ${manifest.untracked_files.length}`
             ]
         })
     };
+}
+
+function restoreFullSuiteRepairWipUnlocked(params: RestoreFullSuiteRepairWipParams): FullSuiteRepairWipRestoreResult {
+    const repoRoot = path.resolve(params.repoRoot || '.');
+    let manifestPath = '';
+    let fullSuiteArtifactPath = '';
+    let reviewsRoot = '';
+    try {
+        manifestPath = resolveInputPathInsideRepo(repoRoot, params.manifestPath, 'ManifestPath');
+        fullSuiteArtifactPath = resolveInputPathInsideRepo(repoRoot, params.fullSuiteArtifactPath, 'FullSuiteArtifactPath');
+        reviewsRoot = params.reviewsRoot
+            ? resolveInputPathInsideRepo(repoRoot, params.reviewsRoot, 'ReviewsRoot')
+            : joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        return buildRestoreBlockedResult({
+            repoRoot,
+            taskId: params.taskId,
+            manifestPath: path.resolve(repoRoot, String(params.manifestPath || '')),
+            action: 'Fix the restore input paths before retrying WIP restore.',
+            violations: [message],
+            detailsPath: params.manifestPath ? path.resolve(repoRoot, String(params.manifestPath)) : null
+        });
+    }
+    const taskId = String(params.taskId || '').trim();
+    const request: RestoreRequest = {
+        repoRoot, taskId, reviewsRoot, fullSuiteArtifactPath, manifestPath, childTaskId: params.childTaskId || null
+    };
+    const { manifest, manifestSha256, violations } = validateRestoreRequest(request);
+    const blockBeforeMutation = (blockers: string[]) => buildRestoreBlockedResult({
+        repoRoot, taskId, manifestPath, action: 'Resolve WIP restore blockers before retrying restore.', violations: blockers
+    });
+    if (violations.length > 0 || !manifest) {
+        return blockBeforeMutation(violations);
+    }
+    if (params.dryRun) {
+        return buildDryRunResult(request, manifest);
+    }
+
+    const mutationInspection = inspectRestoreMutationState(repoRoot, manifest);
+    if (mutationInspection.violations.length > 0) {
+        return blockBeforeMutation(mutationInspection.violations);
+    }
+    return runRestoreTransaction({ ...request, manifest, manifestSha256, patchSnapshots: mutationInspection.patchSnapshots });
 }
 
 export function restoreFullSuiteRepairWip(params: RestoreFullSuiteRepairWipParams): FullSuiteRepairWipRestoreResult {
     const repoRoot = path.resolve(params.repoRoot || '.');
     let manifestPath = '';
+    const blockLock = (violation: string) => buildRestoreBlockedResult({
+        repoRoot,
+        taskId: params.taskId,
+        manifestPath,
+        action: 'Resolve the restore lock blocker before retrying WIP restore.',
+        violations: [violation]
+    });
     try {
         manifestPath = resolveInputPathInsideRepo(repoRoot, params.manifestPath, 'ManifestPath');
     } catch {
@@ -770,12 +493,7 @@ export function restoreFullSuiteRepairWip(params: RestoreFullSuiteRepairWipParam
     }
     const containmentViolations = validatePhysicalRepoContainment(repoRoot, manifestPath, 'ManifestPath');
     if (containmentViolations.length > 0) {
-        return buildRestoreLockBlockedResult({
-            repoRoot,
-            taskId: params.taskId,
-            manifestPath,
-            violation: `restore lock containment failed: ${containmentViolations.join(' ')}`
-        });
+        return blockLock(`restore lock containment failed: ${containmentViolations.join(' ')}`);
     }
     let canonicalManifestPath = '';
     try {
@@ -785,22 +503,12 @@ export function restoreFullSuiteRepairWip(params: RestoreFullSuiteRepairWipParam
         canonicalManifestPath = fs.realpathSync.native(manifestPath);
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        return buildRestoreLockBlockedResult({
-            repoRoot,
-            taskId: params.taskId,
-            manifestPath,
-            violation: `restore lock manifest inspection failed: ${message}`
-        });
+        return blockLock(`restore lock manifest inspection failed: ${message}`);
     }
     const lockPath = `${canonicalManifestPath}.restore.lock`;
     const lockContainmentViolations = validatePhysicalRepoContainment(repoRoot, lockPath, 'restore lock path');
     if (lockContainmentViolations.length > 0) {
-        return buildRestoreLockBlockedResult({
-            repoRoot,
-            taskId: params.taskId,
-            manifestPath,
-            violation: `restore lock containment failed: ${lockContainmentViolations.join(' ')}`
-        });
+        return blockLock(`restore lock containment failed: ${lockContainmentViolations.join(' ')}`);
     }
     try {
         return withFilesystemLock(lockPath, {
@@ -809,11 +517,6 @@ export function restoreFullSuiteRepairWip(params: RestoreFullSuiteRepairWipParam
         }, () => restoreFullSuiteRepairWipUnlocked(params)).result;
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        return buildRestoreLockBlockedResult({
-            repoRoot,
-            taskId: params.taskId,
-            manifestPath,
-            violation: `restore lock acquisition failed: ${message}`
-        });
+        return blockLock(`restore lock acquisition failed: ${message}`);
     }
 }

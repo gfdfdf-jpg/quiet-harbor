@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { syncBundleItems } from '../../../src/cli/commands/cli-bundle-helpers';
 import { normalizeWorkflowFileConfig } from '../../../src/cli/commands/workflow/workflow-command-state';
 import { evaluateProtectedControlPlaneManifest, writeProtectedControlPlaneManifest } from '../../../src/gates/shared/helpers';
@@ -16,8 +17,8 @@ import {
 
 interface SettingResult {
     status: string;
-    current_value?: number;
-    proposed_value?: number;
+    current_value?: number | boolean;
+    proposed_value?: number | boolean;
     exit_code?: number;
     code?: string;
     timed_out?: boolean;
@@ -56,6 +57,52 @@ function fixture(): { root: string; bundle: string; config: string; audit: strin
 function digest(bytes: Buffer): string {
     return createHash('sha256').update(bytes).digest('hex');
 }
+
+test('task test selection round trips through the guarded UI and CLI', { timeout: 30_000 }, async () => {
+    const { root, bundle, config, audit } = fixture();
+    const original = JSON.parse(fs.readFileSync(config, 'utf8'));
+    const server = await startLocalUiServer({ repoRoot: root, port: 0, actionsEnabled: true });
+    const settingId = 'task-test-selection-require-operator-confirmation';
+    const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [
+        path.join(bundle, 'bin', 'garda.js'), 'workflow', ...args, '--target-root', root, '--json'
+    ], { cwd: root, encoding: 'utf8' }));
+    async function checkReload(expected: boolean) {
+        const settings = await (await fetch(server.url + 'api/settings')).json() as {
+            settings: Array<{ id: string; current_value: unknown }>;
+        };
+        assert.equal(settings.settings.find(setting => setting.id === settingId)?.current_value, expected);
+        const report = await (await fetch(server.url + 'api/report')).json() as {
+            workflow_config_tab: { settings: Array<{ id: string; value: unknown }> };
+        };
+        assert.equal(report.workflow_config_tab.settings.find(setting => setting.id === settingId)?.value, expected);
+        assert.equal(cli('show').task_test_selection.require_operator_confirmation, expected);
+        assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), {
+            ...original, task_test_selection: { require_operator_confirmation: expected }
+        });
+    }
+    try {
+        const headers = await requestHeaders(server.url);
+        await checkReload(false);
+        const refused = await postSetting(server.url, headers, {
+            setting_id: settingId, value: 'true', mode: 'execute'
+        });
+        assert.equal(refused.status, 409);
+        assert.equal(fs.existsSync(audit), false);
+        for (const enabled of [true, false]) {
+            const saved = await postSetting(server.url, headers, {
+                setting_id: settingId, value: String(enabled), mode: 'execute', confirmation: 'APPLY GARDA SETTING'
+            });
+            assert.equal(saved.status, 200, JSON.stringify(saved.result));
+            assert.equal(saved.result.proposed_value, enabled);
+            await checkReload(enabled);
+        }
+        cli('set', '--' + settingId, 'true', '--operator-confirmed', 'yes',
+            '--operator-confirmed-at-utc', new Date().toISOString());
+        await checkReload(true);
+    } finally {
+        await cleanupLocalUiTestResources({ repoRoot: root, server });
+    }
+});
 
 async function requestHeaders(url: string): Promise<Record<string, string>> {
     const response = await fetch(url);

@@ -110,7 +110,7 @@ export function buildCleanupPolicyOutput(
 ): string {
     const operatorNotes = [
         'Runtime retention tiers: active evidence is preserved; healthy DONE tasks become ledger history only after verified ledger evidence; problem tasks keep recovery-readable evidence and may compress heavy forensic artifacts; purge requires explicit confirmation.',
-        'Clean-success compile/full-suite raw logs may be intentionally omitted at gate time; warnings, failures, and non-clean runs retain raw output.'
+        'Clean-success compile and task-test raw logs may be intentionally omitted at gate time; warnings, failures, and non-clean runs retain raw output.'
     ];
     if (jsonMode) {
         return JSON.stringify({

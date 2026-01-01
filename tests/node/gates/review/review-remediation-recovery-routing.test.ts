@@ -15,24 +15,17 @@ import {
     shouldAcceptCurrentPassReviewEvidence
 } from '../../../../src/cli/commands/gate-flows/review-context/review-context-flow';
 import {
-    buildReviewRemediationRecoveryRoute,
     getAuthoritativeReviewRemediationDecisionViolations,
     resolveAuthoritativeReviewRemediationDecision,
     type AuthoritativeReviewRemediationDecision,
-    type BuildReviewRemediationRecoveryRouteOptions,
     type ResolveAuthoritativeReviewRemediationDecisionOptions,
     type ReviewRemediationDecisionClassification,
-    type ReviewRemediationCompletedReceipt,
     type ReviewRemediationModePolicyValidationInputs,
     type ReviewRemediationReusableReceipt
 } from '../../../../src/gates/review-remediation/review-remediation-recovery-routing';
 import type { ReviewRemediationDeltaClassification } from '../../../../src/gates/review-remediation/review-remediation-delta';
+import { REVIEW_REMEDIATION_DELTA_MAX_TEXT_BYTES } from '../../../../src/gates/review-remediation/review-remediation-delta-contract';
 import { buildReviewRemediationReadableDiffEvidence } from '../../../../src/gates/review-remediation/review-remediation-readable-diff';
-import {
-    buildReviewRemediationValidationEvidence,
-    type BuildReviewRemediationValidationComponentInput,
-    type ReviewRemediationValidationArtifactState
-} from '../../../../src/gates/review-remediation/review-remediation-validation-evidence';
 import {
     buildDefaultReviewRemediationRerunPolicy,
     type ReviewRemediationDeltaCategory
@@ -159,9 +152,12 @@ function latestReviewRecordedSequence(fixture: PersistedReusePolicyFixture): num
 }
 
 function makeSnapshot(): Record<string, unknown> {
+    // A frozen policy recorded before private-test preservation had a default.
+    const policy = buildDefaultReviewRemediationRerunPolicy();
+    delete policy.private_test_review_preservation;
     return {
         schema_version: 1,
-        review_remediation_rerun_policy: buildDefaultReviewRemediationRerunPolicy(),
+        review_remediation_rerun_policy: policy,
         review_remediation_rerun_policy_diagnostics: ['fixture policy'],
         review_remediation_mode_policy: buildDefaultReviewRemediationModePolicy(),
         review_remediation_mode_policy_diagnostics: ['fixture mode policy']
@@ -281,81 +277,6 @@ function resolveFixtureAuthoritativeDecision(
     });
 }
 
-function component(role: BuildReviewRemediationValidationComponentInput['role']): BuildReviewRemediationValidationComponentInput {
-    const full = role === 'full';
-    return {
-        role,
-        sourceKind: full ? 'full_suite_validation' : 'intermediate_command',
-        command: full ? 'npm test' : `npm test -- ${role}`,
-        status: 'PASSED',
-        exitCode: 0,
-        sourceArtifactPath: `${REVIEWS_ROOT}/${TASK_ID}-${role}-result.json`,
-        sourceArtifactSha256: hash(`${role}-result`),
-        ...(full
-            ? {}
-            : {
-                outputArtifactPath: `${REVIEWS_ROOT}/${TASK_ID}-${role}-output.log`,
-                outputArtifactSha256: hash(`${role}-output`),
-                outputArtifactSizeBytes: 64
-            })
-    };
-}
-
-function readArtifactState(artifactPath: string): ReviewRemediationValidationArtifactState | null {
-    if (/(?:-code|-test)-remediation-baseline\.json$/u.test(artifactPath)) {
-        return { sha256: hash('baseline'), size_bytes: 1 };
-    }
-    for (const role of ['focused', 'affected', 'expanded', 'full'] as const) {
-        if (artifactPath.endsWith(`-${role}-result.json`)) {
-            return {
-                sha256: hash(`${role}-result`),
-                size_bytes: 1,
-                source_kind: role === 'full' ? 'full_suite_validation' : 'intermediate_command',
-                command: role === 'full' ? 'npm test' : `npm test -- ${role}`,
-                status: 'PASSED',
-                exit_code: 0
-            };
-        }
-        if (artifactPath.endsWith(`-${role}-output.log`)) {
-            return { sha256: hash(`${role}-output`), size_bytes: 64 };
-        }
-    }
-    for (const reviewType of ['code', 'security', 'refactor', 'test']) {
-        if (artifactPath.endsWith(`-${reviewType}-receipt.json`)) {
-            return { sha256: hash(`${reviewType}-receipt`), size_bytes: 1 };
-        }
-    }
-    return null;
-}
-
-function validationEvidence(category: ReviewRemediationDeltaCategory, reviewType = 'test') {
-    const roles = category === 'leaf_test'
-        ? ['focused'] as const
-        : category === 'structural_test'
-            ? ['focused', 'affected'] as const
-            : ['expanded'] as const;
-    return buildReviewRemediationValidationEvidence({
-        reviewsRoot: REVIEWS_ROOT,
-        artifactStateReader: readArtifactState,
-        delta: makeDelta(category, reviewType),
-        components: roles.map(component)
-    });
-}
-
-const validationCommands = {
-    focused: { command: 'node run-focused.js' },
-    focused_and_affected: { command: 'node run-focused-affected.js' },
-    ordinary: { command: 'node bin/garda.js gate full-suite-validation --task-id T-979-40-fixture' }
-};
-
-const reviewCommands = {
-    code: { command: 'node review-code.js' },
-    security: { command: 'node review-security.js' },
-    refactor: { command: 'node review-refactor.js' },
-    test: { command: 'node review-test.js' },
-    'architecture-boundary': { command: 'node review-architecture-boundary.js' }
-};
-
 function acceptedReceipt(reviewType: string): ReviewRemediationReusableReceipt {
     return {
         review_type: reviewType,
@@ -373,55 +294,47 @@ function freshReceipt(reviewType: string): ReviewRemediationReusableReceipt {
     };
 }
 
-function completedReceipt(
-    reviewType: string,
-    evidence: ReturnType<typeof validationEvidence>
-): ReviewRemediationCompletedReceipt {
-    return {
-        schema_version: 1,
-        task_id: TASK_ID,
-        review_type: reviewType,
-        status: 'ACCEPTED',
-        findings_satisfied: true,
-        review_context_sha256: hash(`${reviewType}-context`),
-        delta_classification_sha256: evidence.remediation_bindings.delta_classification_sha256,
-        validation_evidence_sha256: sha256RedactedJsonPayload(evidence),
-        receipt_artifact_path: `${REVIEWS_ROOT}/${TASK_ID}-${reviewType}-receipt.json`,
-        receipt_artifact_sha256: hash(`${reviewType}-receipt`)
-    };
-}
-
-function routeOptions(
+/** The decision for one changed test file in a strict code, refactor, test sequence with every review reusable. */
+function decideDelta(
     category: ReviewRemediationDeltaCategory,
-    overrides: Partial<BuildReviewRemediationRecoveryRouteOptions> = {}
-): BuildReviewRemediationRecoveryRouteOptions {
+    classification: Partial<Extract<ReviewRemediationDecisionClassification, { source: 'delta' }>> = {},
+    overrides: Partial<ResolveAuthoritativeReviewRemediationDecisionOptions> = {}
+): AuthoritativeReviewRemediationDecision {
     const profilePolicySnapshot = makeSnapshot();
-    return {
+    return resolveFixtureAuthoritativeDecision({
         taskId: TASK_ID,
         currentReviewType: 'test',
-        profilePolicySnapshot,
-        baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot),
-        delta: makeDelta(category),
+        classification: {
+            source: 'delta',
+            delta: makeDelta(category),
+            profilePolicySnapshot,
+            baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot),
+            ...classification
+        },
         requiredReviews: { code: true, refactor: true, test: true },
         reviewExecutionPolicyMode: 'strict_sequential',
-        modePolicyValidationInputs: modePolicyValidationInputs(),
         reusableReceipts: [acceptedReceipt('code'), acceptedReceipt('refactor'), acceptedReceipt('test')],
-        completedReceipts: [],
-        reviewContextSha256ByType: {
-            code: hash('code-context'),
-            security: hash('security-context'),
-            refactor: hash('refactor-context'),
-            test: hash('test-context')
-        },
-        validationCommands,
-        reviewCommands,
-        reviewsRoot: REVIEWS_ROOT,
-        artifactStateReader: readArtifactState,
         ...overrides
-    };
+    });
 }
 
 describe('review remediation selective recovery routing', () => {
+    it('explains first test FULL by missing earlier coverage although frozen policy permits DELTA', () => {
+        const profilePolicySnapshot = makeSnapshot();
+        const delta = makeDelta('structural_test', 'code');
+        assert.ok(delta.mode_policy_assessment?.delta_eligible_review_types.includes('test'));
+        const decision = resolveFixtureAuthoritativeDecision({ taskId: TASK_ID, currentReviewType: 'code',
+            classification: { source: 'delta', delta, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            requiredReviews: { code: true, refactor: true, test: true }, reviewExecutionPolicyMode: 'strict_sequential'
+        }, { reviewedReviewTypes: ['code'] });
+        assert.equal(decision.status, 'READY', JSON.stringify(decision));
+        const lane = decision.lane_decisions.find(entry => entry.review_type === 'test');
+        assert.equal(lane?.mode, 'FULL');
+        assert.equal(lane?.reason_code, 'first_review_requires_full');
+        assert.match(lane?.reason || '', /no earlier review/u);
+        assert.doesNotMatch(lane?.reason || '', /policy does not permit/u);
+    });
     it('allows fresh current-pass evidence through a reuse block without allowing reused evidence', () => {
         const blockedReason = 'invalidated remediation lane requires a fresh review';
 
@@ -445,7 +358,10 @@ describe('review remediation selective recovery routing', () => {
             const profilePolicySnapshot = makeSnapshot();
             const delta = buildLeafTestDeltaClassification({ repoRoot: fixture.root, taskId: TASK_ID, reviewType: 'test',
                 changedFile: 'assets/opaque.xyz', preflightPath: fixture.preflightPath, preflightSha256: fixture.preflightSha256,
-                profilePolicySnapshot, modePolicy: buildDefaultReviewRemediationModePolicy() });
+                profilePolicySnapshot, modePolicy: buildDefaultReviewRemediationModePolicy(),
+                // An unfamiliar extension alone counts as generic production source; only a fix whose
+                // line delta cannot be read stays ambiguous and forces every lane FULL.
+                currentContent: 'x'.repeat(REVIEW_REMEDIATION_DELTA_MAX_TEXT_BYTES + 1) });
             assert.equal(delta.category, 'ambiguous');
             const classification = { source: 'delta' as const, delta, profilePolicySnapshot,
                 baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) };
@@ -729,6 +645,105 @@ describe('review remediation selective recovery routing', () => {
         );
     });
 
+    it('repeats a kept review whose reuse fails as a DELTA from its own last review, within the same conditions', () => {
+        const profilePolicySnapshot = makeSnapshot();
+        const options = {
+            taskId: TASK_ID,
+            currentReviewType: 'test',
+            classification: {
+                source: 'delta' as const,
+                delta: makeDelta('leaf_test'),
+                profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot)
+            },
+            requiredReviews: { code: true, test: true },
+            reviewExecutionPolicyMode: 'strict_sequential' as const,
+            // A test fix changes the code review's coverage contract, so its reuse is rejected.
+            reusableReceipts: [{ review_type: 'code', reuse_status: 'REJECTED' as const, findings_satisfied: false,
+                reason: 'reused review coverage contract does not match the current review context' }]
+        };
+        const kept = resolveFixtureAuthoritativeDecision(options, { deltaReadyReviewTypes: ['code'], reviewedReviewTypes: ['code', 'test'] });
+        assert.equal(kept.status, 'READY', JSON.stringify(kept));
+        const code = kept.lane_decisions.find((entry) => entry.review_type === 'code');
+        assert.deepEqual([code?.mode, code?.invalidated, code?.reuse_eligible, code?.reason_code],
+            ['DELTA', false, true, 'authoritative_reuse_rejected']);
+        assert.match(code?.reason || '', /coverage contract does not match.*bounded DELTA review of the fix since its own last review/su);
+        assert.deepEqual(getAuthoritativeReviewRemediationDecisionViolations(kept, { expectedTaskId: TASK_ID }), []);
+
+        // Without a usable own baseline the kept review repeats in FULL and says why.
+        const periodic = resolveFixtureAuthoritativeDecision(options, { deltaReadyReviewTypes: [], reviewedReviewTypes: ['code', 'test'],
+            laneFullReviewReasons: { code: 'periodic FULL review is due after 3 consecutive DELTA reviews' } });
+        const fullCode = periodic.lane_decisions.find((entry) => entry.review_type === 'code');
+        assert.equal(fullCode?.mode, 'FULL');
+        assert.match(fullCode?.reason || '', /FULL review is required: periodic FULL review is due after 3 consecutive DELTA reviews/u);
+    });
+
+    it('names the actual reason when an invalidated reviewed lane needs FULL', () => {
+        const profilePolicySnapshot = makeSnapshot();
+        const decision = resolveFixtureAuthoritativeDecision({ taskId: TASK_ID, currentReviewType: 'code',
+            classification: { source: 'delta', delta: makeDelta('structural_test', 'code'), profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            requiredReviews: { code: true, refactor: true, test: true }, reviewExecutionPolicyMode: 'strict_sequential'
+        }, { reviewedReviewTypes: ['code', 'test'],
+            laneFullReviewReasons: { test: 'periodic FULL review is due after 3 consecutive DELTA reviews' } });
+        const lane = decision.lane_decisions.find((entry) => entry.review_type === 'test');
+        assert.equal(lane?.mode, 'FULL');
+        assert.equal(lane?.reason_code, 'lane_requires_authenticated_previous_review');
+        assert.equal(lane?.reason, "Lane 'test' needs FULL review: periodic FULL review is due after 3 consecutive DELTA reviews.");
+
+        // A category that forces FULL names the files that put the fix there.
+        const forced = resolveFixtureAuthoritativeDecision({ taskId: TASK_ID, currentReviewType: 'code',
+            classification: { source: 'delta', delta: makeDelta('global', 'code', 'config/app.yml'), profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            requiredReviews: { code: true, test: true }, reviewExecutionPolicyMode: 'strict_sequential' });
+        assert.match(forced.lane_decisions[0].reason,
+            /remediation category 'global' requires FULL mode: config\/app\.yml \(fixture category global\)/u);
+    });
+
+    it('keeps the FULL of the review that started the restart to that review when only its own limits make the fix FULL', () => {
+        const profilePolicySnapshot = makeSnapshot();
+        const modePolicy = buildDefaultReviewRemediationModePolicy();
+        const withAssessment = (delta: ReviewRemediationDeltaClassification, consecutiveDeltaReviews: number) => {
+            const assessment = evaluateReviewRemediationMode({ policy: modePolicy, reviewType: delta.review_type,
+                category: delta.category, changedFilesCount: 1, changedLinesTotal: 1, consecutiveDeltaReviews });
+            delta.mode_policy_assessment = assessment;
+            delta.full_review_required = assessment.mode === 'FULL';
+            delta.full_review_reasons = assessment.full_review_reasons;
+            return rehashDelta(delta);
+        };
+        const periodic = modePolicy.max_consecutive_delta_reviews;
+        // The code review's periodic FULL must not take the test review's own DELTA away.
+        const parent = withAssessment(makeDelta('structural_test', 'code'), periodic);
+        const options = { taskId: TASK_ID, currentReviewType: 'code',
+            classification: { source: 'delta' as const, delta: parent, profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+            requiredReviews: { code: true, refactor: true, test: true }, reviewExecutionPolicyMode: 'strict_sequential' as const };
+        const decision = resolveFixtureAuthoritativeDecision(options,
+            { consecutiveDeltaReviews: periodic, deltaReadyReviewTypes: ['test'], reviewedReviewTypes: ['code', 'test'] });
+        assert.equal(decision.status, 'READY', JSON.stringify(decision.blocked_reasons));
+        const byLane = Object.fromEntries(decision.lane_decisions.map((entry) => [entry.review_type, entry]));
+        assert.deepEqual([byLane.test.mode, byLane.test.reason_code], ['DELTA', 'authenticated_delta_invalidated_lane']);
+        assert.deepEqual([byLane.code.mode, byLane.code.reason_code], ['FULL', 'authenticated_snapshot_requires_full_fallback']);
+        assert.equal(byLane.code.reason, "Lane 'code' started the restart and needs FULL review itself: "
+            + `periodic FULL review is due after ${periodic} consecutive DELTA reviews.`);
+        assert.deepEqual(getAuthoritativeReviewRemediationDecisionViolations(decision, { expectedTaskId: TASK_ID }), []);
+
+        // Without its own usable baseline the other review stays FULL and names its own reason.
+        const own = resolveFixtureAuthoritativeDecision(options, { consecutiveDeltaReviews: periodic, deltaReadyReviewTypes: [],
+            reviewedReviewTypes: ['code', 'test'], laneFullReviewReasons: { test: 'remediation delta changes 9 files, above bound 4' } });
+        const ownTest = own.lane_decisions.find((entry) => entry.review_type === 'test');
+        assert.equal(ownTest?.mode, 'FULL');
+        assert.equal(ownTest?.reason, "Lane 'test' needs FULL review: remediation delta changes 9 files, above bound 4.");
+
+        // A shared reason still makes every review FULL.
+        const shared = withAssessment(makeDelta('global', 'code', 'config/app.yml'), periodic);
+        const sharedDecision = resolveFixtureAuthoritativeDecision({ ...options,
+            classification: { ...options.classification, delta: shared } },
+        { consecutiveDeltaReviews: periodic, deltaReadyReviewTypes: ['test'], reviewedReviewTypes: ['code', 'test'] });
+        assert.deepEqual(sharedDecision.lane_decisions.map((entry) => entry.mode), ['FULL', 'FULL', 'FULL']);
+        assert.match(sharedDecision.lane_decisions[0].reason, /remediation category 'global' requires FULL mode/u);
+    });
+
     it('falls back to FULL before reuse validation and blocks foreign or tampered delta trust', () => {
         const profilePolicySnapshot = makeSnapshot();
         const baseOptions = {
@@ -811,8 +826,12 @@ describe('review remediation selective recovery routing', () => {
             changedLinesTotal: 1,
             consecutiveDeltaReviews: 0
         });
+        // The excluded origin lane is a per-lane decision, not a shared FULL reason.
+        assert.equal(disabledLaneAssessment.mode, 'DELTA');
+        assert.deepEqual(disabledLaneAssessment.full_review_reasons, []);
+        assert.equal(disabledLaneAssessment.delta_eligible_review_types.includes('code'), false);
         disabledLaneDelta.mode_policy_assessment = disabledLaneAssessment;
-        disabledLaneDelta.full_review_required = true;
+        disabledLaneDelta.full_review_required = false;
         disabledLaneDelta.full_review_reasons = disabledLaneAssessment.full_review_reasons;
 
         const decision = resolveFixtureAuthoritativeDecision({
@@ -840,7 +859,7 @@ describe('review remediation selective recovery routing', () => {
             {
                 review_type: 'code',
                 mode: 'FULL',
-                reason_code: 'authenticated_snapshot_requires_full_fallback'
+                reason_code: 'delta_policy_requires_full_lane'
             },
             {
                 review_type: 'security',
@@ -848,7 +867,37 @@ describe('review remediation selective recovery routing', () => {
                 reason_code: 'authoritative_reuse_accepted'
             }
         ]);
-        assert.match(decision.lane_decisions[0].reason, /not DELTA-eligible/iu);
+        assert.match(decision.lane_decisions[0].reason, /does not permit DELTA for invalidated lane 'code'/iu);
+
+        // Another invalidated lane keeps its own DELTA: only the excluded lane repeats FULL.
+        const scopedDelta = makeDelta('production', 'code', 'src/app.ts');
+        const scopedAssessment = evaluateReviewRemediationMode({
+            policy: modePolicy,
+            reviewType: 'code',
+            category: 'production',
+            changedFilesCount: 1,
+            changedLinesTotal: 1,
+            consecutiveDeltaReviews: 0,
+            scopeReviewTypes: ['test']
+        });
+        scopedDelta.mode_policy_assessment = scopedAssessment;
+        scopedDelta.full_review_required = false;
+        scopedDelta.full_review_reasons = scopedAssessment.full_review_reasons;
+        const perLaneDecision = resolveFixtureAuthoritativeDecision({
+            taskId: TASK_ID,
+            currentReviewType: 'code',
+            classification: {
+                source: 'delta',
+                delta: rehashDelta(scopedDelta),
+                profilePolicySnapshot,
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot)
+            },
+            requiredReviews: { code: true, test: true },
+            reviewExecutionPolicyMode: 'strict_sequential'
+        }, { deltaReadyReviewTypes: ['test'], scopeReviewTypes: ['test'] });
+        assert.equal(perLaneDecision.status, 'READY', perLaneDecision.blocked_reasons.join(' '));
+        assert.deepEqual(perLaneDecision.lane_decisions.map((entry) => [entry.review_type, entry.mode]),
+            [['code', 'FULL'], ['test', 'DELTA']], JSON.stringify(perLaneDecision.lane_decisions.map((entry) => entry.reason)));
 
         const externalFullReason = 'remediation file content is unavailable for a trustworthy delta';
         const externallyFlooredDelta = makeDelta('production', 'code', 'src/app.ts');
@@ -881,6 +930,24 @@ describe('review remediation selective recovery routing', () => {
         assert.deepEqual(externallyFlooredDecision.invalidated_review_types, ['code']);
         assert.equal(externallyFlooredDecision.lane_decisions[0].mode, 'FULL');
         assert.match(externallyFlooredDecision.lane_decisions[0].reason, new RegExp(externalFullReason, 'iu'));
+        // A kept review whose reuse is rejected under that FULL fallback names the same reason.
+        const rejectedKept = resolveFixtureAuthoritativeDecision({
+            taskId: TASK_ID,
+            currentReviewType: 'code',
+            classification: {
+                source: 'delta',
+                delta: rehashDelta(externallyFlooredDelta),
+                profilePolicySnapshot: makeSnapshot(),
+                baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(makeSnapshot())
+            },
+            requiredReviews: { code: true, security: true },
+            reviewExecutionPolicyMode: 'strict_sequential',
+            reusableReceipts: [{ review_type: 'security', reuse_status: 'REJECTED' as const, findings_satisfied: false,
+                reason: 'reused review coverage contract does not match the current review context' }]
+        });
+        const security = rejectedKept.lane_decisions.find((entry) => entry.review_type === 'security');
+        assert.deepEqual([security?.mode, security?.reason_code], ['FULL', 'authoritative_reuse_rejected']);
+        assert.match(security?.reason || '', new RegExp(`FULL review is required: ${externalFullReason}\\.$`, 'u'));
 
         const periodicDelta = makeDelta('production', 'code', 'src/app.ts');
         const periodicAssessment = evaluateReviewRemediationMode({
@@ -992,49 +1059,20 @@ describe('review remediation selective recovery routing', () => {
         assert.deepEqual(getAuthoritativeReviewRemediationDecisionViolations(decision), []);
     });
 
-    it('routes leaf remediation through focused validation and reruns only the current lane', () => {
-        const beforeValidation = buildReviewRemediationRecoveryRoute(routeOptions('leaf_test'));
-        assert.equal(beforeValidation.status, 'VALIDATION_REQUIRED');
-        assert.deepEqual(beforeValidation.invalidated_review_types, ['test']);
-        assert.deepEqual(beforeValidation.reused_review_types, ['code', 'refactor']);
-        assert.deepEqual(beforeValidation.review_required_types, ['test']);
-        assert.deepEqual(beforeValidation.next_action, {
-            kind: 'validation',
-            target: 'focused',
-            command: 'node run-focused.js'
-        });
-
-        const afterValidation = buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
-            validationEvidence: validationEvidence('leaf_test')
-        }));
-        assert.equal(afterValidation.status, 'REVIEW_REQUIRED');
-        assert.deepEqual(afterValidation.next_action, {
-            kind: 'review',
-            target: 'test',
-            command: 'node review-test.js'
-        });
+    it('repeats only the current lane after a leaf remediation', () => {
+        const decision = decideDelta('leaf_test');
+        assert.equal(decision.status, 'READY');
+        assert.deepEqual(decision.invalidated_review_types, ['test']);
+        assert.deepEqual(decision.reused_review_types, ['code', 'refactor']);
+        assert.deepEqual(decision.satisfied_review_types, ['code', 'refactor']);
     });
 
-    it('routes structural remediation through focused plus affected validation in dependency order', () => {
-        const beforeValidation = buildReviewRemediationRecoveryRoute(routeOptions('structural_test'));
-        assert.equal(beforeValidation.validation_route, 'focused_and_affected');
-        assert.deepEqual(beforeValidation.invalidated_review_types, ['refactor', 'test']);
-        assert.deepEqual(beforeValidation.reused_review_types, ['code']);
-        assert.equal(beforeValidation.next_action?.command, 'node run-focused-affected.js');
-
-        const afterValidation = buildReviewRemediationRecoveryRoute(routeOptions('structural_test', {
-            validationEvidence: validationEvidence('structural_test')
-        }));
-        assert.equal(afterValidation.next_action?.target, 'refactor');
-
-        const evidence = validationEvidence('structural_test');
-        const afterRefactor = buildReviewRemediationRecoveryRoute(routeOptions('structural_test', {
-            validationEvidence: evidence,
-            completedReceipts: [completedReceipt('refactor', evidence)]
-        }));
-        assert.equal(afterRefactor.next_action?.target, 'test');
+    it('repeats the structural lane and its dependents in dependency order', () => {
+        const decision = decideDelta('structural_test');
+        assert.deepEqual(decision.invalidated_review_types, ['refactor', 'test']);
+        assert.deepEqual(decision.reused_review_types, ['code']);
         assert.deepEqual(
-            afterRefactor.dependency_edges.find((entry) => entry.review_type === 'test')?.depends_on,
+            decision.dependency_edges.find((entry) => entry.review_type === 'test')?.depends_on,
             ['code', 'refactor']
         );
     });
@@ -1053,9 +1091,8 @@ describe('review remediation selective recovery routing', () => {
                 }
             }
         });
-        const route = buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
+        const decision = decideDelta('leaf_test', { delta: makeDelta('leaf_test', 'code') }, {
             currentReviewType: 'code',
-            delta: makeDelta('leaf_test', 'code'),
             requiredReviews: { code: true, security: true, 'architecture-boundary': true, test: true },
             reviewExecutionPolicyMode: 'parallel_all',
             reviewDependencyGraph,
@@ -1065,13 +1102,12 @@ describe('review remediation selective recovery routing', () => {
                 acceptedReceipt('architecture-boundary'),
                 acceptedReceipt('test')
             ]
-        }));
+        });
 
-        assert.deepEqual(route.invalidated_review_types, ['code', 'architecture-boundary', 'test']);
-        assert.deepEqual(route.preserved_review_types, ['security']);
-        assert.deepEqual(route.reused_review_types, ['security']);
-        assert.deepEqual(route.review_required_types, ['code', 'architecture-boundary', 'test']);
-        assert.deepEqual(route.authoritative_decision.lane_decisions.map((entry) => ({
+        assert.deepEqual(decision.invalidated_review_types, ['code', 'architecture-boundary', 'test']);
+        assert.deepEqual(decision.preserved_review_types, ['security']);
+        assert.deepEqual(decision.reused_review_types, ['security']);
+        assert.deepEqual(decision.lane_decisions.map((entry) => ({
             review_type: entry.review_type,
             mode: entry.mode
         })), [
@@ -1080,14 +1116,15 @@ describe('review remediation selective recovery routing', () => {
             { review_type: 'architecture-boundary', mode: 'FULL' },
             { review_type: 'test', mode: 'FULL' }
         ]);
-        assert.deepEqual(route.dependency_edges, [
+        assert.deepEqual(decision.dependency_edges, [
             { review_type: 'code', depends_on: [] },
+            { review_type: 'security', depends_on: [] },
             { review_type: 'architecture-boundary', depends_on: ['code'] },
             { review_type: 'test', depends_on: ['architecture-boundary'] }
         ]);
     });
 
-    it('routes broad impact to ordinary validation and invalidates only currently required lanes', () => {
+    it('invalidates only the currently required lanes after a broad change', () => {
         const reviewDependencyGraph = compileReviewDependencyGraph({
             catalogLaneIds: ['code', 'security', 'test'],
             activeLaneIds: ['code', 'security', 'test'],
@@ -1101,32 +1138,19 @@ describe('review remediation selective recovery routing', () => {
                 }
             }
         });
-        const beforeValidation = buildReviewRemediationRecoveryRoute(routeOptions('production', {
+        const decision = decideDelta('production', { delta: makeDelta('production', 'code') }, {
             currentReviewType: 'code',
-            delta: makeDelta('production', 'code'),
             requiredReviews: { code: true, security: true, api: false, test: true },
             reviewDependencyGraph,
             reusableReceipts: [acceptedReceipt('code'), acceptedReceipt('security'), acceptedReceipt('test')]
-        }));
-        assert.equal(beforeValidation.validation_route, 'ordinary');
-        assert.deepEqual(beforeValidation.invalidated_review_types, ['code', 'security', 'test']);
-        assert.deepEqual(beforeValidation.preserved_review_types, []);
-        assert.deepEqual(beforeValidation.reused_review_types, []);
-        assert.equal(beforeValidation.next_action?.command, validationCommands.ordinary.command);
-
-        const afterValidation = buildReviewRemediationRecoveryRoute(routeOptions('production', {
-            currentReviewType: 'code',
-            delta: makeDelta('production', 'code'),
-            requiredReviews: { code: true, security: true, api: false, test: true },
-            reviewDependencyGraph,
-            reusableReceipts: [acceptedReceipt('code'), acceptedReceipt('security'), acceptedReceipt('test')],
-            validationEvidence: validationEvidence('production', 'code')
-        }));
-        assert.equal(afterValidation.next_action?.target, 'code');
+        });
+        assert.deepEqual(decision.invalidated_review_types, ['code', 'security', 'test']);
+        assert.deepEqual(decision.preserved_review_types, []);
+        assert.deepEqual(decision.reused_review_types, []);
     });
 
     it('does not preserve an unaffected receipt unless reuse and findings satisfaction were accepted', () => {
-        const route = buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
+        const decision = decideDelta('leaf_test', {}, {
             requiredReviews: { code: true, test: true },
             reusableReceipts: [
                 {
@@ -1136,78 +1160,42 @@ describe('review remediation selective recovery routing', () => {
                     reason: 'scope binding is stale'
                 },
                 acceptedReceipt('test')
-            ],
-            validationEvidence: validationEvidence('leaf_test')
-        }));
-        assert.deepEqual(route.preserved_review_types, ['code']);
-        assert.deepEqual(route.reused_review_types, []);
-        assert.deepEqual(route.rejected_reuse_review_types, ['code', 'test']);
-        assert.deepEqual(route.review_required_types, ['code', 'test']);
-        assert.equal(route.next_action?.target, 'code');
-    });
-
-    it('completes only after every non-reused lane has fresh satisfied evidence', () => {
-        const evidence = validationEvidence('structural_test');
-        const route = buildReviewRemediationRecoveryRoute(routeOptions('structural_test', {
-            validationEvidence: evidence,
-            completedReceipts: [
-                completedReceipt('refactor', evidence),
-                completedReceipt('test', evidence)
             ]
-        }));
-        assert.equal(route.status, 'COMPLETE');
-        assert.equal(route.next_action, null);
-        assert.match(route.routing_sha256, /^[0-9a-f]{64}$/u);
+        });
+        assert.deepEqual(decision.preserved_review_types, ['code']);
+        assert.deepEqual(decision.reused_review_types, []);
+        assert.deepEqual(decision.rejected_reuse_review_types, ['code', 'test']);
+        assert.deepEqual(decision.satisfied_review_types, []);
     });
 
-    it('fails closed for forged validation evidence and a foreign policy snapshot binding', () => {
-        const tampered = validationEvidence('leaf_test');
-        tampered.delta_category = 'production';
-        assert.throws(() => buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
-            validationEvidence: tampered
-        })), /validation evidence is invalid/iu);
-
-        assert.throws(() => buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
-            baselineProfilePolicySnapshotSha256: hash('foreign')
-        })), /policy snapshot does not match/iu);
+    it('blocks a foreign or malformed policy snapshot binding', () => {
+        const foreign = decideDelta('leaf_test', { baselineProfilePolicySnapshotSha256: hash('foreign') });
+        assert.equal(foreign.status, 'BLOCKED');
+        assert.match(foreign.blocked_reasons.join(' '), /policy snapshot does not match/iu);
 
         const policy = makeSnapshot();
-        assert.throws(() => buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
+        const malformed = decideDelta('leaf_test', {
             profilePolicySnapshot: { ...policy, snapshot_hash: sha256RedactedJsonPayload(policy) },
             baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(policy)
-        })), /policy snapshot is invalid/iu);
-    });
-
-    it('rejects completed lane names without authenticated current-cycle receipt bindings', () => {
-        const evidence = validationEvidence('structural_test');
-        const forged = completedReceipt('refactor', evidence);
-        forged.validation_evidence_sha256 = hash('foreign-validation');
-        assert.throws(() => buildReviewRemediationRecoveryRoute(routeOptions('structural_test', {
-            validationEvidence: evidence,
-            completedReceipts: [forged]
-        })), /not bound to the current remediation cycle/iu);
-
-        const staleContext = completedReceipt('refactor', evidence);
-        staleContext.review_context_sha256 = hash('stale-context');
-        assert.throws(() => buildReviewRemediationRecoveryRoute(routeOptions('structural_test', {
-            validationEvidence: evidence,
-            completedReceipts: [staleContext]
-        })), /not bound to the current review context/iu);
+        });
+        assert.equal(malformed.status, 'BLOCKED');
+        assert.match(malformed.blocked_reasons.join(' '), /policy snapshot is invalid/iu);
     });
 
     it('uses the conservative all-required fallback for legacy task snapshots', () => {
         const profilePolicySnapshot = { schema_version: 1 };
         const legacyDelta = makeDelta('leaf_test');
         delete legacyDelta.mode_policy_assessment;
-        const route = buildReviewRemediationRecoveryRoute(routeOptions('leaf_test', {
+        const decision = decideDelta('leaf_test', {
             profilePolicySnapshot,
             baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot),
-            delta: rehashDelta(legacyDelta),
+            delta: rehashDelta(legacyDelta)
+        }, {
             requiredReviews: { code: true, test: true },
             reusableReceipts: [acceptedReceipt('code'), acceptedReceipt('test')]
-        }));
-        assert.equal(route.policy_legacy_fallback, true);
-        assert.deepEqual(route.invalidated_review_types, ['code', 'test']);
-        assert.deepEqual(route.reused_review_types, []);
+        });
+        assert.equal(decision.policy_legacy_fallback, true);
+        assert.deepEqual(decision.invalidated_review_types, ['code', 'test']);
+        assert.deepEqual(decision.reused_review_types, []);
     });
 });

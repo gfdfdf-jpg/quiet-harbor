@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { compareWalk, createWalkTemplate, walkTaskFamily, type WalkResult, type WalkScenario } from '../../../../synthetic/engine/navigator-walk';
@@ -7,7 +9,7 @@ import { WALK_SCENARIOS } from '../../../../synthetic/engine/walk-scenarios';
 import type { EconomyFacts } from '../../../../synthetic/engine/walk-economy';
 import { removeWalkDirectory } from '../../../../synthetic/engine/walk-checkpoint';
 
-// Operator decision 2026-11-04: lost or corrupt startup evidence binds no review. Garda rebuilds it through the real
+// Lost or corrupt startup evidence binds no review. Garda rebuilds it through the real
 // startup gates: before preflight by repeating handshake-diagnostics and shell-smoke-preflight, after it through
 // restart-coherent-cycle, which keeps passed reviews for an unchanged workspace and asks no approval.
 
@@ -18,6 +20,44 @@ const HANDSHAKE = 'garda-agent-orchestrator/runtime/reviews/T-WALK-handshake.jso
 
 const describe = (result: WalkResult): string => result.scenarioId + ': ' + result.outcome + ' ' + result.detail.slice(0, 400)
     + ' routes=' + result.steps.filter(step => !step.reusedPrefix).map(step => step.gate + (step.exitCode ? '(exit ' + step.exitCode + ')' : '')).join(' > ');
+
+test('a finished review survives a startup restart only with an authenticated context',
+    { timeout: 1_800_000, concurrency: false }, async () => {
+        const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
+        assert.ok(baseline);
+        const runtime = 'garda-agent-orchestrator/runtime';
+        const report = (name: string) => ({ path: `${runtime}/reviews/T-WALK-${name}.json`, kind: 'report' as const });
+        const context = report('code-review-context').path;
+        const variants: WalkScenario[] = [false, true].map(lostContext => ({
+            ...baseline, id: lostContext ? 'startup-lost-context' : 'startup-finished-review', expectedReviews: {}, expectedModes: [],
+            prepare: async (root, steps) => {
+                if (!lostContext || steps.length !== 20) return;
+                const sha = createHash('sha256').update(fs.readFileSync(path.join(root, context))).digest('hex');
+                fs.unlinkSync(path.join(root, runtime, 'tmp', '.review-context-cache', 'T-WALK', sha));
+            },
+            injection: { seed: 0, baseline: baseline.id, step: 20, gate: 'record-review-result', disturbances: [
+                { kind: 'stale-artifact', artifact: report('shell-smoke') },
+                { kind: 'delete-artifact', artifact: report('task-mode') },
+                { kind: 'delete-artifact', artifact: report('compile-gate') },
+                { kind: 'stale-artifact', artifact: report('optional-skill-selection') },
+                ...lostContext ? [{ kind: 'corrupt-artifact' as const, artifact: { path: context, kind: 'context' as const } }] : []
+            ] }
+        }));
+        const template = await createWalkTemplate(path.resolve('.'));
+        try {
+            const results = await walkTaskFamily(template, baseline, variants);
+            for (const variant of variants) {
+                const result = results.find(item => item.scenarioId === variant.id);
+                assert.ok(result);
+                const lost = variant.id === 'startup-lost-context';
+                assert.equal(result.outcome, 'done', describe(result));
+                const record = result.events.findIndex(event => event.type === 'REVIEW_RECORDED' && event.details.review_type === 'code');
+                const restart = result.events.findIndex(event => event.type === 'COHERENT_CYCLE_RESTARTED');
+                assert.ok(record >= 0 && restart >= 0 && (lost ? record > restart : record < restart), describe(result));
+                assert.deepEqual(result.reviews.map(review => review.lane), lost ? ['code', 'code', 'test'] : ['code', 'test'], describe(result));
+            }
+        } finally { removeWalkDirectory(template); }
+    });
 
 const CASES = [
     // Before preflight: the startup checks repeat, then the ordinary walk continues to classify-change.

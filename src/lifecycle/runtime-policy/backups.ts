@@ -14,11 +14,8 @@ import { lstatFileIdentitySync } from '../../core/file-stat';
 import {
     createRollbackSnapshot,
     ensureWithinRoot,
-    ensureRelativeSafe,
     getLifecycleOperationLockPath,
-    getRollbackRecordsPath,
     getTimestamp,
-    readRollbackRecords,
     validateTargetRoot,
     writeRollbackRecords,
     withLifecycleOperationLock
@@ -27,36 +24,37 @@ import { getUpdateRollbackItems } from '../update/update';
 import { processCleanupCandidates } from '../cleanup/cleanup-removal';
 import type { CleanupItem } from '../cleanup/cleanup-types';
 import { withLifecycleRuntimeMutationGenerationForPath } from '../runtime-mutation-generation';
+import {
+    BACKUP_ID_PATTERN,
+    BACKUP_METADATA_FILE_NAME,
+    buildBackupSummary,
+    compareBackupNewestFirst,
+    getBackupMetadataPath,
+    getBackupSnapshotsRoot,
+    getRuntimeRoot,
+    listBackups,
+    parseCreatedAtFromId,
+    type BackupMetadata,
+    type BackupReason,
+    type BackupSummary
+} from './backup-inventory';
+import {
+    backupDigest,
+    backupInventoryDigest,
+    backupMemberKey,
+    buildCapturedBackupSummary,
+    capturedBackupDigest,
+    type CapturedBackup,
+    type CapturedBackupInventory,
+    type CapturedBackupMember
+} from './captured-backup';
+
+export { getBackupSnapshotsRoot, listBackups } from './backup-inventory';
+export type { BackupHealthStatus, BackupMetadata, BackupReason, BackupSummary } from './backup-inventory';
 
 export const DEFAULT_BACKUP_KEEP_LATEST = 10;
 
-const BACKUP_METADATA_FILE_NAME = 'backup-metadata.json';
-const BACKUP_ID_PATTERN = /^(update|scheduled|manual)-(\d{8}-\d{6})(?:-(\d{3}))?$/i;
 const BACKUP_TIMESTAMP_PATTERN = /^\d{8}-\d{6}(?:-\d{3})?$/;
-
-export type BackupReason = 'update' | 'scheduled' | 'manual';
-export type BackupHealthStatus = 'AVAILABLE' | 'MISSING_RECORDS' | 'INVALID_RECORDS';
-
-export interface BackupMetadata {
-    schemaVersion: 1;
-    reason: BackupReason;
-    createdAt: string;
-    source: 'backup-backend';
-}
-
-export interface BackupSummary {
-    id: string;
-    reason: BackupReason;
-    createdAt: string;
-    snapshotPath: string;
-    relativeSnapshotPath: string;
-    restoreSnapshotPath: string;
-    rollbackRecordsPath: string;
-    sizeBytes: number;
-    recordCount: number;
-    health: BackupHealthStatus;
-    healthMessage: string | null;
-}
 
 export interface CreateBackupSnapshotOptions {
     targetRoot: string;
@@ -129,86 +127,7 @@ const BACKUP_DELETION_LIMITS = Object.freeze({
     totalBytes: 2 * 1024 * 1024 * 1024
 });
 
-interface CapturedBackupMember {
-    binding: ContainedDestination;
-    metadata: string;
-    directory: boolean;
-    sizeBytes: number;
-    sha256: string;
-    names: string[];
-    bytes?: Buffer;
-}
-
-interface CapturedBackup {
-    summary: BackupSummary;
-    members: CapturedBackupMember[];
-    digest: string;
-}
-
-interface CapturedBackupInventory {
-    root: ContainedDestination;
-    names: string[];
-    backups: CapturedBackup[];
-}
-
 interface BackupCaptureBudget { members: number; bytes: number }
-
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getRuntimeRoot(targetRoot: string): string {
-    return path.join(targetRoot, resolveBundleName(), 'runtime');
-}
-
-export function getBackupSnapshotsRoot(targetRoot: string): string {
-    return path.join(getRuntimeRoot(targetRoot), 'update-rollbacks');
-}
-
-function getBackupMetadataPath(snapshotPath: string): string {
-    return path.join(snapshotPath, BACKUP_METADATA_FILE_NAME);
-}
-
-function toRelativeTargetPath(targetRoot: string, absolutePath: string): string {
-    return path.relative(targetRoot, absolutePath).replace(/\\/g, '/');
-}
-
-function calculatePathSizeBytes(targetPath: string): number {
-    try {
-        const stat = fs.statSync(targetPath);
-        if (!stat.isDirectory()) {
-            return stat.size;
-        }
-    } catch {
-        return 0;
-    }
-
-    let total = 0;
-    const stack = [targetPath];
-    while (stack.length > 0) {
-        const current = stack.pop()!;
-        let entries: fs.Dirent[];
-        try {
-            entries = fs.readdirSync(current, { withFileTypes: true });
-        } catch {
-            continue;
-        }
-
-        for (const entry of entries) {
-            const fullPath = path.join(current, entry.name);
-            if (entry.isDirectory()) {
-                stack.push(fullPath);
-                continue;
-            }
-            try {
-                total += fs.statSync(fullPath).size;
-            } catch {
-                // Ignore unreadable files while reporting best-effort inventory size.
-            }
-        }
-    }
-    return total;
-}
 
 function normalizeBackupTimestamp(timestamp: string): string {
     const normalized = String(timestamp || '').trim();
@@ -218,159 +137,11 @@ function normalizeBackupTimestamp(timestamp: string): string {
     return normalized;
 }
 
-function parseCreatedAtFromId(id: string): string | null {
-    const match = BACKUP_ID_PATTERN.exec(id);
-    if (!match) {
-        return null;
-    }
-    const [, , baseTimestamp, millis = '000'] = match;
-    const compact = `${baseTimestamp}-${millis}`;
-    const dateMatch = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(\d{3})$/.exec(compact);
-    if (!dateMatch) {
-        return null;
-    }
-    const [, year, month, day, hour, minute, second, ms] = dateMatch;
-    return new Date(
-        Number(year),
-        Number(month) - 1,
-        Number(day),
-        Number(hour),
-        Number(minute),
-        Number(second),
-        Number(ms)
-    ).toISOString();
-}
-
-function inferReasonFromId(id: string): BackupReason | null {
-    const match = BACKUP_ID_PATTERN.exec(id);
-    if (!match) {
-        return null;
-    }
-    const reason = match[1].toLowerCase();
-    return reason === 'scheduled' ? 'scheduled'
-        : reason === 'manual' ? 'manual'
-            : 'update';
-}
-
-function readBackupMetadata(snapshotPath: string): BackupMetadata | null {
-    const metadataPath = getBackupMetadataPath(snapshotPath);
-    if (!fs.existsSync(metadataPath)) {
-        return null;
-    }
-
-    try {
-        const parsed: unknown = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
-        const parsedObject = isJsonObject(parsed) ? parsed : null;
-        const reason = parsedObject?.reason === 'scheduled' ? 'scheduled'
-            : parsedObject?.reason === 'manual' ? 'manual'
-                : parsedObject?.reason === 'update' ? 'update'
-                : null;
-        const createdAt = typeof parsedObject?.createdAt === 'string' && parsedObject.createdAt.trim()
-            ? parsedObject.createdAt.trim()
-            : null;
-        if (!reason || !createdAt) {
-            return null;
-        }
-        return {
-            schemaVersion: 1,
-            reason,
-            createdAt,
-            source: 'backup-backend'
-        };
-    } catch {
-        return null;
-    }
-}
-
 function writeBackupMetadata(snapshotPath: string, metadata: BackupMetadata): string {
     const metadataPath = getBackupMetadataPath(snapshotPath);
     fs.mkdirSync(snapshotPath, { recursive: true });
     fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), 'utf8');
     return metadataPath;
-}
-
-function getBackupDirectoryEntries(targetRoot: string): string[] {
-    const snapshotsRoot = getBackupSnapshotsRoot(targetRoot);
-    if (!fs.existsSync(snapshotsRoot)) {
-        return [];
-    }
-    return fs.readdirSync(snapshotsRoot, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && BACKUP_ID_PATTERN.test(entry.name))
-        .map((entry) => entry.name)
-        .sort();
-}
-
-function buildBackupSummary(targetRoot: string, snapshotPath: string): BackupSummary {
-    const id = path.basename(snapshotPath);
-    const metadata = readBackupMetadata(snapshotPath);
-    const reason = metadata?.reason ?? inferReasonFromId(id) ?? 'update';
-    const createdAt = metadata?.createdAt ?? parseCreatedAtFromId(id) ?? fs.statSync(snapshotPath).mtime.toISOString();
-    const rollbackRecordsPath = getRollbackRecordsPath(snapshotPath);
-
-    let recordCount = 0;
-    let health: BackupHealthStatus = 'AVAILABLE';
-    let healthMessage: string | null = null;
-    try {
-        recordCount = readRollbackRecords(snapshotPath).length;
-    } catch (error: unknown) {
-        healthMessage = error instanceof Error ? error.message : String(error);
-        health = fs.existsSync(rollbackRecordsPath) ? 'INVALID_RECORDS' : 'MISSING_RECORDS';
-    }
-
-    return {
-        id,
-        reason,
-        createdAt,
-        snapshotPath,
-        relativeSnapshotPath: toRelativeTargetPath(targetRoot, snapshotPath),
-        restoreSnapshotPath: snapshotPath,
-        rollbackRecordsPath,
-        sizeBytes: calculatePathSizeBytes(snapshotPath),
-        recordCount,
-        health,
-        healthMessage
-    };
-}
-
-function compareBackupNewestFirst(left: BackupSummary, right: BackupSummary): number {
-    const leftTime = Date.parse(left.createdAt);
-    const rightTime = Date.parse(right.createdAt);
-    if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
-        return rightTime - leftTime;
-    }
-    return right.id.localeCompare(left.id);
-}
-
-export function listBackups(targetRoot: string): BackupSummary[] {
-    const normalizedTarget = path.resolve(targetRoot);
-    const snapshotsRoot = getBackupSnapshotsRoot(normalizedTarget);
-    return getBackupDirectoryEntries(normalizedTarget)
-        .map((entryName) => buildBackupSummary(normalizedTarget, path.join(snapshotsRoot, entryName)))
-        .sort(compareBackupNewestFirst);
-}
-
-export function resolveBackupRestoreSnapshotPath(targetRoot: string, backupIdOrPath: string): string {
-    const normalizedTarget = path.resolve(targetRoot);
-    const value = String(backupIdOrPath || '').trim();
-    if (!value) {
-        throw new Error('Backup restore target is required.');
-    }
-
-    const byId = listBackups(normalizedTarget).find((backup) => backup.id === value);
-    const candidate = byId
-        ? byId.snapshotPath
-        : path.isAbsolute(value)
-            ? value
-            : path.resolve(normalizedTarget, value);
-    const resolved = ensureWithinRoot(normalizedTarget, candidate, 'Backup restore snapshot path');
-    const summary = listBackups(normalizedTarget).find((backup) => path.resolve(backup.snapshotPath) === resolved);
-    if (!summary) {
-        throw new Error(`Backup restore target was not found in backup inventory: ${backupIdOrPath}`);
-    }
-    if (summary.health !== 'AVAILABLE') {
-        throw new Error(`Backup '${summary.id}' is not restorable: ${summary.healthMessage || summary.health}`);
-    }
-    return resolved;
 }
 
 export function createBackupSnapshot(options: CreateBackupSnapshotOptions): BackupSummary {
@@ -459,15 +230,6 @@ function pruneBackupsUnderLock(options: BackupRetentionOptions): BackupRetention
         totalFreedBytes,
         result: errors.length > 0 ? 'ERRORS' : 'SUCCESS'
     };
-}
-
-function backupDigest(value: string | Buffer): string {
-    return createHash('sha256').update(value).digest('hex');
-}
-
-function backupMemberKey(value: string): string {
-    const resolved = path.resolve(value);
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function backupStatMetadata(stat: fs.BigIntStats): string {
@@ -577,81 +339,6 @@ function captureBackupMembers(targetRoot: string, snapshotPath: string, budget: 
     return members;
 }
 
-function capturedBackupRecoveryPoint(
-    snapshotPath: string, members: ReadonlyMap<string, CapturedBackupMember>
-): number {
-    const recordsFile = members.get(backupMemberKey(getRollbackRecordsPath(snapshotPath)));
-    if (!recordsFile?.bytes) throw new Error('Rollback records file not found in captured snapshot.');
-    const parsed: unknown = JSON.parse(recordsFile.bytes.toString('utf8'));
-    if (!Array.isArray(parsed)) throw new Error('Rollback records file must contain an array.');
-    const seen = new Set<string>();
-    const records = parsed.map((value: unknown) => {
-        if (!isJsonObject(value) || typeof value.relativePath !== 'string' || !value.relativePath.trim()) {
-            throw new Error('Rollback record is missing relativePath.');
-        }
-        const relativePath = value.relativePath.trim();
-        ensureRelativeSafe(relativePath, 'Rollback record relativePath');
-        const key = relativePath.replace(/\\/g, '/').toLowerCase();
-        if (seen.has(key)) throw new Error('Duplicate rollback record.');
-        seen.add(key);
-        if (typeof value.existed !== 'boolean' || !['file', 'directory', 'missing'].includes(String(value.pathType))
-            || (value.existed && value.pathType === 'missing') || (!value.existed && value.pathType !== 'missing')) {
-            throw new Error('Rollback record has invalid existence or pathType.');
-        }
-        const member = members.get(backupMemberKey(path.join(snapshotPath, relativePath)));
-        const kind = member ? member.directory ? 'directory' : 'file' : 'missing';
-        if (value.existed ? kind !== value.pathType : kind !== 'missing') {
-            throw new Error('Rollback snapshot entry type mismatch.');
-        }
-        return { relativePath, existed: value.existed, pathType: value.pathType as string,
-            digest: { relativePath, kind, sha256: member?.sha256 ?? null } };
-    });
-    const versionRecord = records.find(record => record.relativePath.replace(/\\/g, '/') === `${resolveBundleName()}/VERSION`);
-    let version: string | null = null;
-    if (versionRecord?.existed && versionRecord.pathType === 'file') {
-        version = members.get(backupMemberKey(path.join(snapshotPath, resolveBundleName(), 'VERSION')))?.bytes?.toString('utf8').trim() ?? '';
-        if (!version) throw new Error('Rollback snapshot VERSION is empty or missing.');
-    }
-    const actual = { schemaVersion: 1, snapshotName: path.basename(snapshotPath),
-        recordsSha256: recordsFile.sha256, version, entries: records.map(record => record.digest) };
-    const integrityFile = members.get(backupMemberKey(path.join(snapshotPath, 'rollback-integrity.json')));
-    if (!integrityFile?.bytes || JSON.stringify(JSON.parse(integrityFile.bytes.toString('utf8'))) !== JSON.stringify(actual)) {
-        throw new Error('Rollback snapshot integrity mismatch in captured snapshot.');
-    }
-    return records.length;
-}
-
-function buildCapturedBackupSummary(targetRoot: string, snapshotPath: string, captured: CapturedBackupMember[]): BackupSummary {
-    const id = path.basename(snapshotPath);
-    const members = new Map(captured.map(member => [backupMemberKey(member.binding.path), member]));
-    let metadata: Record<string, unknown> | null = null;
-    try {
-        const bytes = members.get(backupMemberKey(getBackupMetadataPath(snapshotPath)))?.bytes;
-        const value: unknown = bytes ? JSON.parse(bytes.toString('utf8')) : null;
-        metadata = isJsonObject(value) ? value : null;
-    } catch { /* Optional display metadata never grants deletion or recovery authority. */ }
-    let health: BackupHealthStatus = 'AVAILABLE';
-    let healthMessage: string | null = null;
-    let recordCount = 0;
-    try { recordCount = capturedBackupRecoveryPoint(snapshotPath, members); }
-    catch (error: unknown) {
-        health = members.has(backupMemberKey(getRollbackRecordsPath(snapshotPath))) ? 'INVALID_RECORDS' : 'MISSING_RECORDS';
-        healthMessage = error instanceof Error ? error.message : String(error);
-    }
-    const reason = metadata?.reason === 'update' || metadata?.reason === 'manual' || metadata?.reason === 'scheduled'
-        ? metadata.reason : inferReasonFromId(id) ?? 'update';
-    const createdAt = typeof metadata?.createdAt === 'string' && metadata.createdAt.length <= 64
-        && Number.isFinite(Date.parse(metadata.createdAt)) ? metadata.createdAt.trim() : parseCreatedAtFromId(id)!;
-    return { id, reason, createdAt, snapshotPath, relativeSnapshotPath: toRelativeTargetPath(targetRoot, snapshotPath),
-        restoreSnapshotPath: snapshotPath, rollbackRecordsPath: getRollbackRecordsPath(snapshotPath),
-        sizeBytes: captured.reduce((sum, member) => sum + member.sizeBytes, 0), recordCount, health, healthMessage };
-}
-
-function capturedBackupDigest(members: readonly CapturedBackupMember[]): string {
-    return backupDigest(JSON.stringify(members.map(member => [member.binding.path, member.metadata, member.sha256])
-        .sort((left, right) => left[0].localeCompare(right[0]))));
-}
-
 function captureBackupInventory(targetRoot: string): CapturedBackupInventory {
     bindContainedDestination(path.parse(targetRoot).root, targetRoot);
     const root = bindContainedDestination(targetRoot, getBackupSnapshotsRoot(targetRoot));
@@ -674,13 +361,6 @@ function captureBackupInventory(targetRoot: string): CapturedBackupInventory {
         }
     }
     return { root, names, backups };
-}
-
-function backupInventoryDigest(inventory: CapturedBackupInventory): string {
-    return backupDigest(JSON.stringify({ root: inventory.root.path,
-        ancestry: inventory.root.existing.map(member => [member.path, member.dev.toString(), member.ino.toString(),
-            member.mode.toString(), member.birthtimeNs.toString()]), names: inventory.names,
-        backups: inventory.backups.map(backup => [backup.summary.id, backup.digest]) }));
 }
 
 function buildBackupDeletionPreview(targetRoot: string, ids: string[], inventory: CapturedBackupInventory): BackupDeletionPreview {

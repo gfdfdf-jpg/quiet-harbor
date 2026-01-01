@@ -43,7 +43,7 @@ Result: **32 → 24 exemptions**. All 23 A/B proofs hold; eight C entries have p
 
 ## Re-verified proofs
 
-A1. `findReviewGateStaleContextPrecheckRecovery` (`next-step-review-evidence.ts:585-612`) selects an unsatisfied required state. The launch plan in `next-step.ts:3076-3125` consumes that same predicate before post-review routing. Linkage and override exceptions require a passed review gate, which disables this recovery in `next-step-post-review-routes.ts:279-288`. Semantic acceptance requires a committed semantic-cycle manifest. Searching all of `src` finds `executeSemanticCycleRebindTransaction` only at its definition (`semantic-cycle-transaction.ts:1033`); there is no native command producer. Both metadata alternatives remain dormant.
+A1. `findReviewGateStaleContextPrecheckRecovery` (`next-step-review-evidence.ts:585-612`) selects an unsatisfied required state. The launch plan in `next-step.ts:3076-3125` consumes that same predicate before post-review routing. Linkage and override exceptions require a passed review gate, which disables this recovery in `next-step-post-review-routes.ts:279-288`. Semantic acceptance requires a committed semantic-cycle manifest. Searching all of `src` finds `executeSemanticCycleRebindTransaction` only at its definition (`semantic-cycle-transaction.ts:1033`); there is no native command producer. Both metadata alternatives remain dormant. The semantic-cycle writer and its reader were removed after this audit, so only the linkage and override exceptions are left.
 
 A2. The sole production call is `next-step.ts:4995`, with an unconditional `recordCorrectionTransport: buildCommand(...)` at 5100. An absent optional property is impossible at this native call. The old 4971/5076 citations were stale.
 
@@ -77,7 +77,7 @@ C1. Interrupting initial correction transport publication retains the authentica
 
 ## Removal candidates
 
-All 14 A IDs in the table are confirmed dormant branches/fallback alternatives in the current native graph and candidates for a separate production removal review. For `gate:startup-readiness`, only the string fallback is a candidate; its containing BLOCKED object is live. For A1, removal should account for any future activation of the currently uncalled semantic-cycle writer. The nine B IDs preserve historical formats and are not proposed for removal by this audit.
+All 14 A IDs in the table are confirmed dormant branches/fallback alternatives in the current native graph and candidates for a separate production removal review. For `gate:startup-readiness`, only the string fallback is a candidate; its containing BLOCKED object is live. For A1, no semantic-cycle writer is left to account for. The nine B IDs preserve historical formats and are not proposed for removal by this audit.
 
 ## Validation and remaining work
 

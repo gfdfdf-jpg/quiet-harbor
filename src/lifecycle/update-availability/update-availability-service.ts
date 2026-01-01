@@ -72,7 +72,7 @@ function pendingEntry(source: UpdateAvailabilitySource, now: number): UpdateAvai
     };
 }
 
-async function withCacheLock<T>(source: UpdateAvailabilitySource, timeoutMs: number, action: () => Promise<T>): Promise<T> {
+async function withCacheLock<T>(source: UpdateAvailabilitySource, timeoutMs: number, action: () => Promise<T>, createDirectory = false): Promise<T> {
     const previous = cacheQueue.get(source.bundleRoot) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -80,20 +80,18 @@ async function withCacheLock<T>(source: UpdateAvailabilitySource, timeoutMs: num
     cacheQueue.set(source.bundleRoot, queued);
     await previous;
     try {
-        return await withPhysicalCacheLock(source, timeoutMs, action);
+        return await withPhysicalCacheLock(source, timeoutMs, action, createDirectory);
     } finally {
         release();
         if (cacheQueue.get(source.bundleRoot) === queued) cacheQueue.delete(source.bundleRoot);
     }
 }
 
-async function withPhysicalCacheLock<T>(source: UpdateAvailabilitySource, timeoutMs: number, action: () => Promise<T>): Promise<T> {
-    prepareUpdateCache(source);
-    const paths = updateCachePaths(source);
-    const directoryBinding = bindContainedDestination(source.bundleRoot, paths.directory);
-    const locked = await withFilesystemLockAsync(paths.lock, {
+async function withPhysicalCacheLock<T>(source: UpdateAvailabilitySource, timeoutMs: number, action: () => Promise<T>, createDirectory: boolean): Promise<T> {
+    const directoryBinding = prepareUpdateCache(source, createDirectory);
+    const locked = await withFilesystemLockAsync(updateCachePaths(source).lock, {
         timeoutMs,
-        requireKnownDeadOwner: true, ownerLabel: 'update-availability'
+        requireKnownDeadOwner: true, createParent: false, ownerLabel: 'update-availability'
     }, async () => {
         assertContainedDestination(directoryBinding);
         const result = await action();
@@ -119,7 +117,7 @@ async function checkLocked(source: UpdateAvailabilitySource, manual: boolean, op
         const entry = claim && cached ? { ...cached, attemptId: crypto.randomBytes(16).toString('hex') } : pendingEntry(source, now());
         writeUpdateCache(source, entry, now());
         return { entry, binding: bindContainedDestination(source.bundleRoot, updateCachePaths(source).directory) };
-    });
+    }, !claim);
     if (!owned) return;
     const { entry, binding } = owned;
     try {
@@ -148,7 +146,7 @@ export async function checkClaimedUpdateAvailability(repoRoot: string, claim: Up
     await checkLocked(source, false, {}, claim);
 }
 
-/** Runs in the bounded CLI probe thread; the shared lock suppresses launches before spawn. */
+/** Runs in the detached scheduler, whose launcher created the cache directory; the shared lock suppresses launches before spawn. */
 export async function prepareBackgroundUpdateAvailability(repoRoot: string): Promise<{ view: UpdateAvailabilityView; claim: UpdateAvailabilityClaim | null }> {
     const source = resolveUpdateAvailabilitySource(repoRoot);
     const now = Date.now;

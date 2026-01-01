@@ -1,7 +1,17 @@
-import type { WalkEdit, WalkScenario } from './navigator-walk';
+import assert from 'node:assert/strict';
+import { NATIVE_RECOVERY_WALK_SCENARIOS } from './walk-native-recovery-scenarios';
+import { UNKNOWN_STACK_CONTRACT_SCENARIOS } from './walk-unknown-stack-contract';
+import { STACK_WALK_SCENARIOS, STACK_REVIEW_VARIANTS } from './walk-stack-scenarios';
+import type { WalkEdit, WalkResult, WalkScenario } from './navigator-walk';
 import { TEST_SELECTION_WALK_SCENARIOS } from './walk-test-selection-scenarios';
+import { OPAQUE_RUNNER_WALK_SCENARIOS } from './walk-opaque-runner-scenarios';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isTaskQueueActiveStatus } from '../../../../src/core/active-task-state';
+import { readTaskQueueEntries } from '../../../../src/core/task-queue-read';
+import { parseCanonicalActiveTaskQueue, replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
+import { serializeTaskPlan, validateTaskPlan } from '../../../../src/schemas/task-plan';
+import { readTaskQueueStatusToken } from '../../../../src/core/task-queue/task-queue-status';
 import { COVERAGE_WALK_SCENARIOS } from './walk-coverage-scenarios';
 import { RECOVERY_COVERAGE_WALK_SCENARIOS } from './walk-recovery-coverage-scenarios';
 import { PARENT_COVERAGE_WALK_SCENARIOS } from './walk-parent-coverage-scenarios';
@@ -14,6 +24,33 @@ import { BOUNDARY_COVERAGE_WALK_SCENARIOS } from './walk-boundary-coverage-scena
 import { OWNER_COVERAGE_WALK_SCENARIOS } from './walk-owner-coverage-scenarios';
 import { PUBLICATION_COVERAGE_WALK_SCENARIOS } from './walk-publication-coverage-scenarios';
 import { ROUTE_CLOSURE_WALK_SCENARIOS } from './walk-route-closure-scenarios';
+import { LIVE_COVERAGE_WALK_SCENARIOS } from './walk-live-coverage-scenarios';
+import { SPLIT_PREFLIGHT_REFRESH_WALK_SCENARIO } from './walk-decomposition-field-scenarios';
+import { legacySourceRoute, narrowLegacyFailure } from './walk-legacy-task-contract';
+import { STACK_COMPACT_REVIEW_SCENARIOS, STACK_DEEP_REVIEW_SCENARIOS, POST_PASS_REVIEW_SCENARIOS } from './walk-stack-review-scenarios';
+import { FIELD_CASE_SCENARIOS } from './walk-field-cases';
+
+const FOREIGN_FILE = 'src/other.ts';
+const FOREIGN_WORK = 'export const other = 1;\n';
+const FOREIGN_PROGRESS = '// the other agent goes on\n';
+const RESUMED_BESIDE_FOREIGN_ROUTE = legacySourceRoute('src/gates/next-step/next-step-unfinished-tasks.ts',
+    'Enter task mode again with the files of this task.');
+
+function addForeignTask(root: string): void {
+    fs.appendFileSync(path.join(root, 'TASK.md'), '| T-FOREIGN | IN_PROGRESS | P1 | app | Other work | another-agent | 2026-10-30 | balanced | Preserve it. |\n');
+    if (!isTaskQueueActiveStatus(readTaskQueueEntries(root).get('T-FOREIGN')?.status ?? null))
+        throw new Error('foreign-active-task fixture must establish a canonical active queue row before native entry');
+}
+
+/** The finished task reviewed only its own files, asked nobody and left the work of the other task alone. */
+function keepsForeignWork(root: string, result: WalkResult): void {
+    const foreignWork = fs.readFileSync(path.join(root, FOREIGN_FILE), 'utf8').split(FOREIGN_PROGRESS);
+    if (foreignWork.shift() !== FOREIGN_WORK || foreignWork.some(Boolean)) throw new Error('The work of T-FOREIGN changed');
+    const preflight = JSON.parse(fs.readFileSync(path.join(root, 'garda-agent-orchestrator/runtime/reviews/T-WALK-preflight.json'), 'utf8')) as
+        { changed_files: string[] };
+    if (preflight.changed_files.includes(FOREIGN_FILE)) throw new Error('T-WALK took a file of T-FOREIGN');
+    if (result.steps.some(step => /--allow-active-task|--operator-confirmed/u.test(step.command ?? ''))) throw new Error('T-WALK asked the operator');
+}
 
 const SOURCE_EDIT: WalkEdit = { path: 'src/app.ts', append: 'export const changed = true;\n' };
 const TEST_EDIT: WalkEdit = { path: 'tests/app.test.ts', append: '// covered\n' };
@@ -33,11 +70,27 @@ const FOUR_LANE_EDITS: WalkEdit[] = [
     TEST_EDIT
 ];
 
+// A newly required scope check changes the criteria binding even if the lane
+// was already enabled by the profile. Require the reason, not just FULL counts.
+const inspectChangedCriteria: NonNullable<WalkScenario['inspectResult']> = (_root, result) => {
+    for (const lane of ['code', 'security', 'test']) {
+        if (!result.steps.some(step => step.gate === 'build-review-context' && step.exitCode === 0
+            && step.output.includes(`requires FULL review for '${lane}': task criteria changed after the authenticated review baseline`))) {
+            throw new Error('Missing changed-criteria review decision for ' + lane);
+        }
+    }
+};
+
 // Hand-written from the operator's review rules: a review repeats when it failed or when the fix reached its scope,
 // a small fix without a protected signal repeats in DELTA, a larger one restarts from the first review in FULL,
 // reviews the fix did not reach stay accepted, and documents never trigger a review.
 export const WALK_SCENARIOS: readonly WalkScenario[] = [
+    ...FIELD_CASE_SCENARIOS,
+    ...STACK_COMPACT_REVIEW_SCENARIOS,
+    ...POST_PASS_REVIEW_SCENARIOS,
+    ...STACK_DEEP_REVIEW_SCENARIOS,
     ...TEST_SELECTION_WALK_SCENARIOS,
+    ...OPAQUE_RUNNER_WALK_SCENARIOS,
     ...OWNER_COVERAGE_WALK_SCENARIOS,
     ...PUBLICATION_COVERAGE_WALK_SCENARIOS,
     ...BOUNDARY_COVERAGE_WALK_SCENARIOS,
@@ -50,6 +103,8 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
     ...EVIDENCE_EDGE_WALK_SCENARIOS,
     ...REUSE_COVERAGE_WALK_SCENARIOS,
     ...ROUTE_CLOSURE_WALK_SCENARIOS,
+    ...LIVE_COVERAGE_WALK_SCENARIOS, SPLIT_PREFLIGHT_REFRESH_WALK_SCENARIO,
+    ...NATIVE_RECOVERY_WALK_SCENARIOS,
     // These are invalid operator inputs, not fabricated gate-owned lifecycle evidence. The routing
     // contract requires an exact repair handoff before any lifecycle command may execute.
     ...[
@@ -58,20 +113,34 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         { id: 'invalid-required-review-declaration', gate: 'task-metadata-validation', guidance: /Correct the task notes/iu,
             change: (text: string) => text.replace('Synthetic navigator walk.', 'Required reviews: imaginary-lane.') },
         { id: 'split-required-without-owned-latch', gate: 'split-required-latch', guidance: /operator repairs or resets the task/iu,
-            change: (text: string) => text.replace('🟦 TODO', 'SPLIT_REQUIRED') }
+            change: (text: string) => {
+                const queue = parseCanonicalActiveTaskQueue(text);
+                const row = queue.rows.find(entry => entry.taskId === 'T-WALK');
+                if (!row || queue.diagnostics?.length || readTaskQueueStatusToken(row.status) !== 'TODO')
+                    throw new Error('split-required fixture needs one canonical TODO task before its invalid-input mutation');
+                const changed = replaceTaskMdTableCell(row.rawLine, 1, ' SPLIT_REQUIRED ');
+                if (!changed) throw new Error('split-required fixture could not replace the canonical status cell');
+                const lines = text.split(/\r?\n/u);
+                lines[row.lineIndex] = changed;
+                return lines.join(text.includes('\r\n') ? '\r\n' : '\n');
+            } }
     ].map((handoff): WalkScenario => ({
         id: handoff.id, edits: BASE_EDITS, expectedReviews: {}, expectedModes: [],
         expectedBlockedGate: handoff.gate, expectedGuidance: handoff.guidance,
+        ...(handoff.gate === 'task-id-casing' ? { expectedTerminalStatus: 'READY' as const } : {}),
         setup: root => {
             const file = path.join(root, 'TASK.md');
-            fs.writeFileSync(file, handoff.change(fs.readFileSync(file, 'utf8')));
+            const original = fs.readFileSync(file, 'utf8');
+            const changed = handoff.change(original);
+            if (changed === original) throw new Error(handoff.id + ' fixture mutation did not change its input');
+            fs.writeFileSync(file, changed);
         }
     })),
     { id: 'quality-checklist-rework', edits: BASE_EDITS, qualityRework: true,
         fix: [{ path: 'src/app.ts', append: '// The status change is intentionally isolated from other renderers.\n' }],
         expectedReviews: { code: 1, test: 1 }, expectedModes: ['code:FULL', 'test:FULL'], expectedFailingGates: ['quality-checklist'] },
-    { id: 'post-done-document-drift', edits: BASE_EDITS, disturbances: [{ kind: 'after-done-edit', edit: DOCUMENT_FIX }],
-        expectedBlockedGate: 'post-done-drift', expectedGuidance: /reopen\/reset/iu,
+    // A finished task stays DONE, whatever happens to its files later.
+    { id: 'post-done-document-drift', edits: BASE_EDITS, disturbances: [{ kind: 'after-done-edit', edit: SOURCE_FIX }],
         expectedReviews: { code: 1, test: 1 }, expectedModes: ['code:FULL', 'test:FULL'] },
     ...(['after_compile_before_reviews', 'before_test_review', 'before_completion'] as const).map((fullSuitePlacement): WalkScenario => ({
         id: 'barrier-' + fullSuitePlacement, fullSuitePlacement, edits: BASE_EDITS,
@@ -82,7 +151,7 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         expectedReviews: { code: 1, test: 1 }, expectedModes: ['code:FULL', 'test:FULL']
     })),
     { id: 'profile-strict-decomposition', profile: 'strict', edits: BASE_EDITS,
-        expectedBlockedGate: 'record-strict-decomposition-decision', expectedGuidance: /decomposition|decision/iu,
+        expectedTerminalStatus: 'READY', expectedBlockedGate: 'record-strict-decomposition-decision', expectedGuidance: /decomposition|decision/iu,
         expectedReviews: {}, expectedModes: [] },
     { id: 'document-only', profile: 'docs-only', edits: [DOCUMENT_FIX], expectedReviews: {}, expectedModes: [] },
     { id: 'invalid-workflow-config', edits: BASE_EDITS,
@@ -90,13 +159,49 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         expectedBlockedGate: 'workflow-config-validation', expectedGuidance: /workflow validate/iu,
         expectedReviews: {}, expectedModes: [] },
     { id: 'foreign-active-task', edits: BASE_EDITS, foreignTask: true,
-        setup: root => fs.appendFileSync(path.join(root, 'TASK.md'), '| T-FOREIGN | 🟨 IN_PROGRESS | P1 | app | Other work | another-agent | 2026-10-30 | balanced | Preserve it. |\n'),
-        expectedBlockedGate: 'enter-task-mode', expectedGuidance: /Ask the operator to confirm/iu,
+        disturbanceReason: 'The evidence of another unfinished task is read as well; the cost budgets are measured for one task.',
+        setup: root => {
+            addForeignTask(root);
+            fs.writeFileSync(path.join(root, FOREIGN_FILE), FOREIGN_WORK);
+        },
+        // The other agent works at the same time, so its file differs before every step of this task.
+        prepare: async root => fs.appendFileSync(path.join(root, FOREIGN_FILE), FOREIGN_PROGRESS),
+        inspectResult: (root, result) => {
+            keepsForeignWork(root, result);
+            const timeline = fs.readFileSync(path.join(root, 'garda-agent-orchestrator/runtime/task-events/T-WALK.jsonl'), 'utf8');
+            const finished = timeline.trim().split('\n').map(line => JSON.parse(line)).find(event => event.event_type === 'COMPLETION_GATE_PASSED');
+            const files = Object.keys(finished.details.finished_files);
+            if (files.includes(FOREIGN_FILE) || !BASE_EDITS.every(edit => files.includes(edit.path))) throw new Error('Wrong finished files: ' + files.join(', '));
+        },
+        expectedReviews: { code: 1, test: 1 }, expectedModes: ['code:FULL', 'test:FULL'] },
+    { id: 'foreign-active-task-same-file', edits: BASE_EDITS, foreignTask: true, foreignFile: SOURCE_EDIT.path,
+        disturbanceReason: 'The evidence of another unfinished task is read as well; the cost budgets are measured for one task.',
+        setup: root => {
+            addForeignTask(root);
+            const reviews = path.join(root, 'garda-agent-orchestrator/runtime/reviews');
+            fs.mkdirSync(reviews, { recursive: true });
+            fs.writeFileSync(path.join(reviews, 'T-WALK-task-plan.json'), serializeTaskPlan(validateTaskPlan({
+                schema_version: 1, task_id: 'T-WALK', status: 'approved', goal: 'Change the status source', risk_level: 'low',
+                scope_files: BASE_EDITS.map(edit => edit.path), steps: [{ id: 'one', title: 'Change the status source' }]
+            })));
+        },
+        expectedTerminalStatus: 'READY', expectedBlockedGate: 'enter-task-mode',
+        expectedGuidance: /T-FOREIGN: src\/app\.ts\. Continue with T-FOREIGN[\s\S]*next-step "T-FOREIGN"/u,
         expectedReviews: {}, expectedModes: [] },
+    { id: 'foreign-active-task-resumed', edits: BASE_EDITS,
+        disturbanceReason: 'Another task starts in the same worktree after this one entered without naming its files.',
+        setup: addForeignTask, expectedRoutes: [RESUMED_BESIDE_FOREIGN_ROUTE], inspectResult: keepsForeignWork,
+        prepare: async (root, steps, run) => {
+            const entries = steps.filter(step => step.gate === 'enter-task-mode' && step.exitCode === 0);
+            if (steps.at(-1)?.gate !== 'enter-task-mode' || entries.length !== 1) return;
+            await run(['enter-task-mode', '--task-id', 'T-FOREIGN', '--provider', 'Codex', '--entry-mode', 'EXPLICIT_TASK_EXECUTION',
+                '--requested-depth', '2', '--task-summary', 'Other work', '--planned-changed-file', FOREIGN_FILE, '--repo-root', '.']);
+            fs.writeFileSync(path.join(root, FOREIGN_FILE), FOREIGN_WORK);
+        },
+        expectedReviews: { code: 1, test: 1 }, expectedModes: ['code:FULL', 'test:FULL'] },
     { id: 'dirty-workspace', edits: BASE_EDITS,
         setup: root => fs.appendFileSync(path.join(root, 'src/app.ts'), '// existing work by operator\n'),
-        expectedBlockedGate: 'manual-scope-selection', expectedGuidance: /--changed-file/iu,
-        expectedReviews: {}, expectedModes: [], expectedFailingGates: ['classify-change'] },
+        expectedReviews: { code: 1, test: 1 }, expectedModes: ['code:FULL', 'test:FULL'] },
     ...(['strict_sequential', 'parallel_all', 'test_after_code', 'code_first_optional'] as const).flatMap(mode =>
         ['independent', 'chain', 'fanout'].map((graph): WalkScenario => {
             const order = ['code', 'db', 'security', 'refactor', 'api', 'performance', 'infra', 'dependency', 'test'];
@@ -118,10 +223,11 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
             expectedReviews: { code: 1, test: 2 }, expectedModes: ['code:FULL', 'test:FULL', 'test:FULL'] }
     ]),
     {
+        // The failed TEST review repeats in DELTA from its own last review when CODE starts the next restart (sample T-014-2-F1).
         id: 'test-then-code-failure-keeps-performance', edits: BASE_EDITS, requiredLanes: ['performance'],
         failureAttempts: { test: [1], code: [2] }, fix: [SOURCE_FIX],
         expectedReviews: { code: 3, performance: 1, test: 2 },
-        expectedModes: ['code:FULL', 'performance:FULL', 'test:FULL', 'code:DELTA', 'code:DELTA', 'test:FULL']
+        expectedModes: ['code:FULL', 'performance:FULL', 'test:FULL', 'code:DELTA', 'code:DELTA', 'test:DELTA']
     },
     {
         id: 'custom-trigger-reopens-passed-lane', edits: BASE_EDITS, customLane: true,
@@ -132,6 +238,14 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
     },
     ...['db', 'security', 'refactor', 'api', 'performance', 'infra', 'dependency'].map((lane): WalkScenario => ({
         id: lane + '-failed-small-production-fix', edits: BASE_EDITS, requiredLanes: [lane],
+        // API was absent from the later task-selection calibration. Keep the original route budgets;
+        // name these two independently measured fixture input states instead of widening every task.
+        get counterState() {
+            if (lane !== 'api') return undefined;
+            const source = path.join(process.cwd(), SOURCE_FIX.path);
+            return fs.existsSync(source) && fs.readFileSync(source, 'utf8').includes(SOURCE_FIX.append!)
+                ? 'native-api-selected-remediation' : 'native-api-selected-initial';
+        },
         failures: { [lane]: 1 }, fix: [SOURCE_FIX],
         expectedReviews: { code: 2, [lane]: 2, test: 1 },
         expectedModes: ['code:FULL', lane + ':FULL', 'code:DELTA', lane + ':DELTA', 'test:FULL']
@@ -153,20 +267,15 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         failures: { test: 1 }, fix: [SOURCE_FIX], expectedReviews: { code: 2, test: 2 },
         expectedModes: ['code:FULL', 'test:FULL', 'code:DELTA', 'test:DELTA']
     })),
-    {
-        id: 'security-word-adds-owner', edits: BASE_EDITS, failures: { test: 1 },
-        fix: [{ path: 'src/app.ts', append: '// permission boundary fixed\n' }],
-        expectedReviews: { code: 2, test: 2 },
-        expectedModes: ['code:FULL', 'test:FULL', 'code:DELTA', 'test:DELTA']
-    },
     ...[
+        { id: 'security-word-adds-owner', append: '// permission boundary fixed\n' },
         { id: 'security-word-across-diff-pages', append: '// ' + 'x'.repeat(16377) + ' permission boundary fixed\n' },
         { id: 'redacted-secret-adds-owner', append: 'export const apiKey = "password_abcdefghijklmnop";\n' }
     ].map((fix): WalkScenario => ({
         id: fix.id, edits: BASE_EDITS, failures: { test: 1 }, fix: [{ path: 'src/app.ts', append: fix.append }],
-        expectedReviews: { code: 2, ...(fix.id === 'redacted-secret-adds-owner' ? { security: 1 } : {}), test: 2 },
-        expectedModes: ['code:FULL', 'test:FULL', 'code:DELTA',
-            ...(fix.id === 'redacted-secret-adds-owner' ? ['security:FULL'] : []), 'test:DELTA']
+        expectedReviews: { code: 2, security: 1, test: 2 },
+        expectedModes: ['code:FULL', 'test:FULL', 'code:FULL', 'security:FULL', 'test:FULL'],
+        inspectResult: inspectChangedCriteria
     })),
     ...(['code_first_optional', 'test_after_code'] as const).map((mode): WalkScenario => ({
         id: mode + '-source-fix-keeps-performance', mode, edits: BASE_EDITS, requiredLanes: ['performance'],
@@ -177,7 +286,8 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         id: 'security-word-repeats-passed-security', edits: BASE_EDITS, requiredLanes: ['security'],
         failures: { test: 1 }, fix: [{ path: 'src/app.ts', append: '// permission boundary fixed\n' }],
         expectedReviews: { code: 2, security: 2, test: 2 },
-        expectedModes: ['code:FULL', 'security:FULL', 'test:FULL', 'code:DELTA', 'security:DELTA', 'test:DELTA']
+        expectedModes: ['code:FULL', 'security:FULL', 'test:FULL', 'code:FULL', 'security:FULL', 'test:FULL'],
+        inspectResult: inspectChangedCriteria
     },
     {
         id: 'parallel-infra-fix-keeps-test', mode: 'parallel_all', requiredLanes: ['infra'],
@@ -204,6 +314,14 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
             { path: 'tests/helpers/render.ts', append: '// shared fixture change\n' }], requiredLanes: ['security', 'refactor'],
         expectedModes: ['code:FULL', 'security:FULL', 'refactor:FULL', 'test:FULL'],
         expectedReviews: { code: 1, security: 1, refactor: 1, test: 1 }
+    },
+    {
+        // This edited leaf is outside NODE_WALK_FIXTURE's auth-case matrix evidence.
+        // Keep already-passed security/refactor lanes while the failed test reviews its delta.
+        id: 'leaf-test-fix-keeps-security-refactor', counterState: 'leaf-test-review-reuse', edits: BASE_EDITS, requiredLanes: ['security', 'refactor'],
+        failures: { test: 1 }, fix: [TEST_FIX],
+        expectedModes: ['code:FULL', 'security:FULL', 'refactor:FULL', 'test:FULL', 'test:DELTA'],
+        expectedReviews: { code: 1, security: 1, refactor: 1, test: 2 }
     },
     {
         id: 'test-failed-fixed-in-test', edits: BASE_EDITS, failures: { test: 1 }, fix: [TEST_FIX],
@@ -289,10 +407,10 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         id: 'compile-fails-once', edits: BASE_EDITS, disturbances: [{ kind: 'fail-compile' }],
         expectedModes: ['code:FULL', 'test:FULL'], expectedReviews: { code: 1, test: 1 }, expectedFailingGates: ['compile-gate']
     },
-    {
+    narrowLegacyFailure({
         id: 'full-suite-fails-once', edits: BASE_EDITS, disturbances: [{ kind: 'fail-full-suite' }],
         expectedModes: ['code:FULL', 'test:FULL'], expectedReviews: { code: 1, test: 1 }, expectedFailingGates: ['full-suite-validation']
-    },
+    }),
     {
         id: 'finished-commands-repeat', edits: BASE_EDITS,
         disturbances: [{ kind: 'repeat-command', gate: 'compile-gate' }, { kind: 'repeat-command', gate: 'record-review-result' }],
@@ -321,6 +439,17 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
         expectedModes: ['code:FULL', 'test:FULL'], expectedReviews: { code: 1, test: 1 }, expectedFailingGates: ['record-review-result']
     },
     {
+        // The report leaves one mandatory category out: it is no result, and the same open reviewer completes it.
+        id: 'reviewer-report-missing-category', edits: BASE_EDITS,
+        disturbances: [{ kind: 'missing-report-category', lane: 'code', category: 'CATEGORY-INPUT-VALIDATION' }],
+        expectedModes: ['code:FULL', 'test:FULL'], expectedReviews: { code: 1, test: 1 }, expectedFailingGates: ['record-review-result'],
+        inspectResult: (_root, result) => {
+            assert.equal(result.outcome, 'done', result.detail);
+            const refused = result.steps.find(step => step.gate === 'record-review-result' && step.exitCode)?.output ?? '';
+            assert.match(refused, /'CATEGORY-INPUT-VALIDATION' is omitted\. Read the changed code and its tests and answer it with path:line evidence: does the changed code check/u);
+        }
+    },
+    {
         id: 'reviewer-report-unreachable', edits: BASE_EDITS, disturbances: [{ kind: 'broken-report', lane: 'test' }],
         unreachableReviewer: true,
         expectedModes: ['code:FULL', 'test:FULL', 'test:FULL'], expectedReviews: { code: 1, test: 2 },
@@ -329,5 +458,8 @@ export const WALK_SCENARIOS: readonly WalkScenario[] = [
     {
         id: 'reviewer-too-fast', edits: BASE_EDITS, disturbances: [{ kind: 'fast-reviewer', lane: 'test' }],
         expectedModes: ['code:FULL', 'test:FULL', 'test:FULL'], expectedReviews: { code: 1, test: 2 }, expectedFailingGates: ['record-review-result', 'complete-reviewer-launch']
-    }
+    },
+    ...UNKNOWN_STACK_CONTRACT_SCENARIOS,
+    ...STACK_WALK_SCENARIOS,
+    ...STACK_REVIEW_VARIANTS
 ];

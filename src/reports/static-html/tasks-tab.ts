@@ -43,7 +43,7 @@ export function renderTaskDetailTemplate(): string {
         '</div>',
         '<div class="detail-grid">',
         '<section>',
-        '<h3>Full-suite Validation</h3>',
+        '<h3>Task-test validation</h3>',
         '<div data-field="full-suite"></div>',
         '</section>',
         '<section>',
@@ -262,8 +262,8 @@ function showTask(index) {
   node.querySelector('[data-metric="reviews"]').innerHTML = metric('Reviews', (stats.required_reviews || []).join(', ') || '-');
   node.querySelector('[data-metric="changed"]').innerHTML = metric('Changed Lines', stats.changed_lines_total);
   node.querySelector('[data-metric="duration"]').innerHTML = metric('Wall Time', duration(stats.wall_clock_seconds));
-  node.querySelector('[data-metric="full-suite-state"]').innerHTML = metric('Full-suite', task.detail.full_suite_validation && task.detail.full_suite_validation.state);
-  node.querySelector('[data-metric="full-suite-duration"]').innerHTML = metric('Full-suite Duration', task.detail.full_suite_validation && task.detail.full_suite_validation.duration_human);
+  node.querySelector('[data-metric="full-suite-state"]').innerHTML = metric('Task tests', task.detail.full_suite_validation && task.detail.full_suite_validation.state);
+  node.querySelector('[data-metric="full-suite-duration"]').innerHTML = metric('Task-test duration', task.detail.full_suite_validation && task.detail.full_suite_validation.duration_human);
   node.querySelector('[data-field="full-suite"]').innerHTML = fullSuiteRows(task.detail.full_suite_validation);
   node.querySelector('[data-field="quality-checklist"]').innerHTML = qualityChecklistRows(task.detail.quality_checklist);
   node.querySelector('[data-field="latest-cycle"]').textContent = JSON.stringify(task.detail.latest_cycle_events || {}, null, 2);

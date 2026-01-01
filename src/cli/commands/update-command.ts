@@ -1,8 +1,14 @@
 import { assertExplicitCliTrustOverride } from '../../lifecycle/update-trust';
+import { checkUpdateDefinitions, rollbackDefinitions, updateDefinitions } from './cli-constants';
 import { runCheckUpdate } from '../../lifecycle/check-update';
 import { runUpdateFromGit } from '../../lifecycle/update-git';
 import { runRollback } from '../../lifecycle/rollback';
 import { traceUpdateProgress } from '../../lifecycle/update/update-progress';
+import {
+    formatRetiredSkillCopyOutcomes,
+    planRetiredSkillCopyRemoval,
+    type RetiredSkillCopyOutcome
+} from '../../lifecycle/retired-skill-removal';
 import {
     bold,
     cyan,
@@ -203,6 +209,51 @@ function printUpdateSection(title: string, rows: Array<[string, unknown]>): void
     console.log('');
 }
 
+function isRetiredSkillCopyOutcomeList(value: unknown): value is RetiredSkillCopyOutcome[] {
+    return Array.isArray(value) && value.length > 0 && value.every((entry) => entry && typeof entry === 'object'
+        && typeof (entry as RetiredSkillCopyOutcome).skillId === 'string' && typeof (entry as RetiredSkillCopyOutcome).action === 'string');
+}
+
+/**
+ * Adds what an update apply does, or would do, with leftover retired skill copies. When the lifecycle
+ * returned no outcomes, the plan is computed read-only: either nothing was applied (check-update
+ * without --apply, nothing to apply), or the runtime that applied the update does not handle them.
+ */
+function withRetiredSkillCopies(result: Record<string, unknown>, bundlePath: string): Record<string, unknown> {
+    if (isRetiredSkillCopyOutcomeList(result.retiredSkillCopies)) {
+        return { ...result, retiredSkillCopiesSource: 'lifecycle' };
+    }
+    try {
+        return {
+            ...result,
+            retiredSkillCopies: planRetiredSkillCopyRemoval(bundlePath),
+            retiredSkillCopiesPlanned: true,
+            retiredSkillCopiesSource: result.updateApplied === true ? 'not-handled-by-applying-runtime' : 'read-only-plan'
+        };
+    } catch {
+        return result;
+    }
+}
+
+function retiredSkillCopiesTitle(result: Record<string, unknown>, outcomes: readonly RetiredSkillCopyOutcome[]): string {
+    if (result.retiredSkillCopiesSource === 'not-handled-by-applying-runtime') {
+        return 'Retired skills (not handled by the runtime that applied this update; the next update with this version handles it)';
+    }
+    const planned = result.retiredSkillCopiesPlanned === true
+        || outcomes.some((entry) => entry.action === 'would-remove' || entry.action === 'would-keep');
+    return planned ? 'Retired skills (planned for update apply; nothing changed)' : 'Retired skills';
+}
+
+function printRetiredSkillCopies(result: Record<string, unknown>): void {
+    if (!isRetiredSkillCopyOutcomeList(result.retiredSkillCopies)) return;
+    if (result.retiredSkillCopies.every((entry) => entry.action === 'absent')) return;
+    printUpdateSection(retiredSkillCopiesTitle(result, result.retiredSkillCopies), formatRetiredSkillCopyOutcomes(result.retiredSkillCopies)
+        .map((line): [string, unknown] => {
+            const separator = line.indexOf(': ');
+            return [line.slice(0, separator), line.slice(separator + 2)];
+        }));
+}
+
 function formatHumanUpdateOutput(result: Record<string, unknown>): void {
     printUpdateSection('Result', [
         ['Status', result.checkUpdateResult],
@@ -232,6 +283,8 @@ function formatHumanUpdateOutput(result: Record<string, unknown>): void {
         ['Provenance', formatProvenanceSummary(result)]
     ]);
 
+    printRetiredSkillCopies(result);
+
     printUpdateSection('Recovery', [
         ['Rollback status', result.rollbackStatus],
         ['Rollback snapshot', result.rollbackSnapshotPath],
@@ -245,6 +298,7 @@ function formatHumanUpdateOutput(result: Record<string, unknown>): void {
     }
 }
 
+
 export async function handleUpdate(commandArgv: string[], packageJson: PackageJsonLike): Promise<void> {
     traceUpdateProgress('cli:update');
     if (commandArgv.length > 0 && String(commandArgv[0] || '').trim().toLowerCase() === 'git') {
@@ -252,18 +306,6 @@ export async function handleUpdate(commandArgv: string[], packageJson: PackageJs
         return;
     }
 
-    const updateDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--package-spec': { key: 'packageSpec', type: 'string' },
-        '--source-path': { key: 'sourcePath', type: 'string' },
-        '--no-prompt': { key: 'noPrompt', type: 'boolean' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' },
-        '--skip-verify': { key: 'skipVerify', type: 'boolean' },
-        '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
-        '--trust-override': { key: 'trustOverride', type: 'boolean' },
-        '--json': { key: 'json', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, updateDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 
@@ -307,9 +349,9 @@ export async function handleUpdate(commandArgv: string[], packageJson: PackageJs
         markRuntimeRestartRequired();
     }
     const mergedUpdateResultBase = mergeUpdateLifecycleOutput(toKeyValueRecord(updateResult), lifecycleResult);
-    const mergedUpdateResult = updateResult.updateApplied
+    const mergedUpdateResult = withRetiredSkillCopies(updateResult.updateApplied
         ? finalizeAppliedUpdateOutput(mergedUpdateResultBase, bundlePath)
-        : mergedUpdateResultBase;
+        : mergedUpdateResultBase, bundlePath);
     if (options.json === true) {
         console.log(JSON.stringify(mergedUpdateResult, null, 2));
     } else {
@@ -320,20 +362,21 @@ export async function handleUpdate(commandArgv: string[], packageJson: PackageJs
     }
 }
 
+export const updateGitDefinitions = {
+    '--target-root': { key: 'targetRoot', type: 'string' },
+    '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
+    '--repo-url': { key: 'repoUrl', type: 'string' },
+    '--branch': { key: 'branch', type: 'string' },
+    '--check-only': { key: 'checkOnly', type: 'boolean' },
+    '--no-prompt': { key: 'noPrompt', type: 'boolean' },
+    '--dry-run': { key: 'dryRun', type: 'boolean' },
+    '--skip-verify': { key: 'skipVerify', type: 'boolean' },
+    '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
+    '--trust-override': { key: 'trustOverride', type: 'boolean' },
+    '--json': { key: 'json', type: 'boolean' }
+};
+
 export async function handleUpdateGit(commandArgv: string[], packageJson: PackageJsonLike): Promise<void> {
-    const updateGitDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--repo-url': { key: 'repoUrl', type: 'string' },
-        '--branch': { key: 'branch', type: 'string' },
-        '--check-only': { key: 'checkOnly', type: 'boolean' },
-        '--no-prompt': { key: 'noPrompt', type: 'boolean' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' },
-        '--skip-verify': { key: 'skipVerify', type: 'boolean' },
-        '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
-        '--trust-override': { key: 'trustOverride', type: 'boolean' },
-        '--json': { key: 'json', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, updateGitDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 
@@ -377,9 +420,9 @@ export async function handleUpdateGit(commandArgv: string[], packageJson: Packag
         markRuntimeRestartRequired();
     }
     const mergedUpdateGitResultBase = mergeUpdateLifecycleOutput(updateResult, lifecycleResult);
-    const mergedUpdateGitResult = updateResult.updateApplied === true
+    const mergedUpdateGitResult = withRetiredSkillCopies(updateResult.updateApplied === true
         ? finalizeAppliedUpdateOutput(mergedUpdateGitResultBase, bundlePath)
-        : mergedUpdateGitResultBase;
+        : mergedUpdateGitResultBase, bundlePath);
     if (options.json === true) {
         console.log(JSON.stringify(mergedUpdateGitResult, null, 2));
     } else {
@@ -390,20 +433,8 @@ export async function handleUpdateGit(commandArgv: string[], packageJson: Packag
     }
 }
 
+
 export async function handleCheckUpdate(commandArgv: string[], packageJson: PackageJsonLike): Promise<void> {
-    const checkUpdateDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--package-spec': { key: 'packageSpec', type: 'string' },
-        '--source-path': { key: 'sourcePath', type: 'string' },
-        '--apply': { key: 'apply', type: 'boolean' },
-        '--no-prompt': { key: 'noPrompt', type: 'boolean' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' },
-        '--skip-verify': { key: 'skipVerify', type: 'boolean' },
-        '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
-        '--trust-override': { key: 'trustOverride', type: 'boolean' },
-        '--json': { key: 'json', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, checkUpdateDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 
@@ -447,9 +478,9 @@ export async function handleCheckUpdate(commandArgv: string[], packageJson: Pack
         markRuntimeRestartRequired();
     }
     const mergedCheckResultBase = mergeUpdateLifecycleOutput(toKeyValueRecord(checkResult), lifecycleResult);
-    const mergedCheckResult = checkResult.updateApplied
+    const mergedCheckResult = withRetiredSkillCopies(checkResult.updateApplied
         ? finalizeAppliedUpdateOutput(mergedCheckResultBase, bundlePath)
-        : mergedCheckResultBase;
+        : mergedCheckResultBase, bundlePath);
     if (options.json === true) {
         console.log(JSON.stringify(mergedCheckResult, null, 2));
     } else {
@@ -460,21 +491,8 @@ export async function handleCheckUpdate(commandArgv: string[], packageJson: Pack
     }
 }
 
+
 export async function handleRollback(commandArgv: string[], packageJson: PackageJsonLike): Promise<void> {
-    const rollbackDefinitions = {
-        '--target-root': { key: 'targetRoot', type: 'string' },
-        '--snapshot-path': { key: 'snapshotPath', type: 'string' },
-        '--to-version': { key: 'toVersion', type: 'string' },
-        '--init-answers-path': { key: 'initAnswersPath', type: 'string' },
-        '--source-path': { key: 'sourcePath', type: 'string' },
-        '--package-spec': { key: 'packageSpec', type: 'string' },
-        '--trust-override': { key: 'trustOverride', type: 'boolean' },
-        '--no-prompt': { key: 'noPrompt', type: 'boolean' },
-        '--skip-verify': { key: 'skipVerify', type: 'boolean' },
-        '--skip-manifest-validation': { key: 'skipManifestValidation', type: 'boolean' },
-        '--dry-run': { key: 'dryRun', type: 'boolean' },
-        '--json': { key: 'json', type: 'boolean' }
-    };
     const { options: rawOptions } = parseOptions(commandArgv, rollbackDefinitions);
     const options = rawOptions as ParsedOptionsRecord;
 

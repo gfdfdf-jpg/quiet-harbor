@@ -1,11 +1,14 @@
-import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import { RETIRED_PUBLIC_BUNDLE_ASSETS } from '../../core/public-bundle-assets';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { bindContainedDestination, ensureContainedDirectory, removeContainedPath } from '../../core/contained-filesystem';
-import { ALL_AGENT_ENTRYPOINT_FILES, resolveBundleName } from '../../core/constants';
-import { getProviderBridgeDirectoryPaths } from '../../core/provider-registry';
+import {
+    bindContainedDestination,
+    ensureContainedDirectory,
+    removeContainedPath,
+    writeContainedFile
+} from '../../core/contained-filesystem';
+import { resolveBundleName } from '../../core/constants';
 import {
     BUNDLE_SYNC_ITEMS,
     assertCopySourceTree,
@@ -22,6 +25,7 @@ import {
     validateTargetRoot,
     writeRollbackRecords
 } from '../common';
+import { getUpdateRollbackItems, isGitPointerFile } from './update-rollback-items';
 import { resolveUpdateSources } from './update-source';
 import { assertNoLinkedPathComponents } from '../rollback/rollback-snapshot-integrity';
 import {
@@ -37,8 +41,16 @@ import { collectUpdateAnnouncements } from './update-announcements';
 import { writeUpdateReport, buildUpdateResult } from './update-reporting';
 import { assertNoRuntimeLocksBeforeUpdateApply } from '../lock/runtime-lock-preflight';
 import { assertUpdateApplyAllowedInSwitchMode } from './update-off-mode';
+import { assertNoActiveTasksBeforeUpdateApply } from './active-task-preflight';
 import { assertLifecycleLockHandoff } from '../lock/lifecycle-lock-handoff';
 import { traceUpdateProgress } from './update-progress';
+import { assertManualSelectorMigrationReady } from './manual-selector-preflight';
+import {
+    assertCommitGuardHookMetadata,
+    resolveCommitGuardHookDestination
+} from '../../materialization/install/commit-guard-hook-path';
+
+export { getUpdateRollbackItems } from './update-rollback-items';
 
 interface RollbackRecord {
     relativePath: string;
@@ -93,6 +105,7 @@ function planPreSyncBundleSnapshot(targetRoot: string, bundleRoot: string, lifec
     if (!Number.isFinite(backupCreatedAt) || backupCreatedAt < acquiredAt || backupCreatedAt > startedAt) {
         throw new Error('Update sync backup metadata belongs to a different lifecycle operation.');
     }
+    const initStateItem = 'runtime/agent-init-state.json';
     const allowedItems = new Set<string>([...BUNDLE_SYNC_ITEMS, ...RETIRED_PUBLIC_BUNDLE_ASSETS, 'live/version.json']);
     const plannedItems = sentinel.plannedSyncItems;
     if (!Array.isArray(plannedItems) || !plannedItems.every((item) => typeof item === 'string' && allowedItems.has(item))
@@ -102,9 +115,11 @@ function planPreSyncBundleSnapshot(targetRoot: string, bundleRoot: string, lifec
         || !Object.prototype.hasOwnProperty.call(metadata.preexistingMap, 'VERSION')
         || plannedItems.some((item) => !Object.prototype.hasOwnProperty.call(metadata.preexistingMap, item))
         || Object.keys(metadata.preexistingMap).some((item) =>
-            item !== 'VERSION' && item !== 'live/version.json' && !plannedItems.includes(item))) {
+            item !== 'VERSION' && item !== 'live/version.json' && item !== initStateItem && !plannedItems.includes(item))) {
         throw new Error('Update sync backup metadata does not cover the current sync plan and VERSION.');
     }
+    // Deferred version metadata is backed up, never copied from the package as a planned item.
+    allowedItems.add(initStateItem);
     const bundleName = resolveBundleName();
     const replacedSnapshotPaths = new Set<string>();
     for (const item of Object.keys(metadata.preexistingMap)) {
@@ -197,27 +212,34 @@ interface RunUpdateOptions {
     lifecycleLockHandoff?: unknown;
 }
 
-export function getUpdateRollbackItems(rootPath: string, initAnswersResolvedPath: string): string[] {
-    const items = [
-        ...ALL_AGENT_ENTRYPOINT_FILES,
-        TASK_QUEUE_FILENAME,
-        '.claude/settings.local.json',
-        '.qwen/settings.json',
-        ...getProviderBridgeDirectoryPaths(),
-        '.gitignore',
-        '.git/hooks/pre-commit',
-        resolveBundleName() + '/live',
-        resolveBundleName() + '/live/docs/project-memory',
-        ...BUNDLE_SYNC_ITEMS.map((item) => `${resolveBundleName()}/${item}`),
-        ...RETIRED_PUBLIC_BUNDLE_ASSETS.map((item) => `${resolveBundleName()}/${item}`)
-    ];
-
-    const rootResolved = path.resolve(rootPath);
-    const answersResolved = path.resolve(initAnswersResolvedPath);
-    const rel = path.relative(rootResolved, answersResolved).replace(/\\/g, '/');
-    items.push(rel);
-
-    return [...new Set(items)].sort();
+/**
+ * The commit guard hook of a linked worktree (or under a core.hooksPath) lives outside the root-relative rollback
+ * snapshot, though install may rewrite it. Its bytes are kept here and put back when the update rolls back.
+ */
+function captureExternalCommitGuardHook(targetRoot: string): (() => void) | null {
+    let destination: ReturnType<typeof resolveCommitGuardHookDestination>;
+    try {
+        if (!fs.existsSync(path.join(targetRoot, '.git'))) return null;
+        destination = resolveCommitGuardHookDestination(targetRoot);
+    } catch {
+        // Install resolves the same destination first and fails there before writing anything.
+        return null;
+    }
+    const { hookPath, root } = destination;
+    if (!isGitPointerFile(targetRoot) && path.relative(targetRoot, hookPath) === path.join('.git', 'hooks', 'pre-commit')) return null;
+    const stat = fs.lstatSync(hookPath, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) return null;
+    const content = stat ? fs.readFileSync(hookPath) : null;
+    const mode = stat ? stat.mode & 0o7777 : 0;
+    return () => {
+        assertCommitGuardHookMetadata(destination);
+        if (content === null) {
+            if (fs.lstatSync(hookPath, { throwIfNoEntry: false })) removeContainedPath(root, hookPath, false);
+            return;
+        }
+        writeContainedFile(root, hookPath, content);
+        fs.chmodSync(hookPath, mode);
+    };
 }
 
 function normalizeHostnameValue(value: unknown): string {
@@ -264,6 +286,74 @@ function removeRetiredPublicBundleAssets(targetRoot: string, bundleRoot: string)
     }
 }
 
+const UNKNOWN_TRUST_CONTEXT: UpdateTrustContext = {
+    policy: 'unknown',
+    overrideUsed: false,
+    overrideSource: 'none',
+    sourceType: 'unknown',
+    sourceReference: 'unknown',
+    gitCommitSha: null,
+    requestedPackageSpec: null,
+    exactPackageSpec: null,
+    resolvedPackageVersion: null,
+    resolvedPackageIntegrity: null,
+    releaseProvenanceStatus: null,
+    releaseProvenanceSummary: null,
+    releaseProvenanceRecommendation: null
+};
+
+function resolveUpdateArtifactPaths(normalizedTarget: string) {
+    const timestamp = getTimestamp();
+    const rollbackSnapshotRelativePath = `${resolveBundleName()}/runtime/update-rollbacks/update-${timestamp}`;
+    const rollbackSnapshotPath = path.join(normalizedTarget, rollbackSnapshotRelativePath);
+    const updateReportRelativePath = `${resolveBundleName()}/runtime/update-reports/update-${timestamp}.md`;
+    return {
+        rollbackSnapshotRelativePath,
+        rollbackSnapshotPath,
+        rollbackRecordsRelativePath: `${rollbackSnapshotRelativePath}/${path.basename(getRollbackRecordsPath(rollbackSnapshotPath))}`,
+        updateReportRelativePath,
+        updateReportPath: path.join(normalizedTarget, updateReportRelativePath)
+    };
+}
+
+function createUpdateRollbackPoint(
+    normalizedTarget: string,
+    bundleRoot: string,
+    initAnswersResolvedPath: string,
+    rollbackSnapshotPath: string,
+    lifecycleLockHandoff: unknown
+): RollbackRecord[] {
+    if (lifecycleLockHandoff !== undefined) assertLifecycleLockHandoff(normalizedTarget, lifecycleLockHandoff);
+    ensureContainedDirectory(normalizedTarget, path.dirname(rollbackSnapshotPath));
+    traceUpdateProgress('lifecycle:snapshot');
+    const rollbackItems = getUpdateRollbackItems(normalizedTarget, initAnswersResolvedPath);
+    const preSyncPlan = planPreSyncBundleSnapshot(normalizedTarget, bundleRoot, lifecycleLockHandoff);
+    const rollbackRecords = createRollbackSnapshot(normalizedTarget, rollbackSnapshotPath, rollbackItems, {
+        contentDeferredPaths: preSyncPlan?.replacedSnapshotPaths
+    }) as RollbackRecord[];
+    if (preSyncPlan) bindPreSyncBundleToSnapshot(normalizedTarget, bundleRoot, rollbackSnapshotPath, rollbackRecords, preSyncPlan);
+    writeRollbackRecords(rollbackSnapshotPath, rollbackRecords);
+    // An older runtime may have synced these guides before this lifecycle; the snapshot above restores them on rollback.
+    removeRetiredPublicBundleAssets(normalizedTarget, bundleRoot);
+    return rollbackRecords;
+}
+
+function runWithExternalHookRollback<T>(restoreExternalCommitGuardHook: (() => void) | null, runPipeline: () => T): T {
+    try {
+        return runPipeline();
+    } catch (error: unknown) {
+        // The pipeline throws after its snapshot rollback; the hook outside the snapshot rolls back with it.
+        try {
+            restoreExternalCommitGuardHook?.();
+        } catch (restoreError: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            const restoreMessage = restoreError instanceof Error ? restoreError.message : String(restoreError);
+            throw new Error(`${message} Restoring the shared commit guard hook failed: ${restoreMessage}`);
+        }
+        throw error;
+    }
+}
+
 function runValidatedUpdate(
     normalizedTarget: string,
     options: Omit<RunUpdateOptions, 'targetRoot' | 'lifecycleLockAlreadyHeld'>,
@@ -279,38 +369,9 @@ function runValidatedUpdate(
         materializationRunner = null,
         verifyRunner = null,
         manifestRunner = null,
-        contractMigrationRunner = null,
-        trustContext = null
+        contractMigrationRunner = null
     } = options;
-    traceUpdateProgress('lifecycle:resolve-sources');
-    const sources = resolveUpdateSources(normalizedTarget, initAnswersPath, bundleRoot);
-    const timestamp = getTimestamp();
-    const rollbackSnapshotRelativePath = `${resolveBundleName()}/runtime/update-rollbacks/update-${timestamp}`;
-    const rollbackSnapshotPath = path.join(normalizedTarget, rollbackSnapshotRelativePath);
-    const rollbackRecordsRelativePath = `${rollbackSnapshotRelativePath}/${path.basename(getRollbackRecordsPath(rollbackSnapshotPath))}`;
-    const updateReportRelativePath = `${resolveBundleName()}/runtime/update-reports/update-${timestamp}.md`;
-    const updateReportPath = path.join(normalizedTarget, updateReportRelativePath);
-
-    let rollbackSnapshotCreated = false;
-    let rollbackRecordCount = 0;
-    let rollbackRecords: RollbackRecord[] = [];
-
-    const effectiveTrustContext: UpdateTrustContext = trustContext || {
-        policy: 'unknown',
-        overrideUsed: false,
-        overrideSource: 'none',
-        sourceType: 'unknown',
-        sourceReference: 'unknown',
-        gitCommitSha: null,
-        requestedPackageSpec: null,
-        exactPackageSpec: null,
-        resolvedPackageVersion: null,
-        resolvedPackageIntegrity: null,
-        releaseProvenanceStatus: null,
-        releaseProvenanceSummary: null,
-        releaseProvenanceRecommendation: null
-    };
-
+    const trustContext = options.trustContext || UNKNOWN_TRUST_CONTEXT;
     assertUpdateApplyAllowedInSwitchMode({
         targetRoot: normalizedTarget,
         bundleRoot,
@@ -318,49 +379,44 @@ function runValidatedUpdate(
         dryRun,
         commandName: 'update apply'
     });
+    if (!dryRun) assertNoActiveTasksBeforeUpdateApply(normalizedTarget);
 
+    traceUpdateProgress('lifecycle:resolve-sources');
+    const sources = resolveUpdateSources(normalizedTarget, initAnswersPath, bundleRoot);
+    const artifactPaths = resolveUpdateArtifactPaths(normalizedTarget);
+    let rollbackRecords: RollbackRecord[] = [];
     if (!dryRun) {
         assertNoRuntimeLocksBeforeUpdateApply(bundleRoot);
-        bindContainedDestination(normalizedTarget, updateReportPath);
+        bindContainedDestination(normalizedTarget, artifactPaths.updateReportPath);
+        assertManualSelectorMigrationReady(normalizedTarget, bundleRoot, bundleRoot);
+        rollbackRecords = createUpdateRollbackPoint(normalizedTarget, bundleRoot, sources.initAnswersResolvedPath,
+            artifactPaths.rollbackSnapshotPath, options.lifecycleLockHandoff);
     }
-
-    if (!dryRun) {
-        if (options.lifecycleLockHandoff !== undefined) assertLifecycleLockHandoff(normalizedTarget, options.lifecycleLockHandoff);
-        ensureContainedDirectory(normalizedTarget, path.dirname(rollbackSnapshotPath));
-        traceUpdateProgress('lifecycle:snapshot');
-        const rollbackItems = getUpdateRollbackItems(normalizedTarget, sources.initAnswersResolvedPath);
-        const preSyncPlan = planPreSyncBundleSnapshot(normalizedTarget, bundleRoot, options.lifecycleLockHandoff);
-        rollbackRecords = createRollbackSnapshot(normalizedTarget, rollbackSnapshotPath, rollbackItems, {
-            contentDeferredPaths: preSyncPlan?.replacedSnapshotPaths
-        }) as RollbackRecord[];
-        if (preSyncPlan) bindPreSyncBundleToSnapshot(normalizedTarget, bundleRoot, rollbackSnapshotPath, rollbackRecords, preSyncPlan);
-        writeRollbackRecords(rollbackSnapshotPath, rollbackRecords);
-        rollbackRecordCount = rollbackRecords.length;
-        rollbackSnapshotCreated = true;
-        // An older runtime may have synced these guides before this lifecycle; the snapshot above restores them on rollback.
-        removeRetiredPublicBundleAssets(normalizedTarget, bundleRoot);
-    }
+    const rollbackRecordCount = rollbackRecords.length;
 
     traceUpdateProgress('lifecycle:pipeline');
-    const stageResult = executeUpdatePipelineStages({
-        normalizedTarget,
-        bundleRoot,
-        dryRun,
-        skipVerify,
-        skipManifestValidation,
-        lifecycleLockAlreadyHeld,
-        sources,
-        runners: {
-            installRunner,
-            materializationRunner,
-            verifyRunner,
-            manifestRunner,
-            contractMigrationRunner
-        },
-        rollbackSnapshotCreated,
-        rollbackSnapshotPath,
-        rollbackRecords
-    });
+    const stageResult = runWithExternalHookRollback(
+        dryRun ? null : captureExternalCommitGuardHook(normalizedTarget),
+        () => executeUpdatePipelineStages({
+            normalizedTarget,
+            bundleRoot,
+            dryRun,
+            skipVerify,
+            skipManifestValidation,
+            lifecycleLockAlreadyHeld,
+            sources,
+            runners: {
+                installRunner,
+                materializationRunner,
+                verifyRunner,
+                manifestRunner,
+                contractMigrationRunner
+            },
+            rollbackSnapshotCreated: !dryRun,
+            rollbackSnapshotPath: artifactPaths.rollbackSnapshotPath,
+            rollbackRecords
+        })
+    );
     const announcements = !dryRun
         ? collectUpdateAnnouncements(bundleRoot, sources.previousVersion, stageResult.updatedVersion)
         : {
@@ -371,14 +427,14 @@ function runValidatedUpdate(
 
     if (!dryRun) {
         traceUpdateProgress('lifecycle:report');
-        writeUpdateReport(updateReportPath, {
+        writeUpdateReport(artifactPaths.updateReportPath, {
             normalizedTarget,
             initAnswersResolvedPath: sources.initAnswersResolvedPath,
-            rollbackSnapshotRelativePath,
-            rollbackRecordsRelativePath,
+            rollbackSnapshotRelativePath: artifactPaths.rollbackSnapshotRelativePath,
+            rollbackRecordsRelativePath: artifactPaths.rollbackRecordsRelativePath,
             rollbackRecordCount,
             rollbackStatus: stageResult.rollbackStatus,
-            trustContext: effectiveTrustContext,
+            trustContext,
             previousVersion: sources.previousVersion,
             previousVersionSource: sources.previousVersionSource,
             bundleVersion: sources.bundleVersion,
@@ -390,14 +446,14 @@ function runValidatedUpdate(
     return buildUpdateResult({
         normalizedTarget,
         sources,
-        trustContext: effectiveTrustContext,
-        rollbackSnapshotRelativePath,
-        rollbackRecordsRelativePath,
-        rollbackSnapshotCreated,
+        trustContext,
+        rollbackSnapshotRelativePath: artifactPaths.rollbackSnapshotRelativePath,
+        rollbackRecordsRelativePath: artifactPaths.rollbackRecordsRelativePath,
+        rollbackSnapshotCreated: !dryRun,
         rollbackRecordCount,
         stageResult,
         dryRun,
-        updateReportRelativePath,
+        updateReportRelativePath: artifactPaths.updateReportRelativePath,
         announcements
     });
 }
@@ -419,7 +475,8 @@ export function runUpdate(options: RunUpdateOptions) {
         return runValidatedUpdate(normalizedTarget, validatedOptions, true);
     }
 
+    if (!validatedOptions.dryRun) assertNoActiveTasksBeforeUpdateApply(normalizedTarget);
     return withLifecycleOperationLock(normalizedTarget, 'update', () => (
         runValidatedUpdate(normalizedTarget, validatedOptions, false)
-    ));
+    ), { readOnly: validatedOptions.dryRun === true });
 }

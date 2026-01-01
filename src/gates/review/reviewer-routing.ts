@@ -1,28 +1,26 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { SOURCE_OF_TRUTH_VALUES, resolveBundleName } from '../../core/constants';
+import { normalizeExecutionProviderId, EXECUTION_PROVIDER_NAME_MAX_LENGTH } from '../../core/provider/execution-provider';
+import { resolveBundleName } from '../../core/constants';
 import {
     resolveReviewDelegationPolicy,
     type ReviewDelegationPolicyResult
 } from '../../core/review-delegation-policy';
-import {
-    getProviderEntriesByEntrypointFile,
-    normalizeProviderId,
-    getReviewerCapabilityTier
-} from '../../core/provider-registry';
-import { getCanonicalEntrypointFile, getProviderOrchestratorProfileDefinitions } from '../../materialization/common';
+import { normalizeProviderId } from '../../core/provider-registry';
+import { getCanonicalEntrypointFile } from '../../materialization/common';
 import { getTaskModeEvidence, getTaskModeEvidenceViolations } from '../task-mode';
+import { resolveReviewerLaunchability, type PersistedReviewerLaunch } from './reviewer-launchability';
+import { normalizeRoutePath, resolveExecutionProviderFromRoutePath, type RuntimeRouteIdentity } from './reviewer-route-identity';
 
 export type ReviewerExecutionMode = 'delegated_subagent';
 export type ReviewerCapabilityLevel = 'delegation_required' | 'delegation_conditional' | 'single_agent_only' | 'unknown';
-export type RuntimeProviderIdentityStatus = 'resolved' | 'legacy_fallback' | 'missing' | 'contradictory';
+export type RuntimeProviderIdentityStatus = 'resolved' | 'missing' | 'contradictory';
 export type ReviewerSubagentLaunchStatus = 'launchable' | 'blocked' | 'unknown';
 export type RuntimeProviderIdentitySource =
     | 'provider_bridge'
     | 'provider_entrypoint'
     | 'explicit_provider'
     | 'task_mode'
-    | 'legacy_source_of_truth'
     | null;
 
 export interface ReviewerRoutingPolicy {
@@ -41,7 +39,8 @@ export interface RuntimeReviewerIdentity {
     execution_entrypoint: string | null;
     execution_provider: string | null;
     execution_provider_source: RuntimeProviderIdentitySource;
-    task_mode_identity_backfilled: boolean;
+    /** Never set; review-flow.ts still reads it. */
+    task_mode_identity_backfilled?: false;
     routed_to: string | null;
     provider_bridge: string | null;
     identity_status: RuntimeProviderIdentityStatus;
@@ -67,7 +66,6 @@ function normalizeRuntimeIdentityStatus(value: unknown): RuntimeProviderIdentity
     const normalized = String(value || '').trim().toLowerCase();
     switch (normalized) {
         case 'resolved':
-        case 'legacy_fallback':
         case 'missing':
         case 'contradictory':
             return normalized;
@@ -83,7 +81,6 @@ export function normalizeRuntimeIdentitySource(value: unknown): RuntimeProviderI
         case 'provider_entrypoint':
         case 'explicit_provider':
         case 'task_mode':
-        case 'legacy_source_of_truth':
             return normalized;
         default:
             return null;
@@ -100,14 +97,6 @@ function normalizeReviewerSubagentLaunchStatus(value: unknown): ReviewerSubagent
         default:
             return null;
     }
-}
-
-function normalizeRoutePath(value: unknown): string | null {
-    const text = String(value || '').trim().replace(/\\/g, '/');
-    if (!text) {
-        return null;
-    }
-    return text.replace(/^\.\//, '');
 }
 
 function readJsonObjectIfExists(filePath: string): Record<string, unknown> | null {
@@ -129,30 +118,20 @@ export function resolveReviewerRoutingPolicy(
     sourceOfTruth: unknown,
     executionProviderSource?: unknown
 ): ReviewerRoutingPolicy {
-    const normalized = normalizeSourceOfTruthValue(sourceOfTruth);
-    const tier = normalized ? getReviewerCapabilityTier(normalized) : null;
+    const normalized = normalizeExecutionProviderId(sourceOfTruth);
     void executionProviderSource;
 
-    if (tier === 'delegation_required') {
-        return {
-            source_of_truth: normalized,
-            capability_level: 'delegation_required',
-            delegation_required: true,
-            fallback_allowed: false,
-            fallback_reason_required: false,
-            expected_execution_mode: 'delegated_subagent',
-            note: `${normalized} requires delegated_subagent execution for mandatory reviews.`
-        };
-    }
-
+    // The client name never grants a capability or a fallback.
     return {
         source_of_truth: normalized,
-        capability_level: 'unknown',
+        capability_level: normalized ? 'delegation_required' : 'unknown',
         delegation_required: true,
         fallback_allowed: false,
         fallback_reason_required: false,
         expected_execution_mode: 'delegated_subagent',
-        note: 'Provider delegation capability is unknown. Mandatory reviews still require delegated_subagent execution.'
+        note: normalized
+            ? `${normalized} requires delegated_subagent execution for mandatory reviews.`
+            : 'Provider delegation capability is unknown. Mandatory reviews still require delegated_subagent execution.'
     };
 }
 
@@ -176,10 +155,6 @@ export function readCanonicalSourceOfTruth(repoRoot: string): string | null {
     return null;
 }
 
-export function readSourceOfTruthFromInitAnswers(repoRoot: string): string | null {
-    return readCanonicalSourceOfTruth(repoRoot);
-}
-
 function resolveCanonicalEntrypoint(canonicalSourceOfTruth: string | null): string | null {
     if (!canonicalSourceOfTruth) {
         return null;
@@ -191,394 +166,225 @@ function resolveCanonicalEntrypoint(canonicalSourceOfTruth: string | null): stri
     }
 }
 
-function resolveKnownBridgePath(provider: string | null): string | null {
-    if (!provider) {
+type TaskModeEvidence = ReturnType<typeof getTaskModeEvidence>;
+
+/** Runtime identity that a PASS task-mode artifact pinned at entry. */
+interface PinnedTaskModeIdentity {
+    canonicalSourceOfTruth: string | null;
+    identityStatus: RuntimeProviderIdentityStatus | null;
+    executionProviderSource: RuntimeProviderIdentitySource;
+    launch: PersistedReviewerLaunch;
+    provider: string | null;
+    routedTo: string | null;
+}
+
+/** What the caller or the task-mode artifact states about the running client. */
+interface StatedRuntimeIdentity {
+    providerRaw: string;
+    provider: string | null;
+    routeRaw: string;
+    route: string | null;
+    routeIdentity: RuntimeRouteIdentity;
+}
+
+function readPinnedTaskModeIdentity(taskMode: TaskModeEvidence | null): PinnedTaskModeIdentity | null {
+    if (taskMode?.evidence_status !== 'PASS') {
         return null;
     }
-    for (const profile of getProviderOrchestratorProfileDefinitions()) {
-        if (normalizeSourceOfTruthValue(profile.providerId) === provider) {
-            return profile.orchestratorRelativePath;
-        }
-    }
-    return null;
-}
-
-function buildReviewerSubagentLaunchability(options: {
-    repoRoot: string;
-    executionProvider: string | null;
-    executionProviderSource: RuntimeProviderIdentitySource;
-    identityStatus: RuntimeProviderIdentityStatus;
-    executionEntrypoint: string | null;
-    providerBridge: string | null;
-    routedTo: string | null;
-    preserveTaskModeLaunchability: boolean;
-    taskModeReviewerSubagentLaunchStatus: ReviewerSubagentLaunchStatus | null;
-    taskModeReviewerSubagentLaunchRoute: string | null;
-    taskModeReviewerSubagentLaunchReason: string | null;
-    taskModeReviewerSubagentLaunchRemediation: string | null;
-    noDelegateMode: ReviewDelegationPolicyResult;
-}): {
-    status: ReviewerSubagentLaunchStatus;
-    route: string | null;
-    reason: string;
-    remediation: string | null;
-} {
-    const routeHint = options.routedTo || options.providerBridge || options.executionEntrypoint || null;
-    if (options.noDelegateMode.active) {
-        return {
-            status: 'blocked',
-            route: routeHint,
-            reason: options.noDelegateMode.reason
-                || `Reviewer subagent launch is blocked because no-delegate mode is active from '${options.noDelegateMode.source}'.`,
-            remediation: options.noDelegateMode.remediation
-                || 'Disable no-delegate mode before starting mandatory review workflows.'
-        };
-    }
-    if (!options.executionProvider || options.identityStatus !== 'resolved') {
-        return {
-            status: 'unknown',
-            route: routeHint,
-            reason: options.identityStatus === 'legacy_fallback'
-                ? 'Reviewer subagent launchability is unknown because runtime identity still relies on legacy SourceOfTruth fallback.'
-                : options.identityStatus === 'missing'
-                    ? 'Reviewer subagent launchability is unknown because runtime identity is missing.'
-                    : options.identityStatus === 'contradictory'
-                        ? 'Reviewer subagent launchability is unknown because runtime identity is contradictory.'
-                        : 'Reviewer subagent launchability is unknown because runtime identity is unresolved.',
-            remediation: routeHint
-                ? `Re-enter task mode through '${routeHint}' and rerun handshake-diagnostics before preparing required reviews.`
-                : 'Re-enter task mode with explicit runtime identity and rerun handshake-diagnostics before preparing required reviews.'
-        };
-    }
-
-    if (options.preserveTaskModeLaunchability && options.taskModeReviewerSubagentLaunchStatus === 'blocked') {
-        return {
-            status: 'blocked',
-            route: options.taskModeReviewerSubagentLaunchRoute || routeHint,
-            reason: options.taskModeReviewerSubagentLaunchReason
-                || `Reviewer subagent launch is blocked for persisted task-mode runtime '${options.executionProvider}'.`,
-            remediation: options.taskModeReviewerSubagentLaunchRemediation
-                || 'Re-enter task mode with a runtime session that can launch delegated reviewer subagents and rerun handshake-diagnostics before preparing required reviews.'
-        };
-    }
-
-    if (options.executionProviderSource === 'provider_bridge' || options.executionProviderSource === 'provider_entrypoint') {
-        return {
-            status: 'launchable',
-            route: options.routedTo || routeHint,
-            reason: `Reviewer subagent launch is attested via ${options.executionProviderSource} '${options.routedTo || routeHint || options.executionProvider}'.`,
-            remediation: null
-        };
-    }
-
-    if (options.executionProviderSource === 'explicit_provider') {
-        return {
-            status: 'launchable',
-            route: routeHint,
-            reason: `Reviewer subagent launch is attested via explicit provider selection '${options.executionProvider}' inside the orchestrator runtime.`,
-            remediation: null
-        };
-    }
-
-    if (options.executionProviderSource === 'task_mode') {
-        return {
-            status: 'launchable',
-            route: routeHint,
-            reason: `Reviewer subagent launch is attested via persisted task-mode runtime identity for '${options.executionProvider}'.`,
-            remediation: null
-        };
-    }
-
     return {
-        status: 'unknown',
-        route: routeHint,
-        reason: `Reviewer subagent launchability is unknown for runtime identity source '${options.executionProviderSource || 'unknown'}'.`,
-        remediation: routeHint
-            ? `Re-enter task mode through '${routeHint}' and rerun handshake-diagnostics before preparing required reviews.`
-            : 'Re-enter task mode with explicit runtime identity and rerun handshake-diagnostics before preparing required reviews.'
+        canonicalSourceOfTruth: normalizeSourceOfTruthValue(taskMode.canonical_source_of_truth),
+        identityStatus: normalizeRuntimeIdentityStatus(taskMode.runtime_identity_status),
+        executionProviderSource: normalizeRuntimeIdentitySource(taskMode.execution_provider_source),
+        launch: {
+            status: normalizeReviewerSubagentLaunchStatus(taskMode.reviewer_subagent_launch_status),
+            route: normalizeRoutePath(taskMode.reviewer_subagent_launch_route),
+            reason: String(taskMode.reviewer_subagent_launch_reason || '').trim() || null,
+            remediation: String(taskMode.reviewer_subagent_launch_remediation || '').trim() || null
+        },
+        provider: normalizeExecutionProviderId(taskMode.provider),
+        routedTo: normalizeRoutePath(taskMode.routed_to)
     };
 }
 
-function resolveExecutionProviderFromRoutePath(routedTo: string | null): {
-    provider: string | null;
-    routeKind: Extract<RuntimeProviderIdentitySource, 'provider_bridge' | 'provider_entrypoint'> | null;
-    bridgePath: string | null;
-    providerCandidates: readonly string[];
-} {
-    const normalizedRoutedTo = normalizeRoutePath(routedTo);
-    if (!normalizedRoutedTo) {
-        return {
-            provider: null,
-            routeKind: null,
-            bridgePath: null,
-            providerCandidates: Object.freeze([])
-        };
-    }
-    for (const profile of getProviderOrchestratorProfileDefinitions()) {
-        if (normalizeRoutePath(profile.orchestratorRelativePath) === normalizedRoutedTo) {
-            return {
-                provider: normalizeSourceOfTruthValue(profile.providerId),
-                routeKind: 'provider_bridge',
-                bridgePath: profile.orchestratorRelativePath,
-                providerCandidates: Object.freeze([profile.providerId])
-            };
-        }
-    }
-    const providerCandidates = getProviderEntriesByEntrypointFile(normalizedRoutedTo)
-        .map((entry) => normalizeSourceOfTruthValue(entry.id))
-        .filter((candidate): candidate is string => candidate !== null);
-    if (providerCandidates.length === 1) {
-        const normalizedProvider = providerCandidates[0];
-        return {
-            provider: normalizedProvider,
-            routeKind: 'provider_entrypoint',
-            bridgePath: resolveKnownBridgePath(normalizedProvider),
-            providerCandidates: Object.freeze([...providerCandidates])
-        };
-    }
-    if (providerCandidates.length > 1) {
-        return {
-            provider: null,
-            routeKind: 'provider_entrypoint',
-            bridgePath: null,
-            providerCandidates: Object.freeze([...providerCandidates])
-        };
-    }
+function readStatedRuntimeIdentity(options: { executionProvider?: unknown; routedTo?: unknown },
+    pinned: PinnedTaskModeIdentity | null): StatedRuntimeIdentity {
+    // The client name is declared once at entry. Later commands may come from another client.
+    const entryProvider = pinned?.provider ? undefined : options.executionProvider;
+    const providerRaw = String(entryProvider || '').trim();
+    const provider = normalizeExecutionProviderId(entryProvider);
+    const route = normalizeRoutePath(options.routedTo) || (!providerRaw ? pinned?.routedTo : null) || null;
+    // AGENTS.md is shared. Only old, provider-specific paths can identify a legacy route.
+    const sharedRoute = route === 'AGENTS.md' && (provider || pinned?.provider);
     return {
-        provider: null,
-        routeKind: null,
-        bridgePath: null,
-        providerCandidates: Object.freeze([])
+        providerRaw,
+        provider,
+        routeRaw: String(options.routedTo || '').trim(),
+        route,
+        routeIdentity: sharedRoute
+            ? { provider: sharedRoute, routeKind: 'provider_entrypoint', bridgePath: null, providerCandidates: [sharedRoute] }
+            : resolveExecutionProviderFromRoutePath(route)
     };
+}
+
+function getTaskModeRuntimeEvidenceViolations(taskMode: TaskModeEvidence | null): string[] {
+    return taskMode
+        && !['TASK_ID_MISSING', 'EVIDENCE_FILE_MISSING', 'EVIDENCE_INVALID_JSON', 'PASS'].includes(taskMode.evidence_status)
+        && (taskMode.declares_runtime_identity_metadata || taskMode.timeline_declares_runtime_identity_metadata)
+        ? getTaskModeEvidenceViolations(taskMode)
+        : [];
+}
+
+function getRuntimeOverrideViolations({ providerRaw, provider, routeRaw, routeIdentity }: StatedRuntimeIdentity): string[] {
+    const violations: string[] = [];
+    if (providerRaw && !provider) {
+        violations.push(
+            `Runtime execution provider override '${providerRaw}' is not a safe provider name. ` +
+            'Choose a name ' +
+            `with a leading letter followed by letters, digits, '.', '_' or '-' (at most ${EXECUTION_PROVIDER_NAME_MAX_LENGTH} characters) ` +
+            'that does not look like a secret token, which Garda would redact in its artifacts.'
+        );
+    }
+    if (routeRaw && routeIdentity.providerCandidates.length > 1 && !provider) {
+        violations.push(
+            `Runtime route override '${routeRaw}' is shared by multiple providers ` +
+            `(${routeIdentity.providerCandidates.join(', ')}). Pass explicit --provider to disambiguate the shared entrypoint.`
+        );
+    } else if (routeRaw && !routeIdentity.provider && routeIdentity.providerCandidates.length === 0) {
+        violations.push(
+            `Runtime route override '${routeRaw}' is not a recognized provider bridge or canonical entrypoint.`
+        );
+    }
+    return violations;
+}
+
+function getPinnedIdentityViolations(taskId: string, pinned: PinnedTaskModeIdentity, workspaceCanonicalSourceOfTruth: string | null): string[] {
+    const violations: string[] = [];
+    if (!pinned.canonicalSourceOfTruth) {
+        violations.push(`Task-mode artifact for '${taskId}' is missing canonical_source_of_truth.`);
+    }
+    if (!pinned.executionProviderSource) {
+        violations.push(`Task-mode artifact for '${taskId}' is missing execution_provider_source.`);
+    }
+    if (!pinned.identityStatus) {
+        violations.push(`Task-mode artifact for '${taskId}' is missing runtime_identity_status.`);
+    }
+    if (workspaceCanonicalSourceOfTruth && pinned.canonicalSourceOfTruth && workspaceCanonicalSourceOfTruth !== pinned.canonicalSourceOfTruth) {
+        violations.push(
+            `Workspace canonical SourceOfTruth '${workspaceCanonicalSourceOfTruth}' contradicts ` +
+            `task-mode canonical_source_of_truth '${pinned.canonicalSourceOfTruth}'.`
+        );
+    }
+    return violations;
+}
+
+/** A route naming one provider contradicts any other; a shared route contradicts only providers outside its list. */
+function getRouteContradictions({ provider, route, routeIdentity }: StatedRuntimeIdentity, taskModeProvider: string | null): string[] {
+    const violations: string[] = [];
+    const sharedCandidates = !routeIdentity.provider && routeIdentity.providerCandidates.length > 1
+        ? routeIdentity.providerCandidates : null;
+    if (routeIdentity.provider && provider && routeIdentity.provider !== provider) {
+        violations.push(
+            `Runtime execution provider '${provider}' contradicts routed path '${route}' ` +
+            `which identifies provider '${routeIdentity.provider}'.`
+        );
+    }
+    if (sharedCandidates && provider && !sharedCandidates.includes(provider)) {
+        violations.push(
+            `Runtime execution provider '${provider}' contradicts shared routed path '${route}' ` +
+            `which is only valid for providers ${sharedCandidates.join(', ')}.`
+        );
+    }
+    if (routeIdentity.provider && taskModeProvider && routeIdentity.provider !== taskModeProvider) {
+        violations.push(
+            `Runtime route '${route}' identifies provider '${routeIdentity.provider}', ` +
+            `but task-mode provider is '${taskModeProvider}'.`
+        );
+    }
+    if (sharedCandidates && taskModeProvider && !sharedCandidates.includes(taskModeProvider)) {
+        violations.push(
+            `Runtime route '${route}' is shared by providers ${sharedCandidates.join(', ')}, ` +
+            `but task-mode provider is '${taskModeProvider}'.`
+        );
+    }
+    return violations;
+}
+
+function selectExecutionProvider({ provider, routeIdentity }: StatedRuntimeIdentity, taskModeProvider: string | null): {
+    provider: string | null; source: RuntimeProviderIdentitySource;
+} {
+    if (routeIdentity.provider && (!provider || provider === routeIdentity.provider)) {
+        return { provider: routeIdentity.provider, source: routeIdentity.routeKind };
+    }
+    const entrypointCandidates = routeIdentity.routeKind === 'provider_entrypoint' ? routeIdentity.providerCandidates : [];
+    if (provider && entrypointCandidates.includes(provider)) return { provider, source: 'provider_entrypoint' };
+    if (taskModeProvider && entrypointCandidates.includes(taskModeProvider)) {
+        return { provider: taskModeProvider, source: 'provider_entrypoint' };
+    }
+    if (provider) return { provider, source: 'explicit_provider' };
+    return taskModeProvider ? { provider: taskModeProvider, source: 'task_mode' } : { provider: null, source: null };
 }
 
 export function resolveRuntimeReviewerIdentity(options: {
     repoRoot: string;
     taskId?: string | null;
     taskModePath?: string | null;
-    taskModeEvidence?: ReturnType<typeof getTaskModeEvidence> | null;
+    taskModeEvidence?: TaskModeEvidence | null;
     executionProvider?: unknown;
     routedTo?: unknown;
+    /** Ignored; review-flow.ts and other callers still pass it. */
     allowLegacyFallback?: boolean;
 }): RuntimeReviewerIdentity {
     const normalizedRepoRoot = path.resolve(options.repoRoot);
     const normalizedTaskId = String(options.taskId || '').trim();
     const workspaceCanonicalSourceOfTruth = readCanonicalSourceOfTruth(normalizedRepoRoot);
-    const allowLegacyFallback = options.allowLegacyFallback !== false;
     const taskMode = normalizedTaskId
         ? (options.taskModeEvidence || getTaskModeEvidence(normalizedRepoRoot, normalizedTaskId, String(options.taskModePath || '').trim()))
         : null;
-    const hasTaskModeArtifact = !!(
-        normalizedTaskId
-        && taskMode
-        && taskMode.evidence_status !== 'TASK_ID_MISSING'
-        && taskMode.evidence_status !== 'EVIDENCE_FILE_MISSING'
-        && taskMode.evidence_status !== 'EVIDENCE_INVALID_JSON'
-    );
-    const hasPinnedTaskModeIdentity = !!(hasTaskModeArtifact && taskMode?.evidence_status === 'PASS');
-    const taskModeIdentityBackfilled = !!(hasPinnedTaskModeIdentity && taskMode?.identity_backfilled_from_legacy);
-    const taskModeCanonicalSourceOfTruth = hasPinnedTaskModeIdentity
-        ? normalizeSourceOfTruthValue(taskMode?.canonical_source_of_truth)
-        : null;
-    const taskModeIdentityStatus = hasPinnedTaskModeIdentity
-        ? normalizeRuntimeIdentityStatus(taskMode?.runtime_identity_status)
-        : null;
-    const taskModeExecutionProviderSource = hasPinnedTaskModeIdentity
-        ? normalizeRuntimeIdentitySource(taskMode?.execution_provider_source)
-        : null;
-    const taskModeReviewerSubagentLaunchStatus = hasPinnedTaskModeIdentity
-        ? normalizeReviewerSubagentLaunchStatus(taskMode?.reviewer_subagent_launch_status)
-        : null;
-    const taskModeReviewerSubagentLaunchRoute = hasPinnedTaskModeIdentity
-        ? normalizeRoutePath(taskMode?.reviewer_subagent_launch_route)
-        : null;
-    const taskModeReviewerSubagentLaunchReason = hasPinnedTaskModeIdentity
-        ? String(taskMode?.reviewer_subagent_launch_reason || '').trim() || null
-        : null;
-    const taskModeReviewerSubagentLaunchRemediation = hasPinnedTaskModeIdentity
-        ? String(taskMode?.reviewer_subagent_launch_remediation || '').trim() || null
-        : null;
-    const canonicalSourceOfTruth = taskModeCanonicalSourceOfTruth ?? workspaceCanonicalSourceOfTruth;
+    const pinned = readPinnedTaskModeIdentity(taskMode);
+    const canonicalSourceOfTruth = pinned?.canonicalSourceOfTruth ?? workspaceCanonicalSourceOfTruth;
     const canonicalEntrypoint = resolveCanonicalEntrypoint(canonicalSourceOfTruth);
-    const taskModeProvider = hasPinnedTaskModeIdentity
-        ? normalizeSourceOfTruthValue(taskMode?.provider)
-        : null;
-    const explicitProviderRaw = String(options.executionProvider || '').trim();
-    const explicitProvider = normalizeSourceOfTruthValue(options.executionProvider);
-    const explicitRoutedToRaw = String(options.routedTo || '').trim();
-    const explicitRoutedTo = normalizeRoutePath(options.routedTo);
-    const hasExplicitProviderOverride = explicitProviderRaw.length > 0;
-    const hasExplicitRouteOverride = explicitRoutedToRaw.length > 0;
-    const taskModeRoutedTo = hasPinnedTaskModeIdentity
-        ? normalizeRoutePath(taskMode?.routed_to)
-        : null;
-    const routedTo = explicitRoutedTo || (!hasExplicitProviderOverride ? taskModeRoutedTo : null) || null;
-    const routeIdentity = resolveExecutionProviderFromRoutePath(routedTo);
-    const violations: string[] = [];
+    const taskModeProvider = pinned?.provider ?? null;
+    const stated = readStatedRuntimeIdentity(options, pinned);
+    const { route: routedTo, routeIdentity } = stated;
+    const violations = [
+        ...getTaskModeRuntimeEvidenceViolations(taskMode),
+        ...getRuntimeOverrideViolations(stated),
+        ...(pinned ? getPinnedIdentityViolations(normalizedTaskId, pinned, workspaceCanonicalSourceOfTruth) : []),
+        ...getRouteContradictions(stated, taskModeProvider)
+    ];
 
-    if (
-        hasTaskModeArtifact
-        && taskMode
-        && (taskMode.declares_runtime_identity_metadata || taskMode.timeline_declares_runtime_identity_metadata)
-        && taskMode.evidence_status !== 'PASS'
-    ) {
-        violations.push(...getTaskModeEvidenceViolations(taskMode));
-    }
-
-    if (explicitProviderRaw && !explicitProvider) {
-        violations.push(
-            `Runtime execution provider override '${explicitProviderRaw}' is not recognized. ` +
-            `Use one of the supported providers: ${SOURCE_OF_TRUTH_VALUES.join(', ')}.`
-        );
-    }
-    if (explicitRoutedToRaw && routeIdentity.providerCandidates.length > 1 && !explicitProvider) {
-        violations.push(
-            `Runtime route override '${explicitRoutedToRaw}' is shared by multiple providers ` +
-            `(${routeIdentity.providerCandidates.join(', ')}). Pass explicit --provider to disambiguate the shared entrypoint.`
-        );
-    } else if (explicitRoutedToRaw && !routeIdentity.provider && routeIdentity.providerCandidates.length === 0) {
-        violations.push(
-            `Runtime route override '${explicitRoutedToRaw}' is not a recognized provider bridge or canonical entrypoint.`
-        );
-    }
-
-    if (hasPinnedTaskModeIdentity) {
-        if (!taskModeCanonicalSourceOfTruth) {
-            violations.push(`Task-mode artifact for '${normalizedTaskId}' is missing canonical_source_of_truth.`);
-        }
-        if (!taskModeExecutionProviderSource) {
-            violations.push(`Task-mode artifact for '${normalizedTaskId}' is missing execution_provider_source.`);
-        }
-        if (!taskModeIdentityStatus) {
-            violations.push(`Task-mode artifact for '${normalizedTaskId}' is missing runtime_identity_status.`);
-        }
-        if (workspaceCanonicalSourceOfTruth && taskModeCanonicalSourceOfTruth && workspaceCanonicalSourceOfTruth !== taskModeCanonicalSourceOfTruth) {
+    // Without an explicit override the identity pinned at entry stays authoritative.
+    const inherited = stated.providerRaw || stated.routeRaw ? null : pinned;
+    const { provider: executionProvider, source: selectedSource } = selectExecutionProvider(stated, taskModeProvider);
+    let executionProviderSource = selectedSource;
+    if (inherited?.executionProviderSource) {
+        if (!selectedSource || selectedSource === 'task_mode') {
+            executionProviderSource = inherited.executionProviderSource;
+        } else if (selectedSource !== inherited.executionProviderSource) {
             violations.push(
-                `Workspace canonical SourceOfTruth '${workspaceCanonicalSourceOfTruth}' contradicts ` +
-                `task-mode canonical_source_of_truth '${taskModeCanonicalSourceOfTruth}'.`
+                `Task-mode execution_provider_source '${inherited.executionProviderSource}' contradicts resolved source '${selectedSource}'.`
             );
         }
     }
 
-    if (taskModeProvider && explicitProvider && taskModeProvider !== explicitProvider) {
-        violations.push(
-            `Runtime execution provider '${explicitProvider}' contradicts task-mode provider '${taskModeProvider}'.`
-        );
-    }
-
-    if (routeIdentity.provider && explicitProvider && routeIdentity.provider !== explicitProvider) {
-        violations.push(
-            `Runtime execution provider '${explicitProvider}' contradicts routed path '${routedTo}' ` +
-            `which identifies provider '${routeIdentity.provider}'.`
-        );
-    }
-    if (
-        !routeIdentity.provider
-        && routeIdentity.providerCandidates.length > 1
-        && explicitProvider
-        && !routeIdentity.providerCandidates.includes(explicitProvider)
-    ) {
-        violations.push(
-            `Runtime execution provider '${explicitProvider}' contradicts shared routed path '${routedTo}' ` +
-            `which is only valid for providers ${routeIdentity.providerCandidates.join(', ')}.`
-        );
-    }
-
-    if (routeIdentity.provider && taskModeProvider && routeIdentity.provider !== taskModeProvider) {
-        violations.push(
-            `Runtime route '${routedTo}' identifies provider '${routeIdentity.provider}', ` +
-            `but task-mode provider is '${taskModeProvider}'.`
-        );
-    }
-    if (
-        !routeIdentity.provider
-        && routeIdentity.providerCandidates.length > 1
-        && taskModeProvider
-        && !routeIdentity.providerCandidates.includes(taskModeProvider)
-    ) {
-        violations.push(
-            `Runtime route '${routedTo}' is shared by providers ${routeIdentity.providerCandidates.join(', ')}, ` +
-            `but task-mode provider is '${taskModeProvider}'.`
-        );
-    }
-
-    let executionProvider: string | null = null;
-    let executionProviderSource: RuntimeProviderIdentitySource = null;
-
-    if (routeIdentity.provider) {
-        executionProvider = routeIdentity.provider;
-        executionProviderSource = routeIdentity.routeKind;
-    } else if (
-        routeIdentity.routeKind === 'provider_entrypoint'
-        && explicitProvider
-        && routeIdentity.providerCandidates.includes(explicitProvider)
-    ) {
-        executionProvider = explicitProvider;
-        executionProviderSource = 'provider_entrypoint';
-    } else if (
-        routeIdentity.routeKind === 'provider_entrypoint'
-        && taskModeProvider
-        && routeIdentity.providerCandidates.includes(taskModeProvider)
-    ) {
-        executionProvider = taskModeProvider;
-        executionProviderSource = 'provider_entrypoint';
-    } else if (explicitProvider) {
-        executionProvider = explicitProvider;
-        executionProviderSource = 'explicit_provider';
-    } else if (taskModeProvider) {
-        executionProvider = taskModeProvider;
-        executionProviderSource = 'task_mode';
-    } else if (allowLegacyFallback && canonicalSourceOfTruth) {
-        executionProvider = canonicalSourceOfTruth;
-        executionProviderSource = 'legacy_source_of_truth';
-    }
-
-    let resolvedExecutionProviderSource = executionProviderSource;
-    if (hasPinnedTaskModeIdentity && taskModeExecutionProviderSource && !hasExplicitProviderOverride && !hasExplicitRouteOverride) {
-        if (!resolvedExecutionProviderSource || resolvedExecutionProviderSource === 'task_mode') {
-            executionProviderSource = taskModeExecutionProviderSource;
-            resolvedExecutionProviderSource = taskModeExecutionProviderSource;
-        }
-    }
-    if (
-        hasPinnedTaskModeIdentity
-        && taskModeExecutionProviderSource
-        && resolvedExecutionProviderSource
-        && taskModeExecutionProviderSource !== resolvedExecutionProviderSource
-        && !hasExplicitProviderOverride
-        && !hasExplicitRouteOverride
-    ) {
-        violations.push(
-            `Task-mode execution_provider_source '${taskModeExecutionProviderSource}' contradicts resolved source '${resolvedExecutionProviderSource}'.`
-        );
-    }
-
     const policy = resolveReviewerRoutingPolicy(executionProvider, executionProviderSource);
-    const executionEntrypoint = resolveCanonicalEntrypoint(executionProvider);
+    const executionEntrypoint = executionProvider ? canonicalEntrypoint || 'AGENTS.md' : null;
     const noDelegateMode = resolveReviewDelegationPolicy({ repoRoot: normalizedRepoRoot });
-    let identityStatus: RuntimeProviderIdentityStatus = 'resolved';
-    if (violations.length > 0) {
-        identityStatus = 'contradictory';
-    } else if (!executionProvider) {
-        identityStatus = 'missing';
-    } else if (hasPinnedTaskModeIdentity && taskModeIdentityStatus && !hasExplicitProviderOverride && !hasExplicitRouteOverride) {
-        identityStatus = taskModeIdentityStatus;
-    } else if (executionProviderSource === 'legacy_source_of_truth') {
-        identityStatus = 'legacy_fallback';
-    }
-    const reviewerLaunchability = buildReviewerSubagentLaunchability({
+    const identityStatus: RuntimeProviderIdentityStatus = violations.length > 0 ? 'contradictory'
+        : !executionProvider ? 'missing' : inherited?.identityStatus || 'resolved';
+    // A route naming another provider than the stated one contributes no bridge of its own.
+    const providerBridge = routeIdentity.provider === executionProvider ? routeIdentity.bridgePath : null;
+    const reviewerLaunchability = resolveReviewerLaunchability({
         repoRoot: normalizedRepoRoot,
         executionProvider,
         executionProviderSource,
         identityStatus,
-        executionEntrypoint,
-        providerBridge: routeIdentity.bridgePath || resolveKnownBridgePath(executionProvider),
-        routedTo,
-        preserveTaskModeLaunchability: hasPinnedTaskModeIdentity && !hasExplicitProviderOverride && !hasExplicitRouteOverride,
-        taskModeReviewerSubagentLaunchStatus,
-        taskModeReviewerSubagentLaunchRoute,
-        taskModeReviewerSubagentLaunchReason,
-        taskModeReviewerSubagentLaunchRemediation,
+        providerEntrypoint: executionEntrypoint,
+        providerBridge,
+        routedTo: executionProvider && routeIdentity.providerCandidates.includes(executionProvider) ? routedTo : null,
+        acceptsRoute: (route) => !!executionProvider && (route === 'AGENTS.md'
+            || resolveExecutionProviderFromRoutePath(route).providerCandidates.includes(executionProvider)),
+        persistedLaunch: inherited?.launch ?? null,
         noDelegateMode
     });
 
@@ -588,9 +394,8 @@ export function resolveRuntimeReviewerIdentity(options: {
         execution_entrypoint: executionEntrypoint,
         execution_provider: executionProvider,
         execution_provider_source: executionProviderSource,
-        task_mode_identity_backfilled: taskModeIdentityBackfilled,
         routed_to: routedTo,
-        provider_bridge: routeIdentity.bridgePath || resolveKnownBridgePath(executionProvider),
+        provider_bridge: providerBridge,
         identity_status: identityStatus,
         capability_level: policy.capability_level,
         delegation_required: policy.delegation_required,
@@ -605,28 +410,4 @@ export function resolveRuntimeReviewerIdentity(options: {
         note: policy.note,
         violations
     };
-}
-
-export function readRuntimeReviewerProvider(repoRoot: string, taskId?: string | null): string | null {
-    return resolveRuntimeReviewerIdentity({
-        repoRoot,
-        taskId,
-        allowLegacyFallback: true
-    }).execution_provider;
-}
-
-export function readRuntimeReviewerCanonicalSourceOfTruth(repoRoot: string, taskId?: string | null): string | null {
-    return resolveRuntimeReviewerIdentity({
-        repoRoot,
-        taskId,
-        allowLegacyFallback: true
-    }).canonical_source_of_truth;
-}
-
-export function readRuntimeReviewerPolicy(repoRoot: string, taskId?: string | null): RuntimeReviewerIdentity {
-    return resolveRuntimeReviewerIdentity({
-        repoRoot,
-        taskId,
-        allowLegacyFallback: true
-    });
 }

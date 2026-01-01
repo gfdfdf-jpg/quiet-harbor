@@ -68,7 +68,7 @@
     "description": "Kompilerings-, build- eller type-check-kommando som skrevs till workflow-konfigurationen under initieringen."
   },
   "LastSeededFullSuiteCommand": {
-    "label": "Fördefinierat fullsvit-kommando",
+    "label": "Uppgiftstestkommando inställt vid initiering",
     "description": "Testkommando som skrevs till workflow-konfigurationen under initieringen."
   },
   "reinit": {

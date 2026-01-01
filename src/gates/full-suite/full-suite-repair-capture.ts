@@ -126,7 +126,7 @@ function collectUntrackedFilesForPathspecs(repoRoot: string, pathspecs: string[]
         return [];
     }
     const visibleUntracked = splitNulList(runGitBinary(repoRoot, [
-        'ls-files',
+        '--literal-pathspecs', 'ls-files',
         '--others',
         '--exclude-standard',
         '-z',
@@ -135,7 +135,7 @@ function collectUntrackedFilesForPathspecs(repoRoot: string, pathspecs: string[]
     ]));
     const ignoredUntracked = includeIgnored
         ? splitNulList(runGitBinary(repoRoot, [
-            'ls-files',
+            '--literal-pathspecs', 'ls-files',
             '--others',
             '--ignored',
             '--exclude-standard',
@@ -501,7 +501,7 @@ function assertRepositoryHead(repoRoot: string, expectedBaseCommit: string): voi
     const currentHead = getHeadCommit(repoRoot);
     if (currentHead !== expectedBaseCommit) {
         throw new Error(
-            `repository HEAD changed during full-suite repair WIP suspension: expected ${expectedBaseCommit}; found ${currentHead}`
+            `repository HEAD changed during task-test repair WIP suspension: expected ${expectedBaseCommit}; found ${currentHead}`
         );
     }
 }

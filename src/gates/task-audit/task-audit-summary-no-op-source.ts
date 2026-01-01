@@ -55,7 +55,7 @@ function currentNoOpContract(root: string, taskId: string, timeline: string) {
     if (suiteIndex <= noOpIndex || suiteIndex >= completion || suite.event_type !== 'FULL_SUITE_VALIDATION_PASSED'
         || suite.outcome !== 'PASS' || !isPlainRecord(declaration)
         || typeof declaration.command !== 'string' || !declaration.command.trim()) {
-        throw new Error('No-op source qualification requires its original native successful full-suite contract.');
+        throw new Error('No-op source qualification requires its original native successful task-test contract.');
     }
     const commandIndex = latestIndex(events, event => event.event_type === 'INTERMEDIATE_COMMAND_RUN'
         && isPlainRecord(event.details) && event.details.command === declaration.command);

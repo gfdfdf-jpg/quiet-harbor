@@ -42,7 +42,7 @@ Required fields:
 | `risk_level` | enum | `low`, `medium`, or `high` |
 | `steps` | array | Ordered execution steps (each with `id` and `title`) |
 
-Optional schema fields: `acceptance_criteria`, `verification_expectations`, `out_of_scope`, `validation_strategy`, `notes`, `created_by`, `created_at`, `plan_sha256`.
+Optional schema fields: `acceptance_criteria`, `verification_expectations`, `out_of_scope`, `required_validation_commands`, `validation_strategy`, `notes`, `created_by`, `created_at`, `plan_sha256`.
 
 ### Criteria and Verification
 
@@ -53,6 +53,7 @@ Use the existing fields together instead of creating another success-criteria ar
 | `goal` | What result does the existing TASK.md intent ask for? | Validate structured task plans |
 | `acceptance_criteria` | What observable behavior means the goal is met? | Invalid step references are rejected |
 | `verification_expectations` | What evidence will demonstrate those criteria? | Focused tests exercise valid and invalid references |
+| `required_validation_commands` | Which exact commands must have current Garda proof before review and completion? | `["npm run check:app", "npm run test:integration"]` |
 | `out_of_scope` | What must this task leave for other work? | No new mandatory planning gate |
 | `scope_files` | Which files may the implementation change? | Schema, focused tests and changelog |
 | `validation_strategy` | How should the executor obtain verification evidence? | Focused regression command plus the routed lifecycle checks |
@@ -145,7 +146,7 @@ Important boundaries:
 - It is not reviewer provenance and must not be treated as a required review artifact.
 - Missing, stale, or absent Markdown working plans are neutral for ordinary task execution.
 - When one exists, `next-step` and `enter-task-mode` print `MarkdownWorkingPlanPath` and `MarkdownWorkingPlanSha256` so the executor can inspect the optional plan deliberately.
-- `cleanup`, `gc`, and `clean` may remove old inactive Markdown working plans only from `garda-agent-orchestrator/runtime/plans/*.md`, using the `plans` category and `--max-working-plans` retention override. Active task plans and user project `plans/` directories outside the Garda runtime path are preserved.
+- `cleanup`, `gc`, and `clean` may remove old inactive Markdown working plans only from `garda-agent-orchestrator/runtime/plans/*.md`, using the `plans` category and task history retention window. Active task plans and user project `plans/` directories outside the Garda runtime path are preserved.
 - Reviewer context treats a missing optional Markdown working plan, and a missing task-mode JSON plan in non-plan-guided execution, as neutral `not_provided` context. Reviewers must not turn that absence into an active finding, deferred finding, residual risk, or no-plan waiver requirement. If a JSON task plan was explicitly attached and is missing, stale, invalid, or contradictory, that attached-plan problem is still reviewable.
 - Do not create a retrospective Markdown plan only to satisfy a reviewer or completion gate.
 
@@ -155,7 +156,7 @@ Start a new plan from `<bundle>/template/templates/task-plan.json`, edit it in a
 
 `required_reviews` (optional) lists review lanes that must run in addition to the lanes classification selects, using lane IDs from `review-capabilities` (for example `code`, `security`, `api`, `test`). When the plan is approved and attached at task entry, `classify-change` applies these lanes exactly like the TASK.md Notes marker `Required reviews: code, security, api, test.`; lanes from both sources are combined. An unknown lane, or a lane disabled in `live/config/review-capabilities.json`, blocks preflight instead of being skipped. Lanes written only in a Markdown working plan or a draft plan are not binding. Omit the field when the classified lanes are enough.
 
-Legacy Notes fields such as `Depends on: T-1; Reviews: security, api; Lane: B:application.` also declare required lanes. Their lanes are combined with the canonical `Required reviews:` field and the approved plan. Each marker may appear once; duplicate lanes within one declaration, unknown lanes, and empty declarations are rejected. A narrower declaration cannot remove a lane from another source. Resolve an unavailable capability with the operator instead of deleting the requirement to pass preflight.
+In Notes such as `Depends on: T-1; Reviews: security, api; Lane: B:application.`, `Depends on:` names the tasks that [`next-step`](cli-reference.md#garda-next-step) offers first while they are unfinished, `Reviews:` declares required reviews and `Lane:` identifies the project's [required validation](#task-specific-required-validation). Garda combines the legacy `Reviews:` list with the canonical `Required reviews:` field and the approved plan. Each review marker may appear once. Duplicate reviews within one declaration, unknown reviews and empty declarations are rejected. A narrower declaration cannot remove a review from another source. Resolve an unavailable capability with the operator instead of deleting the requirement to pass preflight.
 
 ### Complete Ready JSON Example
 
@@ -218,6 +219,14 @@ Legacy Notes fields such as `Depends on: T-1; Reviews: security, api; Lane: B:ap
 }
 ```
 
+### Task-specific required validation
+
+When TASK.md Notes explicitly declare `Lane: <id>`, fresh entry requires an approved JSON plan with a nonempty `required_validation_commands` list. Resolve all mandatory commands from the project's validation guide before entry. Until such a plan exists, `next-step` prints the `task plan save` command instead of the task start. If earlier task history no longer allows saving, it prints the entry command with `--plan-path`. Garda checks the recorded commands against execution evidence before the first review and again at completion. The executor is responsible for matching the plan to the project guide. A lane label alone cannot establish that mapping.
+
+Set `required_validation_commands` in the approved JSON plan attached at task entry if a task needs checks beyond its usual validation. List the exact commands as Garda records them. Next Step and Completion require each command's current successful Garda execution for that task. An exact native compile, task-test or intermediate run can satisfy the requirement without another execution. A passing subset, a different command, a handwritten result or an old run does not count. An in-flight task test blocks proof for the same command until it finishes. Older compile records without a linked start and result do not establish success. When attempts are ambiguous, finish any pending work and refresh the current evidence through normal Garda validation.
+
+The declaration never runs commands or enables project-wide tests. For a missing or failed check `next-step` prints the exact `gate run-intermediate-command --command-source validation` command for you to run. No single run accepts `a && b`, so it prints the parts one by one, and the entry counts as done when every part passed. When Garda cannot run the command at all, it asks the operator whether to reopen the task with a corrected plan. After a run that timed out it asks the operator to confirm a longer limit. Markdown instructions and `validation_strategy.commands` remain advisory; plans without the new field have no additional validation requirements.
+
 ## Workflow: Authoring a Plan
 
 ### Explicitly Requested Preparation
@@ -256,7 +265,7 @@ node bin/garda.js task plan save T-049 --input plan-input-T-049.json --repo-root
 
 Read each result through `show`. Do not bulk retag tasks or automatically execute prepared tasks. An explicit request for one task can prepare that task without changing its Notes token or other rows. Creation and updating are refused after any retained start evidence, including a later reset to TODO; use an explicit follow-up for incompatible active scope.
 
-Ordinary task entry attaches the ready canonical plan automatically, and entry/handshake print the compact recorded-plan reading hint. Missing or draft optional plans preserve ordinary no-plan execution. Existing entry validation handles invalid plans, and existing compile/review/completion gates retain their authority. Provider instructions derive from the canonical orchestration skill instead of carrying separate planning command contracts.
+Ordinary task entry attaches the ready canonical plan automatically, and entry/handshake print the compact recorded-plan reading hint. Missing or draft optional plans preserve ordinary no-plan execution. Existing entry validation handles invalid plans, and existing compile/review/completion gates retain their authority. Provider instructions route to `80-task-workflow.md` and this guide instead of carrying separate planning command contracts.
 
 ### Author and Save
 

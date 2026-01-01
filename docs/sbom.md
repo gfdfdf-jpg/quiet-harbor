@@ -1,7 +1,7 @@
 # Software Bill of Materials (SBOM)
 
-This repository generates a [CycloneDX](https://cyclonedx.org/) Software
-Bill of Materials (SBOM) as part of its CI pipeline. The SBOM enumerates
+This repository can generate a [CycloneDX](https://cyclonedx.org/) Software
+Bill of Materials (SBOM) through an authorized manual workflow or a local command. The SBOM enumerates
 every direct and transitive npm dependency so that downstream consumers
 can audit the supply chain.
 
@@ -10,27 +10,30 @@ can audit the supply chain.
 | Layer | Purpose |
 |---|---|
 | **SBOM generation (this doc)** | Enumerates all dependencies in a machine-readable format. |
-| **npm audit (`security.yml`)** | Blocks on high-severity known vulnerabilities. |
+| **npm audit (`security.yml`)** | Fails the selected audit job on high-severity known vulnerabilities. |
 | **OSV scan (`security.yml`)** | Scans against the open-source vulnerability database. |
-| **Secret scanning (`secret-scanning.yml`)** | Prevents secrets from entering the repository. |
+| **Secret scanning (`secret-scanning.yml`)** | Detects committed secrets when the scan is executed. |
 
 Together these layers form a defence-in-depth supply-chain security
-posture: the SBOM provides transparency while audit and vulnerability
-scans enforce known-good baselines.
+posture: the SBOM provides an inventory while executed audit and vulnerability
+scans provide findings. Required status checks can enforce the chosen checks before
+merge; configuring a workflow alone does not establish that it ran.
 
 ## CI Integration
 
-The GitHub Actions workflow `.github/workflows/sbom.yml` generates the
-SBOM automatically on:
+The GitHub Actions workflow `.github/workflows/sbom.yml` accepts only an explicitly
+authorized `workflow_dispatch`. Supply the exact repository and full lowercase
+run commit SHA, type `I authorize this selected run`, and select `sbom`,
+`ubuntu-latest` and Node `24`. The explicit `all` choice maps to that same supported
+single-job target. Repository, SHA and authorization have no defaults; failed or
+cancelled authorization prevents generation. See `docs/manual-ci.md` in the [source repository](https://github.com/Garda-Studio/garda-agent-orchestrator) for manual selection.
 
-- every push to `main`, `master`, `dev`, and `release/**` branches;
-- every push of a version tag (`v*`);
-- every pull request targeting those branches;
-- manual `workflow_dispatch`.
+Pushes, pull requests, version tags and schedules start no SBOM run. An artifact
+exists only after an authorized generation job or an explicit local command succeeds.
 
 ### What the workflow does
 
-1. Checks out the repository.
+1. Validates the selected repository, run SHA and authorization, then checks out that exact SHA.
 2. Installs production and development dependencies via
    `npm ci --ignore-scripts --no-fund --no-audit`. Lifecycle scripts are skipped
    so an optional native dependency cannot download a binary during install.

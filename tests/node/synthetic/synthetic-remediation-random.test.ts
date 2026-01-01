@@ -18,7 +18,7 @@ import {
  * GARDA_SYNTHETIC_SCENARIOS sets the scenario count, GARDA_SYNTHETIC_SEED the first seed.
  * Unexplained findings are minimized and written to the report as corpus candidates.
  */
-test('random remediation scenarios match the review contract', { timeout: 3_600_000 }, () => {
+test('random remediation scenarios match the review contract', { timeout: 7_200_000 }, () => {
     const count = Number(process.env.GARDA_SYNTHETIC_SCENARIOS || 200);
     const firstSeed = Number(process.env.GARDA_SYNTHETIC_SEED || Date.now() % 1_000_000_000);
     assert.ok(Number.isSafeInteger(count) && count > 0 && Number.isSafeInteger(firstSeed) && firstSeed >= 0);

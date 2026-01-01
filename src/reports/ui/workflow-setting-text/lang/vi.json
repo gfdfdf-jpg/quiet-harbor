@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "Lệnh compile-gate",
-    "description": "Lệnh mà compile-gate chạy để kiểm tra biên dịch, build và type-check. Khi chưa được cấu hình trong workflow-config, compile-gate sẽ thất bại theo cơ chế đóng an toàn cho đến khi có lệnh riêng của dự án."
+    "description": "Lệnh mà compile-gate chạy để kiểm tra biên dịch, build và type-check. Khi chưa được cấu hình trong workflow-config, compile-gate sẽ thất bại theo cơ chế đóng an toàn cho đến khi có lệnh riêng của dự án. Các chỉnh sửa trong giao diện cục bộ sử dụng cùng đường dẫn `garda workflow set` có kiểm toán như cài đặt kiểm thử tác vụ và yêu cầu xác nhận rõ ràng."
   },
   "compile-gate-command-fallback": {
     "description": "Chưa được đặt trong workflow-config; compile-gate thất bại theo cơ chế đóng an toàn cho đến khi có lệnh riêng của dự án."
   },
   "full-suite-enabled": {
-    "label": "Xác thực full-suite bắt buộc",
-    "description": "Xác định liệu lệnh kiểm thử full-suite đã cấu hình có phải là phần bắt buộc trong vòng đời tác vụ hay không.",
+    "label": "Xác thực kiểm thử tác vụ bắt buộc",
+    "description": "Xác định liệu lệnh kiểm thử tác vụ đã cấu hình có phải là phần bắt buộc trong vòng đời tác vụ hay không.",
     "options": {
       "true": {
         "label": "Bật",
-        "description": "Lệnh full-suite đã cấu hình là bắt buộc trong vòng đời tác vụ."
+        "description": "Lệnh kiểm thử tác vụ đã cấu hình là bắt buộc trong vòng đời tác vụ."
       },
       "false": {
         "label": "Tắt",
-        "description": "Cổng full-suite được bỏ qua trừ khi một luồng workflow khác yêu cầu."
+        "description": "Cổng kiểm thử tác vụ được bỏ qua trừ khi một luồng workflow khác yêu cầu."
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "Lệnh full-suite",
-    "description": "Lệnh mà cổng full-suite chạy khi xác thực full-suite bắt buộc được bật."
+    "label": "Lệnh kiểm thử tác vụ",
+    "description": "Lệnh mà cổng kiểm thử tác vụ chạy khi xác thực kiểm thử tác vụ bắt buộc được bật."
   },
   "full-suite-timeout-ms": {
-    "label": "Thời gian chờ full-suite",
-    "description": "Thời gian chạy tối đa của lệnh full-suite, tính bằng mili giây."
+    "label": "Thời gian chờ kiểm thử tác vụ",
+    "description": "Thời gian chạy tối đa của lệnh kiểm thử tác vụ, tính bằng mili giây."
   },
   "full-suite-green-summary-max-lines": {
-    "label": "Độ dài tóm tắt thành công full-suite",
-    "description": "Số dòng đầu ra full-suite thành công được giữ trong bằng chứng tác vụ gọn."
+    "label": "Độ dài tóm tắt thành công kiểm thử tác vụ",
+    "description": "Số dòng đầu ra kiểm thử tác vụ thành công được giữ trong bằng chứng tác vụ gọn."
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "Độ dài khối đầu ra lỗi",
-    "description": "Số dòng full-suite thất bại được giữ trong mỗi khối lỗi gọn."
+    "description": "Số dòng kiểm thử tác vụ thất bại được giữ trong mỗi khối lỗi gọn."
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "Xử lý lỗi ngoài phạm vi",
-    "description": "Workflow sẽ làm gì khi đầu ra full-suite cho thấy lỗi nằm ngoài phạm vi tác vụ hiện tại.",
+    "description": "Workflow sẽ làm gì khi đầu ra kiểm thử tác vụ cho thấy lỗi nằm ngoài phạm vi tác vụ hiện tại.",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "Ghi nhận và chặn",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "Vị trí full-suite",
-    "description": "Cổng full-suite bắt buộc chạy ở đâu trong vòng đời tác vụ.",
+    "label": "Vị trí kiểm thử tác vụ",
+    "description": "Cổng kiểm thử tác vụ bắt buộc chạy ở đâu trong vòng đời tác vụ.",
     "options": {
       "after_compile_before_reviews": {
         "label": "Sau biên dịch, trước review",
-        "description": "Chạy full-suite sau khi biên dịch thành công và trước khi bắt đầu công việc review."
+        "description": "Chạy kiểm thử tác vụ sau khi biên dịch thành công và trước khi bắt đầu công việc review."
       },
       "before_test_review": {
         "label": "Trước review kiểm thử",
-        "description": "Chạy full-suite ngay trước khi lane review kiểm thử cần bằng chứng."
+        "description": "Chạy kiểm thử tác vụ ngay trước khi lane review kiểm thử cần bằng chứng."
       },
       "before_completion": {
         "label": "Trước khi hoàn tất",
-        "description": "Hoãn full-suite đến bước hoàn tất cuối cùng."
+        "description": "Hoãn kiểm thử tác vụ đến bước hoàn tất cuối cùng."
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "Code trước cho tùy chọn",
-        "description": "API, performance, infra và dependency chờ code PASS; test vẫn ở downstream của mọi review upstream bắt buộc."
+        "description": "Review code chạy trước; sau code PASS, mọi review chuyên môn bắt buộc còn lại chạy song song; test vẫn ở downstream của mọi review upstream bắt buộc."
       },
       "strict_sequential": {
         "label": "Tuần tự nghiêm ngặt",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "Giới hạn review non-test thất bại",
-    "description": "Số lần thử review non-test thất bại tối đa trước khi bảo vệ chu kỳ review phản ứng."
+    "description": "Số lần thử review non-test thất bại tối đa trước khi bảo vệ chu kỳ review phản ứng. Ở các chế độ review song song (mọi chế độ trừ strict_sequential), giới hạn hiệu lực là giá trị này × 1,5, làm tròn lên."
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "Giới hạn tổng review non-test",
@@ -474,34 +474,34 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "Bộ chặn hết thời gian full-suite",
-    "description": "Điều khiển việc các lần hết thời gian full-suite lặp lại chặn tác vụ và đề xuất tác vụ sửa lỗi, hay tiếp tục như cảnh báo cuối.",
+    "label": "Bộ chặn hết thời gian kiểm thử tác vụ",
+    "description": "Điều khiển việc các lần hết thời gian kiểm thử tác vụ lặp lại chặn tác vụ và đề xuất tác vụ sửa lỗi, hay tiếp tục như cảnh báo cuối.",
     "options": {
       "true": {
         "label": "true",
-        "description": "Các lần hết thời gian full-suite lặp lại chặn hoàn tất tác vụ và đề xuất tác vụ sửa lỗi."
+        "description": "Các lần hết thời gian kiểm thử tác vụ lặp lại chặn hoàn tất tác vụ và đề xuất tác vụ sửa lỗi."
       },
       "false": {
         "label": "false",
-        "description": "Các lần hết thời gian full-suite lặp lại được báo cáo như cảnh báo và không chặn hoàn tất."
+        "description": "Các lần hết thời gian kiểm thử tác vụ lặp lại được báo cáo như cảnh báo và không chặn hoàn tất."
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "Số lần thử lại timeout full-suite",
-    "description": "Số lần thử lại lệnh full-suite sau timeout trước khi áp dụng chính sách timeout."
+    "label": "Số lần thử lại timeout kiểm thử tác vụ",
+    "description": "Số lần thử lại lệnh kiểm thử tác vụ sau timeout trước khi áp dụng chính sách timeout."
   },
   "optional-checks-enabled": {
     "label": "Kiểm tra chất lượng tùy chọn",
-    "description": "Điều khiển việc chạy các quy tắc tự kiểm tra mang tính tư vấn trước compile, review và full-suite validation. Chỉnh sửa quy tắc bên dưới dùng cùng đường dẫn workflow set có audit.",
+    "description": "Điều khiển việc chạy các quy tắc tự kiểm tra mang tính tư vấn trước compile, review và xác thực kiểm thử tác vụ. Chỉnh sửa quy tắc bên dưới dùng cùng đường dẫn workflow set có audit.",
     "options": {
       "true": {
         "label": "Bật",
-        "description": "Agent chạy các quy tắc tự kiểm tra đã cấu hình trước các gate tốn kém."
+        "description": "Khi cần bằng chứng từ danh sách kiểm tra, tác nhân chạy các quy tắc tự kiểm tra mang tính tư vấn đã cấu hình trước khi biên dịch, đánh giá hoặc kiểm thử tác vụ."
       },
       "false": {
         "label": "Tắt",
-        "description": "Gate quality-checklist tùy chọn được bỏ qua mà không thay thế các gate compile, review hoặc full-suite bắt buộc."
+        "description": "Gate quality-checklist tùy chọn được bỏ qua mà không thay thế các gate compile, review hoặc kiểm thử tác vụ bắt buộc."
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "Tắt",
         "description": "Tự đóng khi mọi tác vụ con được chấp nhận."
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "Tắt ủy quyền review",
+    "description": "Khi bật, các review bắt buộc không thể ủy quyền cho tác tử duyệt, và cổng tác vụ cùng cổng review dừng an toàn thay vì chạy review.",
+    "options": {
+      "true": {
+        "label": "Bật",
+        "description": "Ủy quyền review đang tắt; các cổng cần review sẽ dừng."
+      },
+      "false": {
+        "label": "Tắt",
+        "description": "Các review bắt buộc được ủy quyền cho tác tử duyệt."
       }
     }
   }

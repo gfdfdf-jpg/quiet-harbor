@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import { seedCompiledRuntimeLayout } from '../bundle-source-fixtures';
 
 import {
-    BASE_REQUIRED_PATHS,
+    getBaseRequiredPaths,
     BUNDLE_RUNTIME_INVENTORY_PATHS,
     CRITICAL_BUNDLE_PATHS,
     RULE_FILES,
@@ -475,22 +475,25 @@ test('validateBundleInvariants fails when template garda.config bundle file is m
     }
 });
 
-test('BASE_REQUIRED_PATHS is a frozen non-empty array', () => {
-    assert.ok(Array.isArray(BASE_REQUIRED_PATHS));
-    assert.ok(BASE_REQUIRED_PATHS.length > 25);
-    assert.ok(Object.isFrozen(BASE_REQUIRED_PATHS));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/dist/src/index.js'));
-    assert.ok(!BASE_REQUIRED_PATHS.some(requiredPath => /^garda-agent-orchestrator\/src(?:\/|$)/.test(requiredPath)));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/config/skills-index.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/config/skills-headlines.json'));
-    assert.ok(!BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/config/optional-skill-selection-policy.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/config/isolation-mode.json'));
+test('getBaseRequiredPaths returns a frozen non-empty array', () => {
+    const basePaths = getBaseRequiredPaths();
+    assert.ok(Array.isArray(basePaths));
+    assert.ok(basePaths.length > 25);
+    assert.ok(Object.isFrozen(basePaths));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/dist/src/index.js'));
+    assert.ok(!basePaths.some(requiredPath => /^garda-agent-orchestrator\/src(?:\/|$)/.test(requiredPath)));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/live/config/skills-index.json'));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/live/config/skills-headlines.json'));
+    assert.ok(!basePaths.includes('garda-agent-orchestrator/live/config/optional-skill-selection-policy.json'));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/live/config/isolation-mode.json'));
     assert.ok(BUNDLE_RUNTIME_INVENTORY_PATHS.includes('live/config/runtime-retention.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/config/garda.config.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/template/config/garda.config.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/skills/orchestration/skill.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/skills/dependency-review/skill.json'));
-    assert.ok(!BASE_REQUIRED_PATHS.includes('.qwen/settings.json'));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/live/config/garda.config.json'));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/template/config/garda.config.json'));
+    assert.ok(basePaths.includes('garda-agent-orchestrator/live/skills/code-review/skill.json'));
+    assert.ok(!basePaths.some((requiredPath) => /\/live\/skills\/orchestration(?:-depth1)?\//u.test(requiredPath)),
+        'retired baseline skills are not required layout paths');
+    assert.ok(basePaths.includes('garda-agent-orchestrator/live/skills/dependency-review/skill.json'));
+    assert.ok(!basePaths.includes('.qwen/settings.json'));
 });
 
 test('compiled-only deployment requires runtime files, not TypeScript sources', () => {
@@ -527,9 +530,11 @@ test('RULE_FILES contains all 12 standard rule files', () => {
     assert.ok(!RULE_FILES.includes('40-command-reference.md'));
 });
 
-test('OPTIONAL_RULE_SUPPORT_FILES contains command reference appendix outside standard rule files', () => {
-    assert.deepEqual(OPTIONAL_RULE_SUPPORT_FILES, ['40-command-reference.md']);
-    assert.ok(!RULE_FILES.includes(OPTIONAL_RULE_SUPPORT_FILES[0]));
+test('OPTIONAL_RULE_SUPPORT_FILES contains the command reference and review trigger appendices outside standard rule files', () => {
+    assert.deepEqual(OPTIONAL_RULE_SUPPORT_FILES, ['40-command-reference.md', '90-review-trigger-matrix.md']);
+    for (const supportFile of OPTIONAL_RULE_SUPPORT_FILES) {
+        assert.ok(!RULE_FILES.includes(supportFile), supportFile);
+    }
 });
 
 test('PROJECT_COMMAND_PLACEHOLDERS contains expected placeholders', () => {
@@ -539,7 +544,7 @@ test('PROJECT_COMMAND_PLACEHOLDERS contains expected placeholders', () => {
 });
 
 test('getCanonicalEntrypoint maps known source-of-truth values', () => {
-    assert.equal(getCanonicalEntrypoint('Claude'), 'CLAUDE.md');
+    assert.equal(getCanonicalEntrypoint('Claude'), 'AGENTS.md');
     assert.equal(getCanonicalEntrypoint('Codex'), 'AGENTS.md');
     assert.equal(getCanonicalEntrypoint('Qwen'), 'QWEN.md');
     assert.equal(getCanonicalEntrypoint('GitHubCopilot'), '.github/copilot-instructions.md');
@@ -555,8 +560,8 @@ test('getCanonicalEntrypoint returns null for unknown values', () => {
 });
 
 test('getCanonicalEntrypoint is case-insensitive', () => {
-    assert.equal(getCanonicalEntrypoint('claude'), 'CLAUDE.md');
-    assert.equal(getCanonicalEntrypoint('CLAUDE'), 'CLAUDE.md');
+    assert.equal(getCanonicalEntrypoint('claude'), 'AGENTS.md');
+    assert.equal(getCanonicalEntrypoint('CLAUDE'), 'AGENTS.md');
     assert.equal(getCanonicalEntrypoint('qwen'), 'QWEN.md');
     assert.equal(getCanonicalEntrypoint('githubcopilot'), '.github/copilot-instructions.md');
     assert.equal(getCanonicalEntrypoint('GitHub Copilot CLI'), '.github/copilot-instructions.md');
@@ -588,7 +593,7 @@ test('getBundlePath falls back to a valid legacy deployed bundle when the primar
 
 test('buildRequiredPaths includes base paths plus rule files', () => {
     const paths = buildRequiredPaths({});
-    assert.ok(paths.length >= BASE_REQUIRED_PATHS.length);
+    assert.ok(paths.length >= getBaseRequiredPaths().length);
     assert.ok(paths.includes('TASK.md'));
     assert.ok(paths.includes('garda-agent-orchestrator/VERSION'));
     assert.ok(paths.includes('garda-agent-orchestrator/live/config/garda.config.json'));

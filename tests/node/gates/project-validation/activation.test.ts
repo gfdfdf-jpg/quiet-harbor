@@ -2,7 +2,6 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { EXIT_GATE_FAILURE } from '../../../../src/cli/exit-codes';
 import { readValidationReviewObligations } from '../../../../src/gates/review/validation-obligations';
 import { getValidationTerminalViolations } from '../../../../src/gates/review/validation-terminal';
 import { activationFixture } from './fixtures/activation-fixture';
@@ -15,7 +14,7 @@ function terminal(f: ReturnType<typeof activationFixture>) {
 for (const layout of [{ name: 'root files without a conventional project manifest', prefix: '', packageCwd: false },
     { name: 'package-local monorepo validation', prefix: 'packages/alpha', packageCwd: true },
     { name: 'an unfamiliar component and extensionless custom driver', prefix: 'component', packageCwd: false }]) {
-    it(`qualifies real declared execution for ${layout.name} without semantic self-acceptance`, async () => {
+    it(`a passed declared recipe for ${layout.name} still needs an independent test review`, async () => {
         const f = activationFixture(layout);
         try {
             assert.equal(fs.existsSync(path.join(f.repoRoot, 'package.json')), false);
@@ -30,12 +29,12 @@ for (const layout of [{ name: 'root files without a conventional project manifes
             assert.deepEqual(JSON.parse(fs.readFileSync(f.configPath, 'utf8')), beforeConfig);
             f.publishQuality();
             const projected = readValidationReviewObligations(f);
-            assert.deepEqual(projected.semantic_review_lanes, ['code', 'test']);
+            // Case meaning belongs to the mandatory test lane; code is only the fallback without one.
+            assert.deepEqual(projected.semantic_review_lanes, ['test']);
             assert.equal(projected.obligations.length, 1);
             assert.equal(projected.obligations[0].source_identity.path, f.target);
             assert.equal(projected.obligations[0].execution, 'OBSERVED');
             assert.equal(projected.obligations[0].result_status, 'PASSED');
-            // No fixture reviewer, receipt, DONE status or completion PASS is manufactured.
             assert.ok(terminal(f).some(error => /independent semantic report is missing or unreadable/u.test(error)));
             fs.appendFileSync(path.join(f.repoRoot, f.source), ' ');
             assert.throws(() => readValidationReviewObligations(f), /scope|changed|identity|fingerprint|stale/iu);
@@ -43,11 +42,11 @@ for (const layout of [{ name: 'root files without a conventional project manifes
     });
 }
 
-it('keeps an actual opaque successful process unresolved at the terminal boundary', async () => {
+it('a declared recipe that exits zero without readable case results stays unresolved and still needs a review', async () => {
     const f = activationFixture({ prefix: '', packageCwd: false }, 'opaque');
     try {
         const { response, attempt, result } = await f.execute();
-        assert.equal(attempt.exit_code, 0); assert.equal(response.exitCode, EXIT_GATE_FAILURE);
+        assert.equal(attempt.exit_code, 0); assert.equal(response.exitCode, 0);
         assert.equal(result.status, 'UNRESOLVED');
         f.publishQuality();
         const projected = readValidationReviewObligations(f);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { test } from 'node:test';
+import { FIXTURE_TASK_TEST_COMMAND } from '../../task-test-selection-fixtures';
 
 import type { ReviewDependencyGraphDeclaration } from '../../../../src/core/review-dependency-graph';
 import type { FullSuiteValidationPlacement } from '../../../../src/core/workflow-config';
@@ -45,6 +46,7 @@ function seedRequiredLanes(requiredIds: string[], options: {
     const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
     workflow.review_execution_policy = { mode: 'parallel_all' };
     Object.assign(workflow.full_suite_validation, options.fullSuite || { enabled: false });
+    workflow.full_suite_validation.command = FIXTURE_TASK_TEST_COMMAND;
     writeJson(workflowPath, workflow);
 
     seedStartedTask(repoRoot, TASK_ID);
@@ -84,7 +86,7 @@ test('custom-only immutable requirements stay visible and require a real reviewe
     assert.equal(result.review.next_review_type, CUSTOM_IDS[0]);
     assert.equal(result.next_gate, 'build-review-context');
     assert.match(result.commands[0].command, /--review-type "architecture-boundary"/);
-    assert.equal(result.status, 'BLOCKED');
+    assert.equal(result.status, 'READY');
 });
 
 test('mixed built-in and custom requirements preserve built-in presentation order', () => {
@@ -121,7 +123,7 @@ test('a custom PASS text cannot hide missing context, receipt or full-suite evid
     const result = resolveNextStep({ repoRoot, taskId: TASK_ID });
     assert.deepEqual(result.review.required_reviews, ['data-boundary']);
     assert.equal(result.next_gate, 'full-suite-validation');
-    assert.equal(result.status, 'BLOCKED');
+    assert.equal(result.status, 'READY');
     assert.ok(result.review.trust_note);
 });
 
@@ -143,7 +145,7 @@ test('recognized custom PASS text still routes missing context and receipt recov
     const result = resolveNextStep({ repoRoot, taskId: TASK_ID });
     assert.equal(result.next_gate, 'build-review-context');
     assert.equal(result.review.next_review_type, 'data-boundary');
-    assert.equal(result.status, 'BLOCKED');
+    assert.equal(result.status, 'READY');
 });
 
 test('scope refresh diagnostics retain the required custom review lane', () => {

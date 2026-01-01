@@ -6,8 +6,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { initGitRepo } from '../git-fixtures';
+import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 
 import { resolveNextStep } from './next-step-test-support';
+import { selectTaskCompositeAction } from '../../../../src/gates/next-step/next-step-composite-action';
 import { getWorkspaceSnapshot } from './next-step-test-support';
 import { buildRulePackArtifact } from './next-step-test-support';
 import { buildTaskModeArtifact } from './next-step-test-support';
@@ -17,6 +19,7 @@ import { writeBalancedTestProfilesConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
 import { computeProtectedSnapshotDigest, writeProtectedControlPlaneManifest } from '../../../../src/gates/shared/helpers';
 import { readPreflightWorkspaceReadiness } from '../../../../src/gates/next-step/next-step-preflight-workspace-readiness';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -334,6 +337,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -371,6 +375,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -668,7 +673,7 @@ describe('gates/next-step protected recovery', () => {
         assert.ok(result.commands[0].command.includes('--operator-confirmed-at-utc "<ISO-8601 timestamp>"'));
     });
 
-    it('preserves workflow-config work from a protected preflight recovery hint', () => {
+    it('preserves workflow-config work and requests an explicit provider in protected preflight recovery', () => {
         const repoRoot = makeTempRepo();
         markTaskAsWorkflowConfigOwner(repoRoot);
         writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
@@ -699,6 +704,10 @@ describe('gates/next-step protected recovery', () => {
 
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.match(result.title, /workflow-config work/i);
+        assert.match(result.reason, /replace the --provider placeholder with your own client name/u);
+        assert.match(command, /--provider "<provider>"/u);
+        assert.doesNotMatch(`${result.reason}\n${command}`, /GitHubCopilot/u);
+        assert.doesNotMatch(command, /--routed-to/u);
         assert.ok(command.includes('--orchestrator-work'));
         assert.ok(command.includes('--workflow-config-work'));
         assert.ok(command.includes(`--planned-changed-file "${sourceRelativePath}"`));
@@ -954,6 +963,32 @@ describe('gates/next-step protected recovery', () => {
         assert.ok(!command.includes('--workflow-config-work'));
     });
 
+    it('previews an operator task reset after failed preflight requires a fresh workflow-config baseline', (t) => {
+        const repoRoot = makeTempRepo();
+        writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
+        initGitRepo(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        t.mock.method(console, 'log', () => {});
+        handleWorkflow([
+            'set', '--bundle-root', path.join(repoRoot, 'garda-agent-orchestrator'),
+            '--task-reset-enabled', 'true', '--operator-confirmed', 'yes',
+            '--operator-confirmed-at-utc', new Date().toISOString()
+        ], { name: 'garda-agent-orchestrator', version: '1.0.0' });
+        appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL', {
+            error: WORKFLOW_CONFIG_PREFLIGHT_ERROR
+        });
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+
+        assert.equal(result.next_gate, 'task-reset');
+        assert.match(result.reason, /PREFLIGHT_FAILED/);
+        assert.equal(result.commands.length, 1);
+        assert.match(result.commands[0].command, /gate task-reset .* --reopen --dry-run --repo-root/u);
+        assert.doesNotMatch(result.commands[0].command, /--confirm/u);
+        const action = selectTaskCompositeAction(result, 'advance', null);
+        assert.equal(action.kind === 'stop' && action.stop, 'operator');
+    });
+
     it('routes dirty protected workflow-config drift before printing classify-change', () => {
         const repoRoot = makeTempRepo();
         markTaskAsWorkflowConfigOwner(repoRoot);
@@ -1035,7 +1070,7 @@ describe('gates/next-step protected recovery', () => {
         assert.doesNotMatch(result.reason, /operator-approved workflow-config updates outside/i);
     });
 
-    it('still routes post-entry workflow-config changes through protected recovery', () => {
+    it('still routes post-entry workflow-config changes through protected recovery', t => {
         const repoRoot = makeTempRepo();
         writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
         const workflowConfigRelativePath = 'garda-agent-orchestrator/live/config/workflow-config.json';
@@ -1088,6 +1123,17 @@ describe('gates/next-step protected recovery', () => {
         assert.match(result.title, /task reset/i);
         assert.match(result.reason, /operator-approved workflow-config updates outside/i);
         assert.match(result.reason, new RegExp(workflowConfigRelativePath.replace(/[./]/gu, '\\$&'), 'u'));
+
+        const availability = require('../../../../src/core/task-reset-availability') as typeof import('../../../../src/core/task-reset-availability');
+        const audited = { ...availability.resolveTaskResetAvailability(repoRoot), enabled: true,
+            configuredEnabled: true, auditedEnablement: true, disabledReason: null };
+        t.mock.method(availability, 'resolveTaskResetAvailability', () => audited);
+        const preview = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(preview.next_gate, 'task-reset', preview.reason);
+        assert.match(preview.commands[0].command, /gate task-reset .*--reopen --dry-run/u);
+        assert.ok(preview.commands.every(({ command }) => !/gate task-reset .*--confirm/u.test(command)));
+        const stop = selectTaskCompositeAction(preview, 'advance', null);
+        assert.equal(stop.kind === 'stop' && stop.stop, 'operator');
     });
 
     it('keeps ignored workflow-config drift in protected restart scope with tracked protected source changes', () => {
@@ -1826,7 +1872,7 @@ describe('gates/next-step protected recovery', () => {
         assert.doesNotMatch(result.reason, /protected workflow-config recovery signal/);
     });
 
-    it('G3 preserves planned files together with current workspace scope in protected recovery command', () => {
+    it('preserves planned files together with the current workspace scope in the protected recovery command', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot, { gitignoreContent: 'node_modules/\n' });
         writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
@@ -2066,7 +2112,7 @@ describe('gates/next-step protected recovery', () => {
 });
 
 
-describe('G3 current rebind scope', () => {
+describe('protected recovery scope after task changes', () => {
     it('resolveNextStep carries all four task changes with two planned files and preserves unrelated baseline', () => {
         const repoRoot = makeTempRepo();
         writeJson(path.join(repoRoot, 'package.json'), { name: 'garda-agent-orchestrator' });
@@ -2077,8 +2123,12 @@ describe('G3 current rebind scope', () => {
         }
         initGitRepo(repoRoot);
         fs.writeFileSync(path.join(repoRoot, 'unrelated.md'), 'operator work\n');
+        // This file needs orchestrator work, and its content is no longer the one recorded at the entry.
+        const protectedFile = path.join(repoRoot, 'garda-agent-orchestrator/live/docs/agent-rules/70-security.md');
+        fs.writeFileSync(protectedFile, '# former content\n');
         seedStartedTask(repoRoot, TASK_ID, { plannedChangedFiles: files.slice(0, 2), orchestratorWork: true,
             dirtyWorkspaceBaseline: captureDirtyWorkspaceBaseline(repoRoot, files.slice(0, 2)) });
+        fs.writeFileSync(protectedFile, '# later content\n');
         for (const file of files) fs.writeFileSync(path.join(repoRoot, file), 'task change\n');
         appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL', {
             error: 'Protected pre-existing workspace edits changed outside task scope. Restart task mode.'
@@ -2092,7 +2142,7 @@ describe('G3 current rebind scope', () => {
 });
 
 
-describe('G4 installed update maintenance remains fail-closed', () => {
+describe('drift left by an installed Garda update', () => {
     it('resolveNextStep explains update drift and provides inspection without disabling self-guard', () => {
         const repoRoot = makeTempRepo();
         const file = path.join(repoRoot, 'garda-agent-orchestrator/dist/formatter.js');

@@ -1,8 +1,11 @@
+import { isValidationEnvironmentFailure } from '../../core/validation-environment-failure';
+
 export type CompileInfraRecoveryHintKind =
     | 'docker_daemon_unavailable'
     | 'testcontainers_no_environment'
     | 'container_startup_failure'
-    | 'external_service_unavailable';
+    | 'external_service_unavailable'
+    | 'host_environment_unavailable';
 
 export interface CompileInfraRecoveryHint {
     kind: CompileInfraRecoveryHintKind;
@@ -119,7 +122,11 @@ export function classifyCompileInfraRecoveryHint(input: CompileInfraRecoveryHint
         return candidate.patterns.some((pattern) => pattern.test(text));
     });
     if (!definition) {
-        return null;
+        return isValidationEnvironmentFailure(false, text.split('\n')) ? {
+            kind: 'host_environment_unavailable',
+            title: 'The compile command encountered an operating-system resource or network error.',
+            hint: 'Resolve the host error reported by the command, then rerun compile-gate.'
+        } : null;
     }
     return {
         kind: definition.kind,

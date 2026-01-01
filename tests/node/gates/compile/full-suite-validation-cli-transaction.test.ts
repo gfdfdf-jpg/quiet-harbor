@@ -5,6 +5,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { isolateTestRunnerEnvironment } from '../../process-environment-fixtures';
 import { withCurrentTaskTestSelectionFixture } from './task-test-selection-fixture';
+import * as selection from '../../../../src/cli/commands/workflow/workflow-command-test-selection-reader';
+import { getFullSuiteTestSelectionViolations } from '../../../../src/gates/full-suite/full-suite-test-selection';
+import { readTaskTimelineJsonlEntries } from '../../../../src/gate-runtime/task-events';
+import { fullSuiteFailureExecuted } from '../../../../src/gates/full-suite/recorded-out-of-scope-failures';
 
 beforeEach((context) => (context as TestContext).after(isolateTestRunnerEnvironment()));
 beforeEach(withCurrentTaskTestSelectionFixture);
@@ -90,12 +94,20 @@ describe('gates/full-suite-validation', () => {
             writeFullSuitePreflight(tempDir, preflightPath, { task_id: taskId,
                 changed_files: ['backend/partners-module/src/test/java/PartnerCustomerCrmServiceTest.java',
                     'backend/application/src/test/java/PartnerCustomerCrmPostgresIntegrationTest.java'] });
+            const { command } = loadFullSuiteValidationConfig(tempDir);
+            assert.match(getFullSuiteTestSelectionViolations(tempDir, command,
+                JSON.parse(fs.readFileSync(preflightPath, 'utf8')).changed_files).join(' '),
+            /explicitly excludes.*PartnerCustomerCrmServiceTest.*PartnerCustomerCrmPostgresIntegrationTest/u);
+            const missing = context.mock.method(selection, 'readTaskTestSelection',
+                () => ({ status: 'missing' as const, command: null, targets: [] }));
             const result = await runCliWithCapturedOutput(['gate', 'full-suite-validation', '--task-id', taskId,
                 '--preflight-path', preflightPath, '--repo-root', tempDir], { cwd: path.resolve(process.cwd()) });
+            missing.mock.restore();
             assert.notEqual(result.exitCode, 0);
             const artifact = JSON.parse(fs.readFileSync(path.join(reviewsDir, taskId + '-full-suite-validation.json'), 'utf8'));
             assert.equal(artifact.status, 'FAILED'); assert.equal(artifact.exit_code, null);
-            assert.match(artifact.violations.join(' '), /explicitly excludes.*PartnerCustomerCrmServiceTest.*PartnerCustomerCrmPostgresIntegrationTest/);
+            assert.equal(artifact.command_executed, false);
+            assert.match(artifact.violations.join(' '), /Select tests for this task/u);
         });
 
         it('rejects invalid configuration before emitting disabled full-suite evidence', async (context) => {
@@ -285,7 +297,7 @@ describe('gates/full-suite-validation', () => {
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
 
-        it('gate full-suite-validation exits 0 for WARNED under AUDIT_AND_WARN', async () => {
+        it('gate full-suite-validation blocks a failed selected process even when AUDIT_AND_WARN warns about unrelated output', async () => {
             const repoRoot = path.resolve(process.cwd());
             const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-warn-'));
             const configDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config');
@@ -294,6 +306,9 @@ describe('gates/full-suite-validation', () => {
             fs.mkdirSync(configDir, { recursive: true });
             fs.mkdirSync(reviewsDir, { recursive: true });
             fs.mkdirSync(eventsDir, { recursive: true });
+            // Only an existing repository file counts as outside-scope evidence.
+            fs.mkdirSync(path.join(tempDir, 'src'), { recursive: true });
+            fs.writeFileSync(path.join(tempDir, 'src', 'unrelated.ts'), 'export const unrelated = 1;\n', 'utf8');
 
             const helperScript = path.join(tempDir, 'fail-unrelated.js');
             fs.writeFileSync(
@@ -331,11 +346,12 @@ describe('gates/full-suite-validation', () => {
                 '--repo-root', tempDir
             ], { cwd: repoRoot });
 
-            assert.equal(result.exitCode, 0, `stdout=${result.logs.join('\n')}\nstderr=${result.errors.join('\n')}`);
+            assert.equal(result.exitCode, EXIT_GATE_FAILURE);
             const artifactPath = path.join(reviewsDir, 'T-WARN-full-suite-validation.json');
             assert.ok(fs.existsSync(artifactPath));
             const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
-            assert.equal(artifact.status, 'WARNED');
+            assert.equal(artifact.status, 'FAILED');
+            assert.match(artifact.violations.join(' '), /selected task test process failed/u);
             assert.equal(artifact.out_of_scope_audit_verdict, 'WARNED');
             assert.equal(artifact.cycle_binding.task_id, 'T-WARN');
             assert.ok(artifact.output_telemetry);
@@ -348,7 +364,7 @@ describe('gates/full-suite-validation', () => {
             const timelinePath = path.join(eventsDir, 'T-WARN.jsonl');
             assert.ok(fs.existsSync(timelinePath));
             const timeline = fs.readFileSync(timelinePath, 'utf8');
-            assert.match(timeline, /"event_type":"FULL_SUITE_VALIDATION_WARNED"/);
+            assert.match(timeline, /"event_type":"FULL_SUITE_VALIDATION_FAILED"/);
             assert.match(timeline, /"retention_reason":"FULL_OUTPUT_RETAINED"/);
             assert.match(timeline, /"output_telemetry":\{/);
             fs.rmSync(tempDir, { recursive: true, force: true });
@@ -580,7 +596,7 @@ describe('gates/full-suite-validation', () => {
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
 
-        it('gate full-suite-validation preserves execution provider env for the test subprocess', async () => {
+        it('gate full-suite-validation preserves the caller environment for the test subprocess', async () => {
             const repoRoot = path.resolve(process.cwd());
             const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-env-'));
             const configDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config');
@@ -597,9 +613,9 @@ describe('gates/full-suite-validation', () => {
                 [
                     'const fs = require("node:fs");',
                     'fs.writeFileSync(process.argv[2], JSON.stringify({',
-                    '  executionProvider: process.env.GARDA_EXECUTION_PROVIDER ?? null',
+                    '  marker: process.env.GARDA_TEST_MARKER ?? null',
                     '}, null, 2) + "\\n", "utf8");',
-                    'if (process.env.GARDA_EXECUTION_PROVIDER !== "Codex") process.exit(42);',
+                    'if (process.env.GARDA_TEST_MARKER !== "inherited") process.exit(42);',
                     'process.stdout.write("# tests 1\\n# pass 1\\n# fail 0\\n# duration_ms 1\\n");',
                     'process.exit(0);'
                 ].join('\n'),
@@ -622,8 +638,8 @@ describe('gates/full-suite-validation', () => {
                 changed_files: ['src/changed.ts']
             });
 
-            const previousExecutionProvider = process.env.GARDA_EXECUTION_PROVIDER;
-            process.env.GARDA_EXECUTION_PROVIDER = 'Codex';
+            const previousMarker = process.env.GARDA_TEST_MARKER;
+            process.env.GARDA_TEST_MARKER = 'inherited';
             try {
                 const result = await runCliWithCapturedOutput([
                     'gate', 'full-suite-validation',
@@ -637,12 +653,12 @@ describe('gates/full-suite-validation', () => {
                 const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
                 assert.equal(artifact.status, 'PASSED');
                 const envReport = JSON.parse(fs.readFileSync(envReportPath, 'utf8'));
-                assert.equal(envReport.executionProvider, 'Codex');
+                assert.equal(envReport.marker, 'inherited');
             } finally {
-                if (previousExecutionProvider == null) {
-                    delete process.env.GARDA_EXECUTION_PROVIDER;
+                if (previousMarker == null) {
+                    delete process.env.GARDA_TEST_MARKER;
                 } else {
-                    process.env.GARDA_EXECUTION_PROVIDER = previousExecutionProvider;
+                    process.env.GARDA_TEST_MARKER = previousMarker;
                 }
                 fs.rmSync(tempDir, { recursive: true, force: true });
             }
@@ -959,7 +975,7 @@ describe('gates/full-suite-validation', () => {
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
 
-        it('rejects compound shell syntax before launch and records command provenance', async () => {
+        it('rejects shell pipes before launch and records command provenance', async context => {
             const repoRoot = path.resolve(process.cwd());
             const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-compound-command-'));
             const configDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config');
@@ -977,7 +993,7 @@ describe('gates/full-suite-validation', () => {
             const command = [
                 `"${process.execPath.replace(/\\/g, '/')}"`,
                 `"${firstScript.replace(/\\/g, '/')}"`,
-                '&&',
+                '|',
                 `"${process.execPath.replace(/\\/g, '/')}"`,
                 `"${secondScript.replace(/\\/g, '/')}"`
             ].join(' ');
@@ -991,6 +1007,10 @@ describe('gates/full-suite-validation', () => {
                     out_of_scope_failure_policy: 'AUDIT_AND_BLOCK'
                 }
             }), 'utf8');
+            // Exercise the execution boundary with a malformed retained command. A new
+            // selection would reject the pipe before the CLI can record its provenance.
+            const retained = context.mock.method(selection, 'readTaskTestSelection',
+                () => ({ status: 'current' as const, command, targets: [] }));
             const preflightPath = path.join(reviewsDir, 'T-COMPOUND-preflight.json');
             writeFullSuitePreflight(tempDir, preflightPath, {
                 task_id: 'T-COMPOUND',
@@ -1002,7 +1022,7 @@ describe('gates/full-suite-validation', () => {
                 '--task-id', 'T-COMPOUND',
                 '--preflight-path', preflightPath,
                 '--repo-root', tempDir
-            ], { cwd: repoRoot });
+            ], { cwd: repoRoot }).finally(() => retained.mock.restore());
 
             assert.equal(result.exitCode, EXIT_GATE_FAILURE, `stdout=${result.logs.join('\n')}\nstderr=${result.errors.join('\n')}`);
             assert.equal(fs.existsSync(sideEffectPath), false);
@@ -1019,7 +1039,7 @@ describe('gates/full-suite-validation', () => {
                 execution_mode: 'DIRECT_ARGV',
                 validation_status: 'REJECTED',
                 rejection_reason: 'SHELL_CONTROL_OPERATOR',
-                detected_syntax: '&&'
+                detected_syntax: '|'
             });
             assert.ok(artifact.violations.some((line: string) => line.includes('source-file runner or trusted wrapper script')));
             fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1166,6 +1186,55 @@ describe('gates/full-suite-validation', () => {
             }
         });
 
+        it('preserves an executed timeout when the retry cannot start and marks a first launch refusal unexecuted', async t => {
+            const runner = require('../../../../src/cli/gate-cli/gates-subprocess') as typeof import('../../../../src/cli/gate-cli/gates-subprocess');
+            for (const firstAttemptRan of [false, true]) {
+                await t.test(firstAttemptRan ? 'timeout then launch refusal' : 'no process observed', async context => {
+                    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-retry-refusal-'));
+                    context.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+                    const bundle = path.join(tempDir, 'garda-agent-orchestrator');
+                    const configDir = path.join(bundle, 'live', 'config');
+                    const reviewsDir = path.join(bundle, 'runtime', 'reviews');
+                    fs.mkdirSync(configDir, { recursive: true });
+                    fs.mkdirSync(reviewsDir, { recursive: true });
+                    fs.writeFileSync(path.join(tempDir, 'check.cjs'), 'console.log("validation");\n');
+                    fs.writeFileSync(path.join(configDir, 'workflow-config.json'), JSON.stringify({
+                        full_suite_validation: { enabled: true, command: 'node check.cjs', timeout_ms: 1000,
+                            timeout_blocker: true, timeout_retry_count: 1, placement: 'after_compile_before_reviews' }
+                    }));
+                    const taskId = 'T-RETRY-REFUSAL';
+                    const preflightPath = path.join(reviewsDir, `${taskId}-preflight.json`);
+                    writeFullSuitePreflight(tempDir, preflightPath, {
+                        task_id: taskId, changed_files: ['src/changed.ts'], metrics: { scope_sha256: 'b'.repeat(64) }
+                    });
+
+                    let attempts = 0;
+                    context.mock.method(runner, 'executeCommandAsync', async (_command: string, options: Parameters<typeof runner.executeCommandAsync>[1]) => {
+                        attempts++;
+                        if (!firstAttemptRan || attempts > 1) throw new Error('test process could not start');
+                        const completed = Date.now();
+                        options?.onExit?.(new Date(completed - 1000).toISOString(), new Date(completed).toISOString());
+                        return { exitCode: 23, outputLines: ['test process timed out'], timedOut: true, cancelled: false };
+                    });
+                    const result = await runCliWithCapturedOutput(['gate', 'full-suite-validation', '--task-id', taskId,
+                        '--preflight-path', preflightPath, '--repo-root', tempDir]);
+                    assert.equal(result.exitCode, EXIT_GATE_FAILURE, result.logs.concat(result.errors).join('\n'));
+                    assert.equal(attempts, firstAttemptRan ? 2 : 1);
+                    const artifact = JSON.parse(fs.readFileSync(path.join(reviewsDir, `${taskId}-full-suite-validation.json`), 'utf8'));
+                    assert.equal(artifact.command_executed, firstAttemptRan ? undefined : false);
+                    assert.equal(artifact.timed_out, firstAttemptRan);
+                    if (firstAttemptRan) {
+                        assert.equal(artifact.exit_code, 23);
+                        assert.deepEqual(artifact.timeout_policy.attempts.map(({ timed_out }: { timed_out: boolean }) => timed_out), [true, false]);
+                    }
+                    const history = readTaskTimelineJsonlEntries(path.join(bundle, 'runtime', 'task-events', `${taskId}.jsonl`));
+                    const failure = history.find(({ record }) => record?.event_type === 'FULL_SUITE_VALIDATION_FAILED')?.record;
+                    assert.ok(failure?.integrity);
+                    assert.equal(fullSuiteFailureExecuted(failure.details), firstAttemptRan);
+                });
+            }
+        });
+
         it('gate full-suite-validation retries timed-out commands according to timeout retry policy', async () => {
             const repoRoot = path.resolve(process.cwd());
             const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-timeout-retry-'));
@@ -1304,10 +1373,11 @@ describe('gates/full-suite-validation', () => {
                 '--repo-root', tempDir
             ], { cwd: repoRoot });
 
-            assert.equal(result.exitCode, 0, `stdout=${result.logs.join('\n')}\nstderr=${result.errors.join('\n')}`);
+            assert.equal(result.exitCode, EXIT_GATE_FAILURE);
             const artifactPath = path.join(reviewsDir, 'T-TIMEOUT-WARN-full-suite-validation.json');
             const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
-            assert.equal(artifact.status, 'WARNED');
+            assert.equal(artifact.status, 'FAILED');
+            assert.match(artifact.violations.join(' '), /selected task test process failed/u);
             assert.equal(artifact.timed_out, true);
             assert.equal(artifact.timeout_policy.timeout_blocker, false);
             assert.equal(artifact.timeout_policy.timeout_retry_count, 0);
@@ -1316,7 +1386,7 @@ describe('gates/full-suite-validation', () => {
             assert.equal(artifact.timeout_policy.warning_only_continuation, true);
             assert.equal(artifact.timeout_policy.repair_task_proposal, null);
             const timeline = fs.readFileSync(path.join(eventsDir, 'T-TIMEOUT-WARN.jsonl'), 'utf8');
-            assert.match(timeline, /"event_type":"FULL_SUITE_VALIDATION_WARNED"/);
+            assert.match(timeline, /"event_type":"FULL_SUITE_VALIDATION_FAILED"/);
             assert.match(timeline, /"timeout_policy":\{/);
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
@@ -1460,6 +1530,7 @@ describe('gates/full-suite-validation', () => {
             fs.mkdirSync(reviewsDir, { recursive: true });
             fs.mkdirSync(eventsDir, { recursive: true });
 
+            fs.writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }));
             const helperScript = path.join(tempDir, 'hang-with-lock.js');
             fs.writeFileSync(
                 helperScript,
@@ -1518,7 +1589,7 @@ describe('gates/full-suite-validation', () => {
             assert.equal(artifact.timeout_policy.max_attempts, 1);
             assert.equal(artifact.timeout_policy.attempts_exhausted, true);
             assert.equal(artifact.timeout_policy.warning_only_continuation, false);
-            assert.equal(artifact.timeout_policy.repair_task_proposal.suggested_task_id, 'T-TIMEOUT-LOCK-F1');
+            assert.equal(artifact.timeout_policy.repair_task_proposal.suggested_task_id, 'T-TIMEOUT-LOCK-1');
             assert.ok(artifact.warnings.some((line: string) => line.includes('timeout cleanup removed generated lock')));
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
@@ -1580,7 +1651,7 @@ describe('gates/full-suite-validation', () => {
             assert.deepEqual(artifact.timeout_policy.attempts.map((entry: { timed_out: boolean }) => entry.timed_out), [true, true]);
             assert.equal(artifact.timeout_policy.attempts_exhausted, true);
             assert.equal(artifact.timeout_policy.warning_only_continuation, false);
-            assert.equal(artifact.timeout_policy.repair_task_proposal.suggested_task_id, 'T-TIMEOUT-RETRY-EXHAUSTED-F1');
+            assert.equal(artifact.timeout_policy.repair_task_proposal.suggested_task_id, 'T-TIMEOUT-RETRY-EXHAUSTED-1');
             assert.ok(artifact.compact_summary.some((line: string) => line.includes('FULL_SUITE_TIMEOUT_RETRY attempt=1')));
             const timeline = fs.readFileSync(path.join(eventsDir, 'T-TIMEOUT-RETRY-EXHAUSTED.jsonl'), 'utf8');
             assert.match(timeline, /"event_type":"FULL_SUITE_VALIDATION_FAILED"/);

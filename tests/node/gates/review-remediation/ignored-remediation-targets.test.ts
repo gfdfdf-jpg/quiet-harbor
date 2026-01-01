@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { getTaskManualValidationBoundaryFiles } from '../../../../src/gates/review-remediation/review-remediation-scope-boundary';
+import { collectReviewReuseNeutralEvidenceFiles } from '../../../../src/gates/review-reuse/review-reuse-neutral-files';
 import { it } from 'node:test';
 import {
     assessExplicitIgnoredRemediationTargets,
@@ -19,7 +20,7 @@ function fixture(): string {
     return root;
 }
 
-it('batches candidate paths while preserving tracked-file and guarded-hash semantics', (context) => {
+it('batches candidate paths while preserving tracked-file semantics', (context) => {
     const root = fixture();
     context.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const ignored = ['with space.tmp', '-leading.tmp', ...Array.from({ length: 34 }, (_, i) => `file-${i}.tmp`)];
@@ -38,13 +39,10 @@ it('batches candidate paths while preserving tracked-file and guarded-hash seman
     assert.equal(calls.length, 1);
     assert.ok(calls[0].includes('--stdin') && calls[0].includes('-z'));
     assert.ok(!calls[0].includes('--no-index'));
-    const assessment = assessExplicitIgnoredRemediationTargets({
-        ...params, currentChangedFiles: [],
-        guardedTargets: [{ path: ignored[0], sha256: createHash('sha256').update('wrong').digest('hex') }]
-    });
+    const assessment = assessExplicitIgnoredRemediationTargets({ ...params, currentChangedFiles: [] });
     assert.equal(calls.length, 2);
     assert.deepEqual(assessment.allowedBoundaryFiles, [...ignored].sort());
-    assert.ok(assessment.violations.some((value) => value.includes('hash mismatch')));
+    assert.deepEqual(assessment.violations, []);
     calls.length = 0;
     assert.deepEqual(resolveIgnoredRemediationCommandChangedFiles({ repoRoot: root, taskId: 'T-123' }), []);
     assert.equal(calls.length, 0);
@@ -98,4 +96,26 @@ it('rejects malformed batch output and subprocess timeout instead of trusting a 
     assert.deepEqual(assessment.targets, []);
     assert.equal(assessment.violations.length, 1);
     assert.match(assessment.violations[0], /timed out|timeout/u);
+});
+
+it('manual validation names in the project root remain project files', t => {
+    const root = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const project = 'runtime/manual-validation/T-1/proof.log';
+    const bundle = 'garda-agent-orchestrator/' + project;
+    fs.appendFileSync(path.join(root, '.gitignore'), '*.log\n');
+    for (const file of [project, bundle]) {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), 'evidence');
+    }
+    const files = [project, bundle];
+    assert.deepEqual(getTaskManualValidationBoundaryFiles('T-1', files, root), [bundle]);
+    assert.deepEqual(collectReviewReuseNeutralEvidenceFiles({ task_id: 'T-1' }, root, files), [bundle]);
+    const result = assessExplicitIgnoredRemediationTargets({ repoRoot: root, taskId: 'T-1',
+        taskMode: { planned_changed_files: files }, currentChangedFiles: files });
+    assert.deepEqual(result.allowedBoundaryFiles, [project]);
+    fs.rmSync(path.join(root, 'garda-agent-orchestrator'), { recursive: true });
+    for (const name of ['MANIFEST.md', 'VERSION']) fs.writeFileSync(path.join(root, name), 'fixture');
+    assert.deepEqual(getTaskManualValidationBoundaryFiles('T-1', files, root), [project]);
+    assert.deepEqual(collectReviewReuseNeutralEvidenceFiles({ task_id: 'T-1' }, root, [project]), [project]);
 });

@@ -1,3 +1,5 @@
+import { buildTaskTestsLine } from '../../core/onboarding-contract';
+
 export interface AgentReportInput {
     context: 'setup_handoff' | 'agent_init' | 'task_closeout';
     assistantLanguage: string | null;
@@ -140,7 +142,10 @@ export function buildAgentReportBlock(input: AgentReportInput): string {
         lines.push(`${labels.optionalSkills}: ${input.optionalSkillsSummary}`);
     }
     if (input.mandatoryFullSuiteEnabled !== undefined && input.mandatoryFullSuiteEnabled !== null) {
-        lines.push(`${labels.mandatoryFullSuite}: ${formatAgentReportFullSuite(input.mandatoryFullSuiteEnabled)}`);
+        // The closeout line stays: stored closeout reports are rendered again and compared byte for byte.
+        lines.push(input.context === 'task_closeout'
+            ? `${labels.mandatoryFullSuite}: ${formatAgentReportFullSuite(input.mandatoryFullSuiteEnabled)}`
+            : buildTaskTestsLine(input.mandatoryFullSuiteEnabled));
     }
     if (input.nextCommand) {
         lines.push(`${labels.nextCommand}: ${input.nextCommand}`);

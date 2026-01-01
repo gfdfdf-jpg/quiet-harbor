@@ -30,7 +30,7 @@ metadata:
 
 1. **Scope the eval target.** Identify the exact capability, agent step, or model behaviour under test. One eval suite = one capability boundary; do not bundle unrelated capabilities.
 2. **Decompose into eval dimensions.** Split the target into orthogonal axes (correctness, latency, safety, format compliance, reasoning fidelity). Each dimension gets its own rubric or scorer.
-3. **Build or curate the golden dataset.** Assemble input/expected-output pairs that cover the happy path, known edge cases, adversarial inputs, and distribution-boundary examples. Tag each case with difficulty tier and category.
+3. **Build or curate the golden dataset.** Assemble input/expected-output pairs that cover the happy path, known edge cases, wrong or unexpected inputs, and distribution-boundary examples. Tag each case with difficulty tier and category.
 4. **Define pass/fail rubrics.** For each dimension write a deterministic or LLM-judge rubric with explicit criteria, score scale, and the minimum threshold that constitutes a pass. Prefer deterministic checks where feasible; reserve LLM-judge scoring for subjective or open-ended dimensions.
 5. **Set regression and shipping thresholds.** Establish the numeric bar per dimension (e.g., accuracy ≥ 0.92, format compliance = 1.0). Document which thresholds block shipping and which are advisory.
 6. **Implement the eval harness.** Wire datasets, scorers, and thresholds into a reproducible script or framework run. Ensure the run produces a machine-readable scorecard (JSON/CSV) plus a human summary.

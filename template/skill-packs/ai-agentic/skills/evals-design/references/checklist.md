@@ -8,7 +8,7 @@
 
 ## Golden Dataset
 
-- [ ] Dataset covers: happy path, edge cases, adversarial inputs, distribution boundaries.
+- [ ] Dataset covers: happy path, edge cases, wrong or unexpected inputs, distribution boundaries.
 - [ ] Every case is tagged with category and difficulty tier.
 - [ ] No overlap with training/fine-tuning data (contamination check).
 - [ ] Dataset is versioned; version bump required on any case add/edit/remove.

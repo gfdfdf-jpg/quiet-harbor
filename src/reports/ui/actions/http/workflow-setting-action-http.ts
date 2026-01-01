@@ -92,8 +92,8 @@ async function handleUiOptionalRuleRequest(
     let value: ParsedUiOptionalCheckRuleValue;
     try {
         value = parseUiOptionalCheckRuleValue(payload);
-    } catch (error) {
-        sendApiError(response, 400, error instanceof Error ? error.message : String(error), 'invalid_setting_value');
+    } catch {
+        sendApiError(response, 400, 'Invalid optional check rule.', 'invalid_setting_value');
         return;
     }
     const mode = payload.mode === 'execute' ? 'execute' : 'preview';
@@ -154,7 +154,7 @@ async function handleUiOptionalRuleRequest(
             error: message
         });
         sendJson(response, 500, buildOptionalRuleResponsePayload(value, mode, 'failed_to_launch', action.command.display, {
-            error: message,
+            error: 'Could not launch the settings command. See the local audit log.',
             audit_path: auditPath
         }));
     }
@@ -188,8 +188,11 @@ export async function handleUiWorkflowSettingRequest(
     let value: ReturnType<typeof parseUiSettingValue>;
     try {
         value = parseUiSettingValue(setting, payload.value);
-    } catch (error) {
-        sendApiError(response, 400, error instanceof Error ? error.message : String(error), 'invalid_setting_value');
+    } catch {
+        const message = setting.value_type === 'integer'
+            ? `${setting.label} must be an integer from ${setting.min ?? 1} to ${setting.max ?? Number.MAX_SAFE_INTEGER}.`
+            : `Invalid value for ${setting.label}.`;
+        sendApiError(response, 400, message, 'invalid_setting_value');
         return;
     }
     const mode = payload.mode === 'execute' ? 'execute' : 'preview';
@@ -250,7 +253,7 @@ export async function handleUiWorkflowSettingRequest(
             error: message
         });
         sendJson(response, 500, buildSettingResponsePayload(setting, value, mode, 'failed_to_launch', action.command.display, {
-            error: message,
+            error: 'Could not launch the settings command. See the local audit log.',
             audit_path: auditPath
         }));
     }

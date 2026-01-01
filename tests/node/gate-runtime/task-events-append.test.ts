@@ -14,7 +14,6 @@ import {
     buildEventIntegrityHash,
     inspectTaskEventFile,
     normalizeTaskEventPublicRecord,
-    normalizeIntegrityValue,
     readTaskEventAppendState,
     taskEventAppendHasBlockingFailure,
     forEachJsonlLine
@@ -185,67 +184,6 @@ test('assertValidTaskId rejects too-long IDs', () => {
     assert.throws(() => assertValidTaskId('a'.repeat(129)), /128 characters or fewer/);
 });
 
-
-test('normalizeIntegrityValue sorts object keys', () => {
-    const result = normalizeIntegrityValue({ b: 2, a: 1 }) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(result), ['a', 'b']);
-});
-
-test('normalizeIntegrityValue handles nested objects', () => {
-    const result = normalizeIntegrityValue({ z: { b: 2, a: 1 }, a: 0 }) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(result), ['a', 'z']);
-    assert.deepEqual(Object.keys(result.z as Record<string, unknown>), ['a', 'b']);
-});
-
-test('normalizeIntegrityValue handles arrays', () => {
-    const result = normalizeIntegrityValue([3, 1, 2]);
-    assert.deepEqual(result, [3, 1, 2]); // order preserved
-});
-
-test('normalizeIntegrityValue converts Date to ISO string', () => {
-    const d = new Date('2024-01-15T10:30:00Z');
-    const result = normalizeIntegrityValue(d) as string;
-    assert.equal(typeof result, 'string');
-    assert.match(result, /2024-01-15/);
-});
-
-test('normalizeIntegrityValue passes through primitives', () => {
-    assert.equal(normalizeIntegrityValue(42), 42);
-    assert.equal(normalizeIntegrityValue('hello'), 'hello');
-    assert.equal(normalizeIntegrityValue(true), true);
-    assert.equal(normalizeIntegrityValue(null), null);
-});
-
-test('normalizeIntegrityValue preserves its legacy public slash-normalization contract', () => {
-    assert.equal(normalizeIntegrityValue('runtime\\task-events\\log.jsonl'), 'runtime/task-events/log.jsonl');
-    assert.equal(normalizeIntegrityValue('C:\\Users\\dev\\project'), 'C:/Users/dev/project');
-    assert.equal(normalizeIntegrityValue('runtime/task-events/log.jsonl'), 'runtime/task-events/log.jsonl');
-});
-
-test('normalizeIntegrityValue normalizes slash variants inside nested objects and arrays', () => {
-    const input = {
-        path: 'src\\gate-runtime\\task-events.ts',
-        nested: { deep: 'a\\b\\c' },
-        list: ['x\\y', 'already/fine']
-    };
-    const result = normalizeIntegrityValue(input) as Record<string, unknown>;
-    assert.equal(result.path, 'src/gate-runtime/task-events.ts');
-    assert.equal((result.nested as Record<string, unknown>).deep, 'a/b/c');
-    assert.equal((result.list as unknown[])[0], 'x/y');
-    assert.equal((result.list as unknown[])[1], 'already/fine');
-});
-
-test('normalizeIntegrityValue preserves own __proto__ data properties without prototype mutation', () => {
-    const input = JSON.parse('{"__proto__":{"path":"a\\\\b"},"ordinary":true}') as Record<string, unknown>;
-    const result = normalizeIntegrityValue(input) as Record<string, unknown>;
-
-    assert.equal(Object.getPrototypeOf(result), Object.prototype);
-    assert.equal(Object.prototype.hasOwnProperty.call(result, '__proto__'), true);
-    assert.deepEqual(result.__proto__, { path: 'a/b' });
-});
-
-// buildEventIntegrityHash — exact-string integrity regression
-
 test('buildEventIntegrityHash distinguishes slash variants in arbitrary strings', () => {
     const unixEvent = {
         timestamp_utc: '2024-06-01T12:00:00.000Z',
@@ -326,7 +264,6 @@ test('buildEventIntegrityHash authenticates own __proto__ fields in schema v2', 
     assert.notEqual(buildEventIntegrityHash(first), buildEventIntegrityHash(second));
 });
 
-
 test('buildEventIntegrityHash produces a 64-char lowercase hex string', () => {
     const event = {
         timestamp_utc: '2024-01-15T10:30:00.000Z',
@@ -396,21 +333,12 @@ test('buildEventIntegrityHash cross-validates with Python canonical form', () =>
         }
     };
     const hash = buildEventIntegrityHash(event);
-    // Manually compute what Python would do:
-    const normalized = normalizeIntegrityValue({
-        task_id: 'T-001',
-        event_type: 'gate_start',
-        integrity: {
-            schema_version: 1,
-            task_sequence: 1,
-            prev_event_sha256: null
-        }
-    });
-    const payload = JSON.stringify(normalized);
+    // What Python produces with sorted keys and compact separators:
+    const payload = '{"event_type":"gate_start",'
+        + '"integrity":{"prev_event_sha256":null,"schema_version":1,"task_sequence":1},"task_id":"T-001"}';
     const expected = stringSha256(payload);
     assert.equal(hash, expected);
 });
-
 
 test('inspectTaskEventFile returns MISSING for non-existent file', () => {
     const result = inspectTaskEventFile('/nonexistent/file.jsonl', 'T-001');
@@ -437,7 +365,6 @@ test('inspectTaskEventFile validates integrity chain', () => {
     try {
         const filePath = path.join(tempDir, 'test.jsonl');
 
-        // Build a valid chain of 3 events
         const events: Array<Record<string, unknown>> = [];
         for (let i = 0; i < 3; i++) {
             const event: Record<string, unknown> = {
@@ -534,7 +461,6 @@ test('inspectTaskEventFile detects tampered event', () => {
             } as Record<string, unknown>
         };
         (event.integrity as Record<string, unknown>).event_sha256 = buildEventIntegrityHash(event);
-        // Tamper
         event.message = 'tampered!';
 
         fs.writeFileSync(filePath, JSON.stringify(event) + '\n', 'utf8');
@@ -672,9 +598,7 @@ test('inspectTaskEventFile handles PASS_WITH_LEGACY_PREFIX', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-task-events-'));
     try {
         const filePath = path.join(tempDir, 'mixed.jsonl');
-        // Legacy event first
         const legacy = { task_id: 'T-001', event_type: 'legacy' };
-        // Then integrity event
         const integrityEvent: Record<string, unknown> = {
             task_id: 'T-001',
             event_type: 'test',
@@ -698,15 +622,11 @@ test('inspectTaskEventFile handles PASS_WITH_LEGACY_PREFIX', () => {
     }
 });
 
-// appendTaskEvent — basic chain and null guard
-
 test('appendTaskEvent creates chain with correct integrity', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-append-'));
     try {
-        // Simulate orchestrator root structure
         const orchestratorRoot = tempDir;
 
-        // Append 3 events
         for (let i = 0; i < 3; i++) {
             const appendResult = appendTaskEvent(orchestratorRoot, 'T-TEST', 'test', 'PASS', `Event ${i + 1}`, { step: i }, { passThru: true });
             assert.equal(appendResult?.commit_status, 'committed');
@@ -714,7 +634,6 @@ test('appendTaskEvent creates chain with correct integrity', () => {
             assert.deepEqual(appendResult?.derived_warnings, []);
         }
 
-        // Verify the file exists and has integrity chain
         const eventFile = path.join(orchestratorRoot, 'runtime', 'task-events', 'T-TEST.jsonl');
         assert.ok(fs.existsSync(eventFile));
 
@@ -735,7 +654,6 @@ test('appendTaskEvent creates chain with correct integrity', () => {
             terminal_outcome: 'none'
         });
 
-        // Also verify all-tasks.jsonl
         const allTasksFile = path.join(orchestratorRoot, 'runtime', 'task-events', 'all-tasks.jsonl');
         assert.ok(fs.existsSync(allTasksFile));
     } finally {
@@ -1488,8 +1406,6 @@ test('appendMandatoryTaskEvent keeps canonical commit when timeline summary refr
     }
 });
 
-// appendTaskEvent — summary updates
-
 test('appendTaskEvent summary updates auto-detect code_changed from preflight when reviews are not required', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-summary-code-changed-'));
     try {
@@ -1712,7 +1628,6 @@ test('appendTaskEvent summary uses PREFLIGHT_CLASSIFIED code_changed hint when p
     }
 });
 
-
 test('readTaskEventAppendState returns empty state for missing file', () => {
     const state = readTaskEventAppendState('/nonexistent/file.jsonl', 'T-001');
     assert.equal(state.matching_events, 0);
@@ -1777,7 +1692,6 @@ test('readTaskEventAppendState excludes records without the requested task_id bi
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
 });
-
 
 test('forEachJsonlLine iterates non-empty lines with correct line numbers', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-jsonl-iter-'));
@@ -1883,7 +1797,6 @@ test('forEachJsonlLine handles large files with many lines', () => {
     }
 });
 
-
 test('forEachJsonlLine preserves multi-byte UTF-8 at chunk boundary', () => {
     // Ж (U+0416) is 2 bytes in UTF-8: 0xD0 0x96
     // Build a file where a multi-byte character straddles a chunk boundary
@@ -1957,9 +1870,8 @@ test('forEachJsonlLine preserves 3-byte and 4-byte UTF-8 at chunk boundaries', (
 });
 
 test('readTaskEventAppendState preserves multi-byte UTF-8 in tail-read (fast path)', () => {
-    // Reproduces the reported false event_sha256 mismatch: if Ж is corrupted
-    // to replacement chars, the hash computed on the parsed event won't match
-    // the stored hash.
+    // If Ж is corrupted to replacement chars, the hash computed on the parsed
+    // event does not match the stored hash.
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-tail-utf8-'));
     try {
         const taskId = 'T-UTF8';
@@ -2039,7 +1951,6 @@ test('inspectTaskEventFile preserves multi-byte UTF-8 across chunk boundaries', 
 });
 
 test('readLastNonEmptyLine (via readTaskEventAppendStateFast) handles Cyrillic at tail chunk boundary', () => {
-    // Direct regression test for the Ж -> ├Р├Ц corruption.
     // The tail reader uses 4096-byte chunks. Place a Cyrillic-heavy JSON line
     // so that the last line's multi-byte characters span the 4096-byte boundary
     // from end of file.
@@ -2080,7 +1991,6 @@ test('readLastNonEmptyLine (via readTaskEventAppendStateFast) handles Cyrillic a
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
 });
-
 
 test('task-event modules keep helper-only shared dependencies', () => {
     const taskEventsRoot = path.resolve(process.cwd(), 'src/gate-runtime/timeline');

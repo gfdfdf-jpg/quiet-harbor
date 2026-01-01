@@ -3,6 +3,14 @@ import * as path from 'node:path';
 import { serializeTaskPlan, validateTaskPlan } from '../../../../src/schemas/task-plan';
 import { runGit } from '../../cli/commands/gate-test-helpers';
 import type { WalkScenario } from './navigator-walk';
+import { executeLegacyRed, legacyTaskFixture } from './walk-legacy-task-contract';
+
+const TIMEOUT_TASK_COMMAND = 'node tests/app.test.ts';
+const timeoutFixture = legacyTaskFixture(TIMEOUT_TASK_COMMAND);
+timeoutFixture.files = { ...timeoutFixture.files,
+    'tests/app.test.ts': 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { readFileSync } from "node:fs";\n'
+        + 'test("status timeout", async () => { assert.match(readFileSync("src/app.ts", "utf8"), /return "ready"/); '
+        + 'await new Promise(resolve => setTimeout(resolve, 60000)); });\n' };
 
 const TASK = 'T-WALK';
 const BUNDLE = 'garda-agent-orchestrator';
@@ -34,7 +42,8 @@ function handoff(id: string, gate: string | null, guidance: RegExp, options: Par
         expectedBlockedGate: gate, expectedGuidance: guidance, ...options };
 }
 
-function configureSuiteTimeout(root: string): void {
+/** The configured broad command really times out: the repair families need an actual timed-out task test run. */
+export function configureSuiteTimeout(root: string): void {
     const file = path.join(root, BUNDLE, 'live/config/workflow-config.json');
     const config = JSON.parse(fs.readFileSync(file, 'utf8'));
     Object.assign(config.full_suite_validation, { timeout_ms: 1000, timeout_retry_count: 0 });
@@ -47,16 +56,23 @@ function configureSuiteTimeout(root: string): void {
 /** Operator declarations and real gate admissions, grouped by route family. No lifecycle artifacts are seeded. */
 export const COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
     handoff('source-runtime', 'source-runtime-remediation', /forced rebuild command/iu, {
+        expectedTerminalStatus: 'READY',
         disturbanceReason: 'A source checkout has generated JavaScript older than its TypeScript source.',
         prepare: async (root, steps) => {
             if (steps.at(-1)?.gate !== 'shell-smoke-preflight') return;
-            write(root, 'bin/garda.js', '#!/usr/bin/env node\n');
+            // Keep source/bundle launcher parity so native dispatch reaches the runtime freshness check.
+            write(root, 'bin/garda.js', fs.readFileSync(path.join(root, BUNDLE, 'bin/garda.js'), 'utf8'));
             write(root, 'src/index.ts', 'export {};\n');
             write(root, 'dist/src/index.js', 'module.exports = {};\n');
             write(root, 'dist/src/app.js', 'exports.value = 1;\n');
             const stale = new Date(fs.statSync(path.join(root, 'src/app.ts')).mtimeMs - 5000);
             fs.utimesSync(path.join(root, 'dist/src/app.js'), stale, stale);
         }
+    }),
+    handoff('unfinished-prerequisite', 'task-prerequisites', /depends on unfinished work: T-WALK-FIRST/u, {
+        expectedTerminalStatus: 'READY',
+        setup: root => queue(root, text => text.replace('Synthetic navigator walk.', 'Depends on: T-WALK-FIRST;')
+            + '| T-WALK-FIRST | TODO | P1 | app | Prepare the status source | synthetic | 2026-11-01 | balanced | Prerequisite. |\n')
     }),
     handoff('operator-maintenance', 'operator-maintenance', /Garda|protected/iu, {
         disturbanceReason: 'Change a protected installed rule after task-mode entry under deny_agent_entry.',
@@ -99,7 +115,7 @@ export const COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
         expectedReviews: { code: 2, test: 1 }, expectedModes: ['code:FULL', 'code:DELTA', 'test:FULL'] })),
     ...([false, true] as const).map(installed => handoff('optional-skill-' + (installed ? 'activation' : 'remediation'),
         installed ? 'activate-optional-skill' : 'optional-skill-remediation', installed ? /Activate|activation/iu : /skill|pack/iu, {
-            ...(installed ? { counterState: 'optional-skill-activation' } : {}),
+            ...(installed ? { counterState: 'optional-skill-activation' } : { expectedTerminalStatus: 'READY' as const }),
             configure: root => {
                 write(root, BUNDLE + '/live/config/optional-skill-selection-policy.json', JSON.stringify({ version: 1, mode: 'mandatory' }));
                 if (installed) fs.cpSync(path.join(root, BUNDLE, 'template/skill-packs/node-backend/skills/node-backend'),
@@ -111,12 +127,22 @@ export const COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
                 expectedReviews: { code: 1, api: 1, test: 1 }, expectedModes: ['code:FULL', 'api:FULL', 'test:FULL'] } : {})
         })),
     handoff('full-suite-timeout', 'full-suite-timeout-repair-task', /one meaningful linked (?:repair|child) task/iu, {
+        expectedTerminalStatus: 'READY', fixture: timeoutFixture,
+        selectionTargets: ['tests/app.test.ts'],
+        testSelectionCommand: TIMEOUT_TASK_COMMAND,
         expectedFailingGates: ['full-suite-validation'],
-        configure: configureSuiteTimeout
+        configure: root => {
+            const file = path.join(root, BUNDLE, 'live/config/workflow-config.json');
+            const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+            Object.assign(config.full_suite_validation, { timeout_ms: 1000, timeout_retry_count: 0 });
+            fs.writeFileSync(file, JSON.stringify(config));
+        }
     }),
     ...(['singular', 'unmaterialized', 'changed-scope'] as const).map(kind => handoff('repair-child-' + kind,
         kind === 'changed-scope' ? 'full-suite-repair-child-scope' : 'full-suite-repair-child-handoff',
         kind === 'changed-scope' ? /scope declarations changed/iu : /parent materializes the validated handoff/iu, {
+            expectedTerminalStatus: 'READY',
+            selectionTargets: ['tests/app.test.ts'],
             configure: configureSuiteTimeout, expectedFailingGates: ['full-suite-validation'],
             disturbanceReason: 'Inspect an unadmitted timeout repair child: ' + kind,
             inspectTask: steps => steps.some(step => step.gate === 'full-suite-validation' && step.exitCode !== 0) ? TASK + '-F1' : TASK,
@@ -147,7 +173,7 @@ export const COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
         }
     }),
     ...(['missing', 'corrupt'] as const).map(mode => handoff('plan-' + mode, 'task-plan-integrity', /Restore its original approved bytes/iu, {
-        setup: plan, disturbanceReason: mode + ' frozen approved task plan after real task-mode entry',
+        expectedTerminalStatus: 'READY', setup: plan, disturbanceReason: mode + ' frozen approved task plan after real task-mode entry',
         prepare: async (root, steps) => {
             if (steps.at(-1)?.gate !== 'enter-task-mode' || steps.at(-1)?.exitCode !== 0) return;
             const file = path.join(root, BUNDLE, 'runtime/reviews/' + TASK + '-task-plan.json');
@@ -172,17 +198,26 @@ export const COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
         }
     })),
     handoff('test-first-red', 'test-first-expected-failure', /actual project --command/iu, {
+        expectedTerminalStatus: 'READY',
         edits: [{ path: 'tests/app.test.ts', append: '// expected red case\n' }],
         setup: root => queue(root, text => text.replace('Synthetic navigator walk.', 'Test-first: expected-red.'))
     }),
+    // Simple TDD contract (1.4.4): a changed RED test gets the fresh-RED command, and a missing GREEN the exact GREEN command.
     ...([false, true] as const).map(stale => handoff(stale ? 'test-first-red-stale' : 'test-first-current-green',
-        stale ? 'test-first-expected-red-stale' : 'test-first-current-green', stale ? /fresh RED|current test bytes/iu : /current passing focused tests/iu, {
-        counterState: 'test-first-recorded-red',
+        'test-first-expected-failure', stale ? /fresh RED for the current test bytes/iu : /GREEN is missing for the recorded RED/iu, {
+        expectedTerminalStatus: 'READY',
+        counterState: 'task-local-expected-red',
+        fixture: { ...legacyTaskFixture('node --test --test-reporter=tap tests/status.test.cjs', ['tests/status.test.cjs']),
+            caseCommand: 'node --test --test-reporter=tap tests/status.test.cjs',
+            cases: [{ source: 'tests/status.test.cjs', case_id: 'status implementation', selector: 'tests/status.test.cjs' }] },
+        selectionTargets: ['tests/status.test.cjs'],
         edits: [{ path: 'tests/status.test.cjs', append: [
             'const test = require("node:test"), assert = require("node:assert/strict"), fs = require("node:fs");',
             'test("status implementation", () => assert.match(fs.readFileSync("src/app.ts", "utf8"), /improved/));', ''
         ].join('\n') }],
         setup: root => queue(root, text => text.replace('Synthetic navigator walk.', 'Test-first: expected-red.')),
+        execute: async (_root, step) => executeLegacyRed(step,
+            [{ source: 'tests/status.test.cjs', case_id: 'status implementation', selector: 'tests/status.test.cjs' }]),
         act: async (root, gate, steps, run) => {
             if (gate === 'test-first-expected-failure') {
                 await run(['run-intermediate-command', '--task-id', TASK, '--command-source', 'targeted-test',
@@ -204,7 +239,7 @@ export const COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
         unsafeWip ? /unrelated untracked files.*repair the reported scope/iu : /Create and link parent-derived/iu, {
         ...(unsafeWip ? { disturbanceReason: 'An unrelated untracked file appears after the native split decision, before WIP capture.' }
             : { counterState: 'strict-split-decision' }),
-        profile: 'strict',
+        expectedTerminalStatus: 'READY', profile: 'strict',
         prepare: async (root, steps, run) => {
             // Submit an explicit agent decision after the implemented scope's rule pack is loaded.
             if (steps.at(-1)?.gate !== 'load-rule-pack' || steps.at(-1)?.exitCode !== 0

@@ -50,7 +50,7 @@ async function auditThroughHandler(fixture: AuthenticatedHistoryFixture): Promis
     }
 }
 
-test('A8 explicit audit blocks corrupted current and superseded receipts and restores PASS after repair', { timeout: 600_000 }, async () => {
+test('an explicit audit blocks a corrupted current receipt, reports a replaced one and passes again after repair', { timeout: 600_000 }, async () => {
     const fixture = await createAuthenticatedNextStepHistoryFixture(2, 1);
     await completeAuthenticatedHistoryFixture(fixture);
     const accepted = await auditThroughHandler(fixture);
@@ -66,13 +66,14 @@ test('A8 explicit audit blocks corrupted current and superseded receipts and res
     assert.ok(recorded >= 0, 'The corrupted receipt must be bound by the actual authenticated timeline.');
     assert.ok(events.slice(recorded + 1).some(event => event.event_type === 'REVIEW_CYCLE_RESTARTED'),
         'The receipt must belong to a cycle closed by a real restart.');
-    // A completed task's full audit authenticates even the superseded immutable receipt.
+    // A replaced result does not count for the present code: its loss is reported and never blocks.
+    const lostReview = /An earlier 'code' review that (?:FAILED|passed) .* A later passing 'code' review replaced it/u;
     const superseded = fs.readFileSync(receiptPath);
     try {
         fs.appendFileSync(receiptPath, ' ');
         const supersededSummary = buildTaskAuditSummary(fixture);
-        assert.equal(supersededSummary.status, 'BLOCKED', JSON.stringify(supersededSummary.blockers));
-        assert.equal(supersededSummary.blockers.some(blocker => blocker.gate === 'review-history-integrity'), true);
+        assert.equal(supersededSummary.status, 'PASS', JSON.stringify(supersededSummary.blockers));
+        assert.ok(supersededSummary.final_closeout.known_non_blocking_signals?.some(signal => lostReview.test(signal.summary)));
     } finally {
         fs.writeFileSync(receiptPath, superseded);
     }
@@ -83,8 +84,8 @@ test('A8 explicit audit blocks corrupted current and superseded receipts and res
     try {
         fs.unlinkSync(oldReport);
         const missingSummary = buildTaskAuditSummary(fixture);
-        assert.equal(missingSummary.status, 'BLOCKED');
-        assert.ok(missingSummary.blockers.some(blocker => blocker.gate === 'review-history-integrity'));
+        assert.equal(missingSummary.status, 'PASS', JSON.stringify(missingSummary.blockers));
+        assert.ok(missingSummary.final_closeout.known_non_blocking_signals?.some(signal => lostReview.test(signal.summary)));
     } finally {
         fs.writeFileSync(oldReport, oldReportBytes);
     }

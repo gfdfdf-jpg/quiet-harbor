@@ -5,7 +5,7 @@ const fs = require('node:fs');
 
 const AUTHORIZATION_PHRASE = 'I authorize this selected run';
 const OPERATING_SYSTEMS = ['ubuntu-latest', 'windows-latest', 'macos-latest'];
-const RUNTIMES = ['22.13.0', '24'];
+const RUNTIMES = ['24', '26'];
 const LINUX = ['ubuntu-latest'];
 const PROFILES = {
     ci: {
@@ -13,7 +13,8 @@ const PROFILES = {
         jobs: {
             typecheck: LINUX, 'test-unit': LINUX, 'test-gates': LINUX,
             'test-cli': LINUX, 'test-lifecycle': LINUX, 'test-bin': LINUX,
-            release: ['ubuntu-latest', 'windows-latest'], smoke: OPERATING_SYSTEMS
+            release: ['ubuntu-latest', 'windows-latest'], smoke: OPERATING_SYSTEMS,
+            'real-toolchains': ['ubuntu-latest', 'windows-latest']
         }
     },
     security: { runtimes: ['24'], jobs: { 'npm-audit': LINUX, osv: LINUX } },

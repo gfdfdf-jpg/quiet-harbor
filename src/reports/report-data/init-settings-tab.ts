@@ -100,7 +100,7 @@ export function buildInitSettingsTab(repoRoot: string): ReportInitSettingsTab {
             ['OrdinaryDocPathsConfirmed', 'Ordinary docs confirmed', 'Whether ordinary documentation paths were confirmed.'],
             ['VerificationPassed', 'Verification passed', 'Whether post-init verification passed.'],
             ['ManifestValidationPassed', 'Manifest valid', 'Whether protected control-plane manifest validation passed.'],
-            ['LastSeededFullSuiteCommand', 'Seeded full-suite command', 'Test command seeded into workflow config during initialization.']
+            ['LastSeededFullSuiteCommand', 'Seeded task-test command', 'Test command seeded into workflow config during initialization.']
         ]),
         ordinary_docs: buildOrdinaryDocsInfo(root, pathsConfigPath, unavailable),
         commands: [

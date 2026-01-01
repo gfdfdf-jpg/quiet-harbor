@@ -732,7 +732,7 @@ describe('catalog-backed review context lane binding', () => {
 import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
 import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../src/core/next-step-measurement';
 
-it('Q3 lane consumers share snapshot validation and keep mutable isolated bindings', () => {
+it('repeated lane lookups validate the snapshot once and return independent results', () => {
     const preflight = structuredClone(buildCustomPreflight());
     let measurement!: NextStepMeasurement;
     withNextStepMeasurement(() => withInvocationReadObservation(() => {

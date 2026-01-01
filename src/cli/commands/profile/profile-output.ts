@@ -316,7 +316,8 @@ function formatReviewFindingPolicy(policy: ProfileEntry['review_finding_policy']
         `high=${policy.findings.high}`,
         `medium=${policy.findings.medium}`,
         `low=${policy.findings.low}`,
-        `residual_risk=${policy.residual_risk}`
+        `residual_risk=${policy.residual_risk}`,
+        `fix_all_on_blocking=${policy.fix_all_on_blocking ?? true}`
     ].join(', ');
 }
 

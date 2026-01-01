@@ -167,7 +167,7 @@ describe('gates/helpers', () => {
             const roots = getProtectedControlPlaneRoots('D:/repo');
             assert.ok(roots.includes('AGENTS.md'));
             assert.ok(roots.includes('.agents/workflows/start-task.md'));
-            assert.ok(roots.includes('.github/agents/orchestrator.md'));
+            assert.ok(roots.includes('.windsurf/agents/orchestrator.md'));
             assert.ok(roots.includes('.github/agents/reviewer.md'));
         });
     });

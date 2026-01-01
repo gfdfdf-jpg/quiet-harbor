@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { initGitRepo } from '../git-fixtures';
+import { resolveMarkdownWorkingPlanPath } from '../../../../src/gates/task-mode/task-mode-plan';
 import {
     buildDomainScopeFingerprints,
     getWorkspaceSnapshot,
@@ -282,6 +283,33 @@ describe('gates/next-step', () => {
         assert.ok(!result.commands[0].command.includes('--docs-updated "TASK.md"'));
     });
 
+    it('rechecks the reviewed source on resume without treating a pause note as a source edit', () => {
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        const source = path.join(repoRoot, 'src', 'app.ts');
+        fs.appendFileSync(source, 'export const reviewed = 2;\n');
+        seedStartedTask(repoRoot, TASK_ID);
+        writeGitAutoPreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        seedGitAutoCompilePass(repoRoot, TASK_ID);
+        writeReviewEvidence(repoRoot, TASK_ID, 'code');
+        seedReviewGatePass(repoRoot, TASK_ID);
+        const receipt = path.join(reviewsRoot(repoRoot), `${TASK_ID}-code-receipt.json`);
+        const originalReceipt = fs.readFileSync(receipt);
+        const plan = resolveMarkdownWorkingPlanPath(repoRoot, TASK_ID);
+        fs.mkdirSync(path.dirname(plan), { recursive: true });
+        fs.writeFileSync(plan, 'Paused pending original inputs.\n');
+        const navigate = () => resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const unchanged = navigate();
+        assert.equal(unchanged.next_gate, 'doc-impact-gate', unchanged.reason);
+        const originalSource = fs.readFileSync(source);
+        fs.appendFileSync(source, 'export const afterReview = 3;\n');
+        const edited = navigate();
+        assert.equal(edited.next_gate, 'restart-coherent-cycle', edited.reason);
+        fs.writeFileSync(source, originalSource);
+        assert.equal(navigate().next_gate, unchanged.next_gate);
+        assert.deepEqual(fs.readFileSync(receipt), originalReceipt);
+    });
+
     it('routes back to preflight when closeout delta is combined with undeclared source drift', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
@@ -319,7 +347,7 @@ describe('gates/next-step', () => {
         assert.ok(result.commands[0].command.includes('--behavior-changed true'));
         assert.ok(result.commands[0].command.includes('--changelog-updated false'));
         assert.ok(result.commands[0].command.includes('--project-memory-update-not-needed true'));
-        assert.ok(result.commands[0].command.includes('--rationale "Implementation files changed with no user-facing documentation paths; recording internal-only behavior evidence. Update task-scoped project memory before running if this command reports missing internal evidence."'));
+        assert.ok(result.commands[0].command.includes('--rationale "Implementation files changed with no user-facing documentation paths; recording internal-only behavior evidence."'));
     });
 
     it('infers internal-only behavior evidence for runtime webhook response scope', () => {

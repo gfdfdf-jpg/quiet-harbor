@@ -3,7 +3,6 @@ export interface WorkflowConfigWorkEvidence {
     workflow_config_work?: boolean | null;
     orchestrator_work?: boolean | null;
     workflow_config_file_hashes?: Record<string, string | null> | null;
-    identity_backfilled_from_legacy?: boolean | null;
 }
 
 export interface CurrentWorkflowConfigChanges {

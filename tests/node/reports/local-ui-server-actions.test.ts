@@ -565,6 +565,33 @@ test('local UI manual backup action supports preview confirmation execution and 
     }
 });
 
+test('action launch diagnostics stay in the local audit log', async () => {
+    const repoRoot = makeTempRepo();
+    writeRepo(repoRoot);
+    const server = await startLocalUiServer({
+        repoRoot, port: 0, actionsEnabled: true,
+        actionRunner: async () => { throw new Error('Local runner diagnostic marker'); }
+    });
+    try {
+        const response = await fetch(`${server.url}api/actions`, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'origin': server.url.slice(0, -1),
+                'x-garda-action-token': extractActionToken(await (await fetch(server.url)).text())
+            },
+            body: JSON.stringify({ action_id: 'garda-off', mode: 'execute', confirmation: 'TURN GARDA OFF' })
+        });
+        assert.equal(response.status, 500);
+        const payload = await response.json() as { status: string; audit_path: string };
+        assert.equal(payload.status, 'failed_to_launch');
+        assert.doesNotMatch(JSON.stringify(payload), /Local runner diagnostic marker/u);
+        assert.match(fs.readFileSync(payload.audit_path, 'utf8'), /Local runner diagnostic marker/u);
+    } finally {
+        await cleanupLocalUiTestResources({ repoRoot, server });
+    }
+});
+
 test('local UI visible action timeout result returns deterministic HTTP and audit fields', async () => {
     const repoRoot = makeTempRepo();
     writeRepo(repoRoot);

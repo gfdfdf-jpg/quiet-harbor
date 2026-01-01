@@ -10,8 +10,9 @@ interface DebugMessage {
     params?: { hitBreakpoints?: string[] };
 }
 
-/** Use the runtime debugger to interrupt unmodified native code after one durable publication. */
-export async function interruptPublication(owner: NativeWalkOwner, modulePath: string, statement: string): Promise<string> {
+async function atPublicationBoundary(owner: NativeWalkOwner, modulePath: string, statement: string,
+    handlePause: (request: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>,
+        kill: () => void) => Promise<void>): Promise<string> {
     const lines = fs.readFileSync(modulePath, 'utf8').split(/\r?\n/u);
     const matches = lines.flatMap((line, index) => line.includes(statement) ? [index] : []);
     if (matches.length !== 1) throw new Error('Publication boundary must match exactly one compiled statement: ' + statement);
@@ -57,13 +58,30 @@ export async function interruptPublication(owner: NativeWalkOwner, modulePath: s
         const pause = pauses.shift()!;
         if (!pause.params?.hitBreakpoints?.includes(String(breakpoint.breakpointId)))
             throw new Error('Native owner paused somewhere other than the declared publication boundary.');
-        // The debugger executes a real self SIGKILL while the main thread is paused. No finally
-        // handler or evidence rollback runs, and no production module or artifact is modified.
-        socket.send(JSON.stringify({ id: ++nextId, method: 'Runtime.evaluate',
-            params: { expression: 'process.kill(process.pid, "SIGKILL")' } }));
-        await waitForOwner('interrupted publication owner exit', () => owner.closed, 30_000);
+        await handlePause(request, () => {
+            socket.send(JSON.stringify({ id: ++nextId, method: 'Runtime.evaluate',
+                params: { expression: 'process.kill(process.pid, "SIGKILL")' } }));
+        });
         return statement + ' (compiled line ' + (matches[0] + 1) + ')';
     } finally {
         socket.close();
     }
+}
+
+/** Interrupt unmodified native code after one durable publication. */
+export async function interruptPublication(owner: NativeWalkOwner, modulePath: string, statement: string): Promise<string> {
+    return await atPublicationBoundary(owner, modulePath, statement, async (_request, kill) => {
+        // No finally handler or evidence rollback runs.
+        kill();
+        await waitForOwner('interrupted publication owner exit', () => owner.closed, 30_000);
+    });
+}
+
+/** Pause only the disposable owner so a real fixture input can change at an ordinary read boundary. */
+export async function continuePublication(owner: NativeWalkOwner, modulePath: string, statement: string,
+    editFixtureInput: () => void): Promise<string> {
+    return await atPublicationBoundary(owner, modulePath, statement, async request => {
+        editFixtureInput();
+        await request('Debugger.resume');
+    });
 }

@@ -2,6 +2,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { writeFileAtomically } from '../../core/filesystem';
+import { normalizePath } from '../../core/orchestrator-paths';
+import { readValidationFile } from '../../core/project-validation-identity';
 import { resolvePathInsideRepo } from '../shared/helpers';
 import { resolveReviewScratchRoot } from './review-scratch-paths';
 
@@ -57,13 +59,55 @@ export function hasReviewerOutputCopy(options: {
     return !!entry && !!(bytesMatching(entry.cache, options.sha256) || bytesMatching(entry.legacy, options.sha256));
 }
 
+export function originalReviewerOutputMatches(repoRoot: string, outputPath: string, sha256: string): boolean {
+    if (!/^[a-f0-9]{64}$/u.test(sha256)) return false;
+    try {
+        const relativePath = path.relative(repoRoot, path.resolve(repoRoot, outputPath));
+        return readValidationFile(repoRoot, normalizePath(relativePath)).identity.sha256 === sha256;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * The report digest a completed launch artifact binds, or '' when it holds none. Only the key Garda writes counts:
+ * an alias would let recovery proceed on an artifact whose binding the result gate does not read.
+ */
+export function boundReviewOutputSha256(artifact: Record<string, unknown>): string {
+    const value = artifact.review_output_sha256;
+    const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return /^[a-f0-9]{64}$/u.test(normalized) ? normalized : '';
+}
+
+/**
+ * The one predicate for "the report bound to a persisted completion is still available and was written after this
+ * launch attempt was prepared" (`workStartedMs`: the attempt's launch_prepared_at_utc, delegation start only for older
+ * records). The navigator and the completion gate both call it, so a hand-edited digest (case, key spelling) is judged
+ * identically and a recovery the navigator offers is never refused by the gate.
+ */
+export function persistedCompletionReportAvailable(options: {
+    repoRoot: string; taskId: string; reviewType: string; outputPath: string;
+    artifact: Record<string, unknown>; workStartedMs: number;
+}): boolean {
+    const sha256 = boundReviewOutputSha256(options.artifact);
+    const sourceMtimeMs = options.artifact.review_output_source_mtime_ms;
+    return typeof sourceMtimeMs === 'number' && Number.isFinite(sourceMtimeMs)
+        && sourceMtimeMs >= options.workStartedMs
+        && (originalReviewerOutputMatches(options.repoRoot, options.outputPath, sha256)
+            || hasReviewerOutputCopy({ repoRoot: options.repoRoot, taskId: options.taskId, reviewType: options.reviewType,
+                outputPath: options.outputPath, sha256 }));
+}
+
 /** Capture exact bytes at launch completion; the completed launch binds their digest. */
 export function preserveReviewerOutput(options: {
     repoRoot: string; taskId: string; reviewType: string; outputPath: string;
+    minimumSourceMtimeMs?: number;
 }): { sha256: string; sourceMtimeUtc: string; sourceMtimeMs: number } | null {
     const output = resolvePathInsideRepo(options.outputPath, options.repoRoot, { allowMissing: true, enforceInside: true });
-    if (!output || !fs.existsSync(output) || !fs.statSync(output).isFile()) return null;
+    if (!output || !fs.existsSync(output)) return null;
     const before = fs.statSync(output);
+    if (!before.isFile()
+        || (options.minimumSourceMtimeMs !== undefined && before.mtimeMs < options.minimumSourceMtimeMs)) return null;
     const bytes = fs.readFileSync(output);
     const after = fs.statSync(output);
     if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs
@@ -73,6 +117,19 @@ export function preserveReviewerOutput(options: {
     if (!entry || comparable(fs.realpathSync(output)) !== comparable(output)) return null;
     if (!bytesMatching(entry.cache, sha256)) writeFileAtomically(entry.cache, bytes);
     return { sha256, sourceMtimeUtc: after.mtime.toISOString(), sourceMtimeMs: after.mtimeMs };
+}
+
+/** The exact text the completed launch bound, from its own file or the verified copy; null when both are lost or changed. */
+export function readBoundReviewerOutput(options: {
+    repoRoot: string; taskId: string; reviewType: string; outputPath: string; sha256: string;
+}): string | null {
+    const entry = paths(options.repoRoot, options.taskId, options.reviewType, options.outputPath, options.sha256);
+    const files = entry ? [entry.output, entry.cache, entry.legacy] : [options.outputPath];
+    for (const file of files) {
+        const bytes = bytesMatching(file, options.sha256);
+        if (bytes) return bytes.toString('utf8');
+    }
+    return null;
 }
 
 /** Only the canonical path may be restored; callers must first authenticate the completed launch. */

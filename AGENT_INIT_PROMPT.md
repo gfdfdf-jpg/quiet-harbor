@@ -9,24 +9,13 @@ Create a fully working agent orchestration workspace where canonical rules live 
 1. Confirm working directory is the project root containing `garda-agent-orchestrator/`.
 2. Open `garda-agent-orchestrator/runtime/init-answers.json` and determine whether all 6 mandatory answers are already present.
    - If the file already contains all 6 mandatory answers, reuse those answers instead of re-asking everything.
-   - If the file already exists and is complete, **reuse all existing answers and do not ask those 6 questions again**.
+   - If the file already exists and is complete, **reuse all existing answers and do not ask those questions again**.
    - When reusing a complete file, only validate `AssistantLanguage` before continuing:
      - normalize it to a clear agent-readable language label that other agents can understand without guesswork (for example `English`, `Russian`, `Ukrainian`, `German`);
      - if the language answer is ambiguous, typo-heavy, contradictory, or you cannot confidently map it to a single language, ask the user to clarify the language before proceeding;
      - if the language answer is ambiguous, typo-heavy, contradictory, or you cannot confidently map it to a single language, ask the user for a language clarification and do not ask the other setup questions again;
      - write the normalized language value back into `garda-agent-orchestrator/runtime/init-answers.json`.
-   - If `ActiveAgentFiles` is missing, empty, or contains only the canonical source-of-truth entrypoint after CLI setup, you must ask the user which agent entrypoint files are actively used in this repository.
-     - do not silently infer or expand `ActiveAgentFiles` on the user's behalf;
-     - let the user explicitly confirm either canonical-only usage or a broader set such as `CLAUDE.md, AGENTS.md`;
-     - present supported entrypoint files as explicit ready-made selectable options, not only as prose inside the question;
-     - the visible supported option set must include: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `QWEN.md`, `.github/copilot-instructions.md`, `.windsurf/rules/rules.md`, `.junie/guidelines.md`, and `.antigravity/rules.md`;
-     - if the client supports multi-select UI, use it for the supported option set;
-     - if the client only supports single-choice plus free-text, ask in two steps:
-       1. `Do you use only the canonical file, or multiple agent entrypoint files?`
-       2. if the answer is `multiple`, ask again with the full supported option list and allow comma-separated selection;
-     - do not collapse this required question into only `Only <canonical>` plus a generic `Type your answer` fallback;
-     - treat this active-agent-files confirmation as a required agent-initialization question before the workspace can be considered fully initialized.
-     - if this step already collected or explicitly confirmed `<active-agent-files>`, treat that answer as satisfying the mandatory `ActiveAgentFiles` question in step 3 and do not ask the identical file-list prompt again.
+   - Use `AGENTS.md` automatically for new workspaces. Use update to migrate existing installations before initialization. Never ask the user to select a provider or entrypoint files.
    - If the file is missing, invalid, or incomplete, ask only the missing mandatory answers in the exact sequence below while preserving every already valid answer.
 3. When questions are required, ask missing mandatory first-run questions in this exact sequence:
    - Ask: `Which language should be used for assistant explanations and help in this project?`
@@ -36,62 +25,44 @@ Create a fully working agent orchestration workspace where canonical rules live 
    - Immediately switch all subsequent user-facing messages to `<assistant-language>`, starting with the next question.
    - In `<assistant-language>`, ask: `What response brevity should be default: concise or detailed?`
    - Wait for answer and store as `<assistant-brevity>`.
-   - Only ask the `ActiveAgentFiles` question in this step if `<active-agent-files>` has not already been explicitly confirmed in step 2.
-   - In `<assistant-language>`, ask: `Which agent entrypoint files do you actively use in this project? You may select multiple from CLAUDE.md, AGENTS.md, GEMINI.md, QWEN.md, .github/copilot-instructions.md, .windsurf/rules/rules.md, .junie/guidelines.md, and .antigravity/rules.md. Recommendation: include the agent files you work with most often.`
-   - For that question, visibly present the supported files themselves as selectable options; do not leave them hidden only inside the sentence text.
-   - If the UI supports multi-select, show the full supported option set directly.
-   - If the UI does not support multi-select, first ask whether the user wants `canonical-only` or `multiple active files`, then show the full supported option set and allow comma-separated selection.
-   - If step 2 already collected `<active-agent-files>`, reuse that answer here and continue to the next missing mandatory question instead of repeating the same list-selection prompt.
-   - Store the answer as `<active-agent-files>`. If the user wants canonical-only usage, save exactly that canonical entrypoint as the explicit answer.
-- In `<assistant-language>`, ask: `Which source-of-truth file should be canonical for rules: Claude (CLAUDE.md), Codex (AGENTS.md), Cursor (AGENTS.md, shared with Codex), DeepSeek (AGENTS.md, shared with Codex), Gemini (GEMINI.md), Qwen (QWEN.md), GitHubCopilot (.github/copilot-instructions.md), Windsurf (.windsurf/rules/rules.md), Junie (.junie/guidelines.md), or Antigravity (.antigravity/rules.md)? All non-selected entrypoint files will redirect to this selected file. Recommendation: choose the agent file you work with most often, ideally from the active files you just selected.`
-   - Wait for answer and store as `<source-of-truth>`.
-   - In `<assistant-language>`, ask (4th mandatory question): a localized equivalent of `Should the no-auto-commit guard be strengthened? (yes/no)`
+   - In `<assistant-language>`, ask: a localized equivalent of `Should the no-auto-commit guard be strengthened? (yes/no)`
    - Wait for answer and store as `<enforce-no-auto-commit>`.
-   - In `<assistant-language>`, ask (5th mandatory question): a localized equivalent of `Give Claude full access to orchestrator files? (yes/no)`
+   - In `<assistant-language>`, ask: a localized equivalent of `Give Claude full access to orchestrator files? (yes/no)`
    - Wait for answer and store as `<claude-orchestrator-full-access>`.
-   - In `<assistant-language>`, ask (6th mandatory question): a localized equivalent of `Enable token-economy mode by default? (yes/no)`
+   - In `<assistant-language>`, ask: a localized equivalent of `Enable token-economy mode by default? (yes/no)`
    - Clarify before collecting the answer: this toggle controls reviewer-context compaction for configured depths; shared gate output filtering and fail-tail compaction still apply at any depth.
    - Wait for answer and store as `<token-economy-enabled>`.
-   - Hard-stop rule: **if all 6 answers are not collected, do not run installation**.
+   - Hard-stop rule: **if any required value is missing, do not run installation**.
 4. Save required init answers artifact to `garda-agent-orchestrator/runtime/init-answers.json`:
 ```json
 {
   "AssistantLanguage": "<assistant-language>",
   "AssistantBrevity": "<assistant-brevity>",
-  "SourceOfTruth": "<source-of-truth>",
   "EnforceNoAutoCommit": "<enforce-no-auto-commit>",
   "ClaudeOrchestratorFullAccess": "<claude-orchestrator-full-access>",
   "TokenEconomyEnabled": "<token-economy-enabled>",
   "CollectedVia": "AGENT_INIT_PROMPT.md"
 }
 ```
-If `<active-agent-files>` was collected or explicitly confirmed, also include:
-```json
-{
-  "ActiveAgentFiles": "<active-agent-files>"
-}
-```
 Additional rules for saving:
+- Preserve existing user settings. Do not write provider selection fields.
 - if you only reused answers created by CLI setup and made no user-facing clarifications or confirmations at all, preserve the existing `CollectedVia` value (`CLI_INTERACTIVE` or `CLI_NONINTERACTIVE`);
-- set `CollectedVia` to `AGENT_INIT_PROMPT.md` if the agent had to collect one or more missing mandatory answers, clarify `AssistantLanguage`, or ask/confirm `ActiveAgentFiles`.
+- set `CollectedVia` to `AGENT_INIT_PROMPT.md` if the agent had to collect one or more missing mandatory answers or clarify `AssistantLanguage`.
 5. Decide whether reinstall is actually needed.
-   - If `garda setup` already completed primary initialization and `garda-agent-orchestrator/live/` plus root entrypoints already exist, **do not repeat the 6 questions and do not rerun install just to reapply the same answers**.
+   - If `garda setup` already completed primary initialization and `garda-agent-orchestrator/live/` plus root entrypoints already exist, **do not repeat the setup questions and do not rerun install just to reapply the same answers**.
    - Run installer only when primary initialization is incomplete, or when missing answers had to be collected and answer-dependent files still need to be materialized/refreshed.
-   - If you expand `ActiveAgentFiles` beyond the canonical entrypoint, rerun installer so the additional redirect entrypoints and provider bridge files are materialized.
 6. If reinstall is needed, run installer (this also runs init automatically):
 ```text
 node garda-agent-orchestrator/bin/garda.js install --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
 ```
-7. Read discovery artifact and update project-context rules for this real project:
+7. Inspect the repository and refresh project memory first.
+    - After primary setup, including when resuming an interrupted initialization, finish this step before proposing documentation exceptions, rules, skills or command settings. Do not start investigating the queued task or its prior reviews during onboarding.
+    - Inventory the full project, including every module, build and test surface, configuration, CI, existing instructions and documentation. Verify discovery against the actual tree. Include nested and module-local documentation, relevant untracked and local project docs, and formats beyond Markdown. Skip dependencies, generated output, vendor trees, the installed bundle and task history. Record gaps if a scan is incomplete.
     - `garda-agent-orchestrator/live/project-discovery.md`
     - Discovery provides candidates with unverified coverage. The agent, not the user, inspects repository-owned instructions, build/test scripts, executable wrappers and source/test layouts to determine the applicable commands and exact file roles. Unknown command names, extensions or layouts use this same ordinary setup path.
-    - Configure the actual compile/build/type-check and full-suite commands through audited `workflow set --compile-gate-command` and `--full-suite-command`. Preserve the user's full-suite enabled/disabled setting. If several surfaces exist, select the repository's real aggregate runner or configure its existing wrapper; do not silently select the first detected stack as complete coverage.
-    - Persist exact repository-relative `source` and `test` declarations in `live/config/paths.json` under `file_roles` before the task profile snapshot is frozen. The shape maps each file path (not a glob) to its role, for example `"file_roles": { "src/invoice.cpp": "source", "tests/invoice_test.cpp": "test" }`. Reuse already admitted recipe roles where applicable; conflicting declarations must be resolved from repository evidence. The user need not write command declarations or file-role mappings.
-    - Actually execute the selected applicable checks through the ordinary workflow, inspect their results and verify that classification and required reviews consume the declared roles. Writing configuration or obtaining exit zero without the required case evidence does not complete setup. Record unresolved coverage honestly.
-    - Apply the same setup check during normal continuation after an update: inspect missing or stale bindings, preserve valid project commands/roles and user-owned files, complete only the missing configuration, and refresh affected native evidence before continuing. Do not reset tasks, reinitialize the project or borrow old PASS evidence to make updated configuration appear accepted.
-    - update `10-project-context.md`, `20-architecture.md`, `30-code-style.md`, `40-commands.md`, `60-operating-rules.md` with repository-specific facts.
     - These onboarding edits are not a task: edit the rule and project-memory files directly. Do not add a `TASK.md` row, run `enter-task-mode`, or ask the user to relax the Garda self-guard for initialization; the final `agent-init` command refreshes the protected baseline.
     - Enrich project memory from real repository evidence after the deterministic templates exist:
+      - Before updating memory, tell the operator which existing project docs you will use, with their repository-relative paths and what each contributes. Scan the root README and documentation directories for architecture notes, ADRs, and other durable project docs. Skip `TASK.md` and `TASK-ARCHIVE.md` during this scan. Explain which facts Garda will summarize into `garda-agent-orchestrator/live/docs/project-memory/`. The `ordinary_doc_paths` review-routing choice below is separate.
       - execute this canonical project-memory initialization/refresh prompt:
 ```text
 Initialize or refresh Garda project memory. Inspect the repository, starting with `garda-agent-orchestrator/live/docs/project-memory/README.md` and `garda-agent-orchestrator/live/docs/project-memory/compact.md`. During agent-init onboarding, edit these files directly: do not add a TASK.md task or enter task mode for initialization, because agent-init refreshes the protected baseline itself. Inside an active task, keep these edits within that task. Project memory is a compact project map for orientation, not proof. Read README.md, then compact.md, then only focused files relevant to the task. Verify memory facts against source, tests, config, docs, and gate evidence before changing behavior. Update only `garda-agent-orchestrator/live/docs/project-memory/*.md` files that are missing, stale, template-seeded, placeholder-only, incomplete, or no longer shaped as a compact project map. Write durable current-state contracts only: module ownership, workflow invariants, commands, decisions, risks, and active unknowns. Do not store repeated task narratives, transient failures, large command outputs, or duplicated known orchestrator issues. Task ids are optional provenance only and should not be the default heading structure. Keep `compact.md` concise and link-oriented; record confirmed stack, commands, module map, decisions, risks, and unknown/custom stack fallback from source, configs, tests, durable docs, or explicit user answers. Do not edit generated `garda-agent-orchestrator/live/docs/agent-rules/15-project-memory.md`, do not invent facts, and do not overwrite user-authored memory without preserving its facts. Record project-memory update evidence when the workflow asks for it.
@@ -104,6 +75,15 @@ Initialize or refresh Garda project memory. Inspect the repository, starting wit
       - do not edit `garda-agent-orchestrator/live/docs/agent-rules/15-project-memory.md` directly; it is generated from project-memory sources by init, reinit, update, and agent-init;
       - do not invent domain architecture, stack details, commands, or ownership boundaries that cannot be traced to repository evidence or explicit user answers;
       - if the stack is unknown or custom, record the unknown/custom fallback in `stack.md`, `commands.md`, and `module-map.md` instead of forcing the project into a known framework template.
+    - Capture a compact map of documentation in existing project memory, linking each area to its purpose and important sources. Report what you inspected, what changed in memory and any uncertainties.
+    - Validate memory before asking project-specific questions about commands, rules, documents or skills. Primary setup answers are prerequisites. When memory is pending, run `node garda-agent-orchestrator/bin/garda.js agent-init --project-rules-updated no --skills-prompted no` without document arguments. This refresh preserves matching completed checkpoints without claiming new approvals. It succeeds with `AgentInit: MEMORY_ACCEPTED` when memory, verify and manifest validation pass, and lists what remains before the final command. Proceed only when the memory result shows `initialized=true` and `validated=true`. Otherwise enrich the sources and retry. Preserve confirmed settings on resume.
+
+    After memory validation, configure project-specific rules and commands.
+    - Configure the actual compile/build/type-check and project test reference commands through audited `workflow set --compile-gate-command` and `--task-test-command`. Preserve the user's task test validation enabled/disabled setting. If several surfaces exist, select the repository's real aggregate runner or configure its existing wrapper; do not silently select the first detected stack as complete coverage.
+    - Persist exact repository-relative `source` and `test` declarations in `live/config/paths.json` under `file_roles` before the task profile snapshot is frozen. The shape maps each file path (not a glob) to its role, for example `"file_roles": { "src/invoice.cpp": "source", "tests/invoice_test.cpp": "test" }`. Reuse already admitted recipe roles where applicable; conflicting declarations must be resolved from repository evidence. The user need not write command declarations or file-role mappings.
+    - Actually execute the selected applicable checks through the ordinary workflow, inspect their results and verify that classification and required reviews consume the declared roles. Writing configuration or obtaining exit zero without the required case evidence does not complete setup. Record unresolved coverage honestly.
+    - Apply the same setup check during normal continuation after an update: inspect missing or stale bindings, preserve valid project commands/roles and user-owned files, complete only the missing configuration, and refresh affected native evidence before continuing. Do not reset tasks, reinitialize the project or borrow old PASS evidence to make updated configuration appear accepted.
+    - update `10-project-context.md`, `20-architecture.md`, `30-code-style.md`, `40-commands.md`, `60-operating-rules.md` with repository-specific facts.
     - Ask the user a mandatory code-style policy question in `<assistant-language>` before finalizing `30-code-style.md`:
     - Before asking for the token, explain in `<assistant-language>` that this choice decides whether Garda writes only the default code-style priority rule now or also captures extra repository-specific style rules now.
     - Ask this mandatory question in a deterministic format:
@@ -123,15 +103,19 @@ Initialize or refresh Garda project memory. Inspect the repository, starting wit
       - If answer is `custom`, request explicit bullets for project-specific style rules and write them to `30-code-style.md` immediately.
     - do not treat inconsistent or obviously low-quality existing code as automatic style source of truth.
     - tune `garda-agent-orchestrator/live/config/paths.json` when default path roots or trigger regexes do not fit this repository.
-    - Discover likely ordinary document paths that should not trigger code/test review by default while still staying visible in evidence. Scan the repository yourself before asking: list top-level `*.md` files and documentation folders such as `docs/**`, `doc/**`, planning, roadmap, changelog, ADR or decision folders. Propose only paths that actually exist: start with `CHANGELOG.md`, then add existing planning/status docs such as `docs/plan.md`, `docs/planning.md`, `docs/roadmap.md`, `PLAN.md`, `ROADMAP.md`, `TODO.md`, or `BACKLOG.md` only when they are ordinary project-planning documents. Leave out security, API, contract, schema, runbook and protected control-plane docs.
-    - Before asking for confirmation, explain in `<assistant-language>` that ordinary document paths are ordinary planning, status, changelog, roadmap, or product documentation path patterns. They are meant for files that can usually use lighter documentation-impact routing instead of code/test review.
-    - In that same explanation, state plainly in `<assistant-language>` that this is only a review-routing hint: matched files still appear in preflight/doc-impact evidence, and this setting is not a global ignore list, not a way to hide files from the agent, and not a bypass for protected control-plane docs, runtime code, config/dependency/security/API/database surfaces, or mixed source changes.
-    - Say in one plain sentence what changes for the user: a change that touches only these documents gets a light documentation check instead of code and test reviews.
-    - Before persisting this list, ask the user in `<assistant-language>` to confirm the proposed `ordinary_doc_paths` list for `garda-agent-orchestrator/live/config/paths.json`. Show the found candidates as a numbered list with a short note for each, mark your recommended set, and let the user answer `accept`, give numbers or paths to change, or `none`. Never ask only "accept CHANGELOG.md, give your own list, or leave empty" without the scanned candidates.
-    - Include a concise example answer in `<assistant-language>`, such as `CHANGELOG.md,docs/plan.md`, and explain that an empty answer means no ordinary document path exceptions should be persisted.
+    - Scan the repository yourself before asking. Use the complete inventory and project memory to identify every document eligible for lighter review. Treat Garda's filename hints as a starting point only. Check content and purpose across the root, subdirectories, local documentation and individual modules. Consider planning, product descriptions, status, release notes, changelogs, roadmaps, progress reports, indexes and historical maps regardless of name or language.
+    - Read ambiguous documents in full. Keep contracts, architecture decisions, API, schemas, security, configuration, operational procedures, acceptance criteria, task records and protected rules under their normal checks. Do not recommend a whole folder or glob based on filenames. Check every member, split mixed groups and prefer exact existing paths.
+    - Report coverage by directory and purpose, including counts, skipped areas, and reasons for keeping sensitive or ambiguous files under normal review. Group equivalent suggestions for readability. Do not claim a complete scan if files were inaccessible or the inventory was truncated.
+    - Start the user-facing explanation in `<assistant-language>` with the benefit. A change that touches only these documents gets a light documentation check instead of code and test reviews. Give a concrete example using a real candidate, such as fixing a typo in a roadmap. Explain that this saves time and tokens. Editing implementation alongside the roadmap still triggers normal checks.
+    - Internally, ordinary document paths are ordinary planning, status, changelog, roadmap, or product documentation path patterns for lighter documentation-impact routing instead of code/test review. Explain plainly that matched files still appear in preflight/doc-impact evidence. This is not a global ignore list, not a way to hide files from the agent, and not a bypass for protected control-plane docs, runtime code, config/dependency/security/API/database surfaces, or mixed source changes.
+    - Show three groups in this order, even when empty. Give a file count for each group and each grouped item. Count distinct files, not patterns. Reconcile the totals with the scanned inventory and list skipped areas separately.
+      1. Recommended for lighter checks. Show the found candidates as a numbered list with a short note for each, mark your recommended set and explain why each path qualifies.
+      2. Needs your decision. Continue numbering. Explain the trade-off for each borderline candidate. Keep it under normal checks unless explicitly selected. Include only eligible documents here.
+      3. Full checks required. Group by purpose with example paths and reasons. Do not offer these for selection. Distinguish navigation indexes from requirements in the same folder and explain any changes from earlier suggestions when available.
+    - Ask the user to confirm the proposed `ordinary_doc_paths` list in plain language. Keep configuration keys, commands and internal checkpoint names out of the question. Offer the recommended group only, a custom selection by number or path, or full checks for everything. Accept natural-language replies as well as `accept` and `none`. Include a concise example answer in `<assistant-language>`, such as `CHANGELOG.md,docs/plan.md`, and explain that an empty answer means no ordinary document path exceptions should be persisted. Wait for an explicit reply. Never interpret silence as confirmation.
     - If the user edits the proposal, validate every entry as a relative repository path or glob with no absolute paths, no `..` segments, and no repository-wide wildcard such as `**/*`.
-    - Persist the confirmed list in `garda-agent-orchestrator/live/config/paths.json` as `ordinary_doc_paths`, and remember the same comma-separated list for the final `agent-init --ordinary-doc-paths` argument.
-    - Tell the user they can edit the list later in `garda-agent-orchestrator/live/config/paths.json` under the `ordinary_doc_paths` field.
+    - Pass the confirmed comma-separated list using the final `agent-init --ordinary-doc-paths` argument. Let Garda persist `ordinary_doc_paths` after validation. Never prefill the configuration with unconfirmed suggestions.
+    - Tell the user they can change the selection later. Give the settings location only if asked.
 8. Required optional-specialist-skills checkpoint before finalization:
    - This checkpoint is mandatory even though installing extra skills is optional.
    - Do not run `agent-init` before the user has seen the specialist-skills summary and answered the yes/no question below.
@@ -158,7 +142,7 @@ Initialize or refresh Garda project memory. Inspect the repository, starting wit
        - show the `Suggested Optional Packs To Add` from `skills suggest` as a numbered list: pack id, its one-line summary, and why it fits this repository (detected stack, folders or frameworks);
        - mark the recommended packs in that list.
    - then ask user: `Do you want to add additional specialist skills now? (yes/no)` together with the concrete offer, for example `Install the recommended packs 1, 2 and 3? Answer yes, list other numbers, or no.`
-   - Never ask the bare yes/no question without the numbered list: the user cannot judge packs they have not seen. If `skills suggest` returns no candidates, say so and ask only about custom skills.
+   - Present the numbered recommendations and the install choice together before recording `--skills-prompted yes`. If `skills suggest` returns no candidates, say so and ask only about custom skills.
    - If the user answers `no`, do not install anything; record that the question was shown by using `--skills-prompted yes` in the final `agent-init` command.
    - `--skills-prompted false` or `--skills-prompted no` means the specialist-skills question was not completed and must keep the workspace blocked.
    - if the user answers `yes` without numbers, install the recommended set; if the user lists numbers, install those packs;
@@ -173,10 +157,10 @@ Initialize or refresh Garda project memory. Inspect the repository, starting wit
      - `garda-agent-orchestrator/live/skills/skill-builder/SKILL.md`
    - after any built-in or custom skill change, run:
      - `node garda-agent-orchestrator/bin/garda.js skills validate --target-root "."`
-     - `node garda-agent-orchestrator/bin/garda.js agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "<active-agent-files>" --project-rules-updated yes --skills-prompted yes --ordinary-doc-paths "<confirmed-ordinary-doc-paths>"`
+     - `node garda-agent-orchestrator/bin/garda.js agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes --ordinary-doc-paths "<confirmed-ordinary-doc-paths>"`
 9. Finalize agent initialization through the hard code-level gate:
 ```text
-node garda-agent-orchestrator/bin/garda.js agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "<active-agent-files>" --project-rules-updated yes --skills-prompted yes --ordinary-doc-paths "<confirmed-ordinary-doc-paths>"
+node garda-agent-orchestrator/bin/garda.js agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes --ordinary-doc-paths "<confirmed-ordinary-doc-paths>"
 ```
 This command is mandatory. It reruns answer-dependent install materialization, runs `verify`, runs manifest validation, and writes `garda-agent-orchestrator/runtime/agent-init-state.json`.
 If the command fails, fix the reported issue and rerun it until it prints PASS.
@@ -185,7 +169,7 @@ If the command fails, fix the reported issue and rerun it until it prints PASS.
    - canonical user instruction: ``Execute task <task-id> from TASK.md strictly through the orchestrator. Use `next-step` as the navigator; when independent review is required, launch a sub-agent using your internal tools.``
    - active profile selection comes from `garda-agent-orchestrator/live/config/profiles.json` and the `TASK.md` `Profile` column; inspect, switch, or create profiles through `node garda-agent-orchestrator/bin/garda.js profile ... --target-root "."`
    - do not present `depth=<1|2|3>` as normal user task-start guidance; depth remains internal gate/profile evidence unless a debug or recovery command explicitly needs it
-   - run `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."` before the first gate, after every suggested command, and after any gate failure
+   - run `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."` before the first gate and whenever the preceding output gives no current next action
 
 ## Compile Command Syntax
 
@@ -195,19 +179,18 @@ Use the same restricted command syntax for `compile_gate.command` and executable
 - Backslashes remain literal outside quotes. Inside double quotes, a backslash escapes a double quote or another backslash; single quotes keep their content literal.
 - Do not use unquoted pipes, `||`, single `&`, redirects, semicolons, newlines, or environment assignments before an executable. Compile configuration rejects these unsupported control forms. Ordinary arguments such as `$NAME`, `folder(name)` and backticks remain literal, with no variable, command or glob expansion. Quote control operators when they are argument data; use a trusted wrapper script for shell behavior.
 - On Windows, `.cmd`/`.bat` entrypoints retain their existing safety restrictions: empty arguments and literals containing quotes, percent signs, exclamation marks, NUL, CR or LF are rejected. Use a direct executable or trusted wrapper when those arguments are required.
-- Keep compile/build/type-check commands separate from full-suite tests. Maven skip-test flags and Gradle test exclusions apply only to their own chain segment. `full_suite_validation.command` retains its single direct argv contract and does not accept chains; its argument syntax is validated by the same parser before the gate starts a child. Ordinary punctuation stays literal; put shell expressions that require interpretation in a trusted wrapper.
+- Keep compile/build/type-check commands separate from task tests. Maven skip-test flags and Gradle test exclusions apply only to their own chain segment. `full_suite_validation.command` retains its single direct argv contract and does not accept chains; its argument syntax is validated by the same parser before the gate starts a child. Ordinary punctuation stays literal; put shell expressions that require interpretation in a trusted wrapper.
 - Executable strings in `npm exec`/`npm x`/`npx` `--call` or `-c`, and pnpm shell mode, receive the same syntax and compile/test checks, including nested supported chains. Use a trusted wrapper for other shell syntax. Package names, paths and ordinary program arguments remain data.
 - These executable strings are evaluated by native shells and have a narrower portable subset: inner single quotes, backslashes, expansion/escape markers (`$`, backticks, `%`, `!`, `^`), glob/home/brace markers (`*`, `?`, `[`, `]`, `{`, `}`, `~`) and newlines require a trusted wrapper, even when quoted. Unquoted grouping parentheses and shell comments also require a wrapper; parentheses inside simple double-quoted values and literal hashes such as `folder#name` remain supported. Simple double-quoted values and `&&` remain supported by the validator; the existing Windows batch quote restrictions still apply. This restriction does not reinterpret ordinary direct argv values.
 - Compile configuration rejects native inline shell dispatch (`sh -c`, `cmd /c` or `/k`, PowerShell command/encoded-command options), shell dispatch builtins (`exec`, `command`, `eval`, `source`, `.`), and `env -S`/`--split-string`, including through recognized package runners. Put their executable text in a trusted wrapper file instead. Interpreter file forms such as `sh scripts/build.sh` or `pwsh -File scripts/build.ps1` remain supported; their later arguments remain data.
-- In compile configuration, WSL requires the case-sensitive `--exec` or `-e` boundary followed by a nonempty program. Supported host options before it are `-d`/`--distribution`, `--distribution-id`, `-u`/`--user`, `--cd`, `--shell-type` with separate nonempty values, and boolean `--system`. Values belong to those options even when named `test`, `pytest` or `--exec`. All arguments after the program remain its literal argv; test/full-suite and inline-shell restrictions follow the delegated program, including nested package runners. Default-shell, `--option=value` and other host forms require a trusted wrapper instead.
-- Configured full-suite identity is checked for each chain segment and every recognized executable boundary, including intermediate package runners beneath transparent wrappers; ordinary argument text is not reinterpreted as a command. Arbitrary executables and wrapper files remain available, and their contents are not inspected by this syntax validator.
+- In compile configuration, WSL requires the case-sensitive `--exec` or `-e` boundary followed by a nonempty program. Supported host options before it are `-d`/`--distribution`, `--distribution-id`, `-u`/`--user`, `--cd`, `--shell-type` with separate nonempty values, and boolean `--system`. Values belong to those options even when named `test`, `pytest` or `--exec`. All arguments after the program remain its literal argv; test-command and inline-shell restrictions follow the delegated program, including nested package runners. Default-shell, `--option=value` and other host forms require a trusted wrapper instead.
+- Configured task test command identity is checked for each chain segment and every recognized executable boundary, including intermediate package runners beneath transparent wrappers; ordinary argument text is not reinterpreted as a command. Arbitrary executables and wrapper files remain available, and their contents are not inspected by this syntax validator.
 - A chain retains at most 40 MiB of aggregate output payload plus a bounded truncation marker, preserving its beginning and latest tail and redacting the returned result. Windows and Linux use the same syntax contract; WSL host invocation applies on Windows. macOS is not validated for this change.
 
 For example, a repository with both packages may use `npm --prefix "store frontend" run build && mvn -f "service backend/pom.xml" -DskipTests compile`. Infer actual paths and commands from the repository and preserve explicit operator choices. Configure changes through the audited `workflow set --compile-gate-command` route.
 
 ## Expected State After Success
-- Selected source-of-truth entrypoint exists and routes to `garda-agent-orchestrator/live/docs/agent-rules/*`.
-- All non-selected entrypoint files redirect to selected source-of-truth entrypoint.
+- `AGENTS.md` exists and routes to `garda-agent-orchestrator/live/docs/agent-rules/*`.
 - `garda-agent-orchestrator/live/docs/agent-rules/00-core.md` ... `90-skill-catalog.md` all exist and are non-empty.
 - `garda-agent-orchestrator/live/docs/agent-rules/00-core.md` language is configured to user-selected `<assistant-language>`.
 - `garda-agent-orchestrator/live/docs/agent-rules/00-core.md` default response brevity is configured to user-selected `<assistant-brevity>`.
@@ -228,7 +211,7 @@ For example, a repository with both packages may use `npm --prefix "store fronte
 - `garda-agent-orchestrator/runtime/agent-init-state.json` exists and matches the finalized onboarding answers.
 - `garda-agent-orchestrator/live/USAGE.md` exists with usage instructions in `<assistant-language>`.
 - Root `TASK.md` contains `Profile` column in active queue (`default` inherits the workspace active profile).
-- Provider-native bridge profiles exist and map back to canonical skills (`.github/agents/*.md`, `.windsurf/agents/orchestrator.md`, `.junie/agents/orchestrator.md`, `.antigravity/agents/orchestrator.md`).
+- Verify provider bridges only when configured.
 - Copilot bridge profiles include specialist skills added after initialization by re-reading `live/docs/agent-rules/90-skill-catalog.md` and `live/config/review-capabilities.json`, then consume the immutable task review snapshot instead of loading the full catalog during normal execution.
 - Task workflow supports per-task timeline logs at `garda-agent-orchestrator/runtime/task-events/<task-id>.jsonl`.
 - Existing project docs and legacy agent files are not moved or deleted.
@@ -237,14 +220,10 @@ For example, a repository with both packages may use `npm --prefix "store fronte
 - Read existing project docs and legacy agent files as input context.
 - Do not migrate files by moving/removing them.
 - Keep changes minimal and deterministic.
-- If `runtime/init-answers.json` already exists and is complete, reuse it instead of forcing the user through all 6 questions again.
-- After `garda setup`, treat the 6 answers as already collected; the agent must not repeat them unless the file is missing, invalid, incomplete, or `AssistantLanguage` cannot be confidently recognized.
-- After `garda setup`, if `ActiveAgentFiles` is still missing, empty, or canonical-only, the agent must explicitly ask the user to confirm which agent entrypoint files are actively used before declaring the workspace ready.
-- When asking about `ActiveAgentFiles`, the agent must expose the supported entrypoint files as explicit visible options; it is not acceptable to offer only `Only <canonical>` plus a generic free-text input.
-- When the single-choice fallback is used for `ActiveAgentFiles`, the agent may ask at most one follow-up selection question after `multiple`; once the user has provided the supported file list, do not repeat the identical file-list prompt.
+- If `runtime/init-answers.json` already exists and is complete, reuse it instead of forcing the user through all setup questions again.
+- After `garda setup`, treat the setup answers as already collected; the agent must not repeat them unless the file is missing, invalid, incomplete, or `AssistantLanguage` cannot be confidently recognized.
 - Always validate and normalize `AssistantLanguage` into a clear agent-readable label before saving or re-saving init answers.
 - If `AssistantLanguage` cannot be confidently recognized, ask the user for clarification before continuing.
-- Never silently infer or expand `ActiveAgentFiles`.
 - Never run install before writing `garda-agent-orchestrator/runtime/init-answers.json` with all 6 required answers.
 - Do not overwrite `CollectedVia=CLI_INTERACTIVE` or `CLI_NONINTERACTIVE` when you are only reusing CLI-collected answers and normalizing the language field.
 - Never run final `agent-init` before asking the optional-specialist-skills yes/no question in `<assistant-language>`; user decline still counts as prompt completed, but `--skills-prompted false|no` does not.
@@ -264,13 +243,13 @@ For example, a repository with both packages may use `npm --prefix "store fronte
 - `Usage Instructions` section for the user in `<assistant-language>`, with exact next commands for:
   <!-- garda:agent-init-contract:usage-report -->
   - executing a task (``Execute task <task-id> from TASK.md strictly through the orchestrator. Use `next-step` as the navigator; when independent review is required, launch a sub-agent using your internal tools.``);
-  - running `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."` before the first gate, after every suggested command, and after any gate failure.
+  - running `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."` before the first gate and whenever the preceding output gives no current next action.
   - using the current active profile through `garda-agent-orchestrator/live/config/profiles.json`, the `TASK.md` `Profile` column, and `node garda-agent-orchestrator/bin/garda.js profile current|list|use|create --target-root "."`;
   - inspecting repo-local workflow settings with `node garda-agent-orchestrator/bin/garda.js workflow show --target-root "."` and changing them only with audited `workflow set` commands;
   - inspecting optional review capabilities with `node garda-agent-orchestrator/bin/garda.js review-capabilities list --target-root "."`;
   - inspecting optional review lanes with `node garda-agent-orchestrator/bin/garda.js review-catalog list|show|explain|validate ... --target-root "."`, while explaining that custom lanes are disabled by default and guarded mutations affect future task snapshots only;
-  - explaining `workflow-config.json` review execution policy, full-suite validation, scope/review-cycle guards, project-memory maintenance, task reset, and `paths.json` `ordinary_doc_paths`;
-  - if full-suite validation is disabled, state that full repository test validation after each task is disabled and the agent must not silently enable it; ask for explicit permission or show `node garda-agent-orchestrator/bin/garda.js workflow set --full-suite-enabled true --full-suite-command "<project test command>" --target-root "."`;
+  - explaining `workflow-config.json` review execution policy, task test validation, scope/review-cycle guards, project-memory maintenance, task reset, and `paths.json` `ordinary_doc_paths`;
+  - if task test validation is disabled, state that task test validation after each task is disabled and the agent must not silently enable it; ask for explicit permission or show `node garda-agent-orchestrator/bin/garda.js workflow set --task-test-enabled true --task-test-command "<project test command>" --target-root "."`;
   - indexing note: recommend excluding `garda-agent-orchestrator/` from application-code, stack-detection, and IDE/AI semantic indexing where supported, while keeping explicit Garda rule/config/skill paths and `bin/garda.js` readable to agents.
   - where tasks are defined: tasks are managed in the root `TASK.md` file.
   - updating orchestrator workspace:

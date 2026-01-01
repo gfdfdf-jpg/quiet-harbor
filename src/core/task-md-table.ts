@@ -1,4 +1,5 @@
 import { formatCanonicalTaskQueueStatusCell } from './task-queue/task-queue-status';
+import { isTaskQueueTerminalStatus, readTaskQueueStatusToken } from './task-queue/task-queue-status';
 
 export interface TaskMdTableCell {
     raw: string;
@@ -32,7 +33,7 @@ export interface CanonicalActiveTaskQueueRow {
 }
 
 export interface CanonicalActiveTaskQueueDiagnostic {
-    kind: 'malformed_row' | 'duplicate_id';
+    kind: 'malformed_row' | 'duplicate_id' | 'second_table';
     lineIndex: number;
     taskId: string | null;
     message: string;
@@ -168,7 +169,7 @@ function isLowerHumanSummaryHeading(line: string): boolean {
     return LOWER_HUMAN_SUMMARY_HEADINGS.has(line.trim());
 }
 
-function findFirstCanonicalQueueTableIndexes(lines: readonly string[]): {
+export function findFirstCanonicalQueueTableIndexes(lines: readonly string[]): {
     headerIndex: number;
     separatorIndex: number;
     rowsStartIndex: number;
@@ -197,9 +198,32 @@ function findFirstCanonicalQueueTableIndexes(lines: readonly string[]): {
     return null;
 }
 
+/**
+ * Index of a table line after the first Active Queue table but before the next section heading, or -1. Below a
+ * `###` subheading (an archive, for example) only queue rows with a closed status may stay outside the queue; a
+ * SPLIT_REQUIRED row may still hold saved work in progress, so it may not.
+ */
+function findSecondActiveQueueTableLine(lines: readonly string[], rowsEndIndex: number): number {
+    let subsection = false;
+    for (let index = rowsEndIndex; index < lines.length; index += 1) {
+        const line = lines[index].trim();
+        if (/^#{1,2}\s/u.test(line)) return -1;
+        if (/^#{3,6}\s/u.test(line)) subsection = true;
+        if (!line.startsWith('|')) continue;
+        if (!subsection) return index;
+        const cells = parseTaskMdTableRow(lines[index]);
+        if (cells.length !== CANONICAL_ACTIVE_QUEUE_COLUMN_COUNT || cells[0].trimmed.toLowerCase() === 'id'
+            || cellsMatchCanonicalSeparator(cells) || (isTaskQueueTerminalStatus(cells[1].trimmed)
+                && readTaskQueueStatusToken(cells[1].trimmed) !== 'SPLIT_REQUIRED')) continue;
+        return index;
+    }
+    return -1;
+}
+
 export function parseCanonicalActiveTaskQueue(content: string): CanonicalActiveTaskQueueParseResult {
     const lines = content.split(/\r?\n/);
-    const range = findActiveQueueTableIndexes(lines) || findFirstCanonicalQueueTableIndexes(lines);
+    const activeQueueRange = findActiveQueueTableIndexes(lines);
+    const range = activeQueueRange || findFirstCanonicalQueueTableIndexes(lines);
     if (!range) {
         return {
             found: false,
@@ -257,6 +281,16 @@ export function parseCanonicalActiveTaskQueue(content: string): CanonicalActiveT
             updated: cells[6].trimmed,
             profile: cells[7].trimmed,
             notes: cells[8].trimmed
+        });
+    }
+
+    // Only the first table is the queue: rows of a second table (an IN_PROGRESS task, too) would be invisible.
+    const secondTableLine = activeQueueRange ? findSecondActiveQueueTableLine(lines, range.rowsEndIndex) : -1;
+    if (secondTableLine >= 0) {
+        diagnostics.push({
+            kind: 'second_table', lineIndex: secondTableLine, taskId: null,
+            message: `TASK.md line ${secondTableLine + 1} starts a second table under ## Active Queue; only the first table is read, `
+                + 'so its rows are invisible to Garda. Move them into the first Active Queue table.'
         });
     }
 
@@ -335,4 +369,100 @@ export function formatActiveTaskQueueTable(content: string): string {
     ];
     const nextContent = nextLines.join(newline);
     return hasTrailingNewline ? `${nextContent}${newline}` : nextContent;
+}
+
+/** A status change also reformats the table: a rollback that leaves no other difference returns the original bytes. */
+export function keepOriginalQueueFormatting(restored: string, original: string): string {
+    return formatActiveTaskQueueTable(restored) === formatActiveTaskQueueTable(original) ? original : restored;
+}
+
+/**
+ * Garda-owned TASK.md section that links the low findings a review follow-up (F) task left open.
+ * The findings stay in the review findings-disposition artifact; TASK.md holds one link per task and review type.
+ */
+export const OPEN_LOW_REVIEW_FINDINGS_HEADING = '## Open LOW review findings';
+/** Ends the line of a review that was reused after task files changed. */
+export const OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK = ' (files changed since the review; recheck)';
+const MANAGED_END_MARKER = '<!-- garda-agent-orchestrator:managed-end -->';
+
+export function openLowReviewFindingsEntryPrefix(taskId: string, reviewType?: string): string {
+    return reviewType ? `- ${taskId} (${reviewType} review):` : `- ${taskId} (`;
+}
+
+export function formatOpenLowReviewFindingsEntry(
+    taskId: string,
+    reviewType: string,
+    lowCount: number,
+    artifactPath: string,
+    residualRiskCount = 0
+): string {
+    const items = [
+        ...(lowCount > 0 ? [`${lowCount} LOW`] : []),
+        ...(residualRiskCount > 0 ? [`${residualRiskCount} residual risk${residualRiskCount === 1 ? '' : 's'}`] : [])
+    ].join(', ');
+    return `${openLowReviewFindingsEntryPrefix(taskId, reviewType)} ${items} → ${artifactPath.replace(/\\/gu, '/')}`;
+}
+
+function isSectionEnd(line: string): boolean {
+    const trimmed = line.trim();
+    return /^#{1,2}\s/u.test(trimmed) || trimmed === MANAGED_END_MARKER;
+}
+
+/** Entry lines of the section, in file order; an absent section has none. */
+export function readOpenLowReviewFindingsEntries(content: string): string[] {
+    const lines = String(content || '').split(/\r?\n/u);
+    const headingIndex = lines.findIndex((line) => line.trim() === OPEN_LOW_REVIEW_FINDINGS_HEADING);
+    if (headingIndex < 0) return [];
+    const entries: string[] = [];
+    for (let index = headingIndex + 1; index < lines.length && !isSectionEnd(lines[index]); index += 1) {
+        if (lines[index].trim().startsWith('- ')) entries.push(lines[index].trim());
+    }
+    return entries;
+}
+
+export function hasOpenLowReviewFindingsRecheckMark(content: string, taskId: string, reviewType: string): boolean {
+    const prefix = openLowReviewFindingsEntryPrefix(taskId, reviewType);
+    return readOpenLowReviewFindingsEntries(content)
+        .some((entry) => entry.startsWith(prefix) && entry.endsWith(OPEN_LOW_REVIEW_FINDINGS_RECHECK_MARK));
+}
+
+/**
+ * Replaces the section entries. The section sits at the end of the managed block (after the queue table) or,
+ * without a managed block, at the end of the file. An empty entry list removes the section.
+ */
+export function rewriteOpenLowReviewFindings(content: string, update: (entries: string[]) => string[]): string {
+    const source = String(content || '');
+    const newline = source.includes('\r\n') ? '\r\n' : '\n';
+    const current = readOpenLowReviewFindingsEntries(source);
+    const next = update([...current]);
+    if (next.length === current.length && next.every((entry, index) => entry === current[index])) return source;
+
+    const lines = source.split(/\r?\n/u);
+    const headingIndex = lines.findIndex((line) => line.trim() === OPEN_LOW_REVIEW_FINDINGS_HEADING);
+    if (headingIndex >= 0) {
+        let end = headingIndex + 1;
+        while (end < lines.length && !isSectionEnd(lines[end])) end += 1;
+        let start = headingIndex;
+        while (start > 0 && lines[start - 1].trim() === '') start -= 1;
+        lines.splice(start, end - start);
+    }
+    if (next.length > 0) {
+        const markerIndex = lines.findIndex((line) => line.trim() === MANAGED_END_MARKER);
+        let insertAt = markerIndex >= 0 ? markerIndex : lines.length;
+        if (markerIndex < 0) {
+            while (insertAt > 0 && lines[insertAt - 1].trim() === '') insertAt -= 1;
+        }
+        const section = ['', OPEN_LOW_REVIEW_FINDINGS_HEADING, '', ...next];
+        lines.splice(insertAt, 0, ...section);
+    } else if (headingIndex >= 0) {
+        const markerIndex = lines.findIndex((line) => line.trim() === MANAGED_END_MARKER);
+        if (markerIndex < 0 && source.endsWith('\n') && lines[lines.length - 1] !== '') lines.push('');
+    }
+    return lines.join(newline);
+}
+
+/** Keeps the section of an existing managed block when update regenerates the block from the template. */
+export function carryOpenLowReviewFindingsSection(existingBlock: string, nextBlock: string): string {
+    const entries = readOpenLowReviewFindingsEntries(existingBlock);
+    return entries.length > 0 ? rewriteOpenLowReviewFindings(nextBlock, () => entries) : nextBlock;
 }

@@ -419,7 +419,9 @@ test('renderStaticHtmlReport includes tabs, escaped task rows, and embedded data
     assert.ok(answerSummaryHtml.includes('href="../../template/docs/prompts/project-memory-optimization.md"'));
     assert.ok(!answerSummaryHtml.includes('href="AGENTS.md"'));
     assert.ok(answerSummaryHtml.includes('C:/repo/garda-agent-orchestrator/runtime/reviews/T-100-compile-output.log'));
-    assert.ok(answerSummaryHtml.includes('Full-suite Validation'));
+    assert.ok(answerSummaryHtml.includes('Task-test validation'));
+    assert.ok(answerSummaryHtml.includes('<div data-field="full-suite"></div>'));
+    assert.ok(STATIC_HTML_TASK_CLIENT_SCRIPT.includes("querySelector('[data-field=\"full-suite\"]')"));
     assert.ok(answerSummaryHtml.includes('T-100-full-suite-validation.json'));
     assert.ok(answerSummaryHtml.includes('2m 3.5s'));
     assert.ok(answerSummaryHtml.includes('Average duration'));

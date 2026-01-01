@@ -5,6 +5,13 @@
     "nativeLabel": "Svenska"
   },
   "LOCAL_UI_TEXT": {
+    "systemStateCheck": "Kontrollera systemets tillstånd",
+    "systemStateCheckHelp": "Kontrollen läser in alla uppgifter och kan ta en stund.",
+    "systemStateCollecting": "Samlar in information…",
+    "systemStateCheckingIntegrity": "Kontrollerar systemets integritet…",
+    "systemStateCheckError": "Det gick inte att kontrollera systemets tillstånd.",
+    "systemStateRetry": "Försök igen",
+    "taskDetailLoadError": "Det gick inte att läsa in uppgiftsdetaljerna.",
     "appTitle": "Garda UI",
     "loadingWorkspaceReport": "Läser in arbetsyterapport...",
     "tasksTab": "Uppgifter",
@@ -130,6 +137,7 @@
     "profileFindingMedium": "Medel",
     "profileFindingLow": "Låg",
     "profileFindingResidualRisk": "Kvarstående risk",
+    "profileFindingFixTogether": "Åtgärda alla anmärkningar i granskningen om någon av dem är blockerande",
     "profileFollowUpTaskProfileTitle": "Profil för uppföljningsuppgifter",
     "profileFollowUpTaskProfileHelp": "Välj profil för genererade F-uppgifter. En nivå lättare följer strikt → balanserad → snabb; snabb förblir snabb. Anpassade profiler och profiler endast för dokumentation ärver säkert den överordnade profilen.",
     "profileFollowUpTaskProfileMode": "Valläge",
@@ -252,9 +260,13 @@
     "events": "Händelser",
     "gatePass": "Godkända gates",
     "gateFail": "Underkända gates",
-    "fullSuiteState": "Status för fullständig validering",
-    "fullSuiteDuration": "Varaktighet för fullständig validering",
-    "fullSuiteTitle": "Fullständig validering",
+    "fullSuiteState": "Status för uppgiftstester",
+    "fullSuiteDuration": "Körtid för uppgiftstester",
+    "fullSuiteTitle": "Validering av uppgiftstester",
+    "fullSuiteTimelinePassed": "Uppgiftstesterna godkändes.",
+    "fullSuiteTimelineFailed": "Uppgiftstesterna misslyckades.",
+    "fullSuiteTimelineWarned": "Valideringen av uppgiftstesterna registrerade en varning.",
+    "fullSuiteTimelineSkipped": "Valideringen av uppgiftstesterna hoppades över.",
     "fullSuiteCommand": "Kommando",
     "fullSuitePlacement": "Placering",
     "fullSuiteFreshness": "Aktualitet",
@@ -297,13 +309,13 @@
     "taskResetRemediation": "Åtgärd:",
     "taskCommandDiscard": "Stäng utan körning",
     "taskCommandDiscardDescription": "Stänger uppgiften som DONE via den skyddade task-reset-gaten efter att runtime-artefakter har rensats. Vid behov förbereder det lokala UI:t granskad task-reset-beredskap för denna bekräftade åtgärd och återställer den tidigare inaktiverade inställningen.",
-    "fullSuiteTimeoutForecastRecommendedPrefix": "Rekommenderad timeout for full-suite-kommandot:",
+    "fullSuiteTimeoutForecastRecommendedPrefix": "Rekommenderad tidsgräns för uppgiftstestkommandot:",
     "fullSuiteTimeoutForecastRecentRuns": "senaste",
     "fullSuiteTimeoutForecastRunsAverage": "korning(ar) i snitt",
     "fullSuiteTimeoutForecastMaximum": "hogsta varde",
     "fullSuiteTimeoutForecastSafetyMargin": "sakerhetsmarginal over max",
     "fullSuiteTimeoutForecastMinimum": "20%, men minst 30s",
-    "fullSuiteTimeoutForecastConfiguredReason": "ingen ny matchande full-suite-varaktighetshistorik; konfigurerad timeout anvands",
+    "fullSuiteTimeoutForecastConfiguredReason": "Ingen matchande historik för uppgiftstesternas körtid; den konfigurerade tidsgränsen används",
     "fullSuiteTimeoutBlocker": "Timeout blockerar uppgift",
     "fullSuiteTimeoutRetryCount": "Antal timeout-omförsök",
     "fullSuiteTimeoutMaxAttempts": "Maximalt antal timeoutförsök",
@@ -371,6 +383,18 @@
     "qualityGateChangedFiles": "Ändrade filer",
     "qualityGateAnswers": "Regelsvar",
     "qualityGateTimelineEvents": "Tidslinjehändelser"
+  },
+  "LOCAL_UI_SETTING_TEXT": {
+    "full-suite-timeout-warning-continuation": {
+      "options": {
+        "true": {
+          "description": "Upprepade uppgiftstest-timeouter rapporteras som varning och blockerar inte slutförande."
+        },
+        "false": {
+          "description": "Upprepade uppgiftstest-timeouter blockerar slutförande och föreslår en reparationsuppgift."
+        }
+      }
+    }
   },
   "LOCAL_UI_PROJECT_MEMORY_TEXT": {
     "garda-agent-orchestrator/live/docs/project-memory/README.md": {

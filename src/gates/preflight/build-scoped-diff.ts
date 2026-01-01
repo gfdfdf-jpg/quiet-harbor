@@ -1,21 +1,24 @@
-import { filterBuildOutputScopePaths, filterUntrackedBuildOutputPaths } from '../../core/build-output-paths';
+import { filterBuildOutputScopePaths } from '../../core/build-output-paths';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { splitNulRecords } from '../../core/git-path-output';
+import { escapeRegExpLiteral } from '../../core/task-ids';
 import { convertToGitPathspecs, filterDiffByHunks, parseUnifiedDiff, reassembleDiff } from '../../gate-runtime/scoped-diff';
 import { withReviewArtifactLock, writeArtifactFileAtomically } from '../../gate-runtime/review-artifacts';
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
-import { fileSha256, normalizePath, resolveGitRoot, resolvePathInsideRepo, stringSha256, toStringArray, toPosix } from '../shared/helpers';
-import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
+import { normalizePath, resolveGitRoot, resolvePathInsideRepo, stringSha256, toStringArray, toPosix } from '../shared/helpers';
 import { readReviewContextChangedFiles } from '../review-context/review-context-diff';
 import {
     parseSplitCheckpointDetectionSource,
-    resolveAuthenticatedSplitCheckpointPreflightScope
+    resolveAuthenticatedSplitCheckpointPreflightScope,
+    type SplitCheckpointRange
 } from '../split-required/split-checkpoint-scope';
+import { runGitDiff, runGitSplitCheckpointDiff, toLiteralGitPathspecs } from './scoped-diff-git';
+import { buildUntrackedDiff } from './scoped-diff-untracked';
 
-const GIT_DIFF_HARDENING_ARGS = ['--no-ext-diff', '--no-textconv', '--no-color'];
-export const SCOPED_DIFF_UNTRACKED_FILE_MAX_CHARS = 1024 * 1024;
-export const SCOPED_DIFF_UNTRACKED_TOTAL_MAX_CHARS = 1024 * 1024;
+export { runGitDiff, runGitSplitCheckpointDiff } from './scoped-diff-git';
+export { SCOPED_DIFF_UNTRACKED_FILE_MAX_CHARS, SCOPED_DIFF_UNTRACKED_TOTAL_MAX_CHARS } from './scoped-diff-untracked';
+export { readClassificationChangedLines, readTaskScopeDiff } from './task-scope-diff';
 
 /**
  * Resolve output path for scoped diff.
@@ -39,93 +42,6 @@ export function resolveMetadataPath(explicitMetadataPath: string, preflightPath:
     const preflightDir = path.dirname(preflightPath);
     const baseName = path.basename(preflightPath, path.extname(preflightPath)).replace(/-preflight$/, '');
     return path.resolve(preflightDir, `${baseName}-${reviewType}-scoped.json`);
-}
-
-function runGitDiffWithTargetArgs(
-    gitRoot: string,
-    targetArgs: string[],
-    pathspecs: string[],
-    commandLabel: string
-): string {
-    // core.quotePath=false keeps non-ASCII paths readable in the reviewer patch headers.
-    const gitArgs = ['-C', String(gitRoot), '-c', 'core.quotePath=false', 'diff', ...GIT_DIFF_HARDENING_ARGS, ...targetArgs];
-    if (pathspecs.length > 0) {
-        gitArgs.push('--', ...pathspecs);
-    }
-    const result = spawnSyncWithTimeout('git', gitArgs, {
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        maxBuffer: 50 * 1024 * 1024,
-        timeoutMs: DEFAULT_GIT_TIMEOUT_MS
-    });
-    if (result.timedOut) {
-        throw new Error(`${commandLabel} timed out after ${DEFAULT_GIT_TIMEOUT_MS} ms.`);
-    }
-    if (result.error) {
-        throw new Error(`${commandLabel} exited with error: ${result.error.message || result.error}`);
-    }
-    if (result.status !== 0) {
-        const errText = String(result.stderr || '').trim();
-        throw new Error(`${commandLabel} exited with code ${result.status}. ${errText}`);
-    }
-    return String(result.stdout || '');
-}
-
-/**
- * Run git diff and return stdout text.
- */
-export function runGitDiff(gitRoot: string, useStaged: boolean, pathspecs: string[]): string {
-    return runGitDiffWithTargetArgs(gitRoot, [useStaged ? '--staged' : 'HEAD'], pathspecs, 'git diff');
-}
-
-export function runGitSplitCheckpointDiff(
-    gitRoot: string,
-    baseCommit: string,
-    checkpointCommit: string,
-    pathspecs: string[]
-): string {
-    return runGitDiffWithTargetArgs(
-        gitRoot,
-        [baseCommit, checkpointCommit],
-        pathspecs,
-        'git split-checkpoint diff'
-    );
-}
-
-function runGitText(gitRoot: string, args: string[]): string {
-    const result = spawnSyncWithTimeout('git', ['-C', String(gitRoot), ...args], {
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        maxBuffer: 50 * 1024 * 1024,
-        timeoutMs: DEFAULT_GIT_TIMEOUT_MS
-    });
-    if (result.timedOut) {
-        throw new Error(`git ${args[0] || ''} timed out after ${DEFAULT_GIT_TIMEOUT_MS} ms.`);
-    }
-    if (result.error) {
-        throw new Error(`git ${args[0] || ''} exited with error: ${result.error.message || result.error}`);
-    }
-    if (result.status !== 0) {
-        const errText = String(result.stderr || '').trim();
-        throw new Error(`git ${args[0] || ''} exited with code ${result.status}. ${errText}`);
-    }
-    return String(result.stdout || '');
-}
-
-function shouldIncludeUntracked(preflight: Record<string, unknown>): boolean {
-    const detectionSource = String(preflight.detection_source || '').trim().toLowerCase();
-    return detectionSource === 'explicit_changed_files'
-        || detectionSource === 'git_auto'
-        || detectionSource === 'git_staged_plus_untracked';
-}
-
-function getDetectionSource(preflight: Record<string, unknown>): string {
-    return String(preflight.detection_source || '').trim().toLowerCase();
-}
-
-function usesStagedScope(preflight: Record<string, unknown>): boolean {
-    const detectionSource = getDetectionSource(preflight);
-    return detectionSource === 'git_staged_only' || detectionSource === 'git_staged_plus_untracked';
 }
 
 function normalizeOptionalHash(value: unknown): string | null {
@@ -157,148 +73,6 @@ function getStagedBaselineTrustMetadata(preflight: Record<string, unknown>): {
     };
 }
 
-function toLiteralGitPathspecs(pathspecs: string[]): string[] {
-    return pathspecs.map((pathspec) => `:(literal)${pathspec}`);
-}
-
-function resolveGitRelativePath(gitRoot: string, relativeFile: string): string | null {
-    const normalizedFile = normalizePath(relativeFile);
-    if (
-        !normalizedFile
-        || normalizedFile === '.'
-        || normalizedFile === '..'
-        || normalizedFile.startsWith('../')
-        || normalizedFile.endsWith('/..')
-        || normalizedFile.includes('/../')
-        || normalizedFile.startsWith(':')
-        || path.isAbsolute(normalizedFile)
-    ) {
-        return null;
-    }
-    const resolvedGitRoot = path.resolve(gitRoot);
-    const resolvedPath = path.resolve(resolvedGitRoot, normalizedFile);
-    const relativeFromRoot = path.relative(resolvedGitRoot, resolvedPath);
-    if (!relativeFromRoot || relativeFromRoot.startsWith('..') || path.isAbsolute(relativeFromRoot)) {
-        return null;
-    }
-    return resolvedPath;
-}
-
-function listUntrackedFiles(gitRoot: string, pathspecs: string[]): string[] {
-    const args = ['ls-files', '-z', '--others', '--exclude-standard'];
-    if (pathspecs.length > 0) {
-        args.push('--', ...pathspecs);
-    }
-    return filterUntrackedBuildOutputPaths(gitRoot, splitNulRecords(runGitText(gitRoot, args)))
-        .map((entry) => normalizePath(entry))
-        .filter((entry) => entry.length > 0);
-}
-
-function readUntrackedFileBody(gitRoot: string, relativeFile: string, maxChars: number): { body: string; mode: string; truncated: boolean } | null {
-    const absolutePath = resolveGitRelativePath(gitRoot, relativeFile);
-    if (!absolutePath) {
-        return null;
-    }
-    try {
-        const stat = fs.lstatSync(absolutePath);
-        if (stat.isSymbolicLink()) {
-            return {
-                mode: '120000',
-                body: '+[untracked file content omitted: symbolic_link]',
-                truncated: false
-            };
-        }
-        if (!stat.isFile()) {
-            return null;
-        }
-        const effectiveMaxChars = Math.max(0, maxChars);
-        const file = fs.openSync(absolutePath, 'r');
-        let content = '';
-        let truncated = false;
-        try {
-            const buffer = Buffer.alloc(Math.min(stat.size, effectiveMaxChars + 4096));
-            const bytesRead = fs.readSync(file, buffer, 0, buffer.length, 0);
-            const bytes = buffer.subarray(0, bytesRead);
-            let rawContent: string;
-            try {
-                if (bytes.includes(0)) throw new TypeError('Binary content');
-                rawContent = new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: bytesRead < stat.size });
-            } catch {
-                return { mode: '100644', body: '+[untracked file content omitted: binary]', truncated: false };
-            }
-            content = rawContent.slice(0, effectiveMaxChars);
-            truncated = rawContent.length > effectiveMaxChars || stat.size > bytesRead;
-        } finally {
-            fs.closeSync(file);
-        }
-        const truncatedMarker = truncated
-            ? `\n+[untracked file content truncated: ${stat.size} bytes exceeds scoped-diff untracked limit]`
-            : '';
-        return {
-            mode: '100644',
-            body: `${content.split(/\r?\n/).map((line) => `+${line}`).join('\n')}${truncatedMarker}`,
-            truncated
-        };
-    } catch {
-        return null;
-    }
-}
-
-function buildUntrackedDiff(gitRoot: string, pathspecs: string[]): { text: string; files: string[]; truncated: boolean } {
-    const untrackedFiles = listUntrackedFiles(gitRoot, pathspecs);
-    const chunks: string[] = [];
-    const includedFiles: string[] = [];
-    let outputCharCount = 0;
-    let truncated = false;
-    for (const relativeFile of untrackedFiles) {
-        const remainingChars = SCOPED_DIFF_UNTRACKED_TOTAL_MAX_CHARS - outputCharCount;
-        if (remainingChars <= 0) {
-            truncated = true;
-            break;
-        }
-        const header = [
-            `diff --git a/${relativeFile} b/${relativeFile}`,
-            'new file mode 100644',
-            '--- /dev/null',
-            `+++ b/${relativeFile}`
-        ].join('\n') + '\n';
-        const markerReserveChars = 256;
-        const fileBody = readUntrackedFileBody(
-            gitRoot,
-            relativeFile,
-            Math.min(SCOPED_DIFF_UNTRACKED_FILE_MAX_CHARS, Math.max(0, remainingChars - header.length - markerReserveChars))
-        );
-        if (!fileBody) {
-            continue;
-        }
-        const chunk = [
-            `diff --git a/${relativeFile} b/${relativeFile}`,
-            `new file mode ${fileBody.mode}`,
-            '--- /dev/null',
-            `+++ b/${relativeFile}`,
-            fileBody.body
-        ].join('\n');
-        const boundedChunk = chunk.slice(0, remainingChars);
-        chunks.push(boundedChunk);
-        outputCharCount += boundedChunk.length;
-        truncated = truncated || fileBody.truncated || chunk.length > boundedChunk.length;
-        includedFiles.push(relativeFile);
-    }
-    return {
-        text: chunks.join('\n'),
-        files: includedFiles,
-        truncated
-    };
-}
-
-function runGitDiffBestEffort(gitRoot: string, useStaged: boolean, pathspecs: string[]): string {
-    try {
-        return runGitDiff(gitRoot, useStaged, pathspecs);
-    } catch {
-        return '';
-    }
-}
-
 function filterDiffToChangedFiles(diffText: string, changedFiles: string[]): string {
     const allowedFiles = new Set(changedFiles.map((changedFile) => normalizePath(changedFile)));
     if (allowedFiles.size === 0) {
@@ -311,6 +85,132 @@ function filterDiffToChangedFiles(diffText: string, changedFiles: string[]): str
     return reassembleDiff(blocks.filter((block) => allowedFiles.has(normalizePath(block.filePath))));
 }
 
+interface ScopedDiffSource {
+    splitCheckpointRange: SplitCheckpointRange | null;
+    useStaged: boolean;
+    useStagedSource: 'split_checkpoint' | 'preflight_detection_source' | 'explicit_option';
+    includeUntracked: boolean;
+    changedFiles: string[];
+}
+
+/** An authenticated split checkpoint is a fixed commit range: neither the index nor untracked files belong to it. */
+function resolveScopedDiffSource(
+    repoRoot: string,
+    preflight: { task_id?: unknown; changed_files: string[] },
+    detectionSource: string,
+    requestedUseStaged: boolean | undefined
+): ScopedDiffSource {
+    if (parseSplitCheckpointDetectionSource(detectionSource)) {
+        const scope = resolveAuthenticatedSplitCheckpointPreflightScope(
+            repoRoot,
+            preflight.task_id,
+            detectionSource,
+            preflight.changed_files
+        );
+        return {
+            splitCheckpointRange: { base_commit: scope.base_commit, checkpoint_commit: scope.checkpoint_commit },
+            useStaged: false,
+            useStagedSource: 'split_checkpoint',
+            includeUntracked: false,
+            changedFiles: scope.changed_files
+        };
+    }
+    return {
+        splitCheckpointRange: null,
+        useStaged: requestedUseStaged === undefined
+            ? detectionSource === 'git_staged_only' || detectionSource === 'git_staged_plus_untracked'
+            : requestedUseStaged === true,
+        useStagedSource: requestedUseStaged === undefined ? 'preflight_detection_source' : 'explicit_option',
+        includeUntracked: ['explicit_changed_files', 'git_auto', 'git_staged_plus_untracked'].includes(detectionSource),
+        changedFiles: filterBuildOutputScopePaths(repoRoot, readReviewContextChangedFiles(preflight.changed_files))
+    };
+}
+
+/** The configured triggers of the lane, plus the files whose changed content already selected it. */
+function readReviewTriggerRegexes(
+    reviewType: string,
+    pathsConfigPath: string,
+    preflightTriggers: Record<string, unknown> | undefined,
+    changedFiles: string[]
+): string[] {
+    const pathsConfig = JSON.parse(fs.readFileSync(pathsConfigPath, 'utf8'));
+    const triggers = pathsConfig.triggers || {};
+    const triggerRegexes = toStringArray(triggers[reviewType]);
+    if (!triggerRegexes.length) {
+        throw new Error(`No trigger regexes found for review type '${reviewType}' in ${pathsConfigPath}`);
+    }
+    const contentScopeFiles = reviewType === 'db' ? preflightTriggers?.db_strong_changed_files
+        : reviewType === 'security' ? preflightTriggers?.security_changed_files : undefined;
+    const contentScope = new Set(toStringArray(contentScopeFiles));
+    triggerRegexes.push(...changedFiles.filter(file => contentScope.has(file))
+        .map(file => `^${escapeRegExpLiteral(file)}$`));
+    return triggerRegexes;
+}
+
+interface CollectedDiff {
+    text: string;
+    untrackedFiles: string[];
+    untrackedTruncated: boolean;
+}
+
+function readSourceDiff(gitRoot: string, source: ScopedDiffSource, pathspecs: string[]): CollectedDiff {
+    const trackedText = source.splitCheckpointRange
+        ? runGitSplitCheckpointDiff(
+            gitRoot,
+            source.splitCheckpointRange.base_commit,
+            source.splitCheckpointRange.checkpoint_commit,
+            pathspecs
+        )
+        : runGitDiff(gitRoot, source.useStaged, pathspecs);
+    const untracked = source.includeUntracked
+        ? buildUntrackedDiff(gitRoot, pathspecs)
+        : { text: '', files: [], truncated: false };
+    return {
+        text: [trackedText, untracked.text].filter((text) => text.trim()).join('\n'),
+        untrackedFiles: untracked.files,
+        untrackedTruncated: untracked.truncated
+    };
+}
+
+/** Everything the task changed, from the prepared full-diff artifact when it covers the scope, otherwise from Git. */
+function readFullScopeDiff(
+    gitRoot: string,
+    source: ScopedDiffSource,
+    fullDiffPath: string | null,
+    pathspecs: string[]
+): CollectedDiff & { diffSource: string } {
+    if (fullDiffPath && fs.existsSync(fullDiffPath) && fs.statSync(fullDiffPath).isFile()) {
+        const text = filterDiffToChangedFiles(fs.readFileSync(fullDiffPath, 'utf8'), source.changedFiles);
+        if (text.trim()) {
+            return { text, untrackedFiles: [], untrackedTruncated: false, diffSource: 'artifact_scoped' };
+        }
+    }
+    const diff = readSourceDiff(gitRoot, source, pathspecs);
+    return { ...diff, diffSource: diff.untrackedFiles.length > 0 ? 'git_plus_untracked' : 'git' };
+}
+
+function applyHunkFilter(diffText: string, triggerRegexes: string[], reviewType: string) {
+    const filterResult = filterDiffByHunks(diffText, triggerRegexes, {
+        reviewType
+    });
+    return {
+        // Always apply hunk filtering result, even if it produces empty output
+        diffText: filterResult.hunkLevelFiltered ? filterResult.filteredDiffText : diffText,
+        summary: {
+            total_file_blocks: filterResult.totalFileBlocks,
+            included_file_blocks: filterResult.includedFileBlocks,
+            total_hunks: filterResult.totalHunks,
+            included_hunks: filterResult.includedHunks,
+            hunk_level_filtered: filterResult.hunkLevelFiltered
+        }
+    };
+}
+
+function lineCount(text: string): number {
+    if (!text) return 0;
+    return text.split('\n').length;
+}
+
 export interface BuildScopedDiffOptions {
     reviewType: string;
     preflightPath: string;
@@ -321,6 +221,8 @@ export interface BuildScopedDiffOptions {
     repoRoot: string;
     useStaged?: boolean;
     hunkLevel?: boolean;
+    /** When set, the preflight bytes this run reads must have this digest; a newer preflight is refused before any write. */
+    expectedPreflightSha256?: string | null;
 }
 
 /**
@@ -330,53 +232,29 @@ export interface BuildScopedDiffOptions {
  * Returns the metadata object.
  */
 export function buildScopedDiff(options: BuildScopedDiffOptions) {
-    const reviewType = options.reviewType;
-    const preflightPath = options.preflightPath;
-    const pathsConfigPath = options.pathsConfigPath;
-    const outputPath = options.outputPath;
-    const metadataPath = options.metadataPath;
+    const { reviewType, preflightPath, pathsConfigPath, outputPath, metadataPath, repoRoot } = options;
     const fullDiffPath = options.fullDiffPath || null;
-    const repoRoot = options.repoRoot;
     const hunkLevel = options.hunkLevel || false;
 
+    const expectedPreflightSha256 = options.expectedPreflightSha256?.trim().toLowerCase();
+    if (expectedPreflightSha256 === '') {
+        throw new Error('--expected-preflight-sha256 must not be empty.');
+    }
     const gitRepoRoot = resolveGitRoot(repoRoot);
 
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
-    const detectionSource = getDetectionSource(preflight);
-    const requestedSplitCheckpointRange = parseSplitCheckpointDetectionSource(detectionSource);
-    const splitCheckpointScope = requestedSplitCheckpointRange
-        ? resolveAuthenticatedSplitCheckpointPreflightScope(
-            repoRoot,
-            preflight.task_id,
-            detectionSource,
-            preflight.changed_files
-        )
-        : null;
-    const splitCheckpointRange = splitCheckpointScope
-        ? {
-            base_commit: splitCheckpointScope.base_commit,
-            checkpoint_commit: splitCheckpointScope.checkpoint_commit
-        }
-        : null;
-    const changedFiles = splitCheckpointScope
-        ? splitCheckpointScope.changed_files
-        : filterBuildOutputScopePaths(repoRoot, readReviewContextChangedFiles(preflight.changed_files));
-    const useStaged = splitCheckpointRange
-        ? false
-        : options.useStaged === undefined ? usesStagedScope(preflight) : options.useStaged === true;
-    const useStagedSource = splitCheckpointRange
-        ? 'split_checkpoint'
-        : options.useStaged === undefined ? 'preflight_detection_source' : 'explicit_option';
+    const preflightBytes = fs.readFileSync(preflightPath);
+    const preflightSha256 = createHash('sha256').update(preflightBytes).digest('hex');
+    if (expectedPreflightSha256 && preflightSha256 !== expectedPreflightSha256) {
+        throw new Error(`Preflight changed after this scoped diff was selected (expected sha256 ${expectedPreflightSha256}, `
+            + `found ${preflightSha256}). Nothing was written; rerun next-step.`);
+    }
+    const preflight = JSON.parse(preflightBytes.toString('utf8'));
+    const detectionSource = String(preflight.detection_source || '').trim().toLowerCase();
+    const source = resolveScopedDiffSource(repoRoot, preflight, detectionSource, options.useStaged);
+    const { changedFiles } = source;
     const preflightMetrics = asPlainRecord(preflight.metrics);
     const stagedBaselineTrustMetadata = getStagedBaselineTrustMetadata(preflight);
-    const preflightSha256 = fileSha256(preflightPath);
-    const pathsConfig = JSON.parse(fs.readFileSync(pathsConfigPath, 'utf8'));
-    const triggers = pathsConfig.triggers || {};
-    const triggerRegexes = toStringArray(triggers[reviewType]);
-    if (!triggerRegexes.length) {
-        throw new Error(`No trigger regexes found for review type '${reviewType}' in ${pathsConfigPath}`);
-    }
-
+    const triggerRegexes = readReviewTriggerRegexes(reviewType, pathsConfigPath, preflight.triggers, changedFiles);
     const matchedFiles = changedFiles.filter(
         p => matchAnyRegex(p, triggerRegexes, {
             skipInvalidRegex: true,
@@ -385,109 +263,32 @@ export function buildScopedDiff(options: BuildScopedDiffOptions) {
         })
     );
 
-    let scopedDiffText = '';
-    let fallbackToFullDiff = false;
-    let fullDiffSource = 'none';
-    const includeUntracked = !splitCheckpointRange && shouldIncludeUntracked(preflight);
-    let untrackedFiles: string[] = [];
-    let untrackedDiffTruncated = false;
-    const changedFilePathspecs = toLiteralGitPathspecs(
-        convertToGitPathspecs(changedFiles, toPosix(repoRoot), toPosix(gitRepoRoot))
+    const toPathspecs = (files: string[]) => toLiteralGitPathspecs(
+        convertToGitPathspecs(files, toPosix(repoRoot), toPosix(gitRepoRoot))
     );
+    const matchedDiff = matchedFiles.length > 0
+        ? readSourceDiff(gitRepoRoot, source, toPathspecs(matchedFiles))
+        : null;
+    const scopedDiffText = matchedDiff?.text ?? '';
+    const fallbackToFullDiff = matchedDiff ? !scopedDiffText.trim() : changedFiles.length > 0;
+    const fullDiff = fallbackToFullDiff
+        ? readFullScopeDiff(gitRepoRoot, source, fullDiffPath, toPathspecs(changedFiles))
+        : null;
+    const untrackedFiles = [...new Set([...(matchedDiff?.untrackedFiles ?? []), ...(fullDiff?.untrackedFiles ?? [])])].sort();
 
-    if (matchedFiles.length > 0) {
-        try {
-            const gitPathspecs = toLiteralGitPathspecs(
-                convertToGitPathspecs(matchedFiles, toPosix(repoRoot), toPosix(gitRepoRoot))
-            );
-            const trackedDiffText = splitCheckpointRange
-                ? runGitSplitCheckpointDiff(
-                    gitRepoRoot,
-                    splitCheckpointRange.base_commit,
-                    splitCheckpointRange.checkpoint_commit,
-                    gitPathspecs
-                )
-                : includeUntracked
-                    ? runGitDiffBestEffort(gitRepoRoot, useStaged, gitPathspecs)
-                    : runGitDiff(gitRepoRoot, useStaged, gitPathspecs);
-            const untrackedDiff = includeUntracked
-                ? buildUntrackedDiff(gitRepoRoot, gitPathspecs)
-                : { text: '', files: [], truncated: false };
-            untrackedFiles = [...new Set([...untrackedFiles, ...untrackedDiff.files])].sort();
-            untrackedDiffTruncated = untrackedDiffTruncated || untrackedDiff.truncated;
-            scopedDiffText = [trackedDiffText, untrackedDiff.text].filter((text) => text.trim()).join('\n');
-            if (!scopedDiffText.trim()) fallbackToFullDiff = true;
-        } catch {
-            fallbackToFullDiff = true;
-        }
-    } else {
-        fallbackToFullDiff = changedFiles.length > 0;
-    }
-
-    let outputDiffText = scopedDiffText;
-    if (fallbackToFullDiff) {
-        let artifactDiffText = '';
-        if (fullDiffPath && fs.existsSync(fullDiffPath) && fs.statSync(fullDiffPath).isFile()) {
-            artifactDiffText = filterDiffToChangedFiles(fs.readFileSync(fullDiffPath, 'utf8'), changedFiles);
-        }
-        if (artifactDiffText.trim()) {
-            outputDiffText = artifactDiffText;
-            fullDiffSource = 'artifact_scoped';
-        } else {
-            const trackedFullDiffText = splitCheckpointRange
-                ? runGitSplitCheckpointDiff(
-                    gitRepoRoot,
-                    splitCheckpointRange.base_commit,
-                    splitCheckpointRange.checkpoint_commit,
-                    changedFilePathspecs
-                )
-                : includeUntracked
-                    ? runGitDiffBestEffort(gitRepoRoot, useStaged, changedFilePathspecs)
-                    : runGitDiff(gitRepoRoot, useStaged, changedFilePathspecs);
-            const untrackedFullDiff = includeUntracked
-                ? buildUntrackedDiff(gitRepoRoot, changedFilePathspecs)
-                : { text: '', files: [], truncated: false };
-            untrackedFiles = [...new Set([...untrackedFiles, ...untrackedFullDiff.files])].sort();
-            untrackedDiffTruncated = untrackedDiffTruncated || untrackedFullDiff.truncated;
-            outputDiffText = [trackedFullDiffText, untrackedFullDiff.text].filter((text) => text.trim()).join('\n');
-            fullDiffSource = includeUntracked && untrackedFullDiff.files.length > 0
-                ? 'git_plus_untracked'
-                : 'git';
-        }
-    }
-
-    let hunkFilterResult = null;
-    if (hunkLevel && outputDiffText && outputDiffText.trim()) {
-        const filterResult = filterDiffByHunks(outputDiffText, triggerRegexes, {
-            reviewType
-        });
-        // Always apply hunk filtering result, even if it produces empty output
-        if (filterResult.hunkLevelFiltered) {
-            outputDiffText = filterResult.filteredDiffText;
-        }
-        hunkFilterResult = {
-            total_file_blocks: filterResult.totalFileBlocks,
-            included_file_blocks: filterResult.includedFileBlocks,
-            total_hunks: filterResult.totalHunks,
-            included_hunks: filterResult.includedHunks,
-            hunk_level_filtered: filterResult.hunkLevelFiltered
-        };
-    }
-
-    let outputPayload = outputDiffText || '';
+    const selectedDiffText = fullDiff ? fullDiff.text : scopedDiffText;
+    const hunkFilter = hunkLevel && selectedDiffText.trim()
+        ? applyHunkFilter(selectedDiffText, triggerRegexes, reviewType)
+        : null;
+    let outputPayload = hunkFilter ? hunkFilter.diffText : selectedDiffText;
     if (outputPayload && !outputPayload.endsWith('\n')) outputPayload += '\n';
-
-    function lineCount(text: string): number {
-        if (!text) return 0;
-        return text.split('\n').length;
-    }
 
     const result: Record<string, unknown> = {
         review_type: reviewType,
         preflight_path: normalizePath(preflightPath),
         preflight_sha256: preflightSha256,
         detection_source: detectionSource,
-        split_checkpoint: splitCheckpointRange,
+        split_checkpoint: source.splitCheckpointRange,
         changed_files_sha256: normalizeOptionalHash(preflightMetrics?.changed_files_sha256),
         scope_content_sha256: normalizeOptionalHash(preflightMetrics?.scope_content_sha256),
         scope_sha256: normalizeOptionalHash(preflightMetrics?.scope_sha256),
@@ -499,29 +300,36 @@ export function buildScopedDiff(options: BuildScopedDiffOptions) {
         metadata_path: normalizePath(metadataPath),
         git_repo_root: normalizePath(gitRepoRoot),
         full_diff_path: fullDiffPath ? normalizePath(fullDiffPath) : null,
-        full_diff_source: fullDiffSource,
-        use_staged: !!useStaged,
-        use_staged_source: useStagedSource,
-        include_untracked: includeUntracked,
+        full_diff_source: fullDiff ? fullDiff.diffSource : 'none',
+        use_staged: source.useStaged,
+        use_staged_source: source.useStagedSource,
+        include_untracked: source.includeUntracked,
         untracked_files_count: untrackedFiles.length,
         untracked_files: untrackedFiles,
-        untracked_diff_truncated: untrackedDiffTruncated,
+        untracked_diff_truncated: !!(matchedDiff?.untrackedTruncated || fullDiff?.untrackedTruncated),
         changed_files_count: changedFiles.length,
         changed_files: changedFiles,
         matched_files_count: matchedFiles.length,
         matched_files: matchedFiles,
-        fallback_to_full_diff: !!fallbackToFullDiff,
+        fallback_to_full_diff: fallbackToFullDiff,
         output_diff_sha256: stringSha256(outputPayload),
         scoped_diff_line_count: lineCount(scopedDiffText),
         output_diff_line_count: lineCount(outputPayload),
         hunk_level: !!hunkLevel
     };
 
-    if (hunkFilterResult) {
-        result.hunk_filter = hunkFilterResult;
+    if (hunkFilter) {
+        result.hunk_filter = hunkFilter.summary;
     }
 
     withReviewArtifactLock(metadataPath, () => {
+        // A run whose preflight was refreshed while its diff was built, by advance or by hand, never publishes over
+        // the newer generation's lane artifacts.
+        const currentPreflightSha256 = createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex');
+        if (currentPreflightSha256 !== preflightSha256) {
+            throw new Error(`Preflight changed while this scoped diff was built (read sha256 ${preflightSha256}, `
+                + `found ${currentPreflightSha256}). Nothing was written; rerun next-step.`);
+        }
         writeArtifactFileAtomically(outputPath, outputPayload);
         writeArtifactFileAtomically(metadataPath, JSON.stringify(result, null, 2) + '\n');
     });

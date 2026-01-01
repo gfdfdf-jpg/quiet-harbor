@@ -8,7 +8,10 @@ import { prepareParentAuditReview, recordParentReviewerStarted, recordParentRevi
 import { completeParentAuditReview } from '../../../../src/gates/parent-audit/parent-audit-review';
 import { parentRecordDigest, readParentRecord } from '../../../../src/gates/parent-audit/parent-audit-auth';
 import * as parentEvidence from '../../../../src/gates/parent-audit/parent-audit-evidence';
+import * as parentFollowUp from '../../../../src/gates/parent-audit/parent-audit-follow-up';
 import { inspectParentCompletion } from '../../../../src/gates/parent-audit/parent-audit-state';
+import { completeInterruptedAuditedParent } from '../../../../src/gates/parent-audit/parent-audit-restored-completion';
+import { hasGateOwnedDecomposedParentCompletionEvidence } from '../../../../src/gates/next-step/next-step-split-required-latch';
 import { cleanupParentFixtures, parentFixture, PARENT_ID, outputFor, git } from './parent-audit-test-support';
 
 afterEach(cleanupParentFixtures);
@@ -52,6 +55,19 @@ test('one fresh aggregate review covers the combined diff and completes a findin
     assert.equal(completeParentAuditReview(fixture.root, PARENT_ID, 'agent:isolated-reviewer').follow_up_task_id, null);
     assert.equal(inspectParentCompletion(fixture.root, PARENT_ID)!.ready, true);
     assert.throws(() => prepareParentAuditReview(fixture.root, PARENT_ID), /already completed/iu);
+    // A process stopped right after the row became DONE: next-step records the completion that is still missing.
+    const queue = path.join(fixture.root, 'TASK.md');
+    fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').split('\n').map(line => {
+        if (!line.startsWith(`| ${PARENT_ID} |`)) return line;
+        const cells = line.split('|'); cells[2] = ' DONE '; return cells.join('|');
+    }).join('\n'));
+    const eventsRoot = fixture.bundle + '/runtime/task-events', { entries } = readParentQueue(fixture.root);
+    const navigate = () => resolveParentAuditNavigation({ repoRoot: fixture.root, taskId: PARENT_ID, taskEntry: entries.get(PARENT_ID)!,
+        taskEntries: entries, cliPrefix: 'node bin/garda.js', eventsRoot });
+    assert.equal(navigate()!.title, 'Complete accepted parent.');
+    completeInterruptedAuditedParent(fixture.root, PARENT_ID);
+    assert.equal(hasGateOwnedDecomposedParentCompletionEvidence({ eventsRoot, taskId: PARENT_ID }), true);
+    assert.equal(navigate(), null);
 });
 
 test('incomplete transport attempts can retry with a fresh reviewer without consuming the one audit', async () => {
@@ -108,6 +124,25 @@ test('reviewer prose cannot invent source evidence or source lines', async () =>
     assert.throws(() => completeParentAuditReview(fixture.root, PARENT_ID, 'agent:source-evidence-reviewer'), /outside canonical/iu);
 });
 
+test('a signed aggregate observation keeps the same attempt after interrupted follow-up publication', async t => {
+    const { root, bundle } = await parentFixture({ enabled: true });
+    registerParentCompletionContract(root, PARENT_ID);
+    const input = prepareParentAuditReview(root, PARENT_ID), identity = 'agent:aggregate-reviewer';
+    recordParentReviewerStarted(root, PARENT_ID, identity, parentRecordDigest(input), 'collaboration.spawn_agent');
+    fs.writeFileSync(input.output_path, JSON.stringify(outputFor(input, true)));
+    const interrupted = t.mock.method(parentFollowUp, 'materializeParentAuditFollowUp', () => { throw new Error('interrupted'); });
+    assert.throws(() => completeParentAuditReview(root, PARENT_ID, identity), /interrupted/u);
+    interrupted.mock.restore();
+    assert.throws(() => recordParentReviewerFailed(root, PARENT_ID, identity, 'Cannot discard an accepted observation.'), /current incomplete/iu);
+    git(root, ['commit', '--allow-empty', '-m', 'source advance']);
+    assert.throws(() => prepareParentAuditReview(root, PARENT_ID), /source changed/iu);
+    const queue = readParentQueue(root);
+    const route = resolveParentAuditNavigation({ repoRoot: root, taskId: PARENT_ID, taskEntry: queue.entries.get(PARENT_ID)!,
+        taskEntries: queue.entries, cliPrefix: 'node bin/garda.js', eventsRoot: bundle + '/runtime/task-events' });
+    assert.match(route!.commands[0].command, /--phase complete/u);
+    assert.equal(completeParentAuditReview(root, PARENT_ID, identity).attempt_id, input.attempt_id);
+});
+
 test('source changes during an unfinished review reject stale output', async () => {
     const fixture = await parentFixture({ enabled: true }); registerParentCompletionContract(fixture.root, PARENT_ID);
     const input = prepareParentAuditReview(fixture.root, PARENT_ID);
@@ -115,4 +150,17 @@ test('source changes during an unfinished review reject stale output', async () 
     fs.writeFileSync(input.output_path, JSON.stringify(outputFor(input)));
     fs.writeFileSync(path.join(fixture.root, 'first.ts'), 'export const first = 99;\n'); git(fixture.root, ['add', 'first.ts']); git(fixture.root, ['commit', '-m', 'changed source']);
     assert.throws(() => completeParentAuditReview(fixture.root, PARENT_ID, 'agent:isolated-reviewer'), /source changed/iu);
+    const queue = readParentQueue(fixture.root);
+    const route = resolveParentAuditNavigation({ repoRoot: fixture.root, taskId: PARENT_ID, taskEntry: queue.entries.get(PARENT_ID)!,
+        taskEntries: queue.entries, cliPrefix: 'node bin/garda.js', eventsRoot: fixture.bundle + '/runtime/task-events' });
+    assert.match(route!.commands[0].command, /--phase prepare/u);
+    const retry = prepareParentAuditReview(fixture.root, PARENT_ID);
+    assert.notEqual(retry.attempt_id, input.attempt_id);
+    assert.equal(retry.preparation_recovery?.previous_input_sha256, parentRecordDigest(input));
+    assert.ok(fs.existsSync(input.output_path));
+    assert.throws(() => recordParentReviewerStarted(fixture.root, PARENT_ID, 'agent:isolated-reviewer', parentRecordDigest(retry),
+        'collaboration.spawn_agent'), /fresh reviewer session/u);
+    recordParentReviewerStarted(fixture.root, PARENT_ID, 'agent:new-reviewer', parentRecordDigest(retry), 'collaboration.spawn_agent');
+    fs.writeFileSync(retry.output_path, JSON.stringify(outputFor(retry)));
+    assert.equal(completeParentAuditReview(fixture.root, PARENT_ID, 'agent:new-reviewer').follow_up_task_id, null);
 });

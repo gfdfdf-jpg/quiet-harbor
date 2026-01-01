@@ -36,7 +36,7 @@ import {
     writePreflight
 } from './gates-completion-fixtures';
 
-describe('cli/commands/gates', () => {
+describe('completion gate rollback', () => {
     test('completion-gate rolls back queue and status telemetry when COMPLETION_GATE_PASSED append fails', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903-completion-pass-rollback';
@@ -62,7 +62,7 @@ describe('cli/commands/gates', () => {
         runShellSmokeForTask(repoRoot, taskId);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
-        await runCompileGateCommand({
+        const compile = await runCompileGateCommand({
             repoRoot,
             taskId,
             preflightPath,
@@ -70,6 +70,7 @@ describe('cli/commands/gates', () => {
             outputFiltersPath,
             emitMetrics: false
         });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
         writeCleanReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
 
         const reviewResult = runRequiredReviewsCheckCommand({
@@ -192,7 +193,9 @@ describe('cli/commands/gates', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    test('completion-gate rollback preserves foreign aggregate and summary updates appended after the current task write', async () => {
+    for (const corruptSummary of [false, true]) test(
+        'completion-gate rollback preserves foreign updates' + (corruptSummary ? ' with a NUL-filled summary' : ' with a valid summary'),
+        async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903-completion-pass-cross-task-rollback';
         const foreignTaskId = 'T-903-foreign-summary-preserved';
@@ -268,6 +271,7 @@ describe('cli/commands/gates', () => {
                         task_summary: 'Foreign task event must survive rollback'
                     }
                 );
+                if (corruptSummary) fs.writeFileSync(timelineSummaryPath, Buffer.alloc(11646));
                 throw new Error('Injected post-append failure after foreign task event');
             }
             return originalAppendTaskEventAsync(...args);
@@ -283,6 +287,7 @@ describe('cli/commands/gates', () => {
             });
             assert.match(error.message, /mandatory COMPLETION_GATE_PASSED append failed/i);
             assert.match(error.message, /Injected post-append failure after foreign task event/i);
+            assert.doesNotMatch(error.message, /Rollback failed/i);
         } finally {
             taskEventsIoModule.appendTaskEventAsync = originalAppendTaskEventAsync;
         }

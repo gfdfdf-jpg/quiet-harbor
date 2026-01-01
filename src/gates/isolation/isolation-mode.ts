@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import { invocationFileExists, readInvocationTextFile } from '../../core/invocation-file-observation';
 import * as path from 'node:path';
 
 import {
@@ -45,12 +45,12 @@ export function resolveIsolationModeConfigPath(repoRoot: string): string {
 
 export function loadIsolationModeConfig(repoRoot: string): IsolationModeConfig {
     const configPath = resolveIsolationModeConfigPath(repoRoot);
-    if (!fs.existsSync(configPath) || !fs.statSync(configPath).isFile()) {
+    if (!invocationFileExists(configPath)) {
         return { ...DEFAULT_CONFIG };
     }
 
     try {
-        const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+        const raw = JSON.parse(readInvocationTextFile(configPath)) as Record<string, unknown>;
         const enforcement = normalizeEnforcementMode(raw.enforcement);
         return {
             enabled: raw.enabled === true,

@@ -1,6 +1,8 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead } from '../../core/invocation-read-observation';
 import { captureTaskTimelineReadSnapshotSha256 } from './task-timeline-read-snapshot';
+import { isIntermediateExecutionEpochBoundary, readIntermediateExecutionClassification,
+    type IntermediatePreflightLineageEntry } from '../../core/intermediate-execution-preflight-identity';
 
 export type ValidationQueryEvent = Readonly<Record<string, unknown>>;
 export interface LatestTimelineRecord { readonly event: ValidationQueryEvent; readonly ordinal: number }
@@ -19,6 +21,8 @@ export interface ValidationTimelineQuery {
     readonly eventCount: number;
     readonly modeIndex: number;
     readonly modeEvent: ValidationQueryEvent | null;
+    readonly executionEpochEvent: ValidationQueryEvent | null;
+    readonly executionPreflightLineage: readonly IntermediatePreflightLineageEntry[];
     readonly preflightFailedIndex: number;
     readonly preflightStartedIndex: number;
     readonly classifiedIndex: number;
@@ -81,6 +85,8 @@ export function beginValidationTimelineQueryPass(): {
 } {
     let eventCount = 0, modeIndex = -1, classifiedIndex = -1, completionCount = 0;
     let modeEvent: ValidationQueryEvent | null = null;
+    let executionEpochEvent: ValidationQueryEvent | null = null;
+    let executionPreflightLineage: IntermediatePreflightLineageEntry[] = [];
     let preflightFailedIndex = -1, preflightStartedIndex = -1;
     let classifiedEvent: ValidationQueryEvent | null = null, firstCompletion: ValidationQueryEvent | null = null;
     let latestQuality: LatestTimelineRecord | null = null, latestTaskMode: LatestTimelineRecord | null = null;
@@ -125,6 +131,16 @@ export function beginValidationTimelineQueryPass(): {
                 entry[phase].count++; entry[phase].first ??= occurrence; entry[phase].last = occurrence;
             }
             if (type === 'TASK_MODE_ENTERED') { modeIndex = ordinal; modeEvent = record; afterMode = scope(); afterClassification = scope(); completionCount = 0; firstCompletion = null; }
+            if (type === 'TASK_MODE_ENTERED') executionPreflightLineage = [];
+            if (isIntermediateExecutionEpochBoundary(type, details(record))) executionEpochEvent = record;
+            if (type === 'PREFLIGHT_CLASSIFIED' && modeIndex >= 0) {
+                let binding: ReturnType<typeof readIntermediateExecutionClassification> = null;
+                try { binding = readIntermediateExecutionClassification(details(record)?.intermediate_execution_preflight); }
+                catch { /* Invalid historical bindings cannot bridge a refresh. */ }
+                const integrity = record.integrity as Record<string, unknown> | undefined;
+                executionPreflightLineage.push(Object.freeze({ sequence: Number(integrity?.task_sequence),
+                    preflight_sha256: binding?.preflight_sha256 ?? null, semantic_sha256: binding?.semantic_sha256 ?? null }));
+            }
             if (type === 'PREFLIGHT_CLASSIFIED') { classifiedIndex = ordinal; classifiedEvent = record; afterClassification = scope(); completionCount = 0; firstCompletion = null; }
             if (type === 'PREFLIGHT_FAILED') preflightFailedIndex = ordinal;
             if (type === 'PREFLIGHT_STARTED') preflightStartedIndex = ordinal;
@@ -147,6 +163,7 @@ export function beginValidationTimelineQueryPass(): {
             const attemptLookup = Object.freeze({ version: 1 as const });
             attemptLookups.set(attemptLookup, attempts);
             return Object.freeze({ eventCount, modeIndex, modeEvent, preflightFailedIndex, preflightStartedIndex,
+                executionEpochEvent, executionPreflightLineage: Object.freeze(executionPreflightLineage),
                 classifiedIndex, classifiedEvent, completionCount, firstCompletion,
                 latestQuality, latestTaskMode, qualityNormalizationFailed, taskModeNormalizationFailed, recipeQueryCompatible,
                 recipeAttemptsAfterMode: compact(afterMode), recipeAttemptsAfterClassification: compact(afterClassification), attemptLookup });

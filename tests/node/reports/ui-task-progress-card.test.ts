@@ -83,7 +83,7 @@ test('task progress renders recorded stages and review-only action without infer
 });
 
 test('task progress states stay explicit and completed models do not invent another command', () => {
-    for (const state of ['active', 'blocked', 'stale', 'unknown', 'incomplete', 'completed', 'unavailable'] as const) {
+    for (const state of ['active', 'waiting', 'blocked', 'stale', 'unknown', 'incomplete', 'completed', 'unavailable'] as const) {
         const model = { ...progressModel(state), next_action: null, blocker: { gate: 'compile-gate', reason: 'Exact blocker T-150-2' } };
         const client = createClient(model);
         client.render();
@@ -138,7 +138,7 @@ test('task progress escapes all read-model markup while copying the exact comman
     const copied: string[] = [];
     const client = createClient(model, 'en', { writeText: async value => { copied.push(value); } });
     client.render();
-    assert.doesNotMatch(client.detailNode.innerHTML, /<img|<script>|onerror="bad/u);
+    assert.doesNotMatch(client.detailNode.innerHTML, /<(?:img|script)(?=[\s/>])|onerror="bad/iu);
     assert.match(client.detailNode.innerHTML, /&lt;img/u);
     assert.equal(client.field.value, command);
     assert.deepEqual(copied, []);

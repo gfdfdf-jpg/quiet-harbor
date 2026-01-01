@@ -32,12 +32,12 @@ function measured(action: () => void): NextStepMeasurement {
     return measurement!;
 }
 
-test('memoizes checked bounded bytes at one and five consumers and preserves mutable result copies', t => {
+test('repeated skill lookups read each skill file once and return independent results', t => {
     const fixture = createSkill(t, ['checklist.md']);
     const expected = fixture.resolve();
     const nativeFs = require('node:fs') as typeof fs;
     const nativeRead = nativeFs.readSync;
-    const boundedFiles = [fixture.metadataPath, path.join(fixture.referenceRoot, 'checklist.md')];
+    const boundedFiles = [fixture.metadataPath, path.join(fixture.referenceRoot, 'checklist.md'), fixture.entrypoint];
     const identities = boundedFiles.map(file => fs.statSync(file).ino);
     let reads: number[] = [];
     const readMock = t.mock.method(nativeFs, 'readSync', (
@@ -50,7 +50,7 @@ test('memoizes checked bounded bytes at one and five consumers and preserves mut
     });
     try {
         for (const lanes of [1, 5]) {
-            reads = [0, 0];
+            reads = [0, 0, 0];
             const measurement = measured(() => {
                 for (let lane = 0; lane < lanes; lane += 1) {
                     const binding = fixture.resolve();
@@ -59,8 +59,12 @@ test('memoizes checked bounded bytes at one and five consumers and preserves mut
                     binding.candidate_skill_ids.push('caller-only');
                     binding.reference_binding!.required_references[0].reference_sha256 = 'caller-only';
                 }
+                const custom = resolveCatalogReviewSkillBinding(['example'], fixture.repoRoot,
+                    { review_type: 'custom-quality', built_in: false });
+                assert.equal(custom.skill_sha256, expected.skill_sha256);
+                assert.equal(custom.content_scan?.inputs.length, 3);
             });
-            assert.deepEqual(reads, [2, 2], 'One strict descriptor read and one shared Q2 content capture per bounded input');
+            assert.deepEqual(reads, [1, 1, 1], 'Built-in and custom reviews share one payload capture per bounded input');
             const hashes = Object.entries(measurement.work).filter(([name]) => name.startsWith('file_hash:'));
             assert.equal(hashes.length, 3);
             assert.ok(hashes.every(([, count]) => count === 1));
@@ -68,7 +72,7 @@ test('memoizes checked bounded bytes at one and five consumers and preserves mut
     } finally { readMock.mock.restore(); }
 });
 
-test('retains consumed candidate absence until the final check rejects a new preferred entrypoint', t => {
+test('a preferred skill that appears during the call is refused at the end and used by the next call', t => {
     const fixture = createSkill(t);
     const preferred = path.join(fixture.skillsRoot, 'preferred');
     assert.throws(() => withInvocationReadObservation(() => {
@@ -81,7 +85,7 @@ test('retains consumed candidate absence until the final check rejects a new pre
     assert.equal(fixture.resolve(['preferred', 'example']).skill_id, 'preferred');
 });
 
-test('retains consumed non-file entrypoint kind and rejects its replacement by a file', t => {
+test('an entrypoint folder replaced by a file during the call is refused at the end', t => {
     const fixture = createSkill(t);
     const preferred = path.join(fixture.skillsRoot, 'preferred');
     const entrypoint = path.join(preferred, 'SKILL.md');
@@ -93,7 +97,7 @@ test('retains consumed non-file entrypoint kind and rejects its replacement by a
     }), /Invocation.*changed/iu);
 });
 
-test('registers optional metadata absence even when the markdown entrypoint already exists', t => {
+test('a skill metadata file that appears during the call is refused at the end', t => {
     const fixture = createSkill(t);
     assert.throws(() => withInvocationReadObservation(() => {
         assert.equal(fixture.resolve().reference_binding, undefined);
@@ -102,7 +106,7 @@ test('registers optional metadata absence even when the markdown entrypoint alre
     }), /Invocation.*changed/iu);
 });
 
-test('does not observe candidates after selection or undeclared optional reference files', t => {
+test('skills after the selected one and undeclared reference files are not tracked', t => {
     const fixture = createSkill(t, ['required.md']);
     withInvocationReadObservation(() => {
         const first = fixture.resolve(['example', 'unused']);
@@ -114,7 +118,7 @@ test('does not observe candidates after selection or undeclared optional referen
     });
 });
 
-test('registers selected entrypoint, metadata and required-reference byte changes independently', t => {
+test('a changed entrypoint, metadata file or required reference is refused at the end of the call', t => {
     for (const input of ['entrypoint', 'metadata', 'reference']) {
         const fixture = createSkill(t, ['required.md']);
         const file = input === 'entrypoint' ? fixture.entrypoint
@@ -127,7 +131,20 @@ test('registers selected entrypoint, metadata and required-reference byte change
     }
 });
 
-test('rejects same-byte required-reference replacement and reference-root junction substitution', t => {
+test('a new call reads changed skill files again', t => {
+    const fixture = createSkill(t, ['required.md']);
+    const first = withInvocationReadObservation(() => fixture.resolve());
+    fs.writeFileSync(path.join(fixture.referenceRoot, 'required.md'), 'Changed required lens.\n');
+    const next = withInvocationReadObservation(() => fixture.resolve());
+    assert.notEqual(next.reference_binding!.required_references[0].reference_sha256,
+        first.reference_binding!.required_references[0].reference_sha256);
+    fs.appendFileSync(fixture.entrypoint, 'Changed entrypoint.\n');
+    assert.notEqual(withInvocationReadObservation(() => fixture.resolve()).skill_sha256, first.skill_sha256);
+    fs.writeFileSync(fixture.metadataPath, JSON.stringify({ references: [] }));
+    assert.equal(withInvocationReadObservation(() => fixture.resolve()).reference_binding, undefined);
+});
+
+test('a required reference or reference folder replaced during the call is refused even with the same content', t => {
     for (const replacement of ['file', 'root']) {
         const fixture = createSkill(t, ['required.md']);
         const reference = path.join(fixture.referenceRoot, 'required.md');
@@ -149,7 +166,7 @@ test('rejects same-byte required-reference replacement and reference-root juncti
     }
 });
 
-test('preserves strict bounded reader errors for unchanged invalid inputs inside an invocation', t => {
+test('an oversized, missing, non-file or outside reference gives the same error inside a call', t => {
     for (const invalid of ['oversize', 'missing', 'directory', 'escape']) {
         const fixture = createSkill(t, ['required.md']);
         const reference = path.join(fixture.referenceRoot, 'required.md');
@@ -176,7 +193,7 @@ test('preserves strict bounded reader errors for unchanged invalid inputs inside
     }
 });
 
-test('hasSkillEntrypoint records absence and preserves lazy markdown versus JSON selection', t => {
+test('hasSkillEntrypoint ignores metadata beside a Markdown entrypoint and refuses an entrypoint that appears during the call', t => {
     const fixture = createSkill(t);
     withInvocationReadObservation(() => {
         assert.equal(hasSkillEntrypoint(fixture.skillRoot), true);

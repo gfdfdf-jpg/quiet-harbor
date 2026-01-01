@@ -81,6 +81,6 @@ export function handleBackupDeletionRequest(
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : 'Backup deletion was rejected.';
         recordOutcome('rejected', { error: message });
-        sendApiError(response, 409, message, 'backup_deletion_rejected');
+        sendApiError(response, 409, 'Backup deletion was rejected. See the local audit log.', 'backup_deletion_rejected');
     }
 }

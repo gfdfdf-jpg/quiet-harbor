@@ -317,13 +317,11 @@ test('buildReviewContextSections builds artifact from mock files', () => {
     assert.ok(result.artifact_text.includes('> Example section omitted'));
     assert.match(result.artifact_sha256!, /^[0-9a-f]{64}$/);
 
-    // Verify summary totals
     const summary = result.summary as Record<string, number>;
     assert.ok(summary.original_line_count > 0);
     assert.ok(summary.original_char_count > 0);
     assert.ok(summary.original_token_count_estimate > 0);
 
-    // Verify each file entry has content_sha256
     for (const entry of result.source_files) {
         assert.match(entry.content_sha256!, /^[0-9a-f]{64}$/);
     }

@@ -13,6 +13,7 @@ import {
 import * as gateHelpers from '../../../../gates/shared/helpers';
 import type { ReviewSkillBinding } from '../../../../gates/review-context/review-context-artifacts';
 import { reviewEvidenceRequiresFindingsValidation } from '../../../../gates/review-remediation/review-remediation-review-contract';
+import type { CurrentPassReviewEvidenceResult } from './review-context-flow-current-pass-reuse';
 
 const REVIEW_CONTEXT_TELEMETRY_LOCK_TIMEOUT_MS = 30000;
 const REVIEW_CONTEXT_TELEMETRY_LOCK_RETRY_MS = 10;
@@ -77,7 +78,12 @@ function buildTelemetryAppendOptions(options: {
     };
 }
 
-export async function emitCurrentPassReviewContextReuseAccepted(options: {
+type CurrentPassReviewEvidence = Omit<
+    CurrentPassReviewEvidenceResult,
+    'accepted' | 'reason' | 'reviewContextPath' | 'ruleContextArtifactPath' | 'tokenEconomyActive'
+>;
+
+interface CurrentPassReuseTelemetryOptions {
     repoRoot: string;
     taskId: string;
     reviewType: string;
@@ -85,46 +91,39 @@ export async function emitCurrentPassReviewContextReuseAccepted(options: {
     preflightPath: string;
     reviewContextPath: string;
     ruleContextArtifactPath: string | null;
-    currentPassReviewEvidence: {
-        reusedExistingReview: boolean;
-        preflightSha256: string | null;
-        reviewContextSha256: string | null;
-        receiptPath: string | null;
-        receiptSha256: string | null;
-        reviewArtifactPath: string | null;
-        reviewArtifactSha256: string | null;
-        findingsValidationArtifactPath: string | null;
-        findingsValidationArtifactSha256: string | null;
-        findingsDispositionArtifactPath: string | null;
-        findingsDispositionArtifactSha256: string | null;
-        findingsValidationRequired: boolean;
-        reviewerExecutionMode: string | null;
-        reviewerIdentity: string | null;
-        reviewRecordedSequence: number | null;
-        reviewRecordedEventSha256: string | null;
-        remediationMode: string | null;
-        remediationAuthoritativeDecisionSha256: string | null;
-        remediationClassificationSha256: string | null;
-        remediationAuthorityEligible: boolean;
-        requiresCurrentCycleMaterialization?: boolean;
-    };
+    currentPassReviewEvidence: CurrentPassReviewEvidence;
     telemetryLockTimeoutMs?: unknown;
     telemetryLockRetryMs?: unknown;
-}): Promise<void> {
-    const orchestratorRoot = gateHelpers.joinOrchestratorPath(options.repoRoot, '');
-    const preflightSha256 = gateHelpers.fileSha256(options.preflightPath);
-    const reviewContextSha256 = gateHelpers.fileSha256(options.reviewContextPath);
-    const receiptSha256 = options.currentPassReviewEvidence.receiptPath
-        ? gateHelpers.fileSha256(options.currentPassReviewEvidence.receiptPath)
+}
+
+interface CurrentPassEvidenceHashes {
+    preflightSha256: string;
+    reviewContextSha256: string;
+    receiptSha256: string;
+    reviewArtifactSha256: string;
+    findingsValidationArtifactSha256: string | null;
+    findingsDispositionArtifactSha256: string | null;
+}
+
+/** Hashes the accepted evidence again: what the event names must still be what was authenticated. */
+function hashUnchangedEvidence(
+    preflightPath: string,
+    reviewContextPath: string,
+    evidence: CurrentPassReviewEvidence
+): CurrentPassEvidenceHashes {
+    const preflightSha256 = gateHelpers.fileSha256(preflightPath);
+    const reviewContextSha256 = gateHelpers.fileSha256(reviewContextPath);
+    const receiptSha256 = evidence.receiptPath
+        ? gateHelpers.fileSha256(evidence.receiptPath)
         : null;
-    const reviewArtifactSha256 = options.currentPassReviewEvidence.reviewArtifactPath
-        ? gateHelpers.fileSha256(options.currentPassReviewEvidence.reviewArtifactPath)
+    const reviewArtifactSha256 = evidence.reviewArtifactPath
+        ? gateHelpers.fileSha256(evidence.reviewArtifactPath)
         : null;
-    const findingsValidationArtifactSha256 = options.currentPassReviewEvidence.findingsValidationArtifactPath
-        ? gateHelpers.fileSha256(options.currentPassReviewEvidence.findingsValidationArtifactPath)
+    const findingsValidationArtifactSha256 = evidence.findingsValidationArtifactPath
+        ? gateHelpers.fileSha256(evidence.findingsValidationArtifactPath)
         : null;
-    const findingsDispositionArtifactSha256 = options.currentPassReviewEvidence.findingsDispositionArtifactPath
-        ? gateHelpers.fileSha256(options.currentPassReviewEvidence.findingsDispositionArtifactPath)
+    const findingsDispositionArtifactSha256 = evidence.findingsDispositionArtifactPath
+        ? gateHelpers.fileSha256(evidence.findingsDispositionArtifactPath)
         : null;
     if (!preflightSha256 || !reviewContextSha256 || !receiptSha256 || !reviewArtifactSha256) {
         throw new Error(
@@ -132,25 +131,34 @@ export async function emitCurrentPassReviewContextReuseAccepted(options: {
         );
     }
     if (
-        preflightSha256 !== options.currentPassReviewEvidence.preflightSha256
-        || reviewContextSha256 !== options.currentPassReviewEvidence.reviewContextSha256
-        || receiptSha256 !== options.currentPassReviewEvidence.receiptSha256
-        || reviewArtifactSha256 !== options.currentPassReviewEvidence.reviewArtifactSha256
-        || findingsValidationArtifactSha256
-            !== options.currentPassReviewEvidence.findingsValidationArtifactSha256
-        || findingsDispositionArtifactSha256
-            !== options.currentPassReviewEvidence.findingsDispositionArtifactSha256
+        preflightSha256 !== evidence.preflightSha256
+        || reviewContextSha256 !== evidence.reviewContextSha256
+        || receiptSha256 !== evidence.receiptSha256
+        || reviewArtifactSha256 !== evidence.reviewArtifactSha256
+        || findingsValidationArtifactSha256 !== evidence.findingsValidationArtifactSha256
+        || findingsDispositionArtifactSha256 !== evidence.findingsDispositionArtifactSha256
     ) {
         throw new Error(
             'Current PASS review context reuse telemetry requires unchanged authenticated evidence hashes.'
         );
     }
-    const evidence = options.currentPassReviewEvidence;
+    return {
+        preflightSha256, reviewContextSha256, receiptSha256, reviewArtifactSha256,
+        findingsValidationArtifactSha256, findingsDispositionArtifactSha256
+    };
+}
+
+/** The findings evidence must be complete when the bound review output calls for it, and absent when it does not. */
+function assertFindingsEvidenceMatchesReviewOutput(
+    reviewContextPath: string,
+    evidence: CurrentPassReviewEvidence,
+    { findingsValidationArtifactSha256, findingsDispositionArtifactSha256 }: CurrentPassEvidenceHashes
+): void {
     let receipt: unknown;
     let reviewContext: unknown;
     try {
         receipt = readJsonFile(evidence.receiptPath || '');
-        reviewContext = readJsonFile(options.reviewContextPath);
+        reviewContext = readJsonFile(reviewContextPath);
     } catch {
         throw new Error(
             'Current PASS review context reuse telemetry requires readable receipt and review context JSON.'
@@ -187,6 +195,9 @@ export async function emitCurrentPassReviewContextReuseAccepted(options: {
             'Current PASS review context reuse telemetry findings evidence does not match the bound review output format.'
         );
     }
+}
+
+function assertAuthorityBindingsComplete(evidence: CurrentPassReviewEvidence): void {
     if (
         !evidence.reusedExistingReview
         && (
@@ -211,6 +222,54 @@ export async function emitCurrentPassReviewContextReuseAccepted(options: {
             'Current PASS review context reuse telemetry requires complete remediation authority bindings.'
         );
     }
+}
+
+function buildCurrentPassReuseDetails(
+    options: CurrentPassReuseTelemetryOptions,
+    hashes: CurrentPassEvidenceHashes
+): Record<string, unknown> {
+    const evidence = options.currentPassReviewEvidence;
+    return {
+        review_type: options.reviewType,
+        depth: options.depth,
+        preflight_path: gateHelpers.normalizePath(options.preflightPath),
+        preflight_sha256: hashes.preflightSha256,
+        output_path: gateHelpers.normalizePath(options.reviewContextPath),
+        review_context_path: gateHelpers.normalizePath(options.reviewContextPath),
+        review_context_sha256: hashes.reviewContextSha256,
+        review_context_artifact_path: options.ruleContextArtifactPath
+            ? gateHelpers.normalizePath(options.ruleContextArtifactPath)
+            : null,
+        current_pass_review_evidence: true,
+        ...(evidence.requiresCurrentCycleMaterialization ? { preserved_current_pass_origin: true } : {}),
+        review_reuse_evidence: evidence.reusedExistingReview ? 'REUSED' : 'FRESH',
+        reused_existing_review: evidence.reusedExistingReview,
+        receipt_path: gateHelpers.normalizePath(evidence.receiptPath),
+        receipt_sha256: hashes.receiptSha256,
+        review_artifact_path: gateHelpers.normalizePath(evidence.reviewArtifactPath),
+        review_artifact_sha256: hashes.reviewArtifactSha256,
+        findings_validation_artifact_path: gateHelpers.normalizePath(evidence.findingsValidationArtifactPath),
+        findings_validation_artifact_sha256: hashes.findingsValidationArtifactSha256,
+        findings_disposition_artifact_path: gateHelpers.normalizePath(evidence.findingsDispositionArtifactPath),
+        findings_disposition_artifact_sha256: hashes.findingsDispositionArtifactSha256,
+        findings_validation_required: evidence.findingsValidationRequired,
+        reviewer_execution_mode: evidence.reviewerExecutionMode,
+        reviewer_identity: evidence.reviewerIdentity,
+        review_recorded_sequence: evidence.reviewRecordedSequence,
+        review_recorded_event_sha256: evidence.reviewRecordedEventSha256,
+        remediation_mode: evidence.remediationMode,
+        remediation_authoritative_decision_sha256: evidence.remediationAuthoritativeDecisionSha256,
+        remediation_classification_sha256: evidence.remediationClassificationSha256,
+        remediation_authority_eligible: evidence.remediationAuthorityEligible
+    };
+}
+
+export async function emitCurrentPassReviewContextReuseAccepted(options: CurrentPassReuseTelemetryOptions): Promise<void> {
+    const orchestratorRoot = gateHelpers.joinOrchestratorPath(options.repoRoot, '');
+    const evidence = options.currentPassReviewEvidence;
+    const hashes = hashUnchangedEvidence(options.preflightPath, options.reviewContextPath, evidence);
+    assertFindingsEvidenceMatchesReviewOutput(options.reviewContextPath, evidence, hashes);
+    assertAuthorityBindingsComplete(evidence);
     const telemetryAppendOptions = buildTelemetryAppendOptions(options);
     await serializeReviewContextTelemetry(orchestratorRoot, options.taskId, async () => {
         assertReviewPreparationTelemetryCommitted(
@@ -220,47 +279,7 @@ export async function emitCurrentPassReviewContextReuseAccepted(options: {
                 'REVIEW_CONTEXT_REUSE_ACCEPTED',
                 'PASS',
                 'Current PASS review context reuse accepted.',
-                {
-                    review_type: options.reviewType,
-                    depth: options.depth,
-                    preflight_path: gateHelpers.normalizePath(options.preflightPath),
-                    preflight_sha256: preflightSha256,
-                    output_path: gateHelpers.normalizePath(options.reviewContextPath),
-                    review_context_path: gateHelpers.normalizePath(options.reviewContextPath),
-                    review_context_sha256: reviewContextSha256,
-                    review_context_artifact_path: options.ruleContextArtifactPath
-                        ? gateHelpers.normalizePath(options.ruleContextArtifactPath)
-                        : null,
-                    current_pass_review_evidence: true,
-                    ...(evidence.requiresCurrentCycleMaterialization ? { preserved_current_pass_origin: true } : {}),
-                    review_reuse_evidence: options.currentPassReviewEvidence.reusedExistingReview ? 'REUSED' : 'FRESH',
-                    reused_existing_review: options.currentPassReviewEvidence.reusedExistingReview,
-                    receipt_path: gateHelpers.normalizePath(options.currentPassReviewEvidence.receiptPath),
-                    receipt_sha256: receiptSha256,
-                    review_artifact_path: gateHelpers.normalizePath(
-                        options.currentPassReviewEvidence.reviewArtifactPath
-                    ),
-                    review_artifact_sha256: reviewArtifactSha256,
-                    findings_validation_artifact_path: gateHelpers.normalizePath(
-                        options.currentPassReviewEvidence.findingsValidationArtifactPath
-                    ),
-                    findings_validation_artifact_sha256: findingsValidationArtifactSha256,
-                    findings_disposition_artifact_path: gateHelpers.normalizePath(
-                        options.currentPassReviewEvidence.findingsDispositionArtifactPath
-                    ),
-                    findings_disposition_artifact_sha256: findingsDispositionArtifactSha256,
-                    findings_validation_required: evidence.findingsValidationRequired,
-                    reviewer_execution_mode: options.currentPassReviewEvidence.reviewerExecutionMode,
-                    reviewer_identity: options.currentPassReviewEvidence.reviewerIdentity,
-                    review_recorded_sequence: options.currentPassReviewEvidence.reviewRecordedSequence,
-                    review_recorded_event_sha256: options.currentPassReviewEvidence.reviewRecordedEventSha256,
-                    remediation_mode: options.currentPassReviewEvidence.remediationMode,
-                    remediation_authoritative_decision_sha256:
-                        options.currentPassReviewEvidence.remediationAuthoritativeDecisionSha256,
-                    remediation_classification_sha256:
-                        options.currentPassReviewEvidence.remediationClassificationSha256,
-                    remediation_authority_eligible: evidence.remediationAuthorityEligible
-                },
+                buildCurrentPassReuseDetails(options, hashes),
                 telemetryAppendOptions
             ),
             'REVIEW_CONTEXT_REUSE_ACCEPTED'

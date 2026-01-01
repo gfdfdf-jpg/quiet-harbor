@@ -128,6 +128,16 @@ export function processCleanupCandidates(
     for (const item of candidates) {
         let safePath = path.resolve(item.path);
         if (runtimeRoot) {
+            if (item.category === 'wip') {
+                if (!item.taskId || !isCanonicalTaskId(item.taskId)
+                    || safePath !== path.resolve(runtimeRoot, 'wip', item.taskId)) continue;
+                try {
+                    containedDirectory(path.dirname(runtimeRoot), path.join('runtime', 'wip', item.taskId));
+                } catch {
+                    // A link introduced after inventory can redirect even to another directory inside runtime.
+                    continue;
+                }
+            }
             try {
                 safePath = ensureWithinRoot(runtimeRoot, item.path, 'Cleanup candidate');
             } catch (error: unknown) {
@@ -164,18 +174,23 @@ export function processCleanupCandidates(
     return { removed, skipped, errors, totalFreedBytes };
 }
 
+function parsedLocalDate(parts: string[]): Date | null {
+    const [year, month, day, hour, minute, second, ms = 0] = parts.map(Number);
+    const date = new Date(year, month - 1, day, hour, minute, second, ms);
+    return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+        && date.getHours() === hour && date.getMinutes() === minute && date.getSeconds() === second ? date : null;
+}
+
 function parseTimestampName(name: string): Date | null {
     const match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(\d{3})$/.exec(name);
     if (!match) return null;
-    const [, year, month, day, hour, minute, second, ms] = match;
-    return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
+    return parsedLocalDate(match.slice(1));
 }
 
 function parseUpdateTimestampName(name: string): Date | null {
     const match = /^update-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(name);
     if (!match) return null;
-    const [, year, month, day, hour, minute, second] = match;
-    return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+    return parsedLocalDate(match.slice(1));
 }
 
 function collectCountOrAgeNamedEntries(
@@ -186,7 +201,9 @@ function collectCountOrAgeNamedEntries(
     now: Date,
     parseEntryDate: (name: string) => Date | null
 ): CleanupItem[] {
-    const entries = directoryEntries(dirPath);
+    const entries = directoryEntries(dirPath).filter(name =>
+        !['bundle-backups', 'update-rollbacks'].includes(category)
+        || (parseEntryDate(name) && fs.lstatSync(path.join(dirPath, name), { throwIfNoEntry: false })?.isDirectory()));
     const items: CleanupItem[] = [];
     const cutoff = ageCutoff(now, maxAgeDays);
     const excessCount = Math.max(0, entries.length - maxCount);
@@ -218,7 +235,9 @@ function collectTimestampedDirs(dirPath: string, category: string, maxCount: num
 }
 
 function collectUpdateNamedDirs(dirPath: string, category: string, maxCount: number, maxAgeDays: number, now: Date): CleanupItem[] {
-    return collectCountOrAgeNamedEntries(dirPath, category, maxCount, maxAgeDays, now, parseUpdateTimestampName);
+    return collectCountOrAgeNamedEntries(dirPath, category, maxCount, maxAgeDays, now, name =>
+        parseUpdateTimestampName(name) ?? (category === 'update-rollbacks' && name.startsWith('update-')
+            ? parseTimestampName(name.slice('update-'.length)) : null));
 }
 
 function collectAgedEntries(dirPath: string, category: string, maxAgeDays: number, now: Date,
@@ -285,7 +304,7 @@ function collectRuntimeRootTempFiles(runtimeDir: string, maxAgeDays: number, now
 
 function collectRuntimeTmp(tmpDir: string, maxAgeDays: number, now: Date, activeTaskIdsLower: ReadonlySet<string>): CleanupItem[] {
     const items = collectAgedEntries(tmpDir, 'tmp', maxAgeDays, now,
-        name => name !== 'reviews' && resolveRuntimeTmpTaskId(name) !== null && !isActiveTaskScratchName(name, activeTaskIdsLower));
+        name => name !== 'reviews' && !name.includes('-quality-checklist-') && resolveRuntimeTmpTaskId(name) !== null && !isActiveTaskScratchName(name, activeTaskIdsLower));
     const reviewScratchDir = path.join(tmpDir, 'reviews');
     const cutoff = ageCutoff(now, maxAgeDays);
 
@@ -439,6 +458,14 @@ export function buildCategorySummary(items: CleanupItem[]): Record<string, { cou
     return summary;
 }
 
+export function collectUpdateBackupCandidates(runtimeDir: string, policy: RetentionPolicy, now: Date): CleanupItem[] {
+    const standardPaths = resolveRuntimeCleanupStandardPaths(runtimeDir);
+    return [
+        ...collectTimestampedDirs(standardPaths.bundleBackupsDir, 'bundle-backups', policy.maxBundleBackups, policy.maxAgeDays, now),
+        ...collectUpdateNamedDirs(standardPaths.updateRollbacksDir, 'update-rollbacks', policy.maxUpdateRollbacks, policy.maxAgeDays, now)
+    ];
+}
+
 export function collectStandardCandidates(
     runtimeDir: string,
     policy: RetentionPolicy,
@@ -450,7 +477,7 @@ export function collectStandardCandidates(
 
     return [
         ...collectTimestampedDirs(standardPaths.backupsDir, 'backups', policy.maxBackups, policy.maxAgeDays, now),
-        ...collectTimestampedDirs(standardPaths.bundleBackupsDir, 'bundle-backups', policy.maxBundleBackups, policy.maxAgeDays, now),
+        ...collectUpdateBackupCandidates(runtimeDir, policy, now),
         ...collectOrphanedCompletenessCaches(standardPaths.taskEventsDir, activeTaskIds),
         ...collectRuntimeRootTempFiles(runtimeDir, policy.maxAgeDays, now, activeTaskIdsLower),
         ...collectRuntimeTmp(standardPaths.tmpDir, policy.maxAgeDays, now, activeTaskIdsLower),
@@ -458,7 +485,6 @@ export function collectStandardCandidates(
         ...collectAgedEntries(standardPaths.cacheDir, 'cache', policy.maxAgeDays, now),
         ...collectAgedEntries(standardPaths.reportsDir, 'reports', policy.maxAgeDays, now),
         ...collectAgedEntries(standardPaths.updateTempDir, 'update-temp', policy.maxAgeDays, now),
-        ...collectUpdateNamedDirs(standardPaths.updateRollbacksDir, 'update-rollbacks', policy.maxUpdateRollbacks, policy.maxAgeDays, now),
         ...collectUpdateNamedDirs(standardPaths.updateReportsDir, 'update-reports', policy.maxUpdateReports, policy.maxAgeDays, now)
     ];
 }

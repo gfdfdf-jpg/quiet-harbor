@@ -3,14 +3,16 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import * as childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createBundleSourceFixture } from '../../bundle-source-fixtures';
 import { findRepoRoot } from '../../materialization/install-workspace-builder';
 
 import {
     SETUP_DEFINITIONS,
     getSetupAnswerDefaults,
+    collectSetupAnswersInteractively,
     buildSetupHandoffText,
-    buildSetupStepsText,
     handleSetup
 } from '../../../../src/cli/commands/setup';
 import { evaluateProtectedControlPlaneManifest } from '../../../../src/gates/shared';
@@ -28,7 +30,12 @@ import {
 } from '../../../../src/core/workflow-config';
 import { quoteCommandValue } from '../../../../src/core/command-quoting';
 import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../../../src/core/project-memory-rollout';
-import { parseOptions } from '../../../../src/cli/commands/cli-helpers';
+import { parseOptions, type PromptSingleSelectConfig } from '../../../../src/cli/commands/cli-helpers';
+import {
+    latestReleasedRetiredSkillCopy,
+    readTree,
+    writeRetiredSkillCopy
+} from '../../runtime/retired-skill-fixtures';
 
 const INIT_ANSWERS_RELATIVE_PATH = resolveInitAnswersRelativePath();
 const TEST_COMPILE_GATE_COMMAND = 'npm run build';
@@ -197,6 +204,22 @@ test('--claude-full-access aliases to claudeOrchestratorFullAccess', () => {
     assert.equal(options.claudeOrchestratorFullAccess, 'yes');
 });
 
+for (const [tty, args, subtitle] of [
+    [true, [], 'Answer the setup questions for your workspace.'],
+    [true, ['--no-prompt'], 'Running in non-interactive mode with provided/default answers.'],
+    [false, [], 'Interactive prompts are unavailable in this terminal. Falling back to script-managed setup.']
+] as const) {
+    test(`handleSetup prints "${subtitle}"`, async (context) => {
+        const cliHelpers = require('../../../../src/cli/commands/cli-helpers');
+        context.mock.method(cliHelpers, 'supportsInteractivePrompts', () => tty);
+        context.mock.method(cliHelpers, 'acquireSourceRoot', () => { throw new Error('stop after banner'); });
+        const lines = await captureConsoleLogs(() => assert.rejects(
+            handleSetup([...args], { name: 'garda', version: '0' }, '.'), /stop after banner/
+        ));
+        assert.ok(lines.map(stripAnsi).includes(subtitle));
+    });
+}
+
 test('getSetupAnswerDefaults returns sensible defaults for empty workspace', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-defaults-'));
     try {
@@ -212,6 +235,56 @@ test('getSetupAnswerDefaults returns sensible defaults for empty workspace', () 
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('Codex-only interactive setup defaults to AGENTS.md and skips Claude and token-economy prompts', async (context) => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-prompts-'));
+    context.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    const cliHelpers = require('../../../../src/cli/commands/cli-helpers');
+    const prompts: PromptSingleSelectConfig[] = [];
+    context.mock.method(cliHelpers, 'promptTextInput', async (_title: string, defaultValue: string) => defaultValue);
+    context.mock.method(cliHelpers, 'promptSingleSelect', async (prompt: PromptSingleSelectConfig) => {
+        prompts.push(prompt);
+        return prompt.defaultValue;
+    });
+
+    const answers = await collectSetupAnswersInteractively(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH, {});
+
+    assert.deepEqual(prompts.map(prompt => prompt.title), [
+        'Set default response brevity',
+        'Set no-auto-commit guard mode'
+    ]);
+    assert.equal(answers.sourceOfTruth, 'Codex');
+    assert.equal(answers.activeAgentFiles, 'AGENTS.md');
+});
+
+test('interactive setup asks about permissions when Claude is selected or saved as an active file', async (context) => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-prompts-'));
+    context.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    const answersPath = path.join(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH);
+    const cliHelpers = require('../../../../src/cli/commands/cli-helpers');
+    const permissionsQuestion = 'Allow Claude Code to run Garda, git diff/log and grep without asking each time?';
+    const prompts: string[] = [];
+    context.mock.method(cliHelpers, 'promptTextInput', async (_title: string, defaultValue: string) => defaultValue);
+    context.mock.method(cliHelpers, 'promptSingleSelect', async (prompt: PromptSingleSelectConfig) => {
+        prompts.push(prompt.title);
+        if (prompt.title === permissionsQuestion) return 'true';
+        return prompt.defaultValue;
+    });
+
+    const freshAnswers = await collectSetupAnswersInteractively(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH, { sourceOfTruth: 'Claude' });
+    // CLAUDE.md imports AGENTS.md, so selecting Claude keeps AGENTS.md active too.
+    assert.equal(freshAnswers.activeAgentFiles, 'CLAUDE.md, AGENTS.md');
+    assert.equal(freshAnswers.claudeOrchestratorFullAccess, 'true');
+    assert.equal(prompts.at(-1), permissionsQuestion);
+
+    fs.mkdirSync(path.dirname(answersPath), { recursive: true });
+    fs.writeFileSync(answersPath, JSON.stringify({ ActiveAgentFiles: 'AGENTS.md, CLAUDE.md', TokenEconomyEnabled: 'false' }));
+    prompts.length = 0;
+    const savedAnswers = await collectSetupAnswersInteractively(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH, {});
+    assert.equal(savedAnswers.activeAgentFiles, 'CLAUDE.md, AGENTS.md');
+    assert.equal(savedAnswers.tokenEconomyEnabled, false);
+    assert.equal(prompts.at(-1), permissionsQuestion);
 });
 
 test('getSetupAnswerDefaults respects CLI options over defaults', () => {
@@ -295,7 +368,7 @@ test('getSetupAnswerDefaults CLI options override existing init answers', () => 
         });
         assert.equal(defaults.assistantLanguage, 'Deutsch');
         assert.equal(defaults.sourceOfTruth, 'Claude');
-        assert.equal(defaults.activeAgentFiles, 'CLAUDE.md');
+        assert.equal(defaults.activeAgentFiles, 'CLAUDE.md, AGENTS.md');
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -408,7 +481,7 @@ test('handleSetup --no-prompt preserves existing active agent files and remateri
         assert.equal(persistedAnswers.ActiveAgentFiles, 'CLAUDE.md, AGENTS.md, .antigravity/rules.md');
         assert.equal(persistedAnswers.ProviderMinimalism, 'false');
         assert.deepEqual(workflowConfig.review_execution_policy, {
-            mode: 'strict_sequential'
+            mode: 'code_first_optional'
         });
         assert.ok(fs.existsSync(path.join(workspaceRoot, 'CLAUDE.md')));
         assert.ok(fs.existsSync(path.join(workspaceRoot, 'AGENTS.md')));
@@ -484,7 +557,7 @@ test('handleSetup preserves project-specific compile gate command during contrac
         });
 
         const historicalCommands = fs.readFileSync(path.join(findRepoRoot(),
-            'tests/node/fixtures/online-sample-installed-rules/40-commands.md'), 'utf8');
+            'tests/node/fixtures/earlier-installed-rules/40-commands.md'), 'utf8');
         fs.writeFileSync(commandsPath, historicalCommands.replace(
             /(^### Compile Gate \(Mandatory\)\r?\n\x60\x60\x60bash\r?\n)[\s\S]*?(\r?\n\x60\x60\x60)/mu,
             (_raw: string, head: string, tail: string) => head + '.\\gradlew.bat clean testClasses --console=plain' + tail
@@ -508,7 +581,7 @@ test('handleSetup preserves project-specific compile gate command during contrac
         assert.equal(workflowConfig.compile_gate.command, '.\\gradlew.bat clean testClasses --console=plain');
         assert.ok(!/```bash\r?\nnpm run build\r?\n```/.test(compileSection));
         assert.ok(compileSection.includes('must be a compile/build/type-check command'));
-        assert.ok(compileSection.includes('Do not use full-suite test commands here'));
+        assert.ok(compileSection.includes('Do not use test commands here'));
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -999,16 +1072,16 @@ test('handleSetup reports workflow-config template fallback when preserved refre
         });
 
         const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8'));
-        assert.equal(workflowConfig.full_suite_validation.enabled, false);
+        assert.equal(workflowConfig.full_suite_validation.enabled, true);
         assert.equal(workflowConfig.review_cycle_guard.max_failed_non_test_reviews, 10);
         assert.equal(workflowConfig.review_cycle_guard.max_total_non_test_reviews, 30);
         const initReport = readInitReport(workspaceRoot);
         const refreshText = refreshOutput.join('\n');
-        assert.ok(refreshText.includes(`WorkflowConfigMerge: live_config_missing_template_applied path=${DEFAULT_BUNDLE_NAME}/live/config/workflow-config.json full_suite_validation.enabled=false`));
+        assert.ok(refreshText.includes(`WorkflowConfigMerge: live_config_missing_template_applied path=${DEFAULT_BUNDLE_NAME}/live/config/workflow-config.json full_suite_validation.enabled=true`));
         assert.ok(refreshText.includes('review_cycle_guard.max_failed_non_test_reviews=10 review_cycle_guard.max_total_non_test_reviews=30 review_cycle_guard.limit_status=template_default_applied'));
         assert.ok(initReport.includes('Workflow config merge status: live_config_missing_template_applied'));
         assert.ok(initReport.includes(`path=${DEFAULT_BUNDLE_NAME}/live/config/workflow-config.json`));
-        assert.ok(initReport.includes('full_suite_validation.enabled=false'));
+        assert.ok(initReport.includes('full_suite_validation.enabled=true'));
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -1082,7 +1155,7 @@ test('handleSetup preserves workflow-config and rejects refresh with a non-objec
     }
 });
 
-test('handleSetup materializes strict_sequential review_execution_policy for a fresh workspace', async (context) => {
+test('handleSetup materializes code_first_optional review_execution_policy for a fresh workspace', async (context) => {
     const repoRoot = createBundleSourceFixture(context);
     const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
     const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-workflow-config-fresh-default-'));
@@ -1099,7 +1172,7 @@ test('handleSetup materializes strict_sequential review_execution_policy for a f
 
         const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8'));
         assert.deepEqual(workflowConfig.review_execution_policy, {
-            mode: 'strict_sequential'
+            mode: 'code_first_optional'
         });
         assert.equal(workflowConfig.compile_gate.command, UNCONFIGURED_COMPILE_GATE_COMMAND);
         assert.equal(workflowConfig.scope_budget_guard.action, 'WARN_ONLY');
@@ -1368,7 +1441,7 @@ test('buildSetupHandoffText renders compact report labels in English while prese
     const text = buildSetupHandoffText(snapshot as unknown as StatusSnapshot);
     assert.ok(text.includes('Setup handoff'));
     assert.ok(text.includes('Language: Russian (pending confirmation)'));
-    assert.ok(text.includes('Mandatory full-suite: enabled'));
+    assert.ok(text.includes("Task tests: enabled (only this task's tests, full suite not required)"));
     assert.ok(text.includes('Latest update notice: 1.2.3'));
 });
 
@@ -1386,7 +1459,7 @@ test('buildSetupHandoffText does not infer a locale from German assistant langua
     assert.ok(text.includes('Language: Deutsch (normalized)'));
     assert.ok(text.includes('Review mode: mandatory orchestrator gates'));
     assert.ok(text.includes('Optional skills: ask during AGENT_INIT_PROMPT'));
-    assert.ok(text.includes('Mandatory full-suite: disabled'));
+    assert.ok(text.includes('Task tests: disabled (no tests required)'));
     assert.ok(text.includes('Latest update notice: 1.2.3'));
 });
 
@@ -1443,30 +1516,144 @@ test('buildSetupHandoffText omits active agent files when null', () => {
     assert.ok(text.includes('Agent Initialization'));
 });
 
-test('buildSetupStepsText includes step markers for interactive', () => {
-    const text = buildSetupStepsText('/workspace', true, true);
-    assert.ok(text.includes('You will be asked 6 control questions'));
-    assert.ok(text.includes('[1/3] Deploy bundle'));
-    assert.ok(text.includes('[2/3] Collect or reuse init answers'));
-    assert.ok(text.includes('[3/3] Run install and prepare agent handoff'));
+test('handleSetup removes an unmodified retired skill copy after install and keeps a modified one; dry-run only plans', async (context) => {
+    const repoRoot = createBundleSourceFixture(context);
+    const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-retired-skills-'));
+    context.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    const bundleRoot = path.join(workspaceRoot, DEFAULT_BUNDLE_NAME);
+    fs.mkdirSync(path.join(workspaceRoot, '.git'), { recursive: true });
+    await captureConsoleLogs(async () => {
+        await handleSetup(['--target-root', workspaceRoot, '--no-prompt', '--skip-verify', '--skip-manifest-validation', '--source-of-truth', 'Codex'],
+            packageJson, repoRoot);
+    });
+    materializeProjectCommands(bundleRoot);
+    const shippedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration'));
+    const modifiedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration-depth1'));
+    fs.writeFileSync(path.join(modifiedRoot, 'local-notes.md'), 'Project-owned note.\n');
+    const shippedBefore = readTree(shippedRoot);
+    const modifiedBefore = readTree(modifiedRoot);
+
+    const planned = await captureConsoleLogs(async () => {
+        await handleSetup(['--target-root', workspaceRoot, '--no-prompt', '--dry-run', '--skip-manifest-validation', '--preserve-agent-state'],
+            packageJson, repoRoot);
+    });
+    assert.deepEqual(readTree(shippedRoot), shippedBefore);
+    assert.ok(planned.includes('RetiredSkills (dry-run plan; nothing changed):'), planned.join('\n'));
+    assert.ok(planned.includes('  orchestration: would remove (unmodified copy shipped by an earlier release)'), planned.join('\n'));
+
+    const applied = await captureConsoleLogs(async () => {
+        await handleSetup(['--target-root', workspaceRoot, '--no-prompt', '--verify', '--skip-manifest-validation', '--preserve-agent-state'],
+            packageJson, repoRoot);
+    });
+    assert.equal(fs.existsSync(shippedRoot), false);
+    assert.deepEqual(readTree(modifiedRoot), modifiedBefore);
+    assert.ok(applied.includes('RetiredSkills:'), applied.join('\n'));
+    assert.ok(applied.includes('  orchestration: removed (unmodified copy shipped by an earlier release)'), applied.join('\n'));
+    assert.ok(applied.some((line) => line.startsWith('  orchestration-depth1: kept (modified or unrecognised copy; ignored and still content-scanned (')),
+        applied.join('\n'));
+    assert.ok(applied.includes('Verify: PASS'), applied.join('\n'));
 });
 
-test('buildSetupStepsText shows non-interactive message for no-prompt', () => {
-    const text = buildSetupStepsText('/workspace', false, false);
-    assert.ok(text.includes('Running in non-interactive mode'));
+/** Every file (with its content hash) and directory under root. */
+function listWorkspaceWithHashes(root: string): string[] {
+    return fs.readdirSync(root, { recursive: true, encoding: 'utf8' }).map((relativePath) => {
+        const fullPath = path.join(root, relativePath);
+        const entry = relativePath.replace(/\\/g, '/');
+        return fs.statSync(fullPath).isDirectory()
+            ? `${entry}/`
+            : `${entry} ${createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex')}`;
+    }).sort();
+}
+
+function assertDryRunOutput(lines: string[]): void {
+    const output = stripAnsi(lines.join('\n'));
+    assert.ok(output.includes('Setup: DRY_RUN'), output);
+    assert.ok(output.includes('ManifestValidation: PASS'), output);
+    assert.ok(output.includes('Setup dry run'), output);
+    assert.ok(output.includes('Nothing was changed'), output);
+    assert.doesNotMatch(output, /Setup complete|Primary setup finished|Setup: PASSED|GARDA_AGENT_HANDOFF|agent initialization\./);
+}
+
+/** A git project whose own files the install would change, so a preview has to plan their backups. */
+function writeFilesInstallWouldBackUp(workspaceRoot: string): void {
+    childProcess.execFileSync('git', ['init', '--quiet', workspaceRoot], { windowsHide: true, timeout: 30_000 });
+    fs.mkdirSync(path.join(workspaceRoot, '.vscode'), { recursive: true });
+    fs.mkdirSync(path.join(workspaceRoot, '.git', 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(workspaceRoot, '.vscode', 'settings.json'), '{}\n');
+    fs.writeFileSync(path.join(workspaceRoot, 'CLAUDE.md'), '# My rules\n');
+    fs.writeFileSync(path.join(workspaceRoot, '.gitignore'), 'node_modules/\n');
+    fs.writeFileSync(path.join(workspaceRoot, '.git', 'hooks', 'pre-commit'), '#!/usr/bin/env bash\necho mine\n');
+}
+
+test('handleSetup --dry-run leaves a deployed project unchanged and refuses like setup while a task is active', async (context) => {
+    const repoRoot = createBundleSourceFixture(context);
+    const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-dry-run-deployed-'));
+    context.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    const baseArgs = ['--target-root', workspaceRoot, '--no-prompt', '--source-of-truth', 'Claude'];
+    childProcess.execFileSync('git', ['init', '--quiet', workspaceRoot], { windowsHide: true, timeout: 30_000 });
+    await captureConsoleLogs(() => handleSetup([...baseArgs, '--skip-verify'], packageJson, repoRoot));
+    const bundleRoot = path.join(workspaceRoot, DEFAULT_BUNDLE_NAME);
+    fs.writeFileSync(path.join(bundleRoot, 'VERSION'), '0.0.0-local-edit\n');
+    fs.appendFileSync(path.join(bundleRoot, 'HOW_TO.md'), 'local edit\n');
+    writeFilesInstallWouldBackUp(workspaceRoot);
+    const dryRunArgs = [...baseArgs, '--dry-run', '--verify', '--assistant-language', 'German'];
+    let before = listWorkspaceWithHashes(workspaceRoot);
+
+    const lines = await captureConsoleLogs(() => handleSetup(dryRunArgs, packageJson, repoRoot));
+
+    assert.deepEqual(listWorkspaceWithHashes(workspaceRoot), before);
+    assertDryRunOutput(lines);
+    assert.ok(!lines.join('\n').includes('0.0.0-local-edit'), 'the preview shows the launched version');
+
+    fs.writeFileSync(path.join(workspaceRoot, 'TASK.md'), [
+        '## Active Queue', '',
+        '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+        '| T-001 | IN_PROGRESS | P1 | code | Working | agent | - | balanced | - |', ''
+    ].join('\n'));
+    before = listWorkspaceWithHashes(workspaceRoot);
+    await assert.rejects(
+        captureConsoleLogs(() => handleSetup(dryRunArgs, packageJson, repoRoot)),
+        /Update refused because the project has active tasks\.\n- T-001/
+    );
+    assert.deepEqual(listWorkspaceWithHashes(workspaceRoot), before);
 });
 
-test('buildSetupStepsText shows fallback message for non-TTY interactive', () => {
-    const text = buildSetupStepsText('/workspace', false, true);
-    assert.ok(text.includes('Interactive prompts are unavailable'));
+test('handleSetup --dry-run writes nothing into a project without Garda', async (context) => {
+    const repoRoot = createBundleSourceFixture(context);
+    const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-dry-run-empty-'));
+    context.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    writeFilesInstallWouldBackUp(workspaceRoot);
+    const before = listWorkspaceWithHashes(workspaceRoot);
+
+    const lines = await captureConsoleLogs(() => handleSetup([
+        '--target-root', workspaceRoot, '--no-prompt', '--dry-run',
+        '--source-of-truth', 'Claude', '--claude-full-access', 'yes'
+    ], packageJson, repoRoot));
+
+    assert.deepEqual(listWorkspaceWithHashes(workspaceRoot), before);
+    assertDryRunOutput(lines);
 });
 
-test('buildSetupStepsText includes project path', () => {
-    const text = buildSetupStepsText('/workspace', true, true);
-    assert.ok(text.includes('Project: /workspace'));
-});
+test('handleSetup --dry-run writes nothing when a source checkout runs it on itself', async (context) => {
+    const repoRoot = createBundleSourceFixture(context);
+    const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const args = ['--target-root', repoRoot, '--no-prompt', '--enforce-no-auto-commit', 'false'];
+    for (const deployed of [false, true]) {
+        if (deployed) {
+            await captureConsoleLogs(() => handleSetup([...args, '--skip-verify'], packageJson, repoRoot));
+            fs.writeFileSync(path.join(repoRoot, DEFAULT_BUNDLE_NAME, 'VERSION'), '0.0.0-local-edit\n');
+        }
+        const before = listWorkspaceWithHashes(repoRoot);
 
-test('buildSetupStepsText includes bundle path', () => {
-    const text = buildSetupStepsText('/workspace', true, true);
-    assert.ok(text.includes('BundlePath:'));
+        const dryRun = captureConsoleLogs(() => handleSetup([...args, '--dry-run'], packageJson, repoRoot));
+
+        // Without a deployed bundle there is nothing to preview from: the checkout is not a project of its own bundle.
+        if (deployed) assertDryRunOutput(await dryRun);
+        else await assert.rejects(dryRun, /TargetRoot points to orchestrator bundle directory/);
+        assert.deepEqual(listWorkspaceWithHashes(repoRoot), before);
+    }
 });

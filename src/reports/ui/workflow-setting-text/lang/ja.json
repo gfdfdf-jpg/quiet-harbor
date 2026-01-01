@@ -107,22 +107,22 @@
   },
   "compile-gate-command": {
     "label": "compile-gate コマンド",
-    "description": "コンパイル／ビルド／型チェック検証で compile-gate が実行するコマンド。workflow-config で未設定の場合、プロジェクト固有のコマンドが設定されるまで compile-gate は fail-closed で終了します。"
+    "description": "コンパイル／ビルド／型チェック検証で compile-gate が実行するコマンド。workflow-config で未設定の場合、プロジェクト固有のコマンドが設定されるまで compile-gate は fail-closed で終了します。 ローカル UI での変更はタスクのテスト設定と同じ監査対象の `garda workflow set` を使用し、明示的な確認が必要です。"
   },
   "compile-gate-command-fallback": {
     "description": "workflow-config で未設定です。プロジェクト固有のコマンドが設定されるまで compile-gate は fail-closed で終了します。"
   },
   "full-suite-enabled": {
-    "label": "フルスイート検証の必須化",
-    "description": "設定済みのフルスイートテストコマンドをタスクのライフサイクルに含めるかどうかを制御します。",
+    "label": "タスクのテスト検証の必須化",
+    "description": "設定済みのタスクのテストコマンドをタスクのライフサイクルに含めるかどうかを制御します。",
     "options": {
       "true": {
         "label": "有効",
-        "description": "設定済みのフルスイートコマンドはタスクのライフサイクルで必須です。"
+        "description": "設定済みのタスクのテストコマンドはタスクのライフサイクルで必須です。"
       },
       "false": {
         "label": "無効",
-        "description": "他のワークフロー経路で要求されない限り、フルスイートゲートはスキップされます。"
+        "description": "他のワークフロー経路で要求されない限り、タスクのテストゲートはスキップされます。"
       }
     }
   },
@@ -141,24 +141,24 @@
     }
   },
   "full-suite-command": {
-    "label": "フルスイートコマンド",
-    "description": "フルスイート検証が必須のときにフルスイートゲートが実行するコマンド。"
+    "label": "タスクのテストコマンド",
+    "description": "タスクのテスト検証が必須のときにタスクのテストゲートが実行するコマンド。"
   },
   "full-suite-timeout-ms": {
-    "label": "フルスイートのタイムアウト",
-    "description": "フルスイートコマンドの最大実行時間（ミリ秒）。"
+    "label": "タスクのテストのタイムアウト",
+    "description": "タスクのテストコマンドの最大実行時間（ミリ秒）。"
   },
   "full-suite-green-summary-max-lines": {
-    "label": "成功時フルスイート要約の行数",
-    "description": "コンパクトなタスク証跡に残す成功時フルスイート出力の行数。"
+    "label": "成功時タスクのテスト要約の行数",
+    "description": "コンパクトなタスク証跡に残す成功時タスクのテスト出力の行数。"
   },
   "full-suite-red-failure-chunk-lines": {
     "label": "失敗出力チャンクの行数",
-    "description": "コンパクトな失敗チャンクごとに保持する失敗時フルスイート出力の行数。"
+    "description": "コンパクトな失敗チャンクごとに保持する失敗時タスクのテスト出力の行数。"
   },
   "full-suite-out-of-scope-failure-policy": {
     "label": "スコープ外失敗の扱い",
-    "description": "フルスイート出力に現在のタスクスコープ外の失敗が含まれる場合のワークフローの動作。",
+    "description": "タスクのテスト出力に現在のタスクスコープ外の失敗が含まれる場合のワークフローの動作。",
     "options": {
       "AUDIT_AND_BLOCK": {
         "label": "記録してブロック",
@@ -171,20 +171,20 @@
     }
   },
   "full-suite-placement": {
-    "label": "フルスイートの実行位置",
-    "description": "タスクのライフサイクル内で必須フルスイートゲートを実行するタイミング。",
+    "label": "タスクのテストの実行位置",
+    "description": "タスクのライフサイクル内で必須タスクのテストゲートを実行するタイミング。",
     "options": {
       "after_compile_before_reviews": {
         "label": "コンパイル後、レビュー前",
-        "description": "コンパイル成功後、レビュー作業開始前にフルスイートを実行します。"
+        "description": "コンパイル成功後、レビュー作業開始前にタスクのテストを実行します。"
       },
       "before_test_review": {
         "label": "テストレビュー前",
-        "description": "テストレビューレーンが証跡を必要とする直前にフルスイートを実行します。"
+        "description": "テストレビューレーンが証跡を必要とする直前にタスクのテストを実行します。"
       },
       "before_completion": {
         "label": "完了前",
-        "description": "最終完了経路までフルスイートの実行を遅延します。"
+        "description": "最終完了経路までタスクのテストの実行を遅延します。"
       }
     }
   },
@@ -202,7 +202,7 @@
       },
       "code_first_optional": {
         "label": "オプションはコード優先",
-        "description": "API、パフォーマンス、インフラ、依存関係はコード PASS を待ちます。テストはすべての必須上流レビューの下流に残ります。"
+        "description": "コードレビューが最初に実行されます。コード PASS の後、他のすべての必須専門レビューが並列で実行されます。テストはすべての必須上流レビューの下流に残ります。"
       },
       "strict_sequential": {
         "label": "厳密な逐次実行",
@@ -288,7 +288,7 @@
   },
   "review-cycle-max-failed-non-test-reviews": {
     "label": "失敗非テストレビュー上限",
-    "description": "レビューサイクルガードが反応するまでの失敗した非テストレビュー試行数の上限。"
+    "description": "レビューサイクルガードが反応するまでの失敗した非テストレビュー試行数の上限。並列レビューモード（strict_sequential 以外のすべて）では、実効上限はこの値 × 1.5 を切り上げた値になります。"
   },
   "review-cycle-max-total-non-test-reviews": {
     "label": "非テストレビュー合計上限",
@@ -474,22 +474,22 @@
     }
   },
   "full-suite-timeout-blocker": {
-    "label": "full-suite タイムアウトブロッカー",
-    "description": "full-suite のタイムアウトが繰り返されたとき、タスクをブロックして修復タスクを提案するか、最終警告として継続するかを制御します。",
+    "label": "タスクのテストタイムアウトブロッカー",
+    "description": "タスクのテストのタイムアウトが繰り返されたとき、タスクをブロックして修復タスクを提案するか、最終警告として継続するかを制御します。",
     "options": {
       "true": {
         "label": "true",
-        "description": "繰り返しの full-suite タイムアウトはタスク完了をブロックし、修復タスクを提案します。"
+        "description": "繰り返しのタスクのテストタイムアウトはタスク完了をブロックし、修復タスクを提案します。"
       },
       "false": {
         "label": "false",
-        "description": "繰り返しの full-suite タイムアウトは警告として報告され、完了をブロックしません。"
+        "description": "繰り返しのタスクのテストタイムアウトは警告として報告され、完了をブロックしません。"
       }
     }
   },
   "full-suite-timeout-retry-count": {
-    "label": "full-suite タイムアウト再試行",
-    "description": "タイムアウト後、タイムアウトポリシー適用前に full-suite コマンドを再試行する回数。"
+    "label": "タスクのテストタイムアウト再試行",
+    "description": "タイムアウト後、タイムアウトポリシー適用前に タスクのテストコマンドを再試行する回数。"
   },
   "optional-checks-enabled": {
     "label": "任意の品質チェック",
@@ -497,11 +497,11 @@
     "options": {
       "true": {
         "label": "オン",
-        "description": "高コストなゲートの前に、設定済みの助言的セルフチェック規則を実行します。"
+        "description": "チェックリストの証跡が必要な場合、エージェントはコンパイル、レビュー、またはタスクのテストの前に、設定済みの助言的セルフチェックを実行します。"
       },
       "false": {
         "label": "オフ",
-        "description": "任意の quality-checklist ゲートをスキップしますが、必須のコンパイル、レビュー、フルスイートゲートは置き換えません。"
+        "description": "任意の quality-checklist ゲートをスキップしますが、必須のコンパイル、レビュー、タスクのテストゲートは置き換えません。"
       }
     }
   },
@@ -586,6 +586,20 @@
       "false": {
         "label": "オフ",
         "description": "全子タスクの受入後に自動完了します。"
+      }
+    }
+  },
+  "review-delegation-no-delegate": {
+    "label": "レビュー委任を無効化",
+    "description": "オンにすると、必須レビューをレビュアーエージェントに委任できず、タスクとレビューのゲートはレビューを実行せずに安全に停止します。",
+    "options": {
+      "true": {
+        "label": "オン",
+        "description": "レビュー委任はオフです。レビューが必要なゲートは停止します。"
+      },
+      "false": {
+        "label": "オフ",
+        "description": "必須レビューはレビュアーエージェントに委任されます。"
       }
     }
   }

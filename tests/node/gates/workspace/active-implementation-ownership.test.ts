@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { readInvocationVerifiedEventIndex } from '../../../../src/gate-runtime/timeline/task-events-integrity';
 import { acquireFilesystemLock, releaseFilesystemLock } from '../../../../src/gate-runtime/task-events-locking';
 import { buildNoOpArtifact } from '../../../../src/gates/task-mode/no-op';
 import { fileSha256 } from '../../../../src/gates/shared/helpers';
@@ -14,12 +17,14 @@ import { serializeTaskPlan, validateTaskPlan } from '../../../../src/schemas/tas
 import { withTaskPlanMutationLock } from '../../../../src/core/task-plan-save';
 import { OPERATOR_CONFIRMATION_MAX_AGE_MS } from '../../../../src/core/operator-confirmation';
 import { captureDirtyWorkspaceBaseline, deriveProtectedDirtyWorkspaceScope, detectProtectedDirtyWorkspaceDrift } from '../../../../src/gates/workspace/dirty-worktree-protection';
+import { resolveNextStep } from '../../../../src/gates/next-step';
+import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
 import { buildEnterTaskModeCommand } from '../../../../src/gates/next-step/next-step-lifecycle-command-builders';
-import { resolveNextStepStartupRoute } from '../../../../src/gates/next-step/next-step-startup-routing';
 
 import {
     assertSingleActiveImplementationOwner,
     findOtherActiveImplementationOwners,
+    findRequestedFileConflicts,
     findUnapprovedActiveImplementationOwners,
     withImplementationOwnershipLock
 } from '../../../../src/gates/workspace/active-implementation-ownership';
@@ -49,6 +54,84 @@ function writeQueue(repoRoot: string, ownerStatus: string, targetStatus = 'IN_PR
     ].join('\n'), 'utf8');
 }
 
+function createMissingTrackedDirectoryRepo(t: TestContext): string {
+    const repoRoot = createTempRepo(t);
+    seedInitAnswers(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
+    fs.mkdirSync(path.join(repoRoot, 'tracked-folder'));
+    fs.writeFileSync(path.join(repoRoot, 'tracked-folder/owned.ts'), 'export const owned = 1;\n');
+    initializeGitRepo(repoRoot);
+    assert.doesNotThrow(() => captureDirtyWorkspaceBaseline(repoRoot, ['tracked-folder']));
+    fs.rmSync(path.join(repoRoot, 'tracked-folder'), { recursive: true, force: true });
+    assert.equal(execFileSync('git', ['-C', repoRoot, 'ls-files', '--', 'tracked-folder'], { encoding: 'utf8' }),
+        'tracked-folder/owned.ts\n');
+    return repoRoot;
+}
+
+test('task entry admits an indexed directory that is absent from the worktree', (t) => {
+    const repoRoot = createMissingTrackedDirectoryRepo(t);
+    let result: ReturnType<typeof runEnterTaskMode> | undefined;
+    assert.doesNotThrow(() => {
+        result = runEnterTaskMode({ repoRoot, taskId: 'T-101', taskSummary: 'Preserve a removed indexed directory',
+            plannedChangedFiles: ['tracked-folder'] });
+    }, 'Index-backed missing directory scope must retain ordinary task entry.');
+    assert.equal(result?.exitCode, 0);
+    const mode = getTaskModeEvidence(repoRoot, 'T-101');
+    assert.equal(mode.evidence_status, 'PASS');
+    assert.ok(mode.dirty_workspace_baseline?.changed_files.includes('tracked-folder/owned.ts'));
+    assert.deepEqual(mode.dirty_workspace_baseline?.entry_authorized_files, []);
+    assert.ok(deriveProtectedDirtyWorkspaceScope(repoRoot, mode.dirty_workspace_baseline, ['tracked-folder'])
+        ?.protected_files.includes('tracked-folder/owned.ts'));
+});
+
+test('rejects a missing directory with forged index entries or one that appears during the query', (t) => {
+    for (const scenario of ['foreign-index', 'exact-index-file', 'directory-appeared']) {
+        const repoRoot = createMissingTrackedDirectoryRepo(t);
+        const requested = scenario === 'exact-index-file' ? 'tracked-folder/owned.ts' : 'tracked-folder';
+        const originalSpawn = childProcess.spawnSync;
+        const originalExecFile = childProcess.execFileSync;
+        let observed = false;
+        let indexObserved = false;
+        const queryMock = t.mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+            const result = originalSpawn(...args);
+            const gitArgs = args[1] as string[];
+            // The tracked-path query lists the whole index (`ls-files -z`) and filters in JavaScript.
+            const wholeIndexTrackedQuery = gitArgs.at(-2) === 'ls-files' && gitArgs.at(-1) === '-z';
+            if (args[0] !== 'git' || !gitArgs.includes('ls-files')
+                || (!gitArgs.includes(':(literal)' + requested) && !wholeIndexTrackedQuery)) return result;
+            if (!gitArgs.includes('-s')) {
+                observed = true;
+                if (scenario === 'exact-index-file') result.stdout = requested + '/forged.ts\0';
+                if (scenario === 'directory-appeared') fs.mkdirSync(path.join(repoRoot, requested), { recursive: true });
+            }
+            return result;
+        }) as typeof originalSpawn);
+        // The stage-zero backing of a missing directory comes from the whole-index snapshot
+        // (`ls-files --stage -z`). Forge that query so the only index entry under the missing
+        // directory appears at a foreign path: the directory must lose its index backing, and
+        // the tracked query's real descendant must then be rejected instead of passing as owned.
+        const indexMock = t.mock.method(childProcess, 'execFileSync', ((...args: Parameters<typeof originalExecFile>) => {
+            const result = (originalExecFile as (...values: unknown[]) => unknown)(...args);
+            const gitArgs = (args[1] ?? []) as readonly string[];
+            if (scenario !== 'foreign-index' || args[0] !== 'git' || !gitArgs.includes('ls-files')
+                || !gitArgs.includes('--stage') || gitArgs.includes('--')) return result;
+            indexObserved = true;
+            const text = Buffer.isBuffer(result) ? result.toString('utf8') : String(result);
+            const forged = text.replace('\ttracked-folder/owned.ts\0', '\tforeign/forged.ts\0');
+            assert.notEqual(forged, text, 'the real index must contain the backing entry being forged');
+            return Buffer.isBuffer(result) ? Buffer.from(forged, 'utf8') : forged;
+        }) as typeof originalExecFile);
+        try {
+            assert.throws(() => captureDirtyWorkspaceBaseline(repoRoot, [requested]), /Git tracked(?:-path)? authority query failed/u, scenario);
+            assert.equal(observed, true, scenario);
+            if (scenario === 'foreign-index') assert.equal(indexObserved, true, scenario);
+        } finally {
+            queryMock.mock.restore();
+            indexMock.mock.restore();
+        }
+    }
+});
+
 function seedConfirmedReceiver(t: TestContext, preserveDirty = false) {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
@@ -72,10 +155,33 @@ for (const [eventType, details] of [
         appendTaskEvent(path.join(repoRoot, 'garda-agent-orchestrator'), 'T-103', eventType, 'PASS', 'End receiver lifecycle.', details);
         writeQueue(repoRoot, 'IN_PROGRESS', 'IN_PROGRESS');
         assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), ['T-101']);
-        assert.throws(() => runEnterTaskMode(reentry), /Ask the operator/u);
+        withInvocationReadObservation(() => {
+            const timeline = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events/T-103.jsonl');
+            assert.ok(readInvocationVerifiedEventIndex(timeline, 'T-103'), 'exercise the verified index');
+            assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), ['T-101']);
+        });
+        const approvals = () => fs.readFileSync(path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events/T-103.jsonl'), 'utf8')
+            .trim().split('\n').map(line => JSON.parse(line)).filter(event => event.event_type === 'TASK_MODE_ENTERED').at(-1).details;
+        assert.equal(runEnterTaskMode(reentry).exitCode, 0, 'separate files need no consent');
+        assert.equal(approvals().active_task_approval, null, 'an expired consent is not carried over');
         assert.equal(runEnterTaskMode({ ...reentry, ...fresh, operatorConfirmedAtUtc: new Date().toISOString() }).exitCode, 0);
+        assert.deepEqual(Object.keys(approvals().active_task_approval.owners), ['T-101']);
     });
 }
+
+test('indexed ownership accepts active status updates and rejects a damaged approval journal', t => {
+    const { repoRoot } = seedConfirmedReceiver(t);
+    const bundle = path.join(repoRoot, 'garda-agent-orchestrator');
+    const timeline = path.join(bundle, 'runtime/task-events/T-103.jsonl');
+    appendTaskEvent(bundle, 'T-103', 'STATUS_CHANGED', 'PASS', 'Receiver enters review.', { new_status: 'IN_REVIEW' });
+    writeQueue(repoRoot, 'IN_PROGRESS', 'IN_REVIEW');
+    withInvocationReadObservation(() => {
+        assert.ok(readInvocationVerifiedEventIndex(timeline, 'T-103'), 'exercise the verified index');
+        assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), []);
+    });
+    fs.appendFileSync(timeline, '{invalid\n');
+    assert.deepEqual(withInvocationReadObservation(() => findUnapprovedActiveImplementationOwners(repoRoot, 'T-103')), ['T-101']);
+});
 
 test('inactive receiver queue status cannot reuse consent even without an ending event', t => {
     const { repoRoot } = seedConfirmedReceiver(t);
@@ -103,7 +209,7 @@ test('widening receiver scope into its preserved dirty baseline requires fresh c
     assert.deepEqual(getTaskModeEvidence(repoRoot, 'T-103').dirty_workspace_baseline, baseline);
 });
 
-test('task-mode entry rejects a second owner and a replaced no-op while queue-only parents remain waiting', (t) => {
+test('task-mode entry rejects a second owner and a replaced no-op while queue-only parents remain waiting', async (t) => {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
@@ -114,8 +220,17 @@ test('task-mode entry rejects a second owner and a replaced no-op while queue-on
     });
     assert.equal(first.exitCode, 0, first.outputLines.join('\n'));
     writeQueue(repoRoot, 'IN_PROGRESS');
+    const navigate = async () => {
+        const result = await runCliWithCapturedOutput(['next-step', 'T-103', '--as-json', '--repo-root', '.'], { cwd: repoRoot });
+        assert.equal(result.exitCode, 0, result.errors.join('\n'));
+        return JSON.parse(result.logs.join('\n'));
+    };
 
     assert.deepEqual(findOtherActiveImplementationOwners(repoRoot, 'T-103'), ['T-101']);
+    const offered = await navigate();
+    assert.equal(offered.status, 'READY');
+    assert.match(offered.commands[0].command, /--planned-changed-file "<task-owned-file>"/u);
+    assert.doesNotMatch(offered.commands[0].command, /--allow-active-task|--operator-confirmed/u);
     assert.throws(
         () => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'),
         /compile gate refused for T-103.*T-101/u
@@ -156,6 +271,11 @@ test('task-mode entry rejects a second owner and a replaced no-op while queue-on
 
     writeQueue(repoRoot, 'DONE');
     assert.deepEqual(findOtherActiveImplementationOwners(repoRoot, 'T-103'), []);
+    assert.doesNotThrow(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'));
+    const next = await navigate();
+    assert.equal(next.next_gate, 'enter-task-mode');
+    assert.doesNotMatch(next.commands[0].command, /--allow-active-task/u);
+    assert.equal(runEnterTaskMode({ repoRoot, taskId: 'T-103', taskSummary: 'Implement another task' }).exitCode, 0);
 });
 
 test('confirmed entry reuses consent but detects replaced unrelated dirty files', (t) => {
@@ -277,7 +397,8 @@ test('approval rejects a replaced receiving task-mode artifact and a restarted o
         plannedChangedFiles: ['src/owner.ts'], allowedActiveTasks: ['T-103'],
         operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
     }).exitCode, 0);
-    assert.throws(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'), /Ask the operator/u);
+    assert.doesNotThrow(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'),
+        'a restarted owner with separate files needs no renewed consent');
 });
 
 test('task-mode re-entry rejects stale approval for changed scope and preserves the prior artifact', (t) => {
@@ -304,7 +425,7 @@ test('task-mode re-entry rejects stale approval for changed scope and preserves 
     assert.doesNotThrow(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'));
 });
 
-test('task-mode re-entry keeps consent for a widened disjoint scope and asks again for overlap or a restarted owner', (t) => {
+test('task-mode re-entry keeps consent for a widened disjoint scope, refuses overlap and needs no consent for a restarted owner with separate files', (t) => {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
@@ -339,8 +460,9 @@ test('task-mode re-entry keeps consent for a widened disjoint scope and asks aga
         plannedChangedFiles: ['src/owner.ts'], allowedActiveTasks: ['T-103'],
         operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
     }).exitCode, 0);
-    assert.throws(() => runEnterTaskMode({ ...reentry, plannedChangedFiles: ['src/second.ts', 'src/extra.ts'] }),
-        /Ask the operator/u);
+    assert.equal(runEnterTaskMode({ ...reentry, plannedChangedFiles: ['src/second.ts', 'src/extra.ts'] }).exitCode, 0);
+    assert.throws(() => runEnterTaskMode({ ...reentry, plannedChangedFiles: ['src/second.ts', 'src/owner.ts'] }),
+        /scope overlaps unfinished task T-101/u);
 });
 
 test('approval renewal preserves the original baseline and detects replaced owner files', (t) => {
@@ -433,32 +555,21 @@ test('ordinary re-entry rejects a removed or malformed modern dirty workspace ba
         const changed = { ...original, dirty_workspace_baseline: baseline };
         const bytes = JSON.stringify(changed);
         fs.writeFileSync(artifactPath, bytes);
-        assert.throws(() => runEnterTaskMode(options), /original dirty workspace baseline is missing/u);
+        assert.throws(() => runEnterTaskMode(options), /is not the artifact its TASK_MODE_ENTERED event recorded/u);
         assert.equal(fs.readFileSync(artifactPath, 'utf8'), bytes);
     }
 });
 
-test('navigator requests confirmation before entry and prints the existing owners', (t) => {
+test('the operator-approved entry command names the owners and preserves the entered task policy', (t) => {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
     assert.equal(runEnterTaskMode({ repoRoot, taskId: 'T-101', taskSummary: 'Unfinished owner task' }).exitCode, 0);
     writeQueue(repoRoot, 'IN_PROGRESS');
-    const command = buildEnterTaskModeCommand(repoRoot, 'node bin/garda.js', 'T-103', null, 'Codex');
+    const command = buildEnterTaskModeCommand(repoRoot, 'node bin/garda.js', 'T-103', null, 'Codex', null, ['T-101']);
     assert.match(command, /--allow-active-task "T-101"/u);
     assert.match(command, /--operator-confirmed-at-utc/u);
     assert.match(command, /--planned-changed-file "<task-owned-file>"/u);
-    const route = resolveNextStepStartupRoute({
-        enterTaskModePassed: false, unapprovedActiveTaskOwners: ['T-101'],
-        defaultExecutionProvider: 'Codex', enterTaskModeCommand: command,
-        startupCycleReadiness: { ready: false, nextGate: null, title: '', reason: '' },
-        loadRulePackPassed: false, rulePackStage: null, preflightExists: false, taskEntryRulePackCommand: '',
-        handshakeDiagnosticsPassed: false, handshakeDiagnosticsCommand: '',
-        shellSmokePreflightPassed: false, shellSmokePreflightCommand: ''
-    });
-    assert.equal(route?.nextGate, 'enter-task-mode');
-    assert.match(route?.reason || '', /T-101.*Ask the operator.*preserving existing changes/u);
-    assert.equal(route?.commands[0]?.command, command);
     assert.equal(runEnterTaskMode({
         repoRoot, taskId: 'T-103', taskSummary: 'Preserve the entered task policy',
         requestedDepth: 3, effectiveDepth: 1, provider: 'Codex',
@@ -472,83 +583,80 @@ test('navigator requests confirmation before entry and prints the existing owner
         plannedChangedFiles: ['src/owner.ts'], allowedActiveTasks: ['T-103'],
         operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
     }).exitCode, 0);
-    const renewal = buildEnterTaskModeCommand(repoRoot, 'node bin/garda.js', 'T-103', null, 'Claude', mode);
+    const renewal = buildEnterTaskModeCommand(repoRoot, 'node bin/garda.js', 'T-103', null, 'Claude', mode, ['T-101']);
     assert.match(renewal, /--requested-depth "3"/u);
     assert.match(renewal, /--effective-depth "1"/u);
     assert.match(renewal, /--task-summary "Preserve the entered task policy"/u);
-    assert.match(renewal, /--provider "Codex"/u);
+    // Re-entry names the provider that runs it now; the stored route is re-derived, not replayed.
+    assert.match(renewal, /--provider "Claude"/u);
     assert.match(renewal, /--start-banner "Garda captures my mind"/u);
-    assert.match(renewal, /--routed-to /u);
+    assert.doesNotMatch(renewal, /--routed-to /u);
     assert.match(renewal, /--planned-changed-file "src\/second.ts"/u);
     assert.match(renewal, /--allow-active-task "T-101"/u);
     assert.match(renewal, /--upgrade-existing-task-mode/u);
 });
 
-test('public navigator command confirms both owners through the repeated CLI flags', async (t) => {
+test('public navigator commands confirm both owners for a shared file and renew that for a restarted owner', async (t) => {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
     assert.equal(runEnterTaskMode({ repoRoot, taskId: 'T-101', taskSummary: 'First owner' }).exitCode, 0);
+    // The first owner named no files, so only the operator can say whose change this is.
+    fs.writeFileSync(path.join(repoRoot, 'src/second.ts'), 'export const second = 1;\n');
+    const ownerFile = path.join(repoRoot, 'src/owner.ts');
+    fs.writeFileSync(ownerFile, 'export const owner = 1;\n');
     writeQueue(repoRoot, 'IN_PROGRESS');
     assert.equal(runEnterTaskMode({
-        repoRoot, taskId: 'T-102', taskSummary: 'Second owner', plannedChangedFiles: ['src/owner-two.ts'],
-        allowedActiveTasks: ['T-101'], operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+        repoRoot, taskId: 'T-102', taskSummary: 'Second owner', plannedChangedFiles: ['src/owner-two.ts']
     }).exitCode, 0);
-    const navigation = await runCliWithCapturedOutput(['next-step', 'T-103', '--as-json', '--repo-root', '.'], { cwd: repoRoot });
-    assert.equal(navigation.exitCode, 0, navigation.errors.join('\n'));
-    const payload = JSON.parse(navigation.logs.join('\n')) as { next_gate: string; commands: Array<{ command: string }> };
-    assert.equal(payload.next_gate, 'enter-task-mode');
-    const command = payload.commands[0].command;
-    assert.match(command, /--allow-active-task "T-101".*--allow-active-task "T-102"/u);
-    const tokens = splitCommandLine(command);
-    const argv = tokens.slice(tokens.indexOf('gate')).map(token => token
-        .replace('<task-owned-file>', 'src/second.ts').replace('<ISO-8601 timestamp>', new Date().toISOString()));
-    assert.equal(argv[0], 'gate');
-    const providerIndex = argv.indexOf('--provider');
-    assert.ok(providerIndex >= 0 && providerIndex + 1 < argv.length);
-    argv[providerIndex + 1] = 'Codex';
     const planPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews/T-103-task-plan.json');
     fs.writeFileSync(planPath, serializeTaskPlan(validateTaskPlan({
         schema_version: 1, task_id: 'T-103', status: 'approved', goal: 'Preserve the receiver plan',
         scope_files: ['src/second.ts'], risk_level: 'low', steps: [{ id: 'step-1', title: 'Implement the receiver' }]
     })));
-    argv[argv.indexOf('--requested-depth') + 1] = '3';
-    argv.push('--effective-depth', '1', '--plan-path', planPath);
-    const ownerFile = path.join(repoRoot, 'src/owner.ts');
-    fs.writeFileSync(ownerFile, 'export const owner = 1;\n');
+    const readSharedEntry = (): string[] => {
+        const route = resolveNextStep({ repoRoot, taskId: 'T-103' });
+        assert.equal(route.next_gate, 'enter-task-mode', route.reason);
+        const shared = route.commands.at(-1)!;
+        assert.equal(readNextStepCommandExecution(shared)?.boundary, 'operator');
+        assert.match(shared.command, /--allow-active-task "T-101".*--allow-active-task "T-102".*--operator-confirmed yes/u);
+        // Only what the operator and the agent know is filled in; every flag is the navigator's own.
+        const tokens = splitCommandLine(shared.command.replace('<ISO-8601 timestamp>', new Date().toISOString()));
+        tokens[tokens.indexOf('--provider') + 1] = 'Codex';
+        return tokens.slice(tokens.indexOf('gate'));
+    };
+    const argv = readSharedEntry();
     const denied = await runCliWithCapturedOutput(argv.map(token => token === 'yes' ? 'no' : token), { cwd: repoRoot });
     assert.notEqual(denied.exitCode, 0);
     assert.equal(getTaskModeEvidence(repoRoot, 'T-103').evidence_status, 'EVIDENCE_FILE_MISSING');
     const accepted = await runCliWithCapturedOutput(argv, { cwd: repoRoot });
     assert.equal(accepted.exitCode, 0, accepted.errors.join('\n'));
-    assert.equal(getTaskModeEvidence(repoRoot, 'T-103').evidence_status, 'PASS');
     assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), []);
     assert.doesNotThrow(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'));
-    const after = await runCliWithCapturedOutput(['next-step', 'T-103', '--as-json', '--repo-root', '.'], { cwd: repoRoot });
-    assert.equal(after.exitCode, 0, after.errors.join('\n'));
-    assert.notEqual((JSON.parse(after.logs.join('\n')) as { next_gate: string }).next_gate, 'enter-task-mode');
+    assert.notEqual(resolveNextStep({ repoRoot, taskId: 'T-103' }).next_gate, 'enter-task-mode');
     const modePath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews/T-103-task-mode.json');
-    const originalMode = JSON.parse(fs.readFileSync(modePath, 'utf8')) as Record<string, unknown>;
-    assert.ok(originalMode.plan);
     const originalBytes = fs.readFileSync(modePath, 'utf8');
-    const overlappingEntry = await runCliWithCapturedOutput(argv.map(token => token === 'src/second.ts' ? 'src/owner-two.ts' : token), { cwd: repoRoot });
+    const originalMode = JSON.parse(originalBytes) as Record<string, unknown>;
+    assert.ok(originalMode.plan);
+    const overlappingEntry = await runCliWithCapturedOutput(
+        argv.map(token => token === 'src/second.ts' ? 'src/owner-two.ts' : token), { cwd: repoRoot });
     assert.notEqual(overlappingEntry.exitCode, 0);
     assert.match(overlappingEntry.errors.join('\n'), /scope overlaps unfinished task T-102/u);
     assert.equal(fs.readFileSync(modePath, 'utf8'), originalBytes);
+
     fs.writeFileSync(ownerFile, 'export const owner = 2;\n');
     assert.equal(runEnterTaskMode({
-        repoRoot, taskId: 'T-101', taskSummary: 'Restart the first owner', plannedChangedFiles: ['src/owner.ts'],
-        allowedActiveTasks: ['T-102', 'T-103'], operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+        repoRoot, taskId: 'T-101', taskSummary: 'Restart the first owner', plannedChangedFiles: ['src/owner.ts']
     }).exitCode, 0);
-    const renewal = await runCliWithCapturedOutput(['next-step', 'T-103', '--as-json', '--repo-root', '.'], { cwd: repoRoot });
-    assert.equal(renewal.exitCode, 0, renewal.errors.join('\n'));
-    const renewalPayload = JSON.parse(renewal.logs.join('\n')) as typeof payload;
-    assert.equal(renewalPayload.next_gate, 'enter-task-mode');
-    const renewalTokens = splitCommandLine(renewalPayload.commands[0].command);
-    assert.equal(renewalTokens[renewalTokens.indexOf('--plan-path') + 1], planPath.replace(/\\/gu, '/'));
-    const renewedEntry = await runCliWithCapturedOutput(renewalTokens.slice(renewalTokens.indexOf('gate'))
-        .map(token => token.replace('<ISO-8601 timestamp>', new Date().toISOString())), { cwd: repoRoot });
+    assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), ['T-101', 'T-102'],
+        'the approval ended when the owner entered again');
+    assert.throws(() => runEnterTaskMode({
+        repoRoot, taskId: 'T-103', taskSummary: 'Second implementation', plannedChangedFiles: ['src/second.ts']
+    }), /scope overlaps unfinished task T-101: src\/second\.ts/u,
+        'the shared file does not become free without a new approval');
+    const renewedEntry = await runCliWithCapturedOutput(readSharedEntry(), { cwd: repoRoot });
     assert.equal(renewedEntry.exitCode, 0, renewedEntry.errors.join('\n'));
+    assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), []);
     const renewedMode = JSON.parse(fs.readFileSync(modePath, 'utf8')) as Record<string, unknown>;
     for (const field of ['plan', 'requested_depth', 'effective_depth', 'entry_mode', 'task_summary',
         'provider', 'start_banner', 'routed_to', 'dirty_workspace_baseline']) {
@@ -559,7 +667,7 @@ test('public navigator command confirms both owners through the repeated CLI fla
     ).changed_files, ['src/owner.ts']);
 });
 
-test('custom task-mode artifacts retain approval and a new owner requires confirmation again', (t) => {
+test('custom task-mode artifacts retain approval and a new owner with separate files needs no confirmation', (t) => {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
@@ -582,10 +690,11 @@ test('custom task-mode artifacts retain approval and a new owner requires confir
         plannedChangedFiles: ['src/third.ts'], allowedActiveTasks: ['T-101', 'T-103'],
         operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
     }).exitCode, 0);
-    assert.throws(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'), /T-101, T-104.*Ask the operator/u);
+    assert.doesNotThrow(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'));
+    assert.deepEqual(findOtherActiveImplementationOwners(repoRoot, 'T-103'), ['T-101', 'T-104']);
 });
 
-test('custom-path owner restart rejects stale approval even when the old default artifact remains', (t) => {
+test('a custom-path owner restart counts with its new files even when the old default artifact remains', (t) => {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
@@ -605,9 +714,10 @@ test('custom-path owner restart rejects stale approval even when the old default
     }).exitCode, 0);
     assert.equal(fs.existsSync(path.join(reviews, 'T-101-task-mode.json')), true);
     assert.equal(getTaskModeEvidence(repoRoot, 'T-101').evidence_status, 'EVIDENCE_ARTIFACT_PATH_MISMATCH');
-    assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), ['T-101']);
-    assert.throws(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'), /Ask the operator/u);
-    assert.match(buildEnterTaskModeCommand(repoRoot, 'node bin/garda.js', 'T-103', null, 'Codex'), /--allow-active-task "T-101"/u);
+    assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), []);
+    assert.doesNotThrow(() => assertSingleActiveImplementationOwner(repoRoot, 'T-103', 'compile gate'));
+    assert.deepEqual(findRequestedFileConflicts(repoRoot, 'T-103', ['src/owner.ts', 'src/second.ts']),
+        [{ taskId: 'T-101', files: ['src/owner.ts'] }]);
 });
 
 test('task entry without runtime ignores excludes its own lock and preserves unrelated runtime WIP', (t) => {

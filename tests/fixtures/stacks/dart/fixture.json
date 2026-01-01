@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "id": "dart",
+  "title": "Dart package",
+  "adapter": null,
+  "technologies": [
+    {
+      "id": "dart",
+      "executable": "tools/dart",
+      "compileArgv": [
+        "analyze"
+      ],
+      "firstArgv": [
+        "test",
+        "test/orders/service_test.dart",
+        "--name",
+        "task contract"
+      ],
+      "allArgv": [
+        "test",
+        "test/orders/service_test.dart",
+        "test/partners/service_test.dart",
+        "--name",
+        "task contract"
+      ],
+      "broadArgv": [
+        "test"
+      ],
+      "report": "text",
+      "secondArgv": [
+        "test",
+        "test/partners/service_test.dart",
+        "--name",
+        "task contract"
+      ]
+    }
+  ],
+  "suites": [
+    {
+      "id": "orders",
+      "technology": "dart",
+      "source": "lib/orders/service.dart",
+      "target": "test/orders/service_test.dart",
+      "case": "task-contract",
+      "comment": "//"
+    },
+    {
+      "id": "partners",
+      "technology": "dart",
+      "source": "lib/partners/service.dart",
+      "target": "test/partners/service_test.dart",
+      "case": "task-contract",
+      "comment": "//"
+    }
+  ],
+  "helpers": []
+}

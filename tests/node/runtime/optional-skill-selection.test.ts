@@ -28,7 +28,7 @@ import {
     writeOptionalSkillSelectionArtifact,
     type OptionalSkillSelectionArtifactData
 } from '../../../src/runtime/optional-skill-selection';
-import { readSkillsHeadlines } from '../../../src/runtime/skill-headlines';
+import { ensureSkillsHeadlinesCurrent } from '../../../src/runtime/skill-headlines';
 import { writeSkillsIndex } from '../../../src/runtime/skill-index';
 
 const NODE_BACKEND_SKILL_SOURCE = path.join(
@@ -980,57 +980,59 @@ test('getOptionalSkillSelectionGateViolations rejects unauthorized optional skil
     }
 });
 
-test('getOptionalSkillSelectionGateViolations ignores baseline skill loads under live/skills', () => {
-    const bundleRoot = makeBundleRoot();
-    try {
-        seedOptionalSkillWorkspace(bundleRoot);
-        fs.writeFileSync(
-            path.join(bundleRoot, 'live', 'config', 'optional-skill-selection-policy.json'),
-            JSON.stringify({ version: 1, mode: 'required' }, null, 2),
-            'utf8'
-        );
-        const orchestrationRoot = path.join(bundleRoot, 'live', 'skills', 'orchestration');
-        fs.mkdirSync(orchestrationRoot, { recursive: true });
-        fs.writeFileSync(path.join(orchestrationRoot, 'SKILL.md'), '# Orchestration\n', 'utf8');
+for (const skillId of ['code-review', 'orchestration', 'orchestration-depth1']) {
+    test(`getOptionalSkillSelectionGateViolations ignores ${skillId} skill loads under live/skills as baseline or retired baseline`, () => {
+        const bundleRoot = makeBundleRoot();
+        try {
+            seedOptionalSkillWorkspace(bundleRoot);
+            fs.writeFileSync(
+                path.join(bundleRoot, 'live', 'config', 'optional-skill-selection-policy.json'),
+                JSON.stringify({ version: 1, mode: 'required' }, null, 2),
+                'utf8'
+            );
+            const skillRoot = path.join(bundleRoot, 'live', 'skills', skillId);
+            fs.mkdirSync(skillRoot, { recursive: true });
+            fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), `# ${skillId}\n`, 'utf8');
 
-        const artifact = writeOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
-            taskText: 'Implement request validation for a Node.js API endpoint.',
-            changedPaths: ['src/api/orders.ts']
-        });
-        const eventsPath = path.join(bundleRoot, 'runtime', 'task-events', 'T-149.jsonl');
-        fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
-        fs.writeFileSync(eventsPath, [
-            JSON.stringify({
-                timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) - 1000).toISOString(),
-                event_type: 'TASK_MODE_ENTERED'
-            }),
-            JSON.stringify({
-                timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 500).toISOString(),
-                event_type: 'SKILL_SELECTED',
-                details: {
-                    skill_id: 'node-backend',
-                    trigger_reason: 'optional_skill_selection'
-                }
-            }),
-            JSON.stringify({
-                timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 1000).toISOString(),
-                event_type: 'SKILL_REFERENCE_LOADED',
-                details: {
-                    skill_id: 'orchestration',
-                    reference_path: path.join(orchestrationRoot, 'SKILL.md'),
-                    trigger_reason: 'bridge_route'
-                }
-            })
-        ].join('\n') + '\n', 'utf8');
+            const artifact = writeOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
+                taskText: 'Implement request validation for a Node.js API endpoint.',
+                changedPaths: ['src/api/orders.ts']
+            });
+            const eventsPath = path.join(bundleRoot, 'runtime', 'task-events', 'T-149.jsonl');
+            fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
+            fs.writeFileSync(eventsPath, [
+                JSON.stringify({
+                    timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) - 1000).toISOString(),
+                    event_type: 'TASK_MODE_ENTERED'
+                }),
+                JSON.stringify({
+                    timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 500).toISOString(),
+                    event_type: 'SKILL_SELECTED',
+                    details: {
+                        skill_id: 'node-backend',
+                        trigger_reason: 'optional_skill_selection'
+                    }
+                }),
+                JSON.stringify({
+                    timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 1000).toISOString(),
+                    event_type: 'SKILL_REFERENCE_LOADED',
+                    details: {
+                        skill_id: skillId,
+                        reference_path: path.join(skillRoot, 'SKILL.md'),
+                        trigger_reason: 'bridge_route'
+                    }
+                })
+            ].join('\n') + '\n', 'utf8');
 
-        const violations = getOptionalSkillSelectionGateViolations(bundleRoot, 'T-149', {
-            taskEventsPath: eventsPath
-        });
-        assert.deepEqual(violations, []);
-    } finally {
-        fs.rmSync(bundleRoot, { recursive: true, force: true });
-    }
-});
+            const violations = getOptionalSkillSelectionGateViolations(bundleRoot, 'T-149', {
+                taskEventsPath: eventsPath
+            });
+            assert.deepEqual(violations, []);
+        } finally {
+            fs.rmSync(bundleRoot, { recursive: true, force: true });
+        }
+    });
+}
 
 test('getOptionalSkillSelectionGateViolations still catches unauthorized optional skill loads that predate artifact materialization but follow task-mode entry', () => {
     const bundleRoot = makeBundleRoot();
@@ -1977,6 +1979,38 @@ test('buildCurrentCycleOptionalSkillActivationIndex keeps matching activation ac
     }
 });
 
+test('re-entry retains activations and declines when only the path evidence source changes', () => {
+    const bundleRoot = makeBundleRoot();
+    try {
+        seedOptionalSkillWorkspace(bundleRoot);
+        const artifact = buildOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
+            taskText: 'Implement request validation for a Node.js API endpoint.',
+            changedPaths: ['src/api/orders.ts'],
+            pathEvidenceSource: 'planned_changed_files'
+        });
+        const payload = { ...artifact.payload, path_evidence_source: 'explicit_scope' as const };
+        assert.equal(computeOptionalSkillSelectionFingerprint(payload), artifact.payload.selection_fingerprint_sha256);
+        const legacyFingerprint = computeOptionalSkillSelectionFingerprint(artifact.payload, 'planned_changed_files');
+        const legacyArtifact = { ...artifact, payload: { ...artifact.payload, selection_fingerprint_sha256: legacyFingerprint } };
+        assert.deepEqual(getOptionalSkillSelectionArtifactViolations(bundleRoot, legacyArtifact), []);
+        const timestampUtc = '2026-01-01T00:00:10.000Z';
+        for (const selectionFingerprintSha256 of [legacyFingerprint, artifact.payload.selection_fingerprint_sha256]) {
+            const decision = { skillId: 'node-backend', timestampUtc, selectionFingerprintSha256, triggerReason: 'optional_skill_selection' };
+            const evidence = {
+                timelinePath: '', exists: true, invalidJson: false, eventTypes: new Set<string>(),
+                latestTaskModeEnteredTimestampUtc: '2026-01-01T00:00:20.000Z',
+                latestCycleBoundaryTimestampUtc: '2026-01-01T00:00:21.000Z',
+                optionalSkillActivations: [decision], optionalSkillDeclines: [decision], optionalSkillReferenceLoads: []
+            };
+            assert.equal(buildCurrentCycleOptionalSkillActivationIndex(payload, evidence).get('node-backend'), Date.parse(timestampUtc));
+            assert.equal(buildCurrentCycleOptionalSkillDeclineIndex(payload, evidence).get('node-backend'), Date.parse(timestampUtc));
+            assert.equal(buildCurrentCycleOptionalSkillDeclineIndex({ ...payload, policy_mode: 'mandatory' }, evidence).size, 0);
+        }
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
 test('activated optional skill reference loads require sequence order after activation', () => {
     const bundleRoot = makeBundleRoot();
     try {
@@ -2755,54 +2789,85 @@ test('buildOptionalSkillSelectionArtifact keeps allowed_skill_path aligned with 
     }
 });
 
+function seedFrameworkSkills(bundleRoot: string): void {
+    const config = path.join(bundleRoot, 'live', 'config');
+    fs.mkdirSync(config, { recursive: true });
+    for (const file of ['skill-packs.json', 'optional-skill-selection-policy.json']) {
+        fs.copyFileSync(path.join(process.cwd(), 'template', 'config', file), path.join(config, file));
+    }
+    for (const skill of ['angular-app', 'nextjs-app']) {
+        fs.cpSync(path.join(process.cwd(), 'template', 'skill-packs', 'frontend-web', 'skills', skill),
+            path.join(bundleRoot, 'live', 'skills', skill), { recursive: true });
+    }
+}
+
 test('buildOptionalSkillSelectionArtifact does not cross-select sibling skills from the same pack', () => {
     const bundleRoot = makeBundleRoot();
     try {
-        fs.mkdirSync(path.join(bundleRoot, 'live', 'config'), { recursive: true });
-        fs.mkdirSync(path.join(bundleRoot, 'live', 'skills', 'angular-app'), { recursive: true });
-        fs.mkdirSync(path.join(bundleRoot, 'live', 'skills', 'nextjs-app'), { recursive: true });
-        fs.copyFileSync(
-            path.join(process.cwd(), 'template', 'config', 'skill-packs.json'),
-            path.join(bundleRoot, 'live', 'config', 'skill-packs.json')
-        );
-        fs.copyFileSync(
-            path.join(process.cwd(), 'template', 'config', 'optional-skill-selection-policy.json'),
-            path.join(bundleRoot, 'live', 'config', 'optional-skill-selection-policy.json')
-        );
-        fs.writeFileSync(path.join(bundleRoot, 'live', 'skills', 'angular-app', 'SKILL.md'), '# Angular App\n', 'utf8');
-        fs.writeFileSync(path.join(bundleRoot, 'live', 'skills', 'nextjs-app', 'SKILL.md'), '# Next.js App\n', 'utf8');
-        fs.writeFileSync(path.join(bundleRoot, 'live', 'skills', 'angular-app', 'skill.json'), JSON.stringify({
-            id: 'angular-app',
-            pack: 'frontend-web',
-            name: 'Angular App',
-            summary: 'Angular frontend application specialist.',
-            tags: ['angular', 'frontend'],
-            aliases: ['angular'],
-            references: [],
-            cost_hint: 'low',
-            priority: 50,
-            autoload: 'suggest'
-        }, null, 2), 'utf8');
-        fs.writeFileSync(path.join(bundleRoot, 'live', 'skills', 'nextjs-app', 'skill.json'), JSON.stringify({
-            id: 'nextjs-app',
-            pack: 'frontend-web',
-            name: 'Next.js App',
-            summary: 'Next.js frontend application specialist.',
-            tags: ['nextjs', 'frontend'],
-            aliases: ['nextjs'],
-            references: [],
-            cost_hint: 'low',
-            priority: 50,
-            autoload: 'suggest'
-        }, null, 2), 'utf8');
-
+        seedFrameworkSkills(bundleRoot);
+        const targetRoot = path.join(bundleRoot, 'project');
+        fs.mkdirSync(targetRoot);
+        fs.writeFileSync(path.join(targetRoot, 'angular.json'), '{}');
         const artifact = buildOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
+            targetRoot,
             taskText: 'Implement an angular-app route guard.',
             changedPaths: ['src/angular/app.routes.ts']
         });
 
         assert.equal(artifact.payload.decision, 'selected_installed_skills');
         assert.deepEqual(artifact.payload.selected_installed_skills.map((entry) => entry.id), ['angular-app']);
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
+test('optional Next.js skill requires task or path relevance in a single-package repo', () => {
+    const bundleRoot = makeBundleRoot();
+    try {
+        seedFrameworkSkills(bundleRoot);
+        const targetRoot = path.join(bundleRoot, 'project');
+        fs.mkdirSync(path.join(targetRoot, 'app'), { recursive: true });
+        fs.mkdirSync(path.join(targetRoot, 'lib'));
+        fs.writeFileSync(path.join(targetRoot, 'package.json'), JSON.stringify({ dependencies: { next: '1' } }));
+        fs.writeFileSync(path.join(targetRoot, 'app/page.tsx'), '');
+        fs.writeFileSync(path.join(targetRoot, 'lib/db.ts'), '');
+        const selected = (changedPath: string) => buildOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
+            targetRoot, taskText: 'Update the widget.', changedPaths: [changedPath]
+        }).payload.selected_installed_skills.map(entry => entry.id);
+        assert.deepEqual(selected('lib/db.ts'), []);
+        assert.deepEqual(selected('app/page.tsx'), ['nextjs-app']);
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
+});
+
+test('optional framework skills use the changed package dependency and require framework markers', () => {
+    const bundleRoot = makeBundleRoot();
+    try {
+        seedFrameworkSkills(bundleRoot);
+        const targetRoot = path.join(bundleRoot, 'project');
+        const storefront = path.join(targetRoot, 'apps', 'storefront');
+        fs.mkdirSync(path.join(storefront, 'src', 'app'), { recursive: true });
+        fs.mkdirSync(path.join(targetRoot, 'apps', 'admin'), { recursive: true });
+        fs.writeFileSync(path.join(targetRoot, 'apps', 'admin', 'angular.json'), '{}');
+        fs.writeFileSync(path.join(targetRoot, 'package.json'), '{}');
+        const manifest = path.join(storefront, 'package.json');
+        fs.writeFileSync(manifest, JSON.stringify({ dependencies: { next: '1' } }));
+        const select = (taskText: string) => buildOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
+            targetRoot, taskText, changedPaths: ['apps/storefront/src/app/page.tsx']
+        }).payload.selected_installed_skills;
+        const selected = select('Implement a storefront frontend route under src/app/.');
+        assert.deepEqual(selected.map(entry => entry.id), ['nextjs-app']);
+        assert.ok(selected[0].matches.stack_signals?.includes('next'));
+        assert.deepEqual(select('Implement an angular-app route guard.').map(entry => entry.id), ['nextjs-app']);
+
+        fs.writeFileSync(path.join(storefront, 'angular.json'), '{}');
+        assert.equal(select('Implement an angular-app route guard.')[0].id, 'nextjs-app', 'dependency outranks path and task text');
+        fs.unlinkSync(path.join(storefront, 'angular.json'));
+        fs.writeFileSync(manifest, JSON.stringify({ devDependencies: { '@angular/core': '1' } }));
+        assert.deepEqual(select('Implement a storefront frontend route under src/app/.').map(entry => entry.id), ['angular-app']);
+        fs.writeFileSync(manifest, '{}');
+        assert.deepEqual(select('Implement an angular-app route guard.'), []);
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
@@ -3196,7 +3261,7 @@ test('loadOptionalSkillSelectionHeadlinesCache reuses the current persisted surf
     const bundleRoot = makeBundleRoot();
     try {
         seedOptionalSkillWorkspace(bundleRoot);
-        const currentHeadlines = readSkillsHeadlines(bundleRoot);
+        const currentHeadlines = ensureSkillsHeadlinesCurrent(bundleRoot);
         writeSkillsHeadlinesFixture(bundleRoot, {
             ...currentHeadlines.payload,
             debug_marker: 'persisted-surface'

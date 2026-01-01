@@ -248,10 +248,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
             const originalRead = fsMock.readFileSync;
 
-            
-
-            // normalize slashes for cross-platform matching in mocks
-
             const norm = (p: string) => p.replace(/\\/g, '/');
 
 
@@ -289,8 +285,6 @@ describe('gates/completion — stage and evidence validation', () => {
                     'Antigravity',
 
                     'Codex',
-
-                    false,
 
                     'provider_bridge'
 
@@ -495,8 +489,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
                 'Codex',
 
-                false,
-
                 'provider_bridge'
 
             );
@@ -584,8 +576,6 @@ describe('gates/completion — stage and evidence validation', () => {
                 'GitHubCopilot',
 
                 'Codex',
-
-                false,
 
                 'provider_bridge'
 
@@ -950,8 +940,6 @@ describe('gates/completion — stage and evidence validation', () => {
                 'Antigravity',
 
                 'Codex',
-
-                false,
 
                 'provider_bridge'
 
@@ -1601,8 +1589,6 @@ describe('gates/completion — stage and evidence validation', () => {
 
                 'Codex',
 
-                false,
-
                 'provider_bridge'
 
             );
@@ -1890,8 +1876,6 @@ describe('gates/completion — stage and evidence validation', () => {
                 'Codex',
 
                 'Codex',
-
-                false,
 
                 'explicit_provider'
 

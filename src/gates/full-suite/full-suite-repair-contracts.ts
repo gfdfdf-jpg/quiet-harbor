@@ -288,11 +288,12 @@ export function validateRepairChildTaskId(value: unknown, parentTaskId: string):
             violations: ['repair_task_proposal.suggested_task_id must not be empty.']
         };
     }
-    const expectedPattern = new RegExp(`^${escapeRegExp(parentTaskId)}-F[1-9][0-9]*$`, 'u');
+    // Earlier signed proposals used the review follow-up suffix. New proposals use numeric repair children.
+    const expectedPattern = new RegExp(`^${escapeRegExp(parentTaskId)}-F?[1-9][0-9]*$`, 'u');
     if (!expectedPattern.test(text)) {
         return {
             value: null,
-            violations: [`repair_task_proposal.suggested_task_id must match ${parentTaskId}-F<number>.`]
+            violations: [`repair_task_proposal.suggested_task_id must match ${parentTaskId}-<number> or ${parentTaskId}-F<number>.`]
         };
     }
     return { value: text, violations: [] };

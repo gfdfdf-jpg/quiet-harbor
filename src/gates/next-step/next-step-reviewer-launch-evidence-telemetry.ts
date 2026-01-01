@@ -98,12 +98,6 @@ export function findMatchingReviewerDelegationStartedTelemetry(options: {
     return null;
 }
 
-export function hasMatchingReviewerDelegationStartedTelemetry(
-    options: Parameters<typeof findMatchingReviewerDelegationStartedTelemetry>[0]
-): boolean {
-    return findMatchingReviewerDelegationStartedTelemetry(options) != null;
-}
-
 export function hasControllerResumeAfterSequence(lines: readonly TaskTimelineJsonlEntry[], sequence: number | null): boolean {
     if (sequence == null) {
         return false;
@@ -428,7 +422,7 @@ export function getDelegatedReviewRoutingShaAfterCompile(
             || (plannedIdentity !== reviewerIdentity
                 ? lookupDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, plannedIdentity, 0) : null);
         if (!olderMatch) return null;
-        const replay = readAuthenticatedCompileReplay(timelinePath, taskId);
+        const replay = readAuthenticatedCompileReplay(timelinePath, taskId, reviewType);
         if (replay && replay.latestSequence === latestCompileSequence) {
             return lookupDelegatedReviewRoutingShaAfterCompile(eventsRoot, taskId, reviewType, reviewerIdentity, replay.firstSequence)
                 || (plannedIdentity !== reviewerIdentity

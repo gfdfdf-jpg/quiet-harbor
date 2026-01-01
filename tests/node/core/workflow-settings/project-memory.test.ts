@@ -22,7 +22,7 @@ test('project-memory definitions retain seven ordered fields, defaults and exter
         ['project-memory-enabled', 'project_memory_maintenance.enabled', true],
         ['project-memory-mode', 'project_memory_maintenance.mode', 'update'],
         ['project-memory-run-before-final-closeout', 'project_memory_maintenance.run_before_final_closeout', true],
-        ['project-memory-require-user-approval-for-writes', 'project_memory_maintenance.require_user_approval_for_writes', true],
+        ['project-memory-require-user-approval-for-writes', 'project_memory_maintenance.require_user_approval_for_writes', false],
         ['project-memory-max-compact-summary-chars', 'project_memory_maintenance.max_compact_summary_chars', 12000],
         ['project-memory-read-strategy', 'project_memory_maintenance.read_strategy', 'index_first'],
         ['project-memory-impact-retention-days', 'project_memory_maintenance.impact_artifact_retention_days', 30]
@@ -57,7 +57,7 @@ test('project-memory boolean candidates reject coercion and do not update a comp
             assert.throws(() => registry.materialize(id, value, { target: 'live' }), /Invalid value/);
         }
     }
-    assert.equal(buildDefaultWorkflowConfig().project_memory_maintenance.require_user_approval_for_writes, true);
+    assert.equal(buildDefaultWorkflowConfig().project_memory_maintenance.require_user_approval_for_writes, false);
 });
 
 test('project-memory enums preserve canonical choices while the existing config parser retains aliases', () => {
@@ -109,7 +109,7 @@ test('presentation mutation and invalid candidates cannot authorize memory write
     assert.throws(() => registry.materialize(mode.id, 'update', {} as never), /target/);
     assert.deepEqual(registry.materialize('project-memory-require-user-approval-for-writes', false, { target: 'live' }),
         [{ path: 'project_memory_maintenance.require_user_approval_for_writes', value: false }]);
-    assert.equal(buildDefaultWorkflowConfig().project_memory_maintenance.require_user_approval_for_writes, true);
+    assert.equal(buildDefaultWorkflowConfig().project_memory_maintenance.require_user_approval_for_writes, false);
     assert.equal(JSON.stringify(buildDefaultWorkflowConfig()), before);
     for (const entry of registry.entries) {
         assert.ok(Object.isFrozen(entry));

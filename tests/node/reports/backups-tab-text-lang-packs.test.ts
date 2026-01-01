@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LOCAL_UI_BACKUPS_TAB_TEXT, LOCAL_UI_LANGUAGES } from '../../../src/reports/ui';
-import { buildBackupsTabTextCatalog, listBackupsTabTextCatalogIds } from '../../../src/reports/ui/backups-tab-text/catalog';
+import { buildBackupsTabTextCatalog } from '../../../src/reports/ui/backups-tab-text/catalog';
 import { loadBackupsTabTextTranslations } from '../../../src/reports/ui/backups-tab-text/load-translations';
-import { assertBackupsTabTextPackComplete, validateBackupsTabTextPack } from '../../../src/reports/ui/backups-tab-text/validate';
+import {
+    assertBackupsTabTextPackComplete,
+    listBackupsTabTextCatalogIds,
+    validateBackupsTabTextPack
+} from './backups-tab-text-validation';
 
 const BACKUPS_TAB_TEXT_CATALOG = buildBackupsTabTextCatalog();
 const EXPECTED_ENTRY_IDS = listBackupsTabTextCatalogIds(BACKUPS_TAB_TEXT_CATALOG);

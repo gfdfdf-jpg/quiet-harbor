@@ -7,7 +7,8 @@ import { runParentValidation, readParentValidations } from '../../../../src/gate
 import { inspectParentCompletion } from '../../../../src/gates/parent-audit/parent-audit-state';
 import { materializeSplitRequiredLatch } from '../../../../src/gates/next-step/next-step-split-required-latch';
 import { resolveParentCompletionPolicy, parseParentCompletionPolicy, readParentAuditEnabled } from '../../../../src/core/parent-completion-policy';
-import { registerParentCompletionContract, readParentCompletionContract, registerParentAtDecomposition } from '../../../../src/gates/parent-audit/parent-audit-contract';
+import { registerParentCompletionContract, readParentCompletionContract, registerParentAtDecomposition, readParentQueue } from '../../../../src/gates/parent-audit/parent-audit-contract';
+import { resolveParentAuditNavigation } from '../../../../src/gates/parent-audit/parent-audit-navigation';
 import { resolveLocalCommitAvailability } from '../../../../src/core/auth/local-commit-availability';
 import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { serializeTaskPlan } from '../../../../src/schemas/task-plan';
@@ -29,6 +30,10 @@ test('automatic parent completion requires the originally failed review lane in 
         childReviews: [{ reviewType: 'code', passed: true }] });
     registerParentCompletionContract(fixture.root, PARENT_ID);
     assert.equal(inspectParentCompletion(fixture.root, PARENT_ID)!.ready, false);
+    const queue = readParentQueue(fixture.root);
+    assert.equal(resolveParentAuditNavigation({ repoRoot: fixture.root, taskId: PARENT_ID,
+        taskEntry: queue.entries.get(PARENT_ID)!, taskEntries: queue.entries, cliPrefix: 'node bin/garda.js',
+        eventsRoot: path.join(fixture.bundle, 'runtime/task-events') })?.decision, 'operator');
 });
 
 test('successful recording of a failed child review cannot resolve the parent failure', async () => {
@@ -212,7 +217,11 @@ test('a successful rerun resolves only the matching original command failure', a
         { command: 'node parent-check.cjs', passed: false }, { command: 'node parent-check.cjs', passed: true }
     ] });
     const contract = registerParentCompletionContract(fixture.root, PARENT_ID);
+    assert.deepEqual(contract.original_commands, ['node parent-check.cjs']);
     assert.deepEqual(contract.unresolved_failures, []);
+    // The earlier rerun cleared the failure, but the combined child sources still need validation.
+    assert.equal(inspectParentCompletion(fixture.root, PARENT_ID)!.ready, false);
+    assert.equal((await runParentValidation(fixture.root, PARENT_ID, 0)).status, 'PASSED');
     assert.equal(inspectParentCompletion(fixture.root, PARENT_ID)!.ready, true);
 });
 
@@ -246,6 +255,20 @@ test('fresh parent reports retain authenticated bytes with the validation output
     assert.equal(validation.status, 'PASSED');
     assert.equal(readParentValidations(fixture.root, contract)[0]!.report_capture!.reports.length, 1);
     assert.match(fs.readFileSync(validation.output_path!, 'utf8'), /current report/u);
+});
+
+test('truncated output does not turn a successful parent validation into a failure', async (t) => {
+    const runner = require('../../../../src/cli/gate-cli/gates-subprocess') as typeof import('../../../../src/cli/gate-cli/gates-subprocess');
+    for (const exitCode of [0, 3]) {
+        const fixture = await parentFixture({ enabled: true, originalCommand: 'node parent-check.cjs' });
+        registerParentCompletionContract(fixture.root, PARENT_ID);
+        const command = t.mock.method(runner, 'executeCommandAsync', async () => ({ exitCode, timedOut: false, cancelled: false,
+            outputLines: ['[... output truncated; omitted 1 bytes ...]'], outputTruncated: true, invocations: [] }));
+        const validation = await runParentValidation(fixture.root, PARENT_ID, 0);
+        command.mock.restore();
+        assert.equal(validation.status, exitCode ? 'FAILED' : 'PASSED');
+        assert.match(fs.readFileSync(validation.output_path!, 'utf8'), /output truncated/u);
+    }
 });
 
 test('native guard decomposition freezes the same policy and retained guards require a choice', async () => {

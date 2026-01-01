@@ -46,6 +46,49 @@ Use `doctor` for workspace-wide health, `status why-blocked` for task-facing blo
 
 ## Recovery Playbooks
 
+### Why did a green build run again?
+
+Read the task's `next-step` recommendation **before** running recovery. A recorded `COHERENT_CYCLE_RESTARTED` means the recovery gate finished, not that navigation ordered it. Compare the last task entry, classification, compile result and restart-completed event. A healthy build alone does not call for re-entry. If a restart was already interrupted, even a later green build may still lack its completion record. A failed review has a separate recovery route; follow the gate named by the navigator.
+
+For an interrupted ordinary compile, the gate can finish without rerunning the build or focused tests when it verifies the current evidence and inputs. This shortcut does not apply to a protected orchestrator or workflow-config compile. Do not copy a PASS across entries because the changed-file hashes match: keep the required checks for the current code, commands, rules and evidence.
+
+### Keep pending task commits separate
+
+Tasks with explicit file lists can remain uncommitted while work continues on other paths. Stage the reviewed changes for the task you want to commit. The task commit uses a private index and leaves unrelated staged and unstaged changes in place. Keep both sides of a rename together. Changes to reviewed bytes or protected baseline files still require reconciliation.
+
+### Repair a failed intermediate validation with additional tests
+
+When a validation log identifies a failing test, use the same restart command shown below. Request only the clean, tracked tests and test resources that need adding. Cite the failing test's repository path in `test` even if it is already in scope or needs no edits. Include an exact failure excerpt in `observed` and explain how each resource relates to that failure. Omit `--changed-file`. Garda checks the latest authenticated validation output against the current task and preflight. Rerun the failed validation before review. Verify baseline changes against individual differences, including any newly accepted exceptions.
+
+### Repair a failed selected task test with an additional source file
+
+Before editing a new path, the agent diagnoses the failure and requests only the ordinary tracked sources or test resources needed for the repair. Use the existing coherent restart command:
+
+```bash
+garda gate restart-coherent-cycle --task-id T-xxx \
+  --planned-changed-file src/cart.ts \
+  --allow-plan-drift-reason '{"src/cart.ts":{"test":"tests/cart.test.ts","observed":"totals returned items","reason":"The cart sum omits returned items.","change":"Include returned items in the sum."}}' \
+  --repo-root .
+```
+
+Use one JSON entry for each exact requested path. Cite the exact selected `test` and recorded assertion case in `observed`; state why this source belongs in `reason` and the proposed correction in `change`. If the native failure cannot be attributed to that test target, use the existing approval or follow-up route. Do not pass `--allow-plan-drift`, change task intent or validation commands, or supply operator-confirmation flags for this automatic route.
+
+Garda requires a current, authenticated, in-scope assertion failure on unchanged task inputs. It checks workspace ownership and unchanged tracked files (including standard text normalization), and records the agent's diagnosis, failure and admitted paths. It does not infer a dependency or prove that the diagnosis is correct. If the failure, ownership or path is unclear or the file is protected, follow the existing approval or follow-up route.
+
+An approved plan keeps its original scope, criteria and required commands. A coherent expansion records the exact additional paths separately. Compile reports the difference as `PLAN_DRIFT` for those paths. Unapproved additions still require justification.
+
+Before editing additional files, determine all required paths from the current task,
+review or failing checks. During implementation, including after a failed review,
+group only additional unchanged tracked files and new
+paths that do not exist yet. Use one
+`gate restart-coherent-cycle --task-id <id>` with one `--planned-changed-file` per added
+source, test or test resource and `--allow-plan-drift-reason` containing a JSON map from each path to
+`{ "preflight": "<current preflight SHA-256>", "reason": "<why required>", "change": "<specific fix>" }`.
+Keep the original intent and checks. Do not claim operator consent. Exclude unrelated files,
+other owners' edits, installed bundles and settings. Resume an admitted restart through next-step.
+
+If coherent restart is interrupted after admission, run `garda next-step T-xxx` and use the exact `--resume-pending-scope` receipt it prints. Do not request admission again for the same pending transition. Required validation and independent reviews still apply.
+
 ### Task queue and workflow-setting transactions
 
 All runtime TASK.md mutations use the task-queue repository, including status

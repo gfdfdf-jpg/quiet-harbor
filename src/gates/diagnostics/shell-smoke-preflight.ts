@@ -1,28 +1,9 @@
-import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { CLI_ENTRYPOINT_CANDIDATES } from '../../core/constants';
-import {
-    buildGateChainLaunchDecision,
-    formatGateChainLaunchDecision
-} from '../../core/dependent-validation-chains';
-import {
-    buildGitChangeClassificationEvidence,
-    classifyGitChanges,
-    type GitChangeClassificationEvidence
-} from '../../core/git-change-classification';
+import type { GitChangeClassificationEvidence } from '../../core/git-change-classification';
 
 import { redactPath } from '../../core/redaction';
-import {
-    assertValidTaskId,
-    readTaskTimelineJsonlEntries,
-    taskTimelineAwareFileExists
-} from '../../gate-runtime/task-events';
-import { withTaskTimelineFileReadSnapshot } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
-import {
-    describePrePreflightCycleAnchor,
-    getLatestPrePreflightCycleAnchor
-} from '../preflight/pre-preflight-cycle-anchor';
+import { assertValidTaskId } from '../../gate-runtime/task-events';
 import {
     fileSha256,
     isOrchestratorSourceCheckout,
@@ -31,13 +12,9 @@ import {
     resolvePathInsideRepo,
     toPosix
 } from '../shared/helpers';
-
-export interface ShellSmokeProbe {
-    check: string;
-    status: 'ok' | 'warning' | 'error';
-    detail: string;
-    elapsed_ms?: number;
-}
+import { runShellSmokeProbes, type ShellSmokeProbe } from './shell-smoke-preflight-probes';
+import { verifyShellSmokeTimelineBinding } from './shell-smoke-preflight-timeline';
+export type { ShellSmokeLaunchAttempt, ShellSmokeProbe } from './shell-smoke-preflight-probes';
 
 export interface ShellSmokePreflightArtifact {
     schema_version: 1;
@@ -73,211 +50,10 @@ export interface BuildShellSmokePreflightOptions {
     effectiveCwd?: string | null;
     probeTimeoutMs?: number;
     precheckViolations?: string[];
+    taskModePath?: string;
 }
 
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
-
-interface TimelineEventEntry {
-    event_type: string;
-    sequence: number;
-    details: Record<string, unknown> | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function readTimelineEvents(timelinePath: string): TimelineEventEntry[] {
-    const events: TimelineEventEntry[] = [];
-    let sequence = 0;
-
-    for (const timelineEntry of readTaskTimelineJsonlEntries(timelinePath)) {
-        const parsed = timelineEntry.record;
-        if (!parsed) {
-            sequence += 1;
-            continue;
-        }
-        try {
-            const eventType = String(parsed.event_type || '').trim().toUpperCase();
-            if (!eventType) {
-                sequence += 1;
-                continue;
-            }
-            events.push({
-                event_type: eventType,
-                sequence,
-                details: isRecord(parsed.details) ? parsed.details : null
-            });
-        } catch {
-            // Ignore malformed timeline lines here; upstream timeline collectors surface JSON errors separately.
-        }
-        sequence += 1;
-    }
-
-    return events;
-}
-
-function readTimelineEventsIfPresent(timelinePath: string): TimelineEventEntry[] | null {
-    return withTaskTimelineFileReadSnapshot(timelinePath, () => (
-        taskTimelineAwareFileExists(timelinePath) ? readTimelineEvents(timelinePath) : null
-    ));
-}
-
-function findLatestTimelineEvent(
-    events: readonly TimelineEventEntry[],
-    eventType: string
-): TimelineEventEntry | null {
-    const normalizedEventType = String(eventType || '').trim().toUpperCase();
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-        const event = events[index];
-        if (event.event_type === normalizedEventType) {
-            return event;
-        }
-    }
-    return null;
-}
-
-function runProbe(label: string, fn: () => string): ShellSmokeProbe {
-    const start = Date.now();
-    try {
-        const detail = fn();
-        return { check: label, status: 'ok', detail, elapsed_ms: Date.now() - start };
-    } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : String(error);
-        return { check: label, status: 'error', detail: msg, elapsed_ms: Date.now() - start };
-    }
-}
-
-function spawnProbe(command: string, args: string[], cwd: string, timeoutMs: number): string {
-    const result = childProcess.spawnSync(command, args, {
-        cwd,
-        timeout: timeoutMs,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        shell: false
-    });
-    if (result.error) {
-        throw result.error;
-    }
-    if (result.status !== 0) {
-        const stderr = (result.stderr || '').trim();
-        throw new Error(`Exit code ${result.status}${stderr ? `: ${stderr}` : ''}`);
-    }
-    return (result.stdout || '').trim();
-}
-
-function probeCwd(cwd: string): ShellSmokeProbe {
-    return runProbe('cwd', () => {
-        if (!fs.existsSync(cwd)) {
-            throw new Error(`cwd does not exist: ${cwd}`);
-        }
-        const stat = fs.statSync(cwd);
-        if (!stat.isDirectory()) {
-            throw new Error(`cwd is not a directory: ${cwd}`);
-        }
-        return `cwd=${toPosix(cwd)}`;
-    });
-}
-
-function probeNodeVersion(cwd: string, timeoutMs: number): ShellSmokeProbe {
-    return runProbe('node_version', () => {
-        const version = spawnProbe(process.execPath, ['--version'], cwd, timeoutMs);
-        return `node=${version}`;
-    });
-}
-
-function probeGitState(cwd: string, timeoutMs: number): {
-    probe: ShellSmokeProbe;
-    evidence: GitChangeClassificationEvidence | null;
-} {
-    let evidence: GitChangeClassificationEvidence | null = null;
-    const probe = runProbe('git_state', () => {
-        const deadlineMs = Date.now() + timeoutMs;
-        const branch = spawnProbe('git', ['rev-parse', '--abbrev-ref', 'HEAD'], cwd, timeoutMs);
-        const remainingMs = deadlineMs - Date.now();
-        if (remainingMs <= 0) {
-            throw new Error(`Git-state probe exceeded its ${timeoutMs}ms timeout.`);
-        }
-        evidence = buildGitChangeClassificationEvidence(classifyGitChanges(cwd, {
-            timeoutMs: remainingMs
-        }));
-        return (
-            `branch=${branch}, changed_files=${evidence.effective_changed_files.length}, ` +
-            `staged=${evidence.staged_files.length}, unstaged=${evidence.unstaged_files.length}, ` +
-            `untracked=${evidence.untracked_files.length}, eol_only=${evidence.eol_only_files.length}; ` +
-            `normalization=${evidence.normalization_rationale}`
-        );
-    });
-    return { probe, evidence };
-}
-
-function probeFileRead(repoRoot: string, isSourceCheckout: boolean): ShellSmokeProbe {
-    return runProbe('file_read', () => {
-        const candidates = ['VERSION', 'MANIFEST.md', 'package.json'];
-        const searchRoots = [repoRoot];
-        if (!isSourceCheckout) {
-            searchRoots.push(joinOrchestratorPath(repoRoot, ''));
-        }
-        for (const root of searchRoots) {
-            for (const candidate of candidates) {
-                const fullPath = path.join(root, candidate);
-                if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-                    const content = fs.readFileSync(fullPath, 'utf8');
-                    const lines = content.split('\n').length;
-                    const relPath = path.relative(repoRoot, fullPath);
-                    return `read=${toPosix(relPath)}, lines=${lines}`;
-                }
-            }
-        }
-        throw new Error('No readable probe file found (tried VERSION, MANIFEST.md, package.json)');
-    });
-}
-
-function probeTempFileWriteDelete(repoRoot: string): ShellSmokeProbe {
-    return runProbe('temp_file_write_delete', () => {
-        const runtimeDir = joinOrchestratorPath(repoRoot, 'runtime');
-        fs.mkdirSync(runtimeDir, { recursive: true });
-        const tempFileName = `.shell-smoke-probe-${Date.now()}.tmp`;
-        const tempFilePath = path.join(runtimeDir, tempFileName);
-        const probeContent = `shell-smoke-probe ${new Date().toISOString()}`;
-
-        fs.writeFileSync(tempFilePath, probeContent, 'utf8');
-
-        if (!fs.existsSync(tempFilePath)) {
-            throw new Error(`Temp file write failed: ${tempFileName} not found after write`);
-        }
-        const readBack = fs.readFileSync(tempFilePath, 'utf8');
-        if (readBack !== probeContent) {
-            fs.unlinkSync(tempFilePath);
-            throw new Error('Temp file content mismatch after write');
-        }
-
-        fs.unlinkSync(tempFilePath);
-        if (fs.existsSync(tempFilePath)) {
-            throw new Error(`Temp file delete failed: ${tempFileName} still exists after unlink`);
-        }
-        return `write_delete=ok, dir=${toPosix(path.relative(repoRoot, runtimeDir))}`;
-    });
-}
-
-function probeCliLaunchability(repoRoot: string, isSourceCheckout: boolean, timeoutMs: number): ShellSmokeProbe {
-    return runProbe('cli_launchability', () => {
-        const cliScriptCandidates = CLI_ENTRYPOINT_CANDIDATES.map((entrypoint) => (
-            isSourceCheckout
-                ? path.join(repoRoot, entrypoint)
-                : joinOrchestratorPath(repoRoot, entrypoint)
-        ));
-        const cliScript = cliScriptCandidates.find(fs.existsSync) || cliScriptCandidates[0];
-
-        if (!fs.existsSync(cliScript)) {
-            throw new Error(`CLI script not found: ${toPosix(path.relative(repoRoot, cliScript))}`);
-        }
-
-        const output = spawnProbe(process.execPath, [cliScript, '--version'], repoRoot, timeoutMs);
-        return `cli=ok, version=${output}`;
-    });
-}
 
 export function resolveShellSmokeArtifactPath(repoRoot: string, taskId: string, artifactPath = ''): string {
     const explicit = String(artifactPath || '').trim();
@@ -304,19 +80,14 @@ export function buildShellSmokePreflight(options: BuildShellSmokePreflightOption
         ? options.precheckViolations.map((entry) => String(entry || '').trim()).filter(Boolean)
         : [];
 
-    const probes: ShellSmokeProbe[] = [];
+    let probes: ShellSmokeProbe[] = [];
     const violations: string[] = [...precheckViolations];
     let gitChangeClassification: GitChangeClassificationEvidence | null = null;
 
     if (precheckViolations.length === 0) {
-        probes.push(probeCwd(repoRoot));
-        probes.push(probeNodeVersion(repoRoot, timeoutMs));
-        const gitState = probeGitState(repoRoot, timeoutMs);
-        probes.push(gitState.probe);
-        gitChangeClassification = gitState.evidence;
-        probes.push(probeFileRead(repoRoot, isSourceCheckout));
-        probes.push(probeTempFileWriteDelete(repoRoot));
-        probes.push(probeCliLaunchability(repoRoot, isSourceCheckout, timeoutMs));
+        ({ probes, gitChangeClassification } = runShellSmokeProbes(
+            repoRoot, taskId, isSourceCheckout, timeoutMs, options.taskModePath
+        ));
 
         for (const probe of probes) {
             if (probe.status === 'error') {
@@ -346,6 +117,31 @@ export function buildShellSmokePreflight(options: BuildShellSmokePreflightOption
 export interface GetShellSmokeEvidenceOptions {
     artifactPath?: string;
     timelinePath?: string;
+}
+
+/** Evidence counts only when this gate wrote it for this task. */
+function findShellSmokeOriginMismatch(
+    artifact: Record<string, unknown>,
+    taskId: string
+): Pick<ShellSmokeEvidenceResult, 'evidence_status' | 'violations'> | null {
+    const evidenceTaskId = String(artifact.task_id || '').trim();
+    if (evidenceTaskId !== taskId) {
+        return {
+            evidence_status: 'EVIDENCE_TASK_MISMATCH',
+            violations: [`Shell smoke preflight task mismatch. Expected '${taskId}', got '${evidenceTaskId}'.`]
+        };
+    }
+
+    const eventSource = String(artifact.event_source || '').trim();
+    if (eventSource !== 'shell-smoke-preflight') {
+        return {
+            evidence_status: 'EVIDENCE_SOURCE_INVALID',
+            violations: [
+                `Shell smoke preflight evidence source is invalid. Expected 'shell-smoke-preflight', got '${eventSource}'.`
+            ]
+        };
+    }
+    return null;
 }
 
 export function getShellSmokeEvidence(repoRoot: string, taskId: string | null, artifactPathOrOptions: string | GetShellSmokeEvidenceOptions = ''): ShellSmokeEvidenceResult {
@@ -391,25 +187,12 @@ export function getShellSmokeEvidence(repoRoot: string, taskId: string | null, a
     result.evidence_hash = fileSha256(resolvedPath);
     result.provider = String(artifact.provider || '').trim() || null;
 
-    const evidenceTaskId = String(artifact.task_id || '').trim();
-    if (evidenceTaskId !== resolvedTaskId) {
-        result.evidence_status = 'EVIDENCE_TASK_MISMATCH';
-        result.violations.push(
-            `Shell smoke preflight task mismatch. Expected '${resolvedTaskId}', got '${evidenceTaskId}'.`
-        );
-        return result;
+    const originMismatch = findShellSmokeOriginMismatch(artifact, resolvedTaskId);
+    if (originMismatch) {
+        return { ...result, ...originMismatch };
     }
 
-    const eventSource = String(artifact.event_source || '').trim();
-    if (eventSource !== 'shell-smoke-preflight') {
-        result.evidence_status = 'EVIDENCE_SOURCE_INVALID';
-        result.violations.push(
-            `Shell smoke preflight evidence source is invalid. Expected 'shell-smoke-preflight', got '${eventSource}'.`
-        );
-        return result;
-    }
-
-    const timelineViolations = verifyShellSmokeTimelineBinding(resolvedTaskId, result.evidence_hash, opts.timelinePath);
+    const timelineViolations = verifyShellSmokeTimelineBinding(repoRoot, resolvedTaskId, result.evidence_hash, opts.timelinePath);
     if (timelineViolations.length > 0) {
         result.evidence_status = 'EVIDENCE_TIMELINE_UNBOUND';
         result.violations.push(...timelineViolations);
@@ -430,99 +213,6 @@ export function getShellSmokeEvidence(repoRoot: string, taskId: string | null, a
     }
 
     return result;
-}
-
-function verifyShellSmokeTimelineBinding(
-    taskId: string,
-    artifactHash: string | null,
-    timelinePath?: string
-): string[] {
-    if (!timelinePath) return [];
-
-    const resolvedTimeline = path.resolve(timelinePath);
-    const events = readTimelineEventsIfPresent(resolvedTimeline);
-    if (!events) {
-        return [];
-    }
-
-    const latestCycleAnchor = getLatestPrePreflightCycleAnchor(events);
-    const latestHandshake = findLatestTimelineEvent(events, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
-    const latestShellSmoke = findLatestTimelineEvent(events, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
-
-    if (!latestCycleAnchor) {
-        return [
-            `Shell smoke preflight evidence is not bound to an active task cycle for '${taskId}'. ` +
-            `Task timeline '${normalizePath(resolvedTimeline)}' is missing TASK_MODE_ENTERED. ` +
-            'Run enter-task-mode, then rerun handshake-diagnostics and shell-smoke-preflight sequentially.'
-        ];
-    }
-
-    if (!latestHandshake) {
-        return [
-            `Shell smoke preflight evidence is not bound to a handshake for '${taskId}'. ` +
-            `Task timeline '${normalizePath(resolvedTimeline)}' is missing HANDSHAKE_DIAGNOSTICS_RECORDED. ` +
-            'Run handshake-diagnostics before shell-smoke-preflight.'
-        ];
-    }
-
-    if (!latestShellSmoke) {
-        return [
-            `Shell smoke preflight evidence is not bound to task timeline for '${taskId}'. ` +
-            `SHELL_SMOKE_PREFLIGHT_RECORDED event is missing from '${normalizePath(resolvedTimeline)}'. ` +
-            'Run shell-smoke-preflight gate to emit proper lifecycle evidence.'
-        ];
-    }
-
-    if (latestHandshake.sequence < latestCycleAnchor.sequence) {
-        return [
-            `Latest HANDSHAKE_DIAGNOSTICS_RECORDED evidence in '${normalizePath(resolvedTimeline)}' predates the ` +
-            `${describePrePreflightCycleAnchor(latestCycleAnchor)} ` +
-            `(handshake seq ${latestHandshake.sequence}). ` +
-            'Re-run handshake-diagnostics for the current task cycle before shell-smoke-preflight. ' +
-            'Do not parallelize enter-task-mode, handshake-diagnostics, and shell-smoke-preflight for the same task cycle.'
-        ];
-    }
-
-    if (latestShellSmoke.sequence < latestCycleAnchor.sequence) {
-        return [
-            `Latest SHELL_SMOKE_PREFLIGHT_RECORDED evidence in '${normalizePath(resolvedTimeline)}' predates the ` +
-            `${describePrePreflightCycleAnchor(latestCycleAnchor)} ` +
-            `(shell-smoke seq ${latestShellSmoke.sequence}). ` +
-            'Re-run handshake-diagnostics and shell-smoke-preflight for the current task cycle before classify-change or compile-gate.'
-        ];
-    }
-
-    if (latestShellSmoke.sequence < latestHandshake.sequence) {
-        const decision = buildGateChainLaunchDecision({
-            edgeId: 'handshake-to-shell-smoke',
-            status: 'block',
-            reason: 'latest HANDSHAKE_DIAGNOSTICS_RECORDED is newer than latest SHELL_SMOKE_PREFLIGHT_RECORDED',
-            context: { taskId },
-            evidencePaths: [resolvedTimeline],
-            remediationKind: 'stale_consumer'
-        });
-        return [
-            `Unsafe same-task overlap detected in '${normalizePath(resolvedTimeline)}': latest HANDSHAKE_DIAGNOSTICS_RECORDED ` +
-            `(seq ${latestHandshake.sequence}) is newer than latest SHELL_SMOKE_PREFLIGHT_RECORDED (seq ${latestShellSmoke.sequence}). ` +
-            'Re-run shell-smoke-preflight after the latest handshake-diagnostics, then continue sequentially ' +
-            '(shell-smoke-preflight -> classify-change -> load-rule-pack --stage POST_PREFLIGHT -> compile-gate). ' +
-            'Do not parallelize handshake-diagnostics, shell-smoke-preflight, and classify-change for the same task cycle. ' +
-            formatGateChainLaunchDecision(decision)
-        ];
-    }
-
-    const recordedHash = latestShellSmoke.details && typeof latestShellSmoke.details.artifact_hash === 'string'
-        ? latestShellSmoke.details.artifact_hash
-        : null;
-    if (artifactHash && recordedHash && artifactHash !== recordedHash) {
-        return [
-            `Shell smoke preflight artifact hash mismatch: file hash '${artifactHash}' ` +
-            `does not match timeline-recorded hash '${recordedHash}'. ` +
-            'The artifact may have been modified after the shell-smoke-preflight gate ran.'
-        ];
-    }
-
-    return [];
 }
 
 export function getShellSmokeEvidenceViolations(result: ShellSmokeEvidenceResult): string[] {
@@ -577,6 +267,11 @@ export function formatShellSmokePreflightResult(artifact: ShellSmokePreflightArt
             const icon = p.status === 'ok' ? '+' : p.status === 'warning' ? '~' : '-';
             const timing = p.elapsed_ms != null ? ` (${p.elapsed_ms}ms)` : '';
             lines.push(`  [${icon}] ${p.check}: ${p.detail}${timing}`);
+            for (const attempt of p.attempts || []) {
+                lines.push(`    attempt ${attempt.attempt}: ${attempt.status}, limit=${attempt.timeout_ms}ms, `
+                    + `elapsed=${attempt.elapsed_ms}ms: ${attempt.detail}`);
+            }
+            if (p.retry_command) lines.push(`Retry command: ${p.retry_command}`);
         }
     }
 

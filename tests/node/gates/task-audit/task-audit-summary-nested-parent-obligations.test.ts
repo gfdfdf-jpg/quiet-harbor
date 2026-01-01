@@ -89,7 +89,7 @@ describe('native nested parent obligations', () => {
         }));
         head = 'b'.repeat(40); leafReads = []; commandReads = []; missingLeaf = false;
         beforeRootCommand = () => {}; duringRootMemory = () => {};
-        // Existing suites own native SOURCE, task-mode, memory and command authenticity.
+        // Other suites test native SOURCE, task-mode, memory and command authenticity.
         // This fixture keeps real graph decisions, timelines, artifact reads and orchestration.
         mock.method(sourceApi, 'readNativeChildSourceAcceptance', (_root: string, id: string) => {
             if (![leaf, nestedLeaf, nestedLeafTwo].includes(id) || missingLeaf) throw Error('Missing native leaf SOURCE: ' + id);
