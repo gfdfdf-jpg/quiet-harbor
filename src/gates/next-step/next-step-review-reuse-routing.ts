@@ -1,5 +1,5 @@
 import { buildBundleRelativePath } from '../../core/constants';
-import { quoteCommandValue } from '../../core/command-quoting';
+import { buildReviewerSelfCheckCommand, quoteCommandValue } from '../../core/command-quoting';
 import { REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE } from '../review-remediation/review-remediation-impact-template';
 import type {
     ReviewerResultRecoveryIdentityResolution
@@ -220,6 +220,30 @@ function bindRecordResultOutputPath(command: string, reviewOutputPath: string): 
     return `${unpipedCommand} ${outputPathArgument}`;
 }
 
+/** The implementation route of an authenticated failed review; a refresh it postpones is named in `postponedRefresh`. */
+export function buildFailedReviewImplementationRoute(options: {
+    reviewType: string;
+    verdictToken: string;
+    downstreamReviewTypes: readonly string[];
+    rerunNavigator: ReviewReuseRoutingCommand;
+    postponedRefresh?: string;
+}): ReviewReuseRoutingRoute {
+    const downstreamText = options.downstreamReviewTypes.length > 0
+        ? ` Dependent reviews currently blocked by this failure: ${options.downstreamReviewTypes.join(', ')}.`
+        : '';
+    return {
+        status: 'BLOCKED',
+        nextGate: 'implementation',
+        title: `Fix failed '${options.reviewType}' review findings before continuing.`,
+        reason:
+            `Recorded '${options.reviewType}' review verdict is '${options.verdictToken}'. ` +
+            `Do not launch downstream reviewers or rerun '${options.reviewType}' before implementation changes are made. ` +
+            `Fix the findings, rerun compile-gate, then rebuild and rerun '${options.reviewType}' review.${downstreamText}` +
+            (options.postponedRefresh ? ` ${options.postponedRefresh}` : ''),
+        commands: [options.rerunNavigator]
+    };
+}
+
 export function resolveFailedReviewRemediationRoute(
     options: FailedReviewRemediationRouteOptions
 ): ReviewReuseRoutingRoute | null {
@@ -353,8 +377,7 @@ export function resolveFailedReviewRemediationRoute(
                 ` --attestation-source ${quoteCommandValue(handoff.correctionAttestationSource)} --repo-root "."`
             : null;
         const selfCheckCommand = handoff?.originalReviewOutputPath
-            ? `${prefix} gate record-review-result --check-only --task-id ${quoteCommandValue(options.taskId)}` +
-                ` --review-type ${quoteCommandValue(options.reviewType)}` +
+            ? buildReviewerSelfCheckCommand(prefix, options.taskId, options.reviewType, handoff.originalReviewContextPath ?? null) +
                 ` --review-output-path ${quoteCommandValue(handoff.originalReviewOutputPath)} --repo-root "."`
             : null;
         return {
@@ -435,27 +458,20 @@ export function resolveFailedReviewRemediationRoute(
             title: `Refresh validation evidence for '${options.reviewType}' review.`,
             reason:
                 `Recorded '${options.reviewType}' review verdict is '${options.verdictToken}', ` +
-                `but the failure matches stale compile/full-suite validation evidence (${options.failureReason || 'stale validation evidence'}). ` +
+                `but the failure matches stale compile/task test validation evidence (${options.failureReason || 'stale validation evidence'}). ` +
                 'Preserve the failed review artifact and receipt as audit evidence; do not edit them by hand and do not make fake implementation changes. ' +
-                'Rerun compile-gate for the current preflight; next-step will then require any configured full-suite validation before rebuilding and relaunching the failed review lane.',
+                'Rerun compile-gate for the current preflight; next-step will then require any configured task test validation before rebuilding and relaunching the failed review lane.',
             commands: [options.commands.compileGate]
         };
     }
 
     if (options.currentReviewRecordedEvidenceCurrent) {
-        const downstreamText = options.downstreamReviewTypes.length > 0
-            ? ` Dependent reviews currently blocked by this failure: ${options.downstreamReviewTypes.join(', ')}.`
-            : '';
-        return {
-            status: 'BLOCKED',
-            nextGate: 'implementation',
-            title: `Fix failed '${options.reviewType}' review findings before continuing.`,
-            reason:
-                `Recorded '${options.reviewType}' review verdict is '${options.verdictToken}'. ` +
-                `Do not launch downstream reviewers or rerun '${options.reviewType}' before implementation changes are made. ` +
-                `Fix the findings, rerun compile-gate, then rebuild and rerun '${options.reviewType}' review.${downstreamText}`,
-            commands: [options.commands.rerunNavigator]
-        };
+        return buildFailedReviewImplementationRoute({
+            reviewType: options.reviewType,
+            verdictToken: options.verdictToken,
+            downstreamReviewTypes: options.downstreamReviewTypes,
+            rerunNavigator: options.commands.rerunNavigator
+        });
     }
 
     if (options.currentReviewContextPrepared) {

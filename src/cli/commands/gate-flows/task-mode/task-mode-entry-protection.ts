@@ -25,9 +25,14 @@ import {
     quotePowerShellCliValue,
     buildGateCommandPrefix
 } from './task-mode-command-format';
+import { resolveProtectedManifestEntry } from '../../../../gates/protected-control-plane/protected-manifest-guard';
+import type { ProtectedControlPlaneManifestEvidence } from '../../../../core/protected-control-plane-contracts';
 
 export class TaskModeProtectedManifestEntryError extends Error {
-    constructor(message: string) {
+    constructor(message: string, readonly evidence?: ProtectedControlPlaneManifestEvidence,
+        readonly requiresOrchestratorApproval = false,
+        /** Blocking drift only: compatible workflow config admitted at entry is excluded; the evidence stays raw for audit. */
+        readonly affectedProtectedPaths?: readonly string[]) {
         super(message);
         this.name = 'TaskModeProtectedManifestEntryError';
     }
@@ -69,11 +74,13 @@ export interface AssertTaskModeProtectedEntryAllowedOptions {
     workflowConfigPlannedFiles: string[];
     dirtyWorkflowConfigFiles: string[];
     workflowConfigPreTaskBaseline: WorkflowConfigPreTaskBaselineState;
+    workflowConfigFileHashes: Readonly<Record<string, string | null>>;
     orchestratorWork: boolean;
     workflowConfigWork: boolean;
     allowedDirtyWorkflowConfigFiles?: unknown;
     taskQueueMetadata: TaskQueueMetadataForProtectedEntry | null;
     protectedContinuation?: ProtectedTaskContinuation | null;
+    inheritedWorkspaceFiles?: string[];
 }
 
 function buildProtectedOperatorConfirmationCommandParts(): string[] {
@@ -326,6 +333,37 @@ export function assertTaskModeProtectedEntryAllowed(input: AssertTaskModeProtect
             'Re-run enter-task-mode with --orchestrator-work before preflight so the intent stays explicit and auditable. ' +
             `Suggested command: ${rerunCommand}`
         );
+    }
+
+    const selfGuard = isGardaSelfGuardDenyAgentEntry(repoRoot, orchestratorRoot);
+    const manifestEntry = resolveProtectedManifestEntry({ repoRoot, orchestratorWork, selfGuard, verifyTree: true,
+        inheritedFiles: () => input.inheritedWorkspaceFiles ?? [],
+        matchesWorkflowConfigCompatibilityBaseline: (file, sha256) =>
+            workflowConfigPreTaskBaseline.compatibility_baseline_files.includes(file)
+            && input.workflowConfigFileHashes[file] === sha256
+    });
+    if (manifestEntry?.kind === 'maintenance') {
+        if (manifestEntry.invalid && manifestEntry.evidence.manifest) {
+            const traversal = manifestEntry.evidence.traversal_error;
+            const location = traversal ? ` at ${traversal.path} (${traversal.code})` : '';
+            throw new TaskModeProtectedManifestEntryError(
+                `Strict traversal could not verify the protected tree${location}. `
+                + `The operator can inspect with ${buildGateCommandPrefix(repoRoot)} repair inspect --target-root ".". `
+                + `After restoring access, run ${buildGateCommandPrefix(repoRoot)} next-step ${quotePowerShellCliValue(taskId)} --repo-root "." for the entry retry.`,
+                manifestEntry.evidence);
+        }
+        if (selfGuard && !manifestEntry.invalid) throw new TaskModeProtectedManifestEntryError(
+            buildGardaSelfGuardDenialMessage(manifestEntry.changedFiles), manifestEntry.evidence, false, manifestEntry.changedFiles);
+        throw new TaskModeProtectedManifestEntryError(
+            `Trusted protected control-plane manifest is ${manifestEntry.invalid ? 'invalid' : 'drifted'} before task-mode entry. `
+            + 'Inspect with doctor and have the operator verify the protected files before guarded repair: '
+            + buildProtectedManifestRepairCommand(repoRoot), manifestEntry.evidence, false,
+            manifestEntry.invalid ? undefined : manifestEntry.changedFiles);
+    }
+    if (manifestEntry?.kind === 'approval') {
+        const command = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, plannedChangedFiles, workflowConfigWork);
+        throw new TaskModeProtectedManifestEntryError(`Protected control-plane manifest drift before task-mode entry: ${manifestEntry.changedFiles.join(', ')}. `
+            + 'Ask the operator to confirm orchestrator work. After approval, run: ' + command, manifestEntry.evidence, true, manifestEntry.changedFiles);
     }
 
     const continuationVerified = isVerifiedProtectedTaskContinuation(input.protectedContinuation, {

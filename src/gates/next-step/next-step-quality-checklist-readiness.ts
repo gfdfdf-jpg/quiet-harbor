@@ -1,7 +1,9 @@
 import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import { readTaskTimelineCadenceWindow } from '../../gate-runtime/timeline/task-events-integrity';
+import { verifiedIndexForEvents, selectVerifiedEvents, verifiedEventPosition } from '../../gate-runtime/timeline/task-verified-event-index';
 import { selectReviewCadence } from '../review-attempts/review-cadence-window';
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { CASE_SOURCE_CORRECTION_PREFIX } from '../../core/trust-boundary-source-evidence';
 import { resolveValidationSemanticReviewLanes, type EffectiveReviewSnapshot } from '../../policy/effective-review-snapshot';
 import type { ValidationEvidenceInspection } from '../project-validation/attempt-evidence';
 import * as fs from 'node:fs';
@@ -55,9 +57,12 @@ import {
     TRUST_BOUNDARY_ANALYSIS_RULE_ID
 } from '../../core/trust-boundary-analysis';
 import { readImmutableTaskTimelineEventLikes } from './next-step-review-timeline-evidence';
-import { currentProjectValidationAuthority } from '../project-validation/authority';
+import { currentProjectValidationAuthority, freezeValidationRecipe } from '../project-validation/authority';
 import { readQualityValidationPhaseAnalysis } from '../review-context/review-context-trust-boundary-analysis';
 import { inspectQualityValidationPhases, type QualityValidationPhases } from '../quality-checklist/quality-checklist-validation-phases';
+import { ProjectValidationAuthorityError, ValidationInspectionRaceError,
+    type ProjectValidationAuthorityIssue } from '../../core/project-validation-errors';
+import { resolveCurrentNoOpPreflightPath } from '../task-mode/no-op';
 import {
     createNextStepEffectPlanner,
     NextStepEffectPlanStaleError,
@@ -67,9 +72,92 @@ import {
 export type NextStepQualityChecklistEvidenceStatus = 'disabled' | 'not_required' | 'missing' | 'invalid' | 'stale' | 'current';
 export type NextStepQualityChecklistEffect = 'disabled' | 'not_required' | 'missing' | 'invalid' | 'stale' | 'passed' | 'helped' | 'warned' | 'required_rework' | 'skipped_cadence' | 'validation_pending';
 
+/**
+ * Where a declared validation rejection came from, read from the evidence structure and Garda's typed errors (never from
+ * the rejection text, which also carries user-supplied case ids and paths), so the navigator can say who resolves it:
+ * the operator (authority, review lanes, uninspectable evidence) or the agent.
+ */
+export type NextStepValidationRejectionFacts =
+    | { source: 'review-lanes' }
+    /** `readmitted`: an audited admission newer than the frozen one; the agent's preflight refresh binds it. */
+    | { source: 'authority'; issue: ProjectValidationAuthorityIssue }
+    /**
+     * `retry`: a typed inspection race and the step that clears it (a fresh next-step inspection when both reads name the
+     * classified preflight, otherwise a preflight refresh). Absent: an unknown exception, which the operator resolves.
+     */
+    | { source: 'inspection'; retry?: 'next-step' | 'classify-change';
+        /** The value of `--inspection-retry` on the stated retry: the next attempt and the inputs' content witness. */
+        retryToken?: string;
+        /**
+         * Why a typed race is not retried again: the same race on unchanged inputs (`unchanged`), the retry bound spent
+         * (`exhausted`), or a stable preflight equal to what the recipes froze (`preflight-identity`): not a race at all.
+         */
+        stop?: 'unchanged' | 'exhausted' | 'preflight-identity'; attempts?: number }
+    | { source: 'phases'; executionKind: 'declared' | 'task-command'; structural: QualityValidationPhases['structural'];
+        /** Admitted recipes whose latest execution was rejected; a fresh run of each is the agent's way on. */
+        rejectedRecipeIds: string[];
+        /** A recipe's evidence was rejected by a typed authority or approval failure: no fresh run fixes that. */
+        authorityIssue?: ProjectValidationAuthorityIssue };
+
+/** Consecutive fresh inspections a typed race may ask for before the operator decides (T-403: no endless retry). */
+export const VALIDATION_INSPECTION_RETRY_LIMIT = 3;
+
+function readLiveFileSha256(filePath: string): string | null {
+    // A fresh read, outside the invocation memo: the point is to see the bytes as they are now.
+    try { return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex'); } catch { return null; }
+}
+
+function readRecipeSnapshotSha256(repoRoot: string, taskId: string, recipeId: string): string | null {
+    // The recipe, its executable, inputs, scope and authority as the batch freezes them; an unfreezable recipe has none.
+    try { return freezeValidationRecipe(repoRoot, taskId, recipeId).snapshot_sha256; } catch { return null; }
+}
+
+/**
+ * Content witness of what a validation inspection race compares: the preflight and native task timeline bytes, and the
+ * frozen identity of every recipe the inspection read (recipe, executable, inputs and scope sources).
+ */
+function readInspectionRaceWitness(error: ValidationInspectionRaceError, repoRoot: string, taskId: string,
+    preflightPath: string): string {
+    const timelinePath = path.join(joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events')), `${taskId}.jsonl`);
+    const recipeSnapshots = [...new Set(error.recipeIds)].sort()
+        .map(recipeId => [recipeId, readRecipeSnapshotSha256(repoRoot, taskId, recipeId)]);
+    return createHash('sha256').update(JSON.stringify({ schema_version: 2, race: error.race,
+        preflight_sha256: readLiveFileSha256(preflightPath), timeline_sha256: readLiveFileSha256(timelinePath),
+        recipe_snapshots: recipeSnapshots })).digest('hex');
+}
+
+/**
+ * The typed facts of an exception thrown while reading declared validation; unknown exceptions carry no retry. A race is
+ * retried through next-step at most VALIDATION_INSPECTION_RETRY_LIMIT times in a row, and never on unchanged content:
+ * the stated retry carries the attempt and a content witness (`--inspection-retry`), which the next answer compares.
+ */
+export function readInspectionFailureFacts(error: unknown, repoRoot: string, taskId: string,
+    preflightPath: string, priorRetry: string | null = null): NextStepValidationRejectionFacts {
+    if (error instanceof ProjectValidationAuthorityError) return { source: 'authority', issue: error.issue };
+    if (!(error instanceof ValidationInspectionRaceError)) return { source: 'inspection' };
+    if (error.race === 'preflight') {
+        // The recipes froze the latest classified preflight; this run read its own. Another file: only a refresh at this
+        // path makes both reads name one file.
+        try { resolveCurrentNoOpPreflightPath(repoRoot, taskId, preflightPath); }
+        catch { return { source: 'inspection', retry: 'classify-change' }; }
+        // Same file, read twice now: stable and equal to what the recipes froze means nothing is changing. This run's own
+        // identity of it differs, so a retry would only repeat the mismatch.
+        const first = readLiveFileSha256(preflightPath);
+        if (first !== null && first === readLiveFileSha256(preflightPath) && first === error.recordedPreflightSha256)
+            return { source: 'inspection', stop: 'preflight-identity' };
+    }
+    const witness = readInspectionRaceWitness(error, repoRoot, taskId, preflightPath);
+    const prior = /^(\d{1,3}):([a-f0-9]{64})$/u.exec(String(priorRetry || '').trim());
+    const attempts = prior ? Number(prior[1]) : 0;
+    if (prior?.[2] === witness) return { source: 'inspection', stop: 'unchanged', attempts };
+    if (attempts >= VALIDATION_INSPECTION_RETRY_LIMIT) return { source: 'inspection', stop: 'exhausted', attempts };
+    return { source: 'inspection', retry: 'next-step', retryToken: `${attempts + 1}:${witness}` };
+}
+
 export interface NextStepQualityChecklistReadiness {
     validationPhases?: QualityValidationPhases;
     validationRejection?: string;
+    validationRejectionFacts?: NextStepValidationRejectionFacts;
     enabled: boolean;
     required: boolean;
     ready: boolean;
@@ -189,7 +277,7 @@ function qualityChecklistAnswersMaterializationRequired(options: {
         return true;
     }
     try {
-        const binding = JSON.parse(fs.readFileSync(bindingPath, 'utf8')) as Record<string, unknown>;
+        const binding = JSON.parse(readInvocationTextFile(bindingPath)) as Record<string, unknown>;
         const template = assessment.template as unknown as Record<string, unknown>;
         const expectedPolicySha256 = currentAnswersTemplatePolicySha256({ binding, template });
         const scalarKeys = [
@@ -477,10 +565,13 @@ function reviewFailureCadence(repoRoot: string, taskId: string, reviewFailureCad
     }
     countNextStepWork('cadence_legacy_fallback');
     const events = readImmutableTaskTimelineEventLikes(eventsRoot, taskId);
+    const indexed = verifiedIndexForEvents(events);
+    const candidates = indexed ? selectVerifiedEvents(indexed, ['QUALITY_CHECKLIST_RECORDED', 'REVIEW_RECORDED']) : events;
     const checklistPasses: number[] = [];
     const reviewFailures: Array<{ index: number; reviewType: string }> = [];
-    events.forEach((event, index) => {
+    candidates.forEach((event, candidateIndex) => {
         countNextStepWork('visit:next-step-quality-checklist-readiness:467');
+        const index = indexed ? verifiedEventPosition(event)! : candidateIndex;
         const details = isPlainRecord(event.details) ? event.details : {};
         if (String(event.event_type || '') === 'QUALITY_CHECKLIST_RECORDED') {
             const status = String(details.status || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
@@ -680,6 +771,8 @@ export function readQualityChecklistReadiness(options: {
     workflowConfig: Record<string, unknown> | null;
     inspection?: ValidationEvidenceInspection;
     effects?: NextStepEffectController;
+    /** `--inspection-retry` of this invocation: the bound of a typed validation inspection race. */
+    inspectionRetry?: string | null;
 }): NextStepQualityChecklistReadiness {
     const effects = options.effects ?? createNextStepEffectPlanner();
     const effectOptions = { ...options, effects };
@@ -689,10 +782,14 @@ export function readQualityChecklistReadiness(options: {
     const optionalQualityChecks = normalizeOptionalQualityChecksConfig(options.workflowConfig?.optional_quality_checks);
     const cadenceInterval = resolveOptionalQualityChecksReviewFailureCadenceInterval(options.workflowConfig?.optional_quality_checks);
     let declaredRequired = false, authorityError: string | null = null;
+    let authorityIssue: ProjectValidationAuthorityIssue = 'approval';
     try {
         declaredRequired = !!(options.preflight && (currentProjectValidationAuthority(options.repoRoot, options.preflight)
             || assessTrustBoundaryAnalysisApplicability(options.preflight).required));
-    } catch (error) { declaredRequired = true; authorityError = String(error); }
+    } catch (error) {
+        declaredRequired = true; authorityError = String(error);
+        if (error instanceof ProjectValidationAuthorityError) authorityIssue = error.issue;
+    }
     const buildReadiness = (
         readinessOptions: Parameters<typeof buildQualityChecklistReadiness>[0]
     ): NextStepQualityChecklistReadiness => {
@@ -700,7 +797,8 @@ export function readQualityChecklistReadiness(options: {
         if (!declaredRequired) return readiness;
         const requiredReadiness = { ...readiness, enabled: true, required: true };
         if (authorityError) return { ...requiredReadiness, ready: false, status: 'CONFIG_ERROR',
-            evidenceStatus: 'invalid', effect: 'invalid', reason: authorityError, validationRejection: authorityError };
+            evidenceStatus: 'invalid', effect: 'invalid', reason: authorityError, validationRejection: authorityError,
+            validationRejectionFacts: { source: 'authority', issue: authorityIssue } };
         if (!readiness.ready || readiness.evidenceStatus !== 'current'
             || readiness.status === 'ACTION_REQUIRED' || readiness.status === 'CONFIG_ERROR') return requiredReadiness;
         const analysis = readQualityValidationPhaseAnalysis({ repoRoot: options.repoRoot, taskId: options.taskId,
@@ -710,13 +808,15 @@ export function readQualityChecklistReadiness(options: {
             catch (error) {
                 const reason = error instanceof Error ? error.message : String(error);
                 return { ...requiredReadiness, ready: false, status: 'CONFIG_ERROR', evidenceStatus: 'invalid',
-                    effect: 'invalid', reason, validationRejection: reason };
+                    effect: 'invalid', reason, validationRejection: reason, validationRejectionFacts: { source: 'review-lanes' } };
             }
         }
         if (analysis.status === 'current' && analysis.validation_phases) return { ...requiredReadiness,
             validationPhases: analysis.validation_phases, effect: 'validation_pending',
             reason: 'Current declared validation phases retain pending independent semantic obligations.' };
         let rejection: string | undefined;
+        let rejectionFacts: NextStepValidationRejectionFacts | undefined;
+        let caseSourceViolations: string[] | undefined;
         try {
             const answer = Array.isArray(readinessOptions.artifact?.answers)
                 ? readinessOptions.artifact.answers.find(entry => (countNextStepWork('visit:next-step-quality-checklist-readiness:698'), isPlainRecord(entry)
@@ -725,13 +825,37 @@ export function readQualityChecklistReadiness(options: {
                 preflight: options.preflight!, preflightSha256: options.preflightSha256, inspection: options.inspection,
                 matrixRequired: assessTrustBoundaryAnalysisApplicability(options.preflight).required,
                 matrix: answer?.trust_boundary_matrix });
-            if (current && (current.phases.structural !== 'BOUND' || current.phases.execution === 'REJECTED'))
-                rejection = current.phases.execution_diagnostics.join(' ') || 'Declared structural evidence is invalid.';
-        } catch (error) { rejection = String(error); }
+            if (current && (current.phases.structural !== 'BOUND' || current.phases.execution === 'REJECTED')) {
+                // Declared phases keep matrix violations out of the execution diagnostics: name them, or nobody can fix them.
+                rejection = [...new Set([...current.phases.execution_diagnostics, ...(current.matrixAssessment?.violations ?? [])])]
+                    .join(' ') || 'Declared structural evidence is invalid.';
+                const taskCommand = 'execution_kind' in current.phases && current.phases.execution_kind === 'task-command';
+                rejectionFacts = { source: 'phases', executionKind: taskCommand ? 'task-command' : 'declared',
+                    structural: current.phases.structural, rejectedRecipeIds: taskCommand ? []
+                        : current.phases.executions.filter(item => item.execution === 'REJECTED').map(item => item.recipe_id),
+                    ...('authorityIssue' in current && current.authorityIssue ? { authorityIssue: current.authorityIssue } : {}) };
+            }
+            if (readiness.status === 'PENDING_VALIDATION' && current?.phases.structural === 'INVALID'
+                && 'execution_kind' in current.phases && current.phases.execution_kind === 'task-command') {
+                const violations = current.matrixAssessment?.violations;
+                if (violations?.length && violations.every(violation => violation.startsWith(CASE_SOURCE_CORRECTION_PREFIX)))
+                    caseSourceViolations = violations;
+            }
+        } catch (error) {
+            rejection = String(error);
+            rejectionFacts = readInspectionFailureFacts(error, options.repoRoot, options.taskId, options.preflightPath,
+                options.inspectionRetry ?? null);
+        }
+        if (caseSourceViolations?.length) {
+            const template = materializePendingQualityChecklistAnswers(effectOptions);
+            return { ...requiredReadiness, ready: false, evidenceStatus: 'invalid', effect: 'invalid',
+                reason: `${caseSourceViolations.join(' ')} Edit the checklist answers and resubmit through quality-checklist.`,
+                answersTemplatePath: template.answersPath ?? readiness.answersTemplatePath };
+        }
         const template = rejection ? null : materializePendingQualityChecklistAnswers(effectOptions);
         return { ...requiredReadiness, ready: false, evidenceStatus: rejection ? 'invalid' : 'stale',
             effect: rejection ? 'invalid' : 'stale', reason: analysis.violations.join(' '),
-            ...(rejection ? { validationRejection: rejection } : {}),
+            ...(rejection ? { validationRejection: rejection, validationRejectionFacts: rejectionFacts ?? { source: 'inspection' } } : {}),
             answersTemplatePath: template?.answersPath ?? readiness.answersTemplatePath };
     };
     const changedFilesCount = preflightChangedFilesCount(options.preflight);
@@ -1270,7 +1394,7 @@ export function readQualityChecklistReadiness(options: {
                         reason:
                             `Quality checklist answers were updated after ${status} remediation` +
                             (updatedBlockingAnswers ? ' and retain unresolved action items. ' : ' and now produce a non-blocking candidate. ') +
-                            'Rerun the quality checklist to replace the blocking artifact before compile, review, full-suite, or completion gates.',
+                            'Rerun the quality checklist to replace the blocking artifact before compile, review, task test validation, or completion gates.',
                         artifactPath,
                         artifact,
                         changedFilesCount,

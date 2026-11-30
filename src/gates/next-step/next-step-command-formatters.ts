@@ -21,6 +21,7 @@ import {
     formatKnownNonBlockingSignals
 } from '../shared/known-nonblocking-signals';
 import { buildOperatorNextActionBlock } from '../shared/operator-action-output';
+import { SAFE_EXIT_LABEL } from './next-step-progress-invariant';
 
 function formatInlineText(value: string): string {
     return value.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim();
@@ -73,6 +74,13 @@ export function quoteCommandValue(value: string): string {
     return quoteShellCommandValue(value);
 }
 
+export function buildGatePathCommandParts(paths: Partial<Record<
+    'preflight_path' | 'output_path' | 'task_mode_path' | 'rule_pack_path' | 'artifact_path', string | null
+>>): string[] {
+    return Object.entries(paths).flatMap(([name, value]) =>
+        value ? [`--${name.replace(/_/gu, '-')} ${quoteCommandValue(value)}`] : []);
+}
+
 export function buildBundleRelativePath(repoRoot: string, relativePath: string): string {
     return normalizePath(buildCoreBundleRelativePath(relativePath, resolveBundleNameForTarget(repoRoot)));
 }
@@ -85,19 +93,34 @@ export function toRepoDisplayPath(repoRoot: string, filePath: string): string {
     return normalizePath(path.relative(repoRoot, resolved));
 }
 
+/** No commands, or only the T-403 safe-exit preview the output builder appended. */
+export function isOnlySafeExit(commands: readonly NextStepCommand[]): boolean {
+    return commands.every(command => command.label === SAFE_EXIT_LABEL);
+}
+
+/** The exact ` --selected-case <claim>` parts a route printed in its Reason, in order and without duplicates. */
+function readBoundSelectedCaseParts(reason: string): string[] {
+    const parts = [...reason.matchAll(/ --selected-case ('(?:[^']|''|'\\'')*'|"(?:[^"\\]|\\.)*")/gu)].map(match => ` --selected-case ${match[1]}`);
+    return [...new Set(parts)];
+}
+
 /**
  * Short instruction for a non-terminal result without an executable command, so the
  * navigator never leaves the agent at a dead end. Kept to one line to save tokens.
  */
 export function buildNextStepInstruction(
-    result: Pick<NextStepResult, 'status' | 'next_gate' | 'task_id' | 'navigator_command' | 'commands'> & { reason?: string }
+    result: Pick<NextStepResult, 'status' | 'next_gate' | 'task_id' | 'navigator_command' | 'commands'>
+        & Partial<Pick<NextStepResult, 'route_decision' | 'present_artifacts'>> & { reason?: string }
 ): string | null {
-    if (result.status === 'DONE' || result.commands.length > 0) return null;
+    // The T-403 reopen preview is the operator's read-only fallback, not the route's step: keep the route's own instruction.
+    if (result.status === 'DONE' || !isOnlySafeExit(result.commands)) return null;
     const rerun = 'then rerun the Navigator.';
     const cliPrefix = result.navigator_command.split(' next-step ')[0] || 'garda';
-    const preflightPath = `garda-agent-orchestrator/runtime/reviews/${result.task_id}-preflight.json`;
+    const preflightPath = result.present_artifacts?.find(artifact => artifact.key === 'preflight')?.path
+        ?? `garda-agent-orchestrator/runtime/reviews/${result.task_id}-preflight.json`;
     const focusedCommand = `${cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(result.task_id)} `
-        + `--command-source targeted-test --command "<project focused test command>" --preflight-path "${preflightPath}" --repo-root "."`;
+        + `--command-source targeted-test --command "<project focused test command>" `
+        + `${buildGatePathCommandParts({ preflight_path: preflightPath }).join(' ')} --repo-root "."`;
     switch (result.next_gate) {
         case 'quality-checklist': {
             // Name the file here: a long Reason can push the path out of view.
@@ -106,15 +129,23 @@ export function buildNextStepInstruction(
                 + `${answersPath ? answersPath : 'the answers file named in Reason'}, `
                 + `cite trust-boundary negative-path evidence as "path#exact test name", ${rerun}`;
         }
-        case 'run-intermediate-command':
-            return `${focusedCommand} `
-                + `(name/class selectors: add --selected-case '{"source":"<test file>","case_id":"<test>","selector":"<selector>"}'), ${rerun}`;
+        case 'run-intermediate-command': {
+            // A route that already bound its cases names them in the full Reason; keep every exact claim here, since a
+            // compact Reason may be cut before them. The generic claim is only for a route that named none.
+            const claims = readBoundSelectedCaseParts(result.reason || '');
+            return claims.length > 0
+                ? `${focusedCommand.replace(/ --repo-root "\."$/u, '')}${claims.join('')} --repo-root "." `
+                    + `(keep every --selected-case; its selector names the case as --command does), ${rerun}`
+                : `${focusedCommand} `
+                    + `(name/class selectors: add --selected-case '{"source":"<test file>","case_id":"<test>","selector":"<selector>"}'), ${rerun}`;
+        }
         case 'project-validation-evidence': {
             const reason = result.reason || '';
-            if (/project validation (?:authority|audited)|no audited project validation|unsupported audited|missing approved|invalid approved|approved identities|approved (?:dependency|executable identity)|recipe is not in the frozen authority/iu.test(reason)) {
-                return 'have the operator confirm or re-approve the project validation contract with '
-                    + `${cliPrefix} workflow set --project-validation-contract "<contract path>", `
-                    + `then refresh preflight with classify-change, ${rerun}`;
+            // The producing route decided from typed facts and named the decision in Reason: never re-derive it from text.
+            // Every producer of an approval or authority rejection is typed (declared validation and test-first routing) and
+            // marks that operator decision, so no text cue here can turn a user case id or path into one.
+            if (result.route_decision === 'operator') {
+                return `report the decision Reason names to the operator and wait; do not decide it yourself, ${rerun}`;
             }
             const rejectedRecipe = /\bRecipe (\S+) (?:retained\b|evidence rejected:)/iu.exec(reason);
             if (rejectedRecipe) {
@@ -132,8 +163,10 @@ export function buildNextStepInstruction(
             if (/native case execution|focused intermediate evidence/iu.test(reason)) {
                 return `fix what Reason names, then record a fresh current run: ${focusedCommand}, ${rerun}`;
             }
+            // Untyped blocker (missing suite or recovery evidence, for example): a contract re-approval is offered only
+            // by the typed operator decision above, never as a generic option here.
             return 'resolve the declared validation rejection in Reason; retry recipe evidence with its admitted --recipe-id, '
-                + `or have the operator re-approve a changed contract and refresh preflight, ${rerun}`;
+                + `or record the evidence Reason names, ${rerun}`;
         }
         case 'await-project-validation':
             return `wait for the running project check to finish, ${rerun}`;
@@ -148,7 +181,8 @@ export function buildNextStepInstruction(
 }
 
 export function formatNextStepText(result: NextStepResult): string {
-    const primaryCommand = result.commands.length === 1 ? result.commands[0] : null;
+    // The reopen preview alone is listed under Commands; the block keeps the route's full reason and instruction.
+    const primaryCommand = result.commands.length === 1 && !isOnlySafeExit(result.commands) ? result.commands[0] : null;
     const commandReference = result.status === 'DONE'
         ? 'none'
         : result.commands.length > 1
@@ -172,7 +206,7 @@ export function formatNextStepText(result: NextStepResult): string {
         'GARDA_NEXT_STEP',
         `Task: ${result.task_id}`,
         `Navigator: ${result.navigator_command}`,
-        'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.',
+        'Loop: run the Navigator first and whenever the preceding output gives no current next action. Choose one command when the output offers alternatives.',
         `Status: ${result.status}`,
         `NextGate: ${result.next_gate || 'none'}`
     ];
@@ -303,15 +337,17 @@ export function formatNextStepText(result: NextStepResult): string {
         lines.push(`MarkdownWorkingPlanSha256: ${result.markdown_working_plan.working_plan_sha256}`);
     }
     if (result.full_suite_validation.config_source === 'unavailable_workflow_config') {
-        lines.push(`FullSuite: unavailable; ${result.full_suite_validation.note}`);
+        lines.push(`TaskTestValidation: unavailable; ${result.full_suite_validation.note}`);
     } else {
-        lines.push(`FullSuite: enabled=${result.full_suite_validation.enabled}; placement=${result.full_suite_validation.placement}; command="${result.full_suite_validation.command}"; config=${result.full_suite_validation.config_path}`);
+        const taskTestCommand = result.full_suite_validation.config_source === 'project_command_reference'
+            ? 'not selected for this task (select task tests first)' : `"${result.full_suite_validation.command}"`;
+        lines.push(`TaskTestValidation: enabled=${result.full_suite_validation.enabled}; placement=${result.full_suite_validation.placement}; command=${taskTestCommand}; config=${result.full_suite_validation.config_path}`);
     }
     if (result.full_suite_validation.performance_guidance_note) {
-        lines.push(`FullSuitePerformance: ${result.full_suite_validation.performance_guidance_note}`);
+        lines.push(`TaskTestPerformance: ${result.full_suite_validation.performance_guidance_note}`);
     }
     if (result.full_suite_validation.timeout_forecast_note) {
-        lines.push(`FullSuiteTimeout: ${result.full_suite_validation.timeout_forecast_note}`);
+        lines.push(`TaskTestTimeout: ${result.full_suite_validation.timeout_forecast_note}`);
     }
     if (result.project_memory) {
         lines.push(result.project_memory.visible_summary_line);
@@ -486,13 +522,25 @@ export function formatNextStepText(result: NextStepResult): string {
         lines.push(`FinalUserReportPath: ${result.final_report.final_user_report_path}`);
         lines.push(`CopyPasteFinalUserReportSha256: ${result.final_report.final_user_report_sha256}`);
         lines.push(`CopyPasteFinalUserReport:\n${result.final_report.final_user_report_body}`);
-        lines.push('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the commit command and commit permission question listed in FinalReportOrder.');
+        lines.push('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the staging step, commit command and commit permission question listed in FinalReportOrder.');
         lines.push(`CloseoutArtifact: ${result.final_report.closeout_json_path}`);
         lines.push(`CloseoutMarkdown: ${result.final_report.closeout_markdown_path}`);
         lines.push('FinalReportOrder:');
         for (const [index, entry] of result.final_report.required_order.entries()) {
             countNextStepWork('visit:next-step-command-formatters:event:488');
             lines.push(`  ${index + 1}. ${entry}`);
+        }
+    }
+    if (result.commands.some(command => command.execution_boundary === 'operator')) {
+        lines.push(`OperatorRecovery: ${formatInlineText(result.reason)}`);
+    }
+    for (const command of result.commands) {
+        if (command.execution_boundary === 'operator') {
+            lines.push(`OperatorBoundary: ${formatInlineText(command.label)}. Ask the operator before proceeding.`);
+        }
+        if (command.test_plan_declaration) {
+            lines.push(`TestPlan: verify the relationships for "${formatInlineText(command.label)}" and save this JSON to the file named by --task-test-plan.`,
+                JSON.stringify(command.test_plan_declaration));
         }
     }
     if (result.commands.length > 0 || result.final_report) {
@@ -507,13 +555,13 @@ export function formatNextStepText(result: NextStepResult): string {
         }
     }
     if (result.status !== 'DONE' && result.review_cycle_block?.auto_split_prompt) {
-        lines.push('AfterCommand: follow AutoSplitPromptArtifact instructions; do not run parent compile, review, or full-suite gates before split handling.');
+        lines.push('AfterCommand: follow AutoSplitPromptArtifact instructions; do not run parent compile, review, or task test gates before split handling.');
     } else if (result.status !== 'DONE' && result.review_cycle_block) {
         lines.push(result.commands.length > 0
-            ? `AfterCommand: after the operator-approved command above completes, rerun ${result.navigator_command}; do not run compile, review, or full-suite gates before the approval evidence exists.`
-            : 'AfterCommand: inspect diagnostics only if needed, then wait for operator choice; do not run compile, review, or full-suite gates.');
+            ? `AfterCommand: after the operator-approved command above completes, rerun ${result.navigator_command}; do not run compile, review, or task test gates before the approval evidence exists.`
+            : 'AfterCommand: inspect diagnostics only if needed, then wait for operator choice; do not run compile, review, or task test gates.');
     } else if (result.status !== 'DONE') {
-        lines.push(`AfterCommand: rerun ${result.navigator_command} after the command above completes.`);
+        lines.push(`AfterCommand: follow a current next action, or rerun ${result.navigator_command}.`);
     }
     return `${lines.join('\n')}\n`;
 }

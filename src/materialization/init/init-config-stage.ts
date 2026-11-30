@@ -1,3 +1,4 @@
+import { normalizeTaskValidationConfigNames } from '../../core/task-validation-names';
 import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { cloneJsonValue, isPlainObject, mergeConfig } from '../../core/config-merge';
@@ -97,43 +98,36 @@ export function mergeProfilesConfigWithTemplate(
             }
             const mergedProfile = mergedProfileValue as Record<string, unknown>;
             const existingName = existingNamesByLowercase.get(mergedName.toLowerCase());
-            if (!existingName) {
-                if (Object.hasOwn(mergedProfile, 'review_remediation_mode_policy')) {
-                    const templatePolicy = mergedProfile.review_remediation_mode_policy;
-                    if (isPlainObject(templatePolicy) && templatePolicy.schema_version === 2) {
-                        const catalogDefault = buildDefaultReviewRemediationModePolicy(options);
-                        const configuredEligible = Array.isArray(templatePolicy.delta_eligible_review_types)
-                            ? templatePolicy.delta_eligible_review_types
-                            : [];
-                        mergedProfile.review_remediation_mode_policy = {
-                            ...templatePolicy,
-                            delta_eligible_review_types: [...new Set([
-                                ...configuredEligible,
-                                ...catalogDefault.delta_eligible_review_types
-                            ])].sort()
-                        };
-                    }
+            const existingProfile = existingName ? existingGroup[existingName] : undefined;
+            if (isPlainObject(existingProfile) && Object.hasOwn(existingProfile, 'review_remediation_mode_policy')) {
+                mergedProfile.review_remediation_mode_policy = migrateReviewRemediationModePolicyLaneDefaults(
+                    existingProfile.review_remediation_mode_policy, options
+                );
+            } else if (groupName === 'built_in_profiles') {
+                const templatePolicy = mergedProfile.review_remediation_mode_policy;
+                if (isPlainObject(templatePolicy) && templatePolicy.schema_version === 2) {
+                    const catalogDefault = buildDefaultReviewRemediationModePolicy(options);
+                    const configuredEligible = Array.isArray(templatePolicy.delta_eligible_review_types)
+                        ? templatePolicy.delta_eligible_review_types
+                        : [];
+                    mergedProfile.review_remediation_mode_policy = {
+                        ...templatePolicy,
+                        delta_eligible_review_types: [...new Set([
+                            ...configuredEligible,
+                            ...catalogDefault.delta_eligible_review_types
+                        ])].sort()
+                    };
                 }
-                continue;
-            }
-            const existingProfile = existingGroup[existingName];
-            if (!isPlainObject(existingProfile)) {
-                continue;
-            }
-            if (!Object.hasOwn(existingProfile, 'review_remediation_mode_policy')) {
+            } else if (isPlainObject(existingProfile)) {
                 delete mergedProfile.review_remediation_mode_policy;
-                continue;
             }
-            mergedProfile.review_remediation_mode_policy = migrateReviewRemediationModePolicyLaneDefaults(
-                existingProfile.review_remediation_mode_policy,
-                options
-            );
         }
     }
     return merged;
 }
 
 export function getFullSuiteEnabledDiagnostic(config: Record<string, unknown>): string {
+    config = normalizeTaskValidationConfigNames(config);
     const fullSuiteSection = isPlainObject(config.full_suite_validation)
         ? config.full_suite_validation
         : null;
@@ -324,8 +318,13 @@ function readExistingInitConfigs(
 }
 
 export function hasAnyActiveTask(targetRoot: string, bundleRoot: string): boolean {
+    let discoveryFailed = false;
     try {
-        return resolveActiveTaskIds(targetRoot, bundleRoot).size > 0;
+        const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, undefined, {
+            respectTerminalQueueStatus: true,
+            onDiscoveryError() { discoveryFailed = true; }
+        });
+        return discoveryFailed || activeTaskIds.size > 0;
     } catch {
         // An unreadable queue or runtime cannot prove that no task depends on the current config.
         return true;

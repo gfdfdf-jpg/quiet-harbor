@@ -1,4 +1,12 @@
 import * as path from 'node:path';
+import { assertCanonicalTaskId } from '../../core/task-ids';
+import { readGroupedCompletionForCloseout } from '../../gates/review/review-follow-up-lineage';
+import {
+    captureGroupedCompletionEvidence, groupedCompletionPaths, readFreshGroupedCompletion, usesCanonicalGroupedCompletionEvidence
+} from '../../gates/completion/grouped-completion-evidence';
+import { resolveCurrentReviewFollowUpMaterializationBinding } from '../../gates/next-step/next-step-review-artifact-readers';
+import { buildTaskAuditSummary } from '../../gates/task-audit/task-audit-summary';
+import { readTaskQueueStatus } from './gate-flows/task/task-queue-sync';
 import { TaskModePolicyEvidenceError } from './gate-flows/task-mode/task-mode-flow';
 import { isRetryableCompletionFinalizationError } from '../../gates/completion/completion-finalization-retry';
 import { cleanupCompactAtTaskBoundary } from '../../core/compact/lifecycle';
@@ -20,7 +28,7 @@ import {
     routesIntactCycleElsewhere
 } from './gate-flows/support/out-of-order-gate-guard';
 import { buildCloseoutRecoveryFinalizationVerifier, captureCloseoutRecoverySnapshot, getCloseoutLinkageRecoveryProof, readCloseoutLinkageRecovery } from '../../gates/completion/completion-linkage-recovery';
-import { appendTaskEventAsync } from '../../gate-runtime/task-events';
+import { appendTaskEventAsync, assertValidTaskId } from '../../gate-runtime/task-events';
 import { withCompletionGateFinalizationLockAsync } from '../../gates/locks/finalization-lock';
 import {
     runBindRulePackToPreflightCommand,
@@ -56,14 +64,19 @@ import {
 } from './cli-helpers';
 import type { ParsedOptionsRecord } from './shared-command-utils';
 import { runGateCliHandler } from './gate-cli-handler';
-import { reconcileSuccessfulCompletionFinalizationAsync } from './gate-flows/completion/completion-finalization';
+import { runMaterializeDecompositionChildrenCommand } from './gate-flows/task-mode/task-mode-decomposition-children-command';
+import {
+    authorizeGroupedFollowUpPublication, recordCompletionBeforeGroupedPublication, reconcileSuccessfulCompletionFinalizationAsync
+} from './gate-flows/completion/completion-finalization';
 import { runFullSuiteValidationCommand } from './gate-flows/full-suite/full-suite-validation-flow';
 import { runFullSuiteRunMarkerRecoveryCommand } from './gate-flows/full-suite/full-suite-run-marker-recovery';
 import {
     runMaterializeFullSuiteRepairTaskCommand,
     runRestoreFullSuiteRepairWipCommand
 } from './gate-flows/full-suite/full-suite-repair-task-flow';
-import { runTaskEventsSummaryCommand, runTaskAuditSummaryCommand } from './gate-flows/task/task-summary-flow';
+import {
+    runTaskEventsSummaryCommand, runTaskAuditSummaryCommand, usesCanonicalTaskAuditEvidence
+} from './gate-flows/task/task-summary-flow';
 import { runTaskResetCommand } from './gate-flows/task/task-reset-flow';
 import { buildTaskResetMissingTaskIdMessage } from './task-reset-alias';
 import { buildTaskIdSyntaxRemediationMessage } from './gate-command-help';
@@ -98,23 +111,48 @@ export async function handleEnterTaskMode(gateArgv: string[]): Promise<void> {
         '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
-    return runGateCliHandler(gateArgv, defs, async (options: Parameters<typeof runEnterTaskModeCommand>[0]) => {
-        let result: ReturnType<typeof runEnterTaskModeCommand>;
-        try {
-            result = runEnterTaskModeCommand(options);
-        } catch (error: unknown) {
-            if (!(error instanceof TaskModePolicyEvidenceError)) throw error;
-            return { exitCode: EXIT_GATE_FAILURE, outputLines: ['TASK_MODE_ENTRY_REFUSED', error.message] };
-        }
-        if (result.exitCode === 0) {
-            const notes = await cleanupCompactAtTaskBoundary(path.resolve(String(options.repoRoot || '.')));
-            result.outputLines.push(...notes.filter(note => note.startsWith('Compact housekeeping pending:')));
-            await scheduleUpdateAvailabilityCheck(path.resolve(String(options.repoRoot || '.')));
-        }
-        return result;
-    }, {
+    return runGateCliHandler(gateArgv, defs, enterTaskModeWithBoundaryHousekeeping, {
         onCommandError: (error, { options }) => recordTaskModeProtectedManifestFailure(options, error)
     });
+}
+
+type EnterTaskModeGateOptions = Parameters<typeof runEnterTaskModeCommand>[0];
+
+async function enterTaskModeWithBoundaryHousekeeping(
+    options: EnterTaskModeGateOptions
+): Promise<ReturnType<typeof runEnterTaskModeCommand>> {
+    let result: ReturnType<typeof runEnterTaskModeCommand>;
+    const repoRoot = path.resolve(String(options.repoRoot || '.'));
+    const taskId = assertValidTaskId(String(options.taskId || '').trim());
+    // Declared baseline checks run before entry changes anything, the task queue status included; a red check stops entry.
+    const baselineChecks = await import('../../gates/full-suite/baseline-checks');
+    let prepared: Awaited<ReturnType<typeof baselineChecks.prepareTaskEntryBaselineChecks>>;
+    try {
+        prepared = await baselineChecks.prepareTaskEntryBaselineChecks(repoRoot, taskId);
+        const refusal = baselineChecks.refuseRedTaskEntryBaselineChecks(prepared);
+        if (refusal) return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: refusal };
+    } catch (error: unknown) {
+        return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: ['TASK_MODE_ENTRY_REFUSED',
+            `Declared baseline checks could not run before task-mode entry: ${error instanceof Error ? error.message : String(error)}`] };
+    }
+    try {
+        result = runEnterTaskModeCommand(options);
+    } catch (error: unknown) {
+        if (!(error instanceof TaskModePolicyEvidenceError)) throw error;
+        return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: ['TASK_MODE_ENTRY_REFUSED', error.message] };
+    }
+    if (result.exitCode === 0) {
+        try {
+            result.outputLines.push(...baselineChecks.recordTaskEntryBaselineChecks(repoRoot, taskId, prepared));
+        } catch (error: unknown) {
+            // Entry already happened: an unrecorded green only means the next entry runs the check again.
+            result.outputLines.push(`BaselineChecks: green entry result not recorded (${error instanceof Error ? error.message : String(error)}).`);
+        }
+        const notes = await cleanupCompactAtTaskBoundary(repoRoot);
+        result.outputLines.push(...notes.filter(note => note.startsWith('Compact housekeeping pending:')));
+        await scheduleUpdateAvailabilityCheck(repoRoot);
+    }
+    return result;
 }
 
 export async function handleRecoverTaskModeProtectedManifest(gateArgv: string[]): Promise<void> {
@@ -160,12 +198,14 @@ export async function handleBindRulePackToPreflight(gateArgv: string[]): Promise
 
 export async function handleRestartCoherentCycle(gateArgv: string[]): Promise<void> {
     const defs = {
+        '--resume-pending-scope': { key: 'resumePendingScope', type: 'string' },
         '--task-id': { key: 'taskId', type: 'string' },
         '--task-mode-path': { key: 'taskModePath', type: 'string' },
         '--preflight-path': { key: 'preflightPath', type: 'string' },
         '--preflight-output-path': { key: 'preflightOutputPath', type: 'string' },
         '--changed-file': { key: 'changedFiles', type: 'string[]' },
         '--changed-files': { key: 'changedFiles', type: 'string[]' },
+        '--planned-changed-file': { key: 'plannedChangedFiles', type: 'string[]' },
         '--use-staged': { key: 'useStaged', type: 'boolean' },
         '--include-untracked': { key: 'includeUntracked', type: 'boolean' },
         '--task-intent': { key: 'taskIntent', type: 'string' },
@@ -182,7 +222,7 @@ export async function handleRestartCoherentCycle(gateArgv: string[]): Promise<vo
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
     return runGateCliHandler(gateArgv, defs, runRestartCoherentCycleCommand, {
-        parseConfig: { defaultPreflightForTask: true }
+        parseConfig: { defaultPreflightForTask: !gateArgv.some(arg => arg === '--resume-pending-scope' || arg.startsWith('--resume-pending-scope=')) }
     });
 }
 
@@ -223,6 +263,8 @@ export async function handleRecordNoOp(gateArgv: string[]): Promise<void> {
         '--reason': { key: 'reason', type: 'string' },
         '--actor': { key: 'actor', type: 'string' },
         '--preflight-path': { key: 'preflightPath', type: 'string' },
+        '--rule-pack-path': { key: 'rulePackPath', type: 'string' },
+        '--task-mode-path': { key: 'taskModePath', type: 'string' },
         '--artifact-path': { key: 'artifactPath', type: 'string' },
         '--metrics-path': { key: 'metricsPath', type: 'string' },
         '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
@@ -246,6 +288,11 @@ export async function handleRecordStrictDecompositionDecision(gateArgv: string[]
         '--proposed-child-task-id': { key: 'proposedChildTaskIds', type: 'string[]' },
         '--proposed-child-task-ids': { key: 'proposedChildTaskIds', type: 'string[]' },
         '--work-package-contract-path': { key: 'workPackageContractPath', type: 'string' },
+        '--estimated-changed-files': { key: 'estimatedChangedFiles', type: 'string' },
+        '--plan-disposition': { key: 'planDispositions', type: 'string[]' },
+        '--plan-cap-revision': { key: 'planCapRevision', type: 'string' },
+        '--preflight-path': { key: 'preflightPath', type: 'string' },
+        '--events-root': { key: 'eventsRoot', type: 'string' },
         '--actor': { key: 'actor', type: 'string' },
         '--artifact-path': { key: 'artifactPath', type: 'string' },
         '--metrics-path': { key: 'metricsPath', type: 'string' },
@@ -253,6 +300,15 @@ export async function handleRecordStrictDecompositionDecision(gateArgv: string[]
         '--repo-root': { key: 'repoRoot', type: 'string' }
     };
     return runGateCliHandler(gateArgv, defs, runRecordStrictDecompositionDecisionCommand);
+}
+
+export async function handleMaterializeDecompositionChildren(gateArgv: string[]): Promise<void> {
+    const defs = {
+        '--task-id': { key: 'taskId', type: 'string' },
+        '--work-package-contract-path': { key: 'workPackageContractPath', type: 'string' },
+        '--repo-root': { key: 'repoRoot', type: 'string' }
+    };
+    return runGateCliHandler(gateArgv, defs, runMaterializeDecompositionChildrenCommand);
 }
 
 export async function handleRecordReviewCycleContinuation(gateArgv: string[]): Promise<void> {
@@ -487,7 +543,31 @@ export async function handleTaskAuditSummary(gateArgv: string[]): Promise<void> 
         '--output-path': { key: 'outputPath', type: 'string' },
         '--as-json': { key: 'asJson', type: 'boolean' }
     };
-    return runGateCliHandler(gateArgv, defs, runTaskAuditSummaryCommand, {
+    return runGateCliHandler(gateArgv, defs, async (options: ParsedOptionsRecord) => {
+        const repoRoot = path.resolve(String(options.repoRoot || '.'));
+        const taskId = assertCanonicalTaskId(parseRequiredText(options.taskId, 'TaskId'));
+        const eventsRoot = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events'));
+        const reviewsRoot = gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+        let published = false;
+        if (['IN_REVIEW', 'DONE'].includes(readTaskQueueStatus(repoRoot, taskId) || '')
+            && usesCanonicalTaskAuditEvidence(repoRoot, taskId, options)
+            && readGroupedCompletionForCloseout(eventsRoot, taskId)) {
+            await withCompletionGateFinalizationLockAsync(reviewsRoot, taskId, async () => {
+                const completion = readFreshGroupedCompletion(repoRoot, taskId);
+                const queueStatus = readTaskQueueStatus(repoRoot, taskId);
+                if (!completion) throw new Error('Grouped completion evidence changed before final audit.');
+                const summary = buildTaskAuditSummary({ repoRoot, taskId, eventsRoot, reviewsRoot, ignoreActiveCompletionFinalizationLock: true });
+                if (summary.status === 'PASS' && ['IN_REVIEW', 'DONE'].includes(queueStatus || '')) {
+                    const { preflightPath } = completion;
+                    await reconcileSuccessfulCompletionFinalizationAsync({ repoRoot, taskId, preflightPath,
+                        groupedCompletionEventSha256: completion.eventSha256, completionEventDetails: { status: 'PASSED', outcome: 'PASS', preflight_path: preflightPath,
+                            timeline_path: path.join(eventsRoot, taskId + '.jsonl'), violations: [] } });
+                    published = true;
+                }
+            });
+        }
+        return runTaskAuditSummaryCommand(options, published);
+    }, {
         parseConfig: { allowResetPreflight: true },
         formatOutput: (result, { options }) => (
             options.asJson !== true && !options.outputPath
@@ -567,7 +647,7 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
     return runGateCliHandler(gateArgv, defs, async (options: ParsedOptionsRecord) => {
         const repoRoot = normalizePathValue(options.repoRoot || '.');
         ensureDirectoryExists(repoRoot, 'Repo root');
-        const completionTaskId = parseRequiredText(options.taskId, 'TaskId');
+        const completionTaskId = assertCanonicalTaskId(parseRequiredText(options.taskId, 'TaskId'));
         const reviewsRoot = gateHelpers.resolvePathInsideRepo(String(options.reviewsRoot || ''), repoRoot, { allowMissing: true })
             || gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
         const completionPreflightPath = parseRequiredText(options.preflightPath, 'PreflightPath');
@@ -586,6 +666,24 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
                 'Completion needs that step first and could only fail, which would force a new task cycle.'));
         }
         const { result } = await withCompletionGateFinalizationLockAsync(reviewsRoot, completionTaskId, async () => {
+            const completedGroup = readGroupedCompletionForCloseout(
+                gateHelpers.joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events')), completionTaskId);
+            const canonical = usesCanonicalGroupedCompletionEvidence(repoRoot, completionTaskId, options);
+            if (completedGroup) {
+                if (!canonical) return buildOutOfOrderCompletionRefusal(completionTaskId, 'Grouped completion requires canonical task evidence paths.');
+                const pending = readFreshGroupedCompletion(repoRoot, completionTaskId, { allowPendingAuthorization: true });
+                if (!pending || pending.authorized) return buildOutOfOrderCompletionRefusal(completionTaskId,
+                    pending ? 'Completion already passed for this grouped review cycle. Run next-step to finish publication and final audit.'
+                        : 'Grouped completion evidence changed. Resolve the reported evidence before retrying the gate.');
+                await authorizeGroupedFollowUpPublication(repoRoot, completionTaskId);
+                return { outcome: 'PASS', status: 'PASSED', task_id: completionTaskId, repo_root: repoRoot, grouped_follow_up_required: true };
+            }
+            const canonicalPaths = groupedCompletionPaths(repoRoot, completionTaskId);
+            const grouped = resolveCurrentReviewFollowUpMaterializationBinding(
+                repoRoot, canonicalPaths.reviewsRoot, completionTaskId)?.mode === 'grouped_by_parent';
+            if (grouped && !canonical) return buildOutOfOrderCompletionRefusal(completionTaskId,
+                'Grouped completion requires canonical task evidence paths.');
+            const groupedEvidence = grouped ? captureGroupedCompletionEvidence(repoRoot, completionTaskId) : null;
             const completionResult = runCompletionGate({
                 repoRoot,
                 preflightPath: completionPreflightPath,
@@ -606,6 +704,11 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
             if (resolvedCompletionTaskId) {
                 const orchestratorRoot = gateHelpers.joinOrchestratorPath(repoRoot, '');
                 if (completionResult.outcome === 'PASS') {
+                    if (completionResult.grouped_follow_up_required && (!canonical || !groupedEvidence
+                        || JSON.stringify(groupedEvidence) !== JSON.stringify(captureGroupedCompletionEvidence(repoRoot, completionTaskId)))) {
+                        return buildOutOfOrderCompletionRefusal(completionTaskId,
+                            'Grouped completion requires unchanged canonical timeline, preflight, compile and protected evidence.');
+                    }
                     const recovery = readCloseoutLinkageRecovery(repoRoot, resolvedCompletionTaskId,
                         String(completionResult.preflight_path), String(completionResult.timeline_path));
                     if (recovery) {
@@ -621,7 +724,9 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
                             String(completionResult.preflight_path), String(completionResult.timeline_path))) {
                             throw new Error('Closeout metadata recovery bindings changed before finalization; rerun next-step.');
                         }
-                        await reconcileSuccessfulCompletionFinalizationAsync({
+                        const finalize = completionResult.grouped_follow_up_required
+                            ? recordCompletionBeforeGroupedPublication : reconcileSuccessfulCompletionFinalizationAsync;
+                        await finalize({
                             repoRoot,
                             assertRecoveryBindings: recovery ? buildCloseoutRecoveryFinalizationVerifier(repoRoot, recovery) : undefined,
                             taskId: resolvedCompletionTaskId,
@@ -632,7 +737,9 @@ export async function handleCompletionGate(gateArgv: string[]): Promise<void> {
                                 outcome: completionResult.outcome,
                                 preflight_path: completionResult.preflight_path,
                                 timeline_path: completionResult.timeline_path,
-                                violations: completionResult.violations
+                                violations: completionResult.violations,
+                                ...(completionResult.grouped_follow_up_required && groupedEvidence
+                                    ? { grouped_completion_evidence: groupedEvidence } : {})
                             }
                         });
                     } catch (error: unknown) {

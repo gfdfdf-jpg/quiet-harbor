@@ -4,12 +4,21 @@ import { splitGeneratedRuntimeControlPlaneArtifacts } from '../../../../gates/sh
 import { assertNoInstalledBundleScope } from '../../../../gates/protected-control-plane/installed-bundle-guard';
 import * as fs from 'node:fs';
 import { freezeProjectValidationAdmission } from '../../../../gates/project-validation/authority';
+import { loadDeclaredTaskTestSelection } from '../../../../gates/full-suite/task-full-suite-config';
+import { taskValidationRequiresSemanticReview } from '../../../../core/task-validation-plan';
+import { isTestScopePath } from '../../../../core/file-role-bindings';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isPlainRecord } from '../../../../core/records';
+import { readRecordedFailureRecheck } from '../../../../gates/full-suite/recorded-out-of-scope-follow-ups';
 import { readValidationFile } from '../../../../core/project-validation-identity';
 import { computeTaskCriteriaBinding } from '../../../../gates/review-context/review-context-task-criteria-binding';
 import { preflightSnapshotPath, readLostPreflightSnapshot, restoredPreflightText } from '../../../../gates/preflight/preflight-restoration';
+import {
+    computePreflightCauseWitness,
+    hasProtectedPreflightRecoverySignal,
+    PREFLIGHT_CAUSE_WITNESS_FIELD
+} from '../../../../gates/preflight/preflight-cause-witness';
 import { hasAuthenticatedZeroDiffAuditScope } from '../../../../gates/next-step/next-step-preflight-workspace-readiness';
 import {
     emitMandatoryPreflightFailedEvent,
@@ -347,6 +356,9 @@ export interface ClassifyChangeCommandOptions {
     forceAllDomainReviews?: unknown;
     forceCodeReview?: unknown;
     remediationRequiredReviewTypes?: readonly string[];
+    /** Internal authority from the native review restart, never a classify-change CLI option. */
+    reviewRestartOrigin?: { reviewType: string; taskModeSha256: string };
+    validateCoherentScopeClassification?: import('../../../../gate-runtime/timeline/task-events-io-types').AppendTaskEventOptions['validateBeforeCanonicalAppend'];
     outputPath?: string;
     metricsPath?: string;
     emitMetrics?: unknown;
@@ -405,7 +417,12 @@ export function collectRestartRequiredReviewTypes(orchestratorRoot: string, task
     return [...owners];
 }
 
-export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions): { outputText: string } {
+export interface ClassifyChangeCommandResult {
+    outputText: string;
+    preflightPath: string | null;
+}
+
+export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions): ClassifyChangeCommandResult {
     const repoRoot = path.resolve(String(options.repoRoot || '.'));
     const orchestratorRoot = resolveOrchestratorRoot(repoRoot);
     const resolvedTaskId = gateHelpers.resolveTaskId(options.taskId || '', options.outputPath || '');
@@ -455,6 +472,9 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
         : explicitChangedFilesProvided
         ? 'explicit_changed_files'
         : (options.useStaged ? (includeUntracked ? 'git_staged_plus_untracked' : 'git_staged_only') : 'git_auto');
+    const taskModeEvidenceForClassification = resolvedTaskId
+        ? getTaskModeEvidence(repoRoot, resolvedTaskId, resolvedTaskModePath)
+        : null;
     const ordinaryWorkspaceSnapshot = requestedSplitCheckpointRange
         ? null
         : getWorkspaceSnapshotCached(
@@ -504,9 +524,6 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
         workspaceSnapshot.detection_source,
         workspaceSnapshot.changed_files
     );
-    const taskModeEvidenceForClassification = resolvedTaskId
-        ? getTaskModeEvidence(repoRoot, resolvedTaskId, resolvedTaskModePath)
-        : null;
     const snapshotReviewTriggerPolicy = taskModeEvidenceForClassification?.evidence_status === 'PASS'
         && taskModeEvidenceForClassification.profile_policy_snapshot_status === 'PASS'
         && taskModeEvidenceForClassification.profile_policy_snapshot
@@ -519,12 +536,19 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
     const reviewExecutionPolicy = loadReviewExecutionPolicyConfig(repoRoot);
     const isSourceCheckout = gateHelpers.isOrchestratorSourceCheckout(repoRoot);
     const projectValidationAdmission = freezeProjectValidationAdmission(repoRoot);
+    const taskTestSelection = resolvedTaskId ? loadDeclaredTaskTestSelection(repoRoot, resolvedTaskId) : undefined;
+    const semanticTestReviewRequired = taskValidationRequiresSemanticReview(taskTestSelection?.validation_plan,
+        workspaceSnapshot.changed_files, classificationConfig.test_trigger_regexes);
+    const taskTestPaths = (taskTestSelection?.targets.map(target => target.path) ?? [])
+        .filter(file => !isTestScopePath(file, classificationConfig.test_trigger_regexes, classificationConfig.file_roles));
+    const declaredTestPaths = [...new Set([...projectValidationAdmission.declared_test_paths, ...taskTestPaths])];
     const result: ClassifyChangeResult = classifyChange({
-        declaredTestPaths: projectValidationAdmission.declared_test_paths,
+        declaredTestPaths,
         normalizedFiles: workspaceSnapshot.changed_files,
         repoRoot,
         isSourceCheckout,
         taskIntent: String(options.taskIntent || ''),
+        taskId: resolvedTaskId || undefined,
         fastPathMaxFiles: parseIntOption(options.fastPathMaxFiles, 2, 1),
         fastPathMaxChangedLines: parseIntOption(options.fastPathMaxChangedLines, 40, 1),
         performanceHeuristicMinLines: parseIntOption(options.performanceHeuristicMinLines, 120, 1),
@@ -540,6 +564,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
         reviewCapabilities,
         reviewExecutionPolicyMode: reviewExecutionPolicy.mode
     });
+    if (semanticTestReviewRequired) result.required_reviews.test = true;
     (result as unknown as Record<string, unknown>).authorized_files = authorizedFiles;
     const projectValidation = projectValidationAdmission.binding;
     if (projectValidation) (result as unknown as Record<string, unknown>).project_validation = projectValidation;
@@ -681,9 +706,11 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
             preflightErrors.push(error instanceof Error ? error.message : String(error));
         }
         const domainSurface = buildDomainReviewSurface(result);
+        // Declared lanes review a diff; an empty diff has nothing to review, so only an explicit
+        // force flag keeps reviews on a zero-diff scope.
         const zeroDiffReviewPolicyRefreshAllowed = !parseBooleanOption(options.forceAllDomainReviews, false)
-            && !parseBooleanOption(options.forceCodeReview, false)
-            && (result.task_required_review_declaration?.applied_reviews.length || 0) === 0;
+            && !parseBooleanOption(options.forceCodeReview, false);
+        const taskDeclaresReviews = (result.task_required_review_declaration?.applied_reviews.length || 0) > 0;
         (result.triggers as unknown as Record<string, unknown>).zero_diff_review_policy_refresh_allowed =
             actualZeroDiffDetected && zeroDiffReviewPolicyRefreshAllowed;
         let authenticatedNoOpScope = false;
@@ -707,6 +734,20 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                 // Initial or malformed preflight evidence cannot remove profile reviews.
             }
         }
+        const canRecheckRecordedFailure = actualZeroDiffDetected && zeroDiffReviewPolicyRefreshAllowed && !taskDeclaresReviews
+            && taskQueueMetadata?.notes?.includes('out_of_scope_follow_up=grouped')
+            && !semanticTestReviewRequired && !Object.values(domainSurface).some(Boolean)
+            && (taskModeEvidence.planned_changed_files || []).every(file =>
+                isTestScopePath(file, classificationConfig.test_trigger_regexes, classificationConfig.file_roles))
+            && (taskModeEvidence.profile_policy_snapshot?.review_execution_policy.full_suite_validation
+                ?? loadFullSuiteValidationConfig(repoRoot)).enabled
+            && (workspaceSnapshot.detection_source === 'git_auto' && includeUntracked
+                || getWorkspaceSnapshotCached(repoRoot, 'git_auto', true, []).changed_files.length === 0);
+        const recordedFailureRecheck = canRecheckRecordedFailure ? readRecordedFailureRecheck(repoRoot, resolvedTaskId) : null;
+        if (recordedFailureRecheck) {
+            result.triggers.recorded_failure_recheck = true;
+            result.recorded_failure_recheck = recordedFailureRecheck;
+        }
         const profileGuardrailOptions = {
             domainSurface,
             forceAllDomainReviews: parseBooleanOption(options.forceAllDomainReviews, false),
@@ -714,13 +755,12 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
             localizationOnlyScope: isLocalizationOnlyReviewTriggerScope(result),
             protectedControlPlaneChanged: result.triggers.protected_control_plane_changed === true,
             protectedControlPlaneDocsOnly: result.triggers.protected_control_plane_docs_only === true,
-            zeroDiffBaselineOnly: zeroDiffReviewPolicyRefreshAllowed && isZeroDiffBaselineOnlyNoReviewableScope(
+            zeroDiffBaselineOnly: !!recordedFailureRecheck || (zeroDiffReviewPolicyRefreshAllowed && isZeroDiffBaselineOnlyNoReviewableScope(
                 result,
-                domainSurface,
                 taskModeEvidence.planned_changed_files || [],
                 taskModeEvidence.dirty_workspace_baseline?.changed_files || [],
                 authenticatedNoOpScope
-            )
+            ))
         };
         zeroDiffBaselineOnlyNoReviewableScope = profileGuardrailOptions.zeroDiffBaselineOnly;
         if (
@@ -1209,6 +1249,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                 legacyRequiredReviews: result.required_reviews,
                 codeReviewSafetyFloor: requiresCodeReviewSafetyFloor(result, effectiveTaskPolicy),
                 taskRequiredReviewIds: [...new Set([
+                    ...(semanticTestReviewRequired ? ['test'] : []),
                     ...result.task_required_review_declaration?.applied_reviews ?? [],
                     ...[...options.remediationRequiredReviewTypes ?? [],
                         ...collectRestartRequiredReviewTypes(orchestratorRoot, resolvedTaskId)]
@@ -1344,7 +1385,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                     'Restored equivalent preflight evidence for the existing task cycle.', {
                         output_path: normalizeOptionalPath(outputPath), output_sha256: lostPreflight.sha256
                     });
-                return { outputText: restoredText };
+                return { outputText: restoredText, preflightPath: outputPath };
             }
             if (!started) emitStarted();
             let outputSha256: string | null = null;
@@ -1383,6 +1424,12 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                     mode: result.mode,
                     output_path: normalizeOptionalPath(outputPath),
                     output_sha256: outputSha256,
+                    ...(options.reviewRestartOrigin && outputSha256 ? {
+                        review_restart_origin: {
+                            review_type: options.reviewRestartOrigin.reviewType,
+                            task_mode_sha256: options.reviewRestartOrigin.taskModeSha256
+                        }
+                    } : {}),
                     changed_files_count: result.metrics.changed_files_count,
                     changed_lines_total: result.metrics.changed_lines_total,
                     scope_sha256: result.metrics.scope_sha256,
@@ -1400,7 +1447,7 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
                     zero_diff_guard: result.zero_diff_guard,
                     budget_forecast: result.budget_forecast || null,
                     depth_escalation: result.depth_escalation || null
-                }
+                }, { validateBeforeCanonicalAppend: options.validateCoherentScopeClassification }
             );
             publishClosedReviewAfterGate(captureClosedReviewGate, { repoRoot, taskId: resolvedTaskId, kind: 'preflight' }, admittedPreflight);
         } catch (error: unknown) {
@@ -1412,15 +1459,21 @@ export function runClassifyChangeCommand(options: ClassifyChangeCommandOptions):
     }
 
     return {
-        outputText: `${JSON.stringify(result, null, 2)}\n`
+        outputText: `${JSON.stringify(result, null, 2)}\n`,
+        preflightPath: outputPath
     };
     } catch (error: unknown) {
         if (resolvedTaskId) {
             try {
                 if (!started) emitStarted();
+                const failureMessage = getErrorMessage(error);
                 emitMandatoryPreflightFailedEvent(orchestratorRoot, resolvedTaskId, {
-                    error: getErrorMessage(error),
+                    error: failureMessage,
                     task_intent: String(options.taskIntent || ''),
+                    // T-403: next-step re-offers a protected failure only after this content changed (null fails closed).
+                    ...(hasProtectedPreflightRecoverySignal(failureMessage)
+                        ? { [PREFLIGHT_CAUSE_WITNESS_FIELD]: computePreflightCauseWitness(repoRoot) }
+                        : {}),
                     ...(preflightFailureDiagnostics
                         ? {
                             preflight_failure_reason_code: preflightFailureDiagnostics.reason_code,

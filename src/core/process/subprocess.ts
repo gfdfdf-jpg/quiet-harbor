@@ -18,6 +18,7 @@ export interface SpawnStreamedOptions {
     env?: Record<string, string | undefined>;
     envMode?: 'merge' | 'replace';
     onSpawn?: (child: SpawnedProcessInfo) => void;
+    onExit?: (startedAt: string, completedAt: string) => void;
     onStdout?: (chunk: string) => void;
     onStderr?: (chunk: string) => void;
     inheritStdio?: boolean;
@@ -119,8 +120,8 @@ let terminationCleanup: Promise<void> | null = null;
 const pendingWindowsForceTerminations = new Map<ManagedChildProcess, () => void>();
 let windowsForceDrainScheduled = false;
 let windowsForceDrainRunning = false;
-const WINDOWS_PROCESS_TREE_FALLBACK_SCRIPT = WINDOWS_NATIVE_POWERSHELL_BOOTSTRAP + `
-Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition @'
+const WINDOWS_PROCESS_TREE_TYPE = `
+Microsoft.PowerShell.Utility\\Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -174,22 +175,40 @@ public static class GardaProcessTree {
     private static ulong ToFileTimeTicks(FILETIME value) {
         return ((ulong)value.dwHighDateTime << 32) | value.dwLowDateTime;
     }
-    private static ProcessSnapshot SnapshotPairs() {
+    private static ProcessSnapshot SnapshotPairs(bool requireComplete = false) {
         var result = new ProcessSnapshot();
         FILETIME snapshotBoundary;
         GetSystemTimePreciseAsFileTime(out snapshotBoundary);
         result.ExistingBeforeFileTime = ToFileTimeTicks(snapshotBoundary);
         IntPtr snapshot = CreateToolhelp32Snapshot(0x00000002, 0);
-        if (snapshot == new IntPtr(-1)) return result;
+        if (snapshot == new IntPtr(-1)) {
+            if (requireComplete) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return result;
+        }
         try {
             var entry = new PROCESSENTRY32();
             entry.dwSize = (uint)Marshal.SizeOf(entry);
             if (Process32First(snapshot, ref entry)) {
                 do { result.Pairs.Add(Tuple.Create(entry.th32ProcessID, entry.th32ParentProcessID)); }
                 while (Process32Next(snapshot, ref entry));
+                int error = Marshal.GetLastWin32Error();
+                if (requireComplete && error != 18) throw new System.ComponentModel.Win32Exception(error);
+            } else if (requireComplete) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
             return result;
         } finally { CloseHandle(snapshot); }
+    }
+    public sealed class ProcessRow {
+        public uint ProcessId { get; set; }
+        public uint ParentProcessId { get; set; }
+    }
+    public static ProcessRow[] ReadParentTable() {
+        var rows = new List<ProcessRow>();
+        foreach (var pair in SnapshotPairs(true).Pairs) {
+            rows.Add(new ProcessRow { ProcessId = pair.Item1, ParentProcessId = pair.Item2 });
+        }
+        return rows.ToArray();
     }
     private static double ToUnixMilliseconds(FILETIME value) {
         ulong fileTime = ToFileTimeTicks(value);
@@ -322,8 +341,28 @@ public static class GardaProcessTree {
     }
 }
 '@
+`;
+const WINDOWS_PROCESS_TREE_FALLBACK_SCRIPT = WINDOWS_NATIVE_POWERSHELL_BOOTSTRAP + WINDOWS_PROCESS_TREE_TYPE + `
 [GardaProcessTree]::TerminateFromEnvironment()
 `;
+
+export function readWindowsProcessTableJson(timeout: number): string {
+    const script = WINDOWS_NATIVE_POWERSHELL_BOOTSTRAP + `
+try {
+    $cim = [IO.Path]::Combine($PSHOME, 'Modules', 'CimCmdlets', 'CimCmdlets.psd1')
+    Microsoft.PowerShell.Core\\Import-Module -Name $cim -ErrorAction Stop
+    $rows = @(CimCmdlets\\Get-CimInstance Win32_Process -ErrorAction Stop | Microsoft.PowerShell.Utility\\Select-Object ProcessId,ParentProcessId,CommandLine)
+    if ($rows.Length -eq 0) { throw 'The process table is empty.' }
+} catch {
+${WINDOWS_PROCESS_TREE_TYPE}
+    $rows = [GardaProcessTree]::ReadParentTable()
+}
+Microsoft.PowerShell.Utility\\ConvertTo-Json -InputObject @($rows) -Compress
+`;
+    return childProcess.execFileSync(path.join(WINDOWS_SYSTEM32_ROOT, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+        { encoding: 'utf8', windowsHide: true, timeout, env: getWindowsNativeEnvironment() });
+}
 
 function runExecFile(
     command: string,
@@ -992,13 +1031,15 @@ function getWindowsCommandProcessor(): string {
 
 export function buildWindowsBatchCommandLine(executablePath: string, args: readonly string[] = []): string {
     const batchCommandToken = assertBatchCommandToken(executablePath, 'Batch command token');
-    const commandParts = ['call', formatWindowsBatchToken(batchCommandToken)];
+    const commandParts = [formatWindowsBatchToken(batchCommandToken, true)];
     for (let index = 0; index < args.length; index += 1) {
         const argument = String(args[index] ?? '');
         assertSafeWindowsBatchLiteral(argument, `Batch argument #${index + 1}`);
         commandParts.push(formatWindowsBatchToken(argument));
     }
-    return commandParts.join(' ');
+    // /s /c strips this outer quote pair. Invoke the batch file directly:
+    // CALL adds another expansion pass and doubles quoted carets before batch entry.
+    return `"${commandParts.join(' ')}"`;
 }
 
 function attachDecodedOutput(
@@ -1133,7 +1174,10 @@ export function spawnStreamed(command: string, args: string[], options?: SpawnSt
         }
 
         const creationWindowStartUtcMs = performance.timeOrigin + performance.now();
+        const onExit = opts.onExit;
+        const startedAt = onExit && new Date().toISOString();
         const child: ChildProcess = childProcess.spawn(command, args, spawnOpts);
+        if (onExit && startedAt) child.once('exit', () => onExit(startedAt, new Date().toISOString()));
         const managedChild = registerManagedChild(child, creationWindowStartUtcMs);
         const pipeDrain = createInterruptedPipeDrain(child);
         notifySpawnedProcess(opts.onSpawn, {
@@ -1288,6 +1332,7 @@ export interface SpawnShellCommandOptions {
     signal?: AbortSignal;
     env?: Record<string, string | undefined>;
     onSpawn?: (child: SpawnedProcessInfo) => void;
+    onExit?: (startedAt: string, completedAt: string) => void;
     onStdout?: (chunk: string) => void;
     onStderr?: (chunk: string) => void;
     maxBuffer?: number;
@@ -1359,7 +1404,10 @@ export function spawnShellCommand(
         const shellCommand = getWindowsCommandProcessor();
         const shellArgs = ['/d', '/s', '/c', commandLine];
         const creationWindowStartUtcMs = performance.timeOrigin + performance.now();
+        const onExit = opts.onExit;
+        const startedAt = onExit && new Date().toISOString();
         const child: ChildProcess = childProcess.spawn(shellCommand, shellArgs, spawnOptions);
+        if (onExit && startedAt) child.once('exit', () => onExit(startedAt, new Date().toISOString()));
         const managedChild = registerManagedChild(child, creationWindowStartUtcMs);
         const pipeDrain = createInterruptedPipeDrain(child);
         notifySpawnedProcess(opts.onSpawn, {

@@ -575,10 +575,20 @@ async function seedPromptBoundReviewFixture(options: {
     taskId: string;
     provider?: string;
     reviewerIdentity?: string;
+    requireRefactorReview?: boolean;
+    taskCriterion?: string;
+    reviewContextFileName?: string;
 }) {
     const provider = options.provider || 'Codex';
     const reviewerIdentity = options.reviewerIdentity || `agent:${options.taskId}-reviewer`;
     seedTaskQueue(options.repoRoot, options.taskId);
+    if (options.taskCriterion) {
+        const queuePath = path.join(options.repoRoot, 'TASK.md');
+        const cardLink = `[${options.taskId}](task-card.md#${options.taskId.toLowerCase()})`;
+        fs.writeFileSync(queuePath, `${fs.readFileSync(queuePath, 'utf8')}\n\n${cardLink}\n`, 'utf8');
+        fs.writeFileSync(path.join(options.repoRoot, 'task-card.md'),
+            `# ${options.taskId}\n\n## Acceptance Criteria\n\n- ${options.taskCriterion}\n`, 'utf8');
+    }
     seedInitAnswers(options.repoRoot, provider);
     initializeGitRepo(options.repoRoot);
     fs.writeFileSync(path.join(options.repoRoot, 'src', 'app.ts'), 'const promptBoundValue = 2;\n', 'utf8');
@@ -597,7 +607,7 @@ async function seedPromptBoundReviewFixture(options: {
             code: true,
             db: false,
             security: false,
-            refactor: false,
+            refactor: options.requireRefactorReview === true,
             api: false,
             test: false,
             performance: false,
@@ -609,7 +619,7 @@ async function seedPromptBoundReviewFixture(options: {
     prepareCurrentReviewPhase(options.repoRoot, options.taskId, preflightPath, provider);
 
     const reviewsRoot = getReviewsRoot(options.repoRoot);
-    const reviewContextPath = path.join(reviewsRoot, `${options.taskId}-code-review-context.json`);
+    const reviewContextPath = path.join(reviewsRoot, options.reviewContextFileName || `${options.taskId}-code-review-context.json`);
     buildReviewContext({
         reviewType: 'code',
         depth: 2,
@@ -637,7 +647,8 @@ async function seedPromptBoundReviewFixture(options: {
         '--review-type', 'code',
         '--repo-root', options.repoRoot,
         '--reviewer-execution-mode', 'delegated_subagent',
-        '--reviewer-identity', reviewerIdentity
+        '--reviewer-identity', reviewerIdentity,
+        ...(options.reviewContextFileName ? ['--review-context-path', reviewContextPath] : [])
     ], { cwd: options.repoRoot });
     assert.equal(routing.exitCode, 0, routing.errors.join('\n'));
 
@@ -658,18 +669,21 @@ async function seedPromptBoundReviewFixture(options: {
 async function prepareReviewerLaunchForTest(options: {
     repoRoot: string;
     taskId: string;
+    reviewType?: string;
     reviewerIdentity: string;
     launchArtifactPath: string;
+    reviewContextPath?: string;
 }): Promise<void> {
     const prepare = await runCliWithCapturedOutput([
         'gate',
         'prepare-reviewer-launch',
         '--task-id', options.taskId,
-        '--review-type', 'code',
+        '--review-type', options.reviewType || 'code',
         '--repo-root', options.repoRoot,
         '--reviewer-execution-mode', 'delegated_subagent',
         '--reviewer-identity', options.reviewerIdentity,
-        '--reviewer-launch-artifact-path', options.launchArtifactPath
+        '--reviewer-launch-artifact-path', options.launchArtifactPath,
+        ...(options.reviewContextPath ? ['--review-context-path', options.reviewContextPath] : [])
     ], { cwd: options.repoRoot });
     assert.equal(prepare.exitCode, 0, prepare.errors.join('\n'));
 }
@@ -677,6 +691,7 @@ async function prepareReviewerLaunchForTest(options: {
 async function recordReviewerDelegationStartedForTest(options: {
     repoRoot: string;
     taskId: string;
+    reviewType?: string;
     reviewerIdentity: string;
     launchArtifactPath: string;
     providerInvocationId?: string;
@@ -692,7 +707,7 @@ async function recordReviewerDelegationStartedForTest(options: {
         'gate',
         'record-reviewer-delegation-started',
         '--task-id', options.taskId,
-        '--review-type', 'code',
+        '--review-type', options.reviewType || 'code',
         '--repo-root', options.repoRoot,
         '--reviewer-execution-mode', 'delegated_subagent',
         '--reviewer-identity', options.reviewerIdentity,

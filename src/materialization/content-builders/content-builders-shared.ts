@@ -18,7 +18,7 @@ export const INSTALLED_BUNDLE_OWNERSHIP_RULE =
     'In installed projects, never edit, stage or commit Garda\'s own bundle files (code, `bin/`, `dist/`, `src/`, templates, managed rules and settings), even with operator approval. Exception: when the rules require it, update `garda-agent-orchestrator/live/docs/project-memory/` and `garda-agent-orchestrator/live/docs/changes/CHANGELOG.md` on disk; never stage or commit them. Write files under `garda-agent-orchestrator/runtime/` only where a gate or next-step instructs (for example quality-checklist answers); never stage or commit them. Record Garda defects in the `TASK.md` orchestrator-problems section instead of patching Garda inside the project. Change live/config settings only through existing workflow commands.';
 
 export const REVIEW_LAUNCH_NAVIGATION_INSTRUCTION =
-    'Use next-step review navigation output before reviewer launch: `ReviewLaunchableBatch` / `launchable_review_types` list lanes that may be launched now, `BlockedReviewLanes` / `blocked_review_lanes` list dependency reasons, `NextReview` remains legacy single-lane compatibility, failed current reviews take remediation priority, and enabled full-suite validation blocks `test` review until current full-suite PASS evidence exists.';
+    'Use next-step review navigation output before reviewer launch: `ReviewLaunchableBatch` / `launchable_review_types` list lanes that may be launched now, `BlockedReviewLanes` / `blocked_review_lanes` list dependency reasons, `NextReview` remains legacy single-lane compatibility, failed current reviews take remediation priority, and enabled task test validation blocks `test` review until current task test PASS evidence exists.';
 
 export const OPTIONAL_MARKDOWN_WORKING_PLAN_INSTRUCTION =
     'If `garda-agent-orchestrator/runtime/plans/<task-id>.md` exists for the selected task, read it as optional executor guidance. Missing Markdown working plans are normal: do not block, invent a waiver, pass them as `--plan-path`, or treat their absence as a reviewer/completion issue.';
@@ -117,7 +117,7 @@ export function buildTaskStartSnippetSection(
         '## Copy-Paste Start Commands',
         INSTALLED_BUNDLE_OWNERSHIP_RULE,
         `- First/resume command: \`${buildNextStepSnippet(cliMode)}\``,
-        '- Use the same `next-step` command before the first gate, after every suggested command, and after any gate failure. Do not start with `compile-gate`, guess flags, or read default config templates when `next-step` can inspect task evidence.',
+        '- Use the same `next-step` command before the first gate and whenever the preceding output gives no current next action. Do not start with `compile-gate`, guess flags, or read default config templates when `next-step` can inspect task evidence.',
         `- Task-mode entry (\`--provider\`): \`${buildEnterTaskModeSnippet(gatePrefix, `--provider "${runtimeProviderLabel}"`)}\``,
         `- Task-mode entry (\`--provider\` + \`--routed-to\`, optional telemetry): \`${buildEnterTaskModeSnippet(gatePrefix, `--provider "${runtimeProviderLabel}" --routed-to "${routeTarget}"`)}\``,
         `- \`TASK_ENTRY\` rules: \`${buildTaskEntryRulePackSnippet(gatePrefix, bundleName)}\``,
