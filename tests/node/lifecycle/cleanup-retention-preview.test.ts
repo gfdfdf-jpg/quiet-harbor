@@ -423,17 +423,17 @@ describe('runCleanup', () => {
             fs.utimesSync(entryPath, past, past);
         }
 
-        const result = runCleanup({
+        // An unreadable queue may hide queue-only active tasks, so confirmed cleanup is refused before any deletion.
+        assert.throws(() => runCleanup({
             targetRoot: tmpDir,
             bundleRoot,
             dryRun: false,
             retentionPolicy: { maxAgeDays: 30, maxBackups: 0, maxReviews: 0, maxTaskEvents: 0 }
-        });
+        }), /Active task discovery is unknown, so runtime cleanup is refused[\s\S]*task queue TASK\.md/u);
 
         assert.equal(fs.existsSync(path.join(reviewsDir, 'T-001-task-mode.json')), true, 'review artifacts should be preserved when TASK.md is unreadable');
         assert.equal(fs.existsSync(eventPath), true, 'task-event artifacts should be preserved when TASK.md is unreadable');
-        assert.equal(fs.existsSync(backupPath), false, 'non-task artifacts may still be cleaned');
-        assert.ok(result.removed.some((item) => item.path === backupPath), 'cleanup should still remove ordinary retention candidates');
+        assert.equal(fs.existsSync(backupPath), true, 'nothing is removed while discovery is unknown');
     });
 
     it('fails closed for task artifacts when TASK.md is missing', () => {

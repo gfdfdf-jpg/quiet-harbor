@@ -2,7 +2,7 @@
 
 This repository uses [gitleaks](https://github.com/gitleaks/gitleaks) to
 detect accidentally committed secrets such as API keys, tokens, and private
-keys. Secret scanning is a **prevention** layer that complements the runtime
+keys when the scan is executed. Secret scanning complements the runtime
 redaction implemented in `src/core/redaction.ts` in source checkouts and applied
 to diagnostics and artifacts.
 
@@ -10,12 +10,12 @@ to diagnostics and artifacts.
 
 | Layer | Purpose |
 |---|---|
-| **Secret scanning (this doc)** | Prevents secrets from entering the repository. |
+| **Secret scanning (this doc)** | Detects committed secrets during an executed scan. |
 | **Runtime redaction (T-014)** | Sanitises secrets that reach diagnostics/artifacts at runtime. |
 
-Together the two layers form a defence-in-depth approach: scanning stops
-secrets at the source while redaction limits exposure if a secret slips
-through.
+Together the two layers form a defence-in-depth approach: scanning identifies
+secrets while redaction limits exposure in diagnostics and artifacts. Require the
+chosen scan result before merge to enforce it; a workflow file alone does not prove execution.
 
 ## CI Integration
 
@@ -26,6 +26,9 @@ full lowercase run commit SHA, type `I authorize this selected run`, and select
 same single-job Linux set. Repository, SHA and authorization have no defaults.
 The shared selector rejects foreign or malformed inputs before scanning; a failed
 or cancelled authorization prevents the scan. See [manual selection](https://github.com/Garda-Studio/garda-agent-orchestrator/blob/master/docs/manual-ci.md).
+
+Pushes, pull requests, tags and schedules start no repository scan. The local
+pre-commit configuration below is optional and runs only after it is installed.
 
 The workflow checks out the exact run SHA without persisting Git credentials,
 retains the full commit history with `fetch-depth: 0`, downloads
@@ -100,6 +103,12 @@ secrets, private keys, and more) with project-specific allowlists:
   plus exact root `testResults.xml` and `tests/node/core/redaction.test.ts`,
   are excluded. A project's `runtime/`, nested runtime-like paths, and
   fixture-name lookalikes remain covered.
+- **Generated file hashes and exact public test data** — rule-specific exceptions
+  require both the exact file path and the complete benign match. Only SHA-256
+  JSON file-digest entries in the package baseline and three literal synthetic
+  examples are accepted. Other credentials in those same files, other rule
+  types, backup paths and filename lookalikes remain scanned. Native scanner
+  controls verify these boundaries in both directory and Git-history modes.
 - Words such as `dummy` or `EXAMPLE_TOKEN` on a line do not suppress an
   otherwise detected secret. Use public placeholders that cannot be credentials.
 

@@ -1,5 +1,8 @@
 import * as path from 'node:path';
 import { resolveBundleName } from '../../core/constants';
+import { readSkillContentInputs } from '../../runtime/skill-content-inputs';
+import { scanSkillContent, type SkillContentFinding } from '../../runtime/skill-content-scan';
+import { HIDDEN_SKILL_CHARACTERS } from '../../runtime/skill-content-scan-patterns';
 import {
     addSkillPack,
     listBuiltinSkillPacks,
@@ -42,6 +45,32 @@ export const SKILLS_SUGGEST_DEFINITIONS = {
     '--limit': { key: 'limit', type: 'string' },
     '--pack-limit': { key: 'packLimit', type: 'string' }
 };
+
+const SKILLS_SCAN_DEFINITIONS = {
+    ...SKILLS_SHARED_DEFINITIONS,
+    '--strict': { key: 'strict', type: 'boolean' }
+};
+
+function escapeSkillOutput(value: string): string {
+    return Array.from(value).map(character => HIDDEN_SKILL_CHARACTERS.test(character) || /\p{Cc}/u.test(character)
+        ? '\\u{' + character.codePointAt(0)!.toString(16) + '}' : character).join('');
+}
+
+function formatSkillFinding(finding: SkillContentFinding): string {
+    return escapeSkillOutput(`${finding.rule_id} ${finding.severity} ${finding.file}:${finding.line}: ${finding.excerpt}`);
+}
+
+function scanSkillDirectory(skillRoot: string, strict: boolean) {
+    const snapshot = readSkillContentInputs(skillRoot);
+    const findings = scanSkillContent(snapshot.files);
+    const passed = !findings.some(finding => finding.severity === 'HIGH' || strict);
+    const lines = ['GARDA_SKILLS', 'Action: scan', `Path: ${escapeSkillOutput(skillRoot)}`,
+        `ContentSha256: ${snapshot.content_sha256}`, `FindingCount: ${findings.length}`, `Validation: ${passed ? 'PASS' : 'FAIL'}`];
+    lines.push(...(findings.length ? findings.map(formatSkillFinding) : ['no known red flags']));
+    console.log(lines.join('\n'));
+    if (!passed) throw new Error('Skill scan findings exceed the selected severity threshold.');
+    return { findings, content_sha256: snapshot.content_sha256, passed };
+}
 
 function resolveBundleRoot(options: ParsedOptionsRecord): { targetRoot: string; bundleRoot: string } {
     const targetRoot = normalizePathValue(typeof options.targetRoot === 'string' ? options.targetRoot : '.');
@@ -124,8 +153,11 @@ export function buildSkillValidationOutput(result: SkillValidationResult, bundle
     if (result.issues.length > 0) {
         lines.push('');
         for (const issue of result.issues) {
-            lines.push(`- ${issue}`);
+            lines.push(`- ${escapeSkillOutput(issue)}`);
         }
+    }
+    for (const finding of result.contentFindings) {
+        if (finding.severity === 'MEDIUM') lines.push(`- ${formatSkillFinding(finding)}`);
     }
     return lines.join('\n');
 }
@@ -211,14 +243,19 @@ export function handleSkills(commandArgv: string[], packageJson: PackageJsonLike
     const subcommandArgv = hasExplicitSubcommand ? commandArgv.slice(1) : commandArgv;
     const optionDefinitions = subcommand === 'suggest'
         ? SKILLS_SUGGEST_DEFINITIONS
-        : SKILLS_SHARED_DEFINITIONS;
+        : subcommand === 'scan' ? SKILLS_SCAN_DEFINITIONS : SKILLS_SHARED_DEFINITIONS;
     const { options, positionals } = parseOptions(subcommandArgv, optionDefinitions, {
-        allowPositionals: subcommand === 'add' || subcommand === 'remove',
+        allowPositionals: subcommand === 'add' || subcommand === 'remove' || subcommand === 'scan',
         maxPositionals: 1
     });
 
     if (options.help) { console.log(buildGuardedCommandHelpText('skills')); return null; }
     if (options.version) { console.log(packageJson.version); return null; }
+
+    if (subcommand === 'scan') {
+        if (!positionals[0]) throw new Error('Skill path is required for skills scan.');
+        return scanSkillDirectory(normalizePathValue(positionals[0]), options.strict === true);
+    }
 
     const { bundleRoot } = resolveBundleRoot(options);
 
@@ -263,7 +300,7 @@ export function handleSkills(commandArgv: string[], packageJson: PackageJsonLike
         return result;
     }
 
-    throw new Error(`Unknown skills action: ${subcommand}. Allowed values: list, suggest, add, remove, validate.`);
+    throw new Error(`Unknown skills action: ${subcommand}. Allowed values: list, suggest, add, remove, validate, scan.`);
 }
 
 export { listBuiltinSkillPacks };

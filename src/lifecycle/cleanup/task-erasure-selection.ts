@@ -5,7 +5,7 @@ import { assertContainedDestination, bindContainedDestination, readBoundedContai
     type ContainedDestination } from '../../core/contained-filesystem';
 import { assertCanonicalTaskId, buildExactTaskIdReferencePattern } from '../../core/task-ids';
 import { parseCanonicalActiveTaskQueue, parseTaskMdTableRow, type CanonicalActiveTaskQueueRow } from '../../core/task-md-table';
-import { readTaskQueueStatusToken, resolveActiveTaskIds } from '../../core/task-queue/active-task-state';
+import { readTaskQueueStatusToken, resolveActiveTaskDiscovery } from '../../core/task-queue/active-task-state';
 import { readWipCleanupFile, WIP_CLEANUP_LIMITS, wipCleanupBindingIdentity, wipCleanupSha256,
     type WipCleanupFile, type WipCleanupReadBudget } from './cleanup-wip-ownership';
 
@@ -183,9 +183,13 @@ export function readErasureQueue(snapshot: TaskErasureReadSnapshot): CanonicalAc
 export function resolveErasureSelection(root: string, taskIds: string[], rows: CanonicalActiveTaskQueueRow[],
     blockers: TaskErasureBlocker[], authenticatedActivity: ReadonlySet<string> = new Set()): { references: TaskErasureReference[]; statuses: Array<{ task_id: string; status: string }> } {
     const selected = new Set(taskIds), references: TaskErasureReference[] = [], statuses: Array<{ task_id: string; status: string }> = [];
-    const active = resolveActiveTaskIds(root, path.join(root, 'garda-agent-orchestrator'), undefined,
+    const discovery = resolveActiveTaskDiscovery(root, path.join(root, 'garda-agent-orchestrator'), undefined,
         { includeAmbiguousRuntimeTasks: true, includeStaleRuntimeActiveTasks: true });
-    const activeKeys = new Set([...active, ...authenticatedActivity].map(id => id.toLowerCase()));
+    if (discovery.discoveryStatus !== 'complete') {
+        blockers.push({ code: 'ACTIVE_TASK_DISCOVERY_UNKNOWN', task_id: null,
+            detail: `Active task discovery is unknown, so hidden active tasks cannot be excluded: ${discovery.discoveryErrors.join('; ')}` });
+    }
+    const activeKeys = new Set([...discovery.activeTaskIds, ...authenticatedActivity].map(id => id.toLowerCase()));
     for (const taskId of taskIds) {
         const row = rows.find(item => item.taskId === taskId);
         if (!row) { blockers.push({ code: 'UNKNOWN_TASK', task_id: taskId, detail: 'Exact selected ID does not exist in the canonical queue.' }); continue; }

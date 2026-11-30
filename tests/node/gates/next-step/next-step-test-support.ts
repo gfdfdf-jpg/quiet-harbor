@@ -19,8 +19,11 @@ import {
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import {
     executeNextStepEffects as executeSourceNextStepEffects,
-    resolveNextStep as inspectSourceNextStep
+    formatNextStepText as formatSourceNextStepText,
+    resolveNextStep as inspectSourceNextStep,
+    type NextStepResult
 } from '../../../../src/gates/next-step';
+import { assertCompactKeepsMandatoryNextStepLines } from './next-step-compact-invariant';
 import { bindFixtureEffectiveReviewSnapshot } from '../../cli/commands/gate-test-seed-helpers';
 import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
 
@@ -200,10 +203,19 @@ export { recordFullSuiteValidationDuration, type FullSuiteValidationConfig } fro
 export {
     buildReviewReuseCandidatesForDiagnostics,
     executeNextStepEffects,
-    formatNextStepText,
     resolveNextStep as inspectNextStep,
     resolveNextStepDecisionRoute
 } from '../../../../src/gates/next-step';
+
+/**
+ * The full navigator text. Every route a test formats also proves that the default compact answer keeps each
+ * warning, operator-decision, review-navigation and artifact line of the full text.
+ */
+export function formatNextStepText(result: NextStepResult): string {
+    const text = formatSourceNextStepText(result);
+    assertCompactKeepsMandatoryNextStepLines(result, text);
+    return text;
+}
 export {
     extractExplicitLinkedChildTaskIds,
     formatDecomposedTaskProvenanceNote,

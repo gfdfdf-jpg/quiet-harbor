@@ -7,11 +7,13 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { parseCommandChain } from '../../../src/core/command-line';
+import { isAuthenticatedWorkflowMigration } from '../../../src/core/auth/local-commit-availability';
 import '../isolate-compile-cache';
 import { mergeWorkflowConfigWithTemplate, resolveWorkflowConfigTemplateDefaults } from '../../../src/core/workflow-config';
 import { PROJECT_MEMORY_REQUIRED_FILE_NAMES } from '../../../src/core/project-memory';
 import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../../src/core/constants';
 import { parseCanonicalActiveTaskQueue } from '../../../src/core/task-md-table';
+import { readTaskQueueStatusToken } from '../../../src/core/task-queue/task-queue-status';
 import { runUpdate } from '../../../src/lifecycle/update';
 import { runContractMigrations } from '../../../src/lifecycle/contract-migrations';
 import { formatManifestResult, formatVerifyResult, runVerify, validateManifest } from '../../../src/validators';
@@ -30,10 +32,11 @@ import {
     runGit,
     seedTaskQueue
 } from '../cli/commands/gate-test-helpers';
-import { findRepoRoot, setupTestWorkspace, writeInitAnswers } from '../materialization/install-workspace-builder';
+import { copyPackageFiles, findRepoRoot, setupTestWorkspace, writeInitAnswers } from '../materialization/install-workspace-builder';
 
 const TASK_ID = 'T-UPDATE-IDENTITY';
 const CONFIG_PATH = 'garda-agent-orchestrator/live/config/workflow-config.json';
+const PATHS_CONFIG_PATH = 'garda-agent-orchestrator/live/config/paths.json';
 
 function runNativeCli(projectRoot: string, args: string[], sourceRoot?: string) {
     const environment: NodeJS.ProcessEnv = { ...process.env, GARDA_UPDATE_CHECK: '0' };
@@ -80,26 +83,20 @@ interface ProjectSetupScenario {
     deferTaskEntry: boolean;
 }
 
-function enterFixtureTask(projectRoot: string): void {
+function enterFixtureTask(projectRoot: string, plannedFiles: string[] = []): void {
     nativeCli(projectRoot, ['gate', 'enter-task-mode', '--task-id', TASK_ID,
         '--entry-mode', 'EXPLICIT_TASK_EXECUTION', '--requested-depth', '2',
-        '--task-summary', 'Update app flow', '--provider', 'Codex', '--repo-root', '.']);
+        '--task-summary', 'Update app flow', '--provider', 'Codex', '--repo-root', '.',
+        ...plannedFiles.flatMap(file => ['--planned-changed-file', file])]);
     refreshNativeTaskStartup(projectRoot);
 }
 
-function createActiveUpdateWorkspace(serialize: (value: unknown) => string, scenario?: ProjectSetupScenario) {
+function createUpdateWorkspace(serialize: (value: unknown) => string, scenario?: ProjectSetupScenario) {
     const sourceRoot = findRepoRoot();
     const installSource = scenario?.sourceRoot || sourceRoot;
     const { projectRoot, bundleRoot } = setupTestWorkspace(installSource);
     try {
-        const packageFiles = JSON.parse(fs.readFileSync(path.join(installSource, 'package.json'), 'utf8')).files as string[];
-        for (const item of packageFiles) {
-            const source = path.join(installSource, item);
-            if (fs.existsSync(source)) {
-                fs.mkdirSync(path.dirname(path.join(bundleRoot, item)), { recursive: true });
-                fs.cpSync(source, path.join(bundleRoot, item), { recursive: true, preserveTimestamps: true });
-            }
-        }
+        copyPackageFiles(installSource, bundleRoot, true);
         fs.rmSync(path.join(projectRoot, '.git'), { recursive: true, force: true });
         fs.mkdirSync(path.join(projectRoot, 'src'));
         fs.writeFileSync(path.join(projectRoot, 'src', 'app.js'), 'module.exports = { enabled: false };\n');
@@ -162,8 +159,7 @@ function createActiveUpdateWorkspace(serialize: (value: unknown) => string, scen
                     '--full-suite-command', scenario.suiteCommand, '--full-suite-enabled', 'true'] : []),
                 '--local-commit-enabled', 'true',
                 '--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString()]);
-            // The archived installer defaults this optional capability off. Admit it before task
-            // entry so ordinary update can preserve the task's capable frozen review policy.
+            // Preserve the archived project's installed capability through the idle update.
             if (installSource !== sourceRoot) {
                 nativeCli(projectRoot, ['skills', 'add', 'quality-architecture', '--bundle-root', bundleRoot], installSource);
             }
@@ -189,7 +185,6 @@ function createActiveUpdateWorkspace(serialize: (value: unknown) => string, scen
         runGit(projectRoot, ['add', '.']);
         runGit(projectRoot, ['-c', 'core.hooksPath=', 'commit', '-m', 'test: materialized update baseline']);
 
-        if (!scenario?.deferTaskEntry) enterFixtureTask(projectRoot);
         return { projectRoot, bundleRoot, configPath, updateOptions };
     } catch (error) {
         fs.rmSync(projectRoot, { recursive: true, force: true });
@@ -197,10 +192,11 @@ function createActiveUpdateWorkspace(serialize: (value: unknown) => string, scen
     }
 }
 
-describe('real update preserves the active task configuration identity', () => {
+describe('idle update preserves project configuration identity and active update is refused', () => {
     it('finalizes ordinary agent onboarding without replacing active configured commands', () => {
-        const fixture = createActiveUpdateWorkspace(value => JSON.stringify(value, null, 2) + '\n');
+        const fixture = createUpdateWorkspace(value => JSON.stringify(value, null, 2) + '\n');
         try {
+            enterFixtureTask(fixture.projectRoot);
             for (const name of PROJECT_MEMORY_REQUIRED_FILE_NAMES) {
                 fs.writeFileSync(path.join(fixture.bundleRoot, 'live/docs/project-memory', name),
                     `# Native onboarding fixture: ${name}\n\n`
@@ -229,15 +225,14 @@ describe('real update preserves the active task configuration identity', () => {
         } finally { fs.rmSync(fixture.projectRoot, { recursive: true, force: true }); }
     });
 
-    it('continues an active task when update materializes a previously absent default', () => {
-        const fixture = createActiveUpdateWorkspace((value) => {
+    it('authenticates an idle update that materializes a previously absent default', () => {
+        const fixture = createUpdateWorkspace((value) => {
             const config = value as Record<string, unknown>;
             delete config.task_test_selection;
             return JSON.stringify(config, null, 2) + '\n';
         });
         try {
-            const modePath = path.join(fixture.bundleRoot, 'runtime', 'reviews', `${TASK_ID}-task-mode.json`);
-            const originalMode = fs.readFileSync(modePath);
+            const originalConfig = fs.readFileSync(fixture.configPath);
             const workPath = path.join(fixture.projectRoot, 'src', 'app.js');
             const work = 'module.exports = { enabled: true };\n';
             fs.writeFileSync(workPath, work);
@@ -245,44 +240,31 @@ describe('real update preserves the active task configuration identity', () => {
             assert.equal(update.materializationStatus, 'PASS');
             assert.equal(update.verifyStatus, 'PASS');
             assert.equal(fs.readFileSync(workPath, 'utf8'), work);
-            assert.deepEqual(fs.readFileSync(modePath), originalMode);
             assert.deepEqual(JSON.parse(fs.readFileSync(fixture.configPath, 'utf8')).task_test_selection,
                 { require_operator_confirmation: false });
-            const mode = getTaskModeEvidence(fixture.projectRoot, TASK_ID);
-            const changes = getCurrentWorkflowConfigChanges(fixture.projectRoot, mode.workflow_config_file_hashes);
-            assert.deepEqual(getWorkflowConfigWorkViolations({
-                repoRoot: fixture.projectRoot,
-                changedFiles: changes.changed_files,
-                taskModeEvidence: mode,
-                phaseLabel: 'updated defaults resume',
-                baselineFileHashes: changes.baseline_file_hashes,
-                currentFileHashes: changes.current_file_hashes
-            }), []);
-            if (readNextStep(fixture.projectRoot).next_gate === 'load-rule-pack') {
-                refreshNativeTaskStartup(fixture.projectRoot);
-            }
-            const resumed = readNextStep(fixture.projectRoot);
-            assert.equal(resumed.next_gate, 'classify-change', resumed.reason);
             const migratedConfig = fs.readFileSync(fixture.configPath);
             const auditPath = path.join(fixture.bundleRoot, 'runtime', 'workflow-config-audit.jsonl');
             const audit = fs.readFileSync(auditPath);
-            fs.appendFileSync(fixture.configPath, '\n');
-            const manualEdit = readNextStep(fixture.projectRoot);
-            assert.notEqual(manualEdit.next_gate, 'classify-change', 'a signed migration must not bless a later manual edit');
-            fs.writeFileSync(fixture.configPath, migratedConfig);
-            const records = audit.toString('utf8').trim().split('\n');
-            const last = JSON.parse(records.at(-1)!);
-            last.before_sha256 = 'f'.repeat(64);
-            records[records.length - 1] = JSON.stringify(last);
-            fs.writeFileSync(auditPath, records.join('\n') + '\n');
-            assert.notEqual(readNextStep(fixture.projectRoot).next_gate, 'classify-change', 'edited migration provenance must fail closed');
-            fs.writeFileSync(auditPath, audit);
+            const migration = audit.toString('utf8').trim().split('\n').reverse().map(line => JSON.parse(line)).find(record =>
+                record.command === 'lifecycle configuration migration' && path.resolve(record.config_path) === fixture.configPath);
+            assert.ok(migration, 'idle update must publish the managed defaults migration');
+            assert.deepEqual(migration.active_task_ids, []);
+            assert.equal(migration.before_sha256, createHash('sha256').update(originalConfig).digest('hex'));
+            assert.equal(migration.after_sha256, createHash('sha256').update(migratedConfig).digest('hex'));
+            assert.equal(isAuthenticatedWorkflowMigration(fixture.projectRoot, migration), true);
+            assert.equal(isAuthenticatedWorkflowMigration(fixture.projectRoot, { ...migration, before_sha256: 'f'.repeat(64) }), false);
             const repeat = runUpdate(fixture.updateOptions);
             assert.equal(repeat.materializationStatus, 'PASS');
             assert.deepEqual(fs.readFileSync(fixture.configPath), migratedConfig);
             assert.deepEqual(fs.readFileSync(auditPath), audit);
-            assert.deepEqual(fs.readFileSync(modePath), originalMode);
             assert.equal(fs.readFileSync(workPath, 'utf8'), work);
+
+            enterFixtureTask(fixture.projectRoot, ['src/app.js']);
+            const ready = readNextStep(fixture.projectRoot);
+            assert.equal(ready.next_gate, 'classify-change', ready.reason);
+            fs.appendFileSync(fixture.configPath, '\n');
+            const manualEdit = readNextStep(fixture.projectRoot);
+            assert.notEqual(manualEdit.next_gate, 'classify-change', 'a signed migration must not bless a later manual edit');
         } finally {
             fs.rmSync(fixture.projectRoot, { recursive: true, force: true });
         }
@@ -292,14 +274,11 @@ describe('real update preserves the active task configuration identity', () => {
         compact: (value: unknown) => JSON.stringify(value),
         pretty: (value: unknown) => JSON.stringify(value, null, 4) + '\r\n'
     })) {
-        it(`resumes native next-step after an unchanged ${format} update and rejects manual byte edits`, () => {
-            const fixture = createActiveUpdateWorkspace(serialize);
+        it(`preserves unchanged ${format} bytes on idle update and rejects active update and later manual edits`, () => {
+            const fixture = createUpdateWorkspace(serialize);
             try {
                 const originalConfig = fs.readFileSync(fixture.configPath);
                 const modePath = path.join(fixture.bundleRoot, 'runtime', 'reviews', `${TASK_ID}-task-mode.json`);
-                const originalMode = fs.readFileSync(modePath);
-                assert.equal(readNextStep(fixture.projectRoot).next_gate, 'classify-change');
-
                 const update = runUpdate(fixture.updateOptions);
 
                 assert.equal(update.materializationStatus, 'PASS');
@@ -307,11 +286,12 @@ describe('real update preserves the active task configuration identity', () => {
                 assert.equal(update.verifyStatus, 'PASS');
                 assert.equal(update.manifestValidationStatus, 'PASS');
                 assert.deepEqual(fs.readFileSync(fixture.configPath), originalConfig);
+                assert.equal(fs.existsSync(modePath), false);
+                enterFixtureTask(fixture.projectRoot);
+                const originalMode = fs.readFileSync(modePath);
+                assert.throws(() => runUpdate(fixture.updateOptions), /Update refused because the project has active tasks/u);
+                assert.deepEqual(fs.readFileSync(fixture.configPath), originalConfig);
                 assert.deepEqual(fs.readFileSync(modePath), originalMode);
-                const resume = readNextStep(fixture.projectRoot);
-                if (resume.next_gate === 'load-rule-pack') {
-                    refreshNativeTaskStartup(fixture.projectRoot);
-                }
                 const refreshed = readNextStep(fixture.projectRoot);
                 assert.equal(refreshed.next_gate, 'classify-change', refreshed.reason);
                 assert.deepEqual(fs.readFileSync(modePath), originalMode);
@@ -326,7 +306,7 @@ describe('real update preserves the active task configuration identity', () => {
                     repoRoot: fixture.projectRoot,
                     changedFiles: edited.changed_files,
                     taskModeEvidence: mode,
-                    phaseLabel: 'native update resume',
+                    phaseLabel: 'native task after idle update',
                     baselineFileHashes: edited.baseline_file_hashes,
                     currentFileHashes: edited.current_file_hashes
                 }).length > 0);
@@ -472,7 +452,6 @@ function writeProjectWorkInProgress(projectRoot: string): void {
 function captureProjectContinuity(projectRoot: string) {
     const bundle = 'garda-agent-orchestrator/';
     const preserved = ['units/order.widget', 'checks/order.case', 'PROJECT.md', 'notes/domain.md',
-        bundle + 'live/config/paths.json',
         bundle + 'live/config/local-commit-enablement-receipt.json',
         ...PROJECT_MEMORY_REQUIRED_FILE_NAMES.map(name => bundle + 'live/docs/project-memory/' + name)];
     const modePath = path.join(projectRoot, bundle, 'runtime/reviews', TASK_ID + '-task-mode.json');
@@ -483,11 +462,15 @@ function captureProjectContinuity(projectRoot: string) {
     assert.deepEqual(queue.rows.map(row => row.taskId), [TASK_ID, 'T-KEEP-OTHER']);
     const operatorNotes = taskContent.slice(taskContent.indexOf('## Operator Notes'));
     assert.match(operatorNotes, /^## Operator Notes\n/u);
+    const readOptional = (file: string) => fs.existsSync(file) ? fs.readFileSync(file) : null;
     return { files: preserved.map(file => ({ path: file, bytes: fs.readFileSync(path.join(projectRoot, file)) })),
-        // Round 4 F3 intentionally compacts legacy padding on the next queue write.
-        // Compare every cell verbatim after delimiter padding, preserving values and inner whitespace.
-        queueRows: queue.rows.map(row => row.cells.map(cell => cell.trimmed)), operatorNotes,
-        mode: fs.readFileSync(modePath), timeline: fs.readFileSync(timelinePath),
+        // Lifecycle writes normalize legacy delimiter padding and status icons.
+        queueRows: queue.rows.map(row => {
+            const [id, status, ...fields] = row.cells.map(cell => cell.trimmed);
+            return [id, readTaskQueueStatusToken(status), ...fields];
+        }), operatorNotes,
+        paths: fs.readFileSync(path.join(projectRoot, PATHS_CONFIG_PATH)),
+        mode: readOptional(modePath), timeline: readOptional(timelinePath),
         head: runGit(projectRoot, ['rev-parse', 'HEAD']).stdout,
         staged: runGit(projectRoot, ['diff', '--cached', '--binary', '--', 'units/order.widget', 'checks/order.case']).stdout,
         unstaged: runGit(projectRoot, ['diff', '--binary', '--', 'units/order.widget', 'checks/order.case']).stdout };
@@ -496,8 +479,9 @@ function captureProjectContinuity(projectRoot: string) {
 function assertProjectContinuity(projectRoot: string, before: ReturnType<typeof captureProjectContinuity>): void {
     const after = captureProjectContinuity(projectRoot);
     for (const file of before.files) assert.deepEqual(fs.readFileSync(path.join(projectRoot, file.path)), file.bytes, file.path);
-    assert.deepEqual(after.mode, before.mode, 'An ordinary update must not replace the active task entry.');
-    assert.deepEqual(after.timeline.subarray(0, before.timeline.length), before.timeline);
+    assert.deepEqual(after.mode, before.mode);
+    assert.deepEqual(after.timeline, before.timeline);
+    assert.deepEqual(after.paths, before.paths);
     assert.equal(after.head, before.head);
     assert.equal(after.staged, before.staged);
     assert.equal(after.unstaged, before.unstaged);
@@ -532,9 +516,15 @@ function extractPinnedPreviousRuntime(): { sourceRoot: string; temporaryRoot: st
     }
 }
 
-function updateProjectFromCurrentSource(projectRoot: string): { updateApplied: boolean; updateAvailable: boolean } {
-    const result = JSON.parse(nativeCli(projectRoot, ['update', '--target-root', '.',
-        '--source-path', findRepoRoot(), '--trust-override', '--no-prompt', '--json'], findRepoRoot()));
+function updateProjectFromCurrentSource(projectRoot: string) {
+    return runNativeCli(projectRoot, ['update', '--target-root', '.',
+        '--source-path', findRepoRoot(), '--trust-override', '--no-prompt', '--json'], findRepoRoot());
+}
+
+function applyUpdateFromCurrentSource(projectRoot: string): { updateApplied: boolean; updateAvailable: boolean } {
+    const command = updateProjectFromCurrentSource(projectRoot);
+    assert.equal(command.status, 0, command.stdout + command.stderr);
+    const result = JSON.parse(command.stdout);
     assert.equal(result.targetRoot, projectRoot);
     assert.equal(typeof result.updateApplied, 'boolean');
     assert.equal(typeof result.updateAvailable, 'boolean');
@@ -598,16 +588,21 @@ async function verifyConfiguredProjectChecks(projectRoot: string): Promise<void>
             .replace('<atomic|single-cycle|split-required>', 'single-cycle')
             .replace('<why this decomposition-enabled task is atomic, single-cycle, or must split>',
                 'One bounded purchase calculation and its direct regression execute together in the configured project checks.')
-            .replace('<constraint or none>', 'The purchase source and its direct acceptance test form one validation cycle.');
+            .replace('<constraint or none>', 'The purchase source and its direct acceptance test form one validation cycle.')
+            // The preflight changes the source and its acceptance test.
+            .replace('<planned changed-file count>', '2');
         const args = parseCommandChain(command)[0];
         assert.ok(args.includes('gate'), command);
         nativeCli(projectRoot, args.slice(args.indexOf('gate')));
     }
     const selection = readNextStep(projectRoot);
     assert.equal(selection.next_gate, 'task-test-selection', selection.reason);
+    const plan = { targets: [{ path: setup.test,
+        entrypoint: parseCommandChain(setup.suite)[0][1],
+        reason: 'The configured project driver executes the purchase acceptance case.' }] };
     nativeCli(projectRoot, ['workflow', 'set', '--full-suite-command', setup.suite, '--task-id', TASK_ID,
         '--reason', `${TASK_ID} verifies the configured purchase validation and acceptance criteria`,
-        '--focused-required-test-path', setup.test, '--target-root', '.']);
+        '--focused-required-test-path', setup.test, '--task-test-plan', JSON.stringify(plan), '--target-root', '.']);
     nativeCli(projectRoot, ['gate', 'full-suite-validation', '--task-id', TASK_ID,
         '--preflight-path', preflightPath, '--repo-root', '.']);
     const suite = JSON.parse(fs.readFileSync(path.join(projectRoot,
@@ -620,7 +615,7 @@ async function verifyConfiguredProjectChecks(projectRoot: string): Promise<void>
 describe('ordinary agent command and role completion', () => {
     it('infers fresh project commands and roles and actually executes the configured native checks', async () => {
         const scenario = projectSetupScenario(findRepoRoot(), true);
-        const fixture = createActiveUpdateWorkspace(JSON.stringify, scenario);
+        const fixture = createUpdateWorkspace(JSON.stringify, scenario);
         try {
             const before = JSON.parse(fs.readFileSync(fixture.configPath, 'utf8'));
             assert.notEqual(before.compile_gate.command, scenario.compileCommand);
@@ -636,10 +631,10 @@ describe('ordinary agent command and role completion', () => {
         } finally { fs.rmSync(fixture.projectRoot, { recursive: true, force: true }); }
     });
 
-    it('completes bindings after ordinary update of the pinned older runtime without losing active work', async context => {
+    it('completes bindings after idle update of the pinned older runtime without losing project work', async context => {
         const previous = extractPinnedPreviousRuntime();
         context.after(() => fs.rmSync(previous.temporaryRoot, { recursive: true, force: true }));
-        const fixture = createActiveUpdateWorkspace(JSON.stringify, projectSetupScenario(previous.sourceRoot, false));
+        const fixture = createUpdateWorkspace(JSON.stringify, projectSetupScenario(previous.sourceRoot, false));
         try {
             const runtimeManifestPath = path.join(fixture.bundleRoot, 'dist/publish-runtime-manifest.json');
             const previousRuntime = fs.readFileSync(runtimeManifestPath);
@@ -648,27 +643,51 @@ describe('ordinary agent command and role completion', () => {
                 'An archived-runtime run must not use another copy of the current runtime.');
             const originalConfig = JSON.parse(fs.readFileSync(fixture.configPath, 'utf8'));
             assert.equal(originalConfig.project_validation, undefined);
+            const pathsConfigPath = path.join(fixture.projectRoot, PATHS_CONFIG_PATH);
+            const originalPaths = JSON.parse(fs.readFileSync(pathsConfigPath, 'utf8'));
+            const customSecurityPaths = [...originalPaths.triggers.security, '^examples/private/'];
+            originalPaths.triggers.security = customSecurityPaths;
+            assert.equal(originalPaths.untracked_build_output_regexes, undefined);
+            fs.writeFileSync(pathsConfigPath, JSON.stringify(originalPaths) + '\n');
             writeProjectMemoryFromInstructions(fixture.projectRoot);
             writeProjectWorkInProgress(fixture.projectRoot);
             const beforeUpdate = captureProjectContinuity(fixture.projectRoot);
-            const update = updateProjectFromCurrentSource(fixture.projectRoot);
+            assert.equal(beforeUpdate.mode, null);
+            assert.equal(beforeUpdate.timeline, null);
+            const update = applyUpdateFromCurrentSource(fixture.projectRoot);
             assert.equal(update.updateApplied, true);
             assert.notDeepEqual(fs.readFileSync(runtimeManifestPath), previousRuntime);
             assert.deepEqual(fs.readFileSync(runtimeManifestPath),
                 fs.readFileSync(path.join(findRepoRoot(), 'dist/publish-runtime-manifest.json')));
-            assertProjectContinuity(fixture.projectRoot, beforeUpdate);
+            // Idle materialization migrates shipped defaults while preserving explicit project paths.
+            const migratedPaths = fs.readFileSync(pathsConfigPath);
+            const effectivePaths = JSON.parse(migratedPaths.toString('utf8'));
+            const templatePaths = JSON.parse(fs.readFileSync(path.join(fixture.bundleRoot, 'template/config/paths.json'), 'utf8'));
+            assert.deepEqual(effectivePaths.triggers.security, customSecurityPaths);
+            assert.deepEqual(effectivePaths.untracked_build_output_regexes, templatePaths.untracked_build_output_regexes);
+            const afterUpgrade = { ...beforeUpdate, paths: migratedPaths };
+            assertProjectContinuity(fixture.projectRoot, afterUpgrade);
             completeAgentProjectSetup(fixture.projectRoot, 'updated');
             const configured = JSON.parse(fs.readFileSync(fixture.configPath, 'utf8'));
             assert.equal(configured.compile_gate.command, originalConfig.compile_gate.command);
             assert.equal(configured.full_suite_validation.command, originalConfig.full_suite_validation.command);
             assert.ok(configured.project_validation);
-            await verifyConfiguredProjectChecks(fixture.projectRoot);
-            assertProjectContinuity(fixture.projectRoot, beforeUpdate);
             const beforeRepeat = captureProjectContinuity(fixture.projectRoot);
+            // Confirmed agent-init serializes the paths config with a trailing LF.
+            assert.deepEqual(JSON.parse(beforeRepeat.paths.toString('utf8')), effectivePaths);
+            assertProjectContinuity(fixture.projectRoot, { ...afterUpgrade, paths: beforeRepeat.paths });
             const completedBindings = fs.readFileSync(fixture.configPath);
-            updateProjectFromCurrentSource(fixture.projectRoot);
+            applyUpdateFromCurrentSource(fixture.projectRoot);
             assert.deepEqual(fs.readFileSync(fixture.configPath), completedBindings);
             assertProjectContinuity(fixture.projectRoot, beforeRepeat);
+            enterFixtureTask(fixture.projectRoot, ['units/order.widget', 'checks/order.case']);
+            await verifyConfiguredProjectChecks(fixture.projectRoot);
+            const active = captureProjectContinuity(fixture.projectRoot);
+            assert.ok(active.mode && active.timeline);
+            const refused = updateProjectFromCurrentSource(fixture.projectRoot);
+            assert.notEqual(refused.status, 0);
+            assert.match(refused.stdout + refused.stderr, /Update refused because the project has active tasks/u);
+            assertProjectContinuity(fixture.projectRoot, active);
         } finally { fs.rmSync(fixture.projectRoot, { recursive: true, force: true }); }
     });
 });

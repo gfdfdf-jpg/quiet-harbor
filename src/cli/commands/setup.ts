@@ -63,6 +63,12 @@ import { readPreservableCompileGateCommandFromFile, runContractMigrations } from
 import { serializeInitAnswers } from '../../schemas/init-answers';
 import { runInstall } from '../../materialization/install';
 import { runInit } from '../../materialization/init';
+import {
+    formatRetiredSkillCopyOutcomes,
+    planRetiredSkillCopyRemoval,
+    removeShippedRetiredSkillCopies,
+    type RetiredSkillCopyOutcome
+} from '../../lifecycle/retired-skill-removal';
 import { hasMaterializedWorkflowConfigBaseline } from '../../core/workflow-config';
 import { validateManifest } from '../../validators/validate-manifest';
 import { runVerify } from '../../validators/verify';
@@ -463,9 +469,15 @@ export async function handleSetup(
             }
         }) as Record<string, unknown>;
 
+        let retiredSkillCopies: RetiredSkillCopyOutcome[];
         if (!options.dryRun) {
             runContractMigrations({ rootPath: targetRoot, preservedCompileGateCommand });
+            // Setup keeps no rollback snapshot of live/, so this runs only after install and
+            // contract migrations completed, under the setup lifecycle lock.
+            retiredSkillCopies = removeShippedRetiredSkillCopies(targetRoot, effectiveBundlePath);
             writeProtectedControlPlaneManifest(targetRoot);
+        } else {
+            retiredSkillCopies = planRetiredSkillCopyRemoval(effectiveBundlePath);
         }
 
         let manifestStatus = options.skipManifestValidation ? 'SKIPPED' : 'PASS';
@@ -520,6 +532,10 @@ export async function handleSetup(
         console.log(`Setup: ${manifestStatus === 'FAIL' ? 'FAIL' : 'PASSED'}`);
         console.log(`Verify: ${verifyStatus}`);
         console.log(`ManifestValidation: ${manifestStatus}`);
+        if (retiredSkillCopies.some((outcome) => outcome.action !== 'absent')) {
+            console.log(options.dryRun ? 'RetiredSkills (dry-run plan; nothing changed):' : 'RetiredSkills:');
+            for (const line of formatRetiredSkillCopyOutcomes(retiredSkillCopies)) console.log(`  ${line}`);
+        }
         if (typeof installResult.workflowConfigMergeStatus === 'string') {
             console.log(`WorkflowConfigMerge: ${installResult.workflowConfigMergeStatus}`);
         }

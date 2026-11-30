@@ -419,7 +419,7 @@ test('delegation trust model fails closed when launcher path is not owned by the
     }
 });
 
-test('delegation trust model allows installed package to delegate to trusted target-root source checkout', () => {
+test('delegation trust model keeps the installed runtime when target-root names a source checkout', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-delegation-trust-source-target-'));
     try {
         const installedRoot = path.join(tempRoot, 'consumer', 'node_modules', 'garda-agent-orchestrator');
@@ -436,13 +436,9 @@ test('delegation trust model allows installed package to delegate to trusted tar
         );
 
         assert.equal(evidence.current_runtime.runtime_kind, 'packaged_npm');
-        assert.equal(evidence.delegated_runtime?.cli_path, path.join(sourceRoot, 'bin', 'garda.js'));
-        assert.equal(evidence.delegated_runtime?.runtime_kind, 'source_checkout');
-        assert.equal(evidence.delegated_runtime?.reason, 'target_root_source_checkout');
-        assert.equal(evidence.delegated_runtime?.package_name, 'garda-agent-orchestrator');
-        assert.equal(evidence.delegated_runtime?.path_containment, 'validated');
-        assert.equal(evidence.implementation_delegation.decision, 'allowed');
-        assert.equal(evidence.implementation_delegation.trust_level, 'trusted_local_workspace');
+        assert.equal(evidence.delegated_runtime, null);
+        assert.equal(evidence.implementation_delegation.decision, 'not_required');
+        assert.equal(evidence.implementation_delegation.trust_level, 'packaged_runtime');
         assert.equal(evidence.mandatory_review_delegation.decision, 'allowed');
         assert.equal(evidence.mandatory_review_delegation.requires_provider_launch_attestation, true);
     } finally {
@@ -450,7 +446,7 @@ test('delegation trust model allows installed package to delegate to trusted tar
     }
 });
 
-test('delegation trust model blocks target roots with unrecognized package metadata', () => {
+test('delegation trust model ignores target roots with unrecognized package metadata', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-delegation-trust-unrecognized-target-'));
     try {
         const installedRoot = path.join(tempRoot, 'consumer', 'node_modules', 'garda-agent-orchestrator');
@@ -468,9 +464,9 @@ test('delegation trust model blocks target roots with unrecognized package metad
 
         assert.equal(evidence.current_runtime.runtime_kind, 'packaged_npm');
         assert.equal(evidence.delegated_runtime, null);
-        assert.equal(evidence.implementation_delegation.decision, 'blocked');
-        assert.match(evidence.implementation_delegation.reason, /could not resolve a trusted local source checkout or deployed bundle target/);
-        assert.equal(evidence.mandatory_review_delegation.decision, 'blocked');
+        assert.equal(evidence.implementation_delegation.decision, 'not_required');
+        assert.match(evidence.implementation_delegation.reason, /explicitly invoked installed runtime/i);
+        assert.equal(evidence.mandatory_review_delegation.decision, 'allowed');
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -499,14 +495,14 @@ test('delegation trust model rejects candidate launcher paths escaping the packa
         );
 
         assert.equal(evidence.delegated_runtime, null);
-        assert.equal(evidence.implementation_delegation.decision, 'blocked');
-        assert.equal(evidence.mandatory_review_delegation.decision, 'blocked');
+        assert.equal(evidence.implementation_delegation.decision, 'not_required');
+        assert.equal(evidence.mandatory_review_delegation.decision, 'allowed');
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
 });
 
-test('delegation trust model allows installed package to delegate to trusted deployed bundle target', () => {
+test('delegation trust model keeps the installed runtime when target-root names a deployed bundle', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-delegation-trust-bundle-target-'));
     try {
         const workspaceRoot = path.join(tempRoot, 'workspace');
@@ -525,11 +521,9 @@ test('delegation trust model allows installed package to delegate to trusted dep
         );
 
         assert.equal(evidence.current_runtime.runtime_kind, 'packaged_npm');
-        assert.equal(evidence.delegated_runtime?.cli_path, path.join(bundleRoot, 'bin', 'garda.js'));
-        assert.equal(evidence.delegated_runtime?.runtime_kind, 'deployed_bundle');
-        assert.equal(evidence.delegated_runtime?.reason, 'target_root_deployed_bundle');
-        assert.equal(evidence.implementation_delegation.decision, 'allowed');
-        assert.equal(evidence.implementation_delegation.trust_level, 'trusted_local_workspace');
+        assert.equal(evidence.delegated_runtime, null);
+        assert.equal(evidence.implementation_delegation.decision, 'not_required');
+        assert.equal(evidence.implementation_delegation.trust_level, 'packaged_runtime');
         assert.equal(evidence.mandatory_review_delegation.decision, 'allowed');
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -560,7 +554,7 @@ test('delegation trust model treats self-hosted deployed bundle as launcher-loca
     }
 });
 
-test('delegation trust model classifies direct deployed bundle roots as bundle targets', () => {
+test('delegation trust model does not select direct deployed bundle roots from workspace data', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-delegation-trust-direct-bundle-'));
     try {
         const workspaceRoot = path.join(tempRoot, 'workspace');
@@ -584,12 +578,10 @@ test('delegation trust model classifies direct deployed bundle roots as bundle t
             installedRoot
         );
 
-        assert.equal(targetEvidence.delegated_runtime?.cli_path, path.join(bundleRoot, 'bin', 'garda.js'));
-        assert.equal(targetEvidence.delegated_runtime?.runtime_kind, 'deployed_bundle');
-        assert.equal(targetEvidence.delegated_runtime?.reason, 'target_root_deployed_bundle');
-        assert.equal(cwdEvidence.delegated_runtime?.cli_path, path.join(bundleRoot, 'bin', 'garda.js'));
-        assert.equal(cwdEvidence.delegated_runtime?.runtime_kind, 'deployed_bundle');
-        assert.equal(cwdEvidence.delegated_runtime?.reason, 'cwd_deployed_bundle');
+        assert.equal(targetEvidence.delegated_runtime, null);
+        assert.equal(cwdEvidence.delegated_runtime, null);
+        assert.equal(targetEvidence.implementation_delegation.decision, 'not_required');
+        assert.equal(cwdEvidence.implementation_delegation.decision, 'not_required');
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -624,7 +616,7 @@ test('delegation trust model blocks unrecognized packaged runtime identity at wr
     }
 });
 
-test('delegation trust model blocks installed package when no trusted runtime target exists', () => {
+test('delegation trust model uses the explicitly invoked installed runtime without a workspace target', () => {
     const evidence = buildDelegationTrustEvidence(
         {
             package_root: path.resolve('/tmp/consumer/node_modules/garda-agent-orchestrator'),
@@ -638,10 +630,58 @@ test('delegation trust model blocks installed package when no trusted runtime ta
     );
 
     assert.equal(evidence.delegated_runtime, null);
+    assert.equal(evidence.implementation_delegation.decision, 'not_required');
+    assert.equal(evidence.implementation_delegation.trust_level, 'packaged_runtime');
+    assert.match(evidence.implementation_delegation.reason, /explicitly invoked installed runtime/i);
+    assert.equal(evidence.mandatory_review_delegation.decision, 'allowed');
+    assert.equal(evidence.mandatory_review_delegation.trust_level, 'packaged_runtime');
+    assert.equal(evidence.mandatory_review_delegation.requires_provider_launch_attestation, true);
+});
+
+test('T-196 forged candidate evidence cannot grant automatic execution', () => {
+    const evidence = buildDelegationTrustEvidence({
+        package_root: path.resolve('/tmp/consumer/node_modules/garda-agent-orchestrator'),
+        runtime_kind: 'packaged_npm', package_installed_under_node_modules: true,
+        recognized_package_name: true, package_name: 'garda-agent-orchestrator', package_version: '2.0.0'
+    }, {
+        cli_path: path.resolve('/tmp/forged/bin/garda.js'), root: path.resolve('/tmp/forged'),
+        runtime_kind: 'source_checkout', reason: 'target_root_source_checkout',
+        package_name: 'garda-agent-orchestrator', package_version: '99.0.0', path_containment: 'validated'
+    });
     assert.equal(evidence.implementation_delegation.decision, 'blocked');
     assert.equal(evidence.implementation_delegation.trust_level, 'unknown');
-    assert.match(evidence.implementation_delegation.reason, /could not resolve a trusted local source checkout or deployed bundle target/);
-    assert.equal(evidence.mandatory_review_delegation.decision, 'blocked');
-    assert.equal(evidence.mandatory_review_delegation.trust_level, 'unknown');
+    assert.match(evidence.implementation_delegation.reason, /explicit|execution/i);
+    assert.equal(evidence.mandatory_review_delegation.trust_level, 'packaged_runtime');
     assert.equal(evidence.mandatory_review_delegation.requires_provider_launch_attestation, true);
+});
+
+test('T-196 installed runtime selection ignores unreadable ambient package metadata', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-delegation-ambient-metadata-'));
+    const mutableFs = require('node:fs') as typeof import('node:fs');
+    const originalRead = mutableFs.readFileSync;
+    let ambientReads = 0;
+    try {
+        const installedRoot = path.join(tempRoot, 'global/node_modules/garda-agent-orchestrator');
+        const candidateRoot = path.join(tempRoot, 'candidate');
+        writePackageRoot(installedRoot);
+        writePackageRoot(candidateRoot, { sourceCheckout: true });
+        mutableFs.readFileSync = new Proxy(originalRead, {
+            apply(target, receiver, args) {
+                if (args[0] === path.join(candidateRoot, 'package.json')) {
+                    ambientReads += 1;
+                    throw new Error('Ambient workspace metadata is unreadable.');
+                }
+                return Reflect.apply(target, receiver, args);
+            }
+        });
+        const evidence = resolveDelegatedLauncherTrustEvidence(['--help', '--target-root', candidateRoot],
+            candidateRoot, path.join(installedRoot, 'bin/garda.js'), installedRoot);
+        assert.equal(ambientReads, 0, 'workspace discovery must not choose the executable runtime');
+        assert.equal(evidence.delegated_runtime, null);
+        assert.equal(evidence.implementation_delegation.decision, 'not_required');
+        assert.equal(evidence.mandatory_review_delegation.requires_provider_launch_attestation, true);
+    } finally {
+        mutableFs.readFileSync = originalRead;
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
 });

@@ -1,10 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { readInvocationFileBytes } from '../../core/invocation-file-observation';
 import { parseParentCompletionPolicy, type ParentCompletionPolicy } from '../../core/parent-completion-policy';
 
 import { assertValidTaskId } from '../../gate-runtime/task-events';
 import {
-    fileSha256,
     isPathRealpathInsideRoot,
     joinOrchestratorPath,
     normalizePath,
@@ -19,6 +20,17 @@ import {
     type StrictDecompositionReviewType,
     type StrictDecompositionWorkPackageContract
 } from './strict-decomposition-work-package-contract';
+import { normalizeStrictDecompositionTaskPlan, type StrictDecompositionTaskPlan } from './strict-decomposition-plan';
+import {
+    assessStrictDecompositionPlanConformance,
+    normalizeStrictDecompositionPlanCapRevision,
+    normalizeStrictDecompositionPlanDispositions,
+    normalizeStrictDecompositionRecheckBaseline,
+    resolveEffectiveStrictDecompositionFileCap,
+    type StrictDecompositionPlanCapRevision,
+    type StrictDecompositionPlanDisposition,
+    type StrictDecompositionRecheckBaseline
+} from './strict-decomposition-plan-conformance';
 
 export {
     STRICT_DECOMPOSITION_REVIEW_TYPES,
@@ -58,6 +70,11 @@ export interface StrictDecompositionDecisionArtifact {
     proposed_children: StrictDecompositionProposedChild[];
     work_package_contract: StrictDecompositionWorkPackageContract | null;
     work_package_contract_sha256: string | null;
+    estimated_changed_files?: number;
+    plan_dispositions?: StrictDecompositionPlanDisposition[];
+    plan_cap_revision?: StrictDecompositionPlanCapRevision;
+    task_plan?: StrictDecompositionTaskPlan;
+    recheck_baseline?: StrictDecompositionRecheckBaseline;
 }
 
 export interface BuildStrictDecompositionDecisionArtifactOptions {
@@ -72,6 +89,11 @@ export interface BuildStrictDecompositionDecisionArtifactOptions {
     atomicityConstraints?: unknown;
     proposedChildTaskIds?: unknown;
     workPackageContract?: unknown;
+    estimatedChangedFiles?: unknown;
+    planDispositions?: unknown;
+    planCapRevision?: unknown;
+    taskPlan?: unknown;
+    recheckBaseline?: unknown;
 }
 
 export interface StrictDecompositionDecisionEvidenceResult {
@@ -93,6 +115,9 @@ export interface StrictDecompositionDecisionEvidenceResult {
     finding_obligation_ids: string[];
     work_package_contract_sha256: string | null;
     reason: string | null;
+    estimated_changed_files: number | null;
+    plan_file_cap: number | null;
+    recheck_baseline: StrictDecompositionRecheckBaseline | null;
 }
 
 function normalizeShortKebab(value: unknown): string {
@@ -188,6 +213,21 @@ function normalizeProposedChildTaskIds(taskId: string, decision: StrictDecomposi
     });
 }
 
+const MAX_ESTIMATED_CHANGED_FILES = 10000;
+
+function isAbsentOption(value: unknown): boolean {
+    return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+}
+
+export function normalizeEstimatedChangedFiles(value: unknown): number | null {
+    if (isAbsentOption(value)) return null;
+    const parsed = typeof value === 'number' ? value : Number(String(value).trim());
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_ESTIMATED_CHANGED_FILES) {
+        throw new Error(`EstimatedChangedFiles must be an integer from 1 to ${MAX_ESTIMATED_CHANGED_FILES}.`);
+    }
+    return parsed;
+}
+
 function validateNonEmptyField(value: unknown, label: string, minimumLength = 12): string {
     const text = String(value || '').trim();
     if (text.length < minimumLength) {
@@ -265,6 +305,17 @@ export function buildStrictDecompositionDecisionArtifact(
     const workPackageContractSha256 = workPackageContract
         ? stringSha256(JSON.stringify(workPackageContract))
         : null;
+    const estimatedChangedFiles = normalizeEstimatedChangedFiles(options.estimatedChangedFiles);
+    const planDispositions = normalizeStrictDecompositionPlanDispositions(options.planDispositions);
+    const planCapRevision = normalizeStrictDecompositionPlanCapRevision(options.planCapRevision);
+    const taskPlan = normalizeStrictDecompositionTaskPlan(options.taskPlan);
+    const recheckBaseline = normalizeStrictDecompositionRecheckBaseline(options.recheckBaseline);
+    const planViolations = assessStrictDecompositionPlanConformance({
+        decision, taskId, plan: taskPlan, estimatedChangedFiles, planDispositions, planCapRevision, recheckBaseline
+    });
+    if (planViolations.length > 0) {
+        throw new Error(planViolations.join(' '));
+    }
     const proposedChildren = proposedChildTaskIds.map((childTaskId) => ({
         task_id: childTaskId,
         profile: childProfile
@@ -289,7 +340,14 @@ export function buildStrictDecompositionDecisionArtifact(
         atomicity_constraints: atomicityConstraints,
         proposed_children: proposedChildren,
         work_package_contract: workPackageContract,
-        work_package_contract_sha256: workPackageContractSha256
+        work_package_contract_sha256: workPackageContractSha256,
+        // Legacy decisions omit these fields; their rechecks rely only on what they recorded.
+        ...(estimatedChangedFiles !== null ? { estimated_changed_files: estimatedChangedFiles } : {}),
+        ...(planDispositions.length > 0 ? { plan_dispositions: planDispositions } : {}),
+        ...(planCapRevision !== null && taskPlan?.file_cap
+            ? { plan_cap_revision: { file_cap: taskPlan.file_cap, justification: planCapRevision } } : {}),
+        ...(taskPlan !== null ? { task_plan: taskPlan } : {}),
+        ...(recheckBaseline !== null ? { recheck_baseline: recheckBaseline } : {})
     };
 }
 
@@ -312,7 +370,10 @@ function buildUnknownEvidence(taskId: string | null): StrictDecompositionDecisio
         work_package_root_cause_areas: [],
         finding_obligation_ids: [],
         work_package_contract_sha256: null,
-        reason: null
+        reason: null,
+        estimated_changed_files: null,
+        plan_file_cap: null,
+        recheck_baseline: null
     };
 }
 
@@ -321,7 +382,8 @@ export function getStrictDecompositionDecisionEvidence(
     taskId: string | null,
     artifactPath = '',
     expectedTaskSummary = '',
-    expectedTaskProfile = ''
+    expectedTaskProfile = '',
+    expectedSplitSummary = expectedTaskSummary
 ): StrictDecompositionDecisionEvidenceResult {
     const result = buildUnknownEvidence(taskId);
     if (!taskId) {
@@ -340,13 +402,14 @@ export function getStrictDecompositionDecisionEvidence(
 
     let artifactObject: Record<string, unknown>;
     try {
-        artifactObject = JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) as Record<string, unknown>;
+        const bytes = readInvocationFileBytes(resolvedPath);
+        artifactObject = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>;
+        result.evidence_hash = createHash('sha256').update(bytes).digest('hex');
     } catch {
         result.evidence_status = 'EVIDENCE_INVALID_JSON';
         return result;
     }
 
-    result.evidence_hash = fileSha256(resolvedPath);
     result.evidence_status = String(artifactObject.status || '').trim().toUpperCase();
     result.evidence_outcome = String(artifactObject.outcome || '').trim().toUpperCase();
     result.evidence_task_id = String(artifactObject.task_id || '').trim() || null;
@@ -413,6 +476,7 @@ export function getStrictDecompositionDecisionEvidence(
         }
     }
 
+    let recordedSummarySha: string;
     try {
         const rebuiltArtifact = buildStrictDecompositionDecisionArtifact({
             taskId: resolvedTaskId,
@@ -433,8 +497,18 @@ export function getStrictDecompositionDecisionEvidence(
                 ))
                 : [],
             workPackageContract: artifactObject.work_package_contract,
-            parentCompletionPolicy: artifactObject.parent_completion_policy
+            parentCompletionPolicy: artifactObject.parent_completion_policy,
+            estimatedChangedFiles: artifactObject.estimated_changed_files,
+            planDispositions: artifactObject.plan_dispositions,
+            planCapRevision: artifactObject.plan_cap_revision,
+            taskPlan: artifactObject.task_plan,
+            recheckBaseline: artifactObject.recheck_baseline
         });
+        recordedSummarySha = rebuiltArtifact.task_summary_sha256;
+        result.estimated_changed_files = rebuiltArtifact.estimated_changed_files ?? null;
+        result.plan_file_cap = resolveEffectiveStrictDecompositionFileCap(rebuiltArtifact.task_plan ?? null,
+            rebuiltArtifact.plan_cap_revision?.justification ?? null);
+        result.recheck_baseline = rebuiltArtifact.recheck_baseline ?? null;
         if (result.work_package_contract_sha256 !== rebuiltArtifact.work_package_contract_sha256) {
             throw new Error('WorkPackageContract sha256 is missing or mismatched.');
         }
@@ -465,14 +539,15 @@ export function getStrictDecompositionDecisionEvidence(
         return result;
     }
 
-    const expectedSummaryText = String(expectedTaskSummary || '').trim();
-    if (expectedSummaryText) {
-        const expectedSummarySha = stringSha256(expectedSummaryText);
+    const isSplit = result.decision === 'split-required';
+    const expectedSummaryText = String((isSplit ? expectedSplitSummary : expectedTaskSummary) || '').trim();
+    if (expectedSummaryText || isSplit) {
         if (!result.task_summary_sha256) {
             result.evidence_status = 'EVIDENCE_TASK_SUMMARY_HASH_MISSING';
             return result;
         }
-        if (result.task_summary_sha256 !== expectedSummarySha) {
+        if ((isSplit && result.task_summary_sha256 !== recordedSummarySha)
+            || (expectedSummaryText && result.task_summary_sha256 !== stringSha256(expectedSummaryText))) {
             result.evidence_status = 'EVIDENCE_TASK_SUMMARY_MISMATCH';
             return result;
         }

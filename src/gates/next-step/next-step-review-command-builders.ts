@@ -4,9 +4,12 @@ import {
 } from '../shared/helpers';
 import {
     buildBundleRelativePath,
+    buildCommand,
     quoteCommandValue,
     toRepoDisplayPath
 } from './next-step-command-formatters';
+import type { NextStepCommand } from './next-step';
+import { attachNextStepCommandExecution } from './next-step-command-execution';
 import {
     isRestartWorkflowConfigScopeAuthorized,
     omitWorkflowConfigChangedFiles,
@@ -22,18 +25,19 @@ import { REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE } from '../review-remediati
 const PROVIDER_INVOCATION_ID_PLACEHOLDER = '<provider-owned invocation id from delegated reviewer launch result>';
 const PROVIDER_ATTESTATION_SOURCE_PLACEHOLDER = '<provider-owned attestation source from delegated reviewer launch result>';
 
-export function buildTaskModePathCommandParts(
+/** The nondefault task-mode path that commands must pass explicitly, as a repository display path. */
+export function resolveTaskModePathCommandValue(
     repoRoot: string,
     taskId: string,
     taskModePath: string | null
-): string[] {
+): string | null {
     const trimmedTaskModePath = String(taskModePath || '').trim();
     if (!trimmedTaskModePath) {
-        return [];
+        return null;
     }
     const resolvedTaskModePath = resolvePathInsideRepo(trimmedTaskModePath, repoRoot, { allowMissing: true });
     if (!resolvedTaskModePath) {
-        return [];
+        return null;
     }
     const defaultTaskModePath = resolvePathInsideRepo(
         buildBundleRelativePath(repoRoot, `runtime/reviews/${taskId}-task-mode.json`),
@@ -44,9 +48,18 @@ export function buildTaskModePathCommandParts(
         defaultTaskModePath
         && normalizePath(resolvedTaskModePath).toLowerCase() === normalizePath(defaultTaskModePath).toLowerCase()
     ) {
-        return [];
+        return null;
     }
-    return [`--task-mode-path "${toRepoDisplayPath(repoRoot, resolvedTaskModePath)}"`];
+    return toRepoDisplayPath(repoRoot, resolvedTaskModePath);
+}
+
+export function buildTaskModePathCommandParts(
+    repoRoot: string,
+    taskId: string,
+    taskModePath: string | null
+): string[] {
+    const taskModePathValue = resolveTaskModePathCommandValue(repoRoot, taskId, taskModePath);
+    return taskModePathValue ? [`--task-mode-path "${taskModePathValue}"`] : [];
 }
 
 export function buildReviewPhaseCommand(
@@ -81,6 +94,36 @@ export function buildScopedDiffCommand(params: {
         `--metadata-path "${params.metadataPath}"`,
         '--repo-root "."'
     ].join(' ');
+}
+
+/**
+ * The lane's scoped-diff step. Every input is derived from the current preflight and lane, so the command carries a
+ * mechanical descriptor whose arguments are the same repo-relative values the rendered command shows.
+ */
+export function buildScopedDiffStepCommand(params: {
+    repoRoot: string;
+    cliPrefix: string;
+    taskId: string;
+    reviewType: string;
+    preflightCommandPath: string;
+    /** The current preflight digest; without one the command stays a plain stop. */
+    preflightSha256: string | null;
+    scopedDiffOutputPath: string;
+    scopedDiffMetadataPath: string;
+}): NextStepCommand {
+    const outputPath = toRepoDisplayPath(params.repoRoot, params.scopedDiffOutputPath);
+    const metadataPath = toRepoDisplayPath(params.repoRoot, params.scopedDiffMetadataPath);
+    const command = buildCommand('Build scoped diff', buildScopedDiffCommand({
+        cliPrefix: params.cliPrefix, reviewType: params.reviewType, preflightCommandPath: params.preflightCommandPath,
+        outputPath, metadataPath
+    }));
+    const preflightSha256 = String(params.preflightSha256 || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/u.test(preflightSha256)) return command;
+    return attachNextStepCommandExecution(command, 'mechanical', {
+        operation_id: 'build-scoped-diff',
+        arguments: { task_id: params.taskId, review_type: params.reviewType, preflight_path: params.preflightCommandPath,
+            output_path: outputPath, metadata_path: metadataPath, preflight_sha256: preflightSha256 }
+    });
 }
 
 export function buildReviewRoutingCommand(
@@ -133,6 +176,7 @@ export function buildRecordReviewerDelegationStartedCommand(params: {
     providerInvocationId?: string | null;
     controllerInvocationId?: string | null;
     attestationSource?: string | null;
+    recoverPublicationSha256?: string | null;
 }): string {
     const launchInputSha256 = String(params.launchInputSha256 || '').trim()
         || (
@@ -170,6 +214,8 @@ export function buildRecordReviewerDelegationStartedCommand(params: {
     commandParts.push(
         `--launch-input-sha256 ${quoteCommandValue(launchInputSha256)}`,
         '--fork-context false',
+        ...(params.recoverPublicationSha256
+            ? [`--recover-publication-sha256 ${quoteCommandValue(params.recoverPublicationSha256)}`] : []),
         '--repo-root "."'
     );
     return commandParts.join(' ');
@@ -188,6 +234,7 @@ export function buildCompleteReviewerLaunchCommand(params: {
     controllerInvocationId?: string | null;
     attestationSource?: string | null;
     recordInvocation?: boolean;
+    recoverPublicationSha256?: string | null;
 }): string {
     const launchInputSha256 = String(params.launchInputSha256 || '').trim()
         || (
@@ -225,6 +272,8 @@ export function buildCompleteReviewerLaunchCommand(params: {
     commandParts.push(
         `--launch-input-sha256 ${quoteCommandValue(launchInputSha256)}`,
         '--fork-context false',
+        ...(params.recoverPublicationSha256
+            ? [`--recover-publication-sha256 ${quoteCommandValue(params.recoverPublicationSha256)}`] : []),
         ...(params.recordInvocation ? ['--record-invocation'] : []),
         '--repo-root "."'
     );

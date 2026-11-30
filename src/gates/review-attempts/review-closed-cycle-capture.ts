@@ -5,7 +5,6 @@ import { resolveTaskModeArtifactPath } from '../task-mode/task-mode-artifact';
 /** Native composition. Full replay is reachable only from captureClosedReviewGate(). */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { cloneJson } from '../../core/immutable-json';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { readInvocationFileContent, readInvocationPathObservation } from '../../core/invocation-file-observation';
 import { isInvocationReadObservationActive } from '../../core/invocation-read-observation';
@@ -15,10 +14,10 @@ import { joinOrchestratorPath } from '../../core/orchestrator-paths';
 import { readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
 import { readTaskTimelineClosedReviewQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import { captureTaskTimelineReadSnapshotSha256, withTaskTimelineFileReadSnapshot } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
-import type { CapturedClosedReviewEvent, ClosedReviewVerifiedCapture } from '../../gate-runtime/timeline/task-closed-review-query';
+import type { CapturedClosedReviewEvent } from '../../gate-runtime/timeline/task-closed-review-query';
 import { withReviewArtifactReadBarrier } from '../../gate-runtime/review-artifacts';
 import { invalidateIndex } from '../../gate-runtime/reviews-index';
-import { resolveWorkflowConfigPath } from '../full-suite/full-suite-validation';
+import { resolveWorkflowConfigPath } from '../../core/full-suite-validation-config';
 import { readNormalizedReviewCycleGuardConfig } from '../next-step/next-step-review-cycle-guard-config';
 import { readCurrentReviewCyclePreflightFingerprints } from '../next-step/next-step-review-cycle-scope';
 import type { ReviewCycleGuardReadEvaluationResult } from '../next-step/next-step-review-cycle-guard-types';
@@ -128,8 +127,8 @@ function captureInputs(repoRoot: string, eventsRoot: string, taskId: string, con
     const timelinePath = path.join(eventsRoot, taskId + '.jsonl');
     const captured = readTaskTimelineClosedReviewQuery(timelinePath, taskId);
     if (!captured) throw new Error('History capture needs a complete valid canonical timeline.');
-    // Small public clones only; the verifier already retains/freeze-counts the underlying records.
-    const queryCapture = cloneJson(captured) as ClosedReviewVerifiedCapture;
+    // The canonical verifier owns this frozen graph; neither producer nor reader mutates it.
+    const queryCapture = captured;
     const timelineSha = captureTaskTimelineReadSnapshotSha256(timelinePath);
     const auth = resolveClosedReviewAuthentication(repoRoot, producer);
     const reviewsRoot = path.resolve(eventsRoot, '..', 'reviews');

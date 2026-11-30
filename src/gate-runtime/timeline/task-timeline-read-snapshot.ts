@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import { completePathFileIdentitySync, lstatFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 import { inspectTrustedWindowsWriteAuthority, inspectTrustedWindowsDirectoryFilePair } from './windows-acl-authority';
+import { isWindowsAclEvidenceUnavailable, type WindowsAclBatchScope } from './windows-acl-batch';
 export { windowsAclOutputHasExplicitWriteGrant } from './windows-acl-authority';
 
 import {
@@ -145,7 +146,7 @@ function sameNodeIdentity(left: fs.Stats, right: fs.Stats): boolean {
         && left.mode === right.mode;
 }
 
-function sameFileIdentity(left: fs.Stats, right: fs.Stats): boolean {
+function sameTimelineSnapshotFileIdentity(left: fs.Stats, right: fs.Stats): boolean {
     return left.dev === right.dev
         && left.ino === right.ino
         && left.mode === right.mode
@@ -231,7 +232,7 @@ function isMissingPathError(error: unknown): boolean {
     return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-function captureEventsRootBoundary(eventsRoot: string, allowMissing: boolean, immediateFile?: string): EventsRootBoundary {
+function captureEventsRootBoundary(eventsRoot: string, allowMissing: boolean, immediateFile?: string, batchScope?: WindowsAclBatchScope): EventsRootBoundary {
     const resolvedEventsRoot = path.resolve(eventsRoot);
     let identity: fs.Stats;
     try {
@@ -249,7 +250,7 @@ function captureEventsRootBoundary(eventsRoot: string, allowMissing: boolean, im
     if (!identity.isDirectory() || identity.isSymbolicLink()) {
         throw new Error(`Task timeline events root must be a non-redirected directory: ${resolvedEventsRoot}`);
     }
-    if (immediateFile) inspectTrustedWindowsDirectoryFilePair(resolvedEventsRoot, immediateFile);
+    if (immediateFile) inspectTrustedWindowsDirectoryFilePair(resolvedEventsRoot, immediateFile, batchScope);
     if (!hasTrustedWriteAuthority(resolvedEventsRoot, identity)) {
         throw new Error(
             'Task timeline events root must retain trusted owner/DACL write authority and not be '
@@ -292,7 +293,8 @@ function isEventsRootBoundaryCurrent(boundary: EventsRootBoundary): boolean {
             && sameNodeIdentity(boundary.eventsRootIdentity, currentIdentity)
             && sameResolvedPath(currentRealPath, boundary.realEventsRoot)
             && sameResolvedPath(currentRealPath, boundary.eventsRoot);
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         return false;
     }
 }
@@ -460,7 +462,7 @@ function readAuthenticatedTaskTimelineBoundedJsonlTail<T>(
         fileDescriptor = fs.openSync(timelinePath, 'r');
         const descriptorBeforeRead = fs.fstatSync(fileDescriptor);
         if (
-            !sameFileIdentity(beforeRead, descriptorBeforeRead)
+            !sameTimelineSnapshotFileIdentity(beforeRead, descriptorBeforeRead)
             || !hasExclusiveTimelineLink(descriptorBeforeRead)
             || !hasTrustedWriteAuthority(timelinePath, descriptorBeforeRead)
         ) {
@@ -474,8 +476,8 @@ function readAuthenticatedTaskTimelineBoundedJsonlTail<T>(
         const realPathAfterRead = fs.realpathSync.native(timelinePath);
         if (
             !retainedContent
-            || !sameFileIdentity(descriptorBeforeRead, descriptorAfterRead)
-            || !sameFileIdentity(descriptorAfterRead, afterRead)
+            || !sameTimelineSnapshotFileIdentity(descriptorBeforeRead, descriptorAfterRead)
+            || !sameTimelineSnapshotFileIdentity(descriptorAfterRead, afterRead)
             || afterRead.isSymbolicLink()
             || !hasExclusiveTimelineLink(descriptorAfterRead)
             || !hasExclusiveTimelineLink(afterRead)
@@ -505,7 +507,7 @@ function readAuthenticatedTaskTimelineBoundedJsonlTail<T>(
         const afterParse = lstatFileIdentitySync(timelinePath);
         const realPathAfterParse = fs.realpathSync.native(timelinePath);
         if (
-            !sameFileIdentity(authenticatedIdentity, afterParse)
+            !sameTimelineSnapshotFileIdentity(authenticatedIdentity, afterParse)
             || afterParse.isSymbolicLink()
             || !hasExclusiveTimelineLink(afterParse)
             || !hasTrustedWriteAuthority(timelinePath, afterParse)
@@ -515,6 +517,7 @@ function readAuthenticatedTaskTimelineBoundedJsonlTail<T>(
             throw new Error(`Task timeline snapshot changed while reading: ${timelinePath}`);
         }
     } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         if (error instanceof Error && error.message.includes('snapshot changed while reading')) {
             throw error;
         }
@@ -577,7 +580,7 @@ function captureTaskTimelineRead(snapshot: ActiveTaskTimelineReadSnapshot): Cach
             openedIdentityBeforeRead.size > MAX_TASK_TIMELINE_SNAPSHOT_BYTES
             || !hasExclusiveTimelineLink(openedIdentityBeforeRead)
             || !hasTrustedWriteAuthority(snapshot.timelinePath, openedIdentityBeforeRead)
-            || !sameFileIdentity(beforeRead, openedIdentityBeforeRead)
+            || !sameTimelineSnapshotFileIdentity(beforeRead, openedIdentityBeforeRead)
         ) {
             return invalidCachedRead();
         }
@@ -595,9 +598,9 @@ function captureTaskTimelineRead(snapshot: ActiveTaskTimelineReadSnapshot): Cach
             || !hasExclusiveTimelineLink(afterRead)
             || !hasTrustedWriteAuthority(snapshot.timelinePath, openedIdentityAfterRead)
             || !hasTrustedWriteAuthority(snapshot.timelinePath, afterRead)
-            || !sameFileIdentity(openedIdentityBeforeRead, openedIdentityAfterRead)
-            || !sameFileIdentity(beforeRead, afterRead)
-            || !sameFileIdentity(openedIdentityAfterRead, afterRead)
+            || !sameTimelineSnapshotFileIdentity(openedIdentityBeforeRead, openedIdentityAfterRead)
+            || !sameTimelineSnapshotFileIdentity(beforeRead, afterRead)
+            || !sameTimelineSnapshotFileIdentity(openedIdentityAfterRead, afterRead)
             || afterRead.isSymbolicLink()
             || !isPathInside(realPathAfterRead, snapshot.realEventsRoot)
         ) {
@@ -614,7 +617,8 @@ function captureTaskTimelineRead(snapshot: ActiveTaskTimelineReadSnapshot): Cach
             sha256State,
             memoizedValues: new Map()
         };
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         return invalidCachedRead();
     } finally {
         if (fileDescriptor != null) {
@@ -657,12 +661,13 @@ function revalidateCachedRead(snapshot: ActiveTaskTimelineReadSnapshot, cachedRe
             || currentIdentity.isSymbolicLink()
             || !hasExclusiveTimelineLink(currentIdentity)
             || !hasTrustedWriteAuthority(snapshot.timelinePath, currentIdentity)
-            || !sameFileIdentity(cachedRead.identity, currentIdentity)
+            || !sameTimelineSnapshotFileIdentity(cachedRead.identity, currentIdentity)
             || !isPathInside(currentRealPath, snapshot.realEventsRoot)
         ) {
             invalidateCachedRead(cachedRead);
         }
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         invalidateCachedRead(cachedRead);
     }
 }
@@ -744,12 +749,11 @@ function invokeWithinTaskTimelineSnapshot<T>(
 }
 
 export function withTaskTimelineFileReadSnapshot<T>(filePath: string, callback: () => T): T {
-    return withTaskTimelineFileReadSnapshotInternal(filePath, callback, false);
+    return withTaskTimelineFileReadSnapshotInternal(filePath, callback);
 }
 
-// Only this module's immediate text/exists reads use true. Public callbacks stay lazy:
-// changing a file ACL before the first read must be observed at that first read.
-function withTaskTimelineFileReadSnapshotInternal<T>(filePath: string, callback: () => T, immediateFileRead: boolean): T {
+// Public snapshot callbacks acquire the file ACL lazily at the first file read.
+function withTaskTimelineFileReadSnapshotInternal<T>(filePath: string, callback: () => T, batchScope?: WindowsAclBatchScope): T {
     const timelinePath = path.resolve(filePath);
     const resolvedEventsRoot = path.dirname(timelinePath);
     const snapshotKey = normalizeSnapshotKey(timelinePath);
@@ -757,7 +761,7 @@ function withTaskTimelineFileReadSnapshotInternal<T>(filePath: string, callback:
     if (!activeSnapshots) {
         const invocationSnapshots = retainedInvocationTimelineSnapshots() || new Map<string, ActiveTaskTimelineReadSnapshot>();
         return taskTimelineReadSnapshotStorage.run(invocationSnapshots, () => (
-            withTaskTimelineFileReadSnapshotInternal(timelinePath, callback, immediateFileRead)
+            withTaskTimelineFileReadSnapshotInternal(timelinePath, callback, batchScope)
         ));
     }
     const existing = activeSnapshots.get(snapshotKey);
@@ -766,7 +770,7 @@ function withTaskTimelineFileReadSnapshotInternal<T>(filePath: string, callback:
         return invokeWithinTaskTimelineSnapshot(activeSnapshots, existing, snapshotKey, callback);
     }
 
-    const eventsRootBoundary = captureEventsRootBoundary(resolvedEventsRoot, true, immediateFileRead ? timelinePath : undefined);
+    const eventsRootBoundary = captureEventsRootBoundary(resolvedEventsRoot, true, batchScope ? timelinePath : undefined, batchScope);
     const snapshot: ActiveTaskTimelineReadSnapshot = {
         depth: 1,
         eventsRoot: eventsRootBoundary.eventsRoot,
@@ -801,7 +805,8 @@ export function readTaskTimelineFileSnapshot(filePath: string): TaskTimelineFile
     let cachedRead: CachedTaskTimelineRead;
     try {
         cachedRead = getCachedRead(snapshot);
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         return { active: true, exists: false, valid: false, content: null, sha256: null };
     }
     return {
@@ -821,7 +826,8 @@ export function readTaskTimelineFileMetadataSnapshot(filePath: string): TaskTime
     let cachedRead: CachedTaskTimelineRead;
     try {
         cachedRead = getCachedRead(snapshot);
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         return { active: true, exists: false, valid: false, sha256: null };
     }
     return {
@@ -832,10 +838,10 @@ export function readTaskTimelineFileMetadataSnapshot(filePath: string): TaskTime
     };
 }
 
-export function taskTimelineAwareFileExists(filePath: string): boolean {
+export function taskTimelineAwareFileExists(filePath: string, batchScope: WindowsAclBatchScope = 'bounded-tree'): boolean {
     const snapshot = getActiveSnapshot(filePath);
     if (!snapshot) {
-        return withTaskTimelineFileReadSnapshotInternal(filePath, () => taskTimelineAwareFileExists(filePath), true);
+        return withTaskTimelineFileReadSnapshotInternal(filePath, () => taskTimelineAwareFileExists(filePath), batchScope);
     }
     const cachedRead = getCachedRead(snapshot);
     if (cachedRead.state === 'invalid') {
@@ -916,7 +922,7 @@ export function captureTaskTimelineAppendAuthority(filePath: string): TaskTimeli
         const afterCapture = lstatFileIdentitySync(timelinePath);
         if (
             !isPathInside(realTimelinePath, boundary.realEventsRoot)
-            || !sameFileIdentity(beforeCapture, afterCapture)
+            || !sameTimelineSnapshotFileIdentity(beforeCapture, afterCapture)
             || !hasExclusiveTimelineLink(afterCapture)
             || !hasTrustedWriteAuthority(timelinePath, afterCapture)
             || !isEventsRootBoundaryCurrent(boundary)
@@ -928,12 +934,13 @@ export function captureTaskTimelineAppendAuthority(filePath: string): TaskTimeli
             timelinePath,
             timelineIdentity: afterCapture
         };
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         return failChangedAppendAuthority(timelinePath);
     }
 }
 
-function assertTaskTimelineAppendAuthorityCurrent(
+export function assertTaskTimelineAppendAuthorityCurrent(
     filePath: string,
     authority: TaskTimelineAppendAuthority
 ): void {
@@ -964,12 +971,13 @@ function assertTaskTimelineAppendAuthorityCurrent(
             || currentIdentity.isSymbolicLink()
             || !hasExclusiveTimelineLink(currentIdentity)
             || !hasTrustedWriteAuthority(authority.timelinePath, currentIdentity)
-            || !sameFileIdentity(authority.timelineIdentity, currentIdentity)
+            || !sameTimelineSnapshotFileIdentity(authority.timelineIdentity, currentIdentity)
             || !isPathInside(currentRealPath, authority.realEventsRoot)
         ) {
             return failChangedAppendAuthority(authority.timelinePath);
         }
-    } catch {
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
         return failChangedAppendAuthority(authority.timelinePath);
     }
 }
@@ -991,10 +999,10 @@ function assertAppendAuthorityDescriptorIdentity(
         || !hasExclusiveTimelineLink(pathIdentity)
         || !hasTrustedWriteAuthority(authority.timelinePath, pathIdentity)
         || !isEventsRootBoundaryCurrent(authority)
-        || !sameFileIdentity(descriptorIdentity, pathIdentity)
+        || !sameTimelineSnapshotFileIdentity(descriptorIdentity, pathIdentity)
         || !isPathInside(realPath, authority.realEventsRoot)
         || (authority.timelineIdentity
-            && !sameFileIdentity(authority.timelineIdentity, descriptorIdentity))
+            && !sameTimelineSnapshotFileIdentity(authority.timelineIdentity, descriptorIdentity))
     ) {
         return failChangedAppendAuthority(authority.timelinePath);
     }
@@ -1019,7 +1027,7 @@ function assertAppendAuthorityPostWriteIdentity(
         || !hasExclusiveTimelineLink(pathIdentity)
         || !hasTrustedWriteAuthority(authority.timelinePath, pathIdentity)
         || !isEventsRootBoundaryCurrent(authority)
-        || !sameFileIdentity(descriptorIdentity, pathIdentity)
+        || !sameTimelineSnapshotFileIdentity(descriptorIdentity, pathIdentity)
         || !isPathInside(realPath, authority.realEventsRoot)
         || descriptorIdentity.size !== expectedSize
         || (authority.timelineIdentity
@@ -1087,10 +1095,10 @@ function assertAppendDescriptorIdentity(
         || !hasExclusiveTimelineLink(pathIdentity)
         || !hasTrustedWriteAuthority(snapshot.timelinePath, pathIdentity)
         || !isEventsRootBoundaryCurrent(snapshot)
-        || !sameFileIdentity(descriptorIdentity, pathIdentity)
+        || !sameTimelineSnapshotFileIdentity(descriptorIdentity, pathIdentity)
         || !isPathInside(realPath, snapshot.realEventsRoot)
         || (cachedRead.state === 'valid'
-            && (!cachedRead.identity || !sameFileIdentity(cachedRead.identity, descriptorIdentity)))
+            && (!cachedRead.identity || !sameTimelineSnapshotFileIdentity(cachedRead.identity, descriptorIdentity)))
     ) {
         return failChangedSnapshot(cachedRead, snapshot.timelinePath);
     }
@@ -1115,7 +1123,7 @@ function assertAppendDescriptorPostWriteIdentity(
         || !hasExclusiveTimelineLink(pathIdentity)
         || !hasTrustedWriteAuthority(snapshot.timelinePath, pathIdentity)
         || !isEventsRootBoundaryCurrent(snapshot)
-        || !sameFileIdentity(descriptorIdentity, pathIdentity)
+        || !sameTimelineSnapshotFileIdentity(descriptorIdentity, pathIdentity)
         || !isPathInside(realPath, snapshot.realEventsRoot)
         || descriptorIdentity.size !== expectedSize
         || (cachedRead.state === 'valid'
@@ -1301,7 +1309,7 @@ function recordTaskTimelineAppendInSnapshot(
         authenticatedAppendRead.state !== 'valid'
         || !authenticatedAppendRead.identity
         || !authenticatedAppendRead.content
-        || !sameFileIdentity(expectedIdentity, authenticatedAppendRead.identity)
+        || !sameTimelineSnapshotFileIdentity(expectedIdentity, authenticatedAppendRead.identity)
         || authenticatedAppendRead.content.length !== expectedByteLength
         || authenticatedAppendRead.sha256 !== expectedSha256
     ) {
@@ -1386,7 +1394,7 @@ function memoizeTaskTimelineSnapshotValue<T>(
 
 export function readTaskTimelineTextFile(filePath: string): string {
     if (!getActiveSnapshot(filePath)) {
-        return withTaskTimelineFileReadSnapshotInternal(filePath, () => readTaskTimelineTextFile(filePath), true);
+        return withTaskTimelineFileReadSnapshotInternal(filePath, () => readTaskTimelineTextFile(filePath), 'bounded-tree');
     }
     const memoized = memoizeTaskTimelineSnapshot(
         filePath,
@@ -1514,5 +1522,8 @@ export function readTaskTimelineSnapshotByteLength(filePath: string): number | n
     try {
         const cached = getCachedRead(snapshot);
         return cached.state === 'valid' && cached.content ? cached.content.length : null;
-    } catch { return null; }
+    } catch (error: unknown) {
+        if (isWindowsAclEvidenceUnavailable(error)) throw error;
+        return null;
+    }
 }

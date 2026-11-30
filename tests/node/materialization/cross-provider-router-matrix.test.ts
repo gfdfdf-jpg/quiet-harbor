@@ -99,6 +99,7 @@ describe('cross-provider-router-matrix: root-entrypoint canonical blocks', () =>
             const block = buildCanonicalManagedBlock(canonicalFile, canonicalRuleIndexTemplateContent);
             assert.ok(block.includes('Execute task <task-id> from TASK.md strictly through the orchestrator.'));
             assert.ok(block.includes('Use `next-step` as the navigator'));
+            assert.ok(block.includes('recommended composite command when offered, otherwise its single-step command'));
             assert.ok(block.includes('launch a sub-agent using your internal tools'));
             assert.ok(block.includes('do not present `depth=<1|2|3>` as normal user task-start guidance'));
             assert.ok(!block.includes('strictly through all mandatory orchestrator gates'));
@@ -240,13 +241,17 @@ describe('cross-provider-router-matrix: provider orchestrator bridges', () => {
                 assert.ok(content.includes('Garda captures my mind'));
             });
 
-            it(`${providerLabel} bridge (SoT=${sot}): references orchestration skill`, () => {
+            it(`${providerLabel} bridge (SoT=${sot}): routes to the canonical workflow rules, not a retired skill`, () => {
                 const content = buildProviderOrchestratorAgentContent(
                     providerLabel, canonicalFile, orchestratorRelativePath
                 );
                 assert.ok(
-                    content.includes('garda-agent-orchestrator/live/skills/orchestration/SKILL.md'),
-                    `${providerLabel} bridge missing orchestration skill reference`
+                    content.includes('garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md'),
+                    `${providerLabel} bridge missing canonical workflow rules reference`
+                );
+                assert.ok(
+                    !/live\/skills\/orchestration(?:-depth1)?\//u.test(content),
+                    `${providerLabel} bridge still references a retired orchestration skill`
                 );
             });
         }
@@ -467,7 +472,7 @@ describe('cross-provider-router-matrix: GitHub skill bridges', () => {
     });
 
     const expectedSkills = [
-        { keyword: 'reviewer', skillFragment: 'orchestration/SKILL.md' },
+        { keyword: 'reviewer', skillFragment: 'live/skills/<required-review-skill>/SKILL.md' },
         { keyword: 'code-review', skillFragment: 'code-review/SKILL.md' },
         { keyword: 'db-review', skillFragment: 'db-review/SKILL.md' },
         { keyword: 'security-review', skillFragment: 'security-review/SKILL.md' },

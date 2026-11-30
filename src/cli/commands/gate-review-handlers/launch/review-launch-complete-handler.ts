@@ -22,14 +22,19 @@ import { readDependencyTimelineEvents } from '../result/review-dependency-timeli
 import { buildRecordReviewResultCommand } from './reviewer-handoff-support';
 import { isPlannedReviewerIdentity } from '../../../../gate-runtime/review/reviewer-identity-contract';
 import { writeFileAtomically } from '../../../../core/filesystem';
-import { preserveReviewerOutput } from '../../../../gates/review/review-output-copy';
+import { readValidationFile } from '../../../../core/project-validation-identity';
+import { boundReviewOutputSha256, persistedCompletionReportAvailable, preserveReviewerOutput } from '../../../../gates/review/review-output-copy';
 import { buildOperatorNextActionBlock } from '../../../../gates/shared/operator-action-output';
 import {
     getReviewerLaunchLaneReservationPath,
+    reviewerLaunchPathsEqual,
     withReviewerLaunchLaneTransaction
 } from './reviewer-launch-lane-transaction';
 import { bindReviewerHandoffInputsOrRecordRejection } from './reviewer-handoff-input-rejection';
 import {
+    assertReviewerLaunchPublicationRecovery,
+    readReviewerLaunchTransitionArtifact,
+    type ReviewerLaunchPublicationDigest,
     findMatchingReviewerLaunchCompletedEvent
 } from './review-launch-artifact-fields';
 import {
@@ -52,6 +57,7 @@ function getErrorMessage(error: unknown): string {
 export async function persistReviewerLaunchCompletionTransition(options: {
     artifactPath: string;
     originalArtifactText: string;
+    recoveryDigest?: ReviewerLaunchPublicationDigest | null;
     completedArtifact: Record<string, unknown>;
     recoveringPersistedCompletion: boolean;
     reviewType: string;
@@ -64,7 +70,8 @@ export async function persistReviewerLaunchCompletionTransition(options: {
     if (!options.recoveringPersistedCompletion) {
         writeReviewArtifactJson(options.artifactPath, options.completedArtifact);
     }
-    const completedArtifactSha256 = fileSha256(options.artifactPath) || '';
+    options.recoveryDigest?.assertCurrent();
+    const completedArtifactSha256 = options.recoveryDigest?.sha256 ?? (fileSha256(options.artifactPath) || '');
     if (!completedArtifactSha256) {
         if (!options.recoveringPersistedCompletion) {
             writeFileAtomically(options.artifactPath, options.originalArtifactText, { encoding: 'utf8' });
@@ -160,7 +167,10 @@ export function createCompleteReviewerLaunchHandler(deps: CompleteReviewerLaunch
         resolveReviewerLaunchInputAttestation
     } = deps;
 
-return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<void> {
+return async function handleCompleteReviewerLaunch(
+    gateArgv: string[],
+    requiredReviewOutputPath?: string
+): Promise<void> {
     const defs = {
         '--task-id': { key: 'taskId', type: 'string' },
         '--review-type': { key: 'reviewType', type: 'string' },
@@ -169,6 +179,7 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
         '--reviewer-identity': { key: 'reviewerIdentity', type: 'string' },
         '--reviewer-fallback-reason': { key: 'reviewerFallbackReason', type: 'string' },
         '--reviewer-launch-artifact-path': { key: 'reviewerLaunchArtifactPath', type: 'string' },
+        '--recover-publication-sha256': { key: 'recoverPublicationSha256', type: 'string' },
         '--provider-invocation-id': { key: 'providerInvocationId', type: 'string' },
         '--controller-invocation-id': { key: 'controllerInvocationId', type: 'string' },
         '--launched-at-utc': { key: 'launchedAtUtc', type: 'string' },
@@ -249,12 +260,8 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
         artifactPathValue: options.reviewerLaunchArtifactPath
     });
     const launchInputArtifactPath = resolveReviewerLaunchInputArtifactPath(launchArtifactPath);
-    if (!fs.existsSync(launchArtifactPath) || !fs.statSync(launchArtifactPath).isFile()) {
-        throw new Error(
-            `Reviewer launch artifact not found: ${normalizePath(launchArtifactPath)}. ` +
-            'Run prepare-reviewer-launch first.'
-        );
-    }
+    const { originalArtifactText, artifact: preparedArtifact, recoveryDigest } =
+        readReviewerLaunchTransitionArtifact(launchArtifactPath, options.recoverPublicationSha256);
 
     const contextSha256 = fileSha256(contextPath);
     if (!contextSha256) {
@@ -289,8 +296,6 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
         };
     });
     const reviewTreeStateSha256 = getReviewTreeStateSha256(parsedReviewContext);
-    const originalArtifactText = fs.readFileSync(launchArtifactPath, 'utf8');
-    const preparedArtifact = readJsonFile(launchArtifactPath, 'Reviewer launch artifact');
     const launchInputArtifact = readJsonFile(launchInputArtifactPath, 'Reviewer launch input artifact');
     const laneReservation = readJsonFile(
         getReviewerLaunchLaneReservationPath(canonicalLaunchArtifactPath),
@@ -337,6 +342,11 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
     const recoveringPersistedCompletion =
         artifactEvidenceType === COMPLETED_REVIEWER_LAUNCH_EVIDENCE_TYPE
         && artifactAttestationState === 'launched';
+    if (recoveryDigest) {
+        assertReviewerLaunchPublicationRecovery(
+            'launched', recoveringPersistedCompletion
+        );
+    }
     const reviewerLaunchAttemptId = getStringField(
         preparedArtifact,
         'reviewer_launch_attempt_id',
@@ -398,7 +408,8 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
             routingEventSequence: routingEvent.sequence,
             timelineEvents,
             artifactPathValue: launchArtifactPath,
-            allowMissingCompletedEventForRecovery: true
+            allowMissingCompletedEventForRecovery: true,
+            recoveryArtifact: recoveryDigest ? { artifact: preparedArtifact, sha256: recoveryDigest.sha256 } : undefined
         });
     } else {
         assertPreparedReviewerLaunchArtifact({
@@ -423,7 +434,7 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
             timelineEvents
         });
     }
-    const preparedLaunchArtifactSha256 = fileSha256(launchArtifactPath) || '';
+    const preparedLaunchArtifactSha256 = recoveryDigest?.sha256 ?? (fileSha256(launchArtifactPath) || '');
     const artifactProviderInvocationId = getStringField(preparedArtifact, 'provider_invocation_id', 'providerInvocationId');
     const artifactControllerInvocationId = getStringField(preparedArtifact, 'controller_invocation_id', 'controllerInvocationId');
     if (providerInvocationId && artifactProviderInvocationId && providerInvocationId !== artifactProviderInvocationId) {
@@ -502,9 +513,44 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
             launched_at_utc: effectiveDelegationStartedAtUtc,
             launch_completed_at_utc: launchCompletedAtUtc
         };
+    const outputPath = getStringField(completedArtifact, 'review_output_path', 'reviewOutputPath');
+    const delegationStartedMs = Date.parse(effectiveDelegationStartedAtUtc);
+    if (recoveringPersistedCompletion && outputPath && !boundReviewOutputSha256(completedArtifact)) {
+        // The result gate reads only review_output_sha256; recovering without it would silently drop the report binding.
+        throw new Error('Reviewer completion recovery requires the report digest bound to the persisted completion. Run next-step again for the current recovery command.');
+    }
+    if (requiredReviewOutputPath) {
+        if (!Number.isFinite(delegationStartedMs)) {
+            throw new Error('Composite reviewer completion requires a valid recorded delegation start time.');
+        }
+        const { bytes: inputBytes, identity: inputIdentity } = readValidationFile(
+            repoRoot, normalizePath(path.relative(repoRoot, launchInputArtifactPath))
+        );
+        const pinnedDigest = getStringField(preparedArtifact, 'reviewer_launch_input_artifact_sha256', 'reviewerLaunchInputArtifactSha256');
+        if (inputIdentity.sha256 !== pinnedDigest) {
+            throw new Error('Composite completion requires the exact pinned reviewer handoff.');
+        }
+        const pinnedOutputPath = getStringField(JSON.parse(inputBytes.toString('utf8')), 'review_output_path', 'reviewOutputPath');
+        if (!outputPath || !pinnedOutputPath
+            || !reviewerLaunchPathsEqual(path.resolve(repoRoot, outputPath), path.resolve(repoRoot, pinnedOutputPath))
+            || !reviewerLaunchPathsEqual(path.resolve(repoRoot, outputPath), path.resolve(repoRoot, requiredReviewOutputPath))) {
+            throw new Error('The supplied review output path does not match the pinned reviewer handoff.');
+        }
+        if (recoveringPersistedCompletion) {
+            if (!persistedCompletionReportAvailable({ repoRoot, taskId, reviewType, outputPath,
+                artifact: completedArtifact, delegationStartedMs })) {
+                throw new Error('Composite completion recovery requires the report bound to the persisted completion. Run next-step again for the current recovery command.');
+            }
+        }
+    }
     if (!recoveringPersistedCompletion) {
-        const outputPath = getStringField(completedArtifact, 'review_output_path', 'reviewOutputPath');
-        const outputCopy = outputPath ? preserveReviewerOutput({ repoRoot, taskId, reviewType, outputPath }) : null;
+        const outputCopy = outputPath ? preserveReviewerOutput({
+            repoRoot, taskId, reviewType, outputPath,
+            minimumSourceMtimeMs: requiredReviewOutputPath ? delegationStartedMs : undefined
+        }) : null;
+        if (requiredReviewOutputPath && !outputCopy) {
+            throw new Error('Reviewer completion requires the report returned after the recorded delegation start.');
+        }
         if (outputPath && !outputCopy && fs.existsSync(path.resolve(repoRoot, outputPath))) {
             throw new Error('Cannot preserve the completed reviewer output at its bound task-owned path.');
         }
@@ -590,6 +636,7 @@ return async function handleCompleteReviewerLaunch(gateArgv: string[]): Promise<
         await persistReviewerLaunchCompletionTransition({
             artifactPath: launchArtifactPath,
             originalArtifactText,
+            recoveryDigest,
             completedArtifact,
             recoveringPersistedCompletion,
             reviewType,

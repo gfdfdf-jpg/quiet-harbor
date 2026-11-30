@@ -3,6 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { inspectValidationCommand, type ValidationCommandDescriptor } from '../../../../core/validation-command-contract';
 import { validationDigest } from '../../../../core/project-validation-identity';
+import { hasEquivalentIntermediatePreflightLineage, type IntermediateExecutionPreflightCapture
+} from '../../../../core/intermediate-execution-preflight-identity';
 import { prepareValidationReportCapture, completeValidationReportCapture } from '../../../../core/validation-report-capture';
 import { parseValidationReportArguments, type ValidationReportEvidenceBinding } from '../../../../core/validation-report-contract';
 import { validationPathKey } from '../../../../core/validation-relative-path';
@@ -37,7 +39,8 @@ import { hasTestFirstExpectedRedDeclaration } from '../../../../gates/test-first
 import { executeCommandAsync, splitCommandLine } from '../../../gate-cli/gates-subprocess';
 import { buildNextStepRecoveryCommand } from '../compile/compile-flow-shared-evidence';
 import { runRecipeCommand } from './recipe-command-flow';
-import { getCurrentIntermediateTestTargets, hasReportedFailedTestCase, isLiteralIntermediateInvocation, observeNativeIntermediateScope } from './intermediate-command-scope';
+import { getCurrentIntermediateTestTargets, isLiteralIntermediateInvocation, observeNativeIntermediateScope } from './intermediate-command-scope';
+import { requiredExpectedRedFiles, isExpectedRedTestScope } from '../../../../gates/test-first/expected-red-scope';
 
 const ALLOWED_COMMAND_SOURCES = ['node-test', 'targeted-test', 'typecheck', 'validation'] as const;
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -113,6 +116,7 @@ interface IntermediateCommandRecord {
     report_violations?: string[];
     preflight_path?: string;
     preflight_sha256?: string;
+    execution_preflight?: IntermediateExecutionPreflightCapture;
     coverage_contract_sha256?: string;
     output_telemetry: ReturnType<typeof buildOutputTelemetry>;
     source_composition: IntermediateSourceComposition;
@@ -129,6 +133,17 @@ interface IntermediateCommandRecord {
 interface IntermediateCompositionAuthority {
     stamp: string | null;
     error?: string;
+}
+
+function nativePreflightStayedEquivalent(before: ReturnType<typeof observeNativeIntermediateScope>,
+    after: ReturnType<typeof observeNativeIntermediateScope> | null): boolean {
+    if (!before.execution_preflight) return !!after && after.preflight_sha256 === before.preflight_sha256;
+    if (!after?.execution_preflight) return false;
+    return hasEquivalentIntermediatePreflightLineage({ identity: before.execution_preflight.identity,
+        currentIdentity: after.execution_preflight.identity, preflightSha256: before.execution_preflight.preflight_sha256,
+        originSequence: before.execution_preflight.preflight_sequence,
+        currentPreflightSequence: after.execution_preflight.preflight_sequence,
+        entries: after.execution_preflight_lineage });
 }
 
 interface IntermediateSourceSnapshot {
@@ -341,6 +356,7 @@ function isAllowedIntermediateCommand(command: string, commandSource: Intermedia
 interface ExpectedFailurePreflightBinding {
     preflightSha256: string;
     testScopeSha256: string;
+    preflight: Record<string, unknown>;
 }
 
 function readExpectedFailurePreflightBinding(options: {
@@ -375,9 +391,6 @@ function readExpectedFailurePreflightBinding(options: {
     if (String(preflight.task_id || '').trim() !== options.taskId) {
         throw new Error('--expect-failure preflight task_id must match --task-id.');
     }
-    if (String(preflight.scope_category || '').trim().toLowerCase() !== 'test-only') {
-        throw new Error('--expect-failure requires a current test-only preflight scope.');
-    }
     const taskEntry = readTaskQueueEntries(options.repoRoot).get(options.taskId);
     if (!hasTestFirstExpectedRedDeclaration(taskEntry)) {
         throw new Error('--expect-failure requires the exact TASK.md Notes marker "Test-first: expected-red".');
@@ -390,6 +403,9 @@ function readExpectedFailurePreflightBinding(options: {
     const admission = inspectValidationCommand(options.command, 'test');
     const selection = admission.descriptor
         ? captureIntermediateSelection(options.repoRoot, admission.descriptor, options.selectedCases) : undefined;
+    if (!isExpectedRedTestScope(preflight, options.repoRoot, options.taskId, selection?.cases.map(claim => claim.source))) {
+        throw new Error('--expect-failure requires a current test-only preflight scope: declare every task test/support input and record RED before implementation.');
+    }
     const focusedTestPaths = getCurrentIntermediateTestTargets(
         options.repoRoot, options.command,
         [...changedFiles], selection
@@ -413,6 +429,7 @@ function readExpectedFailurePreflightBinding(options: {
         throw new Error('--expect-failure preflight is missing a valid current scope SHA-256 binding.');
     }
     return {
+        preflight,
         preflightSha256: actualPreflightSha256,
         testScopeSha256
     };
@@ -603,6 +620,7 @@ async function persistCommandEvent(
                 report_evidence: record.report_evidence, report_violations: record.report_violations } : {}),
             ...(record.preflight_path ? { preflight_path: record.preflight_path } : {}),
             ...(record.preflight_sha256 ? { preflight_sha256: record.preflight_sha256 } : {}),
+            ...(record.execution_preflight ? { execution_preflight: record.execution_preflight } : {}),
             ...(record.coverage_contract_sha256 ? { coverage_contract_sha256: record.coverage_contract_sha256 } : {}),
             ...(record.scope_content_sha256_before ? {
                 scope_content_sha256_before: record.scope_content_sha256_before,
@@ -733,7 +751,8 @@ export async function runIntermediateCommandCommand(
                 artifact_path: artifacts.artifactPath, selected_case_selection: selection,
                 ...(reportEvidence ? { report_evidence: reportEvidence } : {}),
                 preflight_path: preflightPath ? gateHelpers.normalizePath(preflightPath) : undefined,
-                preflight_sha256: preflightSha256, scope_content_sha256_before: nativeScopeBefore.scope_content_sha256
+                preflight_sha256: preflightSha256, scope_content_sha256_before: nativeScopeBefore.scope_content_sha256,
+                ...(nativeScopeBefore.execution_preflight ? { execution_preflight: nativeScopeBefore.execution_preflight } : {})
             }, { actor: 'gate', eventsRoot: normalizeOptionalString(options.eventsRoot) });
         const startedAt = Date.now();
         const result = await executeCommandAsync(command, {
@@ -747,6 +766,9 @@ export async function runIntermediateCommandCommand(
         const selectionBinding = selection ? completeIntermediateSelection(repoRoot, selection) : undefined;
         const nativeScopeAfter = nativeScopeBefore.scope_content_sha256
             ? observeNativeIntermediateScope(repoRoot, taskId, preflightPath) : null;
+        const equivalentPreflight = expectFailure
+            ? nativeScopeAfter?.preflight_sha256 === nativeScopeBefore.preflight_sha256
+            : nativePreflightStayedEquivalent(nativeScopeBefore, nativeScopeAfter);
         const sourceComposition = bindIntermediateSourceComposition(sourceBefore, observeIntermediateSource(repoRoot));
         const rawLines = result.outputLines;
         const streamOutput = `${rawLines.join('\n')}\n`;
@@ -759,12 +781,15 @@ export async function runIntermediateCommandCommand(
         }
         const outputArtifactSizeBytes = fs.statSync(artifacts.outputPath).size;
         let semanticCandidate = false;
-        if (expectFailure && selectionBinding?.before.cases.length && result.exitCode > 0
+        const redTargets = selectionBinding ? getCurrentIntermediateTestTargets(repoRoot, command,
+            nativeScopeBefore.changed_files, selectionBinding.before) : [];
+        if (expectFailure && selectionBinding && redTargets.length > 0 && result.exitCode > 0
             && !result.timedOut && !result.cancelled && result.invocations?.length === 1
             && !result.terminationSignal && !result.outputTruncated && result.sinkError === undefined
             && result.invocations[0].exitCode === result.exitCode && !result.invocations[0].executionError
             && nativeScopeAfter?.preflight_sha256 === nativeScopeBefore.preflight_sha256
             && nativeScopeAfter?.scope_content_sha256 === nativeScopeBefore.scope_content_sha256
+            && redTargets.every(source => requiredExpectedRedFiles(expectedFailureBinding!.preflight, repoRoot).includes(source))
             && selectionBinding.before.cases.every(claim => nativeScopeBefore.changed_files.includes(claim.source))) {
             try {
                 assertCurrentIntermediateSelection(repoRoot, selectionBinding, selectionBinding.before.sources
@@ -778,7 +803,7 @@ export async function runIntermediateCommandCommand(
                 ? 'FAILED'
                 : result.exitCode === EXIT_SUCCESS
                     ? 'UNEXPECTED_PASS'
-                    : hasReportedFailedTestCase(streamOutput) ? 'EXPECTED_FAILURE' : semanticCandidate ? 'PENDING_REVIEW' : 'FAILED'
+                    : semanticCandidate ? 'PENDING_REVIEW' : 'FAILED'
             : result.exitCode === EXIT_SUCCESS
                 ? 'PASSED'
                 : 'FAILED';
@@ -797,7 +822,7 @@ export async function runIntermediateCommandCommand(
             parserName: 'intermediate-command',
             parserStrategy: status === 'PASSED'
                 ? 'status_summary'
-                : status === 'EXPECTED_FAILURE'
+                : status === 'PENDING_REVIEW'
                     ? 'bounded_expected_failure_tail'
                     : 'bounded_failure_tail',
         });
@@ -830,13 +855,15 @@ export async function runIntermediateCommandCommand(
                 report_evidence: reportEvidence, report_violations: reports!.violations } : {}),
             ...(preflightPath ? { preflight_path: gateHelpers.normalizePath(preflightPath) } : {}),
             ...(preflightSha256 ? { preflight_sha256: preflightSha256 } : {}),
+            ...(nativeScopeBefore.execution_preflight ? { execution_preflight: { schema_version: 1 as const,
+                before: nativeScopeBefore.execution_preflight, after: nativeScopeAfter?.execution_preflight ?? null } } : {}),
             ...(coverageContractSha256 ? { coverage_contract_sha256: coverageContractSha256 } : {}),
             output_telemetry: telemetry,
             source_composition: sourceComposition,
             ...(nativeScopeBefore.scope_content_sha256 ? {
                 scope_content_sha256_before: nativeScopeBefore.scope_content_sha256,
-                scope_content_sha256_after: nativeScopeAfter?.preflight_sha256 === nativeScopeBefore.preflight_sha256
-                    ? nativeScopeAfter.scope_content_sha256 : null,
+                scope_content_sha256_after: equivalentPreflight
+                    ? nativeScopeAfter?.scope_content_sha256 ?? null : null,
                 ...(nativeScopeAfter?.error ? { scope_observation_error: nativeScopeAfter.error } : {})
             } : {}),
         }, actualOutput, authorityBefore);
@@ -865,7 +892,7 @@ export async function runIntermediateCommandCommand(
         const outputLines = [...visibleLines, `OutputTelemetry: ${formatTelemetryLine(telemetry)}`];
         return {
             exitCode: reports?.violations.length ? EXIT_GATE_FAILURE : expectFailure
-                ? (status === 'EXPECTED_FAILURE' || status === 'PENDING_REVIEW' ? EXIT_SUCCESS : EXIT_GATE_FAILURE)
+                ? (status === 'PENDING_REVIEW' ? EXIT_SUCCESS : EXIT_GATE_FAILURE)
                 : result.exitCode,
             outputLines: savingsLine ? [...outputLines, savingsLine] : outputLines,
         };

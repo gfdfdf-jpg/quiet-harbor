@@ -1,9 +1,10 @@
 import { resolveNextStep } from '../../../../../../src/gates/next-step/next-step';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as containedFilesystem from '../../../../../../src/core/contained-filesystem';
 import { createTempRepo, seedInitAnswers, runEnterTaskMode, removeTempRepoWithRetry, initializeGitRepo } from '../../gate-test-helpers';
 import { writeProtectedControlPlaneManifest } from '../../../../../../src/gates/shared/helpers';
@@ -16,8 +17,10 @@ import { WORKFLOW_CONFIG_TASK_OWNERSHIP_PHRASE } from '../../../../../../src/cli
 const TASK_ID = 'T-PROTECTED-CONTINUATION';
 const FILES = ['src/protected-work.ts'];
 
-function fixture(provider = 'Codex', workflowConfigWork = false) {
+function fixture(provider = 'Codex', workflowConfigWork = false,
+    options: { dirtyPath?: string; stageDirtyPath?: boolean; context?: TestContext } = {}) {
     const repoRoot = createTempRepo();
+    options.context?.after(() => removeTempRepoWithRetry(repoRoot));
     fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }));
     fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/\n');
     fs.writeFileSync(path.join(repoRoot, 'TASK.md'), '# Tasks\n\n## Active Queue\n\n'
@@ -28,7 +31,16 @@ function fixture(provider = 'Codex', workflowConfigWork = false) {
     fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, FILES[0]), 'export const protectedWork = true;\n');
     fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# Fixture entrypoint\n');
+    if (options.dirtyPath) {
+        fs.mkdirSync(path.dirname(path.join(repoRoot, options.dirtyPath)), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, options.dirtyPath), 'export const existingWork = 1;\n');
+    }
     initializeGitRepo(repoRoot);
+    if (options.dirtyPath) fs.writeFileSync(path.join(repoRoot, options.dirtyPath), 'export const existingWork = 2;\n');
+    if (options.dirtyPath && options.stageDirtyPath) {
+        const staged = spawnSync('git', ['add', '--', options.dirtyPath], { cwd: repoRoot, encoding: 'utf8' });
+        assert.equal(staged.status, 0, staged.stderr);
+    }
     writeProtectedControlPlaneManifest(repoRoot);
     const confirmedAtUtc = new Date().toISOString();
     const base = { repoRoot, taskId: TASK_ID, taskSummary: 'Protected continuation regression',
@@ -43,6 +55,57 @@ function fixture(provider = 'Codex', workflowConfigWork = false) {
             runEnterTaskMode({ ...base, upgradeExistingTaskMode: true, ...overrides }),
         cleanup: () => removeTempRepoWithRetry(repoRoot) };
 }
+
+test('native protected entry preserves the exact disjoint auth-path baseline digest', t => {
+    const dirtyPath = 'src/core/auth/update-task-rebind.ts';
+    let created: ReturnType<typeof fixture> | undefined;
+    assert.doesNotThrow(() => {
+        created = fixture('Codex', false, { dirtyPath, context: t });
+    }, 'native publication must preserve schema-owned path digests without corrupting authoritative entry evidence');
+    const f = created!;
+    const artifact = JSON.parse(fs.readFileSync(f.artifactPath, 'utf8'));
+    const expected = createHash('sha256').update(fs.readFileSync(path.join(f.repoRoot, dirtyPath))).digest('hex');
+    assert.ok(artifact.dirty_workspace_baseline.changed_files.includes(dirtyPath));
+    assert.equal(artifact.dirty_workspace_baseline.entry_authorized_files.includes(dirtyPath), false);
+    assert.equal(artifact.dirty_workspace_baseline.file_hashes[dirtyPath], expected);
+    assert.ok(fs.existsSync(f.grantPath), 'the unchanged native publisher must attest the exact serialized entry');
+    fs.appendFileSync(path.join(f.repoRoot, FILES[0]), 'export const implementation = 2;\n');
+    t.mock.method(Date, 'now', () => Date.parse(f.confirmedAtUtc) + 11 * 60_000);
+    assert.equal(f.continue().exitCode, 0, 'authorized implementation must retain the original disjoint baseline');
+    const continued = JSON.parse(fs.readFileSync(f.artifactPath, 'utf8'));
+    assert.equal(continued.dirty_workspace_baseline.file_hashes[dirtyPath], expected);
+    assert.equal(JSON.parse(fs.readFileSync(f.grantPath, 'utf8')).operator_confirmed_at_utc, f.confirmedAtUtc);
+});
+
+test('native protected entry preserves staged auth-path digest records without changing index custody', t => {
+    const dirtyPath = 'src/core/auth/staged-work.ts';
+    let created: ReturnType<typeof fixture> | undefined;
+    assert.doesNotThrow(() => { created = fixture('Codex', false, { dirtyPath, stageDirtyPath: true, context: t }); });
+    const f = created!, artifact = JSON.parse(fs.readFileSync(f.artifactPath, 'utf8'));
+    const expected = createHash('sha256').update(fs.readFileSync(path.join(f.repoRoot, dirtyPath))).digest('hex');
+    assert.equal(artifact.dirty_workspace_baseline.file_hashes[dirtyPath], expected);
+    assert.ok(artifact.dirty_workspace_baseline.staged_files.includes(dirtyPath));
+    const trust = artifact.dirty_workspace_baseline.staged_trust.files[dirtyPath];
+    assert.equal(trust.status, 'present');
+    for (const field of ['object_id_sha256', 'content_sha256', 'line_fingerprint_sha256']) assert.match(trust[field], /^[a-f0-9]{64}$/u);
+    assert.equal(f.continue().exitCode, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.artifactPath, 'utf8')).dirty_workspace_baseline.staged_trust,
+        artifact.dirty_workspace_baseline.staged_trust, 'a repeated entry must retain its original index witness');
+});
+
+test('native protected continuation rejects a forged auth-path baseline without rotating its grant', t => {
+    const dirtyPath = 'src/core/auth/preserved-work.ts';
+    const f = fixture('Codex', false, { dirtyPath, context: t });
+    const original = fs.readFileSync(f.artifactPath), grant = fs.readFileSync(f.grantPath), key = fs.readFileSync(f.keyPath);
+    const forged = JSON.parse(original.toString('utf8'));
+    forged.dirty_workspace_baseline.file_hashes[dirtyPath] = 'f'.repeat(64);
+    fs.writeFileSync(f.artifactPath, JSON.stringify(forged));
+    try {
+        assert.throws(() => f.continue(), /confirmation|authority|continuation|entry/i);
+        assert.deepEqual(fs.readFileSync(f.grantPath), grant);
+        assert.deepEqual(fs.readFileSync(f.keyPath), key);
+    } finally { fs.writeFileSync(f.artifactPath, original); }
+});
 
 test('authenticated unchanged protected continuation survives elapsed approval age without redating approval', t => {
     const f = fixture();

@@ -1,3 +1,4 @@
+import { readRulePackStageSha256 } from '../../../../gates/rule-pack/rule-pack-stage-digest';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -430,6 +431,7 @@ function writeLegacyPostPreflightRulePackArtifact(
         'Legacy POST_PREFLIGHT rule-pack loaded.',
         {
             stage: 'POST_PREFLIGHT',
+            stage_sha256: readRulePackStageSha256(artifactPath, 'POST_PREFLIGHT'),
             preflight_path: normalizedPreflightPath,
             artifact_path: artifactPath.replace(/\\/g, '/')
         }
@@ -1051,7 +1053,7 @@ describe('cli/commands/gates — task-start', () => {
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(
             path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'),
-            '#!/usr/bin/env node\n',
+            '#!/usr/bin/env node\nconsole.log(\'1.0.0\');\n',
             'utf8'
         );
         initializeGitRepo(repoRoot);

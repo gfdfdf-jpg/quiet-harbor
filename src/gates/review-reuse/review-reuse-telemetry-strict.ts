@@ -1,5 +1,5 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
-import { selectVerifiedEvents, verifiedIndexForEvents } from '../../gate-runtime/timeline/task-verified-event-index';
+import { selectVerifiedEvents, verifiedIndexForEvents, readVerifiedReviewWitnesses } from '../../gate-runtime/timeline/task-verified-event-index';
 // Extracted from review-reuse-telemetry.ts; keep behavior changes covered by facade tests.
 import * as path from 'node:path';
 import {
@@ -235,17 +235,18 @@ function resolveStrictCurrentReviewArtifactSha256(
     return { valid: true, sha256: actualSha256 };
 }
 
-function strictReviewEventsOfType(input: StrictReusedReviewEvidenceValidationInput, eventType: string) {
+function strictReviewEventsOfType(input: StrictReusedReviewEvidenceValidationInput, eventType: string, witnessSha256: string) {
     const indexed = verifiedIndexForEvents(input.events);
     // The same index also owns timestamp-sorted views; preserve arbitrary callers' order.
     return indexed?.events === input.events
-        ? selectVerifiedEvents(indexed, [eventType], { normalized: true })
+        ? readVerifiedReviewWitnesses(indexed, eventType, witnessSha256)
+            ?? selectVerifiedEvents(indexed, [eventType], { normalized: true })
         : input.events;
 }
 
 function findStrictCurrentReuseRecordedEvent(input: StrictReusedReviewEvidenceValidationInput): StrictEventEvidence {
     let lastReason: string | null = null;
-    const events = strictReviewEventsOfType(input, 'REVIEW_RECORDED');
+    const events = strictReviewEventsOfType(input, 'REVIEW_RECORDED', normalizeLowerString(input.receiptSha256));
     for (let index = events.length - 1; index >= 0; index -= 1) {
         countNextStepWork('visit:review-reuse-telemetry-strict:event:238');
         const event = events[index];
@@ -326,7 +327,7 @@ function findStrictHistoricalReviewRecordedSourceEvent(
     input: StrictReusedReviewEvidenceValidationInput
 ): StrictEventEvidence & ({ valid: true; details: Record<string, unknown> } | { valid: false }) {
     let lastReason: string | null = null;
-    const events = strictReviewEventsOfType(input, 'REVIEW_RECORDED');
+    const events = strictReviewEventsOfType(input, 'REVIEW_RECORDED', normalizeLowerString(input.reusedFromReceiptSha256));
     for (let index = events.length - 1; index >= 0; index -= 1) {
         countNextStepWork('visit:review-reuse-telemetry-strict:event:317');
         const event = events[index];
@@ -453,7 +454,7 @@ function findStrictHistoricalReviewerInvocationEvent(input: StrictReusedReviewEv
     const expectedEventSha256 = normalizeLowerString(provenance.event_sha256);
     const expectedPrevEventSha256 = normalizeLowerString(provenance.prev_event_sha256) || null;
     const expectedInvocationContextSha256 = normalizeLowerString(provenance.review_context_sha256);
-    const events = strictReviewEventsOfType(input, 'REVIEWER_INVOCATION_ATTESTED');
+    const events = strictReviewEventsOfType(input, 'REVIEWER_INVOCATION_ATTESTED', expectedEventSha256);
     for (let index = events.length - 1; index >= 0; index -= 1) {
         countNextStepWork('visit:review-reuse-telemetry-strict:event:442');
         const event = events[index];

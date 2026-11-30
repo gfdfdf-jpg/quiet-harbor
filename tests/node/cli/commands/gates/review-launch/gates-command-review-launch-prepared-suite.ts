@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { prepareFixtureTaskTestSelection } from '../../../../task-test-selection-fixtures';
+import { prepareFixtureTaskTestSelection, recordFixtureFullSuiteArtifact } from '../../../../task-test-selection-fixtures';
 import { buildDefaultWorkflowConfig } from '../../../../../../src/core/workflow-config';
 import {
     assert,
@@ -27,6 +27,7 @@ import {
     seedTaskQueue,
     writePreflight
 } from './gates-command-review-launch-fixtures';
+import { readReviewerReportTemplate } from './reviewer-report-from-prompt';
 import { createPartitionedTestRegistrar } from '../../gate-test-partition';
 import { removeTempRepoWithRetry } from '../../gate-test-helpers';
 import {
@@ -421,6 +422,7 @@ function enableAfterCompileFullSuiteEvidence(repoRoot: string, taskId: string, p
         cycle_binding: cycleBinding,
         output_artifact_path: path.join(reviewsRoot, `${taskId}-full-suite-output.log`).replace(/\\/g, '/')
     }, null, 2) + '\n', 'utf8');
+    recordFixtureFullSuiteArtifact(repoRoot, taskId);
 }
 
 describe('cli/commands/gates review launch prepared metadata', () => {
@@ -513,11 +515,15 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Fill OutputTemplatePath exactly, preserving the required JSON object shape:'));
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(fixture.outputTemplatePath.replace(/\\/g, '/')));
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(`OutputTemplateSha256: ${outputTemplateSha256}`));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(`Required JSON binding values: task_id=${taskId}; review_type=code; review_context_sha256=${fixture.reviewContextSha256}; tree_state_sha256=${fixture.reviewTreeStateSha256}.`));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Return exactly one JSON object'));
-        assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Do not include review verdict, PASS/FAIL, status'));
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'), false);
+        const reportTemplate = readReviewerReportTemplate(String(launchArtifact.copy_paste_reviewer_launch_prompt));
+        assert.equal(reportTemplate.task_id, taskId);
+        assert.equal(reportTemplate.review_type, 'code');
+        assert.equal(reportTemplate.review_context_sha256, fixture.reviewContextSha256);
+        assert.equal(reportTemplate.tree_state_sha256, fixture.reviewTreeStateSha256);
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'), false);
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Return exactly one JSON object'), false);
+        assert.equal(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes('Do not include review verdict, PASS/FAIL, status'), false);
         assert.ok(String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(reviewOutputPath.replace(/\\/g, '/')));
         assert.equal(launchArtifact.copy_paste_reviewer_launch_prompt_sha256, copyPastePromptSha256);
         assert.equal(launchArtifact.role_prompt_sha256, rolePromptSha256);
@@ -570,15 +576,13 @@ describe('cli/commands/gates review launch prepared metadata', () => {
             assert.equal(launchInputArtifact[field], expectedValue);
             assert.equal(laneReservation[field], expectedValue);
         }
-        assert.ok(
-            String(launchArtifact.copy_paste_reviewer_launch_prompt).includes(
-                `Required review execution binding: mode=${reviewExecutionBindings.review_execution_mode}; ` +
-                `contract_sha256=${reviewExecutionBindings.review_execution_contract_sha256}; ` +
-                `full_scope_sha256=${reviewExecutionBindings.review_execution_full_scope_sha256}; ` +
-                `complete_scope_lineage_sha256=${reviewExecutionBindings.review_execution_complete_scope_lineage_sha256}; ` +
-                `finding_reconciliation_sha256=${reviewExecutionBindings.review_execution_finding_reconciliation_sha256}.`
-            )
-        );
+        assert.deepEqual(reportTemplate.review_execution, {
+            mode: reviewExecutionBindings.review_execution_mode,
+            contract_sha256: reviewExecutionBindings.review_execution_contract_sha256,
+            covered_delta_targets: [],
+            inspected_prior_finding_ids: []
+        });
+        assert.deepEqual(reportTemplate.coverage_ledger, { coverage_contract_sha256: '<coverage-contract-sha256>', entries: [] });
         assert.equal(launchInputArtifact.artifact_type, 'delegated_reviewer_handoff');
         assert.equal(launchInputArtifact.handoff_role, 'delegated_reviewer');
         assert.equal(launchInputArtifact.task_id, taskId);
@@ -589,13 +593,13 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes(`PromptTemplatePath: ${fixture.promptTemplatePath.replace(/\\/g, '/')}`));
         assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Fill OutputTemplatePath exactly'));
         assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes(fixture.outputTemplatePath.replace(/\\/g, '/')));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes(`Required JSON binding values: task_id=${taskId}; review_type=code; review_context_sha256=${fixture.reviewContextSha256}; tree_state_sha256=${fixture.reviewTreeStateSha256}.`));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Finding a Critical, High, Medium, or Low defect does not end the review'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('report every distinct evidence-supported finding in the same result'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Deduplicate findings that share one root cause'));
-        assert.ok(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('re-sweep the complete current assigned scope'));
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'), false);
+        assert.deepEqual(readReviewerReportTemplate(launchInputArtifact.copy_paste_reviewer_launch_prompt), reportTemplate);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids.'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Finding a Critical, High, Medium, or Low defect does not end the review'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('report every distinct evidence-supported finding in the same result'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('Deduplicate findings that share one root cause'), false);
+        assert.equal(launchInputArtifact.copy_paste_reviewer_launch_prompt.includes('re-sweep the complete current assigned scope'), false);
         assert.equal(launchInputArtifact.prompt_template_sha256, launchArtifact.prompt_template_sha256);
         assert.equal(launchInputArtifact.output_template_sha256, launchArtifact.output_template_sha256);
         assert.equal(launchInputArtifact.review_output_path, reviewOutputPath.replace(/\\/g, '/'));
@@ -822,9 +826,10 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.ok(capturedLogs.some((line) => line.includes(`EvidenceManifestSha256: ${evidenceManifestSha256}`)));
         assert.ok(capturedLogs.some((line) => line.includes('Fill OutputTemplatePath exactly, preserving the required JSON object shape:')));
         assert.ok(capturedLogs.some((line) => line.includes(`OutputTemplateSha256: ${outputTemplateSha256}`)));
-        assert.ok(capturedLogs.some((line) => line.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.')));
-        assert.ok(capturedLogs.some((line) => line.includes('Do not include review verdict, PASS/FAIL, status')));
-        assert.ok(capturedLogs.some((line) => line.includes('Write the draft review JSON to ReviewOutputPath')));
+        assert.equal(capturedLogs.some((line) => line.includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.')), false);
+        assert.equal(capturedLogs.some((line) => line.includes('Do not include review verdict, PASS/FAIL, status')), false);
+        assert.ok(capturedLogs.some((line) => line.includes('Required review JSON template:')));
+        assert.ok(capturedLogs.some((line) => line.includes('Write the draft review JSON to ReviewOutputPath when writable:')));
         assert.ok(capturedLogs.some((line) => line.includes('gate record-review-result --check-only')));
         assert.ok(capturedLogs.some((line) => line.includes('NextStep: After `prepare-reviewer-launch`, launch one clean-context delegated reviewer')));
         assert.ok(capturedLogs.some((line) => line.includes('Launch a real subagent using built-in tools')));
@@ -1209,7 +1214,7 @@ describe('cli/commands/gates review launch prepared metadata', () => {
 
         assert.notEqual(prepare.exitCode, 0);
         assert.ok(
-            prepare.errors.some((line) => line.includes('review context full-suite validation binding is missing')),
+            prepare.errors.some((line) => line.includes('review context task test validation binding is missing')),
             prepare.errors.join('\n')
         );
         const events = readTaskTimelineEvents(repoRoot, taskId);
@@ -1240,7 +1245,7 @@ describe('cli/commands/gates review launch prepared metadata', () => {
 
         assert.notEqual(routing.exitCode, 0);
         assert.ok(
-            routing.errors.some((line) => line.includes('review context full-suite validation binding is missing')),
+            routing.errors.some((line) => line.includes('review context task test validation binding is missing')),
             routing.errors.join('\n')
         );
         const events = readTaskTimelineEvents(repoRoot, taskId);
@@ -2566,7 +2571,8 @@ describe('cli/commands/gates review launch prepared metadata', () => {
         assert.match(refreshedArtifact.review_output_attempt_sha256, /^[0-9a-f]{64}$/);
         assert.ok(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('First open and read RolePromptPath:'));
         assert.ok(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('Then open and read PromptTemplatePath:'));
-        assert.ok(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'));
+        assert.equal(String(refreshedArtifact.copy_paste_reviewer_launch_prompt).includes('Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.'), false);
+        assert.equal(readReviewerReportTemplate(String(refreshedArtifact.copy_paste_reviewer_launch_prompt)).task_id, taskId);
         assert.equal(refreshedArtifact.superseded_launch_artifact.mismatches.includes('review_output_path mismatch'), true);
         assert.equal(refreshedArtifact.superseded_launch_artifact.mismatches.includes('copy_paste_reviewer_launch_prompt mismatch'), true);
 

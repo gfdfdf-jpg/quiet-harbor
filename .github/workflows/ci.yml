@@ -35,7 +35,7 @@ on:
         required: true
         type: choice
         default: '24'
-        options: ['22.13.0', '24', all]
+        options: ['24', '26', all]
       release_mode:
         description: Full Release validation or focused Windows native diagnosis
         required: true
@@ -486,6 +486,9 @@ jobs:
 
       - name: Build staged node-foundation test graph
         run: npm run build:node-foundation
+
+      - name: Plain next-step startup and DONE budgets
+        run: node --test .node-build/tests/node/cli/next-step-cli-plain.test.js
 
       # Pack-install smoke: packs a tarball, installs it, exercises version/help/status.
       - name: Pack and install smoke test

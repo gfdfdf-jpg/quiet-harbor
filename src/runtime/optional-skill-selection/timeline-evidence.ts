@@ -3,7 +3,7 @@ import {
     taskTimelineAwareFileExists
 } from '../../gate-runtime/task-events';
 import { readImmutableTaskTimelineBoundedJsonlTail } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
-import { BASELINE_SKILL_DIRECTORIES } from '../skill-manifest';
+import { BASELINE_SKILL_DIRECTORIES, isRetiredBaselineSkillDirectory } from '../skill-manifest';
 
 import {
     type OptionalSkillSelectionTimelineEvidence,
@@ -240,7 +240,7 @@ export function readOptionalSkillSelectionTimelineEvidence(
             continue;
         }
         const skillDirectory = relativeReferencePath.split('/').filter(Boolean)[0] || '';
-        if (BASELINE_SKILL_DIRECTORIES.includes(skillDirectory)) {
+        if (BASELINE_SKILL_DIRECTORIES.includes(skillDirectory) || isRetiredBaselineSkillDirectory(skillDirectory)) {
             continue;
         }
         optionalSkillReferenceLoads.push({

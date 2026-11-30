@@ -5,6 +5,8 @@ import {
     appendTaskEvent,
     assert,
     buildDefaultRemediationImpactAnalysis,
+    assertDeferredReviewValidation,
+    observeCurrentReviewCycleValidation,
     createTempRepo,
     describe,
     escapeRegExp,
@@ -35,6 +37,7 @@ import {
     runRequiredReviewsCheckCommand,
     runRestartCoherentCycleCommand,
     runRestartReviewCycleCommand,
+    runRestartReviewCyclePreparationCommand,
     runRestartReviewCycleCommandRaw,
     runShellSmokeForTask,
     seedInitAnswers,
@@ -53,7 +56,7 @@ import {
     writeWorkflowConfig
 } from './gates-review-cycle-fixtures';
 import { writeBudgetOutputFilters } from '../../gate-test-helpers';
-import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
+import { TEST_COMPILE_FIXTURE_PATH, TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../gate-test-repo-bootstrap';
 import { OPERATOR_CONFIRMATION_MAX_AGE_MS } from '../../../../../../src/core/operator-confirmation';
 import {
     handleCompleteReviewerLaunch,
@@ -63,7 +66,11 @@ import {
     handleRecordReviewRouting
 } from '../../../../../../src/cli/commands/gate-review-handlers';
 import { buildEventIntegrityHash } from '../../../../../../src/gate-runtime/task-events-helpers';
-import { runFullSuiteValidationCommand } from '../../../../../../src/cli/commands/gates';
+import { runFullSuiteValidationCommand, runIntermediateCommandCommand } from '../../../../../../src/cli/commands/gates';
+import { readTaskOwnedFocusedIntermediateEvidence } from '../../../../../../src/gates/review/focused-intermediate-evidence';
+import { readNativeCaseObligations } from '../../../../../../src/gates/review/native-case-semantics';
+import { readInterruptedCompileRecovery } from '../../../../../../src/cli/commands/gate-flows/recovery/recovery-flow-interrupted-coherent-cycle';
+import { getTaskModeEvidence } from '../../../../../../src/gates/task-mode/task-mode';
 import { buildTaskProfilePolicySnapshot } from '../../../../../../src/policy/task-profile-policy-snapshot';
 import { resolveNextStep } from '../../../../gates/next-step/next-step-test-support';
 
@@ -265,7 +272,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         markAsSourceCheckout(repoRoot);
         writeProtectedControlPlaneManifest(repoRoot);
         initializeGitRepo(repoRoot);
@@ -1036,27 +1043,48 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('finalizes an interrupted shell-smoke restart without replaying task mode or compile', async () => {
-        const repoRoot = createTempRepo();
-        const taskId = 'T-903a-resume-interrupted-shell-smoke';
+    for (const interruption of ['shell-smoke', 'compile']) it(
+        'finalizes an interrupted ' + interruption + ' restart without replaying task mode, compile, or focused tests', async t => {
+        const repoRoot = createTempRepo(t);
+        const taskId = 'T-903a-resume-interrupted-restart';
+        const source = 'src/app.ts';
+        const externalInput = path.join(repoRoot, 'src', 'shared-build-input.ts');
+        const selectors = ['recovered-first', 'recovered-second'];
+        const focusedTests = selectors.map(selector => 'tests/' + selector + '.test.cjs');
+        const changedFiles = [source, ...focusedTests];
+        const runtime = path.join(getOrchestratorRoot(repoRoot), 'runtime');
+        const failFlag = path.join(runtime, 'fail-compile');
+        const compileRuns = path.join(runtime, 'compile-runs');
+        const focusedRuns = path.join(runtime, 'focused-runs');
         seedRemediationRepoBase(repoRoot);
         markAsSourceCheckout(repoRoot);
         fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
+        fs.writeFileSync(externalInput, 'export const version = 1;\n');
+        const { commandsPath, outputFiltersPath } = writeSimpleCompileCommandsFile(repoRoot, taskId + '-compile');
         initializeGitRepo(repoRoot);
-        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
-        const { commandsPath, outputFiltersPath } = writeSimpleCompileCommandsFile(
-            repoRoot,
-            `${taskId}-compile`
-        );
-
+        fs.writeFileSync(path.join(repoRoot, TEST_COMPILE_FIXTURE_PATH), [
+            "const fs = require('node:fs');",
+            "const path = require('node:path');",
+            "fs.appendFileSync(path.join(__dirname, 'compile-runs'), 'run\\n');",
+            "if (fs.existsSync(path.join(__dirname, 'fail-compile'))) process.exitCode = 1;"
+        ].join('\n'));
+        for (let index = 0; index < selectors.length; index++) {
+            const name = JSON.stringify(selectors[index]);
+            fs.writeFileSync(path.join(repoRoot, focusedTests[index]), [
+                "const {test} = require('node:test');",
+                "const fs = require('node:fs');",
+                "test(" + name + ", () => fs.appendFileSync('garda-agent-orchestrator/runtime/focused-runs', " + name + " + '\\n'));"
+            ].join('\n'));
+        }
+        fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 2;\n', 'utf8');
         const enterInitial = runEnterTaskMode({
             repoRoot,
             taskId,
             taskSummary: 'Seed lifecycle boundary before interrupted coherent restart',
-            plannedChangedFiles: ['src/app.ts']
+            plannedChangedFiles: changedFiles
         });
         assert.equal(enterInitial.exitCode, 0, enterInitial.outputLines.join('\n'));
         loadTaskEntryRulePack(repoRoot, taskId);
@@ -1066,7 +1094,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             repoRoot,
             taskId,
             'Seed lifecycle boundary before interrupted coherent restart',
-            ['src/app.ts']
+            changedFiles
         );
         loadPostPreflightRulePack(repoRoot, taskId, initialPreflightPath);
         const initialCompile = await runCompileGateCommand({
@@ -1083,38 +1111,104 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             repoRoot,
             taskId,
             taskSummary: 'Resume interrupted coherent restart',
-            plannedChangedFiles: ['src/app.ts']
+            plannedChangedFiles: changedFiles
         });
         assert.equal(enterRestart.exitCode, 0, enterRestart.outputLines.join('\n'));
         loadTaskEntryRulePack(repoRoot, taskId);
         runHandshakeForTask(repoRoot, taskId);
-        appendTaskEvent(
-            getOrchestratorRoot(repoRoot),
-            taskId,
-            'SHELL_SMOKE_PREFLIGHT_RECORDED',
-            'FAIL',
-            'Shell smoke failed during coherent-cycle restart.',
-            { passed: false },
-            { actor: 'gate' }
-        );
+        if (interruption === 'shell-smoke') {
+            appendTaskEvent(
+                getOrchestratorRoot(repoRoot),
+                taskId,
+                'SHELL_SMOKE_PREFLIGHT_RECORDED',
+                'FAIL',
+                'Shell smoke failed during coherent-cycle restart.',
+                { passed: false },
+                { actor: 'gate' }
+            );
+        }
         runShellSmokeForTask(repoRoot, taskId);
         const recoveredPreflightPath = runExplicitPreflight(
             repoRoot,
             taskId,
             'Resume interrupted coherent restart',
-            ['src/app.ts']
+            changedFiles
         );
         loadPostPreflightRulePack(repoRoot, taskId, recoveredPreflightPath);
-        const recoveredCompile = await runCompileGateCommand({
-            repoRoot,
-            taskId,
-            preflightPath: recoveredPreflightPath,
-            commandsPath,
-            outputFiltersPath,
-            emitMetrics: false
-        });
+        const compileOptions = { repoRoot, taskId, preflightPath: recoveredPreflightPath, commandsPath,
+            outputFiltersPath, emitMetrics: false };
+        if (interruption === 'compile') {
+            fs.writeFileSync(failFlag, '');
+            const failed = await runCompileGateCommand(compileOptions);
+            assert.equal(failed.exitCode, EXIT_GATE_FAILURE, failed.outputLines.join('\n'));
+            fs.unlinkSync(failFlag);
+        }
+        const nodeTestContext = process.env.NODE_TEST_CONTEXT;
+        try {
+            delete process.env.NODE_TEST_CONTEXT;
+            for (let index = 0; index < selectors.length; index++) {
+                const selector = selectors[index];
+                const focusedTest = focusedTests[index];
+                const result = await runIntermediateCommandCommand({
+                    repoRoot, taskId, preflightPath: recoveredPreflightPath, commandSource: 'targeted-test',
+                    command: 'node --test --test-name-pattern=' + selector + ' ' + focusedTest,
+                    selectedCases: [{ source: focusedTest, case_id: selector, selector }]
+                });
+                assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+            }
+        } finally {
+            if (nodeTestContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+            else process.env.NODE_TEST_CONTEXT = nodeTestContext;
+        }
+        const recoveredCompile = await runCompileGateCommand(compileOptions);
         assert.equal(recoveredCompile.exitCode, 0, recoveredCompile.outputLines.join('\n'));
 
+        const reviewsRoot = getReviewsRoot(repoRoot);
+        const preflightHash = fileSha256(recoveredPreflightPath);
+        assert.ok(preflightHash);
+        if (interruption === 'compile') {
+            const compileEvidencePath = path.join(reviewsRoot, taskId + '-compile-gate.json');
+            const taskModePath = path.join(reviewsRoot, taskId + '-task-mode.json');
+            const timelinePath = path.join(runtime, 'task-events', taskId + '.jsonl');
+            const input = { repoRoot, taskId, taskModePath, taskMode: getTaskModeEvidence(repoRoot, taskId),
+                preflightPath: recoveredPreflightPath, timelinePath, compileEvidencePath, outputFiltersPath };
+            assert.ok(readInterruptedCompileRecovery(input));
+            const compileArtifact = fs.readFileSync(compileEvidencePath);
+            const sourcePath = path.join(repoRoot, source);
+            const previousSource = fs.readFileSync(sourcePath);
+            const previousInput = fs.readFileSync(externalInput);
+            try {
+                fs.writeFileSync(externalInput, 'export const version = 2;\n');
+                assert.equal(readInterruptedCompileRecovery(input), null, 'tracked build input outside explicit scope requires another compile');
+            } finally {
+                fs.writeFileSync(externalInput, previousInput);
+            }
+            const editedSource = 'export const value = 3;\n';
+            try {
+                fs.writeFileSync(sourcePath, editedSource);
+                assert.equal(readInterruptedCompileRecovery(input), null, 'changed source requires another compile');
+            } finally {
+                fs.writeFileSync(sourcePath, previousSource);
+            }
+            try {
+                const evidence = JSON.parse(compileArtifact.toString('utf8'));
+                fs.writeFileSync(compileEvidencePath, JSON.stringify({ ...evidence, duration_ms: 999999 }));
+                assert.equal(readInterruptedCompileRecovery(input), null, 'unbound compile artifact cannot finalize a restart');
+                fs.writeFileSync(compileEvidencePath, JSON.stringify({ ...evidence, timestamp_utc: '2000-01-01T00:00:00.000Z' }));
+                assert.equal(readInterruptedCompileRecovery(input), null, 'backdated compile artifact cannot finalize a restart');
+            } finally {
+                fs.writeFileSync(compileEvidencePath, compileArtifact);
+            }
+        }
+        const focusedEvidence = () => readTaskOwnedFocusedIntermediateEvidence({
+            repoRoot, taskId, reviewsRoot, eventsRoot: path.join(runtime, 'task-events'),
+            changedFiles, additionalTargetPaths: focusedTests,
+            expectedPreflightPath: recoveredPreflightPath, expectedPreflightSha256: fileSha256(recoveredPreflightPath)
+        });
+        const focusedBefore = focusedEvidence();
+        assert.equal(focusedBefore.entries.length, 2, focusedBefore.warnings.join('\n'));
+        const compileRunLog = fs.readFileSync(compileRuns, 'utf8');
+        assert.equal(compileRunLog.trim().split('\n').length, interruption === 'compile' ? 3 : 2);
         const beforeFinalize = readTaskTimelineEvents(repoRoot, taskId);
         const taskModeCount = beforeFinalize.filter((event) => event.event_type === 'TASK_MODE_ENTERED').length;
         const compileCount = beforeFinalize.filter((event) => event.event_type === 'COMPILE_GATE_PASSED').length;
@@ -1123,6 +1217,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             repoRoot,
             taskId,
             preflightPath: recoveredPreflightPath,
+            changedFiles,
+            taskIntent: 'Resume interrupted coherent restart',
             commandsPath,
             outputFiltersPath,
             emitMetrics: false
@@ -1149,10 +1245,36 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.equal(restartDetails.resumed_interrupted_restart, true);
         assert.equal(
             restartDetails.restart_reason,
-            'coherent_cycle_restart_resumed_after_interrupted_shell_smoke'
+            interruption === 'compile'
+                ? 'coherent_cycle_restart_resumed_after_interrupted_compile'
+                : 'coherent_cycle_restart_resumed_after_interrupted_shell_smoke'
         );
 
-        fs.rmSync(repoRoot, { recursive: true, force: true });
+        assert.equal(fileSha256(recoveredPreflightPath), preflightHash);
+        assert.equal(fs.readFileSync(compileRuns, 'utf8'), compileRunLog);
+        assert.equal(fs.readFileSync(focusedRuns, 'utf8'), 'recovered-first\nrecovered-second\n');
+        const focusedAfter = focusedEvidence();
+        assert.deepEqual(focusedAfter.entries, focusedBefore.entries, focusedAfter.warnings.join('\n'));
+        const sources = focusedAfter.entries.map(entry => {
+            const selected = entry.selected_case_binding?.before;
+            assert.ok(selected);
+            assert.equal(selected.cases.length, 1);
+            const claim = selected.cases[0];
+            const sourceIdentity = selected.sources.find(identity => identity.path === claim.source);
+            assert.ok(sourceIdentity);
+            return { source_identity: sourceIdentity, case_id: claim.case_id, selector: claim.selector,
+                syntax_status: 'UNRESOLVED' as const };
+        });
+        const scopeContentSha256 = focusedAfter.entries[0].scope_content_sha256;
+        assert.ok(scopeContentSha256);
+        const obligations = readNativeCaseObligations({ repoRoot, taskId, preflightPath: recoveredPreflightPath,
+            preflightSha256: preflightHash, scopeContentSha256, sources });
+        assert.deepEqual(obligations.map(obligation => obligation.target_id).sort(), selectors);
+        assert.ok(obligations.every(obligation => obligation.execution === 'OBSERVED'));
+        const next = resolveNextStep({ repoRoot, taskId });
+        assert.ok(!next.commands.some(entry => /\brestart-coherent-cycle\b/u.test(entry.command)),
+            JSON.stringify(next.commands));
+
     });
 
     it('restarts an ordinary cycle when compile regenerates only the source-checkout publish manifest', async () => {
@@ -1496,7 +1618,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId, 'DONE');
         seedInitAnswers(repoRoot);
@@ -1699,10 +1821,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = reviewRestartResult.outputLines.join('\n');
         assert.equal(reviewRestartResult.outputLines[0], 'Next action:');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
+        assertDeferredReviewValidation(reviewRestartResult, ['code', 'security', 'refactor']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
 
         const events = readTaskTimelineEvents(repoRoot, taskId);
         const taskModeEnteredEvents = events.filter((event) => event.event_type === 'TASK_MODE_ENTERED');
@@ -1734,13 +1855,13 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             && String((event.details as Record<string, unknown> | undefined)?.review_type || '').toLowerCase() === 'code'
         ));
         assert.equal(taskModeEnteredEvents.length, 2);
-        assert.equal(taskEntryRulePackIndexes.length, 2);
-        assert.equal(handshakeIndexes.length, 2);
-        assert.equal(shellSmokeIndexes.length, 2);
+        assert.equal(taskEntryRulePackIndexes.length, 3);
+        assert.equal(handshakeIndexes.length, 3);
+        assert.equal(shellSmokeIndexes.length, 3);
         assert.ok(reviewGateIndex > taskEntryRulePackIndexes[0]);
         assert.ok(taskEntryRulePackIndexes[1] > reviewGateIndex);
         assert.ok(lastCompileIndex > shellSmokeIndexes[1]);
-        assert.equal(lastCodeReviewPhaseIndex, -1);
+        assert.ok(lastCodeReviewPhaseIndex > lastCompileIndex);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1754,7 +1875,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
@@ -1826,7 +1947,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             { recursive: true }
         );
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         fs.writeFileSync(
             path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'skills', 'code-review', 'SKILL.md'),
             '# code-review fixture\n',
@@ -1906,7 +2027,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
@@ -2027,7 +2148,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
         const fullSuiteResult = await runFullSuiteValidationCommand({
             repoRoot,
             taskId,
@@ -2147,12 +2268,11 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.equal(restartResult.outputLines[0], 'Next action:');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
 
-        await prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
+        await observeCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
         const refreshedContextResult = await runBuildReviewContextCommand({
             repoRoot,
             reviewType: 'code',
@@ -2279,7 +2399,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2304,13 +2424,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
         assert.match(output, /ReviewExecutionPolicy: code_first_optional/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'api']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, api/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`)),
-            false
+            true
         );
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-api-review-context.json`)),
@@ -2382,7 +2501,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2397,13 +2516,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
         assert.match(output, /ReviewExecutionPolicy: legacy_test_downstream/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`)),
-            false
+            true
         );
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-api-review-context.json`)),
@@ -2461,7 +2579,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2476,13 +2594,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
         assert.match(output, /ReviewExecutionPolicy: parallel_all/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`)),
-            false
+            true
         );
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-api-review-context.json`)),
@@ -2490,20 +2607,28 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         );
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-test-review-context.json`)),
-            false
+            true
         );
         const timelineEvents = readTaskTimelineEvents(repoRoot, taskId);
         const reviewPhaseEvents = timelineEvents.filter((event) => event.event_type === 'REVIEW_PHASE_STARTED');
         const selectedEvents = timelineEvents.filter((event) => event.event_type === 'SKILL_SELECTED');
         const referenceEvents = timelineEvents.filter((event) => event.event_type === 'SKILL_REFERENCE_LOADED');
-        assert.deepEqual(reviewPhaseEvents, []);
-        assert.deepEqual(selectedEvents, []);
-        assert.equal(
-            referenceEvents.filter((event) => (
-                String((event.details as Record<string, unknown>).trigger_reason) === 'review_context_artifact'
-            )).length,
-            0
-        );
+        assert.deepEqual([...new Set(reviewPhaseEvents.map(event => String((event.details as Record<string, unknown>).review_type)))].sort(),
+            ['code', 'refactor', 'security', 'test']);
+        assert.equal(timelineEvents.some(event => event.event_type === 'REVIEW_CYCLE_VALIDATION_PENDING'), false);
+        const restartIndex = timelineEvents.findIndex(event => event.event_type === 'REVIEW_CYCLE_RESTARTED');
+        const executionIndex = timelineEvents.findIndex((event, index) => index > restartIndex && event.event_type === 'INTERMEDIATE_COMMAND_RUN');
+        const firstReviewIndex = timelineEvents.findIndex(event => event.event_type === 'REVIEW_PHASE_STARTED');
+        assert.ok(restartIndex >= 0 && executionIndex > restartIndex);
+        assert.ok(firstReviewIndex > executionIndex);
+        assert.ok(selectedEvents.every(event => timelineEvents.indexOf(event) > executionIndex));
+        assert.ok(referenceEvents.filter(event => (
+            String((event.details as Record<string, unknown>).trigger_reason) === 'review_context_artifact'
+        )).every(event => timelineEvents.indexOf(event) > executionIndex));
+        assert.ok(reviewPhaseEvents.every(event => {
+            const index = timelineEvents.indexOf(event);
+            return index > executionIndex && index > restartIndex;
+        }));
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -2556,7 +2681,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2570,13 +2695,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
 
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /ReviewExecutionPolicy: parallel_all/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'performance', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, performance, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-performance-review-context.json`)),
-            false
+            true
         );
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -2626,7 +2750,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2641,13 +2765,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
         assert.match(output, /ReviewExecutionPolicy: test_after_code/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`)),
-            false
+            true
         );
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-api-review-context.json`)),
@@ -2705,7 +2828,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2720,13 +2843,12 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
         assert.match(output, /ReviewExecutionPolicy: strict_sequential/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`)),
-            false
+            true
         );
         assert.equal(
             fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-api-review-context.json`)),
@@ -2785,27 +2907,26 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
-        const restartResult = await runRestartReviewCycleCommand({
-            repoRoot,
-            taskId,
-            preflightPath,
-            commandsPath,
-            outputFiltersPath,
-            emitMetrics: false
+        const restartResult = await runRestartReviewCyclePreparationCommand({
+            repoRoot, taskId, preflightPath, commandsPath, outputFiltersPath, emitMetrics: false
         });
         assert.equal(restartResult.exitCode, 0, restartResult.outputLines.join('\n'));
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/u);
-        assert.match(output, /review_contexts=partially_prepared_prerequisite_blocked/u);
-        assert.match(output, /mandatory trust-boundary checklist/u);
-        assert.equal(
-            fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-review-cycle-restart.json`)),
-            true
-        );
+        assert.doesNotMatch(output, /REVIEW_CYCLE_RECOVERY_PENDING/u);
+        const restartPath = path.join(getReviewsRoot(repoRoot), `${taskId}-review-cycle-restart.json`);
+        assert.equal(fs.existsSync(restartPath), true);
+        const beforeValidation = fs.readFileSync(restartPath);
         const nextStep = resolveNextStep({ taskId, repoRoot });
         assert.notEqual(nextStep.next_gate, 'restart-coherent-cycle', nextStep.reason);
+        assert.notEqual(nextStep.next_gate, 'restart-review-cycle', nextStep.reason);
+
+        await observeCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
+        const prepared = await runBuildReviewContextCommand({ repoRoot, reviewType: 'code', depth: '2', preflightPath });
+        assert.equal(prepared.reviewType, 'code');
+        assert.deepEqual(fs.readFileSync(restartPath), beforeValidation);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -2826,7 +2947,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.mkdirSync(path.join(repoRoot, '.agents', 'workflows'), { recursive: true });
         fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, '.agents', 'workflows', 'start-task.md'), '# start-task\n', 'utf8');
-        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\n', 'utf8');
+        fs.writeFileSync(path.join(repoRoot, 'garda-agent-orchestrator', 'bin', 'garda.js'), '#!/usr/bin/env node\nconsole.log("0.0.0-test");\n', 'utf8');
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot);
@@ -2868,7 +2989,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartCoherentCycleCommand({
             repoRoot,
@@ -2902,6 +3023,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const taskId = 'T-903b-restart-review-cycle-custom-task-mode';
         const customTaskModePath = path.join(repoRoot, 'custom-artifacts', `${taskId}-task-mode.json`);
         seedRemediationRepoBase(repoRoot);
+        markAsSourceCheckout(repoRoot);
+        writeProtectedControlPlaneManifest(repoRoot);
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot, 'Codex');
@@ -2946,7 +3069,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         const restartResult = await runRestartReviewCycleCommand({
             repoRoot,
@@ -2960,10 +3083,9 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.equal(restartResult.exitCode, 0, restartResult.outputLines.join('\n'));
         const output = restartResult.outputLines.join('\n');
         assert.match(output, /REVIEW_CYCLE_RESTARTED/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         assert.match(output, /PreparedReviewTypes: none/);
-        assert.match(output, /LaunchRequiredReviewTypes: none/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assert.match(output, /LaunchRequiredReviewTypes: none/u);
         assert.match(output, /PreflightSummary: mode=/);
         assert.match(output, /scope_category=/);
         assert.match(output, /changed_files=2/);
@@ -2988,6 +3110,11 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.equal(restartDetails.remediation_artifact_sha256, fileSha256(remediationArtifactPath));
         assert.deepEqual(restartDetails.prepared_review_types, []);
         assert.deepEqual(restartDetails.launch_required_review_types, []);
+        assert.deepEqual(restartDetails.pending_review_types, ['code', 'security', 'refactor', 'test']);
+        for (const lane of ['code', 'security', 'refactor']) {
+            assert.equal(fs.existsSync(path.join(getReviewsRoot(repoRoot), `${taskId}-${lane}-review-context.json`)), true,
+                `${lane} must be prepared by the native post-validation fixture step`);
+        }
         assert.equal(fs.existsSync(restartArtifactPath), true);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -2999,6 +3126,8 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         const taskId = 'T-903b-restart-review-cycle-after-review-gate';
         seedRemediationRepoBase(repoRoot);
         writeCurrentReviewCycleValidationSource(repoRoot);
+        markAsSourceCheckout(repoRoot);
+        writeProtectedControlPlaneManifest(repoRoot);
         initializeGitRepo(repoRoot);
         seedTaskQueue(repoRoot, taskId);
         seedInitAnswers(repoRoot, 'Codex');
@@ -3036,7 +3165,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
 
         const codeReviewContextPath = path.join(getReviewsRoot(repoRoot), `${taskId}-code-review-context.json`);
@@ -3162,7 +3291,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             outputFiltersPath,
             emitMetrics: false
         });
-        assert.equal(compileResult.exitCode, 0);
+        assert.equal(compileResult.exitCode, 0, compileResult.outputLines.join('\n'));
 
         fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, 'tests', 'app.test.ts'), 'it("works", () => {});\n', 'utf8');
@@ -3316,8 +3445,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.match(output, /ScopeBoundary: OK; previous=1; current=2; expanded_non_test=none/);
         assert.match(output, /RefreshPoints: preflight=refreshed; post_preflight_rule_pack=reloaded; compile=rerun/);
         assert.match(output, /ReuseBoundaries: non_test_changes_must_stay_within_previous_preflight_scope/);
-        assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
-        assert.match(output, /PendingReason: Review context cannot be built because required trust-boundary analysis is/);
+        assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
 
         const refreshedPreflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
         assert.deepEqual(refreshedPreflight.changed_files, ['src/app.ts', 'tests/app.test.ts']);
@@ -3357,7 +3485,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'const a = 3;\nconst b = 4;\nconsole.log(a + b);\n', 'utf8');
         const fileImpactAnalysisPath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'impact-analysis.md');
         fs.writeFileSync(fileImpactAnalysisPath, validImpactAnalysis, 'utf8');
-        const fileImpactRestartResult = await runRestartReviewCycleCommandRaw({
+        const fileImpactRestartResult = await runRestartReviewCycleCommand({
             repoRoot,
             taskId,
             preflightPath,

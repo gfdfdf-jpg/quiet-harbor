@@ -9,6 +9,7 @@ import {
     NextStepEffectPlanStaleError
 } from '../../../../src/gates/next-step/next-step-effects';
 import * as fx from './next-step-review-cycle-fixtures';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
 import {
     buildStrictDecompositionDecisionArtifact,
     executeNextStepEffects,
@@ -236,8 +237,10 @@ describe('gates/next-step split-required latch status', () => {
         }), true);
     });
 
-    it('executes guarded effects through the CLI and rejects forged or standalone plan hashes', async () => {
+    for (const customPack of [false, true]) it('executes guarded effects through the CLI and rejects forged or standalone plan hashes'
+        + (customPack ? ' with a custom rule pack' : ''), async () => {
         const repoRoot = makeTempRepo();
+        const rulePackPath = customPack ? path.join(reviewsRoot(repoRoot), `${TASK_ID}-custom-rule-pack.json`) : undefined;
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
             '',
@@ -268,7 +271,7 @@ describe('gates/next-step split-required latch status', () => {
         for (const filePath of changedFiles) {
             fs.writeFileSync(path.join(repoRoot, filePath), 'export const value = 1;\n', 'utf8');
         }
-        seedStartedTask(repoRoot, TASK_ID);
+        seedStartedTask(repoRoot, TASK_ID, rulePackPath);
         const snapshot = getWorkspaceSnapshot(repoRoot, 'explicit_changed_files', true, changedFiles);
         const preflightPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`);
         writeJson(preflightPath, {
@@ -304,7 +307,7 @@ describe('gates/next-step split-required latch status', () => {
         appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_CLASSIFIED', 'INFO', {
             output_path: normalizeForTimeline(preflightPath)
         });
-        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath, '', rulePackPath);
         writeStrictDecompositionDecision(repoRoot, TASK_ID, {
             decision: 'single-cycle',
             taskSummary: 'Seeded next-step task',
@@ -789,7 +792,7 @@ describe('gates/next-step split-required latch status', () => {
         assert.equal(result.status, 'SPLIT_REQUIRED');
         assert.equal(result.next_gate, 'split-required-latch');
         assert.equal(result.commands.length, 0);
-        assert.ok(result.reason.includes('cannot continue through classify, compile, review, full-suite, completion, or final closeout gates'));
+        assert.ok(result.reason.includes('cannot continue through classify, compile, review, task test validation, completion, or final closeout gates'));
         assert.ok(text.includes('Status: SPLIT_REQUIRED'));
     });
 
@@ -1117,7 +1120,8 @@ describe('gates/next-step split-required latch status', () => {
         assert.equal(result.status, 'BLOCKED');
         assert.equal(result.next_gate, 'split-required-latch');
         assert.match(result.reason, /latch evidence is invalid/i);
-        assert.equal(result.commands.length, 0);
+        // T-403: an operator decision carries only the read-only reopen preview, never an unscoped classify.
+        assert.deepEqual(result.commands.map(entry => entry.label), [SAFE_EXIT_LABEL]);
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-634 | 🟫 SPLIT_REQUIRED |'));
     });
 

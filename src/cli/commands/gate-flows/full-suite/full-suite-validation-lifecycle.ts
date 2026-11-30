@@ -2,10 +2,17 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { writeContainedFile } from '../../../../core/contained-filesystem';
+import { readValidationFile, validationDigest } from '../../../../core/project-validation-identity';
 import { redactSensitiveData } from '../../../../core/redaction';
 import { isPlainRecord } from '../../../../core/records';
 import { LIFECYCLE_EVENT_TYPES } from '../../../../gate-runtime/lifecycle-events';
-import { appendTaskEventAsync } from '../../../../gate-runtime/task-events';
+import {
+    appendTaskEventAsync, inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, readTaskTimelineJsonlEntries,
+    signedTaskHistoryEntries, withTaskTimelineReadSnapshot
+} from '../../../../gate-runtime/task-events';
+import { fullSuiteArtifactSnapshotPath } from '../../../../gates/full-suite/full-suite-report-evidence';
+import { fullSuiteFailureExecuted } from '../../../../gates/full-suite/recorded-out-of-scope-failures';
 import * as gateHelpers from '../../../../gates/shared/helpers';
 
 type FullSuiteLifecycleStatus = 'PASSED' | 'FAILED' | 'WARNED' | 'SKIPPED';
@@ -167,6 +174,24 @@ async function appendFullSuiteValidationLifecycleEvent(
     }
 }
 
+function preserveFailureBeforeRefusal(repoRoot: string, eventsRoot: string, taskId: string, artifactPath: string): void {
+    if (!fs.existsSync(artifactPath)) return;
+    const timeline = path.join(eventsRoot, `${taskId}.jsonl`);
+    const latest = withTaskTimelineReadSnapshot(eventsRoot, taskId, () =>
+        isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timeline, taskId).status)
+            ? signedTaskHistoryEntries(readTaskTimelineJsonlEntries(timeline)).reverse().find(entry =>
+                entry.record?.actor === 'gate' && FULL_SUITE_VALIDATION_EVENT_TYPES.has(String(entry.record.event_type)))?.record
+            : undefined);
+    const details = latest?.details;
+    if (latest?.event_type !== LIFECYCLE_EVENT_TYPES.FULL_SUITE_VALIDATION_FAILED || latest.outcome !== 'FAIL'
+        || !isPlainRecord(details) || !fullSuiteFailureExecuted(details)
+        || typeof details.artifact_path !== 'string' || path.resolve(repoRoot, details.artifact_path) !== artifactPath) return;
+    const prior = readValidationFile(repoRoot, gateHelpers.normalizePath(path.relative(repoRoot, artifactPath)), 8 * 1024 * 1024);
+    if (prior.identity.sha256 === details.artifact_sha256) {
+        writeContainedFile(repoRoot, fullSuiteArtifactSnapshotPath(artifactPath, prior.identity.sha256), prior.bytes);
+    }
+}
+
 export async function writeArtifactThenEmitMandatoryFullSuiteEvent(
     repoRoot: string,
     eventsRoot: string,
@@ -179,8 +204,23 @@ export async function writeArtifactThenEmitMandatoryFullSuiteEvent(
     const pendingArtifactPath = `${artifactPath}.pending`;
     const pendingMetaPath = `${artifactPath}.pending.meta.json`;
     recoverPendingFullSuiteValidationArtifact(eventsRoot, taskId, artifactPath, pendingArtifactPath, pendingMetaPath);
+    const refused = status === 'FAILED' && isPlainRecord(artifact) && artifact.command_executed === false;
+    if (refused) preserveFailureBeforeRefusal(repoRoot, eventsRoot, taskId, artifactPath);
     const transactionId = randomUUID();
-    fs.writeFileSync(pendingArtifactPath, `${JSON.stringify(redactSensitiveData(artifact), null, 2)}\n`, 'utf8');
+    const artifactBytes = `${JSON.stringify(redactSensitiveData(artifact), null, 2)}\n`;
+    const artifactSha256 = validationDigest(artifactBytes);
+    let snapshotWriteFailed = false;
+    if (status === 'PASSED' && isPlainRecord(artifact)
+        && (Array.isArray(artifact.report_attempts) && artifact.report_attempts.length > 0
+            || Array.isArray(artifact.task_test_execution_proof) && artifact.task_test_execution_proof.length > 0)) {
+        try {
+            writeContainedFile(repoRoot, fullSuiteArtifactSnapshotPath(artifactPath, artifactSha256), artifactBytes);
+        } catch {
+            snapshotWriteFailed = true;
+            console.warn('Full-suite snapshot write failed. Review reuse is disabled for this run.');
+        }
+    }
+    fs.writeFileSync(pendingArtifactPath, artifactBytes, 'utf8');
     fs.writeFileSync(
         pendingMetaPath,
         `${JSON.stringify({ transaction_id: transactionId }, null, 2)}\n`,
@@ -189,10 +229,12 @@ export async function writeArtifactThenEmitMandatoryFullSuiteEvent(
     try {
         await appendFullSuiteValidationLifecycleEvent(repoRoot, eventsRoot, taskId, status, {
             ...details,
+            ...(refused ? { command_executed: false } : {}),
             ...(isPlainRecord(artifact) && artifact.report_attempts !== undefined ? { report_attempts: artifact.report_attempts } : {}),
             // Bind the published bytes to the authenticated event before promotion. This also lets
             // consumers distinguish a genuine rebuilt result from an edited mutable artifact.
-            artifact_sha256: gateHelpers.fileSha256(pendingArtifactPath),
+            artifact_sha256: artifactSha256,
+            ...(snapshotWriteFailed ? { review_reuse_eligible: false } : {}),
             artifact_transaction_id: transactionId
         });
     } catch (error: unknown) {

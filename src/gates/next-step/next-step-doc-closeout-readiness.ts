@@ -15,7 +15,7 @@ import {
     type ProjectMemoryImpactEvidenceStatus,
     type ProjectMemoryImpactStatus,
     PROJECT_MEMORY_IMPACT_ASSESSED_EVENT,
-    assessProjectMemoryImpact,
+    readProjectMemoryImpactProjection,
     getProjectMemoryImpactLifecycleEvidence,
     routeProjectMemoryImpact
 } from '../project-memory-impact/project-memory-impact';
@@ -40,7 +40,8 @@ import {
 } from '../completion/completion-evidence';
 import {
     PROJECT_MEMORY_AFTER_DOC_IMPACT_VIOLATION,
-    docImpactClaimsProjectMemoryEvidence
+    docImpactClaimsProjectMemoryEvidence,
+    getDocImpactProjectMemoryClaimConflicts
 } from '../completion/completion-project-memory';
 import {
     normalizePath
@@ -58,6 +59,7 @@ import {
 } from './next-step-timeline-readers';
 import { isPlainRecord } from '../../core/records';
 import { readCloseoutLinkageRecovery } from '../completion/completion-linkage-recovery';
+import { getLatestPrePreflightCycleAnchor, isTaskEntryRulePackLoadedEvent } from '../preflight/pre-preflight-cycle-anchor';
 
 export interface NextStepProjectMemorySummary {
     enabled: boolean;
@@ -121,6 +123,20 @@ function readPassedDocImpactArtifact(
         : null;
 }
 
+/**
+ * Project-memory claims of the passed doc-impact record that the current project-memory-impact status contradicts.
+ * Completion rejects the same conflicts, so next-step routes them back to doc-impact-gate instead of completion.
+ */
+export function readDocImpactProjectMemoryClaimConflicts(
+    docImpactPath: string | null | undefined,
+    recordedProjectMemoryStatus: string | null
+): string[] {
+    const docImpact = readPassedDocImpactArtifact(docImpactPath);
+    return docImpact && recordedProjectMemoryStatus
+        ? getDocImpactProjectMemoryClaimConflicts(docImpact, recordedProjectMemoryStatus)
+        : [];
+}
+
 export function readNextStepCloseoutTimelineSnapshot(
     eventsRoot: string,
     taskId: string
@@ -173,7 +189,7 @@ export function isProjectMemoryEvidenceCurrentForCloseout(input: {
         input.timelineSnapshot
     );
     // An evidence-only restart can rerun compile after a passed review gate, making previously current
-    // project-memory evidence older than the full-suite validation that follows it.
+    // project-memory evidence older than the task test validation that follows it.
     const latestReviewRestart = input.fullSuiteValidationEnabled ? findLatestTimelineEvent(events, 'REVIEW_CYCLE_RESTARTED') : null;
     const requiresFullSuiteOrder = latestReviewRestart?.details?.detection_source === 'review_evidence_only';
     if (!requiresFullSuiteOrder && !requiresDocOrder) return true;
@@ -274,6 +290,50 @@ function getProjectMemoryOrderOnlyRecoveryReason(
     return orderMismatchRecovered
         ? 'a newer project-memory assessment repaired the sole project-memory-after-doc-impact completion violation'
         : 'the latest completion failure contains only the recoverable project-memory-after-doc-impact ordering violation';
+}
+
+/** Gate evidence events that show the agent reran an evidence step after a completion failure. */
+const CORRECTED_STEP_EVIDENCE_EVENTS: ReadonlySet<string> = new Set([
+    'DOC_IMPACT_ASSESSED',
+    PROJECT_MEMORY_IMPACT_ASSESSED_EVENT,
+    'COMPILE_GATE_PASSED',
+    'REVIEW_RECORDED',
+    'REVIEW_GATE_PASSED',
+    'REVIEW_GATE_PASSED_WITH_OVERRIDE',
+    'FULL_SUITE_VALIDATION_PASSED',
+    'FULL_SUITE_VALIDATION_WARNED',
+    'FULL_SUITE_VALIDATION_SKIPPED'
+]);
+
+/**
+ * A completion failure on a workspace that still matches the classified preflight's scope fingerprints exactly is not a
+ * scope change: reclassifying would only re-record the same scope. The preflight therefore stays current when the failed
+ * step is known, either because next-step itself detects the contradicting closeout evidence (it then routes to that
+ * step) or because the agent already reran an evidence step after the failure (completion runs again). Without either,
+ * nothing names the step to correct and the previous refresh route stays, so completion is never retried unchanged.
+ */
+function getUnchangedScopeCompletionFailureRecoveryReason(
+    eventsRoot: string,
+    taskId: string,
+    preflightWorkspaceReadiness: PreflightWorkspaceReadiness,
+    readCloseoutEvidenceConflicts: () => readonly string[],
+    timelineSnapshot?: NextStepCloseoutTimelineSnapshot
+): string | null {
+    if (preflightWorkspaceReadiness.scopeFingerprintMatched !== true) {
+        return null;
+    }
+    const events = collectCloseoutTimelineEvents(eventsRoot, taskId, timelineSnapshot);
+    const latestPreflight = findLatestTimelineEvent(events, 'PREFLIGHT_CLASSIFIED');
+    const latestFailure = findLatestTimelineEvent(events, 'COMPLETION_GATE_FAILED');
+    if (!latestPreflight || !latestFailure || latestFailure.sequence < latestPreflight.sequence) {
+        return null;
+    }
+    if (events.some((entry) => entry.sequence > latestFailure.sequence && CORRECTED_STEP_EVIDENCE_EVENTS.has(entry.event_type))) {
+        return 'the workspace still matches the classified preflight scope fingerprints and an evidence step was rerun after the completion failure';
+    }
+    return readCloseoutEvidenceConflicts().length > 0
+        ? 'the workspace still matches the classified preflight scope fingerprints and the contradicting closeout evidence names the step to rerun'
+        : null;
 }
 
 function docImpactTimelineDetailsMatchArtifact(
@@ -398,7 +458,8 @@ export function buildStaleCompletionFailureDocCloseoutAllowance(
     preflightSha256: string | null,
     preflightWorkspaceReadiness: PreflightWorkspaceReadiness,
     docImpactPath: string,
-    timelineSnapshot?: NextStepCloseoutTimelineSnapshot
+    timelineSnapshot?: NextStepCloseoutTimelineSnapshot,
+    readCloseoutEvidenceConflicts: () => readonly string[] = () => []
 ): PreflightCycleReadinessOptions {
     if (!preflightWorkspaceReadiness.ready) {
         return {};
@@ -422,6 +483,19 @@ export function buildStaleCompletionFailureDocCloseoutAllowance(
         return {
             allowStaleCompletionFailureForDocCloseout: true,
             staleCompletionFailureDocCloseoutReason: projectMemoryOrderRecoveryReason
+        };
+    }
+    const unchangedScopeRecoveryReason = getUnchangedScopeCompletionFailureRecoveryReason(
+        eventsRoot,
+        taskId,
+        preflightWorkspaceReadiness,
+        readCloseoutEvidenceConflicts,
+        timelineSnapshot
+    );
+    if (unchangedScopeRecoveryReason) {
+        return {
+            allowStaleCompletionFailureForDocCloseout: true,
+            staleCompletionFailureDocCloseoutReason: unchangedScopeRecoveryReason
         };
     }
     if (hasPassedDocImpactArtifact(docImpactPath)) {
@@ -504,10 +578,22 @@ export function readPreflightCycleReadiness(
         'SHELL_SMOKE_PREFLIGHT_RECORDED'
     );
     if (latestShellSmoke && latestPreflight.sequence < latestShellSmoke.sequence) {
-        return {
-            ready: false,
-            reason: `Preflight evidence is older than the latest SHELL_SMOKE_PREFLIGHT_RECORDED event (preflight seq ${latestPreflight.sequence}, shell-smoke seq ${latestShellSmoke.sequence}). Refresh classify-change before compile/review/completion.`
-        };
+        const reviewPass = findLatestTimelineEvent(events, entry =>
+            entry.event_type === 'REVIEW_GATE_PASSED' || entry.event_type === 'REVIEW_GATE_PASSED_WITH_OVERRIDE');
+        const anchor = getLatestPrePreflightCycleAnchor(events);
+        const handshake = findLatestTimelineEvent(events, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
+        // A rule reload after the reviewed classification can require fresh runtime diagnostics. Completion still
+        // checks those fresh files and the ordered sequence through review, as well as the current preflight binding.
+        const refreshedAfterReview = reviewPass?.integrity && reviewPass.sequence > latestPreflight.sequence
+            && anchor?.integrity && isTaskEntryRulePackLoadedEvent(anchor) && anchor.sequence > reviewPass.sequence
+            && handshake?.integrity && handshake.outcome === 'PASS' && handshake.sequence > anchor.sequence
+            && latestShellSmoke.integrity && latestShellSmoke.outcome === 'PASS' && latestShellSmoke.sequence > handshake.sequence;
+        if (!refreshedAfterReview) {
+            return {
+                ready: false,
+                reason: `Preflight evidence is older than the latest SHELL_SMOKE_PREFLIGHT_RECORDED event (preflight seq ${latestPreflight.sequence}, shell-smoke seq ${latestShellSmoke.sequence}). Refresh classify-change before compile/review/completion.`
+            };
+        }
     }
 
     const latestCompletionFailure = findLatestTimelineEvent(
@@ -591,12 +677,19 @@ export interface DocImpactCommandPlan {
 function buildInternalCloseoutFields(
     changedFiles: string[],
     repoRoot: string,
-    requiresInternalBehaviorEvidence: boolean
+    requiresInternalBehaviorEvidence: boolean,
+    recordedProjectMemoryStatus: string | null
 ): string[] {
     const evidenceKinds = new Set(changedFiles.map((filePath) => getInternalCloseoutEvidenceKind(filePath, repoRoot)));
     const fields: string[] = [];
     if (evidenceKinds.has('internal-changelog')) fields.push('--internal-changelog-updated true');
-    if (evidenceKinds.has('project-memory')) {
+    const projectMemoryClaimed = evidenceKinds.has('project-memory') || requiresInternalBehaviorEvidence;
+    if (projectMemoryClaimed && recordedProjectMemoryStatus === 'UPDATED') {
+        // A current project-memory-impact record decides the claim completion checks; path heuristics do not.
+        fields.push('--project-memory-updated true');
+    } else if (projectMemoryClaimed && recordedProjectMemoryStatus === 'NO_UPDATE_NEEDED') {
+        fields.push('--project-memory-update-not-needed true');
+    } else if (evidenceKinds.has('project-memory')) {
         fields.push('--project-memory-updated true');
     } else if (requiresInternalBehaviorEvidence) {
         const memoryImpact = routeProjectMemoryImpact(changedFiles);
@@ -613,7 +706,8 @@ export function buildDocImpactCommandPlan(
     preflightCommandPath: string,
     preflight: Record<string, unknown> | null,
     repoRoot: string,
-    additionalDocsUpdated: string[] = []
+    additionalDocsUpdated: string[] = [],
+    recordedProjectMemoryStatus: string | null = null
 ): DocImpactCommandPlan {
     const classificationConfig = resolveReviewReuseClassificationConfig(preflight || {}, repoRoot);
     const additionalPaths = additionalDocsUpdated
@@ -648,7 +742,7 @@ export function buildDocImpactCommandPlan(
         parts.push(`--behavior-changed ${internalOnlyBehaviorChanged ? 'true' : 'false'}`);
         parts.push('--changelog-updated false');
     }
-    parts.push(...buildInternalCloseoutFields(changedFiles, repoRoot, requiresInternalBehaviorEvidence));
+    parts.push(...buildInternalCloseoutFields(changedFiles, repoRoot, requiresInternalBehaviorEvidence, recordedProjectMemoryStatus));
     if (requiresSensitiveScopeDocAcknowledgement(preflight)) {
         parts.push('--sensitive-scope-reviewed true');
     }
@@ -702,7 +796,7 @@ export function buildDocImpactCompatibilityHint(): string {
 function resolveProjectMemoryCommandUpdateSplit(
     repoRoot: string,
     evidence: ReturnType<typeof getProjectMemoryImpactLifecycleEvidence>,
-    currentArtifact: ReturnType<typeof assessProjectMemoryImpact>['artifact'] | null = null
+    currentArtifact: ReturnType<typeof readProjectMemoryImpactProjection> | null = null
 ): { updated: string[]; skipped: string[]; error: string | null } {
     const affected = [...(currentArtifact?.affected_memory_files || evidence.affected_memory_files)]
         .map(normalizePath)
@@ -794,11 +888,11 @@ export function buildProjectMemoryNextStepSummary(
     }
 ): NextStepProjectMemorySummary {
     const currentArtifact = context
-        ? assessProjectMemoryImpact({
+        ? readProjectMemoryImpactProjection({
             repoRoot,
             taskId: context.taskId,
             preflightPath: context.preflightPath
-        }).artifact
+        })
         : null;
     const commandUpdateSplit = resolveProjectMemoryCommandUpdateSplit(repoRoot, evidence, currentArtifact);
     return {

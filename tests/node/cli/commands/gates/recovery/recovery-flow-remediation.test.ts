@@ -39,6 +39,27 @@ function buildImpactAnalysis(summary: string): ReviewRemediationImpactAnalysis {
 }
 
 describe('cli/commands/gate-flows/recovery remediation units', () => {
+    it('reopens refactor for structural test operations above the frozen threshold', () => {
+        for (const operation of ['deleted', 'type_changed']) {
+            const boundary: ReviewRemediationScopeBoundary = {
+                status: 'OK', previousChangedFiles: [TEST_FILE], currentChangedFiles: [TEST_FILE],
+                expandedFiles: [], expandedNonTestFiles: [], allowedTestOnlyExpansionFiles: []
+            };
+            const result = classifyReviewRemediationFix(boundary, ['code', 'refactor', 'test'],
+                buildImpactAnalysis(`Reviewer finding and intended fix affect only ${TEST_FILE}; test impact is isolated and runtime behavior is unchanged.`),
+                ['(^|/)tests?/'], { git_change_classification: {
+                    file_classifications: [{ path: TEST_FILE, change_kind: operation }]
+                } }, {
+                    testRefactorChangedLinesThreshold: 20,
+                    changedFileStats: { [TEST_FILE]: { changed_lines: 32 } }
+                });
+            assert.deepEqual(result.invalidated_review_types, ['refactor', 'test'], operation);
+            assert.deepEqual(result.preserved_review_types, ['code'], operation);
+            assert.equal(result.evidence.test_refactor_trigger_reason, 'structural_test_file_operation');
+            assert.equal(result.evidence.test_refactor_changed_lines_threshold, 20);
+            assert.equal(result.evidence.test_refactor_changed_lines_total, 32);
+        }
+    });
     it('blocks reuse when remediation expands non-test scope beyond the failed review', () => {
         const scopeBoundary: ReviewRemediationScopeBoundary = {
             status: 'BLOCKED',
@@ -169,7 +190,7 @@ describe('cli/commands/gate-flows/recovery remediation units', () => {
         );
     });
 
-    it('invalidates test-scoped refactor review when focused test churn crosses the policy threshold', () => {
+    it('reopens refactor above threshold when fallback has no source proof despite test-only prose', () => {
         const scopeBoundary: ReviewRemediationScopeBoundary = {
             status: 'OK',
             previousChangedFiles: [TEST_FILE],
@@ -196,7 +217,7 @@ describe('cli/commands/gate-flows/recovery remediation units', () => {
         assert.equal(classification.category, 'test_coverage_only');
         assert.deepEqual(classification.invalidated_review_types, ['refactor', 'test']);
         assert.deepEqual(classification.preserved_review_types, ['code']);
-        assert.equal(classification.evidence.test_refactor_trigger_reason, 'test_domain_changed_lines_threshold');
+        assert.equal(classification.evidence.test_refactor_trigger_reason, 'test_changed_lines_threshold_without_source_proof');
         assert.equal(classification.evidence.test_refactor_changed_lines_total, 21);
     });
 

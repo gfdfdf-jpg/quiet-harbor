@@ -202,7 +202,7 @@ export function getGitHubSkillBridgeProfileDefinitions() {
         {
             relativePath: '.github/agents/reviewer.md',
             profileTitle: 'Reviewer Bridge',
-            skillPath: resolveBundleName() + '/live/skills/orchestration/SKILL.md',
+            skillPath: `${resolveBundleName()}/live/skills/<required-review-skill>/SKILL.md (the review skill named by the generated launch input; lane map in ${resolveBundleName()}/live/docs/agent-rules/90-skill-catalog.md)`,
             reviewRequirement: 'Use preflight `required_reviews.*` flags from orchestrator.',
             capabilityFlag: 'always-on'
         },

@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fx from './next-step-review-reuse-fixtures';
+import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
+import { selectTaskCompositeAction } from '../../../../src/gates/next-step/next-step-composite-action';
 import {
     resolveReviewerResultRecoveryIdentity
 } from '../../../../src/gates/review/security/reviewer-result-recovery-identity';
@@ -211,6 +213,11 @@ describe('gates/next-step review reuse stale context routing', () => {
         assert.match(result.title, /Prepare 'security' scoped diff metadata/);
         assert.ok(result.commands[0].command.includes('gate build-scoped-diff'));
         assert.ok(result.commands[0].command.includes('--review-type "security"'));
+        const execution = readNextStepCommandExecution(result.commands[0]);
+        assert.equal(execution?.boundary, 'mechanical');
+        assert.equal(execution?.operation?.operation_id, 'build-scoped-diff');
+        assert.equal(execution?.operation?.arguments.review_type, 'security');
+        assert.equal(selectTaskCompositeAction(result, 'advance', null).kind, 'execute');
     });
 
     it('rebuilds stale failed downstream review after test-only remediation despite lane-domain match', () => {

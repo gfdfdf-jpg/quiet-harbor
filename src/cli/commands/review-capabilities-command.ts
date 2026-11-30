@@ -12,7 +12,7 @@ import {
     type OptionalReviewCapabilityKey,
     type ReviewCapabilitiesConfigMap
 } from '../../core/review-capabilities';
-import { BASELINE_SKILL_DIRECTORIES } from '../../runtime/skill-manifest';
+import { BASELINE_SKILL_DIRECTORIES, isRetiredBaselineSkillDirectory } from '../../runtime/skill-manifest';
 import { validateReviewCapabilitiesConfig } from '../../schemas/config-artifacts';
 import {
     buildGuardedCommandHelpText,
@@ -116,6 +116,7 @@ function listLiveSkillDirectories(bundleRoot: string): string[] {
     return fs.readdirSync(liveSkillsRoot, { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
         .map((entry) => entry.name)
+        .filter((skillId) => !isRetiredBaselineSkillDirectory(skillId))
         .sort();
 }
 

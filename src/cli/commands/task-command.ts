@@ -4,6 +4,7 @@ import { handleStats } from './debug-command';
 import { handleGate } from './gate-command';
 import { ParsedOptionsRecord } from './shared-command-utils';
 import { handleTaskPlan } from './task-plan-command';
+import { handleTaskComposite } from './task-composite/task-composite-command';
 
 function shouldPrintTaskHelp(commandArgv: string[]): boolean {
     return commandArgv.length === 0
@@ -81,5 +82,10 @@ export async function handleTask(commandArgv: string[], packageJson: PackageJson
         return;
     }
 
-    throw new Error(`Unsupported task action: ${action || '(empty)'}. Supported actions: stats, events.`);
+    if (action === 'start' || action === 'advance' || action === 'finish') {
+        await handleTaskComposite(taskId, action, actionArgv);
+        return;
+    }
+
+    throw new Error(`Unsupported task action: ${action || '(empty)'}. Supported actions: stats, events, start, advance, finish.`);
 }

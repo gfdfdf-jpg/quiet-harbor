@@ -35,12 +35,19 @@ test('indexed permission skips superseded history and bounds actual audit reads'
     const read = realFs.readSync;
     try {
         const audit = path.join(f.bundle, 'runtime/workflow-config-audit.jsonl');
-        fs.mkdirSync(path.dirname(audit), { recursive: true });
-        fs.writeFileSync(audit, ('x'.repeat(1023) + '\n').repeat(8193));
         set(f.root, true);
-        const receipt = JSON.parse(fs.readFileSync(path.join(f.bundle, 'live/config/local-commit-enablement-receipt.json'), 'utf8'));
+        const receiptPath = path.join(f.bundle, 'live/config/local-commit-enablement-receipt.json');
+        const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
         assert.equal(receipt.schema_version, 2);
-        assert.equal(receipt.audit_record_byte_offset, 8193 * 1024);
+        const prefix = (JSON.stringify({ padding: 'x'.repeat(1009) }) + '\n').repeat(8193);
+        const offset = Buffer.byteLength(prefix);
+        assert.ok(offset > 8 * 1024 * 1024);
+        // Model a large historical audit without asking the currently bounded writer to append to it.
+        const grant = JSON.parse(fs.readFileSync(audit, 'utf8'));
+        const line = JSON.stringify(authenticateLocalCommitWorkflowAudit(f.root, { ...grant, audit_record_byte_offset: offset }, false));
+        fs.writeFileSync(audit, prefix + line + '\n');
+        fs.writeFileSync(receiptPath, JSON.stringify({ ...receipt, audit_record_byte_offset: offset,
+            audit_record_sha256: createHash('sha256').update(line).digest('hex') }));
         let bytesRead = 0;
         t.mock.method(realFs, 'readSync', (...args: Parameters<typeof read>) => {
             const count = Reflect.apply(read, realFs, args);
@@ -110,8 +117,12 @@ test('legacy permission receipts retain bounded authenticated verification', () 
         assert.equal(resolveLocalCommitAvailability(f.root).enabled, true);
         fs.writeFileSync(audit, ('x'.repeat(1023) + '\n').repeat(8193) + line + '\n');
         assert.equal(resolveLocalCommitAvailability(f.root).enabled, false);
+        assert.throws(() => set(f.root, true), /Restore access to the authentic audit/u);
+        fs.writeFileSync(audit, line + '\r\n');
+        set(f.root, false);
         set(f.root, true);
-        assert.equal(resolveLocalCommitAvailability(f.root).enabled, true, 'fresh indexed grant must repair an oversized legacy scan');
+        assert.equal(JSON.parse(fs.readFileSync(receiptPath, 'utf8')).schema_version, 2);
+        assert.equal(resolveLocalCommitAvailability(f.root).enabled, true, 'restored audit supports a fresh indexed grant');
     } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -125,8 +136,12 @@ test('permission audit rejects excessive records and incomplete tails without we
         assert.equal(resolveLocalCommitAvailability(f.root).enabled, false);
         fs.writeFileSync(audit, original + ' ');
         assert.equal(resolveLocalCommitAvailability(f.root).enabled, false);
-        fs.writeFileSync(audit, original + '\n'.repeat(8 * 1024 * 1024));
+        const oversizedAudit = original + '\n'.repeat(8 * 1024 * 1024);
+        fs.writeFileSync(audit, oversizedAudit);
         assert.equal(resolveLocalCommitAvailability(f.root).enabled, false);
+        assert.throws(() => set(f.root, false), /Restore access to the authentic audit/u);
+        assert.equal(fs.readFileSync(audit, 'utf8'), oversizedAudit);
+        fs.writeFileSync(audit, original);
         set(f.root, false);
         assert.equal(resolveLocalCommitAvailability(f.root).enabled, false);
         set(f.root, true);

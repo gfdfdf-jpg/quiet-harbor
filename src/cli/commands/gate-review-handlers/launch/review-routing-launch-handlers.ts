@@ -23,6 +23,7 @@ import {
 } from '../../shared-command-utils';
 import { readDependencyTimelineEvents } from '../result/review-dependency-timeline';
 import { inspectTaskEventFile } from '../../../../gate-runtime/task-events-integrity';
+import { isAuthenticatedTaskHistoryStatus, isSignedTaskEvent } from '../../../../gate-runtime/task-events';
 import { isAuthenticatedReviewRestartBoundary } from '../../../../gates/review/review-restart-boundary';
 import { createPrepareReviewerLaunchHandler } from './review-launch-prepare-handler';
 import { createCompleteReviewerLaunchHandler } from './review-launch-complete-handler';
@@ -130,7 +131,7 @@ function isCleanedLaunchConsumptionAuthenticated(
 /** A restarted lane may abandon a lost completed attempt, but may never accept its result. */
 function isMissingLaunchSupersededByRestart(timelinePath: string, taskId: string, reviewType: string,
     completionSequence: number, attemptId: string): boolean {
-    if (inspectTaskEventFile(timelinePath, taskId).status !== 'PASS') return false;
+    if (!isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timelinePath, taskId).status)) return false;
     const events = fs.readFileSync(timelinePath, 'utf8').split('\n').filter(line => line.trim())
         .map(line => JSON.parse(line) as Record<string, unknown>);
     const completion = events.find((event, sequence) => {
@@ -140,7 +141,8 @@ function isMissingLaunchSupersededByRestart(timelinePath: string, taskId: string
             && details?.task_id === taskId && details?.review_type === reviewType
             && details?.reviewer_launch_attempt_id === attemptId;
     });
-    if (!completion) return false;
+    // An unsigned legacy-prefix completion authenticates nothing.
+    if (!completion || !isSignedTaskEvent(completion)) return false;
     const completedTaskSequence = Number((completion.integrity as Record<string, unknown>).task_sequence);
     const restartSequence = Math.max(0, ...events.filter(event =>
         isAuthenticatedReviewRestartBoundary(event, taskId, reviewType, completedTaskSequence))

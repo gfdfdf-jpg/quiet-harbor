@@ -25,9 +25,15 @@ import {
     quotePowerShellCliValue,
     buildGateCommandPrefix
 } from './task-mode-command-format';
+import type { ProtectedScopeSelection } from '../../../../gates/task-mode/task-mode-plan-protection';
+import { resolveProtectedManifestEntry } from '../../../../gates/protected-control-plane/protected-manifest-guard';
+import type { ProtectedControlPlaneManifestEvidence } from '../../../../core/protected-control-plane-contracts';
 
 export class TaskModeProtectedManifestEntryError extends Error {
-    constructor(message: string) {
+    constructor(message: string, readonly evidence?: ProtectedControlPlaneManifestEvidence,
+        readonly requiresOrchestratorApproval = false,
+        /** Blocking drift only: compatible workflow config admitted at entry is excluded; the evidence stays raw for audit. */
+        readonly affectedProtectedPaths?: readonly string[]) {
         super(message);
         this.name = 'TaskModeProtectedManifestEntryError';
     }
@@ -67,13 +73,17 @@ export interface AssertTaskModeProtectedEntryAllowedOptions {
     plannedChangedFiles: string[];
     protectedPlannedFiles: string[];
     workflowConfigPlannedFiles: string[];
+    /** Protected files named by the attached task plan; checked together with the planned-file flags. */
+    planScopeProtection?: ProtectedScopeSelection;
     dirtyWorkflowConfigFiles: string[];
     workflowConfigPreTaskBaseline: WorkflowConfigPreTaskBaselineState;
+    workflowConfigFileHashes: Readonly<Record<string, string | null>>;
     orchestratorWork: boolean;
     workflowConfigWork: boolean;
     allowedDirtyWorkflowConfigFiles?: unknown;
     taskQueueMetadata: TaskQueueMetadataForProtectedEntry | null;
     protectedContinuation?: ProtectedTaskContinuation | null;
+    inheritedWorkspaceFiles?: string[];
 }
 
 function buildProtectedOperatorConfirmationCommandParts(): string[] {
@@ -248,6 +258,16 @@ export function assertTaskModeProtectedEntryAllowed(input: AssertTaskModeProtect
         allowedDirtyWorkflowConfigFiles,
         taskQueueMetadata
     } = input;
+    // Protected scope may come from the flags or from the attached plan. The union only adds stops:
+    // the requirement that --workflow-config-work names a workflow-config file still reads the flags.
+    const protectedScopeFiles = [...new Set([...protectedPlannedFiles, ...input.planScopeProtection?.protectedFiles ?? []])].sort();
+    const workflowConfigScopeFiles = [...new Set([
+        ...workflowConfigPlannedFiles, ...input.planScopeProtection?.workflowConfigFiles ?? []
+    ])].sort();
+    // A suggested rerun names the plan's workflow-config files as planned files too, so it passes this gate in one step.
+    const suggestedPlannedFiles = [...new Set([
+        ...plannedChangedFiles, ...input.planScopeProtection?.workflowConfigFiles ?? []
+    ])].sort();
     const replayAllowedDirtyWorkflowConfigFiles = normalizeWorkflowConfigPathList(allowedDirtyWorkflowConfigFiles);
 
     if (
@@ -283,13 +303,13 @@ export function assertTaskModeProtectedEntryAllowed(input: AssertTaskModeProtect
 
     if (
         isGardaSelfGuardDenyAgentEntry(repoRoot, orchestratorRoot)
-        && (orchestratorWork || workflowConfigWork || protectedPlannedFiles.length > 0)
+        && (orchestratorWork || workflowConfigWork || protectedScopeFiles.length > 0)
     ) {
-        throw new Error(buildGardaSelfGuardDenialMessage(protectedPlannedFiles));
+        throw new Error(buildGardaSelfGuardDenialMessage(protectedScopeFiles));
     }
 
     if (workflowConfigWork && !orchestratorWork) {
-        const rerunCommand = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, plannedChangedFiles, true);
+        const rerunCommand = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, suggestedPlannedFiles, true);
         throw new Error(
             'Task-mode --workflow-config-work requires --orchestrator-work because workflow-config.json is part of the protected orchestrator control plane. ' +
             `Suggested command: ${rerunCommand}`
@@ -310,22 +330,47 @@ export function assertTaskModeProtectedEntryAllowed(input: AssertTaskModeProtect
         );
     }
 
-    if (workflowConfigPlannedFiles.length > 0 && !workflowConfigWork) {
-        const rerunCommand = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, plannedChangedFiles, true);
+    if (workflowConfigScopeFiles.length > 0 && !workflowConfigWork) {
+        const rerunCommand = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, suggestedPlannedFiles, true);
         throw new Error(
-            `Planned task scope includes workflow config files: ${workflowConfigPlannedFiles.join(', ')}. ` +
+            `Planned task scope includes workflow config files: ${workflowConfigScopeFiles.join(', ')}. ` +
             'Re-run enter-task-mode with --orchestrator-work --workflow-config-work before preflight so this high-risk config intent stays explicit and auditable. ' +
             `Suggested command: ${rerunCommand}`
         );
     }
 
-    if (!orchestratorWork && protectedPlannedFiles.length > 0) {
-        const rerunCommand = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, plannedChangedFiles, workflowConfigWork);
+    if (!orchestratorWork && protectedScopeFiles.length > 0) {
+        const rerunCommand = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, suggestedPlannedFiles, workflowConfigWork);
         throw new Error(
-            `Planned task scope includes protected orchestrator files: ${protectedPlannedFiles.join(', ')}. ` +
+            `Planned task scope includes protected orchestrator files: ${protectedScopeFiles.join(', ')}. ` +
             'Re-run enter-task-mode with --orchestrator-work before preflight so the intent stays explicit and auditable. ' +
             `Suggested command: ${rerunCommand}`
         );
+    }
+
+    const selfGuard = isGardaSelfGuardDenyAgentEntry(repoRoot, orchestratorRoot);
+    const manifestEntry = resolveProtectedManifestEntry({ repoRoot, orchestratorWork, selfGuard, verifyTree: true,
+        inheritedFiles: () => input.inheritedWorkspaceFiles ?? [],
+        matchesWorkflowConfigCompatibilityBaseline: (file, sha256) =>
+            workflowConfigPreTaskBaseline.compatibility_baseline_files.includes(file)
+            && input.workflowConfigFileHashes[file] === sha256
+    });
+    if (manifestEntry?.kind === 'maintenance') {
+        if (manifestEntry.invalid && manifestEntry.evidence.manifest) throw new TaskModeProtectedManifestEntryError(
+            'Strict traversal could not verify the protected tree. Make the protected tree readable, then retry task-mode entry.',
+            manifestEntry.evidence);
+        if (selfGuard && !manifestEntry.invalid) throw new TaskModeProtectedManifestEntryError(
+            buildGardaSelfGuardDenialMessage(manifestEntry.changedFiles), manifestEntry.evidence, false, manifestEntry.changedFiles);
+        throw new TaskModeProtectedManifestEntryError(
+            `Trusted protected control-plane manifest is ${manifestEntry.invalid ? 'invalid' : 'drifted'} before task-mode entry. `
+            + 'Inspect with doctor and have the operator verify the protected files before guarded repair: '
+            + buildProtectedManifestRepairCommand(repoRoot), manifestEntry.evidence, false,
+            manifestEntry.invalid ? undefined : manifestEntry.changedFiles);
+    }
+    if (manifestEntry?.kind === 'approval') {
+        const command = buildOrchestratorWorkHandoffCommand(repoRoot, taskId, options, suggestedPlannedFiles, workflowConfigWork);
+        throw new TaskModeProtectedManifestEntryError(`Protected control-plane manifest drift before task-mode entry: ${manifestEntry.changedFiles.join(', ')}. `
+            + 'Ask the operator to confirm orchestrator work. After approval, run: ' + command, manifestEntry.evidence, true, manifestEntry.changedFiles);
     }
 
     const continuationVerified = isVerifiedProtectedTaskContinuation(input.protectedContinuation, {

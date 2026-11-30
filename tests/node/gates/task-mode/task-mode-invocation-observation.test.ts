@@ -61,6 +61,27 @@ function junction(link: string, target: string): void {
     fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
 }
 
+test('task-mode evidence uses named ACL probes above eight review entries', { skip: process.platform !== 'win32' }, t => {
+    const { repo, artifact } = fixture(t);
+    const reviews = path.dirname(artifact);
+    for (let index = 1; index < 8; index++) writeJson(path.join(reviews, `review-${index}.json`), {});
+
+    for (const size of [8, 9]) {
+        assert.equal(fs.readdirSync(reviews).length, size);
+        const { work } = measure(() => {
+            assert.equal(getTaskModeEvidence(repo, TASK_ID).evidence_status, 'PASS');
+        });
+        assert.equal(work[`acl_batch_probe:initial:${reviews}`] ?? 0, size === 8 ? 1 : 0);
+        for (const target of [reviews, artifact]) {
+            for (const phase of ['initial', 'final']) {
+                const attempts = work[`acl_probe:${phase}:${target}`];
+                assert.ok(attempts >= 1 && attempts <= 2, `${size} entries: ${phase} ACL probe for ${target}`);
+            }
+        }
+        if (size === 8) writeJson(path.join(reviews, 'review-8.json'), {});
+    }
+});
+
 test('task-mode returns fresh mutable copies of private evidence and derives once at one and five consumers', t => {
     const state = fixture(t);
     const expected = getTaskModeEvidence(state.repo, TASK_ID);

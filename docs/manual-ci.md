@@ -15,7 +15,7 @@ The dispatch contract uses these inputs as data through step environment variabl
 | `MANUAL_AUTHORIZATION` | `I authorize this selected run` |
 | `MANUAL_JOB` | One supported job, or explicit `all` for validation workflows |
 | `MANUAL_OS` | `ubuntu-latest`, `windows-latest`, `macos-latest`, or explicit `all` |
-| `MANUAL_RUNTIME` | Supported Node version (`22.13.0` or `24`), or explicit `all` |
+| `MANUAL_RUNTIME` | Supported Node version (`24` or `26`), or explicit `all` |
 
 Only `workflow_dispatch` is accepted. Missing authorization, foreign repository or
 SHA, shell-like values, unsupported choices and prototype property names fail closed.
@@ -185,7 +185,7 @@ Manual Smoke remains at `.github/workflows/smoke-schedule.yml` with selector pro
 inputs with defaults `smoke`, `ubuntu-latest` and `24`. Authorization uses a fixed
 Linux/Node 24 job; only the selected OS/runtime runs pack and lifecycle validation.
 Explicit `all` OS and runtime choices request the six Linux/Windows/macOS and
-Node 22.13.0/24 combinations. Choosing `all` for job, OS and runtime also records
+Node 24/26 combinations. Choosing `all` for job, OS and runtime also records
 complete-matrix intent; that intent is never successful platform or release proof.
 
 Both authorization and smoke check out the run's exact SHA without persisted Git

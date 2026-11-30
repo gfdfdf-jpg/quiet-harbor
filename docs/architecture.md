@@ -14,7 +14,7 @@
 ```text
 bin/garda.js
   -> when launched from node_modules, delegates to the local workspace/source launcher when available
-  -> otherwise loads compiled dist/src/**/*.js (or staged .node-build/src/**/*.js for tests)
+  -> otherwise loads the compiled runtime bundle dist/src/garda-runtime.js (or staged per-file .node-build/src/**/*.js for tests)
   -> generated from strict TypeScript source in src/bin/garda.ts
   -> loads runtime compiled from strict TypeScript source in src/**/*.ts
   -> runs lifecycle commands, validators, and gates
@@ -25,9 +25,9 @@ bin/garda.js
 
 | Layer | Location | Runtime | Role |
 |---|---|---|---|
-| Public CLI | `bin/garda.js` | Node.js 24 LTS primary; Node.js 22.13+ compatibility | Generated launcher compiled from `src/bin/garda.ts` |
+| Public CLI | `bin/garda.js` | Node.js 24+; Node 24 LTS primary, Node 26 in the test matrix | Generated launcher compiled from `src/bin/garda.ts` |
 | TypeScript source of truth | `src/**/*.ts` | compile-time only | Strict compiler-enforced runtime source |
-| Executed runtime | `dist/src/**/*.js` and `.node-build/src/**/*.js` | Node.js 24 LTS primary; Node.js 22.13+ compatibility | Compiled lifecycle, validator, and gate implementation |
+| Executed runtime | `dist/src/garda-runtime.js` (one bundle with entry stubs) and `.node-build/src/**/*.js` | Node.js 24+; Node 24 LTS primary, Node 26 in the test matrix | Compiled lifecycle, validator, and gate implementation |
 | Live workspace | `live/**` | materialized content | Canonical rules, config, skills, metadata |
 
 ## What Is Deployed To Project Root
@@ -257,7 +257,7 @@ manifest snapshots retain their existing 16 MiB limits.
 | `live/config/output-filters.json` | Gate output compaction profiles |
 | `live/config/skill-packs.json` | Installed built-in domain packs |
 | `live/config/skills-index.json` | Compact optional-skill discovery index |
-| `live/skills/**` | Orchestration and review skills |
+| `live/skills/**` | Review, builder and specialist skills |
 | `live/project-discovery.md` | Project context discovered during setup |
 | `live/source-inventory.md` | Source inventory |
 | `live/USAGE.md` | Generated usage guide |
@@ -309,7 +309,7 @@ Gate pipeline:
 6. load-rule-pack or bind-rule-pack-to-preflight (POST_PREFLIGHT)
 7. implementation
 8. compile-gate
-9. full-suite-validation when the active workflow placement requires it
+9. task-test-validation when the active workflow placement requires it
 10. build-review-context for each required review
 11. fresh delegated reviewer launch and review-result recording
 12. required-reviews-check

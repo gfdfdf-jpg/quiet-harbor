@@ -17,7 +17,6 @@ const cases = [
     { group: 'rebuilt-context', step: 19, gate: 'complete-reviewer-launch', file: 'code-review-context.json', repeat: 'code' },
     { group: 'prepared-context', step: 18, gate: 'record-reviewer-delegation-started', file: 'code-review-context.json' },
     { group: 'finished-context', step: 20, gate: 'record-review-result', file: 'code-review-context.json', repeat: 'code' },
-    { group: 'recompiled-task-evidence', step: 20, gate: 'record-review-result', file: 'compile-gate.json' },
     { group: 'lost-launch-control', step: 18, gate: 'record-reviewer-delegation-started', file: 'code-reviewer-launch.json',
         inputPath: 'garda-agent-orchestrator/runtime/tmp/reviews/T-WALK/code/reviewer-launch.json', operatorControl: true },
     { group: 'lost-launch-input', step: 18, gate: 'record-reviewer-delegation-started', file: 'code-reviewer-launch-input.json',
@@ -81,6 +80,41 @@ for (const kind of ['delete-artifact', 'corrupt-artifact'] as const) {
             } finally { removeWalkDirectory(template); }
         });
 }
+
+test('recompiled-task-evidence repeats only the affected code review without retained test reports',
+    { timeout: 7_200_000 }, async t => {
+        const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
+        assert.ok(baseline);
+        const step = 20;
+        const variants: WalkScenario[] = (['delete-artifact', 'corrupt-artifact'] as const).map(kind => ({
+            ...baseline, id: `review-recovery-${kind}-recompiled-task-evidence`, expectedReviews: {}, expectedModes: [],
+            injection: { seed: 0, baseline: baseline.id, step, gate: 'record-review-result',
+                disturbances: [{ kind, artifact: {
+                    path: 'garda-agent-orchestrator/runtime/reviews/T-WALK-compile-gate.json', kind: 'report' } }] }
+        }));
+        const template = await createWalkTemplate(path.resolve('.'));
+        try {
+            const results = await walkTaskFamily(template, baseline, variants);
+            for (const variant of variants) await t.test(variant.id, () => {
+                const result = results.find(result => result.scenarioId === variant.id);
+                assert.ok(result);
+                assert.equal(result.outcome, 'done', result.detail);
+                assert.deepEqual(result.reviewsByLane, { code: 2, test: 1 });
+                assert.deepEqual(compareWalk(variant, result).map(finding => finding.id + ': ' + finding.summary), [], variant.id);
+                assert.ok(!result.steps.some(step => step.gate === 'review-cycle-attempt-guard'
+                    || /task-reset/u.test(step.command || '')), variant.id);
+                const recovery = result.steps.slice(step + 1);
+                assert.ok(recovery.some(step => step.gate === 'compile-gate' && step.exitCode === 0), variant.id);
+                assert.ok(recovery.some(step => step.gate === 'full-suite-validation' && step.exitCode === 0
+                    && step.output.includes('Rebound existing full-suite evidence')), variant.id);
+                assert.ok(recovery.some(step => step.gate === 'build-review-context'
+                    && step.reason.includes('review context task test validation binding is stale')), variant.id);
+                const restarts = recovery.filter(step => step.gate === 'restart-review-cycle');
+                assert.equal(restarts.length, 1, variant.id);
+                assert.match(restarts[0]?.command ?? '', /--review-type "code".*--review-evidence-only/u);
+            });
+        } finally { removeWalkDirectory(template); }
+    });
 
 test('reset applies the whole recreated artifact batch before an honest startup-evidence handoff',
     { timeout: 7_200_000 }, async () => {

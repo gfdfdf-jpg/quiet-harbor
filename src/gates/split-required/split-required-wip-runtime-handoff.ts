@@ -232,7 +232,7 @@ function assertRuntimeFingerprintMetadata(
         platform: process.platform,
         arch: process.arch,
         nodeEngineRange: isPlainRecord(pkg.engines) && typeof pkg.engines.node === 'string' && pkg.engines.node
-            ? pkg.engines.node : '^22.13.0 || >=24.0.0',
+            ? pkg.engines.node : '>=24.0.0',
         typescriptVersion: typeof compiler?.version === 'string' ? compiler.version : 'unknown'
     };
     if (Object.keys(fingerprint).length !== 10
@@ -425,8 +425,10 @@ export function resolveLoadedSplitRequiredWipRuntimeGeneration(
                 || `restored source-checkout runtime is not current: ${staleness.violations.join(' | ')}`
         );
     }
-    const finalizerPath = __filename;
-    const writerPath = require.resolve('../../gate-runtime/timeline/task-events-io');
+    const bundle = (require as NodeJS.Require & { gardaBundleSource?: string }).gardaBundleSource;
+    const finalizerPath = bundle ?? __filename;
+    const resolvedWriter = require.resolve('../../gate-runtime/timeline/task-events-io');
+    const writerPath = bundle ?? resolvedWriter;
     const { buildRoot, manifestPath } = resolveBuildRoot(finalizerPath);
     const expectedBuildRoot = path.resolve(repoRoot, 'dist');
     if (!samePath(buildRoot, expectedBuildRoot)) {

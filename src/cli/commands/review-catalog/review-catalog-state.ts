@@ -12,6 +12,7 @@ import {
     type ReviewCapabilitiesConfigMap
 } from '../../../core/review-capabilities';
 import { compileReviewDependencyGraph } from '../../../core/review-dependency-graph';
+import { isRetiredBaselineSkillDirectory } from '../../../runtime/skill-manifest';
 import { analyzeProfileReviewCatalogPolicy } from '../../../policy/profile-review-catalog-policy';
 import type { ProfileEntry, ProfilesData } from '../../../policy/profile-resolver';
 import {
@@ -117,7 +118,7 @@ export function listInstalledReviewSkillIds(bundleRoot: string): string[] {
     return fs.readdirSync(skillsRoot, { withFileTypes: true })
         .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
         .map((entry) => entry.name)
-        .filter((skillId) => STABLE_ID_PATTERN.test(skillId))
+        .filter((skillId) => STABLE_ID_PATTERN.test(skillId) && !isRetiredBaselineSkillDirectory(skillId))
         .filter((skillId) => {
             const skillRoot = path.join(skillsRoot, skillId);
             const skillIdentity = fs.lstatSync(skillRoot);

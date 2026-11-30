@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { collectFullSuiteValidationEvidence } from '../../../../src/gates/completion/completion-full-suite-evidence';
 import { getChangedTestPaths, getFullSuiteTestSelectionViolations } from '../../../../src/gates/full-suite/full-suite-test-selection';
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
 
 describe('current task test selection', () => {
     it('keeps declared test roles mandatory and honors an explicit source role over filename patterns', t => {
@@ -24,6 +25,27 @@ describe('current task test selection', () => {
         assert.equal(violations.length, 1);
         assert.ok(violations[0].includes('checks/order.case'));
         assert.deepEqual(getFullSuiteTestSelectionViolations(root, 'node --test checks/order.case', ['checks/order.case']), []);
+    });
+    it('T-469: a test created or deleted during one invocation fails it instead of reusing a stale existence answer', t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-test-existence-'));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
+        const kept = path.join(root, 'tests/kept.test.ts');
+        const created = path.join(root, 'tests/created.test.ts');
+        const changed = ['tests/kept.test.ts', 'tests/created.test.ts'];
+        for (const mutate of [() => fs.rmSync(kept), () => fs.writeFileSync(created, '// test\n')]) {
+            fs.writeFileSync(kept, '// test\n');
+            fs.rmSync(created, { force: true });
+            assert.throws(() => withInvocationReadObservation(() => {
+                assert.deepEqual(getChangedTestPaths(root, changed), ['tests/kept.test.ts']);
+                mutate();
+                // The invocation keeps its memoized answer; its exit check must refuse the changed existence.
+                assert.deepEqual(getChangedTestPaths(root, changed), ['tests/kept.test.ts']);
+            }), /Changed test existence changed during invocation/u);
+        }
+        fs.writeFileSync(kept, '// test\n');
+        fs.rmSync(created, { force: true });
+        assert.deepEqual(withInvocationReadObservation(() => getChangedTestPaths(root, changed)), ['tests/kept.test.ts']);
     });
     it('rejects both assignment and separate-argument skip selectors even without changed tests', t => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-skip-selection-'));

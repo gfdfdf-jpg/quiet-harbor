@@ -89,7 +89,7 @@ function assertJobMatrix(raw: string, jobId: string, expectedOperatingSystems: s
     });
     assert.equal(selection.jobs[selectionId].enabled, true);
     assert.deepEqual(selection.jobs[selectionId].matrix.include,
-        expectedOperatingSystems.flatMap(os => ['22.13.0', '24'].map(runtime => ({ os, 'node-version': runtime }))));
+        expectedOperatingSystems.flatMap(os => ['24', '26'].map(runtime => ({ os, 'node-version': runtime }))));
     return jobBlock;
 }
 

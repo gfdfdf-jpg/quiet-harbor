@@ -416,6 +416,25 @@ describe('buildTaskContentWithExistingQueue', () => {
         assert.ok(!result!.includes('Old generated header.'));
     });
 
+    it('keeps an existing canonical task queue when only table layout would change', () => {
+        const header = [MANAGED_START, '# TASK.md', '', '## Active Queue'];
+        const template = [
+            ...header,
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            MANAGED_END, ''
+        ].join('\n');
+        const existing = [
+            ...header,
+            '| ID    | Status  | Priority | Area | Title   | Owner | Updated    | Profile | Notes   |',
+            '|-------|---------|----------|------|---------|-------|------------|---------|---------|',
+            '| T-014 | 🟩 DONE | P1       | test | Example | me    | 2026-11-26 | default | Keep me |',
+            MANAGED_END, '', '## Operator Notes', 'Keep these too.', ''
+        ].join('\n');
+
+        assert.equal(buildTaskContentWithExistingQueue(template, existing), existing);
+    });
+
     it('reflows preserved Active Queue rows into one IDEA-compatible table', () => {
         const template = [
             MANAGED_START,
@@ -669,7 +688,7 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result!.includes('ReviewLaunchableBatch'));
         assert.ok(result!.includes('BlockedReviewLanes'));
         assert.ok(result!.includes('`NextReview` remains legacy single-lane compatibility'));
-        assert.ok(result!.includes('full-suite validation blocks `test` review'));
+        assert.ok(result!.includes('task test validation blocks `test` review'));
         assert.ok(result!.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
         assert.ok(result!.includes('a generator, build or compile step followed by a command that consumes its output'));
     });
@@ -833,7 +852,7 @@ describe('buildSharedStartTaskWorkflowContent', () => {
         assert.ok(result.includes('ReviewLaunchableBatch'));
         assert.ok(result.includes('BlockedReviewLanes'));
         assert.ok(result.includes('failed current reviews take remediation priority'));
-        assert.ok(result.includes('full-suite validation blocks `test` review'));
+        assert.ok(result.includes('task test validation blocks `test` review'));
         assert.ok(result.includes('Do not fan out known producer-consumer validation commands as raw shell sidecars'));
         assert.ok(result.includes('a generator, build or compile step followed by a command that consumes its output'));
     });

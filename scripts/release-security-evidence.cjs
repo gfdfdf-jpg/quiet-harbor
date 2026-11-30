@@ -7,7 +7,7 @@ const path = require('node:path');
 const { verifyManifest } = require('./release-candidate.cjs');
 
 const SECURITY_WORKFLOW_SHA256 = '6052f5d04a1eae574aae2e7236d424c7f4e48a8aedcd39ae6cf4220f24d83ed5';
-const SELECTOR_SHA256 = 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5';
+const SELECTOR_SHA256 = '305986e9c52f30a70e3c9f6abc5f16d78e6d4ca60c1d1350c0496b90295f8619';
 const OSV_ACTION_REF = 'google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b77c075a1235514558f0eb88dbd31e22c45e0cd2';
 const MAX_EVIDENCE_AGE_MS = 24 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;

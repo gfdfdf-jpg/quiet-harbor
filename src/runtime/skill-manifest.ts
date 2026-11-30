@@ -69,13 +69,25 @@ export const BASELINE_SKILL_DIRECTORIES = Object.freeze([
     'code-review',
     'db-review',
     'dependency-review',
-    'orchestration',
-    'orchestration-depth1',
     'refactor-review',
     'security-review',
     'skill-builder',
     'test-review'
 ]);
+
+// Baseline skills that earlier releases shipped and the current release no longer
+// ships. Init and update never delete an installed copy, so a leftover live
+// directory with one of these ids is ignored: it is not activated, suggested,
+// reported as a custom or available skill, or counted as a missing baseline
+// skill. The list names exactly the retired ids; it is no general allowlist.
+export const RETIRED_BASELINE_SKILL_DIRECTORIES = Object.freeze([
+    'orchestration',
+    'orchestration-depth1'
+]);
+
+export function isRetiredBaselineSkillDirectory(skillDirectory: string): boolean {
+    return RETIRED_BASELINE_SKILL_DIRECTORIES.includes(skillDirectory);
+}
 
 // Shared normalization helpers — used by manifest parsing and callers that
 // need the same lightweight conversions (e.g. suggestion scoring).

@@ -25,7 +25,7 @@ import {
 const DOCUMENTATION_FILES = [
     'CHANGELOG.md',
     'docs/usage.md',
-    'template/skills/orchestration/SKILL.md'
+    'template/skills/code-review/SKILL.md'
 ];
 const DOCUMENTATION_TEST = 'tests/node/docs/usage.test.ts';
 const TASK_ID = 'T-136-docs-scope-regression';

@@ -18,7 +18,9 @@ import {
 } from './rule-pack-selection';
 import {
     collectOrderedTimelineEvents,
+    compareRulePackStageWithEvent,
     getLatestRulePackTimelineArtifactPath,
+    getLatestRulePackTimelineEvent,
     getTaskTimelinePath
 } from './rule-pack-timeline';
 import {
@@ -138,6 +140,14 @@ export function getRulePackEvidence(
             && result.timeline_artifact_path.toLowerCase() !== result.evidence_path.toLowerCase()
         ) {
             result.evidence_status = 'EVIDENCE_ARTIFACT_PATH_MISMATCH';
+            return result;
+        }
+        // Every reader accepts a passed stage only as the exact stage its latest event recorded: an edited stage, a
+        // stage whose newer event was appended but never published, and a stage without a recorded digest are all
+        // loaded again. A failed stage is refused by its own status.
+        const latestEvent = getLatestRulePackTimelineEvent(timelineEvents, stage, result.evidence_preflight_path);
+        if (latestEvent && result.evidence_status === 'PASSED' && !compareRulePackStageWithEvent(stageArtifact, latestEvent).matches) {
+            result.evidence_status = 'EVIDENCE_EVENT_STAGE_MISMATCH';
             return result;
         }
     }

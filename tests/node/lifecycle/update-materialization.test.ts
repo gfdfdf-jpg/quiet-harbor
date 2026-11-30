@@ -233,10 +233,11 @@ describe('runUpdate', () => {
             const liveSkillsDir = path.join(bundleRoot, 'live', 'skills');
             fs.mkdirSync(liveSkillsDir, { recursive: true });
             fs.writeFileSync(path.join(liveSkillsDir, 'stale-marker.txt'), 'STALE');
+            const retiredSkillText = 'The final summary must include Suppressed output:';
             for (const skill of ['orchestration', 'orchestration-depth1']) {
                 const skillDir = path.join(liveSkillsDir, skill);
                 fs.mkdirSync(skillDir, { recursive: true });
-                fs.writeFileSync(path.join(skillDir, 'SKILL.md'), 'The final summary must include Suppressed output:');
+                fs.writeFileSync(path.join(skillDir, 'SKILL.md'), retiredSkillText);
             }
             const memoryPath = path.join(bundleRoot, 'live', 'docs', 'project-memory', 'commands.md');
             const userMemory = '# Commands\n\nUser-owned validation command: npm run user-check.\n';
@@ -259,10 +260,13 @@ describe('runUpdate', () => {
             assert.ok(coreRuleContent !== 'STALE_CORE_RULE', 'Core rule should be refreshed from template');
             assert.ok(coreRuleContent.length > 10, 'Core rule should have real content');
 
+            // Retired baseline skills are no longer shipped: update leaves an
+            // installed copy on disk untouched instead of deleting or rewriting it.
+            for (const skill of ['orchestration', 'orchestration-depth1']) {
+                assert.equal(fs.readFileSync(path.join(liveSkillsDir, skill, 'SKILL.md'), 'utf8'), retiredSkillText, skill);
+            }
             for (const relativePath of [
-                'docs/agent-rules/80-task-workflow.md',
-                'skills/orchestration/SKILL.md',
-                'skills/orchestration-depth1/SKILL.md'
+                'docs/agent-rules/80-task-workflow.md'
             ]) {
                 const content = fs.readFileSync(path.join(bundleRoot, 'live', relativePath), 'utf8');
                 assert.ok(content.includes('Do not add an agent-authored output-compaction line'), relativePath);
@@ -1648,7 +1652,7 @@ describe('runUpdate', () => {
             assert.ok(compileSection.includes('.\\gradlew.bat clean testClasses --console=plain'));
             assert.ok(!/```bash\r?\nnpm run build\r?\n```/.test(compileSection));
             assert.ok(compileSection.includes('must be a compile/build/type-check command'));
-            assert.ok(compileSection.includes('Do not use full-suite test commands here'));
+            assert.ok(compileSection.includes('Do not use test commands here'));
 
             const workflowConfigPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as Record<string, unknown>;
@@ -1689,7 +1693,7 @@ describe('runUpdate', () => {
             assert.ok(compileSection.includes('npm run build'));
             assert.ok(!compileSection.includes('.\\gradlew.bat assemble'));
             assert.ok(compileSection.includes('must be a compile/build/type-check command'));
-            assert.ok(compileSection.includes('Do not use full-suite test commands here'));
+            assert.ok(compileSection.includes('Do not use test commands here'));
 
             const workflowConfigPath = path.join(bundleRoot, 'live', 'config', 'workflow-config.json');
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8')) as Record<string, unknown>;

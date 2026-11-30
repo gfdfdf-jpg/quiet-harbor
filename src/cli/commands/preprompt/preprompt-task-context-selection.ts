@@ -60,10 +60,10 @@ function buildControllerReadSet(input: ContextSelectionInput, phase: ControllerP
     const workflowSections = phase === 'implementation' ? ['*'] : [
         'Integrity Priority Rules', 'Task Resume Protocol', 'Task Execution And Approval', 'Final User Report And Commit'
     ];
-    const skillSections = phase === 'implementation' ? ['*'] : ['Phase-Scoped Resume Context'];
     if (phase === 'review_orchestration') {
-        workflowSections.push('Review Orchestration', 'Documentation And Memory Closeout');
-        skillSections.push('Findings-Only Review Lifecycle', 'Reviewer Agent Execution (Platform-Agnostic)');
+        workflowSections.push(
+            'Review Orchestration', 'Reviewer Independence', 'Remediation Review Modes', 'Documentation And Memory Closeout'
+        );
     } else if (phase === 'docs_memory_closeout') {
         workflowSections.push('Documentation And Memory Closeout', 'Completion And Audit');
     } else if (phase === 'completion') {
@@ -74,8 +74,7 @@ function buildControllerReadSet(input: ContextSelectionInput, phase: ControllerP
         { path: '.agents/workflows/start-task.md', sections: ['Start Task'] },
         { path: 'TASK.md', sections: ['Active Queue'], task_id: input.continuation.task_id },
         { path: `${rules}/00-core.md`, sections: ['*'] },
-        { path: `${rules}/80-task-workflow.md`, sections: workflowSections },
-        { path: `${input.bundlePath}/live/skills/orchestration/SKILL.md`, sections: skillSections }
+        { path: `${rules}/80-task-workflow.md`, sections: workflowSections }
     ];
     if (phase === 'implementation') {
         for (const name of ['35-strict-coding-rules', '40-commands', '50-structure-and-docs', '70-security', '90-skill-catalog']) {

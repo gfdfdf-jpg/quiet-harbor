@@ -293,6 +293,8 @@ test('review-capabilities show keeps only unsupported custom live skills in manu
         const { result, output } = captureConsole(() => handleReviewCapabilities(['show', '--bundle-root', bundleRoot], PACKAGE_JSON));
         assert.ok(result && result.action === 'show');
         assert.deepEqual(result.manual_only_live_skills, ['architecture-review']);
+        assert.ok(!result.available_live_skills.includes('orchestration'), 'retired baseline skills are not available live skills');
+        assert.ok(!result.available_live_skills.includes('orchestration-depth1'), 'retired baseline skills are not available live skills');
         assert.ok(output.includes('ManualOnlyLiveSkills: architecture-review'));
         assert.equal(output.includes('ManualOnlyLiveSkills: orchestration'), false);
         assert.equal(output.includes('ManualOnlyLiveSkills: loose-dir'), false);

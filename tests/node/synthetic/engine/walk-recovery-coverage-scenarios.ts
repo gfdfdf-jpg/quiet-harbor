@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { runGit } from '../../cli/commands/gate-test-helpers';
 import type { WalkScenario } from './navigator-walk';
 import { COVERAGE_WALK_SCENARIOS } from './walk-coverage-scenarios';
+import { runOperatorApprovedCommand } from './walk-operator-approval';
 
 const BUNDLE = 'garda-agent-orchestrator';
 const TASK = 'T-WALK';
@@ -87,12 +88,27 @@ export const RECOVERY_COVERAGE_WALK_SCENARIOS: readonly WalkScenario[] = [
             Object.assign(config.review_cycle_guard, { enabled: true, action: 'BLOCK_FOR_OPERATOR_DECISION', max_failed_non_test_reviews: 1, auto_split_enabled: false });
             fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
         } },
+    // 3b3aa08b (OP-052): the operator approves the one extra cycle; it survives the refresh and the one permitted restart.
+    { ...CLEAN, id: 'coverage-review-cycle-approved-extra-cycle', failures: { code: 1 }, fix: [{ path: 'src/app.ts', append: '// fixed\n' }],
+        disturbanceReason: 'The modeled operator approves the extra review cycle the guard asked for.',
+        execute: async (_root, step) => {
+            if (step.gate !== 'review-cycle-attempt-guard' || !step.command?.includes('--operator-confirmed')) return false;
+            await runOperatorApprovedCommand(step, [[/<ISO-8601[^>]*>/u, new Date().toISOString()]]);
+            return true;
+        },
+        expectedReviews: { code: 2, test: 1 }, expectedModes: ['code:FULL', 'code:DELTA', 'test:FULL'],
+        configure: root => {
+            const file = path.join(root, BUNDLE, 'live/config/workflow-config.json');
+            const config = JSON.parse(fs.readFileSync(file, 'utf8')) as { review_cycle_guard: Record<string, unknown> };
+            Object.assign(config.review_cycle_guard, { enabled: true, action: 'BLOCK_FOR_OPERATOR_DECISION', max_failed_non_test_reviews: 1, auto_split_enabled: false });
+            fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
+        } },
     { ...family('coverage-review-follow-ups'), id: 'coverage-lost-follow-up-scope',
         disturbanceReason: 'Remove the native grouped follow-up evidence after completing its parent.',
         expectedGates: [], expectedBlockedGate: 'follow-up-scope-evidence', expectedGuidance: /authenticated.*follow-up|follow-up.*authenticated/iu,
-        inspectTask: steps => steps.some(step => step.gate === 'completion-gate' && step.exitCode === 0) ? TASK + '-F1' : TASK,
+        inspectTask: steps => steps.some(step => step.gate === 'task-audit-summary' && step.exitCode === 0) ? TASK + '-F1' : TASK,
         prepare: async (root, steps) => {
-            if (steps.at(-1)?.gate !== 'completion-gate' || steps.at(-1)?.exitCode !== 0) return;
+            if (steps.at(-1)?.gate !== 'task-audit-summary' || steps.at(-1)?.exitCode !== 0) return;
             for (const argv of [['add', 'src/app.ts', 'tests/app.test.ts'], ['commit', '-qm', 'Complete isolated parent before its native follow-up']]) {
                 const run = runGit(root, argv); if (run.status !== 0) throw new Error(run.stderr);
             }

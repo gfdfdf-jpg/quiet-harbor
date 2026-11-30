@@ -22,7 +22,7 @@ metadata:
   role: specialist
   scope: review
   output-format: review-findings
-  related-skills: tool-calling-patterns, code-review, orchestration, architecture-review
+  related-skills: tool-calling-patterns, code-review, architecture-review
 ---
 
 # Multi-Agent Review

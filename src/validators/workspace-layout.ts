@@ -12,8 +12,9 @@ import {
 } from '../core/constants';
 import { pathExists, readTextFile } from '../core/filesystem';
 import { normalizeProviderId } from '../core/provider-registry';
+import { runGit } from '../core/git-helpers';
 import { hasManagedGitignoreEntry } from '../materialization/content-builders';
-import { isSourceCheckoutRoot } from './workspace-layout/source-runtime';
+import { isSourceCheckoutRoot, readRuntimeBundleInventory } from './workspace-layout/source-runtime';
 
 export {
     buildForcedSourceCheckoutRuntimeBuildCommand,
@@ -74,9 +75,6 @@ export function getBaseRequiredPaths(): readonly string[] {
         `${bundleName}/live/skills/db-review/skill.json`,
         `${bundleName}/live/skills/dependency-review/SKILL.md`,
         `${bundleName}/live/skills/dependency-review/skill.json`,
-        `${bundleName}/live/skills/orchestration/SKILL.md`,
-        `${bundleName}/live/skills/orchestration/skill.json`,
-        `${bundleName}/live/skills/orchestration-depth1/skill.json`,
         `${bundleName}/live/skills/skill-builder/SKILL.md`,
         `${bundleName}/live/skills/skill-builder/skill.json`,
         `${bundleName}/live/skills/security-review/SKILL.md`,
@@ -116,7 +114,8 @@ export const RULE_FILES = Object.freeze([
 ]);
 
 export const OPTIONAL_RULE_SUPPORT_FILES = Object.freeze([
-    '40-command-reference.md'
+    '40-command-reference.md',
+    '90-review-trigger-matrix.md'
 ]);
 
 export const PROJECT_COMMAND_PLACEHOLDERS = Object.freeze([
@@ -232,9 +231,18 @@ export function buildRequiredPaths(options: BuildRequiredPathsOptions): string[]
 }
 
 export function detectMissingPaths(targetRoot: string, requiredPaths: readonly string[]): string[] {
+    const runtimeRoot = `${resolveBundleName()}/dist/src`;
+    const virtualRoots = new Set(['cli', 'materialization', 'validators', 'gates', 'lifecycle']
+        .map(directory => `${runtimeRoot}/${directory}`));
+    const inventory = requiredPaths.some(file => virtualRoots.has(file))
+        ? readRuntimeBundleInventory(path.join(targetRoot, runtimeRoot)) : null;
+    const bundledRoots = inventory?.valid
+        ? new Set(Array.from(inventory.modules, module => `${runtimeRoot}/${module.split('/')[0]}`)) : new Set<string>();
     const missing: string[] = [];
     for (const requiredPath of requiredPaths) {
-        if (!pathExists(path.join(targetRoot, requiredPath))) {
+        const exists = inventory && virtualRoots.has(requiredPath)
+            ? bundledRoots.has(requiredPath) : pathExists(path.join(targetRoot, requiredPath));
+        if (!exists) {
             missing.push(requiredPath);
         }
     }
@@ -363,6 +371,23 @@ export function detectSourceBundleParity(targetRoot: string): SourceBundleParity
     return result;
 }
 
+export function findMainCheckoutWithGardaWorkspace(targetRoot: string): string | null {
+    const hasWorkspace = (root: string) => pathExists(path.join(root, TASK_QUEUE_FILENAME))
+        && pathExists(path.join(getBundlePath(root), 'live', 'version.json'));
+    try {
+        const root = path.resolve(targetRoot);
+        if (pathExists(path.join(root, TASK_QUEUE_FILENAME)) || pathExists(path.join(getBundlePath(root), 'live', 'version.json'))
+            || !fs.statSync(path.join(root, '.git')).isFile()) return null;
+        // The first porcelain entry is the main worktree. NUL output preserves spaces and non-ASCII paths.
+        const first = runGit(root, ['worktree', 'list', '--porcelain', '-z']).split('\0')[0];
+        if (!first.startsWith('worktree ')) return null;
+        const main = path.resolve(first.slice('worktree '.length));
+        return fs.realpathSync.native(main) !== fs.realpathSync.native(root) && hasWorkspace(main) ? main : null;
+    } catch {
+        return null;
+    }
+}
+
 export function getExpectedBundleInvariantPaths(sourceBundleRoot?: string | null): string[] {
     if (!sourceBundleRoot) {
         return [...CRITICAL_BUNDLE_PATHS, ...BUNDLE_RUNTIME_INVENTORY_PATHS];
@@ -381,6 +406,7 @@ export function getExpectedBundleInvariantPaths(sourceBundleRoot?: string | null
         for (const relPath of CRITICAL_BUNDLE_PATHS) {
             expected.add(relPath);
         }
+        if (pathExists(path.join(sourceBundleRoot, 'dist/src/garda-runtime.js'))) expected.add('dist/src/garda-runtime.js');
     } else {
         for (const relPath of CRITICAL_BUNDLE_PATHS) {
             if (pathExists(path.join(sourceBundleRoot, relPath))) {
@@ -423,13 +449,17 @@ export function validateBundleInvariants(
 
     for (const relPath of expectedPaths) {
         if (!pathExists(path.join(bundlePath, relPath))) {
-            if (CRITICAL_BUNDLE_PATHS.includes(relPath as typeof CRITICAL_BUNDLE_PATHS[number])) {
+            if (relPath === 'dist/src/garda-runtime.js'
+                || CRITICAL_BUNDLE_PATHS.includes(relPath as typeof CRITICAL_BUNDLE_PATHS[number])) {
                 violations.push(`Required bundle file '${relPath}' is missing.`);
             } else {
                 violations.push(`Required bundle inventory '${relPath}' is missing.`);
             }
         }
     }
+
+    const inventory = readRuntimeBundleInventory(path.join(bundlePath, 'dist', 'src'));
+    if (inventory && !inventory.valid) violations.push('Runtime bundle inventory does not match its current source.');
 
     for (const relPath of FORBIDDEN_DEPLOYED_BUNDLE_PATHS) {
         if (pathExists(path.join(bundlePath, relPath))) {

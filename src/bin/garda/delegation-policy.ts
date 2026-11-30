@@ -2,15 +2,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import {
-    findDeployedBundleRoot,
-    findSourceCheckoutRoot,
     isPackageInstalledUnderNodeModules,
-    isPathInsideOrEqual,
     isRecognizedPackageName,
     looksLikeDeployedBundleRoot,
     looksLikeSourceCheckout,
     readPackageMetadata,
-    resolveDelegationStartDirs,
     resolvePreferredCliPath
 } from './root-discovery';
 
@@ -168,14 +164,14 @@ export function buildDelegationTrustEvidence(
             current_runtime: currentRuntime,
             delegated_runtime: delegatedRuntime,
             implementation_delegation: {
-                decision: 'allowed',
-                trust_level: 'trusted_local_workspace',
-                reason: `Delegated ${delegatedRuntime.runtime_kind} runtime was resolved from ${delegatedRuntime.reason}.`
+                decision: 'blocked',
+                trust_level: 'unknown',
+                reason: 'Discovered workspace runtime metadata does not authorize code execution. Invoke the known runtime CLI path explicitly.'
             },
             mandatory_review_delegation: buildMandatoryReviewDelegation(
                 'allowed',
-                'trusted_local_workspace',
-                'Delegated workspace runtime is recognized; mandatory reviews still require provider-native delegated reviewer attestation.'
+                'packaged_runtime',
+                'Only the explicitly invoked current runtime is selected; discovered metadata supplies no reviewer attestation. Provider-native delegated reviewer attestation remains required.'
             )
         };
     }
@@ -184,43 +180,20 @@ export function buildDelegationTrustEvidence(
         current_runtime: currentRuntime,
         delegated_runtime: null,
         implementation_delegation: {
-            decision: installedUnderNodeModules ? 'blocked' : 'not_required',
-            trust_level: installedUnderNodeModules ? 'unknown' : 'packaged_runtime',
+            decision: 'not_required',
+            trust_level: 'packaged_runtime',
             reason: installedUnderNodeModules
-                ? 'Installed packaged runtime could not resolve a trusted local source checkout or deployed bundle target for workspace delegation.'
+                ? 'The explicitly invoked installed runtime continues locally; cwd and target-root select data, not executable code.'
                 : 'Current runtime is not installed under node_modules; launcher delegation is not required.'
         },
         mandatory_review_delegation: buildMandatoryReviewDelegation(
-            installedUnderNodeModules ? 'blocked' : 'allowed',
-            installedUnderNodeModules ? 'unknown' : 'packaged_runtime',
+            'allowed',
+            'packaged_runtime',
             installedUnderNodeModules
-                ? 'Mandatory reviewer delegation cannot rely on an unknown workspace runtime target.'
+                ? 'The explicitly invoked installed runtime still requires provider-native delegated reviewer attestation.'
                 : 'Packaged runtime may continue only with provider-native delegated reviewer attestation.'
         )
     };
-}
-
-function resolveCliPathIfExternal(candidateRoot: string | null, currentScriptPath: string): string | null {
-    if (!candidateRoot) {
-        return null;
-    }
-
-    const candidateCli = resolvePreferredCliPath(candidateRoot);
-    if (!candidateCli) {
-        return null;
-    }
-
-    const currentRealPath = fs.realpathSync.native(currentScriptPath);
-    const candidateRealPath = fs.realpathSync.native(candidateCli);
-    const candidateRootRealPath = fs.realpathSync.native(candidateRoot);
-    if (!isPathInsideOrEqual(candidateRootRealPath, candidateRealPath)) {
-        return null;
-    }
-    if (candidateRealPath === currentRealPath) {
-        return null;
-    }
-
-    return candidateCli;
 }
 
 function hasLauncherOwnershipEvidence(packageRoot: string, currentScriptPath: string): boolean {
@@ -251,70 +224,10 @@ function resolveCurrentRuntimeKind(packageRoot: string, currentScriptPath: strin
     return 'unknown';
 }
 
-function buildDelegationTargetReason(
-    source: 'target_root' | 'cwd',
-    runtimeKind: Extract<DelegationRuntimeKind, 'source_checkout' | 'deployed_bundle'>
-): DelegationTargetReason {
-    if (source === 'target_root' && runtimeKind === 'source_checkout') {
-        return 'target_root_source_checkout';
-    }
-    if (source === 'target_root' && runtimeKind === 'deployed_bundle') {
-        return 'target_root_deployed_bundle';
-    }
-    if (runtimeKind === 'source_checkout') {
-        return 'cwd_source_checkout';
-    }
-    return 'cwd_deployed_bundle';
-}
-
-function resolveDelegatedRuntimeEvidence(
-    argv: string[],
-    cwd: string,
-    currentScriptPath: string,
-    packageRoot: string
-): DelegatedRuntimeEvidence | null {
-    if (!isPackageInstalledUnderNodeModules(packageRoot)) {
-        return null;
-    }
-
-    for (const candidate of resolveDelegationStartDirs(argv, cwd)) {
-        const sourceRoot = findSourceCheckoutRoot(candidate.startDir);
-        const sourceCli = resolveCliPathIfExternal(sourceRoot, currentScriptPath);
-        if (sourceRoot && sourceCli) {
-            const packageMetadata = readPackageMetadata(sourceRoot);
-            return {
-                cli_path: sourceCli,
-                root: path.dirname(path.dirname(sourceCli)),
-                runtime_kind: 'source_checkout',
-                reason: buildDelegationTargetReason(candidate.source, 'source_checkout'),
-                package_name: packageMetadata.name || '',
-                package_version: packageMetadata.version,
-                path_containment: 'validated'
-            };
-        }
-
-        const bundleRoot = findDeployedBundleRoot(candidate.startDir);
-        const bundleCli = resolveCliPathIfExternal(bundleRoot, currentScriptPath);
-        if (bundleRoot && bundleCli) {
-            const packageMetadata = readPackageMetadata(bundleRoot);
-            return {
-                cli_path: bundleCli,
-                root: path.dirname(path.dirname(bundleCli)),
-                runtime_kind: 'deployed_bundle',
-                reason: buildDelegationTargetReason(candidate.source, 'deployed_bundle'),
-                package_name: packageMetadata.name || '',
-                package_version: packageMetadata.version,
-                path_containment: 'validated'
-            };
-        }
-    }
-
-    return null;
-}
-
+/** The invoked launcher selects code; command arguments and cwd select data only. */
 export function resolveDelegatedLauncherTrustEvidence(
-    argv: string[],
-    cwd: string,
+    _argv: string[],
+    _cwd: string,
     currentScriptPath: string,
     packageRoot: string
 ): DelegationTrustEvidence {
@@ -322,7 +235,6 @@ export function resolveDelegatedLauncherTrustEvidence(
     const currentRuntimeKind = resolveCurrentRuntimeKind(normalizedPackageRoot, currentScriptPath);
     const installedUnderNodeModules = isPackageInstalledUnderNodeModules(normalizedPackageRoot);
     const packageMetadata = readPackageMetadata(normalizedPackageRoot);
-    const delegatedRuntime = resolveDelegatedRuntimeEvidence(argv, cwd, currentScriptPath, normalizedPackageRoot);
     const currentRuntime: CurrentRuntimeEvidence = {
         package_root: normalizedPackageRoot,
         runtime_kind: currentRuntimeKind,
@@ -332,7 +244,7 @@ export function resolveDelegatedLauncherTrustEvidence(
         package_version: packageMetadata.version
     };
 
-    return buildDelegationTrustEvidence(currentRuntime, delegatedRuntime);
+    return buildDelegationTrustEvidence(currentRuntime, null);
 }
 
 export function resolveDelegatedLauncherTarget(

@@ -4,10 +4,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createWorkspaceSnapshotRequest } from '../../../../src/gates/workspace/workspace-snapshot-cache';
 
 import {
     buildOrchestratorWorkRestartCommand,
     buildEnterTaskModeCommand,
+    buildPostPreflightRulePackBindInvocation,
+    buildPostPreflightRulePackCommandForFiles,
     buildReviewPolicyAdoptionCommand,
     withNextStepCommandWorkspaceReadSnapshot
 } from '../../../../src/gates/next-step/next-step-lifecycle-command-builders';
@@ -24,6 +27,27 @@ describe('gates/next-step lifecycle command builders', () => {
             assert.ok(command.includes(flag), command);
         }
         assert.equal(command.split('--planned-changed-file "tests/task.test.ts"').length, 2);
+    });
+    it('declares the authenticated follow-up files, never a scope placeholder, in a fresh protected overlap entry', () => {
+        const plannedFiles = ['src/gates/review/example.ts', 'tests/node/gates/review/example.test.ts'];
+        const command = buildEnterTaskModeCommand(process.cwd(), 'garda', 'T-FOLLOW-UP', null, 'Codex', null, ['T-OTHER'],
+            undefined, { protectedFiles: ['src/gates/review/example.ts'], workflowConfigFiles: [], plannedFiles });
+        assert.doesNotMatch(command, /<task-owned-file>/u, command);
+        for (const file of plannedFiles) assert.equal(command.split(`--planned-changed-file "${file}"`).length, 2, command);
+        for (const flag of ['--allow-active-task "T-OTHER"', '--orchestrator-work', '--operator-confirmed yes']) {
+            assert.ok(command.includes(flag), command);
+        }
+        assert.equal(command.split('--operator-confirmed yes').length, 2, 'The confirmation is requested once: ' + command);
+    });
+    it('builds the POST_PREFLIGHT reload and bind for the preflight the navigator evaluated', () => {
+        const custom = 'garda-agent-orchestrator/runtime/reviews/T-CUSTOM-custom-preflight.json';
+        const load = buildPostPreflightRulePackCommandForFiles(process.cwd(), 'garda', 'T-CUSTOM', ['00-core.md'], null, custom);
+        const bind = buildPostPreflightRulePackBindInvocation(process.cwd(), 'garda', 'T-CUSTOM', null, custom);
+        for (const command of [load, bind.command]) {
+            assert.ok(command.includes(`--preflight-path "${custom}"`), command);
+            assert.ok(!command.includes('T-CUSTOM-preflight.json'), command);
+        }
+        assert.equal(bind.arguments.preflight_path, custom);
     });
     it('retains Git failure fallback within an invocation and retries in the next invocation', (context) => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-command-read-failure-'));
@@ -94,6 +118,15 @@ describe('gates/next-step lifecycle command builders', () => {
             }), /abort/u);
             build(roots[0]);
             assert.equal(commands.filter((args) => args.includes('--others')).length, 5);
+            const request = createWorkspaceSnapshotRequest(roots[0]);
+            request.read('git_auto', true, []);
+            const beforeReuse = commands.length;
+            withNextStepCommandWorkspaceReadSnapshot(() => {
+                assert.match(build(roots[0]), /--planned-changed-file "src\/second.ts"/u);
+                // A branded request for another repository cannot supply its scope.
+                assert.doesNotMatch(build(roots[1]), /--planned-changed-file "src\/second.ts"/u);
+            }, request);
+            assert.equal(commands.slice(beforeReuse).filter(args => args.includes('--name-only') || args.includes('--others')).length, 0);
         } finally {
             childProcess.execFileSync = original;
             for (const root of roots) fs.rmSync(root, { recursive: true, force: true });

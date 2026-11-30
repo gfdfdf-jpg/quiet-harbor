@@ -39,6 +39,7 @@ export interface ReviewRemediationRerunRule {
 export interface ReviewRemediationRerunPolicy {
     schema_version: 1;
     policy_id: 'baseline_bound_remediation_rerun_v1';
+    private_test_review_preservation?: boolean;
     rules: Record<ReviewRemediationDeltaCategory, ReviewRemediationRerunRule>;
 }
 
@@ -65,6 +66,10 @@ export interface ReviewRemediationRerunSelection {
 }
 
 const POLICY_KEYS = ['schema_version', 'policy_id', 'rules'] as const;
+const PRIVATE_TEST_PRESERVATION_KEY = 'private_test_review_preservation';
+const PRIVATE_TEST_CATEGORIES = new Set<ReviewRemediationDeltaCategory>([
+    'leaf_test', 'shared_test_helper_or_harness'
+]);
 const RULE_KEYS = ['strategy', 'ordered_rerun_lanes'] as const;
 const CURRENT_REVIEW_ONLY_RULE_KEYS = ['strategy'] as const;
 const LEGACY_FALLBACK_DIAGNOSTIC =
@@ -73,6 +78,7 @@ const LEGACY_FALLBACK_DIAGNOSTIC =
 const DEFAULT_POLICY: ReviewRemediationRerunPolicy = {
     schema_version: 1,
     policy_id: 'baseline_bound_remediation_rerun_v1',
+    private_test_review_preservation: true,
     rules: {
         leaf_test: { strategy: 'current_review_only' },
         structural_test: {
@@ -116,6 +122,8 @@ export function cloneReviewRemediationRerunPolicy(
     return {
         schema_version: policy.schema_version,
         policy_id: policy.policy_id,
+        ...(Object.prototype.hasOwnProperty.call(policy, PRIVATE_TEST_PRESERVATION_KEY)
+            ? { private_test_review_preservation: policy.private_test_review_preservation } : {}),
         rules: Object.fromEntries(
             REVIEW_REMEDIATION_DELTA_CATEGORIES.map((category) => [
                 category,
@@ -131,6 +139,7 @@ export function buildDefaultReviewRemediationRerunPolicy(): ReviewRemediationRer
 
 function buildLegacyFallbackPolicy(): ReviewRemediationRerunPolicy {
     const policy = buildDefaultReviewRemediationRerunPolicy();
+    delete policy.private_test_review_preservation;
     for (const category of REVIEW_REMEDIATION_DELTA_CATEGORIES) {
         policy.rules[category] = {
             strategy: 'affected_dependent_reviews',
@@ -163,7 +172,12 @@ export function getReviewRemediationRerunPolicyViolations(value: unknown): strin
     if (!isPlainRecord(value)) {
         return ['review_remediation_rerun_policy must be a JSON object.'];
     }
-    validateExactKeys(value, POLICY_KEYS, 'review_remediation_rerun_policy', violations);
+    validateExactKeys(value, Object.prototype.hasOwnProperty.call(value, PRIVATE_TEST_PRESERVATION_KEY)
+        ? [...POLICY_KEYS, PRIVATE_TEST_PRESERVATION_KEY] : POLICY_KEYS, 'review_remediation_rerun_policy', violations);
+    if (Object.prototype.hasOwnProperty.call(value, PRIVATE_TEST_PRESERVATION_KEY)
+        && typeof value.private_test_review_preservation !== 'boolean') {
+        violations.push('review_remediation_rerun_policy.private_test_review_preservation must be a boolean.');
+    }
     if (value.schema_version !== 1) {
         violations.push('review_remediation_rerun_policy.schema_version must be 1.');
     }
@@ -300,6 +314,7 @@ export function resolveReviewRemediationRerunLanes(options: {
     requiredReviews: Record<string, boolean>;
     reviewExecutionPolicyMode: EffectiveReviewExecutionPolicyMode;
     reviewDependencyGraph?: CompiledReviewDependencyGraph | null;
+    fileDeltaCategories?: readonly ReviewRemediationDeltaCategory[];
     /**
      * The baseline belongs to a review that passed: no failed review owes a rerun, so a rule that reruns only
      * the failed review selects nothing and the baseline review repeats only when the fix reaches its scope.
@@ -321,7 +336,16 @@ export function resolveReviewRemediationRerunLanes(options: {
     if (!currentReviewType) {
         throw new Error('Review remediation rerun policy requires the baseline review type.');
     }
-    const rule = policy.rules[options.category];
+    // Per-file categories are reconstructed by the authenticated recovery callers.
+    // A mixed private delta may have an aggregate "ambiguous" category; broad or
+    // unproved deltas must continue to use the frozen category rule.
+    const privateTestPreservation = policy.private_test_review_preservation === true
+        && currentReviewType === 'test'
+        && (PRIVATE_TEST_CATEGORIES.has(options.category) || options.category === 'ambiguous')
+        && Array.isArray(options.fileDeltaCategories) && options.fileDeltaCategories.length > 0
+        && Array.from(options.fileDeltaCategories).every(category => PRIVATE_TEST_CATEGORIES.has(category));
+    const rule: ReviewRemediationRerunRule = privateTestPreservation
+        ? { strategy: 'current_review_only' } : policy.rules[options.category];
     let orderedRerunLanes: string[];
     let omittedConfiguredLanes: string[] = [];
     let fallbackToAllRequired = false;
@@ -347,7 +371,9 @@ export function resolveReviewRemediationRerunLanes(options: {
             fallbackToAllRequired = true;
         }
     }
-    const constituentSelections = [...new Set(options.constituentCategories || [])]
+    // Authenticated private test preservation is already the whole test-only decision; composing the
+    // per-category rules again would reopen the lanes that preservation keeps.
+    const constituentSelections = privateTestPreservation ? [] : [...new Set(options.constituentCategories || [])]
         .filter(category => category !== options.category)
         .map(category => resolveReviewRemediationRerunLanes({ ...options, category, constituentCategories: undefined }));
     if (constituentSelections.length > 0) {
@@ -405,7 +431,9 @@ export function resolveReviewRemediationRerunLanes(options: {
                 : rule.strategy === 'current_review_only'
                     ? options.reviewDependencyGraph && orderedRerunLanes.length > 1
                         ? `remediation starts at '${currentReviewType}' and expands through affected downstream graph lanes`
-                        : `leaf remediation remains on current review '${currentReviewType}'`
+                        : privateTestPreservation
+                            ? 'authenticated private test remediation remains on current test review'
+                            : `leaf remediation remains on current review '${currentReviewType}'`
                     : rule.ordered_rerun_lanes === REVIEW_REMEDIATION_ALL_REQUIRED_LANES
                         ? 'broad or uncertain remediation expands to every currently required review lane'
                         : 'selected the configured affected dependent review lanes'

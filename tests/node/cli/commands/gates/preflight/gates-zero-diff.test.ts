@@ -76,7 +76,8 @@ function combinedCliOutput(result: ReturnType<typeof spawnSync>): string {
 }
 
 function readPrintedCommand(output: string): string {
-    const match = /^  Command: (.+)$/mu.exec(output);
+    // The default answer states one action; with --verbose the gate command follows as the single-step detail.
+    const match = /^(?:Commands|Single-step alternative):\n {2}[^\n]+?: (node [^\n]+)$/mu.exec(output);
     assert.ok(match, output);
     return match[1].trim();
 }
@@ -631,8 +632,13 @@ describe('cli/commands/gates', () => {
         });
         assert.equal(noOpResult.exitCode, 0);
 
-        // Execute the exact closeout command printed by next-step through the CLI boundary.
-        const nextStepResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--repo-root', '.']);
+        // The default answer states the closeout composite; the gate it covers is printed with --verbose.
+        const statedResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--repo-root', '.']);
+        const statedOutput = combinedCliOutput(statedResult);
+        assert.equal(statedResult.status, 0, statedOutput);
+        assert.match(statedOutput, new RegExp(`^Run closeout: node garda-agent-orchestrator/bin/garda\\.js task "${taskId}" finish `, 'mu'));
+        // Execute the exact closeout gate command printed by next-step through the CLI boundary.
+        const nextStepResult = runCli(repoRoot, cliPath, ['next-step', taskId, '--verbose', '--repo-root', '.']);
         const nextStepOutput = combinedCliOutput(nextStepResult);
         assert.equal(nextStepResult.status, 0, nextStepOutput);
         const printedCommand = readPrintedCommand(nextStepOutput);

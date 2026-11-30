@@ -107,6 +107,7 @@ describe('runInit', () => {
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/00-core.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/15-project-memory.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/40-command-reference.md')));
+            assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/90-review-trigger-matrix.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/80-task-workflow.md')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/docs/agent-rules/90-skill-catalog.md')));
         } finally {
@@ -458,7 +459,9 @@ describe('runInit', () => {
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/config')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/skills')));
             assert.ok(fs.existsSync(path.join(bundleRoot, 'live/schemas/review-findings-report.schema.json')));
-            assert.ok(fs.existsSync(path.join(bundleRoot, 'live/skills/orchestration/skill.json')));
+            assert.ok(fs.existsSync(path.join(bundleRoot, 'live/skills/code-review/skill.json')));
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'live/skills/orchestration')), 'retired baseline skill is not shipped');
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'live/skills/orchestration-depth1')), 'retired baseline skill is not shipped');
             assert.deepEqual(
                 JSON.parse(fs.readFileSync(
                     path.join(bundleRoot, 'live/schemas/review-findings-report.schema.json'),
@@ -681,7 +684,7 @@ describe('runInit', () => {
                 path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-commands.md'),
                 'utf8'
             );
-            const fullSuiteSection = extractMarkdownSection(discovery, 'Suggested Full-Suite Validation Commands (Candidates)');
+            const fullSuiteSection = extractMarkdownSection(discovery, 'Suggested Task Test Validation Commands (Candidates)');
             const compileSection = extractMarkdownSection(discovery, 'Suggested Compile Gate Commands (Heuristic)');
 
             assert.equal(workflowConfig.full_suite_validation.command, UNCONFIGURED_FULL_SUITE_VALIDATION_COMMAND);

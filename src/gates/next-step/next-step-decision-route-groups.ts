@@ -1,3 +1,4 @@
+import type { NextStepRouteDecision } from './next-step-progress-invariant';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { resolveParentAuditNavigation } from '../parent-audit/parent-audit-navigation';
@@ -71,6 +72,10 @@ import {
     type NextStepStartupRouteOptions
 } from './next-step-startup-routing';
 import {
+    attachNextStepCommandExecution,
+    type NextStepClassifyChangeArguments
+} from './next-step-command-execution';
+import {
     resolveNextStepPreGuardRoute,
     type NextStepOptionalSkillActivationRoutingOptions,
     type NextStepPreGuardRoutingOptions
@@ -104,6 +109,8 @@ export interface NextStepDecisionRoutePayload {
     presentArtifacts?: NextStepArtifactState[];
     reviewCycleBlock?: NextStepReviewCycleBlock | null;
     finalReport?: NextStepFinalReportSummary | null;
+    /** Set at the producing site for an operator decision its gate name does not imply (see the progress invariant). */
+    decision?: NextStepRouteDecision | null;
 }
 
 function hasTerminalDiscardResetEvidence(options: {
@@ -162,6 +169,8 @@ export function resolveCompletedCloseoutDecisionRoute(options: {
     finalReportContractBlocker: string;
     finalReport: NextStepFinalReportSummary | null;
     taskAuditCommand: string;
+    /** The task the audit command is bound to; materializing the final closeout is then a mechanical step. */
+    taskAuditTaskId?: string;
     missingArtifacts: NextStepArtifactState[];
 }): NextStepDecisionRoutePayload | null {
     if (!options.completionGatePassed || !options.latestCompletionCurrent) {
@@ -175,6 +184,12 @@ export function resolveCompletedCloseoutDecisionRoute(options: {
         finalReport: options.finalReport,
         taskAuditCommand: options.taskAuditCommand
     });
+    if (options.taskAuditTaskId && route.status === 'READY' && route.nextGate === 'task-audit-summary'
+        && route.commands.length === 1) {
+        attachNextStepCommandExecution(route.commands[0], 'mechanical', {
+            operation_id: 'task-audit-summary', arguments: { task_id: options.taskAuditTaskId }
+        });
+    }
     return {
         status: route.status,
         nextGate: route.nextGate,
@@ -182,7 +197,9 @@ export function resolveCompletedCloseoutDecisionRoute(options: {
         reason: route.reason,
         commands: route.commands,
         missingArtifacts: route.status === 'DONE' ? [] : options.missingArtifacts,
-        finalReport: route.finalReport as NextStepFinalReportSummary | null
+        finalReport: route.finalReport as NextStepFinalReportSummary | null,
+        // The producing route alone knows it is an operator decision: dropping the marker turns it into a dead end.
+        decision: route.decision ?? null
     };
 }
 
@@ -207,6 +224,8 @@ interface FailedGateRecoveryDecision {
     reason: string;
     command?: string | null;
     label?: string | null;
+    /** The recorded cause is gone: keep every other route, then re-offer classify-change with this title and reason. */
+    resolvedFailure?: boolean;
 }
 
 export function resolveClassifyDecisionRoute(options: {
@@ -216,11 +235,15 @@ export function resolveClassifyDecisionRoute(options: {
     resolveStrictDecompositionRoute: () => NextStepDecisionRoutePayload | null;
     resolveProtectedScopeRoute: () => NextStepDecisionRoutePayload | null;
     buildClassifyCommand: () => string;
+    /** Same command plus typed arguments; preferred so a composite runner never reads the command text. */
+    buildClassifyInvocation?: () => { command: string; arguments: NextStepClassifyChangeArguments | null };
 }): NextStepDecisionRoutePayload | null {
     if (options.preflightExists && options.classifyChangePassed) {
         return null;
     }
-    const failedGateRecovery = options.readFailedGateRecovery();
+    const recordedFailure = options.readFailedGateRecovery();
+    const resolvedFailure = recordedFailure?.resolvedFailure ? recordedFailure : null;
+    const failedGateRecovery = resolvedFailure ? null : recordedFailure;
     if (failedGateRecovery) {
         return {
             status: 'BLOCKED',
@@ -245,13 +268,20 @@ export function resolveClassifyDecisionRoute(options: {
     if (protectedScopeRoute) {
         return protectedScopeRoute;
     }
+    const invocation = options.buildClassifyInvocation?.() ?? null;
+    const classifyCommand = buildCommand('Classify changed files', invocation?.command ?? options.buildClassifyCommand());
     return {
         status: 'BLOCKED',
         nextGate: 'classify-change',
-        title: 'Classify the task scope.',
-        reason: 'No current preflight artifact exists, so required reviews and compile scope are unknown.',
+        title: resolvedFailure?.title ?? 'Classify the task scope.',
+        reason: resolvedFailure?.reason ?? 'No current preflight artifact exists, so required reviews and compile scope are unknown.',
         commands: [
-            buildCommand('Classify changed files', options.buildClassifyCommand())
+            invocation?.arguments
+                ? attachNextStepCommandExecution(classifyCommand, 'mechanical', {
+                    operation_id: 'classify-change',
+                    arguments: invocation.arguments
+                })
+                : classifyCommand
         ]
     };
 }
@@ -359,16 +389,7 @@ export function resolvePendingOptionalSkillDecisionRoute(
 export function resolveFullSuiteDecisionRoute(
     options: NextStepFullSuiteValidationRoutingOptions
 ): NextStepDecisionRoutePayload | null {
-    const route = resolveNextStepFullSuiteValidationRoute(options);
-    return route
-        ? {
-            status: route.status,
-            nextGate: route.nextGate,
-            title: route.title,
-            reason: route.reason,
-            commands: route.commands
-        }
-        : null;
+    return resolveNextStepFullSuiteValidationRoute(options);
 }
 
 export function resolveDelegatedReviewDecisionRoute(
@@ -475,18 +496,18 @@ function resolveCompletedFullSuiteRepairWipRestoreRoute(options: {
     return {
             status: 'BLOCKED',
             nextGate: 'restore-full-suite-repair-wip',
-            title: 'Restore suspended full-suite repair WIP before resuming parent.',
+            title: 'Restore suspended task test repair WIP before resuming parent.',
             reason:
-                `All linked full-suite repair children are DONE (${childTaskIds.join(', ')}) and materialized repair evidence is current. ` +
-                'Restore the suspended parent WIP before running parent classify, compile, review, full-suite, completion, or final closeout gates. ' +
+                `All linked task test repair children are DONE (${childTaskIds.join(', ')}) and materialized repair evidence is current. ` +
+                'Restore the suspended parent WIP before running parent classify, compile, review, task test validation, completion, or final closeout gates. ' +
                 'The restore gate validates manifest paths, artifact hashes, stale base, tracked workspace cleanliness, and untracked target conflicts before applying the parent WIP.',
             commands: [
                 buildCommand(
-                    'Dry-run full-suite repair WIP restore',
+                    'Dry-run task test repair WIP restore',
                     `${options.cliPrefix} gate restore-full-suite-repair-wip ${restoreBindingFlags} --manifest-path "${evidence.wip_manifest_path}" --dry-run --repo-root "."`
                 ),
                 buildCommand(
-                    'Restore full-suite repair WIP and resume parent',
+                    'Restore task test repair WIP and resume parent',
                     `${options.cliPrefix} gate restore-full-suite-repair-wip ${restoreBindingFlags} --manifest-path "${evidence.wip_manifest_path}" --repo-root "."`
                 )
             ],
@@ -662,6 +683,23 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
         };
     }
 
+    // A decomposed timeout-repair parent must restore its authenticated suspended WIP
+    // before parent acceptance inspects that restore. The restore gate still qualifies
+    // every completed child SOURCE, manifest binding and workspace conflict itself.
+    if (isTaskQueueDecomposedStatus(taskQueueStatus) && permanentSplitRequiredLatchEvidence?.valid
+        && permanentSplitRequiredLatchEvidence.guard_kind === 'full_suite_repair') {
+        const repairRestoreRoute = resolveCompletedFullSuiteRepairWipRestoreRoute({
+            repoRoot: options.repoRoot,
+            reviewsRoot: options.reviewsRoot,
+            taskId: options.taskId,
+            cliPrefix: options.cliPrefix,
+            taskEntries: options.taskEntries,
+            taskEntry: options.taskEntry,
+            fullSuiteArtifactPath: options.fullSuiteArtifactPath
+        });
+        if (repairRestoreRoute) return { ...repairRestoreRoute, presentArtifacts: options.corePresentArtifacts };
+    }
+
     const parentAuditRoute = resolveParentAuditNavigation(options);
     if (parentAuditRoute) return { ...parentAuditRoute, presentArtifacts: options.corePresentArtifacts };
 
@@ -693,8 +731,8 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
                 if (latchEvidence.valid && evidence.materialized) {
                     return {
                         status: 'BLOCKED', nextGate: 'child-task',
-                        title: 'Continue the linked full-suite repair task.',
-                        reason: `The authenticated full-suite repair handoff contains one independent child (${repairChildTaskId}). `
+                        title: 'Continue the linked task test repair task.',
+                        reason: `The authenticated task test repair handoff contains one independent child (${repairChildTaskId}). `
                             + 'Parent WIP remains suspended and the repair latch remains active until the child is DONE and parent WIP is restored. '
                             + 'Continue the child, then return to the parent navigator; passing validation is still required before DONE.',
                         commands: [buildContinueChildCommand(options.cliPrefix, { taskId: repairChildTaskId })!],
@@ -944,23 +982,6 @@ export function resolveTaskQueueTerminalDecisionRoute(options: {
         const tasksToComplete = completionState?.hasLinkedChildren && completionState.complete
             ? [...new Set([...completionState.completedDecomposedTaskIds, options.taskId])]
             : [];
-        if (completionState?.hasLinkedChildren && completionState.complete) {
-            const repairRestoreRoute = resolveCompletedFullSuiteRepairWipRestoreRoute({
-                repoRoot: options.repoRoot,
-                reviewsRoot: options.reviewsRoot,
-                taskId: options.taskId,
-                cliPrefix: options.cliPrefix,
-                taskEntries: options.taskEntries,
-                taskEntry: options.taskEntry,
-                fullSuiteArtifactPath: options.fullSuiteArtifactPath
-            });
-            if (repairRestoreRoute) {
-                return {
-                    ...repairRestoreRoute,
-                    presentArtifacts: options.corePresentArtifacts
-                };
-            }
-        }
         const syncResult = tasksToComplete.length > 0
             ? effects.run({
                 kind: 'complete-decomposed-parents',

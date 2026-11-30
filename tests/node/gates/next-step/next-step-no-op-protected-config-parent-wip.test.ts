@@ -501,4 +501,41 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
         const result = readiness(fixture);
         assert.equal(result.ready, false, result.reason);
     });
+
+    // T-469 item 7(c): a replaced older copy must not lend the zero-diff policy refresh its intent.
+    it('a zero-diff refresh over a replaced older preflight copy never takes the copy intent', () => {
+        const fixture = makeChild({ recordNoOp: false });
+        const olderBytes = fs.readFileSync(fixture.preflightPath);
+        const classifiedIntent = 'Audit the child with the later classified wording';
+        runClassifyChangeCommand({
+            repoRoot: fixture.repoRoot, taskId: TASK_ID, taskIntent: classifiedIntent,
+            changedFiles: [CHILD_FILE], outputPath: fixture.preflightPath, emitMetrics: false
+        });
+        const rules = runLoadRulePackCommand({
+            repoRoot: fixture.repoRoot, taskId: TASK_ID, stage: 'POST_PREFLIGHT', preflightPath: fixture.preflightPath,
+            loadedRuleFiles: ['00-core.md', '15-project-memory.md', '30-code-style.md',
+                '35-strict-coding-rules.md', '40-commands.md', '50-structure-and-docs.md',
+                '70-security.md', '80-task-workflow.md', '90-skill-catalog.md'],
+            emitMetrics: false
+        });
+        assert.equal(rules.exitCode, 0, rules.outputLines.join('\n'));
+        assert.equal(runRecordNoOpCommand({
+            repoRoot: fixture.repoRoot, taskId: TASK_ID, classification: 'ALREADY_DONE', preflightPath: fixture.preflightPath,
+            reason: 'The child source is already committed; the protected parent diff remains unchanged.', emitMetrics: false
+        }).exitCode, 0);
+        const intentOf = (command: string) => { const argv = splitCommandLine(command); return argv[argv.indexOf('--task-intent') + 1]; };
+        const current = resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
+        assert.equal(current.next_gate, 'classify-change', current.reason);
+        assert.ok(current.commands[0].command.includes('--use-staged'), current.commands[0].command);
+        assert.equal(intentOf(current.commands[0].command), classifiedIntent);
+
+        // A real earlier output of the product: a valid snapshot, the earlier wording, still zero-diff refresh-eligible.
+        fs.writeFileSync(fixture.preflightPath, olderBytes);
+        const replaced = resolveNextStep({ repoRoot: fixture.repoRoot, taskId: TASK_ID });
+        const offered = replaced.commands.filter(entry => / gate classify-change /u.test(entry.command));
+        assert.ok(offered.length, `${replaced.next_gate}: ${replaced.reason}`);
+        for (const entry of offered) assert.equal(intentOf(entry.command), classifiedIntent, `${replaced.title} ${replaced.reason} ${entry.command}`);
+        assert.ok(offered.every(entry => !entry.command.includes('--use-staged')),
+            'the classified bytes are restored before any zero-diff policy refresh');
+    });
 });

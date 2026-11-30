@@ -9,6 +9,7 @@ import {
 import type { TaskCycleBindingSnapshot } from '../task-events-summary/task-events-summary';
 import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../task-mode/no-op';
 import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../full-suite/full-suite-validation-results';
+import { readRecordedFailuresResolvedOnRecheck } from '../full-suite/recorded-out-of-scope-failures';
 import { buildDomainScopeFingerprints } from '../scope/domain-scope-fingerprints';
 import { buildScopeContentFingerprint } from '../compile/compile-gate';
 import {
@@ -89,6 +90,7 @@ export interface BuildFinalCloseoutArtifactInput {
     commitCommandTemplate: string;
     commitCommandSuggestion: string;
     workspaceSnapshotRequest?: WorkspaceSnapshotRequest;
+    recoveredContentHash?: string | null;
 }
 
 function readTaskModePlannedChangedFiles(taskMode: Record<string, unknown> | null): string[] {
@@ -424,6 +426,10 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
     const closeoutScopeSnapshot = readAuditedCloseoutScopeSnapshot(
         input.repoRoot, input.changedFiles, authenticatedWorkspaceSnapshotRequest
     );
+    if (input.auditStatus === 'PASS' && input.recoveredContentHash
+        && closeoutScopeSnapshot?.scope_content_sha256 !== input.recoveredContentHash) {
+        throw new Error('Accepted scope could not be verified while rebuilding final closeout. Retry the task audit.');
+    }
     const plannedChangedFiles = readTaskModePlannedChangedFiles(input.taskMode);
     const dirtyWorkspaceBaselineChangedFiles = readTaskModeDirtyWorkspaceBaselineChangedFiles(input.taskMode);
     const preflightChangedFiles = readPreflightChangedFiles(input.preflight);
@@ -468,6 +474,11 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
     const knownNonBlockingSignals = collectKnownNonBlockingSignals({
         projectMemory
     });
+    // A recorded failure that passed on its one recheck in the materialize step needs no follow-up; the report names both events.
+    for (const { record, event_sha256 } of readRecordedFailuresResolvedOnRecheck(input.repoRoot, input.taskId)) {
+        knownNonBlockingSignals.push({ id: `recorded_failure_passed_on_recheck:${record.failure_event_sha256}`, source: 'recorded-failure-recheck',
+            action_required: false, summary: `Test command '${record.command}' failed, then passed on recheck (failure event ${record.failure_event_sha256}; recheck event ${event_sha256}); no follow-up task.` });
+    }
     const fullSuiteTimeoutSummary = buildFullSuiteTimeoutSummary(input.fullSuiteValidation);
     const workflowConfigAuditSummary = buildWorkflowConfigAuditSummary(input);
     const noOpEvidence = !input.currentCycle

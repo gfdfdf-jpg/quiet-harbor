@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { getRepoRoot } from '../../../scripts/node-foundation/build';
+import { isGardaPackageRoot, looksLikeSourceCheckout } from '../../../src/bin/garda/root-discovery';
 import { withPackageRootLock } from '../../../scripts/node-foundation/release-validation/package-root-lock';
 import {
     extractManagedBlockFromContent,
@@ -48,7 +50,7 @@ const PACKAGE_SURFACE_ITEMS = loadPackageSurfaceItems(findRepoRoot(__dirname));
 
 function loadBuildFixtureItems(repoRoot: string): readonly string[] {
     const items = new Set<string>(loadPackageSurfaceItems(repoRoot));
-    items.delete('dist');
+    for (const item of items) if (item.startsWith('dist/')) items.delete(item);
     items.delete('bin');
     items.add('src');
     items.add('scripts/node-foundation');
@@ -59,7 +61,7 @@ function loadBuildFixtureItems(repoRoot: string): readonly string[] {
 
 function copyPathSet(sourceRoot: string, targetRoot: string, relativePaths: readonly string[]): void {
     fs.mkdirSync(targetRoot, { recursive: true });
-    for (const relativePath of relativePaths) {
+    for (const relativePath of relativePaths.flatMap(item => item.includes('*') ? fs.globSync(item, { cwd: sourceRoot }) : [item])) {
         fs.cpSync(path.join(sourceRoot, relativePath), path.join(targetRoot, relativePath), { recursive: true });
     }
 }
@@ -90,8 +92,16 @@ function readJson(filePath: string): Record<string, unknown> {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
+function loadBundleModule<T>(packageRoot: string, entry: string): T {
+    const runtime = path.join(packageRoot, 'dist', 'src');
+    const loader = requireFromTest(path.join(runtime, 'bin', 'garda', 'derivation-source-receipts.js')) as {
+        loadRuntimeBundle(root: string, id: string): unknown;
+    };
+    return loader.loadRuntimeBundle(runtime, entry) as T;
+}
+
 function buildPackagingEnv(): NodeJS.ProcessEnv {
-    return { ...process.env };
+    return { ...process.env, GARDA_NO_DELEGATE: '' };
 }
 
 function syncGeneratedCliEntrypoint(repoRoot: string): void {
@@ -124,7 +134,7 @@ function buildPublishRuntimeInRepo(repoRoot: string): void {
     syncGeneratedCliEntrypoint(repoRoot);
 }
 
-test('published runtime works when the package is executed from node_modules', () => {
+test('published runtime works when the package is executed from node_modules', async (t) => {
     const repoRoot = getRepoRoot();
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-publish-runtime-'));
     const fixtureRoot = path.join(tempRoot, 'package-fixture');
@@ -141,6 +151,33 @@ test('published runtime works when the package is executed from node_modules', (
         assert.ok(!fs.existsSync(path.join(packageRoot, 'src')), 'published package surface must exclude src');
         assert.ok(!fs.existsSync(path.join(packageRoot, 'tests')), 'published package surface must exclude tests');
         fs.mkdirSync(workspaceRoot, { recursive: true });
+        const marker = path.join(tempRoot, 'untrusted-executed');
+        writeTextFile(path.join(workspaceRoot, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator', version: '9.9.9' }));
+        writeTextFile(path.join(workspaceRoot, 'VERSION'), '9.9.9\n');
+        writeTextFile(path.join(workspaceRoot, 'bin', 'garda.js'),
+            `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'unexpected execution');\nprocess.exit(72);\n`);
+        writeTextFile(path.join(workspaceRoot, 'src', 'bin', 'garda.ts'), '// Untrusted fixture.\n');
+        fs.mkdirSync(path.join(workspaceRoot, 'tests', 'node'), { recursive: true });
+        fs.mkdirSync(path.join(workspaceRoot, 'scripts', 'node-foundation'), { recursive: true });
+        assert.equal(isGardaPackageRoot(workspaceRoot), true);
+        assert.equal(looksLikeSourceCheckout(workspaceRoot), true);
+        await t.test('T-196 published runtime keeps help and version local in hostile cwd', () => {
+            const expectedVersion = readJson(path.join(packageRoot, 'package.json')).version;
+            for (const command of ['--help', '--version']) {
+                const result = childProcess.spawnSync(process.execPath,
+                    [path.join(packageRoot, 'bin', 'garda.js'), command, '--target-root', workspaceRoot], {
+                        cwd: workspaceRoot, encoding: 'utf8', timeout: 30_000,
+                        windowsHide: true, env: buildPackagingEnv()
+                    });
+                assert.equal(result.error, undefined);
+                assert.equal(result.status, 0, result.stderr || result.stdout);
+                if (command === '--version') assert.equal(result.stdout.trim(), expectedVersion);
+                else assert.match(result.stdout, /Usage:/u);
+                assert.equal(fs.existsSync(marker), false, 'published runtime must not execute discovered code');
+            }
+            console.log(`PUBLISH_RUNTIME_PROVENANCE platform=${process.platform} os_release=${os.release()} `
+                + `arch=${process.arch} node=${process.versions.node} package_version=${String(expectedVersion)}`);
+        });
 
         const remediationModules = [
             'review-remediation-baseline.js',
@@ -150,12 +187,76 @@ test('published runtime works when the package is executed from node_modules', (
             'review-remediation-validation-evidence.js',
             'review-remediation-recovery-routing.js'
         ];
-        for (const moduleName of remediationModules) {
-            assert.ok(
-                fs.existsSync(path.join(packageRoot, 'dist', 'src', 'gates', 'review-remediation', moduleName)),
-                `published package must materialize ${moduleName}`
-            );
-        }
+        const bundlePath = path.join(packageRoot, 'dist', 'src', 'garda-runtime.js');
+        const bundle = readJson(path.join(packageRoot, 'dist', 'publish-runtime-manifest.json')).bundle as {
+            sha256: string; modules: string[];
+        };
+        assert.equal(createHash('sha256').update(fs.readFileSync(bundlePath)).digest('hex'), bundle.sha256);
+        assert.deepEqual(Object.keys(requireFromTest(bundlePath)).sort(), bundle.modules);
+        for (const moduleName of remediationModules)
+            assert.ok(bundle.modules.includes('gates/review-remediation/' + moduleName), `published bundle must contain ${moduleName}`);
+        await t.test('bundle authority binds native source and the executing module instance', () => {
+            const code = `
+                const assert = require('node:assert/strict');
+                const fs = require('node:fs');
+                const path = require('node:path');
+                const root = fs.realpathSync.native(process.argv[1]);
+                const bundle = path.join(root, 'garda-runtime.js');
+                const entry = 'core/loaded-code-identity.js';
+                require(path.join(root, 'bin/garda/compile-cache.js'));
+                const loader = require(path.join(root, 'bin/garda/derivation-source-receipts.js'));
+                const identity = loader.loadRuntimeBundle(root, entry);
+                const bind = () => identity.captureLoadedCodeClosure('package-bundle-test', [path.join(root, entry)]);
+                const authority = bind();
+                authority.assertCurrent();
+                const running = require.cache[bundle];
+                delete require.cache[bundle];
+                assert.throws(() => authority.assertCurrent(), /bundle instance changed/u);
+                require.cache[bundle] = running;
+                const original = fs.readFileSync(bundle);
+                try {
+                    fs.appendFileSync(bundle, '\\n// changed after load\\n');
+                    assert.throws(bind, /differs from current executable bytes/u);
+                    assert.throws(() => authority.assertCurrent(), /changed before publication/u);
+                } finally { fs.writeFileSync(bundle, original); }
+            `;
+            const env = buildPackagingEnv();
+            delete env.NODE_OPTIONS;
+            env.NODE_COMPILE_CACHE = path.join(tempRoot, 'bundle-cache');
+            const runtime = path.dirname(bundlePath);
+            const verify = () => childProcess.spawnSync(process.execPath, ['-e', code, runtime],
+                { cwd: workspaceRoot, encoding: 'utf8', env, windowsHide: true });
+            const verified = verify();
+            assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+            assert.deepEqual(fs.globSync('**/garda-vm-*', { cwd: env.NODE_COMPILE_CACHE }), [],
+                'the bundle has no Garda-owned code cache');
+            const published = fs.readFileSync(bundlePath);
+            try {
+                // A stale bundle beside the current manifest is refused before it runs.
+                fs.appendFileSync(bundlePath, '\n// stale bundle\n');
+                const stale = verify();
+                assert.notEqual(stale.status, 0);
+                assert.match(stale.stderr, /Runtime bundle differs from its publication manifest/u);
+            } finally { fs.writeFileSync(bundlePath, published); }
+        });
+        await t.test('reviewer check-only forms write no compile cache', () => {
+            for (const form of [
+                ['gate', 'record-review-result', '--check-only', '--task-id', 'T-1', '--review-type', 'code'],
+                ['--offline', 'gate', 'record-review-result', '--task-id', 'T-1', '--review-type', 'code', '--check-only'],
+                ['gate', 'record-review-result', '--check-only=true', '--task-id', 'T-1', '--review-type', 'code']
+            ]) {
+                const home = fs.mkdtempSync(path.join(tempRoot, 'check-only-home-'));
+                const env: NodeJS.ProcessEnv = { ...buildPackagingEnv(), HOME: home, USERPROFILE: home };
+                delete env.NODE_OPTIONS;
+                delete env.NODE_COMPILE_CACHE;
+                delete env.NODE_DISABLE_COMPILE_CACHE;
+                const result = childProcess.spawnSync(process.execPath, [path.join(packageRoot, 'bin', 'garda.js'), ...form],
+                    { cwd: home, encoding: 'utf8', env, windowsHide: true });
+                assert.equal(result.error, undefined);
+                const cache = path.join(home, '.cache', 'garda');
+                assert.deepEqual(fs.existsSync(cache) ? fs.readdirSync(cache, { recursive: true }) : [], [], form.join(' '));
+            }
+        });
         assert.ok(fs.existsSync(path.join(
             packageRoot,
             'template',
@@ -171,22 +272,9 @@ test('published runtime works when the package is executed from node_modules', (
                 validation_result_sha256: string;
             };
         };
-        const sourcePromptModule = requireFromTest(path.join(
-            fixtureRoot,
-            'dist',
-            'src',
-            'gates',
-            'review',
-            'reviewer-findings-prompt-contract.js'
-        )) as PromptModule;
-        const installedPromptModule = requireFromTest(path.join(
-            packageRoot,
-            'dist',
-            'src',
-            'gates',
-            'review',
-            'reviewer-findings-prompt-contract.js'
-        )) as PromptModule;
+        const promptEntry = 'gates/review/reviewer-findings-prompt-contract.js';
+        const sourcePromptModule = loadBundleModule<PromptModule>(fixtureRoot, promptEntry);
+        const installedPromptModule = loadBundleModule<PromptModule>(packageRoot, promptEntry);
         const promptOptions = {
             taskId: 'T-package-parity',
             reviewType: 'code',
@@ -204,22 +292,9 @@ test('published runtime works when the package is executed from node_modules', (
             sourcePromptModule.buildReviewerFindingsOutputTemplateJson(promptOptions)
         );
 
-        const sourceValidationModule = requireFromTest(path.join(
-            fixtureRoot,
-            'dist',
-            'src',
-            'gates',
-            'review',
-            'review-findings-validation-artifact.js'
-        )) as ValidationModule;
-        const installedValidationModule = requireFromTest(path.join(
-            packageRoot,
-            'dist',
-            'src',
-            'gates',
-            'review',
-            'review-findings-validation-artifact.js'
-        )) as ValidationModule;
+        const validationEntry = 'gates/review/review-findings-validation-artifact.js';
+        const sourceValidationModule = loadBundleModule<ValidationModule>(fixtureRoot, validationEntry);
+        const installedValidationModule = loadBundleModule<ValidationModule>(packageRoot, validationEntry);
         const validationOptions = {
             taskId: 'T-package-parity',
             reviewType: 'code',
@@ -242,12 +317,15 @@ test('published runtime works when the package is executed from node_modules', (
             {
                 cwd: workspaceRoot,
                 encoding: 'utf8',
+                timeout: 30_000,
+                windowsHide: true,
                 env: buildPackagingEnv()
             }
         );
 
         assert.equal(result.status, 0, result.stderr || result.stdout);
         assert.match(result.stdout, /GARDA_STATUS/);
+        assert.equal(fs.existsSync(marker), false, 'target-root selects workspace data without candidate execution');
         assert.doesNotMatch(
             `${result.stdout}\n${result.stderr}`,
             /Stripping types is currently unsupported for files under node_modules/i

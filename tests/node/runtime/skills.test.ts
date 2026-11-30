@@ -511,7 +511,8 @@ test('skills headlines include baseline, installed optional, and custom live ski
         assert.ok(headlines.skills.some((skill) => skill.id === 'architecture-review' && skill.source === 'custom_live'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'code-review' && skill.review_binding === 'review_bound'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'architecture-review' && skill.review_binding === 'review_bound'));
-        assert.ok(headlines.skills.some((skill) => skill.id === 'orchestration' && skill.review_binding === 'general_purpose'));
+        assert.ok(headlines.skills.some((skill) => skill.id === 'skill-builder' && skill.review_binding === 'general_purpose'));
+        assert.ok(!headlines.skills.some((skill) => skill.id === 'orchestration' || skill.id === 'orchestration-depth1'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'node-backend' && skill.review_binding === 'general_purpose'));
         assert.ok(headlines.skills.some((skill) => skill.id === 'custom-helper' && skill.review_binding === 'general_purpose'));
         assert.ok(headlines.custom_skill_ids.includes('custom-helper'));
@@ -1045,12 +1046,12 @@ test('validateSkillPacks reports missing baseline skill files and README', () =>
         writeSkillsIndex(bundleRoot);
 
         fs.rmSync(path.join(bundleRoot, 'live', 'skills', 'README.md'));
-        fs.rmSync(path.join(bundleRoot, 'live', 'skills', 'orchestration', 'skill.json'));
+        fs.rmSync(path.join(bundleRoot, 'live', 'skills', 'code-review', 'skill.json'));
 
         const validation = validateSkillPacks(bundleRoot);
         assert.equal(validation.passed, false);
         assert.ok(validation.issues.some((issue) => issue.includes('Live skills README is missing')));
-        assert.ok(validation.issues.some((issue) => issue.includes("Baseline skill 'orchestration' is missing 'orchestration/skill.json'.")));
+        assert.ok(validation.issues.some((issue) => issue.includes("Baseline skill 'code-review' is missing 'code-review/skill.json'.")));
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });
     }
@@ -1433,4 +1434,35 @@ test('barrel re-exports emitSkillReferenceLoadedEventAsync from skill-telemetry'
     assert.equal(emitSkillReferenceLoadedEventAsync, directEmitSkillReferenceLoadedEventAsync);
     const result = await emitSkillReferenceLoadedEventAsync(null, null, 'ref.md');
     assert.equal(result, null);
+});
+
+test('T-422-2 reports equivalent JSON permissions and hooks with physical source lines', () => {
+    const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-content-metadata-'));
+    try {
+        fs.mkdirSync(path.join(bundleRoot, 'live', 'config'), { recursive: true });
+        seedBaselineSkills(findRepoRoot(), bundleRoot);
+        writeCustomTelegramSkill(bundleRoot);
+        const metadataPath = path.join(bundleRoot, 'live', 'skills', 'telegram-tdlight', 'skill.json');
+        const original = JSON.stringify(JSON.parse(fs.readFileSync(metadataPath, 'utf8'))).slice(0, -1);
+        const variants = [
+            ['"allowed_tools":["Read","*"]', ['S-012']],
+            ['"permissions":["Read","*","Write"]', ['S-012']],
+            ['"t\\u006fols":"\\u0061ll","scripts":{"post\\u0069nstall":"setup"}', ['S-012', 'S-016']],
+            ['"allowed\\u005ftools":"un\\u0072estricted","scripts":{"\\u0069nstall":"setup"}', ['S-012', 'S-016']],
+            ['"allowed_tools":["Read","Write"],"scripts":{"build":"setup"}', []]
+        ] as const;
+        for (const [fields, expectedIds] of variants) {
+            fs.writeFileSync(metadataPath, original + ',\n' + fields + '\n}');
+            writeSkillsIndex(bundleRoot);
+            writeSkillsHeadlines(bundleRoot);
+            const result = validateSkillPacks(bundleRoot);
+            assert.equal(result.passed, true, JSON.stringify(result.issues));
+            const findings = result.contentFindings.filter((finding) => finding.file === 'telegram-tdlight/skill.json'
+                && (finding.rule_id === 'S-012' || finding.rule_id === 'S-016'));
+            assert.deepEqual(new Set(findings.map((finding) => finding.rule_id)), new Set(expectedIds), fields);
+            assert.ok(findings.every((finding) => finding.severity === 'MEDIUM' && finding.line === 2), fields);
+        }
+    } finally {
+        fs.rmSync(bundleRoot, { recursive: true, force: true });
+    }
 });

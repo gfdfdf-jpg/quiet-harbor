@@ -11,7 +11,7 @@ import {
     createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead
 } from '../../core/invocation-read-observation';
 import { isPlainRecord } from '../../core/records';
-import { resolveBundleName } from '../../core/constants';
+import { PRIMARY_CLI_NAME, resolveBundleName } from '../../core/constants';
 import { hasSkillEntrypoint } from '../../core/review-capabilities';
 import {
     fileSha256,
@@ -19,6 +19,11 @@ import {
     normalizePath
 } from '../shared/helpers';
 import type { ReviewSkillBinding, ReviewSkillReferenceBinding } from './review-context-artifacts';
+
+import { readSkillContentInputs } from '../../runtime/skill-content-inputs';
+import { scanSkillContent } from '../../runtime/skill-content-scan';
+import { hasCurrentSkillRiskAcceptance } from '../../runtime/skill-content-risk-acceptance';
+import type { ReviewContextLaneBinding } from './review-context-lane';
 
 const REVIEW_SKILL_REFERENCE_LIMITS = Object.freeze({
     max_files: 32,
@@ -62,10 +67,6 @@ function readBoundedSkillInput(filePath: string, owningRoot: string, maximumByte
         readInvocationPathObservation(owningRoot);
         readInvocationPathObservation(filePath);
         const input = readBoundedSkillInputNative(filePath, owningRoot, maximumBytes, label);
-        const content = readInvocationFileContent(filePath, maximumBytes)!;
-        if (content.sha256 !== input.sha256 || content.size !== input.bytes.length) {
-            throw new Error(`${label} identity or contents changed after bounded reading.`);
-        }
         // The checked bytes stay private; each parser receives an isolated copy.
         return Object.freeze(input);
     }).value;
@@ -93,9 +94,13 @@ function readBoundedSkillInputNative(filePath: string, owningRoot: string, maxim
         assertContainedDestination(binding);
         const opened = fs.fstatSync(descriptor, { bigint: true });
         if (inputVersion(opened) !== inputVersion(before)) throw new Error(`${label} identity changed before reading.`);
-        const buffer = Buffer.alloc(Number(before.size) + 1);
-        let bytesRead = 0;
-        while (bytesRead < buffer.length) {
+        const content = readInvocationFileContent(filePath, maximumBytes);
+        if (content && inputVersion(content.identity) !== inputVersion(before)) {
+            throw new Error(`${label} identity changed before reading.`);
+        }
+        const buffer = content ? content.copyBytes() : Buffer.alloc(Number(before.size) + 1);
+        let bytesRead = content ? buffer.length : 0;
+        while (!content && bytesRead < buffer.length) {
             const count = fs.readSync(descriptor, buffer, bytesRead, buffer.length - bytesRead, null);
             if (count === 0) break;
             bytesRead += count;
@@ -107,7 +112,7 @@ function readBoundedSkillInputNative(filePath: string, owningRoot: string, maxim
             throw new Error(`${label} identity or contents changed during bounded reading.`);
         }
         const bytes = buffer.subarray(0, bytesRead);
-        return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+        return { bytes, sha256: content?.sha256 ?? createHash('sha256').update(bytes).digest('hex') };
     } finally {
         fs.closeSync(descriptor);
     }
@@ -177,9 +182,44 @@ function resolveRequiredReferences(skillRoot: string): ReviewSkillReferenceBindi
     };
 }
 
+type SkillLaneIdentity = Pick<ReviewContextLaneBinding, 'review_type' | 'built_in'>;
+
+function captureContentBinding(options: { repoRoot: string; skillRoot: string; skillPath: string; skillId: string;
+    lane?: SkillLaneIdentity; references?: ReviewSkillReferenceBinding }) {
+    const inputs = readSkillContentInputs(options.skillRoot);
+    const primary = inputs.files.find(input => input.path === path.basename(options.skillPath));
+    const referenceInputs = inputs.files.filter(input => input.path.startsWith('references/'));
+    if (!primary || referenceInputs.length !== (options.references?.required_references.length ?? 0)
+        || options.references && (inputs.files.find(input => input.path === 'skill.json')?.sha256 !== options.references.metadata_sha256
+            || options.references.required_references.some(reference => !referenceInputs.some(input =>
+                normalizePath(path.join(options.skillRoot, input.path)) === reference.reference_path
+                && input.sha256 === reference.reference_sha256 && input.bytes === reference.reference_bytes)))) {
+        throw new Error('Review skill inputs changed during bounded binding capture.');
+    }
+    const highIds = [...new Set(scanSkillContent(inputs.files).filter(finding => finding.severity === 'HIGH')
+        .map(finding => finding.rule_id))].sort();
+    const accepted = highIds.length > 0 && Boolean(options.lane) && hasCurrentSkillRiskAcceptance({
+        repoRoot: options.repoRoot, bundleRoot: path.join(options.repoRoot, resolveBundleName()),
+        reviewId: options.lane!.review_type, skillId: options.skillId,
+        contentSha256: inputs.content_sha256, findingIds: highIds
+    });
+    if (highIds.length && !accepted) {
+        const command = `${PRIMARY_CLI_NAME} review-catalog update ${options.lane?.review_type ?? '<immutable-review-id>'} --skill-id ${options.skillId} --accept-risk ${highIds.join(',')}`;
+        throw new Error(`Custom review skill HIGH findings ${highIds.join(',')} lack exact-content operator acceptance. `
+            + `Operator preview: ${command}; then use separate native --confirm and --apply phases after reviewing the digest. `
+            + 'Active agent tasks cannot self-confirm risk.');
+    }
+    return { entrypointSha256: primary.sha256, scan: {
+        schema_version: 1 as const, content_sha256: inputs.content_sha256,
+        high_finding_ids: highIds, risk_accepted: accepted,
+        inputs: inputs.files.map(input => ({ relative_path: input.path, sha256: input.sha256, bytes: input.bytes }))
+    } };
+}
+
 export function resolveCatalogReviewSkillBinding(
     skillIds: readonly string[],
-    repoRoot: string
+    repoRoot: string,
+    lane?: SkillLaneIdentity
 ): ReviewSkillBinding {
     const candidates = [...skillIds];
     const resolvedRepoRoot = path.resolve(repoRoot);
@@ -232,13 +272,17 @@ export function resolveCatalogReviewSkillBinding(
         );
     }
     const referenceBinding = resolveRequiredReferences(skillRoot);
+    const captured = lane && lane.built_in !== true ? captureContentBinding({
+        repoRoot: resolvedRepoRoot, skillRoot, skillPath, skillId, lane, references: referenceBinding
+    }) : undefined;
     return {
         skill_id: skillId,
         skill_path: normalizePath(skillPath),
-        skill_sha256: fileSha256(skillPath),
+        skill_sha256: captured?.entrypointSha256 ?? fileSha256(skillPath),
         skill_directory_path: normalizePath(skillRoot),
         skill_entrypoint_exists: true,
         candidate_skill_ids: candidates,
-        ...(referenceBinding ? { reference_binding: referenceBinding } : {})
+        ...(referenceBinding ? { reference_binding: referenceBinding } : {}),
+        ...(lane && lane.built_in !== true ? { content_scan: captured!.scan } : {})
     };
 }

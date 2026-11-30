@@ -15,7 +15,8 @@ import { withNextStepMeasurement, type NextStepMeasurement } from '../../../../s
 import { beginClosedReviewVerifiedPass } from '../../../../src/gate-runtime/timeline/task-closed-review-query';
 import { joinOrchestratorPath } from '../../../../src/core/orchestrator-paths';
 import { resolveNextStep } from '../../../../src/gates/next-step';
-import { captureClosedReviewGate } from '../../../../src/gates/review-attempts/review-closed-cycle-capture';
+import { captureClosedReviewGate, readCapturedClosedReviewGuard } from '../../../../src/gates/review-attempts/review-closed-cycle-capture';
+import { readNormalizedReviewCycleGuardConfig } from '../../../../src/gates/next-step/next-step-review-cycle-guard-config';
 import { publishClosedReviewHistory, closedReviewPaths } from '../../../../src/gates/review-attempts/review-closed-cycle-storage';
 import { createAuthenticatedNextStepHistoryFixture } from '../next-step/next-step-authenticated-history-fixture';
 import { buildTaskAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary';
@@ -54,6 +55,35 @@ test('Q5 invalid canonical hash discards every tentative query fact', t => {
     appendMandatoryTaskEvent(f.bundle, f.taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', 'original', {});
     fs.writeFileSync(f.timeline, fs.readFileSync(f.timeline, 'utf8').replace('original', 'modified'));
     assert.equal(readTaskTimelineClosedReviewQuery(f.timeline, f.taskId), null);
+});
+
+test('Q5 current guard borrows verified facts without copying closed review record graphs', { timeout: 180_000 }, async t => {
+    const fixture = await createAuthenticatedNextStepHistoryFixture(1, 1);
+    t.after(() => fs.rmSync(fixture.repoRoot, { recursive: true, force: true }));
+    const input = { repoRoot: fixture.repoRoot, taskId: fixture.taskId,
+        eventsRoot: path.join(fixture.repoRoot, 'garda-agent-orchestrator/runtime/task-events'),
+        config: readNormalizedReviewCycleGuardConfig(fixture.repoRoot) };
+    let measurement!: NextStepMeasurement;
+    let copiedCanonicalGraph = 0;
+    const result = withNextStepMeasurement(() => withInvocationReadObservation(() => {
+        const canonical = readTaskTimelineClosedReviewQuery(path.join(input.eventsRoot, input.taskId + '.jsonl'), input.taskId);
+        assert.ok(canonical && Object.isFrozen(canonical));
+        const json = require('../../../../src/core/immutable-json') as typeof import('../../../../src/core/immutable-json');
+        const clone = json.cloneJson;
+        json.cloneJson = value => { if (value === canonical) copiedCanonicalGraph++; return clone(value); };
+        try {
+            // Calibrate the observer against a genuine copy, without changing native evidence.
+            json.cloneJson(canonical);
+            assert.equal(copiedCanonicalGraph, 1);
+            copiedCanonicalGraph = 0;
+            return readCapturedClosedReviewGuard(input);
+        } finally { json.cloneJson = clone; }
+    }),
+        value => { measurement = value; });
+    assert.ok(result, 'the real native publication must remain authenticated');
+    assert.equal(measurement.work['closed-review-summary:accepted'], 1);
+    assert.equal(copiedCanonicalGraph, 0,
+        'current guard acquisition must not copy full authenticated event graphs');
 });
 
 test('Q5 query digest binds legacy content and nonempty ordinals; publication is not a semantic cancellation', () => {
@@ -221,7 +251,7 @@ test('Q5 native publisher rejects loaded reducer A after its executable becomes 
 });
 
 
-test('Q5 cold preflight summary survives boundary checklist reads in the next native navigation', t => {
+test('Q5 cold navigation with no reviews skips the preflight summary and keeps the checklist gate', t => {
     const f = unitTask(t);
     const fixtureModule = require.resolve('../../cli/commands/gates/review-cycle/gates-review-cycle-fixtures');
     const bootstrapModule = require.resolve('../../cli/commands/gate-test-repo-bootstrap');
@@ -256,9 +286,9 @@ test('Q5 cold preflight summary survives boundary checklist reads in the next na
     const navigated = spawnSync(process.execPath, ['-r', bootstrap, '-e', consumer],
         { encoding: 'utf8', timeout: 60_000, windowsHide: true });
     assert.equal(navigated.status, 0, navigated.stdout + navigated.stderr);
-    assert.deepEqual(JSON.parse(navigated.stdout), { nextGate: 'quality-checklist', accepted: 1, bindings: 13 },
-        'native checklist reads must preserve the producer code binding while checklist validation still blocks');
-    assert.deepEqual(fs.readFileSync(navigationPath), originalSummary, 'navigation must not rewrite a rejected or accepted summary');
+    assert.deepEqual(JSON.parse(navigated.stdout), { nextGate: 'quality-checklist', accepted: 0, bindings: 0 },
+        'verified empty review history needs no summary binding and checklist validation still blocks');
+    assert.deepEqual(fs.readFileSync(navigationPath), originalSummary, 'navigation leaves the published bytes intact');
 });
 
 test('Q5 cold navigation consumes the native producer outcome across processes', async t => {

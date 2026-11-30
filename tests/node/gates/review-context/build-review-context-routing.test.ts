@@ -1,5 +1,6 @@
-import { admitLegacyFullSuiteFixture, appendFixtureCompileEvent } from '../../task-test-selection-fixtures';
+import { admitLegacyFullSuiteFixture, appendFixtureCompileEvent, recordFixtureFullSuiteArtifact } from '../../task-test-selection-fixtures';
 import { describe, it } from 'node:test';
+import { assertElidedReviewContextReferencesResolve } from './review-context-elision-assertions';
 import {
     assert,
     fs,
@@ -231,6 +232,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-920-test-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-920');
             const result = buildReviewContext({
                 reviewType: 'test',
                 depth: 3,
@@ -254,6 +256,8 @@ import {
             assert.equal(result.full_suite_validation?.cycle_binding_valid, true);
             assert.equal(result.full_suite_validation?.output_artifact_path, outputArtifactPath.replace(/\\/g, '/'));
             assert.deepEqual(result.full_suite_validation?.compact_summary, ['# tests 91', '# pass 91']);
+            // Real full-suite evidence: the manifest references at least one of its bodies in the written review context JSON.
+            assertElidedReviewContextReferencesResolve(result.reviewer_handoff.evidence_manifest.artifact_path, ['full_suite_validation']);
 
             const promptArtifactPath = outputPath.replace(/\.json$/, '.md');
             const promptArtifactText = fs.readFileSync(promptArtifactPath, 'utf8');
@@ -999,6 +1003,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-927-code-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-927');
             const result = buildReviewContext({
                 reviewType: 'code',
                 depth: 3,
@@ -1094,6 +1099,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-928-code-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-928');
             const result = buildReviewContext({
                 reviewType: 'code',
                 depth: 3,
@@ -1166,6 +1172,8 @@ import {
             const preflightPath = path.join(reviewsRoot, 'T-930-preflight.json');
             fs.writeFileSync(preflightPath, JSON.stringify({
                 task_id: 'T-930',
+                // Review handoffs now use the classified intent before the task-mode fallback.
+                task_intent: 'Include skeleton-only acceptance criteria in review context',
                 required_reviews: { test: true },
                 changed_files: []
             }, null, 2), 'utf8');
@@ -1182,6 +1190,7 @@ import {
             const promptText = fs.readFileSync(String(result.rule_context.artifact_path), 'utf8');
 
             assert.equal(result.task_criteria.task_intent.text, 'Include skeleton-only acceptance criteria in review context');
+            assert.equal(result.task_criteria.task_intent.source, 'preflight');
             assert.equal(result.task_criteria.task_row.title, 'Carry task criteria into reviewer context');
             assert.equal(result.task_criteria.plan.available, true);
             assert.equal(result.task_criteria.plan.plan_sha256, planSha256);
@@ -1591,7 +1600,13 @@ import {
             assert.deepEqual(manifest.task_evidence.plan.warnings, []);
             assert.ok(promptText.includes('Plan status: not_provided (neutral; no task-mode plan was attached)'));
             assert.ok(promptText.includes('No attached task-mode plan means no plan-guided criteria were provided'));
-            assert.ok(promptText.includes('absent task-mode JSON plans in non-plan-guided tasks are neutral'));
+            // Both neutral-absence rules are carried once, by the prompt template.
+            const promptTemplateText = fs.readFileSync(result.reviewer_handoff.prompt_template.artifact_path, 'utf8');
+            assert.ok(promptTemplateText.includes('treat that absence as neutral for non-plan-guided tasks'));
+            assert.ok(promptTemplateText.includes(
+                'Missing optional Markdown working plans and absent task-mode JSON plans in non-plan-guided tasks are neutral'
+            ));
+            assert.equal(promptText.includes('Missing optional Markdown working plans'), false);
             assert.ok(!promptText.includes('Plan warnings:'));
             assert.ok(!promptText.includes('No approved plan was attached at task-mode entry'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -1874,10 +1889,7 @@ import {
                 task_id: 'T-924',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-924.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:10:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-924', '2026-05-05T00:10:00.000Z');
             fs.writeFileSync(path.join(reviewsRoot, 'T-924-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:10:00.250Z',
                 status: 'PASSED'
@@ -1905,7 +1917,7 @@ import {
             assert.ok(promptArtifactText.includes('## Full-Suite Validation Evidence'));
             assert.ok(promptArtifactText.includes('- Required before this review: no'));
             assert.ok(promptArtifactText.includes('- Enabled: false'));
-            assert.ok(!promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(!promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -1939,10 +1951,7 @@ import {
                 task_id: 'T-925',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-925.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:20:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-925', '2026-05-05T00:20:00.000Z');
             fs.writeFileSync(path.join(reviewsRoot, 'T-925-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:20:00.250Z',
                 status: 'PASSED'
@@ -1969,10 +1978,10 @@ import {
             assert.ok(promptArtifactText.includes('## Full-Suite Validation Evidence'));
             assert.ok(promptArtifactText.includes('- Required before this review: no'));
             assert.ok(promptArtifactText.includes('- Placement: before_completion'));
-            assert.ok(promptArtifactText.includes('completion still enforces full-suite validation later'));
+            assert.ok(promptArtifactText.includes('completion still enforces task test validation later'));
             assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
             assert.ok(promptArtifactText.includes('never invoke Garda or write task-owned validation logs'));
-            assert.ok(!promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(!promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -2002,10 +2011,7 @@ import {
                 task_id: 'T-928',
                 required_reviews: { code: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-928.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:35:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-928', '2026-05-05T00:35:00.000Z');
 
             const outputPath = path.join(reviewsRoot, 'T-928-code-review-context.json');
             const result = buildReviewContext({
@@ -2030,7 +2036,7 @@ import {
             assert.ok(promptArtifactText.includes('must not demand pre-review full-suite evidence or run it manually'));
             assert.ok(promptArtifactText.includes('follow the focused-self-validation contract in this handoff'));
             assert.ok(promptArtifactText.includes('never invoke Garda or write task-owned validation logs'));
-            assert.ok(!promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(!promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -2060,10 +2066,7 @@ import {
                 task_id: 'T-926',
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-926.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:25:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-926', '2026-05-05T00:25:00.000Z');
 
             const outputPath = path.join(reviewsRoot, 'T-926-test-review-context.json');
             const result = buildReviewContext({
@@ -2084,7 +2087,7 @@ import {
             const promptArtifactText = fs.readFileSync(outputPath.replace(/\.json$/, '.md'), 'utf8');
             assert.ok(promptArtifactText.includes('- Required before this review: yes'));
             assert.ok(promptArtifactText.includes('- Placement: after_compile_before_reviews'));
-            assert.ok(promptArtifactText.includes('Full-suite validation evidence artifact is missing.'));
+            assert.ok(promptArtifactText.includes('Task test validation evidence artifact is missing.'));
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
@@ -2115,10 +2118,7 @@ import {
                 required_reviews: { test: true }
             }, null, 2), 'utf8');
             const preflightSha256 = sha256Text(fs.readFileSync(preflightPath, 'utf8'));
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-921.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:05:00.000Z'
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-921', '2026-05-05T00:05:00.000Z');
             fs.writeFileSync(path.join(reviewsRoot, 'T-921-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:05:00.250Z',
                 status: 'PASSED'
@@ -2247,6 +2247,7 @@ import {
             }, null, 2), 'utf8');
 
             const outputPath = path.join(reviewsRoot, 'T-922-test-review-context.json');
+            recordFixtureFullSuiteArtifact(repoRoot, 'T-922');
             const result = buildReviewContext({
                 reviewType: 'test',
                 depth: 3,
@@ -2292,17 +2293,13 @@ import {
             const newChangedFilesSha = '4'.repeat(64);
             const newScopeSha = '5'.repeat(64);
             const newScopeContentSha = '6'.repeat(64);
-            fs.writeFileSync(path.join(orchestratorRoot, 'runtime', 'task-events', 'T-923.jsonl'), JSON.stringify({
-                event_type: 'COMPILE_GATE_PASSED',
-                timestamp_utc: '2026-05-05T00:05:00.000Z',
-                details: {
-                    preflight_path: preflightPath,
-                    preflight_hash_sha256: 'new-cycle',
-                    preflight_changed_files_sha256: newChangedFilesSha,
-                    preflight_scope_sha256: newScopeSha,
-                    preflight_scope_content_sha256: newScopeContentSha
-                }
-            }) + '\n', 'utf8');
+            appendFixtureCompileEvent(repoRoot, 'T-923', '2026-05-05T00:05:00.000Z', {
+                preflight_path: preflightPath,
+                preflight_hash_sha256: 'new-cycle',
+                preflight_changed_files_sha256: newChangedFilesSha,
+                preflight_scope_sha256: newScopeSha,
+                preflight_scope_content_sha256: newScopeContentSha
+            });
             fs.writeFileSync(path.join(reviewsRoot, 'T-923-compile-gate.json'), JSON.stringify({
                 timestamp_utc: '2026-05-05T00:00:00.250Z',
                 status: 'PASSED',

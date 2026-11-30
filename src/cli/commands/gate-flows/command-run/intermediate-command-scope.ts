@@ -6,6 +6,8 @@ import { selectionMatchesCase, type IntermediateSelection } from '../../../../co
 import { parseValidationTap } from '../../../../core/project-validation-results';
 import { validationDigest } from '../../../../core/project-validation-identity';
 import { readValidationEventSnapshot } from '../../../../gates/project-validation/attempt-evidence';
+import type { IntermediateExecutionPreflightObservation, IntermediatePreflightLineageEntry
+} from '../../../../core/intermediate-execution-preflight-identity';
 import { getChangedTestPathsTargetedByCommandTokens } from '../../../../gates/shared/focused-intermediate-command-grammar';
 
 const MAXIMUM_REPORTED_CASES = 1024;
@@ -97,6 +99,8 @@ export function hasReportedFailedTestCase(output: string): boolean {
 export function observeNativeIntermediateScope(repoRoot: string, taskId: string, preflightPath?: string): {
     preflight_sha256: string | null; scope_content_sha256: string | null; error: string | null;
     changed_files: string[];
+    execution_preflight: IntermediateExecutionPreflightObservation | null;
+    execution_preflight_lineage: IntermediatePreflightLineageEntry[];
 } {
     try {
         if (!preflightPath) throw new Error('Native command observation requires the current preflight path.');
@@ -105,7 +109,10 @@ export function observeNativeIntermediateScope(repoRoot: string, taskId: string,
         if (path.resolve(preflightPath) !== path.resolve(snapshot.preflight_path))
             throw new Error('Preflight path must match the latest native classification for this task.');
         return { preflight_sha256: snapshot.preflight_sha256, scope_content_sha256: snapshot.scope_content_sha256,
-            changed_files: snapshot.changed_files, error: null };
+            changed_files: snapshot.changed_files, error: null,
+            execution_preflight: snapshot.execution_preflight_identity ? { identity: snapshot.execution_preflight_identity,
+                preflight_sha256: snapshot.preflight_sha256, preflight_sequence: snapshot.preflight_sequence } : null,
+            execution_preflight_lineage: snapshot.execution_preflight_lineage };
     } catch (error) {
         let message = error instanceof Error ? error.message.split('\n')[0].slice(0, 240) : 'Native command scope unavailable.';
         // Observation has already failed. This probe only explains that rejection;
@@ -119,6 +126,7 @@ export function observeNativeIntermediateScope(repoRoot: string, taskId: string,
                 else if (code === 'EACCES' || code === 'EPERM') message = `Supplied preflight is unreadable (${code}). ` + message;
             }
         }
-        return { preflight_sha256: null, scope_content_sha256: null, changed_files: [], error: message };
+        return { preflight_sha256: null, scope_content_sha256: null, changed_files: [],
+            execution_preflight: null, execution_preflight_lineage: [], error: message };
     }
 }

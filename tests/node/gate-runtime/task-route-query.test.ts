@@ -224,3 +224,100 @@ test('native restart and pin indexes keep first-boundary order, duplicates and p
         assert.deepEqual([...routeLaunchDiscoveryIndices(query, -1)], [8, 6, 0]);
     });
 });
+
+
+test('current preflight witnesses retain pending recovery markers at two and sixteen cycles', () => {
+    const counts: number[] = [];
+    for (const cycles of [2, 16]) {
+        const pass = beginRouteVerifiedPass();
+        let sequence = 0;
+        const append = (type: string, details: Record<string, unknown> = {}) => {
+            pass.accept(record(++sequence, type, details), sequence - 1, sequence * 100);
+        };
+        append('TASK_MODE_ENTERED');
+        for (let cycle = 0; cycle < cycles; cycle++) {
+            for (const type of ['REVIEW_CYCLE_VALIDATION_PENDING', 'COHERENT_CYCLE_RED_PENDING'])
+                append(type, { cycle, anchor: 'before' });
+            append('PREFLIGHT_CLASSIFIED'); append('COMPILE_GATE_PASSED');
+            for (const type of ['REVIEW_CYCLE_VALIDATION_PENDING', 'COHERENT_CYCLE_RED_PENDING'])
+                append(type, { cycle, anchor: 'after' });
+            append('QUALITY_CHECKLIST_RECORDED');
+        }
+        const query = pass.finish('PASS', sequence * 100 + 1); assert.ok(query);
+        const rows = routePreflightWitnesses(query);
+        for (const type of ['REVIEW_CYCLE_VALIDATION_PENDING', 'COHERENT_CYCLE_RED_PENDING']) {
+            const markers = rows.filter(row => row.event_type === type);
+            assert.deepEqual(markers.map(row => row.details), [
+                { cycle: cycles - 1, anchor: 'before' }, { cycle: cycles - 1, anchor: 'after' }
+            ], type + ': retain exactly the current preflight prefix and latest marker');
+            markers[0].details!.anchor = 'caller-mutation';
+            assert.equal(routePreflightWitnesses(query).find(row => row.sequence === markers[0].sequence)?.details?.anchor,
+                'before', 'marker projections cannot mutate private facts');
+        }
+        counts.push(rows.length);
+    }
+    assert.equal(counts[0], counts[1], 'pending markers add fixed slots without closed-cycle growth');
+});
+
+test('pending recovery marker rejection matches native readiness rather than demanding a new coherent restart', t => {
+    for (const type of ['REVIEW_CYCLE_VALIDATION_PENDING', 'COHERENT_CYCLE_RED_PENDING']) {
+        const f = fixture(t);
+        for (const event of ['TASK_MODE_ENTERED', 'REVIEW_PHASE_STARTED', 'HANDSHAKE_DIAGNOSTICS_RECORDED',
+            'SHELL_SMOKE_PREFLIGHT_RECORDED', 'PREFLIGHT_CLASSIFIED', 'COMPILE_GATE_PASSED', type,
+            'QUALITY_CHECKLIST_RECORDED']) f.append(event);
+        const reviews = path.join(f.bundle, 'runtime/reviews');
+        const read = () => readCoherentCycleReadiness(f.repoRoot, f.eventsRoot, reviews, f.taskId,
+            path.join(reviews, f.taskId + '-preflight.json'), null);
+        const native = read();
+        assert.equal(native.ready, false);
+        assert.match(native.reason, /checkpoint rejected/u, 'an unbacked marker must not grant readiness');
+        f.observe(() => assert.deepEqual(read(), native,
+            'authenticated current selection must preserve checkpoint rejection and diagnostics'));
+    }
+});
+
+test('fixed preflight witness aliases explain exactly one details copy per required packet', () => {
+    const results: Array<{ copies: number; witnesses: number }> = [];
+    for (const cycles of [2, 16]) {
+        const pass = beginRouteVerifiedPass(); let sequence = 0;
+        const append = (type: string, details: Record<string, unknown> = {}) =>
+            pass.accept(record(++sequence, type, details), sequence - 1, sequence * 100);
+        append('TASK_MODE_ENTERED');
+        for (let cycle = 0; cycle < cycles; cycle++) {
+            append('HANDSHAKE_DIAGNOSTICS_RECORDED'); append('SHELL_SMOKE_PREFLIGHT_RECORDED');
+            append('PREFLIGHT_CLASSIFIED'); append('COMPILE_GATE_PASSED');
+            append('REVIEW_PHASE_STARTED', { cycle });
+        }
+        const query = pass.finish('PASS', sequence * 100 + 1); assert.ok(query);
+        let measurement: NextStepMeasurement | undefined;
+        const rows = withNextStepMeasurement(() => routePreflightWitnesses(query), value => { measurement = value; });
+        assert.ok(rows.some(row => row.event_type === 'REVIEW_PHASE_STARTED' && row.details?.cycle === 0));
+        assert.ok(rows.some(row => row.event_type === 'REVIEW_PHASE_STARTED' && row.details?.cycle === cycles - 1));
+        assert.ok(rows.length <= 37, '17 latest +17 prefix +2 global anchors +1 final row');
+        const copies = measurement!.work['visit:derivation_json_cloned_object'] || 0;
+        const witnesses = measurement!.work['visit:route_query_ordered_witness'] || 0;
+        assert.equal(copies, witnesses, 'one own details object per genuine required witness');
+        results.push({ copies, witnesses });
+    }
+    assert.equal(results[1].witnesses - results[0].witnesses, 1, 'global first anchor stops aliasing the previous prefix');
+    assert.equal(results[1].copies - results[0].copies, 1);
+});
+
+test('checkpoint hints preserve strict whitespace and rejected-timeline fallback semantics', t => {
+    const { readReviewValidationCheckpoint, readCoherentRedCheckpoint } = require('../../../src/cli/commands/gate-flows/recovery/recovery-flow-validation-checkpoint') as typeof import('../../../src/cli/commands/gate-flows/recovery/recovery-flow-validation-checkpoint');
+    const f = fixture(t); f.append('NOISE');
+    const original = fs.readFileSync(f.timeline, 'utf8');
+    for (const read of [readReviewValidationCheckpoint, readCoherentRedCheckpoint]) {
+        f.observe(() => assert.equal(read(f.repoRoot, f.taskId), null));
+        fs.writeFileSync(f.timeline, original + '  \n');
+        assert.throws(() => read(f.repoRoot, f.taskId), SyntaxError);
+        f.observe(() => assert.throws(() => read(f.repoRoot, f.taskId), SyntaxError));
+        const invalid = JSON.parse(original.trim()); invalid.integrity.event_sha256 = '0'.repeat(64);
+        fs.writeFileSync(f.timeline, JSON.stringify(invalid) + '\n');
+        f.observe(() => {
+            assert.notEqual(inspectTaskEventFile(f.timeline, f.taskId).status, 'PASS');
+            assert.equal(read(f.repoRoot, f.taskId), null, 'an unselected invalid timeline grants no checkpoint authority');
+        });
+        fs.writeFileSync(f.timeline, original);
+    }
+});

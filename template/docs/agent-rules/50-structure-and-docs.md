@@ -99,7 +99,6 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 - `node garda-agent-orchestrator/bin/garda.js gate validate-manifest` - manifest duplicate-entry validator.
 - `garda-agent-orchestrator/live/project-discovery.md` - auto-detected stack signals and suggested command baselines.
 - `garda-agent-orchestrator/live/skills/README.md` - common skill format reference.
-- `garda-agent-orchestrator/live/skills/orchestration/SKILL.md` - orchestration skill.
 - `garda-agent-orchestrator/live/skills/skill-builder/SKILL.md` - optional live-only specialist skill generator and wiring workflow.
 - `garda-agent-orchestrator/live/skills/code-review/SKILL.md` - code review skill.
 - `garda-agent-orchestrator/live/skills/db-review/SKILL.md` - DB review skill.

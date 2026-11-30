@@ -70,6 +70,7 @@ test('parseStructuredTaskArtifactTaskId keeps legacy numeric unknown artifact ow
 
 test('canonical cleanup suffixes retain semantic and nested task ownership', () => {
     const suffixes = [
+        '-composite-recommendation-stop.json',
         '-final-user-report.md',
         '-coherent-cycle-restart.json',
         '-review-cycle-restart.json',

@@ -49,9 +49,9 @@ test('manual selector enumerates the complete CI matrix only after explicit all 
 });
 
 test('manual selector narrows compatible all-job selection to the requested Windows runtime', () => {
-    const selected = selectManualWorkflow(inputs({ MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '22.13.0' }));
+    const selected = selectManualWorkflow(inputs({ MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '26' }));
     assert.deepEqual(Object.entries(selected.jobs).filter(([, job]) => job.enabled).map(([id]) => id), ['release', 'smoke']);
-    assert.deepEqual(selected.jobs.release.matrix.include, [{ os: 'windows-latest', 'node-version': '22.13.0' }]);
+    assert.deepEqual(selected.jobs.release.matrix.include, [{ os: 'windows-latest', 'node-version': '26' }]);
     assert.equal(selected.complete_matrix_requested, false);
 });
 
@@ -75,6 +75,11 @@ test('manual selector rejects injection, prototype names and unsupported choices
     assert.throws(() => selectManualWorkflow(inputs({ MANUAL_REPOSITORY: 'example/garda\nforged=value' })), /repository/);
 });
 
+test('CI and smoke selection reject the retired Node 22 runtime', () => {
+    assert.throws(() => selectManualWorkflow(inputs({ MANUAL_RUNTIME: '22.13.0' })), /runtime/);
+    assert.throws(() => selectManualWorkflow(smokeInputs({ MANUAL_RUNTIME: '22.13.0' })), /runtime/);
+});
+
 test('manual selector rejects implicit publication and unsupported auxiliary runtimes', () => {
     const security = selectManualWorkflow(inputs({ MANUAL_WORKFLOW: 'security', MANUAL_JOB: 'osv' }));
     assert.deepEqual(Object.entries(security.jobs).filter(([, job]) => job.enabled).map(([id]) => id), ['osv']);
@@ -91,7 +96,7 @@ test('manual selector rejects implicit publication and unsupported auxiliary run
     assert.equal(stage.jobs.validate.enabled, true);
     assert.equal(stage.jobs['stage-publish'].enabled, true);
     assert.equal(stage.complete_matrix_requested, false);
-    assert.throws(() => selectManualWorkflow(inputs({ MANUAL_WORKFLOW: 'security', MANUAL_JOB: 'osv', MANUAL_RUNTIME: '22.13.0' })), /runtime/);
+    assert.throws(() => selectManualWorkflow(inputs({ MANUAL_WORKFLOW: 'security', MANUAL_JOB: 'osv', MANUAL_RUNTIME: '26' })), /runtime/);
 });
 
 test('manual Publish selection rejects implicit staging, foreign identity and unsupported execution targets', () => {
@@ -106,7 +111,7 @@ test('manual Publish selection rejects implicit staging, foreign identity and un
         { MANUAL_AUTHORIZATION: '' }, { MANUAL_COMMIT: 'b'.repeat(40) },
         { MANUAL_REPOSITORY: 'foreign/garda' }, { GITHUB_EVENT_NAME: 'push' },
         { MANUAL_JOB: 'all' }, { MANUAL_JOB: 'publish' },
-        { MANUAL_OS: 'windows-latest' }, { MANUAL_RUNTIME: '22.13.0' }
+        { MANUAL_OS: 'windows-latest' }, { MANUAL_RUNTIME: '26' }
     ];
     for (const overrides of rejectedInputs) {
         assert.throws(() => selectManualWorkflow(publishInputs(overrides)));
@@ -197,7 +202,7 @@ test('manual smoke dispatch binds authorization and selected matrix to the exact
     for (const [input, defaultValue, options] of [
         ['job', 'smoke', '[smoke, all]'],
         ['os', 'ubuntu-latest', '[ubuntu-latest, windows-latest, macos-latest, all]'],
-        ['runtime', "'24'", "['22.13.0', '24', all]"]
+        ['runtime', "'24'", "['24', '26', all]"]
     ]) {
         const block = workflow.match(new RegExp('^ {6}' + input + ':\\n([\\s\\S]*?)(?=^ {6}[a-z]+:|^concurrency:)', 'mu'))?.[1];
         assert.ok(block, input);
@@ -244,14 +249,14 @@ test('manual smoke selection preserves bounded coverage and narrow defaults', ()
     }));
     assert.equal(full.complete_matrix_requested, true);
     assert.deepEqual(full.jobs.smoke.matrix.include, [
-        { os: 'ubuntu-latest', 'node-version': '22.13.0' }, { os: 'ubuntu-latest', 'node-version': '24' },
-        { os: 'windows-latest', 'node-version': '22.13.0' }, { os: 'windows-latest', 'node-version': '24' },
-        { os: 'macos-latest', 'node-version': '22.13.0' }, { os: 'macos-latest', 'node-version': '24' }
+        { os: 'ubuntu-latest', 'node-version': '24' }, { os: 'ubuntu-latest', 'node-version': '26' },
+        { os: 'windows-latest', 'node-version': '24' }, { os: 'windows-latest', 'node-version': '26' },
+        { os: 'macos-latest', 'node-version': '24' }, { os: 'macos-latest', 'node-version': '26' }
     ]);
     const partial = selectManualWorkflow(smokeInputs({
-        MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '22.13.0'
+        MANUAL_JOB: 'all', MANUAL_OS: 'windows-latest', MANUAL_RUNTIME: '26'
     }));
-    assert.deepEqual(partial.jobs.smoke.matrix.include, [{ os: 'windows-latest', 'node-version': '22.13.0' }]);
+    assert.deepEqual(partial.jobs.smoke.matrix.include, [{ os: 'windows-latest', 'node-version': '26' }]);
     assert.equal(partial.complete_matrix_requested, false);
 });
 
@@ -348,7 +353,7 @@ for (const [profile, jobId, label] of [
             MANUAL_WORKFLOW: profile, MANUAL_JOB: jobId, MANUAL_OS: 'macos-latest'
         })), /OS/);
         assert.throws(() => selectManualWorkflow(inputs({
-            MANUAL_WORKFLOW: profile, MANUAL_JOB: jobId, MANUAL_RUNTIME: '22.13.0'
+            MANUAL_WORKFLOW: profile, MANUAL_JOB: jobId, MANUAL_RUNTIME: '26'
         })), /runtime/);
     });
 }

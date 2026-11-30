@@ -8,14 +8,17 @@ import type { QualityValidationObligation } from '../quality-checklist/quality-c
 import type { NativeCaseExecution } from '../review/native-case-semantics';
 
 /** Reuses admitted recipes and their retained executions; it grants no assertion PASS. */
-export function readRecipeExpectedRedObligations(options: {
+function projectRecipeExpectedRedObligations(options: {
     repoRoot: string; taskId: string; inspection?: ValidationEvidenceInspection;
-}, current: readonly QualityValidationObligation[]): QualityValidationObligation[] {
+}, current: readonly QualityValidationObligation[] | null): QualityValidationObligation[] {
     const native = readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection);
     const cycle = native.events.slice(native.events.map(event => (countNextStepWork('visit:expected_red_recipe_event'), event.event_type)).lastIndexOf('TASK_MODE_ENTERED') + 1);
     const starts = new Map(cycle.filter(event => (countNextStepWork('visit:expected_red_recipe_event'), event.event_type === 'PROJECT_VALIDATION_STARTED'))
         .map(event => (countNextStepWork('visit:expected_red_recipe_event'), [event.details?.attempt_id, Number(event.integrity?.task_sequence)] as const)));
+    // Preparation (no current obligations) projects every admitted recipe; review consumers only their own.
+    const relevantRecipes = current ? new Set(current.map(obligation => obligation.recipe_id)) : null;
     const results = cycle.filter(event => (countNextStepWork('visit:expected_red_recipe_event'), event.event_type === 'PROJECT_VALIDATION_RESULTS_EVALUATED'))
+        .filter(event => !relevantRecipes || relevantRecipes.has(String(event.details?.recipe_id)))
         .sort((left, right) => (countNextStepWork('visit:expected_red_recipe_event', 2),
             (starts.get(right.details?.attempt_id) ?? Infinity) - (starts.get(left.details?.attempt_id) ?? Infinity)
             || Number(right.integrity?.task_sequence) - Number(left.integrity?.task_sequence)));
@@ -30,6 +33,10 @@ export function readRecipeExpectedRedObligations(options: {
         const { attempt, result, snapshot } = readValidationResult({ ...options,
             attemptId: String(event.details?.attempt_id), expectedRedHistory: true });
         if (!isCompleteExpectedFailureAttempt(attempt)) throw new Error('Expected-RED recipe lacks a complete nonzero execution.');
+        const latestStart = cycle.filter(item => (countNextStepWork('visit:expected_red_recipe_event'), item.event_type === 'PROJECT_VALIDATION_STARTED'
+            && item.details?.recipe_id === snapshot.recipe.id)).at(-1);
+        if (current === null && latestStart && !results.some(item => (countNextStepWork('visit:expected_red_recipe_event'), item.details?.attempt_id === latestStart.details?.attempt_id)))
+            return []; // An unfinished owning attempt must be collected, never duplicated or ignored.
         const start = cycle.find(item => (countNextStepWork('visit:expected_red_recipe_event'), item.event_type === 'PROJECT_VALIDATION_STARTED' && item.details?.attempt_id === attempt.attempt_id))!;
         const classified = cycle.filter(item => (countNextStepWork('visit:expected_red_recipe_event'), item.event_type === 'PREFLIGHT_CLASSIFIED'
             && Number(item.integrity?.task_sequence) < Number(start.integrity?.task_sequence))).at(-1);
@@ -42,16 +49,15 @@ export function readRecipeExpectedRedObligations(options: {
         for (const target of snapshot.recipe.targets) {
             countNextStepWork('visit:expected_red_recipe_target');
             const source = snapshot.inputs.find(input => (countNextStepWork('visit:expected_red_recipe_source'), input.path === target.source));
-            const green = current.find(item => (countNextStepWork('visit:expected_red_recipe_obligation'), item.recipe_id === snapshot.recipe.id && item.target_id === target.id));
-            if (!source || !green || green.execution !== 'OBSERVED' || green.case_execution?.expected_failure
+            if (!source) throw new Error('Expected-RED declared target has no authenticated source.');
+            const green = current?.find(item => (countNextStepWork('visit:expected_red_recipe_obligation'), item.recipe_id === snapshot.recipe.id && item.target_id === target.id));
+            if (current !== null && (!green || green.execution !== 'OBSERVED' || green.case_execution?.expected_failure
                 || !['PASSED', 'UNRESOLVED'].includes(green.result_status ?? '')
                 || validationDigest(green.source_identity) !== validationDigest(source)
-                || green.case_execution && green.case_execution.event_task_sequence <= execution.event_task_sequence)
+                || green.case_execution && green.case_execution.event_task_sequence <= execution.event_task_sequence))
                 throw new Error('Expected-RED requires current GREEN for every unchanged declared recipe target.');
-            const latestStart = cycle.filter(item => (countNextStepWork('visit:expected_red_recipe_event'), item.event_type === 'PROJECT_VALIDATION_STARTED'
-                && item.details?.recipe_id === snapshot.recipe.id)).at(-1);
-            if (latestStart?.details?.attempt_id !== green.attempt_id
-                || Number(latestStart.integrity?.task_sequence) <= execution.event_task_sequence)
+            if (current !== null && (latestStart?.details?.attempt_id !== green?.attempt_id
+                || Number(latestStart?.integrity?.task_sequence) <= execution.event_task_sequence))
                 throw new Error('Expected-RED recipe GREEN is superseded or precedes the failure.');
             const binding = { recipe_id: snapshot.recipe.id, target_id: target.id, selector: target.selector,
                 source_identity: source, snapshot_sha256: snapshot.snapshot_sha256, case_execution: execution };
@@ -62,6 +68,19 @@ export function readRecipeExpectedRedObligations(options: {
     if (readValidationEventSnapshot(options.repoRoot, options.taskId, options.inspection).timeline_sha256 !== native.timeline_sha256)
         throw new Error('Expected-RED recipe timeline changed during projection.');
     return obligations;
+}
+
+/** Preparation is a separate projection, never a waiver on the review consumer's mandatory GREEN checks. */
+export function readRecipeExpectedRedPreparation(options: {
+    repoRoot: string; taskId: string; inspection?: ValidationEvidenceInspection;
+}): QualityValidationObligation[] {
+    return projectRecipeExpectedRedObligations(options, null);
+}
+
+export function readRecipeExpectedRedObligations(options: {
+    repoRoot: string; taskId: string; inspection?: ValidationEvidenceInspection;
+}, current: readonly QualityValidationObligation[]): QualityValidationObligation[] {
+    return projectRecipeExpectedRedObligations(options, current);
 }
 
 /** Read-only diagnostic; it grants no acceptance or GREEN semantics. */
@@ -85,10 +104,12 @@ export function readRetainedRecipeExpectedRedRejection(options: {
             const result = JSON.parse(retained.bytes.toString('utf8')) as Record<string, unknown>;
             if (result.expected_failure !== true || seen.has(String(result.recipe_id))) continue;
             seen.add(String(result.recipe_id));
+            if (native.events.indexOf(event) < native.events.map(item => item.event_type).lastIndexOf('TASK_MODE_ENTERED'))
+                return `Retained expected-RED recipe ${String(result.recipe_id)} predates task re-entry. Current selected sources: ${native.changed_files.join(', ')}.`;
             try {
                 readValidationResult({ ...options, attemptId: String(event.details?.attempt_id), expectedRedHistory: true });
             } catch (error) {
-                return `${String(error)} Current selected sources: ${native.changed_files.join(', ')}. RED from before task re-entry cannot be retained.`;
+                return `${String(error)} Current selected sources: ${native.changed_files.join(', ')}.`;
             }
         }
         return null;

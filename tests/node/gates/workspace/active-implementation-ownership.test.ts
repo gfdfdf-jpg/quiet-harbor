@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { withInvocationReadObservation } from '../../../../src/core/invocation-read-observation';
+import { readInvocationVerifiedEventIndex } from '../../../../src/gate-runtime/timeline/task-events-integrity';
 import { acquireFilesystemLock, releaseFilesystemLock } from '../../../../src/gate-runtime/task-events-locking';
 import { buildNoOpArtifact } from '../../../../src/gates/task-mode/no-op';
 import { fileSha256 } from '../../../../src/gates/shared/helpers';
@@ -49,6 +52,81 @@ function writeQueue(repoRoot: string, ownerStatus: string, targetStatus = 'IN_PR
     ].join('\n'), 'utf8');
 }
 
+function createMissingTrackedDirectoryRepo(t: TestContext): string {
+    const repoRoot = createTempRepo(t);
+    seedInitAnswers(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/runtime/\n');
+    fs.mkdirSync(path.join(repoRoot, 'tracked-folder'));
+    fs.writeFileSync(path.join(repoRoot, 'tracked-folder/owned.ts'), 'export const owned = 1;\n');
+    initializeGitRepo(repoRoot);
+    assert.doesNotThrow(() => captureDirtyWorkspaceBaseline(repoRoot, ['tracked-folder']));
+    fs.rmSync(path.join(repoRoot, 'tracked-folder'), { recursive: true, force: true });
+    assert.equal(execFileSync('git', ['-C', repoRoot, 'ls-files', '--', 'tracked-folder'], { encoding: 'utf8' }),
+        'tracked-folder/owned.ts\n');
+    return repoRoot;
+}
+
+test('T-204-2-F1 admits indexed directories absent from the worktree', (t) => {
+    const repoRoot = createMissingTrackedDirectoryRepo(t);
+    let result: ReturnType<typeof runEnterTaskMode> | undefined;
+    assert.doesNotThrow(() => {
+        result = runEnterTaskMode({ repoRoot, taskId: 'T-101', taskSummary: 'Preserve a removed indexed directory',
+            plannedChangedFiles: ['tracked-folder'] });
+    }, 'Index-backed missing directory scope must retain ordinary task entry.');
+    assert.equal(result?.exitCode, 0);
+    const mode = getTaskModeEvidence(repoRoot, 'T-101');
+    assert.equal(mode.evidence_status, 'PASS');
+    assert.ok(mode.dirty_workspace_baseline?.changed_files.includes('tracked-folder/owned.ts'));
+    assert.deepEqual(mode.dirty_workspace_baseline?.entry_authorized_files, []);
+    assert.ok(deriveProtectedDirtyWorkspaceScope(repoRoot, mode.dirty_workspace_baseline, ['tracked-folder'])
+        ?.protected_files.includes('tracked-folder/owned.ts'));
+});
+
+test('T-204-2-F1 rejects forged index backing and missing path appearance', (t) => {
+    for (const scenario of ['foreign-index', 'exact-index-file', 'directory-appeared']) {
+        const repoRoot = createMissingTrackedDirectoryRepo(t);
+        const requested = scenario === 'exact-index-file' ? 'tracked-folder/owned.ts' : 'tracked-folder';
+        const originalSpawn = childProcess.spawnSync;
+        const originalExecFile = childProcess.execFileSync;
+        let observed = false;
+        let indexObserved = false;
+        const queryMock = t.mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+            const result = originalSpawn(...args);
+            const gitArgs = args[1] as string[];
+            if (args[0] !== 'git' || !gitArgs.includes('ls-files') || !gitArgs.includes(':(literal)' + requested)) return result;
+            if (!gitArgs.includes('-s')) {
+                observed = true;
+                if (scenario === 'exact-index-file') result.stdout = requested + '/forged.ts\0';
+                if (scenario === 'directory-appeared') fs.mkdirSync(path.join(repoRoot, requested));
+            }
+            return result;
+        }) as typeof originalSpawn);
+        // The stage-zero backing of a missing directory comes from the whole-index snapshot
+        // (`ls-files --stage -z`). Forge that query so the only index entry under the missing
+        // directory appears at a foreign path: the directory must lose its index backing, and
+        // the tracked query's real descendant must then be rejected instead of passing as owned.
+        const indexMock = t.mock.method(childProcess, 'execFileSync', ((...args: Parameters<typeof originalExecFile>) => {
+            const result = (originalExecFile as (...values: unknown[]) => unknown)(...args);
+            const gitArgs = (args[1] ?? []) as readonly string[];
+            if (scenario !== 'foreign-index' || args[0] !== 'git' || !gitArgs.includes('ls-files')
+                || !gitArgs.includes('--stage') || gitArgs.includes('--')) return result;
+            indexObserved = true;
+            const text = Buffer.isBuffer(result) ? result.toString('utf8') : String(result);
+            const forged = text.replace('\ttracked-folder/owned.ts\0', '\tforeign/forged.ts\0');
+            assert.notEqual(forged, text, 'the real index must contain the backing entry being forged');
+            return Buffer.isBuffer(result) ? Buffer.from(forged, 'utf8') : forged;
+        }) as typeof originalExecFile);
+        try {
+            assert.throws(() => captureDirtyWorkspaceBaseline(repoRoot, [requested]), /Git tracked(?:-path)? authority query failed/u);
+            assert.equal(observed, true, scenario);
+            if (scenario === 'foreign-index') assert.equal(indexObserved, true, scenario);
+        } finally {
+            queryMock.mock.restore();
+            indexMock.mock.restore();
+        }
+    }
+});
+
 function seedConfirmedReceiver(t: TestContext, preserveDirty = false) {
     const repoRoot = createTempRepo(t);
     seedInitAnswers(repoRoot);
@@ -72,10 +150,29 @@ for (const [eventType, details] of [
         appendTaskEvent(path.join(repoRoot, 'garda-agent-orchestrator'), 'T-103', eventType, 'PASS', 'End receiver lifecycle.', details);
         writeQueue(repoRoot, 'IN_PROGRESS', 'IN_PROGRESS');
         assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), ['T-101']);
+        withInvocationReadObservation(() => {
+            const timeline = path.join(repoRoot, 'garda-agent-orchestrator/runtime/task-events/T-103.jsonl');
+            assert.ok(readInvocationVerifiedEventIndex(timeline, 'T-103'), 'exercise the verified index');
+            assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), ['T-101']);
+        });
         assert.throws(() => runEnterTaskMode(reentry), /Ask the operator/u);
         assert.equal(runEnterTaskMode({ ...reentry, ...fresh, operatorConfirmedAtUtc: new Date().toISOString() }).exitCode, 0);
     });
 }
+
+test('indexed ownership accepts active status updates and rejects a damaged approval journal', t => {
+    const { repoRoot } = seedConfirmedReceiver(t);
+    const bundle = path.join(repoRoot, 'garda-agent-orchestrator');
+    const timeline = path.join(bundle, 'runtime/task-events/T-103.jsonl');
+    appendTaskEvent(bundle, 'T-103', 'STATUS_CHANGED', 'PASS', 'Receiver enters review.', { new_status: 'IN_REVIEW' });
+    writeQueue(repoRoot, 'IN_PROGRESS', 'IN_REVIEW');
+    withInvocationReadObservation(() => {
+        assert.ok(readInvocationVerifiedEventIndex(timeline, 'T-103'), 'exercise the verified index');
+        assert.deepEqual(findUnapprovedActiveImplementationOwners(repoRoot, 'T-103'), []);
+    });
+    fs.appendFileSync(timeline, '{invalid\n');
+    assert.deepEqual(withInvocationReadObservation(() => findUnapprovedActiveImplementationOwners(repoRoot, 'T-103')), ['T-101']);
+});
 
 test('inactive receiver queue status cannot reuse consent even without an ending event', t => {
     const { repoRoot } = seedConfirmedReceiver(t);

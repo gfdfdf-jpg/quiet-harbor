@@ -22,6 +22,7 @@ import { resolveValidationSemanticReviewLanes, type EffectiveReviewSnapshot } fr
 import { createInvocationReadMemoKey } from '../../core/invocation-read-observation';
 import type { QualityValidationObligation } from '../quality-checklist/quality-checklist-validation-phases';
 import { readReviewValidationNode } from './review-validation-invocation';
+import { readPreservedReviewCoverage } from '../review-remediation/test-only-review-preservation';
 
 export interface AuthoritativeReviewCoverageScope {
     changedFiles: string[];
@@ -111,19 +112,36 @@ function deriveTaskValidationObligations(semanticReviewLanes: Array<'code' | 'te
 export function resolveAuthoritativeReviewValidationObligations(options: AuthoritativeReviewValidationOptions) {
     countNextStepWork('select:authoritative_validation_lane');
     const taskId = String(options.preflight.task_id ?? '');
+    // Only code semantics can retain historical claims. Test always follows the
+    // ordinary current-execution projection below; other lanes gain no new claims.
+    if (options.reviewType === 'code' && taskId) {
+        const canonicalPath = path.resolve(options.repoRoot, options.preflightPath
+            || path.join('garda-agent-orchestrator/runtime/reviews', `${taskId}-preflight.json`));
+        const preservation = readPreservedReviewCoverage({ repoRoot: options.repoRoot,
+            reviewsRoot: path.join(options.repoRoot, 'garda-agent-orchestrator/runtime/reviews'), taskId,
+            reviewType: 'code', preflightPath: canonicalPath });
+        if (preservation) {
+            const retained = readValidationFile(options.repoRoot,
+                path.relative(path.resolve(options.repoRoot), canonicalPath).replace(/\\/gu, '/'));
+            if (validationDigest(JSON.parse(retained.bytes.toString('utf8'))) !== validationDigest(options.preflight))
+                throw new Error('Preserved code coverage preflight differs from current canonical projection.');
+            return preservation.obligations.flatMap(item => item.validation_binding ? [item.validation_binding] : []);
+        }
+    }
     const expectedRed = taskRequiresExpectedRed(options.repoRoot, taskId);
     const declaredOrMatrix = currentProjectValidationAuthority(options.repoRoot, options.preflight)
         || assessTrustBoundaryAnalysisApplicability(options.preflight).required;
     if (!declaredOrMatrix && !expectedRed) return undefined;
+    const lanes = resolveValidationSemanticReviewLanes(options.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
+    // Independent lanes do not bind case selection/execution. Trust-boundary
+    // evidence retains its separate security binding in the review context.
+    if (!lanes.some(lane => lane === options.reviewType)) return undefined;
     const preflightPath = resolveCurrentNoOpPreflightPath(options.repoRoot, taskId, options.preflightPath);
     const retained = readValidationFile(options.repoRoot,
         path.relative(path.resolve(options.repoRoot), preflightPath).replace(/\\/gu, '/'));
     if (validationDigest(JSON.parse(retained.bytes.toString('utf8'))) !== validationDigest(options.preflight))
         throw new Error('Declared review coverage preflight differs from current canonical projection.');
     if (!declaredOrMatrix) {
-        const lanes = resolveValidationSemanticReviewLanes(options.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
-        // The old expected-RED-only route never inspected retained RED for another lane.
-        if (!lanes.some(lane => lane === options.reviewType)) return undefined;
         const identity = taskValidationIdentity(options, preflightPath, retained.identity.sha256,
             options.taskModePath?.trim() ? path.resolve(options.repoRoot, options.taskModePath.trim()) : null);
         const red = readTaskExpectedRedObligations(options, taskId, preflightPath, retained.identity.sha256, identity);
@@ -159,7 +177,8 @@ interface DeclaredCoverageGraph extends AuthoritativeReviewCoverageContract {
 const DECLARED_COVERAGE_CONTRACT = createInvocationReadMemoKey<DeclaredCoverageGraph>('declared-review-coverage-contract');
 
 export function buildDeclaredReviewCoverageContract(options: Parameters<typeof resolveAuthoritativeReviewValidationObligations>[0]): DeclaredCoverageGraph {
-    const scope = resolveAuthoritativeReviewCoverageScope(options);
+    const { reviewType, preflight, repoRoot } = options;
+    const scope = resolveAuthoritativeReviewCoverageScope({ reviewType, preflight, repoRoot });
     // Keep the live validation facade and its registry synchronization before the pure node.
     const validationObligations = resolveAuthoritativeReviewValidationObligations(options);
     return readReviewValidationNode(DECLARED_COVERAGE_CONTRACT, () => [options, scope, validationObligations], () => {

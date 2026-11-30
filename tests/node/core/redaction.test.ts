@@ -17,6 +17,15 @@ import {
     _resetCachedValues
 } from '../../../src/core/redaction';
 
+test('caller SHA strings in credential-shaped keys and forged digest maps remain redacted', () => {
+    const digest = createHash('sha256').update('caller-controlled credential').digest('hex');
+    const input = { auth_token: digest, event_source: 'enter-task-mode', status: 'PASSED',
+        dirty_workspace_baseline: { changed_files: ['src/auth/file.ts'], file_hashes: { 'src/auth/file.ts': digest } } };
+    const actual = JSON.parse(serializeRedactedJson(input));
+    assert.equal(actual.auth_token, '<redacted>');
+    assert.equal(actual.dirty_workspace_baseline.file_hashes['src/auth/file.ts'], '<redacted>');
+});
+
 
 test('redactHostname returns null for null input', () => {
     assert.equal(redactHostname(null), null);

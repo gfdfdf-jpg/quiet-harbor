@@ -209,7 +209,7 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         '  name: Release Validation / ${{ matrix.os }} / Node ${{ matrix.node-version }}',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '      os:',
         '        - ubuntu-latest',
         '        - windows-latest',
@@ -218,13 +218,13 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         'test-unit:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:unit',
         'test-gates:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:gates',
         '      env:',
@@ -232,7 +232,7 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         'test-cli:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:cli',
         '      env:',
@@ -240,19 +240,19 @@ function buildCiWorkflow(options: BuildCiWorkflowOptions = {}): string {
         'test-lifecycle:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:lifecycle',
         'test-bin:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '  steps:',
         '    - run: npm run test:bin',
         'smoke:',
         '  strategy:',
         '    matrix:',
-        includeNode ? '      node-version:\n        - \'22.13.0\'\n        - \'24\'' : '',
+        includeNode ? '      node-version:\n        - \'26\'\n        - \'24\'' : '',
         '      os:',
         '        - ubuntu-latest',
         '        - windows-latest',
@@ -459,13 +459,20 @@ function pinReadinessFixtureActions(repoRoot: string): void {
     for (const match of validatorSource.matchAll(/\['([^']+)',\s*\{\s*sha:\s*'([0-9a-f]{40})',\s*version:\s*'(v\d+\.\d+\.\d+)'/gu)) {
         catalogPins.set(match[1], { sha: match[2], version: match[3] });
     }
-    assert.equal(catalogPins.size, 4, 'readiness fixture must reflect the complete reviewed workflow pin catalog');
     const reviewedPins = [
         ['actions/checkout', 'v7.0.0'],
         ['actions/setup-node', 'v6'],
         ['actions/upload-artifact', 'v7.0.1'],
         ['google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml', 'v2.3.0']
     ] as const;
+    // Catalog pins that no release workflow uses; readiness never normalizes them.
+    // actions/download-artifact is used only by the manual reference-stand workflow.
+    const nonReleasePins = ['actions/download-artifact'] as const;
+    assert.deepEqual(
+        [...catalogPins.keys()].sort(),
+        [...reviewedPins.map(([identity]) => identity), ...nonReleasePins].sort(),
+        'readiness fixture must reflect the complete reviewed workflow pin catalog'
+    );
     for (const fileName of ['security.yml', 'secret-scanning.yml', 'sbom.yml', 'publish.yml']) {
         const workflowPath = path.join(repoRoot, '.github', 'workflows', fileName);
         let workflow = fs.readFileSync(workflowPath, 'utf8');
@@ -2707,7 +2714,7 @@ test('release readiness fails when CLI tests are not sharded in CI', () => {
                     '  strategy:',
                     '    matrix:',
                     '      node-version:',
-                    '        - \'22.13.0\'',
+                    '        - \'26\'',
                     '        - \'24\'',
                     '  steps:',
                     '    - run: npm run test:cli',
@@ -2984,7 +2991,7 @@ function candidateQueue(extraRows: string[] = []): string {
 
 function ciJobFixture(commit: string): Record<string, unknown>[] {
     const names: [string, string[]][] = [['Authorize CI selection', ['Authorize selected jobs']]];
-    for (const node of ['22.13.0', '24']) {
+    for (const node of ['24', '26']) {
         for (const [name, step] of [
             ['Static Checks', 'Run typecheck'], ['Unit Tests', 'Run unit tests'],
             ['Gate Tests', 'Run gate tests (parallel shards)'], ['CLI Tests', 'Run CLI tests (parallel shards)'],
@@ -3112,7 +3119,7 @@ test('candidate readiness rejects legacy Security records and missing or altered
             schema_version?: number; security: Record<string, unknown>;
         };
         assert.equal(original.schema_version, 2);
-        assert.equal(original.security.selector_sha256, 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5');
+        assert.equal(original.security.selector_sha256, '305986e9c52f30a70e3c9f6abc5f16d78e6d4ca60c1d1350c0496b90295f8619');
         assert.equal(original.security.osv_checkout_ref, fixture.request.commit);
         const mutations = [
             (record: typeof original) => { record.schema_version = 1; },
@@ -3472,7 +3479,7 @@ test('candidate readiness rejects reversed or overlapping retained attempts desp
         const first = { ...fixture.ci, conclusion: 'failure' };
         const second = { ...fixture.ci, run_attempt: 2, conclusion: 'failure',
             run_started_at: '2026-09-26T09:35:00Z', updated_at: '2026-09-26T09:45:00Z' };
-        const windows = fixture.jobs.find(job => job.name === 'Smoke / windows-latest / Node 22.13.0')!;
+        const windows = fixture.jobs.find(job => job.name === 'Smoke / windows-latest / Node 26')!;
         const macos = fixture.jobs.find(job => job.name === 'Smoke / macos-latest / Node 24')!;
         fixture.jobs.push({ ...windows, id: 900, run_attempt: 2,
             started_at: second.run_started_at, completed_at: second.updated_at });

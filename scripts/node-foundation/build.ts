@@ -2,6 +2,7 @@ import * as childProcess from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { buildRuntimeBundle } from './build-runtime-bundle';
 
 const REPO_CLI_SYNC_LOCK_TIMEOUT_MS = 30000;
 const REPO_CLI_SYNC_LOCK_STALE_MS = 60000;
@@ -100,7 +101,7 @@ export function getRepoRoot(): string {
 function getNodeEngineRange(repoRoot: string = getRepoRoot()): string {
     const pkg: { engines?: { node?: string } } =
         JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    return (pkg.engines && pkg.engines.node) || '^22.13.0 || >=24.0.0';
+    return (pkg.engines && pkg.engines.node) || '>=24.0.0';
 }
 
 function collectFiles(rootPath: string, extension: string = '.js'): string[] {
@@ -874,9 +875,10 @@ export function buildPublishRuntime(): BuildResult {
         runTsc(['-p', 'tsconfig.build.json'], repoRoot);
         copyUiLanguagePacksFromSource(repoRoot, buildRoot);
         copyTestEvidenceParser(repoRoot, buildRoot);
-        const generatedCliPath = syncRepoCliEntrypoint(buildRoot, repoRoot);
 
         const srcBuildRoot = path.join(buildRoot, 'src');
+        const bundle = buildRuntimeBundle(srcBuildRoot, collectFilesByExtensions(srcBuildRoot, ['.js', '.json']));
+        const generatedCliPath = syncRepoCliEntrypoint(buildRoot, repoRoot);
         const copiedFiles: string[] = fs.existsSync(srcBuildRoot)
             ? collectFilesByExtensions(srcBuildRoot, ['.js', '.json']).map((f: string) =>
                 path.relative(buildRoot, f).split(path.sep).join('/')
@@ -886,7 +888,8 @@ export function buildPublishRuntime(): BuildResult {
         const publishedManifest = {
             nodeEngineRange: getNodeEngineRange(repoRoot),
             sourceRoots: ['src'],
-            files: copiedFiles
+            files: copiedFiles,
+            bundle
         };
         const publishedManifestContent = JSON.stringify(publishedManifest, null, 2) + '\n';
         fs.writeFileSync(manifestPath, publishedManifestContent, 'utf8');

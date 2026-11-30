@@ -21,6 +21,10 @@ import {
     formatKnownNonBlockingSignals
 } from '../shared/known-nonblocking-signals';
 import { buildOperatorNextActionBlock } from '../shared/operator-action-output';
+import { readNextStepHintState, selectNextStepHints } from './next-step-hints';
+import { readNextStepCommandExecution } from './next-step-command-execution';
+import { isNextStepSafeExitCommand } from './next-step-progress-invariant';
+import { formatNextStepRecommendedActionLabel, selectNextStepRecommendedAction } from './next-step-recommended-action';
 
 function formatInlineText(value: string): string {
     return value.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim();
@@ -73,6 +77,13 @@ export function quoteCommandValue(value: string): string {
     return quoteShellCommandValue(value);
 }
 
+export function buildGatePathCommandParts(paths: Partial<Record<
+    'preflight_path' | 'output_path' | 'task_mode_path' | 'rule_pack_path' | 'artifact_path', string | null
+>>): string[] {
+    return Object.entries(paths).flatMap(([name, value]) =>
+        value ? [`--${name.replace(/_/gu, '-')} ${quoteCommandValue(value)}`] : []);
+}
+
 export function buildBundleRelativePath(repoRoot: string, relativePath: string): string {
     return normalizePath(buildCoreBundleRelativePath(relativePath, resolveBundleNameForTarget(repoRoot)));
 }
@@ -85,19 +96,34 @@ export function toRepoDisplayPath(repoRoot: string, filePath: string): string {
     return normalizePath(path.relative(repoRoot, resolved));
 }
 
+/** No commands, or only the T-403 safe-exit preview the output builder appended. */
+export function isOnlySafeExit(commands: readonly NextStepCommand[]): boolean {
+    return commands.every(command => isNextStepSafeExitCommand(command));
+}
+
+/** The exact ` --selected-case <claim>` parts a route printed in its Reason, in order and without duplicates. */
+function readBoundSelectedCaseParts(reason: string): string[] {
+    const parts = [...reason.matchAll(/ --selected-case ('(?:[^']|''|'\\'')*'|"(?:[^"\\]|\\.)*")/gu)].map(match => ` --selected-case ${match[1]}`);
+    return [...new Set(parts)];
+}
+
 /**
  * Short instruction for a non-terminal result without an executable command, so the
  * navigator never leaves the agent at a dead end. Kept to one line to save tokens.
  */
 export function buildNextStepInstruction(
-    result: Pick<NextStepResult, 'status' | 'next_gate' | 'task_id' | 'navigator_command' | 'commands'> & { reason?: string }
+    result: Pick<NextStepResult, 'status' | 'next_gate' | 'task_id' | 'navigator_command' | 'commands'>
+        & Partial<Pick<NextStepResult, 'route_decision' | 'present_artifacts'>> & { reason?: string }
 ): string | null {
-    if (result.status === 'DONE' || result.commands.length > 0) return null;
+    // The T-403 reopen preview is the operator's read-only fallback, not the route's step: keep the route's own instruction.
+    if (result.status === 'DONE' || !isOnlySafeExit(result.commands)) return null;
     const rerun = 'then rerun the Navigator.';
     const cliPrefix = result.navigator_command.split(' next-step ')[0] || 'garda';
-    const preflightPath = `garda-agent-orchestrator/runtime/reviews/${result.task_id}-preflight.json`;
+    const preflightPath = result.present_artifacts?.find(artifact => artifact.key === 'preflight')?.path
+        ?? `garda-agent-orchestrator/runtime/reviews/${result.task_id}-preflight.json`;
     const focusedCommand = `${cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(result.task_id)} `
-        + `--command-source targeted-test --command "<project focused test command>" --preflight-path "${preflightPath}" --repo-root "."`;
+        + `--command-source targeted-test --command "<project focused test command>" `
+        + `${buildGatePathCommandParts({ preflight_path: preflightPath }).join(' ')} --repo-root "."`;
     switch (result.next_gate) {
         case 'quality-checklist': {
             // Name the file here: a long Reason can push the path out of view.
@@ -106,15 +132,23 @@ export function buildNextStepInstruction(
                 + `${answersPath ? answersPath : 'the answers file named in Reason'}, `
                 + `cite trust-boundary negative-path evidence as "path#exact test name", ${rerun}`;
         }
-        case 'run-intermediate-command':
-            return `${focusedCommand} `
-                + `(name/class selectors: add --selected-case '{"source":"<test file>","case_id":"<test>","selector":"<selector>"}'), ${rerun}`;
+        case 'run-intermediate-command': {
+            // A route that already bound its cases names them in the full Reason; keep every exact claim here, since a
+            // compact Reason may be cut before them. The generic claim is only for a route that named none.
+            const claims = readBoundSelectedCaseParts(result.reason || '');
+            return claims.length > 0
+                ? `${focusedCommand.replace(/ --repo-root "\."$/u, '')}${claims.join('')} --repo-root "." `
+                    + `(keep every --selected-case; its selector names the case as --command does), ${rerun}`
+                : `${focusedCommand} `
+                    + `(name/class selectors: add --selected-case '{"source":"<test file>","case_id":"<test>","selector":"<selector>"}'), ${rerun}`;
+        }
         case 'project-validation-evidence': {
             const reason = result.reason || '';
-            if (/project validation (?:authority|audited)|no audited project validation|unsupported audited|missing approved|invalid approved|approved identities|approved (?:dependency|executable identity)|recipe is not in the frozen authority/iu.test(reason)) {
-                return 'have the operator confirm or re-approve the project validation contract with '
-                    + `${cliPrefix} workflow set --project-validation-contract "<contract path>", `
-                    + `then refresh preflight with classify-change, ${rerun}`;
+            // The producing route decided from typed facts and named the decision in Reason: never re-derive it from text.
+            // Every producer of an approval or authority rejection is typed (declared validation, review recovery) and
+            // marks that operator decision, so no text cue here can turn a user case id or path into one.
+            if (result.route_decision === 'operator') {
+                return `report the decision Reason names to the operator and wait; do not decide it yourself, ${rerun}`;
             }
             const rejectedRecipe = /\bRecipe (\S+) (?:retained\b|evidence rejected:)/iu.exec(reason);
             if (rejectedRecipe) {
@@ -132,8 +166,10 @@ export function buildNextStepInstruction(
             if (/native case execution|focused intermediate evidence/iu.test(reason)) {
                 return `fix what Reason names, then record a fresh current run: ${focusedCommand}, ${rerun}`;
             }
+            // Untyped blocker (missing suite or recovery evidence, for example): a contract re-approval is offered only
+            // by the typed operator decision above, never as a generic option here.
             return 'resolve the declared validation rejection in Reason; retry recipe evidence with its admitted --recipe-id, '
-                + `or have the operator re-approve a changed contract and refresh preflight, ${rerun}`;
+                + `or record the evidence Reason names, ${rerun}`;
         }
         case 'await-project-validation':
             return `wait for the running project check to finish, ${rerun}`;
@@ -147,50 +183,140 @@ export function buildNextStepInstruction(
     }
 }
 
-export function formatNextStepText(result: NextStepResult): string {
-    const primaryCommand = result.commands.length === 1 ? result.commands[0] : null;
-    const commandReference = result.status === 'DONE'
-        ? 'none'
-        : result.commands.length > 1
-            ? `choose one of the ${result.commands.length} Commands entries below`
-            : null;
-    const detailsPath = result.final_report?.closeout_json_path
-        || `garda-agent-orchestrator/runtime/task-events/${result.task_id}.jsonl`;
-    const lines = [
-        ...buildOperatorNextActionBlock({
-            status: result.status,
-            gate: result.next_gate || 'none',
-            action: primaryCommand?.label || result.title,
-            reason: result.reason,
-            command: primaryCommand?.command,
-            commandReference,
-            nextInstruction: buildNextStepInstruction(result),
-            detailsPath,
-            detailsHint: `For structured diagnostics, rerun the navigator with --as-json.`
-        }),
-        '',
-        'GARDA_NEXT_STEP',
-        `Task: ${result.task_id}`,
-        `Navigator: ${result.navigator_command}`,
-        'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.',
-        `Status: ${result.status}`,
-        `NextGate: ${result.next_gate || 'none'}`
-    ];
-    if (result.warnings.length > 0) {
-        lines.push('Warnings:');
-        for (const warning of result.warnings) {
-            lines.push(`  - ${warning}`);
-        }
+const SINGLE_COMMAND_REFERENCE = 'the Command under Next action above';
+
+/**
+ * A step where the agent reads or edits the repository itself instead of running a printed gate command:
+ * implementation work, a route without an executable command, or the last step before code (TASK_ENTRY rules).
+ * Hint placement only; never a routing input.
+ */
+export function isNextStepRepositoryWorkStep(result: Pick<NextStepResult, 'status' | 'next_gate' | 'commands'>): boolean {
+    return result.status !== 'DONE' && (result.commands.length === 0 || result.next_gate === 'implementation'
+        || readNextStepHintState(result)?.step === 'implementation-start');
+}
+
+/** The performance note repeats the task test command as optimized_command; print it once, in TaskTestValidation. */
+function formatTaskTestPerformanceNote(fullSuite: NextStepResult['full_suite_validation']): string {
+    const note = String(fullSuite.performance_guidance_note || '');
+    const command = String(fullSuite.command || '').trim();
+    if (!command || fullSuite.config_source === 'unavailable_workflow_config') return note;
+    return note.split(`; optimized_command="${command}"`).join('; optimized_command=TaskTestValidation command');
+}
+
+/** Optional-skill activation and decline commands, without the ones the route already prints as its commands. */
+function formatOptionalSkillCommandLines(result: NextStepResult): string[] {
+    const optionalSkills = result.optional_skill_selection;
+    if (!optionalSkills) return [];
+    const routeCommands = new Set(result.commands.map((command) => command.command));
+    const lines: string[] = [];
+    for (const [heading, commands] of [
+        ['OptionalSkillActivationCommands:', optionalSkills.activation_commands],
+        ['OptionalSkillDeclineCommands:', optionalSkills.decline_commands]
+    ] as const) {
+        const remaining = commands.filter((command) => !routeCommands.has(command));
+        if (remaining.length > 0) lines.push(heading, ...remaining.map((command) => `  - ${command}`));
     }
-    if (result.review_cycle_block) {
-        const block = result.review_cycle_block;
-        lines.push(`OperatorDecisionRequired: ${block.operator_decision_required}`);
-        lines.push(`ReviewCycleBlock: reason=${formatNextStepInlineValue(block.reason)}; auto_split_enabled=${block.auto_split_enabled}; wait_for_operator=${block.wait_for_operator}`);
+    return lines;
+}
+
+function formatOptionalSkillSelectedLines(optionalSkills: NonNullable<NextStepResult['optional_skill_selection']>): string[] {
+    if (optionalSkills.selected_skill_details.length > 0) {
+        return [`OptionalSkillSelectedDetails: ${optionalSkills.selected_skill_details.map((entry) => `${entry.id}:${entry.source}:${entry.allowed_skill_path}`).join(', ')}`];
+    }
+    return optionalSkills.selected_skill_sources.length > 0
+        ? [`OptionalSkillSelectedSources: ${optionalSkills.selected_skill_sources.join(', ')}`]
+        : [];
+}
+
+/**
+ * This step prints an optional-skill activation or decline command: as a route command, or listed under
+ * `OptionalSkillActivationCommands` / `OptionalSkillDeclineCommands` (every one the route does not print).
+ */
+export function hasNextStepOptionalSkillCommand(result: Pick<NextStepResult, 'optional_skill_selection'>): boolean {
+    const optionalSkills = result.optional_skill_selection;
+    return Boolean(optionalSkills && (optionalSkills.activation_commands.length > 0 || optionalSkills.decline_commands.length > 0));
+}
+
+/**
+ * The compact optional-skill lines, printed where the agent can still act on them: on a repository-work step, or on
+ * a step that prints an optional-skill activation or decline command. Elsewhere they are in the full text only.
+ * The task-start instruction says whether a skill is optional, so it is printed in full next to any such command or
+ * pending activation; without one it is a one-line pointer to the full text.
+ */
+function formatCompactOptionalSkillLines(result: NextStepResult): string[] {
+    const optionalSkills = result.optional_skill_selection;
+    if (!optionalSkills) return [];
+    const skillCommandOnStep = hasNextStepOptionalSkillCommand(result);
+    if (!skillCommandOnStep && !isNextStepRepositoryWorkStep(result)) return [];
+    const commandLines = formatOptionalSkillCommandLines(result);
+    const pending = optionalSkills.pending_activation_skill_ids;
+    const actionable = skillCommandOnStep || pending.length > 0;
+    return [
+        ...(pending.length > 0 ? [`OptionalSkillPendingActivation: ${pending.join(', ')}`] : []),
+        ...formatOptionalSkillSelectedLines(optionalSkills),
+        actionable
+            ? `OptionalSkillTaskStartInstruction: ${optionalSkills.task_start_instruction}`
+            : `OptionalSkillTaskStartInstruction: see --verbose (decision=${optionalSkills.decision || 'unknown'})`,
+        ...commandLines
+    ];
+}
+
+/** The advisory task-start skill and review-lane guidance; `RequiredReviews` stays authoritative. */
+function formatTaskStartGuidanceLines(result: NextStepResult): string[] {
+    const guidance = result.task_start_guidance;
+    if (!guidance) return [];
+    const lines: string[] = [];
+    if (guidance.skill.mode === 'direct') {
+        const activationState = guidance.skill.activation_commands.length > 0
+            ? 'guarded activation command(s) are listed above'
+            : 'no activation command is pending';
+        lines.push(`TaskStartSkillSuggestion: ${guidance.skill.suggested_skill_ids.join(', ')}; ${activationState}`);
+    } else {
+        lines.push(`TaskStartSkillCatalog: relevant=none; catalog=${guidance.skill.catalog_path || 'unavailable'}`);
+    }
+    if (guidance.review) {
+        const reviewLaneSummary = guidance.review.lanes.length > 0
+            ? guidance.review.lanes.map((lane) => (
+                `${lane.id}:${formatInlineText(lane.display_label)}:${lane.selection}:profile_${lane.profile_state}`
+            )).join(', ')
+            : 'none';
+        const omittedSuffix = guidance.review.omitted_lane_count > 0
+            ? `; omitted=${guidance.review.omitted_lane_count}`
+            : '';
         lines.push(
-            `ReviewCycleCounts: total_non_test_reviews=${block.total_non_test_review_count}; ` +
-            `failed_non_test_reviews=${block.failed_non_test_review_count}; ` +
-            `excluded_review_types=${formatNextStepInlineList(block.excluded_review_types)}`
+            `TaskStartReview${guidance.review.mode === 'direct' ? 'Suggestion' : 'Catalog'}: ` +
+            `${reviewLaneSummary}${omittedSuffix}; advisory_only=true`
         );
+        lines.push(
+            'TaskStartReviewPolicy: guidance never makes a lane mandatory; catalog/profile policy and RequiredReviews remain authoritative.'
+        );
+    }
+    return lines;
+}
+
+function formatKnownNonBlockingSignalLines(result: NextStepResult): string[] {
+    const line = formatKnownNonBlockingSignals(result.known_non_blocking_signals || []);
+    return line ? [line] : [];
+}
+
+export function formatNextStepWarningLines(result: Pick<NextStepResult, 'warnings'>): string[] {
+    return result.warnings.length > 0 ? ['Warnings:', ...result.warnings.map((warning) => `  - ${warning}`)] : [];
+}
+
+/**
+ * The operator-decision block of a review-cycle stop. The compact answer keeps every decision line; the
+ * per-type counters and cumulative counts are printed only in the full text.
+ */
+function formatReviewCycleBlockLines(block: NonNullable<NextStepResult['review_cycle_block']>, detailed: boolean): string[] {
+    const lines: string[] = [];
+    lines.push(`OperatorDecisionRequired: ${block.operator_decision_required}`);
+    lines.push(`ReviewCycleBlock: reason=${formatNextStepInlineValue(block.reason)}; auto_split_enabled=${block.auto_split_enabled}; wait_for_operator=${block.wait_for_operator}`);
+    lines.push(
+        `ReviewCycleCounts: total_non_test_reviews=${block.total_non_test_review_count}; ` +
+        `failed_non_test_reviews=${block.failed_non_test_review_count}; ` +
+        `excluded_review_types=${formatNextStepInlineList(block.excluded_review_types)}`
+    );
+    if (detailed) {
         lines.push(
             `ReviewCycleCumulativeCounts: total_non_test_reviews=${block.cumulative_total_non_test_review_count}; ` +
             `failed_non_test_reviews=${block.cumulative_failed_non_test_review_count}; ` +
@@ -201,10 +327,12 @@ export function formatNextStepText(result: NextStepResult): string {
             `ReviewCycleCurrentScopeCounts: total_non_test_reviews=${block.current_scope_total_non_test_review_count}; ` +
             `failed_non_test_reviews=${block.current_scope_failed_non_test_review_count}`
         );
-        lines.push(
-            `ReviewCycleLimits: max_total_non_test_reviews=${block.max_total_non_test_reviews}; ` +
-            `max_failed_non_test_reviews=${block.max_failed_non_test_reviews}`
-        );
+    }
+    lines.push(
+        `ReviewCycleLimits: max_total_non_test_reviews=${block.max_total_non_test_reviews}; ` +
+        `max_failed_non_test_reviews=${block.max_failed_non_test_reviews}`
+    );
+    if (detailed) {
         const countEntries = Object.entries(block.counts_by_review_type);
         lines.push('ReviewCycleCountsByType:');
         if (countEntries.length === 0) {
@@ -251,33 +379,185 @@ export function formatNextStepText(result: NextStepResult): string {
                 lines.push(`  ${formatNextStepInlineValue(reviewType)}: unique=${uniqueCount}; top=${topScopeHashes || 'none'}`);
             }
         }
-        if (block.latest_failed_review) {
-            const latest = block.latest_failed_review;
-            const summary = latest.summary ? `; summary=${formatNextStepInlineValue(latest.summary)}` : '';
-            const artifactPath = latest.review_artifact_path ? `; artifact=${formatNextStepInlineValue(latest.review_artifact_path)}` : '';
-            lines.push(
-                `LatestFailedReview: review_type=${formatNextStepInlineValue(latest.review_type)}; event=${formatNextStepInlineValue(latest.event_type)}; ` +
-                `outcome=${formatNextStepInlineValue(latest.outcome || 'unknown')}; sequence=${latest.sequence}${artifactPath}${summary}`
-            );
-        } else {
-            lines.push('LatestFailedReview: none');
-        }
+    }
+    if (block.latest_failed_review) {
+        const latest = block.latest_failed_review;
+        const summary = latest.summary ? `; summary=${formatNextStepInlineValue(latest.summary)}` : '';
+        const artifactPath = latest.review_artifact_path ? `; artifact=${formatNextStepInlineValue(latest.review_artifact_path)}` : '';
+        lines.push(
+            `LatestFailedReview: review_type=${formatNextStepInlineValue(latest.review_type)}; event=${formatNextStepInlineValue(latest.event_type)}; ` +
+            `outcome=${formatNextStepInlineValue(latest.outcome || 'unknown')}; sequence=${latest.sequence}${artifactPath}${summary}`
+        );
+    } else {
+        lines.push('LatestFailedReview: none');
+    }
+    if (detailed) {
         lines.push(`TestReviewExcluded: ${block.excluded_review_types.includes('test')}`);
-        lines.push(`OperatorChoices: ${block.choices.join(', ')}`);
-        if (block.operator_choice_guidance.length > 0) {
-            lines.push('OperatorChoiceGuidance:');
-            for (const guidance of block.operator_choice_guidance) {
-                lines.push(`  - ${guidance}`);
-            }
+    }
+    lines.push(`OperatorChoices: ${block.choices.join(', ')}`);
+    if (block.operator_choice_guidance.length > 0) {
+        lines.push('OperatorChoiceGuidance:');
+        for (const guidance of block.operator_choice_guidance) {
+            lines.push(`  - ${guidance}`);
         }
-        if (block.auto_split_prompt) {
-            lines.push(
-                `AutoSplitPromptArtifact: path=${formatNextStepInlineValue(block.auto_split_prompt.artifact_path)}; ` +
-                `sha256=${block.auto_split_prompt.artifact_sha256}; next_action=${block.auto_split_prompt.next_action}`
-            );
-            lines.push(`AutoSplitInstructions: ${block.auto_split_prompt.instructions.join(', ')}`);
-            lines.push(`AutoSplitConstraints: ${block.auto_split_prompt.constraints.join(', ')}`);
-        }
+    }
+    if (block.auto_split_prompt) {
+        lines.push(
+            `AutoSplitPromptArtifact: path=${formatNextStepInlineValue(block.auto_split_prompt.artifact_path)}; ` +
+            `sha256=${block.auto_split_prompt.artifact_sha256}; next_action=${block.auto_split_prompt.next_action}`
+        );
+        lines.push(`AutoSplitInstructions: ${block.auto_split_prompt.instructions.join(', ')}`);
+        lines.push(`AutoSplitConstraints: ${block.auto_split_prompt.constraints.join(', ')}`);
+    }
+    return lines;
+}
+
+/** The compact operator-decision lines of a review-cycle stop; empty when no operator decision is pending. */
+export function formatNextStepOperatorDecisionLines(result: Pick<NextStepResult, 'review_cycle_block'>): string[] {
+    return result.review_cycle_block ? formatReviewCycleBlockLines(result.review_cycle_block, false) : [];
+}
+
+function formatMarkdownWorkingPlanLines(result: NextStepResult): string[] {
+    if (!result.markdown_working_plan) return [];
+    return [
+        `MarkdownWorkingPlanPath: ${result.markdown_working_plan.working_plan_path}`,
+        `MarkdownWorkingPlanSha256: ${result.markdown_working_plan.working_plan_sha256}`
+    ];
+}
+
+/** RequiredReviews and the launch batch, blocked lanes and failed or next review the agent acts on. */
+function formatReviewNavigationLines(result: NextStepResult, includeDocReviewSkips: boolean): string[] {
+    const lines: string[] = [];
+    if (result.review.required_reviews.length > 0) {
+        lines.push(`RequiredReviews: ${result.review.required_reviews.join(', ')}`);
+    } else {
+        lines.push('RequiredReviews: none');
+    }
+    if (result.review.launchable_review_types.length > 0) {
+        lines.push(`ReviewLaunchableBatch: ${result.review.launchable_review_types.join(', ')}`);
+    }
+    if (result.review.blocked_review_lanes.length > 0) {
+        const blockedLanes = result.review.blocked_review_lanes
+            .map((lane) => `${lane.review_type} blocked by ${lane.blocked_by.join(', ') || 'unknown'}`)
+            .join('; ');
+        lines.push(`BlockedReviewLanes: ${blockedLanes}`);
+    }
+    if (result.review.failed_review_type) {
+        lines.push(`ReviewFailedCurrent: ${result.review.failed_review_type}`);
+    }
+    if (includeDocReviewSkips && result.review.ordinary_doc_review_skips.length > 0 && result.review.required_reviews.length === 0) {
+        const skipped = result.review.ordinary_doc_review_skips
+            .map((entry) => `${entry.path} (matched ${entry.pattern})`)
+            .join('; ');
+        lines.push(`OrdinaryDocReviewSkips: ${skipped}`);
+    }
+    if (result.review.next_review_type) {
+        lines.push(`NextReview: ${result.review.next_review_type}`);
+    }
+    if (result.review.blocked_review_dependencies.length > 0) {
+        lines.push(`ReviewBlockedBy: ${result.review.blocked_review_dependencies.join(', ')}`);
+        lines.push(`BlockedReviewerLaunches: do not prepare or launch '${result.review.next_review_type}' until current-cycle ${result.review.blocked_review_dependencies.join(', ')} review artifacts and receipts pass.`);
+    }
+    return lines;
+}
+
+/** The canonical final report block; printed verbatim in both the compact and the full text. */
+function formatFinalReportLines(result: NextStepResult): string[] {
+    return formatNextStepFinalReportLines(result.final_report);
+}
+
+/** The same canonical block for a report carried outside a navigator result, such as a `task <id> finish` stop. */
+export function formatNextStepFinalReportLines(report: NextStepResult['final_report']): string[] {
+    if (!report) return [];
+    const lines: string[] = [];
+    lines.push(`FinalUserReportPath: ${report.final_user_report_path}`);
+    lines.push(`CopyPasteFinalUserReportSha256: ${report.final_user_report_sha256}`);
+    lines.push(`CopyPasteFinalUserReport:\n${report.final_user_report_body}`);
+    lines.push('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the staging step, commit command and commit permission question listed in FinalReportOrder.');
+    lines.push(`CloseoutArtifact: ${report.closeout_json_path}`);
+    lines.push(`CloseoutMarkdown: ${report.closeout_markdown_path}`);
+    lines.push('FinalReportOrder:');
+    for (const [index, entry] of report.required_order.entries()) {
+        countNextStepWork('visit:next-step-command-formatters:event:488');
+        lines.push(`  ${index + 1}. ${entry}`);
+    }
+    return lines;
+}
+
+function formatAfterCommandLine(result: NextStepResult, recommended: boolean): string | null {
+    if (result.status === 'DONE') return null;
+    if (result.review_cycle_block?.auto_split_prompt) {
+        return 'AfterCommand: follow AutoSplitPromptArtifact instructions; do not run parent compile, review, or task test gates before split handling.';
+    }
+    // Several commands are alternatives for this step: the agent runs one of them, never all.
+    const several = result.commands.length > 1;
+    if (result.review_cycle_block) {
+        return result.commands.length > 0
+            ? `AfterCommand: after the operator-approved ${several ? 'chosen command' : 'command above'} completes, rerun ${result.navigator_command}; do not run compile, review, or task test gates before the approval evidence exists.`
+            : 'AfterCommand: inspect diagnostics only if needed, then wait for operator choice; do not run compile, review, or task test gates.';
+    }
+    return recommended ? 'AfterCommand: follow a current next action, or rerun the Navigator.'
+        : 'AfterCommand: follow the next action, or rerun the Navigator if none is stated.';
+}
+
+export function formatNextStepTestPlanLines(result: Pick<NextStepResult, 'commands'>): string[] {
+    return result.commands.flatMap(command => command.test_plan_declaration
+        ? ['TestPlan: verify the relationships and save this JSON to the file named by --task-test-plan.',
+            JSON.stringify(command.test_plan_declaration)] : []);
+}
+
+/**
+ * The Commands heading. Two or more commands are alternatives for this one step; a route that needs several of them
+ * in turn names the order in its Reason and prints the next one after the navigator is rerun.
+ */
+export const MULTIPLE_COMMANDS_HEADING = 'Commands (run exactly one, then rerun the Navigator):';
+
+export function formatCommandsHeading(result: Pick<NextStepResult, 'commands'>): string {
+    return result.commands.length > 1 ? MULTIPLE_COMMANDS_HEADING : 'Commands:';
+}
+
+/** One explicit line per command whose typed descriptor declares an operator boundary. */
+export function formatNextStepOperatorBoundaryLines(result: Pick<NextStepResult, 'commands'>): string[] {
+    return result.commands
+        .filter((command) => readNextStepCommandExecution(command)?.boundary === 'operator')
+        .map((command) => `OperatorBoundary: ${formatInlineText(command.label)} - an operator step: ask the operator, run it only after `
+            + 'their explicit approval, and never supply the approval yourself.');
+}
+
+export function formatNextStepText(result: NextStepResult): string {
+    const recommended = selectNextStepRecommendedAction(result);
+    // The reopen preview alone is listed under Commands; the block keeps the route's full reason and instruction.
+    const primaryCommand = result.commands.length === 1 && !isOnlySafeExit(result.commands) ? result.commands[0] : null;
+    const commandReference = result.status === 'DONE'
+        ? 'none'
+        : result.commands.length > 1
+            ? `choose one of the ${result.commands.length} Commands entries below`
+            : null;
+    const detailsPath = result.final_report?.closeout_json_path
+        || `garda-agent-orchestrator/runtime/task-events/${result.task_id}.jsonl`;
+    const lines = [
+        ...buildOperatorNextActionBlock({
+            status: result.status,
+            gate: result.next_gate || 'none',
+            action: recommended ? formatNextStepRecommendedActionLabel(recommended) : primaryCommand?.label || result.title,
+            reason: result.reason,
+            command: recommended?.command || primaryCommand?.command,
+            commandReference,
+            nextInstruction: buildNextStepInstruction(result),
+            detailsPath,
+            detailsHint: `For structured diagnostics, rerun the navigator with --as-json.`
+        }),
+        '',
+        'GARDA_NEXT_STEP',
+        `Task: ${result.task_id}`,
+        `Navigator: ${result.navigator_command}`,
+        'Loop: run the Navigator first and whenever the preceding output gives no current next action. Follow a stated next action directly. Choose exactly one when the output offers alternatives.',
+        `Status: ${result.status}`,
+        `NextGate: ${result.next_gate || 'none'}`
+    ];
+    lines.push(...formatNextStepWarningLines(result));
+    if (result.review_cycle_block) {
+        lines.push(...formatReviewCycleBlockLines(result.review_cycle_block, true));
     }
     if (result.profile) {
         lines.push(`TaskProfile: ${result.profile.task_selected_profile || 'default'} (${result.profile.profile_selection_source || 'unknown'})`);
@@ -298,20 +578,19 @@ export function formatNextStepText(result: NextStepResult): string {
             lines.push(`TokenBudget: ${tokenParts.join('; ')}`);
         }
     }
-    if (result.markdown_working_plan) {
-        lines.push(`MarkdownWorkingPlanPath: ${result.markdown_working_plan.working_plan_path}`);
-        lines.push(`MarkdownWorkingPlanSha256: ${result.markdown_working_plan.working_plan_sha256}`);
-    }
+    lines.push(...formatMarkdownWorkingPlanLines(result));
     if (result.full_suite_validation.config_source === 'unavailable_workflow_config') {
-        lines.push(`FullSuite: unavailable; ${result.full_suite_validation.note}`);
+        lines.push(`TaskTestValidation: unavailable; ${result.full_suite_validation.note}`);
     } else {
-        lines.push(`FullSuite: enabled=${result.full_suite_validation.enabled}; placement=${result.full_suite_validation.placement}; command="${result.full_suite_validation.command}"; config=${result.full_suite_validation.config_path}`);
+        const taskTestCommand = result.full_suite_validation.config_source === 'project_command_reference'
+            ? 'not selected for this task (select task tests first)' : `"${result.full_suite_validation.command}"`;
+        lines.push(`TaskTestValidation: enabled=${result.full_suite_validation.enabled}; placement=${result.full_suite_validation.placement}; command=${taskTestCommand}; config=${result.full_suite_validation.config_path}`);
     }
     if (result.full_suite_validation.performance_guidance_note) {
-        lines.push(`FullSuitePerformance: ${result.full_suite_validation.performance_guidance_note}`);
+        lines.push(`TaskTestPerformance: ${formatTaskTestPerformanceNote(result.full_suite_validation)}`);
     }
     if (result.full_suite_validation.timeout_forecast_note) {
-        lines.push(`FullSuiteTimeout: ${result.full_suite_validation.timeout_forecast_note}`);
+        lines.push(`TaskTestTimeout: ${result.full_suite_validation.timeout_forecast_note}`);
     }
     if (result.project_memory) {
         lines.push(result.project_memory.visible_summary_line);
@@ -357,11 +636,7 @@ export function formatNextStepText(result: NextStepResult): string {
         if (optionalSkills.selected_skill_ids.length > 0) {
             lines.push(`OptionalSkillSelected: ${optionalSkills.selected_skill_ids.join(', ')}`);
         }
-        if (optionalSkills.selected_skill_details.length > 0) {
-            lines.push(`OptionalSkillSelectedDetails: ${optionalSkills.selected_skill_details.map((entry) => `${entry.id}:${entry.source}:${entry.allowed_skill_path}`).join(', ')}`);
-        } else if (optionalSkills.selected_skill_sources.length > 0) {
-            lines.push(`OptionalSkillSelectedSources: ${optionalSkills.selected_skill_sources.join(', ')}`);
-        }
+        lines.push(...formatOptionalSkillSelectedLines(optionalSkills));
         if (optionalSkills.activated_skill_ids.length > 0) {
             lines.push(`OptionalSkillActivatedCurrentCycle: ${optionalSkills.activated_skill_ids.join(', ')}`);
         }
@@ -378,51 +653,9 @@ export function formatNextStepText(result: NextStepResult): string {
             lines.push(`OptionalSkillCatalog: ${optionalSkills.skill_catalog_path}`);
         }
         lines.push(`OptionalSkillTaskStartInstruction: ${optionalSkills.task_start_instruction}`);
-        if (optionalSkills.activation_commands.length > 0) {
-            lines.push('OptionalSkillActivationCommands:');
-            for (const command of optionalSkills.activation_commands) {
-                lines.push(`  - ${command}`);
-            }
-        }
-        if (optionalSkills.decline_commands.length > 0) {
-            lines.push('OptionalSkillDeclineCommands:');
-            for (const command of optionalSkills.decline_commands) {
-                lines.push(`  - ${command}`);
-            }
-        }
+        lines.push(...formatOptionalSkillCommandLines(result));
     }
-    if (result.task_start_guidance) {
-        const guidance = result.task_start_guidance;
-        if (guidance.skill.mode === 'direct') {
-            const activationState = guidance.skill.activation_commands.length > 0
-                ? 'guarded activation command(s) are listed above'
-                : 'no activation command is pending';
-            lines.push(
-                `TaskStartSkillSuggestion: ${guidance.skill.suggested_skill_ids.join(', ')}; ${activationState}`
-            );
-        } else {
-            lines.push(
-                `TaskStartSkillCatalog: relevant=none; catalog=${guidance.skill.catalog_path || 'unavailable'}`
-            );
-        }
-        if (guidance.review) {
-            const reviewLaneSummary = guidance.review.lanes.length > 0
-                ? guidance.review.lanes.map((lane) => (
-                    `${lane.id}:${formatInlineText(lane.display_label)}:${lane.selection}:profile_${lane.profile_state}`
-                )).join(', ')
-                : 'none';
-            const omittedSuffix = guidance.review.omitted_lane_count > 0
-                ? `; omitted=${guidance.review.omitted_lane_count}`
-                : '';
-            lines.push(
-                `TaskStartReview${guidance.review.mode === 'direct' ? 'Suggestion' : 'Catalog'}: ` +
-                `${reviewLaneSummary}${omittedSuffix}; advisory_only=true`
-            );
-            lines.push(
-                'TaskStartReviewPolicy: guidance never makes a lane mandatory; catalog/profile policy and RequiredReviews remain authoritative.'
-            );
-        }
-    }
+    lines.push(...formatTaskStartGuidanceLines(result));
     if (result.quality_checklist) {
         lines.push(result.quality_checklist.visible_summary_line);
     }
@@ -434,36 +667,7 @@ export function formatNextStepText(result: NextStepResult): string {
         + `medium=${findingPolicyActions.medium}; low=${findingPolicyActions.low}; `
         + `residual_risk=${findingPolicyActions.residual_risk}`
     );
-    if (result.review.required_reviews.length > 0) {
-        lines.push(`RequiredReviews: ${result.review.required_reviews.join(', ')}`);
-    } else {
-        lines.push('RequiredReviews: none');
-    }
-    if (result.review.launchable_review_types.length > 0) {
-        lines.push(`ReviewLaunchableBatch: ${result.review.launchable_review_types.join(', ')}`);
-    }
-    if (result.review.blocked_review_lanes.length > 0) {
-        const blockedLanes = result.review.blocked_review_lanes
-            .map((lane) => `${lane.review_type} blocked by ${lane.blocked_by.join(', ') || 'unknown'}`)
-            .join('; ');
-        lines.push(`BlockedReviewLanes: ${blockedLanes}`);
-    }
-    if (result.review.failed_review_type) {
-        lines.push(`ReviewFailedCurrent: ${result.review.failed_review_type}`);
-    }
-    if (result.review.ordinary_doc_review_skips.length > 0 && result.review.required_reviews.length === 0) {
-        const skipped = result.review.ordinary_doc_review_skips
-            .map((entry) => `${entry.path} (matched ${entry.pattern})`)
-            .join('; ');
-        lines.push(`OrdinaryDocReviewSkips: ${skipped}`);
-    }
-    if (result.review.next_review_type) {
-        lines.push(`NextReview: ${result.review.next_review_type}`);
-    }
-    if (result.review.blocked_review_dependencies.length > 0) {
-        lines.push(`ReviewBlockedBy: ${result.review.blocked_review_dependencies.join(', ')}`);
-        lines.push(`BlockedReviewerLaunches: do not prepare or launch '${result.review.next_review_type}' until current-cycle ${result.review.blocked_review_dependencies.join(', ')} review artifacts and receipts pass.`);
-    }
+    lines.push(...formatReviewNavigationLines(result, true));
     if (result.review.trust_note) {
         lines.push(result.review.trust_note);
     }
@@ -474,47 +678,94 @@ export function formatNextStepText(result: NextStepResult): string {
         lines.push(`  MinimalRecoveryChain: ${result.invalidation_impact.minimal_recovery_chain.join(' -> ') || 'none'}`);
         lines.push(`  ReuseCandidates: ${result.invalidation_impact.reuse_candidates.join('; ') || 'none indicated'}`);
     }
-    const knownNonBlockingSignalsLine = formatKnownNonBlockingSignals(result.known_non_blocking_signals || []);
-    if (knownNonBlockingSignalsLine) {
-        lines.push(knownNonBlockingSignalsLine);
-    }
+    lines.push(...formatKnownNonBlockingSignalLines(result));
     lines.push(result.task_queue_status_contract.visible_summary_line);
     if (result.missing_artifacts.length > 0) {
         lines.push(`MissingArtifacts: ${result.missing_artifacts.map((artifact) => artifact.key).join(', ')}`);
     }
-    if (result.final_report) {
-        lines.push(`FinalUserReportPath: ${result.final_report.final_user_report_path}`);
-        lines.push(`CopyPasteFinalUserReportSha256: ${result.final_report.final_user_report_sha256}`);
-        lines.push(`CopyPasteFinalUserReport:\n${result.final_report.final_user_report_body}`);
-        lines.push('FinalUserReportInstruction: write a short summary of what you did, then paste the compact CopyPasteFinalUserReport exactly as printed; do not expand referenced audit artifacts into chat; after that, present only the commit command and commit permission question listed in FinalReportOrder.');
-        lines.push(`CloseoutArtifact: ${result.final_report.closeout_json_path}`);
-        lines.push(`CloseoutMarkdown: ${result.final_report.closeout_markdown_path}`);
-        lines.push('FinalReportOrder:');
-        for (const [index, entry] of result.final_report.required_order.entries()) {
-            countNextStepWork('visit:next-step-command-formatters:event:488');
-            lines.push(`  ${index + 1}. ${entry}`);
-        }
-    }
+    lines.push(...formatFinalReportLines(result));
+    lines.push(...selectNextStepHints(result));
     if (result.commands.length > 0 || result.final_report) {
         lines.push('');
-        lines.push('Commands:');
+        lines.push(recommended ? 'Single-step alternative:' : formatCommandsHeading(result));
         if (result.commands.length === 0) {
             lines.push('  none');
         } else {
             for (const command of result.commands) {
-                lines.push(`  ${command.label}: ${command.command}`);
+                // A single command is already printed in full as the Next action Command.
+                lines.push(!recommended && primaryCommand === command
+                    ? `  ${command.label}: ${SINGLE_COMMAND_REFERENCE}`
+                    : `  ${command.label}: ${command.command}`);
             }
         }
     }
-    if (result.status !== 'DONE' && result.review_cycle_block?.auto_split_prompt) {
-        lines.push('AfterCommand: follow AutoSplitPromptArtifact instructions; do not run parent compile, review, or full-suite gates before split handling.');
-    } else if (result.status !== 'DONE' && result.review_cycle_block) {
-        lines.push(result.commands.length > 0
-            ? `AfterCommand: after the operator-approved command above completes, rerun ${result.navigator_command}; do not run compile, review, or full-suite gates before the approval evidence exists.`
-            : 'AfterCommand: inspect diagnostics only if needed, then wait for operator choice; do not run compile, review, or full-suite gates.');
-    } else if (result.status !== 'DONE') {
-        lines.push(`AfterCommand: rerun ${result.navigator_command} after the command above completes.`);
+    lines.push(...formatNextStepOperatorBoundaryLines(result));
+    lines.push(...formatNextStepTestPlanLines(result));
+    const afterCommand = formatAfterCommandLine(result, Boolean(recommended));
+    if (afterCommand) lines.push(afterCommand);
+    return `${lines.join('\n')}\n`;
+}
+
+// The same bound the Next action block applies to a reason without a command (1,197 characters of text before its
+// `...`); the pointer to the full reason is added after that text, so no route shows less of its reason than before.
+const COMPACT_REASON_MAX_CHARS = 1_200;
+const COMPACT_REASON_KEPT_CHARS = COMPACT_REASON_MAX_CHARS - 3;
+const COMPACT_REASON_TRUNCATION_SUFFIX = '... (full reason: --as-json)';
+
+function formatCompactReason(result: Pick<NextStepResult, 'reason' | 'review_cycle_block'>): string {
+    // A review-cycle stop repeats the block reason inside the route reason; the ReviewCycleBlock line prints it once.
+    const blockReason = result.review_cycle_block?.reason || '';
+    const reason = blockReason && result.reason.includes(blockReason)
+        ? result.reason.split(blockReason).join('(see ReviewCycleBlock reason)')
+        : result.reason;
+    const compact = reason.replace(/\s+/gu, ' ').trim();
+    return compact.length <= COMPACT_REASON_MAX_CHARS
+        ? compact
+        : `${compact.slice(0, COMPACT_REASON_KEPT_CHARS).trimEnd()}${COMPACT_REASON_TRUNCATION_SUFFIX}`;
+}
+
+/**
+ * The default navigator text: the same shape as the `task <id> start|advance` stop (NextGate, Next, Reason,
+ * Commands, Navigator), plus every warning, the operator-decision block, review navigation, the working-plan and
+ * final-report artifacts. Static configuration and diagnostics stay in the full text (`--verbose`) and `--as-json`.
+ */
+export function formatNextStepCompactText(result: NextStepResult): string {
+    const recommended = selectNextStepRecommendedAction(result);
+    const lines = [
+        'GARDA_NEXT_STEP',
+        `Task: ${result.task_id}`,
+        `Status: ${result.status}`,
+        `NextGate: ${result.next_gate || 'none'}`,
+        `Next: ${formatInlineText(result.title)}`,
+        `Reason: ${formatCompactReason(result)}`,
+        ...formatNextStepWarningLines(result),
+        ...formatNextStepOperatorDecisionLines(result)
+    ];
+    lines.push(...formatReviewNavigationLines(result, false));
+    lines.push(...formatKnownNonBlockingSignalLines(result));
+    // The executor's working plan matters where the agent itself works on the repository; elsewhere it is --verbose.
+    if (isNextStepRepositoryWorkStep(result)) lines.push(...formatMarkdownWorkingPlanLines(result));
+    lines.push(...formatCompactOptionalSkillLines(result));
+    // Task-start skill and review guidance can change what the agent does only while it works on the repository.
+    if (isNextStepRepositoryWorkStep(result)) lines.push(...formatTaskStartGuidanceLines(result));
+    lines.push(...formatFinalReportLines(result));
+    lines.push(...selectNextStepHints(result));
+    if (recommended) {
+        lines.push(`${formatNextStepRecommendedActionLabel(recommended)}: ${recommended.command}`, 'Single step: --verbose.');
+    } else if (result.commands.length > 0) {
+        lines.push(formatCommandsHeading(result), ...result.commands.map((command) => `  ${command.label}: ${command.command}`));
+        lines.push(...formatNextStepOperatorBoundaryLines(result));
+        lines.push(...formatNextStepTestPlanLines(result));
+        const instruction = buildNextStepInstruction(result);
+        if (instruction) lines.push(`Instruction: ${instruction}`);
+    } else {
+        const instruction = buildNextStepInstruction(result);
+        if (instruction) lines.push(`Instruction: ${instruction}`);
     }
+    const afterCommand = formatAfterCommandLine(result, Boolean(recommended));
+    if (afterCommand) lines.push(afterCommand);
+    lines.push(`Navigator: ${result.navigator_command}`);
+    lines.push('Details: rerun with --verbose for the full text or --as-json for structured output.');
     return `${lines.join('\n')}\n`;
 }
 

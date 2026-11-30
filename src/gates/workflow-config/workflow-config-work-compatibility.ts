@@ -1,3 +1,5 @@
+import { normalizeTaskValidationConfigNames } from '../../core/task-validation-names';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -7,6 +9,7 @@ import {
     isExactLegacyProjectMemoryGeneratedDefault,
     normalizeFullSuiteValidationPlacement
 } from '../../core/workflow-config';
+import { isArchivedShippedOptionalQualityChecksDefault } from '../../core/optional-quality-checks';
 import { toPlainRecord } from '../shared/helpers';
 import {
     COMPATIBILITY_ALLOWED_TOP_LEVEL_KEY_SETS,
@@ -44,8 +47,13 @@ import {
 } from './workflow-config-work-compatibility-primitives';
 
 function isExactDefaultOptionalQualityChecksCompatibilityBaseline(input: unknown): boolean {
+    return matchesOptionalQualityChecksDefault(input,
+        SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.optional_quality_checks as unknown as Record<string, unknown>)
+        || isArchivedShippedOptionalQualityChecksDefault(input);
+}
+
+function matchesOptionalQualityChecksDefault(input: unknown, defaultOptionalQualityChecks: Record<string, unknown>): boolean {
     const optionalQualityChecks = toPlainRecord(input);
-    const defaultOptionalQualityChecks = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE.optional_quality_checks as unknown as Record<string, unknown>;
     const rules = optionalQualityChecks && Array.isArray(optionalQualityChecks.rules)
         ? optionalQualityChecks.rules
         : null;
@@ -93,6 +101,7 @@ function isExactDefaultOptionalQualityChecksCompatibilityBaseline(input: unknown
 }
 
 function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string, unknown>): boolean {
+    config = normalizeTaskValidationConfigNames(config);
     if (
         !hasExactOwnKeys(SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE as unknown as Record<string, unknown>, COMPATIBILITY_TOP_LEVEL_KEYS)
         || !COMPATIBILITY_ALLOWED_TOP_LEVEL_KEY_SETS.some((keySet) => hasExactOwnKeys(config, keySet))
@@ -375,10 +384,13 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
 
 export function hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(
     repoRoot: string,
-    relativePath: string
+    relativePath: string,
+    expectedSha256?: string
 ): boolean {
     try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(repoRoot, ...relativePath.split('/')), 'utf8'));
+        const bytes = fs.readFileSync(path.join(repoRoot, ...relativePath.split('/')));
+        if (expectedSha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== expectedSha256) return true;
+        const parsed = JSON.parse(bytes.toString('utf8'));
         const config = toPlainRecord(parsed);
         if (!config) {
             return true;

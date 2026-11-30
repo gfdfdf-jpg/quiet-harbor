@@ -5,7 +5,7 @@ const fs = require('node:fs');
 
 const AUTHORIZATION_PHRASE = 'I authorize this selected run';
 const OPERATING_SYSTEMS = ['ubuntu-latest', 'windows-latest', 'macos-latest'];
-const RUNTIMES = ['22.13.0', '24'];
+const RUNTIMES = ['24', '26'];
 const LINUX = ['ubuntu-latest'];
 const PROFILES = {
     ci: {

@@ -1,6 +1,8 @@
 import { createInvocationReadMemoKey } from '../../core/invocation-read-observation';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { readReviewValidationNode } from './review-validation-invocation';
+import * as path from 'node:path';
+import { readPreservedReviewCoverage } from '../review-remediation/test-only-review-preservation';
 import {
     computeReviewRelevantScopeFingerprint,
     computeReviewRelevantScopeWithoutCloseout,
@@ -25,6 +27,13 @@ export function resolveReviewCoverageChangedFiles(options: CoverageChangedFileOp
 
 function deriveReviewCoverageChangedFiles(options: CoverageChangedFileOptions): string[] {
     const reviewType = String(options.reviewType || '').trim().toLowerCase();
+    if (reviewType !== 'test' && options.preflight.task_id) {
+        const taskId = String(options.preflight.task_id);
+        const reviewsRoot = path.join(options.repoRoot, 'garda-agent-orchestrator/runtime/reviews');
+        const preserved = readPreservedReviewCoverage({ ...options, taskId, reviewsRoot,
+            preflightPath: path.join(reviewsRoot, `${taskId}-preflight.json`) });
+        if (preserved) return preserved.obligations.filter(item => item.kind === 'file').map(item => item.target).sort();
+    }
     if (reviewType === 'test') {
         const scope = computeReviewRelevantScopeFingerprint(
             options.preflight,

@@ -17,6 +17,11 @@ import {
     extractNonEmptySections,
     stripHtmlComments
 } from '../../../src/materialization/rule-materialization';
+import { BASELINE_SKILL_DIRECTORIES, RETIRED_BASELINE_SKILL_DIRECTORIES } from '../../../src/runtime/skill-manifest';
+import {
+    TASK_ENTRY_DEPTH1_RULE_FILE_NAMES,
+    TASK_ENTRY_FULL_RULE_FILE_NAMES
+} from '../../../src/gates/rule-pack/rule-pack-selection';
 import {
     PROJECT_MEMORY_MAP_READ_GUIDANCE,
     PROJECT_MEMORY_MAP_WRITE_CONTRACT
@@ -49,7 +54,7 @@ describe('expected-RED operator guidance', () => {
             assert.match(rule, /Changing a test after its RED was recorded.*invalidates that RED/u);
             assert.match(rule, /fresh RED for the current test bytes/u);
             assert.match(rule, /with operator approval remove.*Test-first: expected-red/u);
-            assert.match(rule, /tests, compile, full suite and every required review remain mandatory/u);
+            assert.match(rule, /tests, compile, task tests and every required review remain mandatory/u);
             assert.match(rule, /Do not use.*task-reset.*for this/u);
         }
     });
@@ -124,23 +129,36 @@ describe('RULE_FILES', () => {
         assert.ok(!RULE_FILES.includes('40-command-reference.md'));
     });
 
-    it('keeps command reference appendix outside mandatory rule files', () => {
-        assert.deepEqual(OPTIONAL_RULE_SUPPORT_FILES, ['40-command-reference.md']);
-        assert.ok(!RULE_FILES.includes(OPTIONAL_RULE_SUPPORT_FILES[0]));
+    it('keeps command reference and review trigger appendices outside mandatory rule files', () => {
+        assert.deepEqual(OPTIONAL_RULE_SUPPORT_FILES, ['40-command-reference.md', '90-review-trigger-matrix.md']);
+        for (const supportFile of OPTIONAL_RULE_SUPPORT_FILES) {
+            assert.ok(!RULE_FILES.includes(supportFile), supportFile);
+            assert.ok(!TASK_ENTRY_FULL_RULE_FILE_NAMES.includes(supportFile), supportFile);
+            assert.ok(!TASK_ENTRY_DEPTH1_RULE_FILE_NAMES.includes(supportFile), supportFile);
+            assert.ok(fs.existsSync(path.join(findRepoRoot(), 'template', 'docs', 'agent-rules', supportFile)), supportFile);
+        }
     });
 
-    it('skill catalogs list all baseline skills used by orchestration', () => {
+    it('routes every review trigger pointer to the shipped trigger matrix appendix', () => {
         const repoRoot = findRepoRoot();
-        const requiredSkills = [
-            'orchestration',
-            'orchestration-depth1',
-            'code-review',
-            'db-review',
-            'dependency-review',
-            'security-review',
-            'refactor-review',
-            'skill-builder'
-        ];
+        const appendixPointer = 'garda-agent-orchestrator/live/docs/agent-rules/90-review-trigger-matrix.md';
+        const appendix = fs.readFileSync(path.join(repoRoot, 'template/docs/agent-rules/90-review-trigger-matrix.md'), 'utf8');
+        for (const heading of ['## Path Mode', '## Trigger DB Review', '## Trigger Security Review', '## Trigger Refactor Review',
+            '## Optional Specialist Review Triggers']) {
+            assert.ok(appendix.includes(heading), heading);
+        }
+        assert.match(appendix, /query shape, transaction boundaries, or write\/read routing/u);
+        assert.match(appendix, /Do not add the appendix to\s+mandatory `TASK_ENTRY` or `POST_PREFLIGHT` rule-pack loads/u);
+        for (const relativePath of ['template/docs/agent-rules/90-skill-catalog.md', 'template/skills/db-review/references/db-trigger-matrix.md']) {
+            const content = fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
+            assert.ok(content.includes(appendixPointer), relativePath);
+            assert.ok(!content.includes('skills/orchestration/references/review-trigger-matrix.md'), relativePath);
+        }
+    });
+
+    it('skill catalogs list all baseline skills and no retired skill', () => {
+        const repoRoot = findRepoRoot();
+        const requiredSkills = [...BASELINE_SKILL_DIRECTORIES];
 
         for (const relativePath of [
             'template/docs/agent-rules/90-skill-catalog.md',
@@ -155,6 +173,14 @@ describe('RULE_FILES', () => {
                 assert.ok(
                     content.includes(`garda-agent-orchestrator/live/skills/${skillId}`),
                     `${relativePath} should list ${skillId}`
+                );
+            }
+            for (const skillId of RETIRED_BASELINE_SKILL_DIRECTORIES) {
+                assert.ok(
+                    !content.includes(`garda-agent-orchestrator/live/skills/${skillId}\n`)
+                        && !content.includes(`garda-agent-orchestrator/live/skills/${skillId}\``)
+                        && !content.includes(`garda-agent-orchestrator/live/skills/${skillId}/`),
+                    `${relativePath} must not list retired ${skillId}`
                 );
             }
         }

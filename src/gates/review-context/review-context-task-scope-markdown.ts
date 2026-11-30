@@ -1,4 +1,4 @@
-import { buildReviewerOutputContractMarkdown } from './review-context-artifacts';
+import { buildReviewerOutputContractMarkdown, type ReviewerInstructionArtifacts } from './review-context-artifacts';
 import {
     REVIEW_CONTEXT_DIFF_MAX_CHARS,
     REVIEW_CONTEXT_NON_CODE_PROMPT_DIFF_MAX_CHARS,
@@ -15,7 +15,6 @@ import {
 } from './review-context-manual-validation-evidence';
 import { prioritizePromptDiffForReview } from './review-context-prompt-diff';
 import { type ReviewTreeState } from '../review/review-tree-state';
-import { type ReviewCoverageContract } from '../review/review-coverage-ledger';
 import { normalizePath } from '../shared/helpers';
 import {
     buildFocusedIntermediateValidationEvidenceMarkdown,
@@ -25,7 +24,15 @@ import {
     buildTrustBoundaryAnalysisMarkdown,
     type ReviewContextTrustBoundaryAnalysis
 } from './review-context-trust-boundary-analysis';
-import type { ReviewRemediationReviewContract } from '../review-remediation/review-remediation-review-contract';
+
+export function buildBuildOutputExclusionMarkdown(preflight: Record<string, unknown>): string[] {
+    const count = preflight.build_output_excluded_untracked_count;
+    const files = preflight.build_output_excluded_untracked_files;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 || !Array.isArray(files)) return [];
+    const sample = files.slice(0, 20).filter((file): file is string => typeof file === 'string')
+        .map(file => JSON.stringify(file).replace(/[\\`*_{}[\]()<>!|]/gu, '\\$&'));
+    return [`Excluded as build output: ${count} untracked files (first ${sample.length}: ${sample.join(', ')}).`, ''];
+}
 
 export function buildTaskScopeMarkdown(options: {
     taskId: string | null;
@@ -48,8 +55,8 @@ export function buildTaskScopeMarkdown(options: {
     promptTemplateArtifactPath: string;
     outputTemplateArtifactPath: string;
     evidenceManifestArtifactPath: string;
-    coverageContract: ReviewCoverageContract;
-    reviewExecutionContract: ReviewRemediationReviewContract;
+    instructionArtifacts: Pick<ReviewerInstructionArtifacts,
+        'rolePromptArtifactSha256' | 'promptTemplateArtifactSha256' | 'outputTemplateArtifactSha256'>;
 }): string {
     const lines: string[] = [];
     const fullDiffText = options.gitDiff.diff || '';
@@ -83,6 +90,7 @@ export function buildTaskScopeMarkdown(options: {
         }
     }
     lines.push('');
+    lines.push(...buildBuildOutputExclusionMarkdown(options.preflight));
     lines.push('## Review Tree State');
     if (options.treeState) {
         lines.push(`- Detection source: ${options.treeState.detection_source}`);
@@ -143,13 +151,13 @@ export function buildTaskScopeMarkdown(options: {
         lines.push('');
     }
     lines.push(...buildReviewerOutputContractMarkdown({
-        reviewType: options.reviewType,
         rolePromptArtifactPath: options.rolePromptArtifactPath,
+        rolePromptArtifactSha256: options.instructionArtifacts.rolePromptArtifactSha256,
         promptTemplateArtifactPath: options.promptTemplateArtifactPath,
+        promptTemplateArtifactSha256: options.instructionArtifacts.promptTemplateArtifactSha256,
         outputTemplateArtifactPath: options.outputTemplateArtifactPath,
-        evidenceManifestArtifactPath: options.evidenceManifestArtifactPath,
-        coverageContract: options.coverageContract,
-        reviewExecutionContract: options.reviewExecutionContract
+        outputTemplateArtifactSha256: options.instructionArtifacts.outputTemplateArtifactSha256,
+        evidenceManifestArtifactPath: options.evidenceManifestArtifactPath
     }));
     lines.push('## Rule Context');
     return lines.join('\n');

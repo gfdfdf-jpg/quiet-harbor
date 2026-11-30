@@ -7,6 +7,17 @@ interface PreparedReviewContextSummary {
     ruleContextArtifactPath: string;
 }
 
+export function buildReviewCyclePendingOutput(input: {
+    taskId: string; checkpointPath: string; reason: string; navigatorCommand: string;
+}): string[] {
+    return [...buildOperatorNextActionBlock({ status: 'BLOCKED', gate: 'next-step',
+        action: 'Obtain current validation and resume the prepared review recovery.', reason: input.reason,
+        command: input.navigatorCommand, detailsPath: input.checkpointPath }), '',
+    'REVIEW_CYCLE_RECOVERY_PENDING', `TaskId: ${input.taskId}`,
+    `CheckpointPath: ${gateHelpers.normalizePath(input.checkpointPath)}`,
+    'RestartCompleted: false', `PendingReason: ${input.reason}`];
+}
+
 export function formatReviewTypeList(reviewTypes: readonly string[]): string {
     return reviewTypes.length > 0 ? reviewTypes.join(', ') : 'none';
 }
