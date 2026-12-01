@@ -1,5 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { joinOrchestratorPath } from '../../../src/core/orchestrator-paths';
+import { isTaskOwnedRuntimeTmpPath, resolveRuntimeTmpTaskId } from '../../../src/lifecycle/cleanup/runtime-cleanup-ownership';
+import { recordTaskCompositeRecommendationStop } from '../../../src/gates/next-step/next-step-composite-recommendation-context';
+import type { NextStepResult } from '../../../src/gates/next-step';
 
 import {
     findRuntimeCleanupOwnershipEntry,
@@ -17,6 +24,26 @@ function tailPathSegment(value: string): string {
 }
 
 describe('runtime cleanup ownership contract', () => {
+    for (const taskId of ['T-991-1-F1', 'T-CLEANUP-ART']) {
+        for (const materialized of [false, true]) {
+            it(`owns the actual composite stall record for ${taskId} in ${materialized ? 'a bundle' : 'a workspace'}`, (t) => {
+                const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-composite-cleanup-'));
+                t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+                if (materialized) fs.mkdirSync(path.join(repoRoot, 'garda-agent-orchestrator'));
+                const operation = { operation_id: 'handshake-diagnostics' as const, arguments: { task_id: taskId } };
+                const result = { task_id: taskId, status: 'BLOCKED', next_gate: 'handshake-diagnostics', reason: 'Same state.',
+                    commands: [{ label: 'Run handshake diagnostics', command: 'handshake' }] } as NextStepResult;
+                assert.equal(recordTaskCompositeRecommendationStop(repoRoot, taskId, result, operation, 'repeated-state'), null);
+                const runtime = joinOrchestratorPath(repoRoot, 'runtime');
+                const file = path.join(runtime, 'tmp', `${taskId}-composite-recommendation-stop.json`);
+                assert.ok(fs.existsSync(file), 'the actual writer must use the task-prefixed tmp file');
+                assert.equal(isTaskOwnedRuntimeTmpPath(runtime, file), true);
+                assert.equal(resolveRuntimeTmpTaskId(path.basename(file)), taskId, 'the complete task id owns the file');
+                assert.equal(isTaskOwnedRuntimeTmpPath(runtime,
+                    path.join(runtime, 'tmp', 'task-composite', `${taskId}-recommendation-stop.json`)), false);
+            });
+        }
+    }
     it('keeps WIP packages outside automatic task purge and retention collectors', () => {
         const entry = findRuntimeCleanupOwnershipEntry('wip-task-packages');
         assert.ok(entry);

@@ -1,3 +1,4 @@
+import { restoreNativeTaskEntryIdentityMaps } from './task-entry-json';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 
@@ -221,6 +222,15 @@ function isSourceLocationAssignment(key: string, separator: string, value: strin
  * surrounding syntax for diagnostics to remain useful.
  */
 export function redactSecretText(text: string, options: { preserveLineCount?: boolean } = {}): string {
+    return redactText(text, options);
+}
+
+/** Replay the pre-upgrade 2.0 line redaction when checking a recorded remediation snapshot hash. */
+export function redactLegacyRemediationLinesForHash(text: string): string {
+    return redactText(text, { preserveLineCount: true }, true);
+}
+
+function redactText(text: string, options: { preserveLineCount?: boolean }, preserveAuthorizationLineCount = false): string {
     if (!text || typeof text !== 'string') {
         return text;
     }
@@ -231,9 +241,12 @@ export function redactSecretText(text: string, options: { preserveLineCount?: bo
         return missing > 0 ? replacement + '\n'.repeat(missing) : replacement;
     };
 
-    return text
-        .replace(PRIVATE_KEY_BLOCK_PATTERN, (match) => keepLineBreaks(match, '<redacted-private-key>'))
-        .replace(AUTHORIZATION_PATTERN, '$1$2 <redacted>')
+    const withoutPrivateKeys = text.replace(PRIVATE_KEY_BLOCK_PATTERN, (match) => keepLineBreaks(match, '<redacted-private-key>'));
+    const withoutAuthorization = preserveAuthorizationLineCount
+        ? withoutPrivateKeys.replace(AUTHORIZATION_PATTERN, (match, prefix: string, scheme: string) =>
+            keepLineBreaks(match, `${prefix}${scheme} <redacted>`))
+        : withoutPrivateKeys.replace(AUTHORIZATION_PATTERN, '$1$2 <redacted>');
+    return withoutAuthorization
         .replace(URL_PASSWORD_PATTERN, '$1<redacted>$3')
         .replace(TOKEN_LITERAL_PATTERN, '<redacted-token>')
         .replace(JSON_DOUBLE_QUOTED_FIELD_PATTERN, (match, prefix: string, key: string, _value: string, suffix: string) => {
@@ -281,10 +294,7 @@ export function redactSensitiveData(value: unknown, keyHint?: string): unknown {
         if (value.every((entry) => typeof entry === 'string')) {
             if (keyHint === 'redacted_lines') {
                 const lines = value as string[];
-                const joined = lines.join('');
-                const alreadyRedacted = redactSecretText(joined) === joined
-                    && lines.every((line) => redactSecretText(line) === line);
-                return alreadyRedacted
+                return isStableRedactedLineEvidence(lines)
                     ? [...lines]
                     : lines.map(() => '<redacted>');
             }
@@ -312,8 +322,44 @@ export function redactSensitiveData(value: unknown, keyHint?: string): unknown {
     return result;
 }
 
+const LINE_EVIDENCE_DISALLOWED_CHARACTER_PATTERN = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]|\r(?!\n|$)|[\u2028\u2029]/u;
+
+/**
+ * Whether the text holds a character that line evidence must not store. Allowed: TAB, LF, CR before LF, and a CR
+ * that ends the text. Every other C0 control, DEL, every C1 control (NEL included), U+2028 and U+2029 is refused:
+ * the redaction patterns do not treat these as line ends, so a value after one could sit unredacted in a line.
+ */
+export function hasLineEvidenceDisallowedCharacter(text: string): boolean {
+    return LINE_EVIDENCE_DISALLOWED_CHARACTER_PATTERN.test(text);
+}
+
+/**
+ * Line arrays already proven stable, with a copy of the lines proven: capture proves them once and every later
+ * serialization of the same unchanged array (artifact, entries hash, snapshot hash) reuses the proof.
+ */
+const verifiedStableLineEvidence = new WeakMap<readonly string[], readonly string[]>();
+
+/**
+ * Whether redacted line evidence is written exactly as given: redaction leaves the joined text and every line
+ * unchanged, and no line holds a character line evidence must not store. Evidence capture keeps only lines that
+ * pass, so its hash covers the bytes the serializer writes.
+ */
+export function isStableRedactedLineEvidence(lines: readonly string[]): boolean {
+    const verified = verifiedStableLineEvidence.get(lines);
+    if (verified && verified.length === lines.length && verified.every((line, index) => line === lines[index])) {
+        return true;
+    }
+    const joined = lines.join('');
+    const stable = !hasLineEvidenceDisallowedCharacter(joined) && redactSecretText(joined) === joined
+        && lines.every((line) => !hasLineEvidenceDisallowedCharacter(line) && redactSecretText(line) === line);
+    if (stable) {
+        verifiedStableLineEvidence.set(lines, [...lines]);
+    }
+    return stable;
+}
+
 export function serializeRedactedJson(value: unknown, indent = 2): string {
-    return `${JSON.stringify(redactSensitiveData(value), null, indent)}\n`;
+    return `${JSON.stringify(restoreNativeTaskEntryIdentityMaps(value, redactSensitiveData(value)), null, indent)}\n`;
 }
 
 export function sha256RedactedJsonPayload(value: unknown): string {

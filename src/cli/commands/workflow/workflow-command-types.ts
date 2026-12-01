@@ -63,6 +63,8 @@ export type WorkflowConfigMutationSource = 'cli' | 'local-ui' | 'manual';
 
 export interface WorkflowConfigState {
     rawConfig: WorkflowFileConfigData | null;
+    /** The config file exactly as parsed, before validation or normalization; null when absent. */
+    parsedConfig?: Record<string, unknown> | null;
     config: WorkflowFileConfigData;
     exists: boolean;
     missingReviewExecutionPolicyMode: EffectiveReviewExecutionPolicyMode | null;
@@ -119,9 +121,12 @@ export interface WorkflowSetResult extends WorkflowCommandResultBase {
     action: 'set';
     status: 'CHANGED' | 'NO_CHANGE';
     changed: boolean;
+    /** The fields the operator's flags set. */
     requested_fields: string[];
     changed_fields: string[];
     noop_fields: string[];
+    /** Fields Garda's own baseline migration changed in this write (also in changed_fields), never operator-requested. */
+    automatic_fields: string[];
     audit_path: string | null;
     task_test_selection_command?: string;
     protected_manifest_path: string | null;
@@ -150,6 +155,7 @@ export const WORKFLOW_SET_DEFINITIONS = {
     ...WORKFLOW_SHARED_DEFINITIONS,
     '--full-suite': { key: 'fullSuiteAlias', type: 'string' },
     '--compile-gate-command': { key: 'compileGateCommand', type: 'string' },
+    '--baseline-checks': { key: 'baselineChecks', type: 'string' },
     '--full-suite-enabled': { key: 'fullSuiteEnabled', type: 'string' },
     '--full-suite-command': { key: 'fullSuiteCommand', type: 'string' },
     '--full-suite-report-files': { key: 'fullSuiteReportFiles', type: 'string' },
@@ -157,6 +163,7 @@ export const WORKFLOW_SET_DEFINITIONS = {
     '--task-id': { key: 'taskId', type: 'string' },
     '--reason': { key: 'taskTestSelectionReason', type: 'string' },
     '--focused-required-test-path': { key: 'focusedRequiredTestPath', type: 'string[]' },
+    '--task-test-plan': { key: 'taskTestPlan', type: 'string' },
     '--full-suite-timeout-ms': { key: 'fullSuiteTimeoutMs', type: 'string' },
     '--full-suite-timeout-blocker': { key: 'fullSuiteTimeoutBlocker', type: 'string' },
     '--full-suite-timeout-retry-count': { key: 'fullSuiteTimeoutRetryCount', type: 'string' },
@@ -164,6 +171,17 @@ export const WORKFLOW_SET_DEFINITIONS = {
     '--full-suite-red-failure-chunk-lines': { key: 'fullSuiteRedFailureChunkLines', type: 'string' },
     '--full-suite-out-of-scope-failure-policy': { key: 'fullSuiteOutOfScopeFailurePolicy', type: 'string' },
     '--full-suite-placement': { key: 'fullSuitePlacement', type: 'string' },
+    '--task-tests': { key: 'fullSuiteAlias', type: 'string' },
+    '--task-test-enabled': { key: 'fullSuiteEnabled', type: 'string' },
+    '--task-test-command': { key: 'fullSuiteCommand', type: 'string' },
+    '--task-test-report-files': { key: 'fullSuiteReportFiles', type: 'string' },
+    '--task-test-timeout-ms': { key: 'fullSuiteTimeoutMs', type: 'string' },
+    '--task-test-timeout-blocker': { key: 'fullSuiteTimeoutBlocker', type: 'string' },
+    '--task-test-timeout-retry-count': { key: 'fullSuiteTimeoutRetryCount', type: 'string' },
+    '--task-test-green-summary-max-lines': { key: 'fullSuiteGreenSummaryMaxLines', type: 'string' },
+    '--task-test-red-failure-chunk-lines': { key: 'fullSuiteRedFailureChunkLines', type: 'string' },
+    '--task-test-out-of-scope-failure-policy': { key: 'fullSuiteOutOfScopeFailurePolicy', type: 'string' },
+    '--task-test-placement': { key: 'fullSuitePlacement', type: 'string' },
     '--review-execution-policy': { key: 'reviewExecutionPolicy', type: 'string' },
     '--no-delegate': { key: 'noDelegateAlias', type: 'string' },
     '--review-delegation-no-delegate': { key: 'reviewDelegationNoDelegate', type: 'string' },

@@ -27,11 +27,18 @@ const details = {
     resolution: 'fixed_in_current_task', problem_record_id: taskId
 };
 
-async function seedFailedCloseout(problemRecordId = taskId, crossReference = false): Promise<{ repoRoot: string; preflightPath: string }> {
+async function seedFailedCloseout(problemRecordId = taskId, crossReference = false,
+    legacyPrefix: string | null = null, extraProblemLines = ''): Promise<{ repoRoot: string; preflightPath: string }> {
     const repoRoot = createTempRepo();
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\nTASK.md\ngarda-agent-orchestrator/\n');
     initializeGitRepo(repoRoot);
     seedTaskQueue(repoRoot, taskId);
+    if (legacyPrefix !== null) {
+        // One unsigned event from before task-event integrity: the signed chain then starts at sequence 2.
+        const timeline = path.join(getOrchestratorRoot(repoRoot), 'runtime/task-events', `${taskId}.jsonl`);
+        fs.mkdirSync(path.dirname(timeline), { recursive: true });
+        fs.writeFileSync(timeline, legacyPrefix + '\n');
+    }
     const taskPath = path.join(repoRoot, 'TASK.md');
     const content = fs.readFileSync(taskPath, 'utf8');
     const row = parseCanonicalActiveTaskQueue(content).rows[0].rawLine;
@@ -65,6 +72,7 @@ async function seedFailedCloseout(problemRecordId = taskId, crossReference = fal
         decision: 'NO_DOC_UPDATES', behaviorChanged: false, changelogUpdated: false,
         rationale: 'No public behavior changes in this isolated lifecycle fixture.', emitMetrics: false }).exitCode, 0);
     fs.appendFileSync(path.join(repoRoot, 'TASK.md'), `\n\n## Orchestrator Problems\n- ${problemRecordId}: ${taskId}\n${problemRecordId === taskId ? '' : `- ${problemRecordId}0: reference ${taskId}\n`}`);
+    if (extraProblemLines) fs.appendFileSync(taskPath, extraProblemLines);
     if (crossReference) fs.appendFileSync(taskPath, `- T-99: related to ${problemRecordId} and ${taskId}\n- Other note: see ${problemRecordId} and ${taskId}\n`);
     appendTaskEvent(getOrchestratorRoot(repoRoot), taskId, 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED', 'PASSED', 'test',
         { ...details, problem_record_id: problemRecordId, follow_up_task_id: taskId });
@@ -255,4 +263,36 @@ test('native retry rejects a superseding acknowledgement during compact cleanup'
         assert.equal(injected, true);
         assert.notEqual(buildTaskAuditSummary({ repoRoot, taskId }).status, 'PASS');
     } finally { mock.restoreAll(); fs.rmSync(repoRoot, { recursive: true, force: true }); }
+});
+
+test('T-469: a defect acknowledged only in the unsigned legacy prefix cannot admit a planted follow-up row', async () => {
+    // Defect D exists only in the unsigned prefix with an invalid self follow-up; defect E is signed. Old code recorded
+    // D as INVALID in the signed failure proof. After E is corrected legitimately, editing the prefix follow-up of D to
+    // X and adding row X passed the recovery check, because an INVALID record's follow-up is not compared.
+    const prefixAck = (followUp: string) => JSON.stringify({ timestamp_utc: '2026-03-02T09:00:00.000Z', task_id: taskId,
+        event_type: 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED', outcome: 'PASSED', actor: 'orchestrator', message: 'legacy',
+        details: { defect_id: 'legacy-prefix-defect', summary: 'Recorded before integrity', resolution: 'fixed_in_current_task',
+            problem_record_id: 'T-2', follow_up_task_id: followUp } });
+    const { repoRoot, preflightPath } = await seedFailedCloseout('T-1', false, prefixAck(taskId), `- T-2: ${taskId}\n`);
+    try {
+        correctLink(repoRoot, 'T-1');
+        const timelinePath = path.join(getOrchestratorRoot(repoRoot), 'runtime/task-events', `${taskId}.jsonl`);
+        const readProof = () => readCloseoutLinkageRecovery(repoRoot, taskId, preflightPath, timelinePath);
+        const lines = fs.readFileSync(timelinePath, 'utf8').split('\n');
+        assert.equal(lines[0], prefixAck(taskId));
+        // The chain binds only the prefix length, so the edited prefix still verifies.
+        lines[0] = prefixAck('T-planted');
+        fs.writeFileSync(timelinePath, lines.join('\n'));
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const corrected = fs.readFileSync(taskPath);
+        fs.writeFileSync(taskPath, corrected.toString('utf8')
+            .replace('\n\n## Orchestrator Problems', '\n| T-planted | TODO | P2 | test | Planted | unassigned | 2026-10-06 | default | planted |\n\n## Orchestrator Problems')
+            .replace(`- T-2: ${taskId}`, '- T-2: T-planted'));
+        assert.equal(readProof(), null, 'a row named only by the unsigned prefix is never a recovery follow-up');
+        // Without the planted row the signed correction alone recovers: the refusal above is caused by the planted row.
+        fs.writeFileSync(taskPath, corrected);
+        assert.ok(readProof(), 'the legitimately corrected signed defect keeps its recovery');
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
 });

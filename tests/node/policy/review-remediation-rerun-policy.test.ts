@@ -12,6 +12,7 @@ import {
 import {
     REVIEW_REMEDIATION_DELTA_CATEGORIES,
     buildDefaultReviewRemediationRerunPolicy,
+    cloneReviewRemediationRerunPolicy,
     resolveReviewRemediationRerunLanes,
     resolveReviewRemediationRerunPolicyFromSnapshot,
     validateReviewRemediationRerunPolicy,
@@ -81,6 +82,92 @@ function resolve(category: ReviewRemediationDeltaCategory, currentReviewType = '
         reviewExecutionPolicyMode: 'strict_sequential'
     });
 }
+
+test('structural test classification always repeats refactor under private preservation', () => {
+    const selected = resolveReviewRemediationRerunLanes({
+        policy: buildDefaultReviewRemediationRerunPolicy(), category: 'structural_test',
+        currentReviewType: 'test', requiredReviews: allRequiredReviews,
+        reviewExecutionPolicyMode: 'strict_sequential', fileDeltaCategories: ['structural_test']
+    });
+    assert.deepEqual(selected.ordered_rerun_lanes, ['refactor', 'test']);
+});
+
+test('future defaults preserve upstream reviews for verified private helper and new-case remediation', () => {
+    const options = {
+        policy: buildDefaultReviewRemediationRerunPolicy(),
+        category: 'ambiguous' as ReviewRemediationDeltaCategory,
+        currentReviewType: 'test',
+        requiredReviews: allRequiredReviews,
+        reviewExecutionPolicyMode: 'strict_sequential' as const,
+        fileDeltaCategories: ['shared_test_helper_or_harness', 'leaf_test'] as readonly ReviewRemediationDeltaCategory[]
+    };
+    const selected = resolveReviewRemediationRerunLanes(options);
+    assert.deepEqual(selected.ordered_rerun_lanes, ['test']);
+    assert.equal(selected.strategy, 'current_review_only');
+});
+
+function selectPrivateDelta(policy = buildDefaultReviewRemediationRerunPolicy(),
+    fileDeltaCategories: readonly ReviewRemediationDeltaCategory[] | undefined = ['shared_test_helper_or_harness', 'leaf_test'],
+    category: ReviewRemediationDeltaCategory = 'ambiguous', currentReviewType = 'test') {
+    return resolveReviewRemediationRerunLanes({ policy, category, currentReviewType,
+        fileDeltaCategories, requiredReviews: allRequiredReviews, reviewExecutionPolicyMode: 'strict_sequential' });
+}
+
+test('private preservation requires an explicit frozen permission and preserves old snapshot serialization', () => {
+    const legacy = buildDefaultReviewRemediationRerunPolicy();
+    delete legacy.private_test_review_preservation;
+    const serialized = JSON.stringify(legacy);
+    assert.equal(JSON.stringify(validateReviewRemediationRerunPolicy(legacy)), serialized);
+    assert.equal(JSON.stringify(cloneReviewRemediationRerunPolicy(legacy)), serialized);
+    assert.deepEqual(selectPrivateDelta(legacy).ordered_rerun_lanes, canonicalReviewOrder);
+    const disabled = { ...legacy, private_test_review_preservation: false };
+    assert.deepEqual(selectPrivateDelta(disabled).ordered_rerun_lanes, canonicalReviewOrder);
+    assert.equal(validateReviewRemediationRerunPolicy(disabled).private_test_review_preservation, false);
+    legacy.rules.ambiguous = { strategy: 'current_review_only' };
+    assert.deepEqual(selectPrivateDelta(legacy).ordered_rerun_lanes, ['test'], 'explicit authored legacy rules remain authoritative');
+});
+
+test('private preservation never coalesces missing, malformed or nonprivate per-file evidence', () => {
+    const policy = buildDefaultReviewRemediationRerunPolicy();
+    const malformedCategories = [[], new Array(1), null, ['production', 'leaf_test'], ['global'], ['generated_churn'], ['ambiguous'], ['unknown']] as ReviewRemediationDeltaCategory[][];
+    for (const categories of malformedCategories) {
+        assert.deepEqual(selectPrivateDelta(policy, categories).ordered_rerun_lanes, canonicalReviewOrder, JSON.stringify(categories));
+    }
+    const missing = resolveReviewRemediationRerunLanes({ policy, category: 'ambiguous', currentReviewType: 'test',
+        requiredReviews: allRequiredReviews, reviewExecutionPolicyMode: 'strict_sequential' });
+    assert.deepEqual(missing.ordered_rerun_lanes, canonicalReviewOrder);
+    for (const category of ['global', 'generated_churn'] as const)
+        assert.deepEqual(selectPrivateDelta(policy, ['leaf_test'], category).ordered_rerun_lanes, canonicalReviewOrder);
+    assert.deepEqual(selectPrivateDelta(policy, ['leaf_test'], 'ambiguous', 'code').ordered_rerun_lanes, canonicalReviewOrder);
+    for (const category of ['leaf_test', 'shared_test_helper_or_harness'] as const)
+        assert.deepEqual(selectPrivateDelta(policy, [category], category).ordered_rerun_lanes, ['test']);
+});
+
+test('legacy fallback and malformed permission cannot grant private preservation', () => {
+    const fallback = resolveReviewRemediationRerunPolicyFromSnapshot({});
+    assert.equal(Object.hasOwn(fallback.policy, 'private_test_review_preservation'), false);
+    assert.deepEqual(selectPrivateDelta(fallback.policy).ordered_rerun_lanes, canonicalReviewOrder);
+    for (const value of [undefined, null, 1, 'true', {}]) {
+        const malformed = { ...buildDefaultReviewRemediationRerunPolicy(), private_test_review_preservation: value };
+        assert.throws(() => validateReviewRemediationRerunPolicy(malformed), /private_test_review_preservation must be a boolean/u);
+    }
+    assert.throws(() => validateReviewRemediationRerunPolicy({ ...buildDefaultReviewRemediationRerunPolicy(), bypass: true }), /bypass is not allowed/u);
+});
+
+test('private test preservation still expands through authored downstream semantic dependencies', () => {
+    const reviewDependencyGraph = compileReviewDependencyGraph({
+        catalogLaneIds: ['test', 'code', 'security'], activeLaneIds: ['test', 'code', 'security'],
+        requiredReviewIds: ['test', 'code', 'security'], mode: 'parallel_all',
+        declaration: { preparation_order: ['test', 'security', 'code'], dependencies: { code: ['test'] } }
+    });
+    const selection = resolveReviewRemediationRerunLanes({ policy: buildDefaultReviewRemediationRerunPolicy(),
+        category: 'ambiguous', fileDeltaCategories: ['shared_test_helper_or_harness', 'leaf_test'],
+        currentReviewType: 'test', requiredReviews: { code: true, security: true, test: true },
+        reviewExecutionPolicyMode: 'parallel_all', reviewDependencyGraph });
+    assert.deepEqual(selection.ordered_rerun_lanes, ['test', 'code']);
+    assert.equal(selection.ordered_rerun_lanes.includes('security'), false);
+    assert.deepEqual(selection.dependency_edges, [{ review_type: 'test', depends_on: [] }, { review_type: 'code', depends_on: ['test'] }]);
+});
 
 test('maps every remediation delta category to the snapshotted minimal affected-review policy', () => {
     const leaf = resolve('leaf_test');

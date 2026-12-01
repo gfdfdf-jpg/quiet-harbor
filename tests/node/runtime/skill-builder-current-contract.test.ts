@@ -16,10 +16,12 @@ test('builder example is a valid installed specialist with a generated findings-
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const manifest = JSON.parse(example.match(/```json\n([\s\S]+?)\n```/u)![1]);
     const instructions = example.match(/```md\n([\s\S]+?)\n```/u)![1];
+    const checklist = example.split('## `references/checklist.md`')[1].split('## Declarative lane example')[0];
+    assert.deepEqual(manifest.references, ['checklist.md'], 'the example declares exactly the checklist it ships');
     fs.mkdirSync(path.join(root, 'references'));
     fs.writeFileSync(path.join(root, 'skill.json'), JSON.stringify(manifest));
     fs.writeFileSync(path.join(root, 'SKILL.md'), instructions);
-    fs.writeFileSync(path.join(root, 'references/checklist.md'), example.split('## `references/checklist.md`')[1].split('## Declarative lane example')[0]);
+    fs.writeFileSync(path.join(root, 'references/checklist.md'), checklist);
     assert.equal(readBaselineSkillManifest(root).id, 'contract-specialist');
     const coverageContract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'] });
     const output = JSON.parse(buildReviewerFindingsOutputTemplateJson({ taskId: 'T-EXAMPLE', reviewType: 'code',
@@ -31,10 +33,12 @@ test('builder example is a valid installed specialist with a generated findings-
     const bundleRoot = path.join(root, 'garda-agent-orchestrator');
     const configDir = path.join(bundleRoot, 'live/config');
     fs.mkdirSync(configDir, { recursive: true });
+    // Install the complete example, including the reference its manifest declares.
     const installedSkill = path.join(bundleRoot, 'live/skills/contract-specialist');
-    fs.mkdirSync(installedSkill, { recursive: true });
+    fs.mkdirSync(path.join(installedSkill, 'references'), { recursive: true });
     fs.writeFileSync(path.join(installedSkill, 'skill.json'), JSON.stringify(manifest));
     fs.writeFileSync(path.join(installedSkill, 'SKILL.md'), instructions);
+    fs.writeFileSync(path.join(installedSkill, 'references/checklist.md'), checklist);
     for (const name of ['profiles.json', 'review-capabilities.json', 'workflow-config.json']) {
         fs.copyFileSync(path.join(getRepoRoot(), 'template/config', name), path.join(configDir, name));
     }

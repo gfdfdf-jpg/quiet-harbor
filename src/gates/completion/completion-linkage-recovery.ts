@@ -3,7 +3,9 @@ import * as path from 'node:path';
 import { formatActiveTaskQueueTable, parseCanonicalActiveTaskQueue, parseTaskMdTableRow, replaceTaskMdTableCell } from '../../core/task-md-table';
 import { formatTaskQueueStatusCell } from '../../core/active-task-state';
 import { readTaskQueueStatusToken } from '../../core/task-queue/task-queue-status';
-import { assertValidTaskId, inspectTaskEventFile } from '../../gate-runtime/task-events';
+import {
+    assertValidTaskId, inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, isSignedTaskEvent, signedTaskHistoryEvents
+} from '../../gate-runtime/task-events';
 import { isPlainRecord } from '../../core/records';
 import { serializeSemanticCycleValue } from '../semantic-cycle-resume/semantic-cycle-snapshot';
 import { readCurrentGitWorkspaceSnapshot } from '../scope/docs-only-delta-readiness';
@@ -70,7 +72,9 @@ function readTaskDocumentBinding(repoRoot: string, taskId: string, originalRows?
     const content = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
     const rows = new Map(parseCanonicalActiveTaskQueue(content).rows.map(row => [row.lineIndex, row]));
     const events = collectOrderedTimelineEvents(joinOrchestratorPath(repoRoot, `runtime/task-events/${taskId}.jsonl`), []);
-    const records = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId, events: events.map(event => ({ ...event })) }).records;
+    // Defect records come from signed events only: an edited legacy prefix must not plant a follow-up id.
+    const records = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId,
+        events: signedTaskHistoryEvents(events).map(event => ({ ...event })) }).records;
     const followUps = new Set(records.map(record => record.follow_up_task_id));
     let problemSectionLevel: number | null = null;
     let problemSectionFound = false;
@@ -172,8 +176,9 @@ function assertRecoveryTimeline(repoRoot: string, proof: LinkageRecoveryProof, p
     const content = fs.readFileSync(timelinePath, 'utf8');
     const suffix = content.slice(prefix.length).split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
     const capture = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId: proof.task_id,
-        events: content.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>) });
-    if (!content.startsWith(prefix) || inspectTaskEventFile(timelinePath, proof.task_id).status !== 'PASS'
+        events: signedTaskHistoryEvents(content.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)) });
+    // The checked suffix is appended after the signed chain began, so a legacy-prefixed history is a genuine PASS.
+    if (!content.startsWith(prefix) || !isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timelinePath, proof.task_id).status)
         || suffix.length !== expectedEvents.length || suffix.some((event, index) => {
             const expected = expectedEvents[index];
             const details = isPlainRecord(event.details) ? event.details : {};
@@ -225,7 +230,8 @@ export function captureCloseoutRecoverySnapshot(repoRoot: string, taskId: string
         assertValidTaskId(taskId);
         if (requireInvalidLinkage) {
             const events = collectOrderedTimelineEvents(joinOrchestratorPath(repoRoot, `runtime/task-events/${taskId}.jsonl`), []);
-            if (buildOrchestratorDefectCaptureSummary({ repoRoot, taskId, events: events.map(event => ({ ...event })) }).status !== 'INVALID') return null;
+            if (buildOrchestratorDefectCaptureSummary({ repoRoot, taskId,
+                events: signedTaskHistoryEvents(events).map(event => ({ ...event })) }).status !== 'INVALID') return null;
         }
         return { schema_version: 1, task_id: taskId, preflight_path: normalizePath(path.resolve(preflightPath)),
             state_sha256: readRecoveryState(repoRoot, taskId, preflightPath, { originalRows }), task_rows: readTaskRows(repoRoot) };
@@ -235,7 +241,9 @@ export function captureCloseoutRecoverySnapshot(repoRoot: string, taskId: string
 }
 export function buildCloseoutFailure(message: string, summary: TaskAuditSummaryResult): Error {
     const capture = summary.final_closeout.orchestrator_defect_capture;
-    return summary.integrity_status === 'PASS' && summary.gates.every(gate => gate.status === 'PASS') && summary.blockers.length === 1
+    // The audit reads defect records from signed events only, so a legacy-prefixed history keeps the linkage recovery.
+    return isAuthenticatedTaskHistoryStatus(summary.integrity_status) && summary.gates.every(gate => gate.status === 'PASS')
+        && summary.blockers.length === 1
         && summary.blockers[0].gate === 'orchestrator-defect-capture' && capture?.status === 'INVALID'
         ? new CloseoutLinkageFailure(message, capture.records)
         : new Error(message);
@@ -268,10 +276,11 @@ export function readCloseoutLinkageRecovery(repoRoot: string, taskId: string, pr
 function readCloseoutLinkageRecoveryFromSnapshot(repoRoot: string, taskId: string, preflightPath: string,
     timelinePath: string): LinkageRecoveryProof | null {
     try {
-        if (inspectTaskEventFile(timelinePath, taskId).status !== 'PASS') return null;
+        if (!isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timelinePath, taskId).status)) return null;
         const errors: string[] = [];
         const events = collectOrderedTimelineEvents(timelinePath, errors);
-        const failure = [...events].reverse().find(event => event.event_type === 'COMPLETION_GATE_FAILED');
+        // Only a signed failure carries the recovery proof; an unsigned legacy prefix authenticates nothing.
+        const failure = [...events].reverse().find(event => event.event_type === 'COMPLETION_GATE_FAILED' && isSignedTaskEvent(event));
         const proof = failure?.details?.closeout_linkage_recovery;
         if (errors.length || !failure || failure.details?.outcome !== 'FINALIZATION_FAILED' || !isPlainRecord(proof)
             || proof.schema_version !== 1 || proof.task_id !== taskId
@@ -281,7 +290,8 @@ function readCloseoutLinkageRecoveryFromSnapshot(repoRoot: string, taskId: strin
         const later = events.filter(event => event.sequence > failure.sequence);
         if (!later.some(event => event.event_type === 'ORCHESTRATOR_DEFECT_ACKNOWLEDGED')
             || later.some(event => !['ORCHESTRATOR_DEFECT_ACKNOWLEDGED', 'CLOSEOUT_METADATA_RETRY_STARTED'].includes(event.event_type))) return null;
-        const capture = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId, events: events.map(event => ({ ...event })) });
+        const capture = buildOrchestratorDefectCaptureSummary({ repoRoot, taskId,
+            events: signedTaskHistoryEvents(events).map(event => ({ ...event })) });
         if (capture.status !== 'CAPTURED' || !correctedRecordsAreBound(proof.defects as OrchestratorDefectCaptureRecord[], capture.records)) return null;
         const current = captureCloseoutRecoverySnapshot(repoRoot, taskId, preflightPath, false, proof.task_rows as Record<string, string>);
         if (!current || current.state_sha256 !== proof.state_sha256) return null;

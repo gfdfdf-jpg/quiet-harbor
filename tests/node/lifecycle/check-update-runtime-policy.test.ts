@@ -697,6 +697,7 @@ describe('runCheckUpdate', () => {
                 dryRun: true,
                 trustOverride: true,
                 async npmInstallRunner(args) {
+                    assert.ok(args.includes('--bin-links=false'), 'payload acquisition must not create executable symlinks');
                     const prefixIndex = args.indexOf('--prefix');
                     assert.notEqual(prefixIndex, -1);
                     const installRoot = args[prefixIndex + 1];
@@ -877,6 +878,14 @@ describe('runCheckUpdate', () => {
         try {
             const { projectRoot, bundleRoot } = setupPublishedReleaseSeededCheckUpdateWorkspace(getLockedLegacyPackageSpec(repoRoot));
             try {
+                // A workspace installed by 1.0.0 carries the baseline skills that release shipped, byte-for-byte
+                // as its template holds them. The current release no longer ships orchestration/orchestration-depth1.
+                for (const retiredSkill of ['orchestration', 'orchestration-depth1']) {
+                    copyPathRecursive(
+                        path.join(bundleRoot, 'template', 'skills', retiredSkill),
+                        path.join(bundleRoot, 'live', 'skills', retiredSkill)
+                    );
+                }
                 const legacyUpdateSourceBefore = fs.readFileSync(path.join(bundleRoot, 'src', 'lifecycle', 'update.ts'), 'utf8');
                 assert.doesNotMatch(legacyUpdateSourceBefore, /hasLegacyOuterUpdateLock/);
 
@@ -900,6 +909,17 @@ describe('runCheckUpdate', () => {
                 assert.equal(result.latestVersion, NEXT_RELEASE_TEST_VERSION);
                 assert.equal(result.checkUpdateResult, 'UPDATED');
                 assert.equal(result.updateApplied, true);
+                // The 1.0.0 caller runs the current update pipeline with its own 1.0.0 verify, which still
+                // requires the retired skill copies; removal therefore runs after verify, and only then
+                // deletes these unmodified 1.0.0 copies.
+                for (const retiredSkill of ['orchestration', 'orchestration-depth1']) {
+                    assert.equal(fs.existsSync(path.join(bundleRoot, 'live', 'skills', retiredSkill)), false, retiredSkill);
+                }
+                const updateReports = fs.readdirSync(path.join(bundleRoot, 'runtime', 'update-reports'))
+                    .filter((name) => /^update-.*\.md$/u.test(name));
+                assert.equal(updateReports.length, 1);
+                const updateReport = fs.readFileSync(path.join(bundleRoot, 'runtime', 'update-reports', updateReports[0]), 'utf8');
+                assert.match(updateReport, /## Retired Skill Copies\r?\n- orchestration: removed \(unmodified copy shipped by an earlier release\)\r?\n- orchestration-depth1: removed \(unmodified copy shipped by an earlier release\)/u);
 
                 // The 1.0.0 caller executes from its source tree during this in-flight update,
                 // while current packages intentionally install a compiled-only runtime.
@@ -908,16 +928,19 @@ describe('runCheckUpdate', () => {
                     'utf8'
                 );
                 assert.match(updatedRuntime, /hasLegacyOuterUpdateLock/);
-                assert.equal(
-                    fs.readFileSync(
-                        path.join(bundleRoot, 'live', 'docs', 'agent-rules', '40-command-reference.md'),
-                        'utf8'
-                    ),
-                    fs.readFileSync(
-                        path.join(bundleRoot, 'template', 'docs', 'agent-rules', '40-command-reference.md'),
-                        'utf8'
-                    )
-                );
+                for (const supportFile of ['40-command-reference.md', '90-review-trigger-matrix.md']) {
+                    assert.equal(
+                        fs.readFileSync(
+                            path.join(bundleRoot, 'live', 'docs', 'agent-rules', supportFile),
+                            'utf8'
+                        ),
+                        fs.readFileSync(
+                            path.join(bundleRoot, 'template', 'docs', 'agent-rules', supportFile),
+                            'utf8'
+                        ),
+                        supportFile
+                    );
+                }
             } finally {
                 removePathRecursive(projectRoot);
             }

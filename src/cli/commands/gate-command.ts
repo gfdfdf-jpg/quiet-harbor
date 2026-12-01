@@ -1,19 +1,45 @@
-import { getAllShimmedGateNames } from '../../compat/shim-registry';
+import { taskValidationGateName } from '../../core/task-validation-names';
 import { EXIT_GATE_FAILURE } from '../exit-codes';
 import { findInvalidDefaultPreflight, InvalidPreflightError, MissingPreflightError } from './gate-reset-preflight';
-import { buildGateCommandBase } from './gate-flows/task-mode/task-mode-command-format';
 
-import {
-    buildGateCommandOverviewText,
-    buildGateHelpText,
-    buildTaskIdSyntaxRemediationMessage,
-    hasStandaloneGateHelpFlag
-} from './gate-command-help';
+import { getTaskIdSyntaxMistake, hasStandaloneGateHelpFlag } from './gate-command-arguments';
 
 const IMPLICIT_REVIEW_PREFLIGHT_GATES = new Set([
     'record-review-routing', 'prepare-reviewer-launch', 'record-review-invocation',
     'record-reviewer-delegation-started', 'record-reviewer-launch-failed', 'complete-reviewer-launch'
 ]);
+
+const GATES_WITH_NEXT_ACTION = new Set([
+    'enter-task-mode', 'load-rule-pack', 'handshake-diagnostics', 'shell-smoke-preflight', 'classify-change',
+    'bind-rule-pack-to-preflight', 'record-strict-decomposition-decision', 'quality-checklist', 'compile-gate',
+    'task-test-validation', 'restart-coherent-cycle', 'restart-review-cycle', 'doc-impact-gate', 'project-memory-impact'
+]);
+
+async function printCurrentNextAction(gateName: string, argv: string[]): Promise<void> {
+    const taskId = lastOptionValue(argv, '--task-id');
+    if (!taskId || !GATES_WITH_NEXT_ACTION.has(gateName)
+        || ['--as-json', '--json', '--artifact-path', '--output-path', '--task-mode-path', '--preflight-output-path',
+            '--dry-run'].some(flag => argv.some(arg => arg === flag || arg.startsWith(flag + '=')))) return;
+    try {
+        const { resolveNextStep } = await import('../../gates/next-step');
+        const { selectNextStepRecommendedAction } = await import('../../gates/next-step/next-step-recommended-action');
+        const { buildNextStepInstruction, formatNextStepTestPlanLines, isOnlySafeExit } = await import('../../gates/next-step/next-step-command-formatters');
+        const route = resolveNextStep({ taskId, repoRoot: lastOptionValue(argv, '--repo-root') || '.' });
+        if (route.status === 'DONE' || route.next_gate === gateName) return;
+        // The reopen preview alone is the operator's read-only fallback: the route's instruction is the next action.
+        const command = selectNextStepRecommendedAction(route)?.command
+            ?? (route.commands.length === 1 && !isOnlySafeExit(route.commands) ? route.commands[0].command : null);
+        const instruction = buildNextStepInstruction(route);
+        if (command || instruction) process.stdout.write([
+            `NextGate: ${route.next_gate ?? 'none'}`, ...formatNextStepTestPlanLines(route),
+            ...(route.next_gate === 'project-memory-impact' && command?.includes('--confirm-updated')
+                ? [`Reason: ${route.reason}`] : []),
+            command ? `Next action: ${command}` : `Instruction: ${instruction}`, ''
+        ].join('\n'));
+    } catch {
+        // An optional navigation preview cannot change the gate's output status or recovery diagnostics.
+    }
+}
 
 function lastOptionValue(argv: string[], name: string): string {
     let value = '';
@@ -27,31 +53,35 @@ function lastOptionValue(argv: string[], name: string): string {
 export async function handleGate(commandArgv: string[]): Promise<void> {
     if (commandArgv[0] === 'help') {
         const requestedGateName = String(commandArgv[1] || '').trim();
+        const { buildGateCommandOverviewText, buildGateHelpText } = await import('./gate-command-help');
         console.log(requestedGateName ? buildGateHelpText(requestedGateName) : buildGateCommandOverviewText());
         return;
     }
 
     if (commandArgv.length === 0 || commandArgv[0] === '-h' || commandArgv[0] === '--help') {
+        const { buildGateCommandOverviewText } = await import('./gate-command-help');
         console.log(buildGateCommandOverviewText());
         console.log('');
         console.log('Available gates:');
+        const { getAllShimmedGateNames } = await import('../../compat/shim-registry');
         for (const name of getAllShimmedGateNames().sort()) {
-            console.log(`  ${name}`);
+            console.log(`  ${name === 'full-suite-validation' ? 'task-test-validation (alias: full-suite-validation)' : name}`);
         }
         return;
     }
 
-    const gateName = commandArgv[0];
+    const gateName = taskValidationGateName(commandArgv[0]);
     const gateArgv = commandArgv.slice(1);
     if (hasStandaloneGateHelpFlag(gateArgv)) {
+        const { buildGateHelpText } = await import('./gate-command-help');
         console.log(buildGateHelpText(gateName));
         return;
     }
-    const taskIdRemediationMessage = gateName === 'task-reset'
-        ? null
-        : buildTaskIdSyntaxRemediationMessage(gateName, gateArgv);
-    if (taskIdRemediationMessage) {
-        throw new Error(taskIdRemediationMessage);
+    const mistake = gateName === 'task-reset' ? null : getTaskIdSyntaxMistake(gateArgv);
+    if (mistake && (gateName !== 'next-step' || mistake.kind !== 'positional')) {
+        const { buildTaskIdSyntaxRemediationMessage } = await import('./gate-command-help');
+        const message = buildTaskIdSyntaxRemediationMessage(gateName, gateArgv);
+        if (message) throw new Error(message);
     }
 
     try {
@@ -64,10 +94,12 @@ export async function handleGate(commandArgv: string[]): Promise<void> {
             if (invalid) throw invalid;
         }
         await dispatchGate(gateName, gateArgv);
+        await printCurrentNextAction(gateName, gateArgv);
     } catch (error: unknown) {
         if (!(error instanceof MissingPreflightError) && !(error instanceof InvalidPreflightError)) throw error;
         const preflightError = error;
         const marker = `${gateName.toUpperCase().replace(/-/gu, '_')}_REFUSED`;
+        const { buildGateCommandBase } = await import('./gate-flows/task-mode/task-mode-command-format');
         const command = buildGateCommandBase(preflightError.repoRoot, preflightError.taskId || '<task-id>', 'next-step').join(' ');
         process.stdout.write([
             marker,
@@ -114,6 +146,8 @@ async function dispatchGate(gateName: string, gateArgv: string[]): Promise<void>
             return (await import('./gate-task-handlers')).handleRecordReviewCycleSplitDecision(gateArgv);
         case 'record-strict-decomposition-decision':
             return (await import('./gate-task-handlers')).handleRecordStrictDecompositionDecision(gateArgv);
+        case 'materialize-decomposition-children':
+            return (await import('./gate-task-handlers')).handleMaterializeDecompositionChildren(gateArgv);
         case 'list-split-required-wip':
             return (await import('./gate-task-handlers')).handleListSplitRequiredWip(gateArgv);
         case 'restore-split-required-wip':

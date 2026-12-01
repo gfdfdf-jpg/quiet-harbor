@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { compactGuidance } from '../../../../core/compact/guidance';
+import { redactSecretText } from '../../../../core/redaction';
 import { buildExhaustiveReviewContractLines } from '../../../../gates/review-context/review-context-artifacts';
 import {
     buildReviewerFocusedSelfValidationContractLines,
@@ -12,7 +13,7 @@ import {
     getSourceCliCommand,
     resolveBundleNameForTarget
 } from '../../../../core/constants';
-import { quoteCommandValue } from '../../../../core/command-quoting';
+import { buildReviewerSelfCheckCommand, quoteCommandValue } from '../../../../core/command-quoting';
 import {
     getProviderEntryById,
     normalizeProviderId
@@ -276,8 +277,6 @@ export interface ReviewerLaunchPromptOptions {
     executionProvider?: string | null;
     taskId?: string | null;
     reviewType: string;
-    reviewContextSha256?: string | null;
-    reviewTreeStateSha256?: string | null;
     rolePromptPath: string | null;
     rolePromptSha256: string | null;
     reviewerPromptPath: string;
@@ -288,8 +287,9 @@ export interface ReviewerLaunchPromptOptions {
     outputTemplateSha256: string;
     evidenceManifestPath: string;
     evidenceManifestSha256: string;
+    reviewContextPath: string;
     reviewOutputPath: string;
-    reviewExecutionBindings?: ReviewExecutionRuntimeBindings | null;
+    reportTemplateJson: string;
 }
 
 export function buildReviewerCompletenessCheckNotice(executionProvider: unknown): string {
@@ -299,7 +299,7 @@ export function buildReviewerCompletenessCheckNotice(executionProvider: unknown)
     return `The completeness of your review will be checked by ${checkingProvider}.`;
 }
 
-export interface ReviewerLaunchInputHandoffArtifactOptions extends ReviewerLaunchPromptOptions {
+export interface ReviewerLaunchInputHandoffArtifactOptions extends Omit<ReviewerLaunchPromptOptions, 'executionProvider' | 'reportTemplateJson'> {
     taskId: string;
     reviewerLaunchAttemptId: string;
     reviewerExecutionMode: 'delegated_subagent';
@@ -312,6 +312,7 @@ export interface ReviewerLaunchInputHandoffArtifactOptions extends ReviewerLaunc
     reviewOutputAttemptSha256: string;
     reviewTreeStateSha256: string | null;
     reviewExecutionBindings: ReviewExecutionRuntimeBindings;
+    copyPasteReviewerLaunchPrompt: string;
     copyPasteReviewerLaunchPromptSha256: string;
     preparedLaunchEventSha256: string;
     preparedLaunchEventTaskSequence: number | null;
@@ -521,6 +522,10 @@ export function resolveReviewerDraftOutputPath(
 }
 
 export function buildCopyPasteReviewerLaunchPrompt(options: ReviewerLaunchPromptOptions): string {
+    // Both self-check modes must open the review context this launch is bound to,
+    // including a context built with a non-default output path.
+    const selfCheck = buildReviewerSelfCheckCommand(buildReviewerHandoffCliPrefix(options.repoRoot), options.taskId || '<task-id>',
+        options.reviewType, toRepoRelativeCommandPath(options.repoRoot, options.reviewContextPath));
     const lines = [
         `You are the delegated ${options.reviewType} reviewer for this Garda task.`,
         buildReviewerCompletenessCheckNotice(options.executionProvider),
@@ -548,29 +553,31 @@ export function buildCopyPasteReviewerLaunchPrompt(options: ReviewerLaunchPrompt
         `EvidenceManifestSha256: ${options.evidenceManifestSha256}`,
         `Fill OutputTemplatePath exactly, preserving the required JSON object shape: ${options.outputTemplatePath}`,
         `OutputTemplateSha256: ${options.outputTemplateSha256}`,
-        'Required JSON fields: schema_version, task_id, review_type, review_context_sha256, tree_state_sha256, validation_notes, coverage_ledger, review_execution, findings, residual_risks, reviewer_notes.',
-        `Required JSON binding values: task_id=${options.taskId || '<task-id>'}; review_type=${options.reviewType}; review_context_sha256=${options.reviewContextSha256 || '<review-context-sha256>'}; tree_state_sha256=${options.reviewTreeStateSha256 || '<tree-state-sha256>'}.`,
-        ...(options.reviewExecutionBindings
-            ? [`Required review execution binding: mode=${options.reviewExecutionBindings.review_execution_mode}; contract_sha256=${options.reviewExecutionBindings.review_execution_contract_sha256}; full_scope_sha256=${options.reviewExecutionBindings.review_execution_full_scope_sha256}; complete_scope_lineage_sha256=${options.reviewExecutionBindings.review_execution_complete_scope_lineage_sha256}; finding_reconciliation_sha256=${options.reviewExecutionBindings.review_execution_finding_reconciliation_sha256}.`]
-            : []),
-        'Active finding object fields: id, title, description, evidence[{location, observation}], coverage_obligation_ids. Put each active finding object in exactly one severity array: findings.critical, findings.high, findings.medium, or findings.low.',
-        'Return exactly one JSON object; do not wrap it in Markdown fences and do not append prose outside the JSON object.',
-        'Do not include review verdict, PASS/FAIL, status, downstream disposition, profile strictness, or remediation policy fields.',
-        ...buildExhaustiveReviewContractLines(),
-        ...buildReviewerFocusedSelfValidationContractLines(),
-        `Write the draft review JSON to ReviewOutputPath: ${options.reviewOutputPath}`,
-        `Required last step, from the repository root: ${buildReviewerHandoffCliPrefix(options.repoRoot)} gate record-review-result --check-only --task-id ${quoteRecordReviewResultCommandValue(options.taskId || '<task-id>')} --review-type ${quoteRecordReviewResultCommandValue(options.reviewType)} --review-output-path ${quoteRecordReviewResultCommandValue(toRepoRelativeCommandPath(options.repoRoot, options.reviewOutputPath))} --repo-root "."`,
+        'Copy the generated review_execution object and coverage_ledger.coverage_contract_sha256 exactly. Fill every coverage entry with actual evidence and remove instructional examples from reviewer_notes.',
+        'Look up each obligation ID in the review context for its criteria and evidence requirements.',
+        'Required review JSON template:',
+        '```json',
+        options.reportTemplateJson.trimEnd(),
+        '```',
+        // The full findings rules are carried by the hash-bound prompt and output templates.
+        // A bound role prompt also carries the exhaustive-review rules for the actual coverage contract, and the
+        // prompt template or role prompt carries the focused self-check rules, so they repeat here only without one.
+        ...(options.rolePromptPath
+            ? []
+            : [...buildExhaustiveReviewContractLines(), ...buildReviewerFocusedSelfValidationContractLines()]),
+        `Write the draft review JSON to ReviewOutputPath when writable: ${options.reviewOutputPath}`,
+        `Required last step, from the repository root: ${selfCheck} --review-output-path ${quoteRecordReviewResultCommandValue(toRepoRelativeCommandPath(options.repoRoot, options.reviewOutputPath))} --repo-root "."`,
+        `Required last step if ReviewOutputPath is not writable: pipe the complete draft JSON to stdin of this command from the repository root: ${selfCheck} --review-output-stdin --repo-root "."`,
         'This check is read-only. Fix every diagnostic and rerun it until it passes; only then return the same JSON object. It does not record the review.',
         'Do not replace the required JSON object with a summary sentence.',
         ...buildReviewerTerminalContractLines()
     );
-    return lines.join('\n');
+    return redactSecretText(lines.join('\n'));
 }
 
 export function buildReviewerLaunchInputHandoffArtifact(
     options: ReviewerLaunchInputHandoffArtifactOptions
 ): Record<string, unknown> {
-    const copyPasteReviewerLaunchPrompt = buildCopyPasteReviewerLaunchPrompt(options);
     return {
         reviewer_handoff_contract: `You are the delegated ${options.reviewType} reviewer for this Garda task.`,
         schema_version: 1,
@@ -608,7 +615,7 @@ export function buildReviewerLaunchInputHandoffArtifact(
         review_output_attempt_sha256: options.reviewOutputAttemptSha256,
         review_tree_state_sha256: options.reviewTreeStateSha256,
         ...options.reviewExecutionBindings,
-        copy_paste_reviewer_launch_prompt: copyPasteReviewerLaunchPrompt,
+        copy_paste_reviewer_launch_prompt: options.copyPasteReviewerLaunchPrompt,
         copy_paste_reviewer_launch_prompt_sha256: options.copyPasteReviewerLaunchPromptSha256,
         reviewer_only_instructions: [
             ...[compactGuidance(options.repoRoot, options.taskId || '', true)].filter(Boolean),
@@ -618,8 +625,10 @@ export function buildReviewerLaunchInputHandoffArtifact(
             'Do not run Garda workflow gates or record results. The required read-only record-review-result --check-only command in the launch prompt is the sole exception.',
             'Do not modify reviewer launch/control artifacts, task events, preflight artifacts, review context artifacts, receipts, TASK.md, or project memory.',
             'Only read the artifacts named in this handoff.',
-            ...buildReviewerFocusedSelfValidationContractLines().map((line) => line.replace(/^- /u, '')),
-            'Write the completed review report to review_output_path, run the required read-only self-check from the launch prompt, and return the same JSON only after the check passes.',
+            ...(options.rolePromptPath
+                ? []
+                : buildReviewerFocusedSelfValidationContractLines().map((line) => line.replace(/^- /u, ''))),
+            'Run the required read-only self-check from the launch prompt using review_output_path when writable or stdin otherwise. Fix every diagnostic and return the same JSON only after the check passes.',
             ...buildReviewerTerminalContractLines().map((line) => line.replace(/^- /u, ''))
         ],
         local_trust_boundary: options.localTrustBoundary

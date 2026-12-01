@@ -106,7 +106,10 @@ describe('cli/commands/gates next-step', () => {
             assert.equal(payload.next_gate, 'enter-task-mode');
             const fullSuite = payload.full_suite_validation as Record<string, unknown>;
             assert.equal(fullSuite.enabled, true);
-            assert.equal(fullSuite.command, 'npm test');
+            // Before the task selects its tests, the shared project command is not offered as the task's command.
+            assert.equal(fullSuite.command, '');
+            assert.equal(fullSuite.config_source, 'project_command_reference');
+            assert.doesNotMatch(JSON.stringify(payload), /npm test/u);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
@@ -126,13 +129,67 @@ describe('cli/commands/gates next-step', () => {
 
             assert.equal(result.exitCode, 0);
             assert.equal(result.errors.length, 0);
-            assert.ok(result.stdout.startsWith('Next action:\n'));
-            assert.ok(result.stdout.includes('GARDA_NEXT_STEP'));
-            assert.ok(result.stdout.includes('Navigator:'));
-            assert.ok(result.stdout.includes('Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.'));
-            assert.ok(result.stdout.includes('NextGate: enter-task-mode'));
-            assert.ok(result.stdout.includes('FullSuite:'));
-            assert.ok(result.stdout.includes('Commands:'));
+            assert.ok(result.stdout.startsWith('GARDA_NEXT_STEP\nTask: T-CLI-HUMAN\nStatus: BLOCKED\nNextGate: enter-task-mode\nNext: '));
+            assert.ok(result.stdout.includes('\nReason: '));
+            assert.ok(result.stdout.includes('\nRequiredReviews: '));
+            // The one stated action is the composite start; the gate command is only in --verbose and JSON.
+            assert.match(result.stdout, /^Start the task: node garda-agent-orchestrator\/bin\/garda\.js task "T-CLI-HUMAN" start --provider /mu);
+            assert.match(result.stdout, /^Single step: --verbose\.$/mu);
+            assert.doesNotMatch(result.stdout, /gate enter-task-mode|^Commands/mu);
+            assert.ok(result.stdout.includes('\nNavigator: '));
+            assert.ok(result.stdout.includes('\nDetails: rerun with --verbose for the full text or --as-json for structured output.\n'));
+            assert.doesNotMatch(result.stdout, /^(?:Next action:|Loop:|TaskTestValidation:)/mu);
+
+            const verbose = await runCliWithStdoutCapture(['gate', 'next-step', '--task-id', 'T-CLI-HUMAN', '--verbose', '--repo-root', '.'], { cwd: repoRoot });
+            assert.equal(verbose.exitCode, 0);
+            assert.ok(verbose.stdout.startsWith('Next action:\n'));
+            assert.ok(verbose.stdout.includes('GARDA_NEXT_STEP'));
+            assert.ok(verbose.stdout.includes('Loop: run the Navigator first and whenever the preceding output gives no current next action. Follow a stated next action directly. Choose exactly one when the output offers alternatives.'));
+            assert.ok(verbose.stdout.includes('NextGate: enter-task-mode'));
+            assert.ok(verbose.stdout.includes('TaskTestValidation:'));
+            assert.ok(verbose.stdout.includes('Single-step alternative:\n  Enter task mode: node garda-agent-orchestrator/bin/garda.js gate enter-task-mode '));
+            assert.ok(verbose.stdout.length > result.stdout.length);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('prints the command once and keeps the compact CLI pointer out of command steps; JSON keeps compact_hint', async () => {
+        const repoRoot = createTempRepo();
+        try {
+            const text = await runCliWithStdoutCapture(['gate', 'next-step', 'T-CLI-ONCE', '--repo-root', '.'], { cwd: repoRoot });
+            const json = await runCliWithStdoutCapture(['gate', 'next-step', 'T-CLI-ONCE', '--as-json', '--repo-root', '.'], { cwd: repoRoot });
+
+            assert.equal(text.exitCode, 0);
+            const payload = JSON.parse(json.stdout) as {
+                commands: Array<{ command: string }>; compact_hint?: string; recommended_action?: { command: string };
+            };
+            assert.equal(payload.commands.length, 1);
+            assert.ok(payload.recommended_action);
+            assert.equal(text.stdout.split(payload.recommended_action.command).length - 1, 1, text.stdout);
+            assert.equal(text.stdout.split(payload.commands[0].command).length - 1, 0, 'no second action in the default text');
+            assert.match(payload.compact_hint || '', /^Compact: /u);
+            assert.doesNotMatch(text.stdout, /^Compact: /mu);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps --as-json as the full structured result, also with --verbose', async () => {
+        const repoRoot = createTempRepo();
+        try {
+            const plain = await runCliWithStdoutCapture(['gate', 'next-step', 'T-CLI-JSON', '--as-json', '--repo-root', '.'], { cwd: repoRoot });
+            const verbose = await runCliWithStdoutCapture(['gate', 'next-step', 'T-CLI-JSON', '--as-json', '--verbose', '--repo-root', '.'], { cwd: repoRoot });
+            const stable = (stdout: string) => ({ ...(JSON.parse(stdout) as Record<string, unknown>), generated_utc: '<generated>' });
+
+            assert.deepEqual(stable(verbose.stdout), stable(plain.stdout));
+            assert.deepEqual(Object.keys(JSON.parse(plain.stdout) as object), [
+                'schema_version', 'task_id', 'generated_utc', 'navigator_command', 'status', 'next_gate', 'title', 'reason', 'commands',
+                'missing_artifacts', 'present_artifacts', 'full_suite_validation', 'project_memory', 'review', 'task_queue_status_contract',
+                'audit_status', 'profile', 'markdown_working_plan', 'optional_skill_selection', 'task_start_guidance', 'quality_checklist',
+                'warnings', 'invalidation_impact', 'known_non_blocking_signals', 'review_cycle_block', 'final_report', 'recommended_action',
+                'compact_hint'
+            ]);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }
@@ -216,7 +273,7 @@ describe('cli/commands/gates next-step', () => {
 
             assert.equal(result.exitCode, 0);
             assert.equal(result.errors.length, 0);
-            assert.ok(result.stdout.includes('node garda-agent-orchestrator/bin/garda.js gate enter-task-mode'));
+            assert.ok(result.stdout.includes('node garda-agent-orchestrator/bin/garda.js task "T-CUSTOM-BUNDLE" start'));
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });
         }

@@ -1,9 +1,14 @@
 import { readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
 import { routeInvocationCandidates, bindRouteEntryView, routeQueryForEntries, routeEventIndexBySha, routePreparedLaunchIndices, routeArtifactBindingIndices, routeLaunchDiscoveryIndices, routeLaunchInputPinIndices, routeLatestLaneEvent } from '../../gate-runtime/timeline/task-route-query';
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { readReviewArtifactFileSha256, readReviewArtifactJsonSnapshot } from '../../gate-runtime/review-artifacts';
+import { readInvocationFileContent, readInvocationTextFile } from '../../core/invocation-file-observation';
+import { lstatFileIdentitySync } from '../../core/file-stat';
 import { readAuthenticatedCompileReplay } from '../review/review-artifact-recovery';
-import { hasReviewerOutputCopy } from '../review/review-output-copy';
+import { boundReviewOutputSha256, hasReviewerOutputCopy, persistedCompletionReportAvailable } from '../review/review-output-copy';
 
 import {
     readTaskTimelineJsonlEntries,
@@ -69,6 +74,30 @@ export {
     getDelegatedReviewRoutingShaAfterCompile
 } from './next-step-reviewer-launch-evidence-telemetry';
 
+function reviewerArtifactSha256(filePath: string): string | null {
+    try {
+        if (!lstatFileIdentitySync(filePath).isFile()) return null;
+        return readReviewArtifactFileSha256(filePath);
+    } catch { return null; }
+}
+
+function readLaunchArtifact(filePath: string): { artifact: Record<string, unknown>; sha256: string } | null {
+    const snapshot = readReviewArtifactJsonSnapshot(filePath);
+    if (snapshot.active) {
+        return snapshot.valid && snapshot.sha256 && isPlainRecord(snapshot.value)
+            ? { artifact: snapshot.value, sha256: snapshot.sha256 } : null;
+    }
+    const observed = readInvocationFileContent(filePath);
+    if (observed) {
+        const artifact: unknown = JSON.parse(readInvocationTextFile(filePath));
+        return isPlainRecord(artifact) ? { artifact, sha256: observed.sha256 } : null;
+    }
+    if (!fs.statSync(filePath).isFile()) return null;
+    const bytes = fs.readFileSync(filePath);
+    const artifact: unknown = JSON.parse(bytes.toString('utf8'));
+    return isPlainRecord(artifact) ? { artifact, sha256: createHash('sha256').update(bytes).digest('hex') } : null;
+}
+
 export interface CurrentReviewerLaunchArtifactEvidence {
     state: DelegatedReviewLaunchArtifactState;
     path: string | null;
@@ -82,6 +111,7 @@ export interface CurrentReviewerLaunchArtifactEvidence {
     reviewOutputSha256?: string | null;
     reviewOutputSourceMtimeUtc?: string | null;
     reviewOutputSourceMtimeMs?: number | null;
+    completionRecoveryOutputVerified?: true;
     reviewerIdentity: string | null;
     reviewContextSha256: string | null;
     orphanedReason: string | null;
@@ -602,10 +632,11 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
                 reviewContextSha256,
                 routingEventSha256
             });
-            const launchArtifact = safeReadJson(launchArtifactPath);
-            if (!launchArtifact) {
+            const launchPublication = readLaunchArtifact(launchArtifactPath);
+            if (!launchPublication) {
                 continue;
             }
+            const { artifact: launchArtifact, sha256: launchArtifactSha256 } = launchPublication;
             const artifactPlannedReviewerIdentity = getArtifactStringField(
                 launchArtifact,
                 'planned_reviewer_identity',
@@ -714,7 +745,6 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
             )
                 && PROVIDER_FAILED_ATTESTATION_STATES.has(attestationState)
                 && hasDelegationStartedEvidence(launchArtifact);
-            const launchArtifactSha256 = fileSha256(launchArtifactPath);
             let artifactState: DelegatedReviewLaunchArtifactState = 'missing_or_invalid';
             if (evidenceType === PREPARED_REVIEWER_LAUNCH_EVIDENCE_TYPE && attestationState === 'prepared') {
                 artifactState = 'prepared';
@@ -722,6 +752,7 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
                 evidenceType === PREPARED_REVIEWER_LAUNCH_EVIDENCE_TYPE
                 && attestationState === 'delegation_started'
                 && hasDelegationStartedEvidence(launchArtifact)
+                && launchArtifactSha256
             ) {
                 artifactState = 'delegation_started';
             } else if (artifactDeclaresProviderFailure) {
@@ -928,7 +959,7 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
                     recordedResultUnauthenticated = fileSha256(state.receiptPath) !== receiptPin;
                 }
             }
-            if (artifactState === 'delegation_started' && reviewOutputPath && !fileExists(reviewOutputPath)) {
+            if (artifactState === 'delegation_started' && reviewOutputPath && !reviewerArtifactSha256(reviewOutputPath)) {
                 if (hasControllerResumeAfterSequence(lines, matchingDelegationStarted?.taskSequence ?? null)) {
                     artifactState = 'orphaned';
                     orphanedReason = 'controller_resume_after_delegation_start_with_missing_review_output';
@@ -936,9 +967,9 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
             } else if (
                 artifactState === 'launched'
                 && reviewOutputPath
-                && !fileExists(reviewOutputPath)
                 // A present report or receipt that the recorded result does not authenticate is lost, like a missing one.
                 && (!(state.artifactExists && state.receiptExists) || recordedResultUnauthenticated)
+                && !reviewerArtifactSha256(reviewOutputPath)
                 && !(Number.isFinite(Date.parse(getArtifactStringField(launchArtifact, 'review_output_source_mtime_utc')))
                     && typeof launchArtifact.review_output_source_mtime_ms === 'number'
                     && Number.isFinite(launchArtifact.review_output_source_mtime_ms)
@@ -946,6 +977,12 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
                     outputPath: reviewOutputPath,
                     sha256: getArtifactStringField(launchArtifact, 'review_output_sha256').toLowerCase() }))
             ) {
+                artifactState = 'orphaned';
+                orphanedReason = 'completed_launch_missing_review_output';
+            }
+            if (artifactState === 'completion_recovery' && reviewOutputPath && !boundReviewOutputSha256(launchArtifact)) {
+                // The persisted completion binds no report digest, so the result gate could not authenticate the
+                // report after a recovery. Route to the lane restart instead of a recovery the gate refuses.
                 artifactState = 'orphaned';
                 orphanedReason = 'completed_launch_missing_review_output';
             }
@@ -1027,7 +1064,6 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
             ) {
                 continue;
             }
-            const launchInputExists = fileExists(authenticatedInputPin.path);
             const controlInputArtifactSha256 = getArtifactStringField(
                 launchArtifact,
                 'reviewer_launch_input_artifact_sha256',
@@ -1046,13 +1082,10 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
             if (controlInputArtifactSha256 !== authenticatedInputPin.sha256
                 || controlInputPinnedEventSha256 !== authenticatedInputPin.eventSha256
                 || controlInputPinnedEventTaskSequence !== authenticatedInputPin.eventTaskSequence) continue;
-            if (!launchInputExists) {
-                const lostLaunchInput = unfinishedAttemptWithLostLaunchInput();
-                if (lostLaunchInput) return lostLaunchInput;
-                continue;
-            }
             launchInputArtifactPath = authenticatedInputPin.path;
-            launchInputArtifactSha256 = fileSha256(authenticatedInputPin.path);
+            // This is a hash-pinned reviewer artifact, not a timeline. The artifact reader
+            // rejects redirected/non-file inputs and retains byte/identity freshness.
+            launchInputArtifactSha256 = reviewerArtifactSha256(authenticatedInputPin.path);
             if (!launchInputArtifactSha256 || launchInputArtifactSha256 !== authenticatedInputPin.sha256) {
                 const lostLaunchInput = unfinishedAttemptWithLostLaunchInput();
                 if (lostLaunchInput) return lostLaunchInput;
@@ -1149,6 +1182,18 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
                     continue;
                 }
             }
+            const reviewOutputSha256 = getArtifactStringField(launchArtifact, 'review_output_sha256').toLowerCase();
+            const reviewOutputSourceMtimeMs = launchArtifact.review_output_source_mtime_ms;
+            const pinnedReviewOutputPath = artifactState === 'completion_recovery' && authenticatedInputArtifact
+                ? resolveReviewerLaunchArtifactPathFromTelemetry(
+                    repoRoot, getArtifactStringField(authenticatedInputArtifact, 'review_output_path', 'reviewOutputPath')
+                )
+                : null;
+            const completionRecoveryOutputVerified = artifactState === 'completion_recovery'
+                && reviewOutputPath && pinnedReviewOutputPath
+                && reviewerLaunchEvidencePathsEqual(reviewOutputPath, pinnedReviewOutputPath)
+                && persistedCompletionReportAvailable({ repoRoot, taskId, reviewType: state.reviewType,
+                    outputPath: reviewOutputPath, artifact: launchArtifact, delegationStartedMs: Date.parse(delegationStartedAtUtc) });
             return {
                 state: artifactState,
                 path: launchArtifactPath,
@@ -1159,11 +1204,11 @@ function getCurrentReviewerLaunchArtifactEvidenceForInvocationFromSnapshot(
                 launchInputSha256,
                 copyPasteReviewerLaunchPromptSha256: authenticatedCopyPastePromptSha256,
                 reviewOutputPath,
-                reviewOutputSha256: getArtifactStringField(launchArtifact, 'review_output_sha256').toLowerCase() || null,
+                reviewOutputSha256: reviewOutputSha256 || null,
                 reviewOutputSourceMtimeUtc: getArtifactStringField(launchArtifact, 'review_output_source_mtime_utc') || null,
-                reviewOutputSourceMtimeMs: typeof launchArtifact.review_output_source_mtime_ms === 'number'
-                    && Number.isFinite(launchArtifact.review_output_source_mtime_ms)
-                    ? launchArtifact.review_output_source_mtime_ms : null,
+                reviewOutputSourceMtimeMs: typeof reviewOutputSourceMtimeMs === 'number'
+                    && Number.isFinite(reviewOutputSourceMtimeMs) ? reviewOutputSourceMtimeMs : null,
+                ...(completionRecoveryOutputVerified ? { completionRecoveryOutputVerified: true } : {}),
                 reviewerIdentity: artifactReviewerIdentity || null,
                 reviewContextSha256: matchedReviewContextSha256 || null,
                 orphanedReason,

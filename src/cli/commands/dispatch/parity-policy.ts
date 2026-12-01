@@ -47,6 +47,18 @@ function resolveNavigatorParityRoot(commandArgv: string[]): string {
     return explicitRepoRoot ? path.resolve(explicitRepoRoot) : '.';
 }
 
+function resolveCompositeParityRoot(commandArgv: string[]): string {
+    const rootFlags = new Set(['--repo-root', '--target-root']);
+    let root = '.';
+    for (let index = 2; index < commandArgv.length; index++) {
+        const arg = commandArgv[index];
+        const equals = arg.indexOf('=');
+        if (!rootFlags.has(equals < 0 ? arg : arg.slice(0, equals))) continue;
+        root = (equals < 0 ? commandArgv[++index] : arg.slice(equals + 1)) || '.';
+    }
+    return path.resolve(root);
+}
+
 function isUpdateGitCheckOnly(commandArgv: string[]): boolean {
     return String(commandArgv[0] || '').trim().toLowerCase() === 'git' && hasFlag(commandArgv, '--check-only');
 }
@@ -82,6 +94,13 @@ function buildParityPolicy(mode: ParityPolicyMode, root: string, reason: string)
 }
 
 export function resolveCommandParityPolicy(commandName: string, commandArgv: string[]): CommandParityPolicy {
+    if (commandName === 'task') {
+        const action = commandArgv[1]?.trim().toLowerCase();
+        if (commandArgv[0] !== 'plan' && action && ['start', 'advance', 'finish'].includes(action)) {
+            return buildParityPolicy('block', resolveCompositeParityRoot(commandArgv),
+                'task composites run lifecycle gates and must use a fresh deployed bundle.');
+        }
+    }
     if (commandName === 'gate') {
         return buildParityPolicy('block', resolveRepoParityRoot(commandArgv), 'gate commands mutate lifecycle evidence and must use a fresh deployed bundle.');
     }

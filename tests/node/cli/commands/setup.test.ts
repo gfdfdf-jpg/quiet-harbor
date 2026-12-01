@@ -29,6 +29,11 @@ import {
 import { quoteCommandValue } from '../../../../src/core/command-quoting';
 import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../../../src/core/project-memory-rollout';
 import { parseOptions } from '../../../../src/cli/commands/cli-helpers';
+import {
+    latestReleasedRetiredSkillCopy,
+    readTree,
+    writeRetiredSkillCopy
+} from '../../runtime/retired-skill-fixtures';
 
 const INIT_ANSWERS_RELATIVE_PATH = resolveInitAnswersRelativePath();
 const TEST_COMPILE_GATE_COMMAND = 'npm run build';
@@ -508,7 +513,7 @@ test('handleSetup preserves project-specific compile gate command during contrac
         assert.equal(workflowConfig.compile_gate.command, '.\\gradlew.bat clean testClasses --console=plain');
         assert.ok(!/```bash\r?\nnpm run build\r?\n```/.test(compileSection));
         assert.ok(compileSection.includes('must be a compile/build/type-check command'));
-        assert.ok(compileSection.includes('Do not use full-suite test commands here'));
+        assert.ok(compileSection.includes('Do not use test commands here'));
     } finally {
         fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -1469,4 +1474,43 @@ test('buildSetupStepsText includes project path', () => {
 test('buildSetupStepsText includes bundle path', () => {
     const text = buildSetupStepsText('/workspace', true, true);
     assert.ok(text.includes('BundlePath:'));
+});
+
+test('handleSetup removes an unmodified retired skill copy after install and keeps a modified one; dry-run only plans', async (context) => {
+    const repoRoot = createBundleSourceFixture(context);
+    const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-setup-retired-skills-'));
+    context.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    const bundleRoot = path.join(workspaceRoot, DEFAULT_BUNDLE_NAME);
+    fs.mkdirSync(path.join(workspaceRoot, '.git'), { recursive: true });
+    await captureConsoleLogs(async () => {
+        await handleSetup(['--target-root', workspaceRoot, '--no-prompt', '--skip-verify', '--skip-manifest-validation', '--source-of-truth', 'Codex'],
+            packageJson, repoRoot);
+    });
+    materializeProjectCommands(bundleRoot);
+    const shippedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration'));
+    const modifiedRoot = writeRetiredSkillCopy(bundleRoot, latestReleasedRetiredSkillCopy('orchestration-depth1'));
+    fs.writeFileSync(path.join(modifiedRoot, 'local-notes.md'), 'Project-owned note.\n');
+    const shippedBefore = readTree(shippedRoot);
+    const modifiedBefore = readTree(modifiedRoot);
+
+    const planned = await captureConsoleLogs(async () => {
+        await handleSetup(['--target-root', workspaceRoot, '--no-prompt', '--dry-run', '--skip-manifest-validation', '--preserve-agent-state'],
+            packageJson, repoRoot);
+    });
+    assert.deepEqual(readTree(shippedRoot), shippedBefore);
+    assert.ok(planned.includes('RetiredSkills (dry-run plan; nothing changed):'), planned.join('\n'));
+    assert.ok(planned.includes('  orchestration: would remove (unmodified copy shipped by an earlier release)'), planned.join('\n'));
+
+    const applied = await captureConsoleLogs(async () => {
+        await handleSetup(['--target-root', workspaceRoot, '--no-prompt', '--verify', '--skip-manifest-validation', '--preserve-agent-state'],
+            packageJson, repoRoot);
+    });
+    assert.equal(fs.existsSync(shippedRoot), false);
+    assert.deepEqual(readTree(modifiedRoot), modifiedBefore);
+    assert.ok(applied.includes('RetiredSkills:'), applied.join('\n'));
+    assert.ok(applied.includes('  orchestration: removed (unmodified copy shipped by an earlier release)'), applied.join('\n'));
+    assert.ok(applied.some((line) => line.startsWith('  orchestration-depth1: kept (modified or unrecognised copy; ignored and still content-scanned (')),
+        applied.join('\n'));
+    assert.ok(applied.includes('Verify: PASS'), applied.join('\n'));
 });

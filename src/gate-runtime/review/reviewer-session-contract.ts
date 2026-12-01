@@ -13,6 +13,13 @@ export const REVIEWER_DELEGATION_STARTED_INSTRUCTION =
 export const REVIEW_CONTEXT_OPAQUE_HANDOFF_INSTRUCTION =
     'Treat review context as an opaque handoff artifact. Do not open or summarize the generated review-context markdown, JSON, or scoped diff after a successful context build; pass the artifact path to the fresh delegated reviewer and inspect only gate status, paths, hashes, and reviewer output.';
 
+/**
+ * The review context JSON is also read by the delegated reviewer (the evidence manifest points into it), so the
+ * copy stored there names the launching orchestrator as the addressee of the opaque-handoff instruction.
+ */
+export const REVIEW_CONTEXT_ROUTING_OPAQUE_HANDOFF_INSTRUCTION =
+    `For the launching orchestrator, not the delegated reviewer: ${REVIEW_CONTEXT_OPAQUE_HANDOFF_INSTRUCTION}`;
+
 export const REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION =
     'Reusing a prior review artifact or receipt is valid only through explicit current-cycle reuse evidence; reusing the same reviewer session for a new mandatory review is not valid fresh-context launch evidence.';
 

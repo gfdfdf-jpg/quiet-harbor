@@ -4,8 +4,9 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const CI_WORKFLOW_SHA256 = 'ae6c9ec689175f147cf8f4fb7d0105fa5684064f9d7fb83b148b1d350e015f36';
-const SELECTOR_SHA256 = 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5';
+// T-410 changes only the reviewed runtime choices from Node 22/24 to 24/26.
+const CI_WORKFLOW_SHA256 = '47b6f9863542d780249f80633579ec801baffac9d3d8d663cad8d8d291881a96';
+const SELECTOR_SHA256 = '305986e9c52f30a70e3c9f6abc5f16d78e6d4ca60c1d1350c0496b90295f8619';
 // Accepted common-baseline scripts, including the current coverage commands and the packaging suite watchdog.
 const CI_SCRIPTS_SHA256 = '963a1d4f2d4336b431443916d69e12ce8ab701553effea378c7f3afad54d60a7';
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
@@ -55,7 +56,7 @@ function assertCiContract(repoRoot, checkScripts = true) {
 
 function requiredCiJobs() {
     const jobs = new Map([['Authorize CI selection', ['Authorize selected jobs']]]);
-    for (const node of ['22.13.0', '24']) {
+    for (const node of ['24', '26']) {
         for (const [name, step] of [
             ['Static Checks', 'Run typecheck'], ['Unit Tests', 'Run unit tests'],
             ['Gate Tests', 'Run gate tests (parallel shards)'], ['CLI Tests', 'Run CLI tests (parallel shards)'],

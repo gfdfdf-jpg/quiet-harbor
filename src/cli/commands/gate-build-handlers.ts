@@ -33,9 +33,10 @@ import {
 } from './gate-flows/support/out-of-order-gate-guard';
 import { resolveGateExecutionPath } from '../../gates/isolation/isolation-sandbox';
 import {
-    runClassifyChangeCommand,
+    formatClassifyChangeConsoleOutput,
     runCompileGateCommand
 } from './gate-flows/compile/compile-flow';
+import { runClassifyChangeWithRulePackRebind } from './gate-flows/compile/classify-change-rule-pack-rebind';
 import {
     readTimelineEventsSummary,
     runBuildReviewContextCommand,
@@ -78,15 +79,28 @@ export async function handleClassifyChange(gateArgv: string[]): Promise<void> {
         '--force-code-review': { key: 'forceCodeReview', type: 'boolean' },
         '--output-path': { key: 'outputPath', type: 'string' },
         '--metrics-path': { key: 'metricsPath', type: 'string' },
-        '--emit-metrics': { key: 'emitMetrics', type: 'boolean' }
+        '--emit-metrics': { key: 'emitMetrics', type: 'boolean' },
+        '--as-json': { key: 'asJson', type: 'boolean' }
     };
     const { options } = parseOptions(gateArgv, defs);
-    const result = runClassifyChangeCommand(options);
-    process.stdout.write(result.outputText);
+    const { asJson, ...classifyOptions } = options as ParsedOptionsRecord;
+    const result = runClassifyChangeWithRulePackRebind(classifyOptions);
+    // The preflight artifact is the authoritative record; the console names it with its hash.
+    process.stdout.write(asJson === true
+        ? result.outputText
+        : formatClassifyChangeConsoleOutput(result.outputText, result.preflightPath));
+    const rebind = result.rulePackRebind;
+    if (rebind) {
+        // JSON output stays the bare preflight; the rebinding is reported beside it, a failed one always on stderr.
+        (asJson === true || !rebind.passed ? process.stderr : process.stdout).write(`${rebind.outputLines.join('\n')}\n`);
+        if (!rebind.passed) process.exitCode = EXIT_GATE_FAILURE;
+    }
 }
 
 export async function handleCompileGate(gateArgv: string[]): Promise<void> {
     const defs = {
+        '--compile-command': { key: 'compileCommand', type: 'string' },
+        '--compile-not-applicable-reason': { key: 'compileNotApplicableReason', type: 'string' },
         '--commands-path': { key: 'commandsPath', type: 'string' },
         '--task-id': { key: 'taskId', type: 'string' },
         '--task-mode-path': { key: 'taskModePath', type: 'string' },
@@ -128,7 +142,8 @@ export async function handleBuildScopedDiff(gateArgv: string[]): Promise<void> {
         '--full-diff-path': { key: 'fullDiffPath', type: 'string' },
         '--use-staged': { key: 'useStaged', type: 'boolean' },
         '--repo-root': { key: 'repoRoot', type: 'string' },
-        '--hunk-level': { key: 'hunkLevel', type: 'boolean' }
+        '--hunk-level': { key: 'hunkLevel', type: 'boolean' },
+        '--expected-preflight-sha256': { key: 'expectedPreflightSha256', type: 'string' }
     };
     const { options: rawOptions } = parseOptions(gateArgv, defs);
     const options = rawOptions as ParsedOptionsRecord;
@@ -159,7 +174,8 @@ export async function handleBuildScopedDiff(gateArgv: string[]): Promise<void> {
         fullDiffPath,
         repoRoot,
         useStaged,
-        hunkLevel: options.hunkLevel === true
+        hunkLevel: options.hunkLevel === true,
+        expectedPreflightSha256: options.expectedPreflightSha256 ? String(options.expectedPreflightSha256) : null
     });
     const outputKV: Record<string, unknown> = {
         outputPath: result.output_path,

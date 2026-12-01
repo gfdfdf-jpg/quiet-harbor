@@ -15,6 +15,7 @@ import { taskRequiresExpectedRed } from '../test-first/expected-red-evidence';
 import { getCurrentNoOpEventSha256, getNoOpEvidence, resolveCurrentNoOpPreflightPath } from '../task-mode/no-op';
 import { isFullSuiteNotRequiredForZeroDiffNoReviewableScope } from '../full-suite/full-suite-validation-results';
 import { readValidationFile, validationDigest } from '../../core/project-validation-identity';
+import { readReviewContextTrustBoundaryAnalysis, assertReviewContextTrustBoundaryAnalysisReady } from '../review-context/review-context-trust-boundary-analysis';
 
 interface TerminalReviewArtifact { content: string; receipt?: unknown }
 
@@ -52,9 +53,9 @@ function semanticViolations(options: {
     const resolutions = entries.map(entry => ({ obligation_id: String(entry?.obligation_id ?? ''),
         case_resolution: entry?.case_resolution }));
     const red = targets.filter(target => target.case_execution?.expected_failure);
-    errors.push(...getNativeCaseResolutionViolations({ repoRoot,
+    errors.push(...getNativeCaseResolutionViolations({ repoRoot, reviewType: lane,
         obligations: targets.filter(target => !target.case_execution?.expected_failure), entries: resolutions, requirePassed: true }));
-    if (red.length) errors.push(...getNativeCaseResolutionViolations({ repoRoot, obligations: red,
+    if (red.length) errors.push(...getNativeCaseResolutionViolations({ repoRoot, reviewType: lane, obligations: red,
         entries: resolutions, requireExpectedRed: true }));
     const satisfiedFindings = satisfiedDispositionIds(taskId, lane, 'finding', disposition);
     const satisfiedRisks = satisfiedDispositionIds(taskId, lane, 'residual_risk', disposition);
@@ -100,22 +101,38 @@ export function getValidationTerminalViolations(options: {
                 if (getCurrentNoOpEventSha256(options.repoRoot, options.taskId, noOp)) return [];
             }
         }
+        // A declared project recipe may be unrelated to this task. Authenticate the empty
+        // task projection before requiring a semantic lane; expected RED remains mandatory.
+        if (declaredOrMatrix && !expectedRed) {
+            const preflightPath = resolveCurrentNoOpPreflightPath(options.repoRoot, options.taskId, options.preflightPath);
+            const retained = readValidationFile(options.repoRoot,
+                path.relative(path.resolve(options.repoRoot), preflightPath).replace(/\\/gu, '/'));
+            if (validationDigest(JSON.parse(retained.bytes.toString('utf8'))) !== validationDigest(options.preflight))
+                throw new Error('Declared terminal preflight differs from current canonical projection.');
+            const analysis = readReviewContextTrustBoundaryAnalysis({ repoRoot: options.repoRoot, taskId: options.taskId,
+                preflight: options.preflight, preflightSha256: retained.identity.sha256, inspection: options.inspection });
+            assertReviewContextTrustBoundaryAnalysisReady(analysis);
+            if (analysis.validation_phases?.obligations.length === 0) return [];
+        }
         const lanes = resolveValidationSemanticReviewLanes(options.preflight.effective_review_snapshot as EffectiveReviewSnapshot);
         const targets = resolveAuthoritativeReviewValidationObligations({ ...options, preflight: options.preflight,
-            reviewType: lanes[0] });
+            reviewType: lanes.includes('test') ? 'test' : lanes[0] });
         if (!targets) throw new Error('Canonical declared obligations are unavailable.');
         // The authenticated phase reader already requires current observed execution.
         // Targetless compile/typecheck facts add no case-semantic obligations.
         if (targets.length === 0) return [];
         const errors = targets.filter(target => target.execution !== 'OBSERVED' || (!target.case_execution && target.result_status !== 'PASSED'))
             .map(target => `Declared validation terminal: ${target.recipe_id}/${target.target_id} execution ${target.execution}, result ${target.result_status ?? 'PENDING'} is not closed.`);
-        const ids = targets.map(target => `VALIDATION-${target.id.toUpperCase()}`);
-        const sources = new Set(targets.map(target => target.source_identity.path));
         for (const lane of lanes) {
+            const laneTargets = resolveAuthoritativeReviewValidationObligations({ ...options, preflight: options.preflight,
+                reviewType: lane });
+            if (!laneTargets) throw new Error(`Canonical ${lane} semantic obligations are unavailable.`);
+            const ids = laneTargets.map(target => `VALIDATION-${target.id.toUpperCase()}`);
+            const sources = new Set(laneTargets.map(target => target.source_identity.path));
             if (options.requiredReviews[lane] !== true || options.skipReviews?.includes(lane))
                 errors.push(`Declared validation terminal ${lane}: frozen semantic review lane cannot be omitted or skipped.`);
             errors.push(...semanticViolations({ taskId: options.taskId, lane, ids, sources,
-                artifact: options.artifacts[lane], repoRoot: options.repoRoot, targets,
+                artifact: options.artifacts[lane], repoRoot: options.repoRoot, targets: laneTargets,
                 disposition: options.dispositionEvidence?.[lane] }));
         }
         return errors;

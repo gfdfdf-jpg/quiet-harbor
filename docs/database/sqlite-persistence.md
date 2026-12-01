@@ -19,7 +19,7 @@ authority, so SQLite remains a disposable, rebuildable projection.
 - The supported embedded driver is the built-in `node:sqlite` module using
   `DatabaseSync`, behind an internal persistence adapter.
 - The adapter must use only APIs available on the minimum supported Node line,
-  Node 22.13+, and must capability-probe the module before enabling SQLite.
+  Node 24+, and must capability-probe the module before enabling SQLite.
 - SQLite access runs inside the Garda Node process. There is no database server,
   daemon, port, or separately managed service.
 - A missing, unavailable, locked, incompatible, or corrupt projection must not
@@ -186,7 +186,7 @@ canonical files.
 ## Driver And Runtime Compatibility
 
 `node:sqlite` is selected over a third-party native add-on because Garda already
-requires Node 22.13+, the module is available there without a feature flag, and
+requires Node 24+, the module is available there without a feature flag, and
 it adds no package installation, native ABI, or database-service dependency.
 `DatabaseSync` also fits Garda's short-lived local CLI process model.
 
@@ -198,7 +198,7 @@ selects file fallback with a diagnostic.
 
 Module availability does not guarantee that the embedded SQLite library was
 built with FTS5. Missing FTS5 is a supported capability limitation, including
-on the Node 22.13 compatibility floor: Garda does not create or open the
+on supported Node 24+ builds: Garda does not create or open the
 workspace catalog in that case and continues through the canonical-file
 readers. FTS5-dependent integration tests run only when the same runtime probe
 succeeds; the unavailable and canonical-fallback paths remain mandatory tests.

@@ -74,8 +74,15 @@ task blocked. The mutable current pointer is trusted only while it remains byte-
 and to its integrity-checked `TASK_MODE_ENTRY_FAILED` event. Run `garda repair inspect --target-root "."` for read-only
 diagnostics. Do not refresh the manifest directly.
 
+If entry could not traverse the protected tree and recorded no snapshot digest,
+restore read access or resolve the filesystem error. Run the fresh
+`enter-task-mode` command printed by `next-step` to verify the tree again.
+If entry records drift requiring approval for orchestrator work, `next-step`
+prints the entry command with `--orchestrator-work` and fresh operator confirmation.
+
 After the operator has inspected the reported manifest path, affected paths,
-and failure reason, run the exact `recover-task-mode-protected-manifest`
+and failure reason for a failure with a snapshot digest that requires repair,
+run the exact `recover-task-mode-protected-manifest`
 command printed by `next-step`. The command requires `--operator-confirmed
 yes` and a fresh `--operator-confirmed-at-utc` timestamp recorded after that
 specific failure. Recovery writes before/after evidence bound to the failure

@@ -42,6 +42,7 @@ import {
     withTaskTimelineReadSnapshot
 } from '../../../../src/gate-runtime/task-events';
 import { initGitRepo } from '../git-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-CONTRACT-1';
 const TASK_TITLE = 'Pin next-step contract before refactor';
@@ -310,6 +311,7 @@ function seedStartedTask(repoRoot: string, taskId: string): void {
     }));
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', {
         stage: 'TASK_ENTRY',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'TASK_ENTRY'),
         artifact_path: normalizeForTimeline(rulePackPath)
     }, '2026-01-01T00:00:01.000Z');
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
@@ -340,6 +342,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     }));
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     }, '2026-01-01T00:00:05.000Z');
@@ -1045,17 +1048,19 @@ describe('next-step refactor contract baseline', () => {
 
         assert.equal(text.split('\n')[0], 'Next action:');
         assert.match(text, /^  Gate: enter-task-mode$/mu);
-        assert.match(text, /^  Command: node bin\/garda\.js gate enter-task-mode /mu);
+        // The one stated action is the composite start; the gate command follows only as the single-step detail.
+        assert.match(text, /^  Do: Start the task$/mu);
+        assert.match(text, /^  Command: node bin\/garda\.js task "T-CONTRACT-1" start --provider "[^"]+" --repo-root "\."$/mu);
         assert.match(text, /^  DetailsPath: garda-agent-orchestrator\/runtime\/task-events\/T-CONTRACT-1\.jsonl$/mu);
         assert.match(text, /^  Details: For structured diagnostics, rerun the navigator with --as-json\.$/mu);
         assert.match(text, /^GARDA_NEXT_STEP$/mu);
         assert.match(text, new RegExp(`^Task: ${TASK_ID}$`, 'mu'));
         assert.match(text, /^Navigator: node bin\/garda\.js next-step "T-CONTRACT-1" --repo-root "\."$/mu);
-        assert.match(text, /^Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints\.$/mu);
-        assert.match(text, /^Commands:$/mu);
-        assert.equal((text.match(/^Commands:$/gmu) || []).length, 1);
-        assert.match(text, /^  Enter task mode: node bin\/garda\.js gate enter-task-mode /mu);
-        assert.match(text, /^AfterCommand: rerun node bin\/garda\.js next-step "T-CONTRACT-1" --repo-root "\." after the command above completes\.$/mu);
+        assert.match(text, /^Loop: run the Navigator first and whenever the preceding output gives no current next action\. Follow a stated next action directly\. Choose exactly one when the output offers alternatives\.$/mu);
+        assert.doesNotMatch(text, /^Commands:$/mu);
+        assert.match(text, /^Single-step alternative:\n {2}Enter task mode: node bin\/garda\.js gate enter-task-mode /mu);
+        assert.equal((text.match(/gate enter-task-mode /gu) || []).length, 1);
+        assert.match(text, /^AfterCommand: follow a current next action, or rerun the Navigator\.$/mu);
         assert.doesNotMatch(text, /\[object Object\]/u);
     });
 
@@ -1197,7 +1202,8 @@ describe('next-step refactor contract baseline', () => {
         assert.match(result.commands[0]?.command || '', /gate activate-optional-skill --task-id "T-CONTRACT-1" --skill-id "node-backend"/u);
         assert.deepEqual(result.optional_skill_selection?.pending_activation_skill_ids, ['node-backend']);
         assert.match(text, /^Commands:$/mu);
-        assert.match(text, /^  Activate optional skill node-backend: node bin\/garda\.js gate activate-optional-skill /mu);
+        assert.match(text, /^  Activate optional skill node-backend: the Command under Next action above$/mu);
+        assert.match(text, /^  Command: node bin\/garda\.js gate activate-optional-skill /mu);
         assert.match(text, /^OptionalSkillPendingActivation: node-backend$/mu);
     });
 

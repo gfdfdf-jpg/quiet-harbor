@@ -256,7 +256,7 @@ node bin/garda.js task plan save T-049 --input plan-input-T-049.json --repo-root
 
 Read each result through `show`. Do not bulk retag tasks or automatically execute prepared tasks. An explicit request for one task can prepare that task without changing its Notes token or other rows. Creation and updating are refused after any retained start evidence, including a later reset to TODO; use an explicit follow-up for incompatible active scope.
 
-Ordinary task entry attaches the ready canonical plan automatically, and entry/handshake print the compact recorded-plan reading hint. Missing or draft optional plans preserve ordinary no-plan execution. Existing entry validation handles invalid plans, and existing compile/review/completion gates retain their authority. Provider instructions derive from the canonical orchestration skill instead of carrying separate planning command contracts.
+Ordinary task entry attaches the ready canonical plan automatically, and entry/handshake print the compact recorded-plan reading hint. Missing or draft optional plans preserve ordinary no-plan execution. Existing entry validation handles invalid plans, and existing compile/review/completion gates retain their authority. Provider instructions route to `80-task-workflow.md` and this guide instead of carrying separate planning command contracts.
 
 ### Author and Save
 

@@ -9,6 +9,17 @@
 Only the latest published release receives security fixes.
 Older versions are not patched; please upgrade to the latest release.
 
+## Repository Security Checks
+
+Security, Secret Scanning and SBOM workflows accept only explicitly authorized
+`workflow_dispatch` runs. The owner supplies the exact repository and full run
+commit SHA, types `I authorize this selected run`, and selects the checks to run.
+Pushes, pull requests, tags and schedules start no repository scans. Local scans
+and optional pre-commit integration must also be invoked or configured explicitly.
+Executed checks produce security evidence; their presence in the repository does
+not prove that a commit was scanned. See `docs/manual-ci.md` in the [source repository](https://github.com/Garda-Studio/garda-agent-orchestrator) for manual CI selection
+and [branch protection](docs/branch-protection.md) for authorization and enforcement.
+
 ## Reporting a Vulnerability
 
 **Do not open a public issue for security vulnerabilities.**

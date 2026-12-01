@@ -36,7 +36,9 @@ const NODE_FOUNDATION_TEST_DURATION_LOCK_RETRY_MS = 25;
 const NODE_FOUNDATION_TEST_DURATION_LOCK_STALE_MS = 120_000;
 const NODE_FOUNDATION_AUTO_SHARD_ARG_CHAR_LIMIT = 24_000;
 const NODE_FOUNDATION_TEST_SLOWEST_REPORT_COUNT = 10;
-const DEFAULT_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS = 10 * 60 * 1000;
+// No-output deadline per shard. A slow file under a loaded machine can stay silent for well over ten minutes
+// (one took 19 minutes and passed), so the default leaves a wide margin; a real hang still ends within the hour.
+const DEFAULT_NODE_FOUNDATION_TEST_SHARD_TIMEOUT_MS = 60 * 60 * 1000;
 const DEFAULT_NODE_FOUNDATION_TEST_SHARD_HEARTBEAT_MS = 60 * 1000;
 const NODE_FOUNDATION_TEST_SHARD_CLEANUP_GRACE_MS = 1_000;
 const NODE_FOUNDATION_TEST_GREEN_EXIT_ISOLATION_MAX_FILES = 12;
@@ -91,7 +93,13 @@ const NODE_FOUNDATION_SERIAL_TEST_PATHS = new Set<string>([
     'tests/node/gates/next-step/next-step-review-failure-routing.test.ts',
     // Parallel shard contention can push these Git-heavy transactions past their 30 s budget.
     'tests/node/reports/local-ui-workflow-setting-transaction.test.ts',
-    'tests/node/reports/local-ui-server-network.test.ts'
+    'tests/node/reports/local-ui-server-network.test.ts',
+    // Native cells still launch many CLI/Git/ACL processes; the memory proof still
+    // merges >192 MiB. Serialize their disk/process load even with child coverage off.
+    'tests/node/repo/reference-merge-memory.test.ts',
+    'tests/node/repo/reference-owner-publication.test.ts',
+    'tests/node/repo/reference-restart-acl-timeout.test.ts',
+    'tests/node/repo/reference-restart-shell-timeout.test.ts'
 ]);
 
 const NODE_TEST_OPTIONS_WITH_VALUE = new Set<string>([

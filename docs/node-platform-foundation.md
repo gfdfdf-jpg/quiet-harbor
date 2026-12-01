@@ -4,9 +4,9 @@
 
 This document records the TypeScript/Node foundation that now backs the active runtime.
 
-- baseline: **Node 24 LTS primary**, with **Node 22.13+ LTS compatibility**
+- baseline for Garda 2.0: **Node 24+**, with **Node 24 LTS primary** and **Node 24/26 in the test matrix**
 - source of truth: **`src/**/*.ts`**
-- executed runtime: **`dist/src/**/*.js`** (or staged **`.node-build/src/**/*.js`** in test fixtures)
+- executed runtime: the compiled bundle **`dist/src/garda-runtime.js`** (or staged per-file **`.node-build/src/**/*.js`** in test fixtures)
 - public router: generated **`bin/garda.js`** compiled from **`src/bin/garda.ts`**
 - validation and gate logic run through the same Node runtime
 
@@ -73,7 +73,7 @@ This command enables `GARDA_NPM_NETWORK_TESTS=1` in its child runner and selects
 Clean-checkout integration for bundle ownership, deterministic process snapshots, runner-environment cleanup, and local npm acquisition uses the following exact selection after provisioning the locked development dependencies:
 
 ```text
-node scripts/node-foundation/build-scripts.cjs test.js tests/node/bundle-source-fixtures.test.ts tests/node/validators/workspace-layout.test.ts tests/node/validators/status.test.ts tests/node/cli/commands/setup.test.ts tests/node/process-environment-fixtures.test.ts tests/node/gates/compile/full-suite-validation-run-marker.test.ts tests/node/gates/compile/full-suite-validation-cli-transaction.test.ts tests/node/repo/node-foundation-test-wrapper.test.ts tests/node/lifecycle/check-update-runtime-policy.test.ts
+node scripts/node-foundation/build-scripts.cjs test.js tests/node/bundle-source-fixtures.test.ts tests/node/validators/workspace-layout.test.ts tests/node/validators/status.test.ts tests/node/cli/commands/setup.test.ts tests/node/process-environment-fixtures.test.ts tests/node/gates/compile/task test-validation-run-marker.test.ts tests/node/gates/compile/task test-validation-cli-transaction.test.ts tests/node/repo/node-foundation-test-wrapper.test.ts tests/node/lifecycle/check-update-runtime-policy.test.ts
 ```
 
 Start from a tracked checkout without `garda-agent-orchestrator/`, `dist/`, `.node-build/`, or `.scripts-build/`. Git, npm, and the supported Node runtime must be available; TypeScript and Node typings come from the locked development dependency installation. Dependency provisioning is separate from test package acquisition. The runner builds the required generated graphs before executing tests; test npm cache/config roots and bundle roots belong to individual fixtures.
@@ -188,10 +188,10 @@ Repository CI mirrors the same contract in `.github/workflows/ci.yml`:
 
 1. `npm run typecheck`
 2. `npm run lint`
-3. focused Node foundation test jobs for unit, gates, CLI, lifecycle, and binary/materialization coverage (runs on Node 22.13+ and Node 24)
+3. focused Node foundation test jobs for unit, gates, CLI, lifecycle, and binary/materialization coverage (configured for Node 24 and Node 26)
 4. gate and CLI test jobs use `GARDA_NODE_FOUNDATION_TEST_SHARDS=2` for parallel file execution while preserving fail-closed aggregate results
 5. `npm run validate:release:fast` on Linux and Windows
-6. cross-platform lifecycle smoke on Linux, macOS, and Windows (Node 22.13+ and Node 24)
+6. cross-platform lifecycle smoke on Linux, macOS, and Windows (configured for Node 24 and Node 26)
 
 Local release proof remains stricter than the CI fast release matrix:
 
@@ -200,28 +200,30 @@ Local release proof remains stricter than the CI fast release matrix:
 3. `npm run test:release-smoke`
 4. `npm run validate:release`
 
-Full-suite optimization compatibility guardrails:
+### Full-suite optimization compatibility guardrails
 
-- Do not replace mandatory full-suite validation with focused shards, smoke tests, or `validate:release:fast`; optimized modes may only change how equivalent full-suite evidence is produced and aggregated.
-- The optimized local command is copy-paste safe as `npm run test:sharded`; it still runs the mandatory full-suite selection, emits shard logs, duration telemetry, and a fail-closed aggregate result. Use `npm test` as the standard fallback when validating without the optimized runner.
-- Workflow output and `next-step` label optimized commands as `optimized_sharded` or reuse-aware full-suite modes; those labels describe execution strategy only, not weaker validation.
+For Garda source development, full-suite refers to the repository's release-validation test coverage. In installed projects, task-test validation remains bound to the selected task tests. Runner optimizations preserve that selection and every required evidence check.
+
+- Do not replace mandatory task test validation with focused shards, smoke tests, or `validate:release:fast`; optimized modes may only change how equivalent task test evidence is produced and aggregated.
+- The optimized local command is copy-paste safe as `npm run test:sharded`; it still runs the mandatory task test selection, emits shard logs, duration telemetry, and a fail-closed aggregate result. Use `npm test` as the standard fallback when validating without the optimized runner.
+- Workflow output and `next-step` label optimized commands as `optimized_sharded` or reuse-aware task test modes; those labels describe execution strategy only, not weaker validation.
 - Do not depend on ignored local runtime state, `.node-build/` leftovers, duration history, or machine-local cache state for CI/release correctness. Every official CI job starts from checkout, `npm ci`, and an explicit build/test command.
 - Keep optimized test execution cross-platform for Linux, Windows, and macOS. Shell snippets used in CI must stay portable or be explicitly scoped with a compatible shell.
-- Keep failure forensics useful: shard runners and full-suite validation must preserve enough logs, failing test identity, duration, command, and aggregate exit status for release triage.
+- Keep failure forensics useful: shard runners and task test validation must preserve enough logs, failing test identity, duration, command, and aggregate exit status for release triage.
 - Any command migration must leave `npm run release:preflight` and `npm run validate:release` as the operator-facing final proof path unless release-readiness validation and docs are updated in the same change.
 
 The lifecycle smoke installs from a `file://` clone of the current workflow branch, not implicitly from the repository default branch. That keeps pull-request and branch runs aligned with the code under test.
 
-### Node 22 Compatibility Contract
+### Garda 2.0 Runtime Contract
 
-Node 22.13+ is an official Garda 1.4.x compatibility runtime line. Node 24 remains the primary baseline, but the public runtime contract now requires every official support surface to include both Node 22.13+ and Node 24:
+Garda 2.0 raises the minimum runtime to Node 24 and uses Node 24/26 in the configured test matrix:
 
-1. `package.json` engines allow `^22.13.0 || >=24.0.0`.
-2. CI runs typecheck, full tests, release validation, and smoke coverage on Node 22.13+ and Node 24.
-3. Runtime diagnostics and docs describe Node 22.13+ as supported and warn, rather than hard-block, when the current runtime is outside the tested support matrix.
-4. TypeScript Node typings track the lower supported Node 22 line so Node 24-only APIs are not accidentally used.
+1. `package.json` engines allow `>=24.0.0`.
+2. Manual CI selects Node 24 or Node 26 for typecheck, tests, release validation, and smoke coverage.
+3. Runtime diagnostics warn about Node versions below 24 without hard-blocking solely on the version.
+4. Pinned TypeScript Node typings remain a separate compile-time dependency; their version does not extend the supported runtime matrix.
 
-Node 23, Node 22 versions before 22.13.0, and Node 20 or older remain outside the official support matrix. They are not CI/release-tested, but runtime version mismatch alone is warning-only.
+Garda 1.4.x retains Node 22.13+ compatibility. Node 22 is removed from the 2.0 matrix. The open-ended engine range admits newer versions, while configured test coverage is limited to Node 24 and Node 26.
 
 ## Current Runtime State
 

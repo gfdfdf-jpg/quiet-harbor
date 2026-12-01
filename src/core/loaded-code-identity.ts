@@ -67,14 +67,21 @@ export function captureLoadedCodeClosure(domain: string, resolvedRoots: readonly
             throw new Error('Loaded-code closure requires an explicit domain and resolved roots.');
         const issuer = currentIssuer(), roots = Array.from(new Set([require.resolve('./loaded-code-identity'), ...resolvedRoots])).sort(compare);
         const retainedModules = new Map<string, NodeModule>();
-        const graph = (retain: boolean): Array<[string, string, string[]]> => {
+        const bundleSource = (require as NodeJS.Require & { gardaBundleSource?: string }).gardaBundleSource;
+        const bundleModule = bundleSource ? require.cache[bundleSource] : undefined;
+        const bundleReceipt = bundleModule ? issuer.read(bundleModule) : null;
+        const graph = (retain: boolean): Array<[string, string, string, string[]]> => {
             if (currentIssuer() !== issuer) throw new Error('Loaded-code receipt authority changed.');
-            const pending = [...roots], seen = new Set<string>(), rows: Array<[string, string, string[]]> = [];
+            if (bundleSource && (!bundleModule || bundleReceipt?.file !== bundleSource
+                || require.cache[bundleSource] !== bundleModule)) throw new Error('Loaded-code bundle instance changed.');
+            const pending = [...roots], seen = new Set<string>(), rows: Array<[string, string, string, string[]]> = [];
             while (pending.length) {
                 const file = pending.pop()!; if (seen.has(file)) continue; seen.add(file);
                 countNextStepWork('visit:loaded_code_module');
                 const module = require.cache[file], receipt = module ? issuer.read(module) : null;
-                if (!module || !receipt || receipt.file !== file || (!file.endsWith('.js') && !file.endsWith('.json')))
+                if (!module || !receipt || module.filename !== file || (receipt.file !== file
+                    && (receipt.file !== bundleSource || receipt.sha256 !== bundleReceipt?.sha256))
+                    || (!file.endsWith('.js') && !file.endsWith('.json')))
                     throw new Error('Loaded-code module lacks an actual source receipt: ' + file);
                 if (retain) retainedModules.set(file, module);
                 else if (retainedModules.get(file) !== module) throw new Error('Loaded-code module instance changed: ' + file);
@@ -83,13 +90,22 @@ export function captureLoadedCodeClosure(domain: string, resolvedRoots: readonly
                     countNextStepWork('visit:loaded_code_edge');
                     if (child.filename) { children.push(child.filename); pending.push(child.filename); }
                 }
-                children.sort(compare); rows.push([file, receipt.sha256, children]);
+                children.sort(compare); rows.push([file, receipt.file, receipt.sha256, children]);
             }
             return rows.sort((a, b) => compare(a[0], b[0]));
         };
-        const rows = measureNextStepPhase('code.initial_graph', () => graph(true)), graphSha256 = hash(JSON.stringify(rows));
-        const files: Array<[string, string]> = [[issuer.file, issuer.sha256]];
-        for (const [file, sha256] of rows) { countNextStepWork('visit:loaded_code_receipt'); files.push([file, sha256]); }
+        const rows = measureNextStepPhase('code.initial_graph', () => graph(true));
+        // Keep the established identity for unbundled and fallback builds.
+        const graphDigest = (graphRows: typeof rows) => hash(JSON.stringify(bundleSource ? graphRows
+            : graphRows.map(([file, , sha256, children]) => [file, sha256, children])));
+        const graphSha256 = graphDigest(rows);
+        const files = new Map([[issuer.file, issuer.sha256]]);
+        for (const [, file, sha256] of rows) {
+            const previous = files.get(file);
+            if (previous !== undefined && previous !== sha256) throw new Error('Conflicting loaded-code source receipts: ' + file);
+            countNextStepWork('visit:loaded_code_receipt');
+            files.set(file, sha256);
+        }
         const identities = new Map<string, string>();
         measureNextStepPhase('code.initial_files', () => {
             for (const [file, sha256] of files) {
@@ -117,7 +133,7 @@ export function captureLoadedCodeClosure(domain: string, resolvedRoots: readonly
             }
         });
         const assertGraphCurrent = () => measureNextStepPhase('code.final_graph', () => {
-            if (hash(JSON.stringify(graph(false))) !== graphSha256) {
+            if (graphDigest(graph(false)) !== graphSha256) {
                 countNextStepWork('loaded_code_graph_changed');
                 throw new Error('Loaded-code dependency graph changed.');
             }

@@ -8,6 +8,21 @@ reviewer launch on every CLI, IDE, desktop or cloud surface. Documentation is
 separate evidence: see the dated [client contract and probe matrix](provider-client-evidence.md#dated-native-contract-matrix).
 For a shorter human-readable list, see [Supported Providers](providers.md).
 
+## Node Runtime Compatibility
+
+Garda 2.0 requires `Node.js >=24.0.0`. The configured CI and release matrix uses
+Node 24 and Node 26.
+
+| Runtime | Garda 2.0 contract |
+|---|---|
+| Node 24 LTS | Primary runtime; configured for typecheck, tests, release validation, and lifecycle smoke. |
+| Node 26 | Configured for the same matrix checks as Node 24. |
+| Node 22.13+ | Use Garda 1.4.x, which retains this compatibility line. |
+| Other versions below Node 24 | Outside the engine range; doctor warns without blocking solely on the version. |
+
+The engine range admits newer versions without claiming test coverage beyond the
+two configured matrix entries. See the [runtime contract](node-runtime-contract.md).
+
 ## Garda Materialization Overview
 
 | Provider | Entrypoint | Bridge Profile | Config Bootstrap |
@@ -173,7 +188,7 @@ Additional provider-relevant test suites:
 | Provider constants and entrypoint map | `src/core/constants.ts` |
 | Bridge and skill-bridge profile definitions | `src/materialization/common.ts` |
 | Reviewer routing and delegation policy | `src/gates/review/reviewer-routing.ts` |
-| Delegation rules | `garda-agent-orchestrator/live/skills/orchestration/SKILL.md` |
+| Delegation rules | `garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md` (`Reviewer Independence`) |
 | Dated native primary sources and probe limits | [Provider client evidence](provider-client-evidence.md) |
 | Explicit client / host / negative-evidence contract | `src/core/provider/provider-client-context.ts`, `tests/node/core/provider-client-context.test.ts` |
 | Execution-path tests (T-011) | `tests/node/gates/shared/provider-workflow-execution.test.ts` |

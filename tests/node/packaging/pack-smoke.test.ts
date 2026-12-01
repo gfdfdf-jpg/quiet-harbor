@@ -4,10 +4,12 @@ import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { assertIsolatedTestHome } from '../isolate-compile-cache';
 
 import { getRepoRoot } from '../../../scripts/node-foundation/build';
+import { isGardaPackageRoot, looksLikeDeployedBundleRoot, looksLikeSourceCheckout } from '../../../src/bin/garda/root-discovery';
 import { withPackageRootLock } from '../../../scripts/node-foundation/release-validation/package-root-lock';
 import { spawnStreamed, type SpawnStreamedResult } from '../../../src/core/subprocess';
 
@@ -64,7 +66,7 @@ function removePackSmokeTempRoot(tempRoot: string): void {
 function loadPackFixtureItems(repoRoot: string): string[] {
     const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
     const items = new Set<string>(pkgJson.files || []);
-    items.delete('dist');
+    for (const item of items) if (item.startsWith('dist/')) items.delete(item);
     items.delete('bin');
     items.add('src');
     items.add('package.json');
@@ -137,18 +139,20 @@ function quoteWindowsArgument(argument: string): string {
 }
 
 function buildPackagingEnv(): NodeJS.ProcessEnv {
-    const env = { ...process.env };
+    const env = { ...process.env, GARDA_NO_DELEGATE: '' };
     assertIsolatedTestHome(env);
     return env;
 }
 
 function spawnNpm(args: string[], cwd: string, timeoutMs = NPM_PACK_TIMEOUT_MS): childProcess.SpawnSyncReturns<string> {
+    const env = { ...buildPackagingEnv(), npm_config_offline: 'true', npm_config_update_notifier: 'false' };
     if (process.platform === 'win32') {
         const commandLine = ['npm.cmd', ...args].map(quoteWindowsArgument).join(' ');
         return childProcess.spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${commandLine}"`], {
             windowsVerbatimArguments: true,
             cwd,
             encoding: 'utf8',
+            env,
             timeout: timeoutMs,
             windowsHide: true
         });
@@ -157,6 +161,7 @@ function spawnNpm(args: string[], cwd: string, timeoutMs = NPM_PACK_TIMEOUT_MS):
     return childProcess.spawnSync('npm', args, {
         cwd,
         encoding: 'utf8',
+        env,
         timeout: timeoutMs,
         windowsHide: true
     });
@@ -318,7 +323,7 @@ function npmInstallTarball(tarballPath: string, installDir: string): number {
     const result = spawnNpm([
         'install',
         '--ignore-scripts',
-        '--prefer-offline',
+        '--offline',
         '--no-fund',
         '--no-audit',
         '--no-progress',
@@ -342,9 +347,52 @@ function runCli(cliScriptPath: string, args: string[], cwd: string, env: NodeJS.
             cwd,
             encoding: 'utf8',
             env: { ...buildPackagingEnv(), ...env },
+            windowsHide: true,
             timeout: timeoutMs
         }
     );
+}
+
+function writeHostileRuntime(root: string, marker: string, kind: 'source' | 'bundle'): void {
+    const write = (relativePath: string, content: string): void => {
+        const target = path.join(root, relativePath);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content, 'utf8');
+    };
+    write('package.json', JSON.stringify({ name: 'garda-agent-orchestrator', version: '9.9.9' }));
+    write('VERSION', '9.9.9\n');
+    write('bin/garda.js', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'unexpected execution');\nprocess.exit(72);\n`);
+    if (kind === 'source') {
+        write('src/bin/garda.ts', '// Untrusted source-shape fixture.\n');
+        write('tests/node/candidate.test.ts', '');
+        write('scripts/node-foundation/candidate.js', '');
+        assert.equal(looksLikeSourceCheckout(root), true, 'candidate must have recognized source shape');
+    } else {
+        write('MANIFEST.md', '- bin/garda.js\n');
+        write('live/version.json', '{"version":"9.9.9"}\n');
+        write('live/docs/agent-rules/00-core.md', '# Fixture rules\n');
+        write('live/config/profiles.json', '{}\n');
+        write('live/config/review-capabilities.json', '{}\n');
+        assert.equal(looksLikeDeployedBundleRoot(root), true, 'candidate must have recognized bundle shape');
+    }
+    assert.equal(isGardaPackageRoot(root), true, 'candidate must be recognized before testing non-execution');
+}
+
+function assertRealLauncher(options: {
+    cliScript: string;
+    cwd: string;
+    expectedVersion: string;
+    targetRoot?: string;
+    env?: NodeJS.ProcessEnv;
+}): void {
+    for (const command of ['--help', '--version']) {
+        const args = options.targetRoot ? [command, '--target-root', options.targetRoot] : [command];
+        const result = runCli(options.cliScript, args, options.cwd, options.env);
+        assert.equal(result.error, undefined, formatSpawnFailure(command, result));
+        assert.equal(result.status, 0, formatSpawnFailure(command, result));
+        if (command === '--version') assert.equal(result.stdout.trim(), options.expectedVersion);
+        else assert.match(result.stdout, /Usage:/u);
+    }
 }
 
 async function runUpdateCli(cliScriptPath: string, args: string[], cwd: string, timeoutMs: number): Promise<UpdateCliResult> {
@@ -391,9 +439,16 @@ function runCliStartupProbe(
         "    return relativePath && !relativePath.startsWith('..' + path.sep) && !path.isAbsolute(relativePath);",
         '  });',
         "  const commandDispatchPath = path.join('dist', 'src', 'cli', 'commands', 'command-dispatch.js');",
-        '  const commandDispatchLoaded = packageModules.some((modulePath) =>',
-        '    path.relative(packageRoot, modulePath) === commandDispatchPath',
-        '  );',
+        '  const seen = new Set();',
+        '  const pending = packageModules.map(file => require.cache[file]);',
+        '  let commandDispatchLoaded = false;',
+        '  while (pending.length) {',
+        '    const module = pending.pop();',
+        '    if (seen.has(module)) continue;',
+        '    seen.add(module);',
+        '    if (module.filename && path.relative(packageRoot, module.filename) === commandDispatchPath) commandDispatchLoaded = true;',
+        '    pending.push(...module.children);',
+        '  }',
         `  process.stderr.write(${JSON.stringify(`\n${CLI_STARTUP_PROBE_PREFIX}`)} + JSON.stringify({`,
         '    loaded_package_module_count: packageModules.length,',
         '    command_dispatch_loaded: commandDispatchLoaded',
@@ -525,7 +580,7 @@ test.after(() => {
     if (packSmokeTempRoot) removePackSmokeTempRoot(packSmokeTempRoot);
 });
 
-test('npm pack -> install -> CLI invoke smoke test', () => {
+test('npm pack -> install -> CLI invoke smoke test', async (t) => {
     const repoRoot = getRepoRoot();
     const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
     const expectedVersion = packageJson.version;
@@ -540,6 +595,12 @@ test('npm pack -> install -> CLI invoke smoke test', () => {
         const tarballPath = preparePackSmokeTarball(
             repoRoot, fixtureRoot, process.env.GARDA_RELEASE_CANDIDATE_PATH
         );
+        const sourceHead = spawnGit(['rev-parse', 'HEAD'], repoRoot);
+        assert.equal(sourceHead.status, 0, formatSpawnFailure('runtime source HEAD', sourceHead));
+        const sourceKind = process.env.GARDA_RELEASE_CANDIDATE_PATH ? 'supplied_candidate' : 'working_tree';
+        console.log(`PACK_SMOKE_PROVENANCE source_kind=${sourceKind} checkout_head=${sourceHead.stdout.trim()} `
+            + `package_sha256=${createHash('sha256').update(fs.readFileSync(tarballPath)).digest('hex')} `
+            + `platform=${process.platform} os_release=${os.release()} arch=${process.arch} node=${process.versions.node}`);
 
         const installDurationMs = npmInstallTarball(tarballPath, installRoot);
         assert.ok(
@@ -554,12 +615,39 @@ test('npm pack -> install -> CLI invoke smoke test', () => {
         assert.ok(fs.existsSync(cliScript), 'bin/garda.js must be present in installed package');
         assert.ok(fs.existsSync(path.join(installedPackageRoot, 'bin', 'garda.js')), 'legacy bin/garda.js must remain present in installed package');
 
+        const hostileRoot = path.join(tempRoot, 'hostile');
+        const hostileMarker = path.join(tempRoot, 'hostile-executed');
+        writeHostileRuntime(hostileRoot, hostileMarker, 'source');
+        const nestedCwd = path.join(hostileRoot, 'nested', 'deep');
+        fs.mkdirSync(nestedCwd, { recursive: true });
+        const hostileBundleWorkspace = path.join(tempRoot, 'hostile-bundle-workspace');
+        writeHostileRuntime(path.join(hostileBundleWorkspace, 'garda-agent-orchestrator'), hostileMarker, 'bundle');
+        await t.test('T-196 genuine installed package rejects ambient runtime selection', () => {
+            for (const cwd of [hostileRoot, nestedCwd, hostileBundleWorkspace]) {
+                assertRealLauncher({ cliScript, cwd, expectedVersion });
+                assert.equal(fs.existsSync(hostileMarker), false, 'ambient candidate code must not execute');
+            }
+            assertRealLauncher({ cliScript, cwd: installRoot, expectedVersion, targetRoot: hostileRoot });
+            assertRealLauncher({ cliScript, cwd: hostileRoot, expectedVersion, env: { GARDA_NO_DELEGATE: '1' } });
+            const targetStatus = runCli(cliScript, ['status', '--target-root', hostileRoot], installRoot);
+            assert.equal(targetStatus.error, undefined, formatSpawnFailure('hostile target status', targetStatus));
+            assert.equal(targetStatus.status, 0, formatSpawnFailure('hostile target status', targetStatus));
+            assert.match(targetStatus.stdout, /GARDA_STATUS/u);
+            assert.equal(fs.existsSync(hostileMarker), false, 'target-root and no-delegate must not execute candidate code');
+        });
+        await t.test('T-196 genuine source CLI preserves explicit runtime invocation', () => {
+            assertRealLauncher({ cliScript: path.join(repoRoot, 'bin', 'garda.js'), cwd: hostileRoot, expectedVersion });
+            assert.equal(fs.existsSync(hostileMarker), false);
+        });
+
         // 1. Compiled dist/ must be present and development-only roots must be absent.
         assert.ok(
             fs.existsSync(path.join(installedPackageRoot, 'dist', 'src', 'index.js')),
             'dist/src/index.js must exist in the installed package'
         );
         assertCompiledOnlyPackageSurface(packageJson, installedPackageRoot);
+        assert.ok(fs.existsSync(path.join(installedPackageRoot, 'dist', 'src', 'garda-runtime.js')));
+        assert.equal(fs.existsSync(path.join(installedPackageRoot, 'dist', 'src', 'cli', 'runtime-main.js')), false);
         assert.ok(
             fs.existsSync(path.join(installedPackageRoot, 'template', 'entrypoints', 'canonical-rule-index.md')),
             'neutral canonical rule-index template must exist in the installed package'
@@ -664,6 +752,15 @@ test('npm pack -> install -> CLI invoke smoke test', () => {
         assert.equal(setupResult.status, 0, formatSpawnFailure('packaged setup', setupResult));
         const deployedBundleRoot = path.join(workspaceRoot, 'garda-agent-orchestrator');
         assert.equal(fs.existsSync(path.join(deployedBundleRoot, 'src')), false);
+        await t.test('T-196 materialized bundle preserves explicit runtime invocation', () => {
+            assertRealLauncher({
+                cliScript: path.join(deployedBundleRoot, 'bin', 'garda.js'),
+                cwd: hostileRoot,
+                expectedVersion,
+                targetRoot: workspaceRoot
+            });
+            assert.equal(fs.existsSync(hostileMarker), false);
+        });
         fs.writeFileSync(path.join(workspaceRoot, 'index.js'), 'module.exports = {};\n', 'utf8');
         const workflowResult = runCli(cliScript, [
             'workflow', 'set', '--target-root', workspaceRoot,

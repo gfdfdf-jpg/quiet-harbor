@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import { sha256RedactedJsonPayload } from '../../core/redaction';
 import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
+import { isAuthenticatedTaskHistoryStatus } from '../../gate-runtime/task-events';
 import type { ReviewFindingDispositionAction } from '../../policy/profile-resolver';
 import type { TaskQueueEntry } from '../../core/task-queue-read';
 import type { ReviewReuseTelemetryEventLike } from '../review-reuse/review-reuse-telemetry';
@@ -151,7 +152,8 @@ function scopeCorrectionTransports(options: {
     const trustedCurrentReviews = attestation?.status === 'INDEPENDENT_REVIEW_ATTESTED'
         && attestation.completion_review_attested && attestation.completion_allowed
         && attestation.observed_issues.length === 0
-        && options.timelineIntegrityStatus === 'PASS'
+        // Only a signed compile event binds below, so a legacy-prefixed history is a genuine PASS here.
+        && isAuthenticatedTaskHistoryStatus(options.timelineIntegrityStatus || '')
         && isSha256(options.currentPreflightSha256 || null)
         && options.currentCycle?.preflight_sha256 === options.currentPreflightSha256;
     const compileEvents = trustedCurrentReviews && options.currentCycle?.compile_gate_timestamp

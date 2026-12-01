@@ -1,15 +1,20 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { readInvocationTextFile } from '../../core/invocation-file-observation';
 import { fileSha256, isOrchestratorSourceCheckout } from '../shared/helpers';
 import { isSourceCheckoutGeneratedRuntimeArtifactPath, splitGeneratedRuntimeControlPlaneArtifacts } from '../shared/generated-runtime-artifacts';
 import { normalizeDirtyWorkspaceBaseline } from '../workspace/dirty-worktree-protection';
 import { filterUntrackedBuildOutputPaths } from '../../core/build-output-paths';
+import { plannedFilesNeedOrchestratorWork } from './next-step-protected-entry-hint';
 import * as childProcess from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { splitNulRecords } from '../../core/git-path-output';
+import { resolveWorkspaceSnapshotRequest, type WorkspaceSnapshotRequest } from '../workspace/workspace-snapshot-cache';
 import { isPlainRecord } from '../../core/records';
 import { findUnapprovedActiveImplementationOwners } from '../workspace/active-implementation-ownership';
+import { readFreshEntryPlanScopeFiles, type ProtectedScopeSelection } from '../task-mode/task-mode-plan-protection';
+import type { QualityValidationPhases } from '../quality-checklist/quality-checklist-validation-phases';
 import {
     selectRulePackFiles
 } from '../review-context/review-context-token-economy';
@@ -31,13 +36,23 @@ import type {
 } from './next-step-task-queue';
 import {
     buildBundleRelativePath,
+    buildGatePathCommandParts,
     quoteCommandValue,
     toRepoDisplayPath
 } from './next-step-command-formatters';
 import {
-    buildReviewPhaseCommand,
-    buildTaskModePathCommandParts
+    buildTaskModePathCommandParts,
+    resolveTaskModePathCommandValue
 } from './next-step-review-command-builders';
+import type {
+    NextStepBuildReviewContextArguments,
+    NextStepClassifyChangeArguments,
+    NextStepEnterTaskModeArguments,
+    NextStepPreflightGateArguments,
+    NextStepRequiredReviewsCheckArguments,
+    NextStepQualityChecklistArguments,
+    NextStepRulePackBindArguments
+} from './next-step-command-execution';
 import {
     getPreflightChangedFiles
 } from './next-step-doc-closeout-readiness';
@@ -142,12 +157,13 @@ function readGitPaths(repoRoot: string, args: string[]): string[] | null {
 interface CommandWorkspaceReadSnapshot {
     active: boolean;
     repositories: Map<string, { changedFiles: string[]; reliable: boolean }>;
+    request?: WorkspaceSnapshotRequest;
 }
 
 const commandWorkspaceReadSnapshots = new AsyncLocalStorage<CommandWorkspaceReadSnapshot>();
 
-export function withNextStepCommandWorkspaceReadSnapshot<T>(callback: () => T): T {
-    const snapshot: CommandWorkspaceReadSnapshot = { active: true, repositories: new Map() };
+export function withNextStepCommandWorkspaceReadSnapshot<T>(callback: () => T, request?: WorkspaceSnapshotRequest): T {
+    const snapshot: CommandWorkspaceReadSnapshot = { active: true, repositories: new Map(), request };
     return commandWorkspaceReadSnapshots.run(snapshot, () => {
         try {
             return callback();
@@ -164,7 +180,13 @@ function readCurrentWorkspaceChangedFiles(repoRoot: string): { changedFiles: str
     const key = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
     const cached = snapshot?.active ? snapshot.repositories.get(key) : null;
     if (cached) return { changedFiles: [...cached.changedFiles], reliable: cached.reliable };
-    const result = captureCurrentWorkspaceChangedFiles(repoRoot);
+    let result: { changedFiles: string[]; reliable: boolean };
+    try {
+        result = snapshot?.active && snapshot.request
+            ? { changedFiles: resolveWorkspaceSnapshotRequest(repoRoot, snapshot.request).read('git_auto', true, []).changed_files,
+                reliable: true }
+            : captureCurrentWorkspaceChangedFiles(repoRoot);
+    } catch { result = { changedFiles: [], reliable: false }; }
     if (snapshot?.active) snapshot.repositories.set(key, result);
     return { changedFiles: [...result.changedFiles], reliable: result.reliable };
 }
@@ -282,6 +304,20 @@ export function quoteProviderForCommand(provider: string | null): string {
         : '"$GARDA_EXECUTION_PROVIDER"';
 }
 
+/** Fresh-entry values of the ordinary enter-task-mode command; the runtime provider is never derived here. */
+export function buildFreshEnterTaskModeArguments(
+    repoRoot: string,
+    taskId: string,
+    taskEntry: TaskQueueEntry | null
+): NextStepEnterTaskModeArguments {
+    return {
+        task_id: taskId,
+        entry_mode: 'EXPLICIT_TASK_EXECUTION',
+        requested_depth: resolveDefaultDepthFromTaskQueue(repoRoot, taskEntry),
+        task_summary: taskEntry?.title || taskId
+    };
+}
+
 export function buildEnterTaskModeCommand(
     repoRoot: string,
     cliPrefix: string,
@@ -290,7 +326,8 @@ export function buildEnterTaskModeCommand(
     provider: string | null,
     taskMode: Record<string, unknown> | null = null,
     unapprovedActiveTaskOwners?: readonly string[],
-    scopeUpgradeFiles?: readonly string[]
+    scopeUpgradeFiles?: readonly string[],
+    freshEntryProtectedPlan?: ProtectedScopeSelection | null
 ): string {
     const requestedDepth = taskMode
         ? resolveDefaultDepthFromTaskMode(taskMode)
@@ -321,17 +358,41 @@ export function buildEnterTaskModeCommand(
     const owners = unapprovedActiveTaskOwners ?? findUnapprovedActiveImplementationOwners(repoRoot, taskId);
     if (owners.length > 0 || scopeUpgradeFiles) {
         for (const owner of owners) parts.push(`--allow-active-task ${quoteCommandValue(owner)}`);
+        // A fresh entry whose authenticated follow-up scope or attached plan names the files declares exactly those,
+        // never a placeholder.
         const plannedFiles = [...new Set([...(Array.isArray(taskMode?.planned_changed_files)
-            ? taskMode.planned_changed_files.map(String) : []), ...scopeUpgradeFiles ?? []])];
+            ? taskMode.planned_changed_files.map(String) : []), ...scopeUpgradeFiles ?? [],
+        ...(!taskMode ? [...freshEntryProtectedPlan?.plannedFiles ?? [], ...readFreshEntryPlanScopeFiles(repoRoot, taskId)] : [])])];
         for (const file of plannedFiles.length > 0 ? plannedFiles : ['<task-owned-file>']) {
             parts.push(`--planned-changed-file ${quoteCommandValue(file)}`);
         }
         if (taskMode) {
             parts.push('--upgrade-existing-task-mode');
-            if (taskMode.orchestrator_work === true) parts.push('--orchestrator-work');
+            // Entry refuses protected planned files without the flag; the operator confirmation stays required.
+            if (taskMode.orchestrator_work === true || plannedFilesNeedOrchestratorWork(repoRoot, plannedFiles)) parts.push('--orchestrator-work');
             if (taskMode.workflow_config_work === true) parts.push('--workflow-config-work');
         }
         parts.push(...buildProtectedOperatorConfirmationCommandParts());
+    }
+    if (!taskMode && freshEntryProtectedPlan?.protectedFiles.length) {
+        // The attached plan or the authenticated follow-up scope already names protected scope: declare it at entry.
+        // The confirmation stays a placeholder that only the operator's answer fills.
+        for (const file of freshEntryProtectedPlan.plannedFiles ?? []) {
+            const flag = `--planned-changed-file ${quoteCommandValue(file)}`;
+            if (!parts.includes(flag)) parts.push(flag);
+        }
+        parts.push('--orchestrator-work');
+        if (freshEntryProtectedPlan.workflowConfigFiles.length > 0) {
+            // Entry requires --workflow-config-work to name its workflow-config files as planned files.
+            for (const file of freshEntryProtectedPlan.workflowConfigFiles) {
+                const flag = `--planned-changed-file ${quoteCommandValue(file)}`;
+                if (!parts.includes(flag)) parts.push(flag);
+            }
+            parts.push('--workflow-config-work');
+        }
+        if (!parts.some((part) => part.startsWith('--operator-confirmed '))) {
+            parts.push(...buildProtectedOperatorConfirmationCommandParts());
+        }
     }
     parts.push('--repo-root "."');
     return parts.join(' ');
@@ -597,43 +658,74 @@ export function resolveAuthenticatedSplitCheckpointCommandScope(
     return null;
 }
 
-export function buildClassifyChangeCommand(params: {
+export interface ClassifyChangeCommandParams {
     repoRoot: string;
     cliPrefix: string;
     taskId: string;
     taskMode: Record<string, unknown> | null;
     taskModePath: string | null;
     preflightCommandPath: string;
+    rulePackCommandPath?: string | null;
     includePlannedScope: boolean;
     changedFiles?: string[];
     detectionSource?: string | null;
     taskIntent?: string | null;
-}): string {
+}
+
+const MISSING_TASK_INTENT_PLACEHOLDER = '<task summary>';
+
+/** The rendered command and the same values as typed arguments; a placeholder intent yields no arguments. */
+export function buildClassifyChangeInvocation(params: ClassifyChangeCommandParams): {
+    command: string;
+    arguments: NextStepClassifyChangeArguments | null;
+} {
     const taskIntent = String(params.taskIntent || '').trim()
-        || getStringField(params.taskMode, 'task_summary', '<task summary>');
-    const parts = [
-        `${params.cliPrefix} gate classify-change`,
-        `--task-id ${quoteCommandValue(params.taskId)}`,
-        `--task-intent ${quoteCommandValue(taskIntent)}`
-    ];
+        || getStringField(params.taskMode, 'task_summary', MISSING_TASK_INTENT_PLACEHOLDER);
     const changedFiles = params.changedFiles || (params.includePlannedScope
         ? getTaskModeClassifyChangedFiles(params.repoRoot, params.taskMode)
         : []);
     const expandedChangedFiles = expandDirectoryPlaceholdersForCommand(params.repoRoot, changedFiles);
     const detectionSource = String(params.detectionSource || '').trim();
+    const useStaged = expandedChangedFiles.length === 0 && (readCurrentStagedChangedFiles(params.repoRoot)?.length || 0) > 0;
+    const taskModePath = resolvePreflightTaskModePathCommandValue(params.repoRoot, params.taskId, params.taskModePath,
+        params.preflightCommandPath);
+    const parts = [
+        `${params.cliPrefix} gate classify-change`,
+        `--task-id ${quoteCommandValue(params.taskId)}`,
+        `--task-intent ${quoteCommandValue(taskIntent)}`
+    ];
     if (detectionSource) {
         parts.push(`--detection-source ${quoteCommandValue(detectionSource)}`);
     }
     for (const changedFile of expandedChangedFiles) {
         parts.push(`--changed-file ${quoteCommandValue(changedFile)}`);
     }
-    if (expandedChangedFiles.length === 0 && (readCurrentStagedChangedFiles(params.repoRoot)?.length || 0) > 0) {
+    if (useStaged) {
         parts.push('--use-staged');
     }
-    parts.push(...buildTaskModePathCommandParts(params.repoRoot, params.taskId, params.taskModePath));
-    parts.push(`--output-path ${quoteCommandValue(params.preflightCommandPath)}`);
+    parts.push(...buildGatePathCommandParts({
+        task_mode_path: taskModePath,
+        rule_pack_path: params.rulePackCommandPath,
+        output_path: params.preflightCommandPath
+    }));
     parts.push('--repo-root "."');
-    return parts.join(' ');
+    return {
+        command: parts.join(' '),
+        arguments: taskIntent === MISSING_TASK_INTENT_PLACEHOLDER ? null : {
+            task_id: params.taskId,
+            task_intent: taskIntent,
+            changed_files: expandedChangedFiles,
+            detection_source: detectionSource || null,
+            use_staged: useStaged,
+            task_mode_path: taskModePath,
+            ...(params.rulePackCommandPath ? { rule_pack_path: params.rulePackCommandPath } : {}),
+            output_path: params.preflightCommandPath
+        }
+    };
+}
+
+export function buildClassifyChangeCommand(params: ClassifyChangeCommandParams): string {
+    return buildClassifyChangeInvocation(params).command;
 }
 
 export function getEffectiveDepthForPostPreflightRules(
@@ -675,19 +767,33 @@ export function getPostPreflightRuleFileNames(
     return [...fileNames].sort();
 }
 
+/**
+ * The task-mode flag of a rule-pack command. Outside the default reviews root the rule-pack gates would look for the
+ * task-mode artifact beside the preflight, so the path the navigator read is named even when it is the default one.
+ */
+function buildRulePackTaskModePathParts(repoRoot: string, taskId: string, taskModePath: string | null,
+    rulePackCommandPath: string | null): string[] {
+    return rulePackCommandPath && taskModePath
+        ? buildGatePathCommandParts({ task_mode_path: toRepoDisplayPath(repoRoot, taskModePath) })
+        : buildTaskModePathCommandParts(repoRoot, taskId, taskModePath);
+}
+
 export function buildPostPreflightRulePackCommandForFiles(
     repoRoot: string,
     cliPrefix: string,
     taskId: string,
     ruleFileNames: string[],
-    taskModePath: string | null
+    taskModePath: string | null,
+    preflightCommandPath = buildBundleRelativePath(repoRoot, `runtime/reviews/${taskId}-preflight.json`),
+    rulePackCommandPath: string | null = null
 ): string {
+    // The reload targets the preflight and rule pack the navigator evaluated, so following it never reloads others.
     return [
         `${cliPrefix} gate load-rule-pack`,
         `--task-id "${taskId}"`,
         '--stage "POST_PREFLIGHT"',
-        `--preflight-path "${buildBundleRelativePath(repoRoot, `runtime/reviews/${taskId}-preflight.json`)}"`,
-        ...buildTaskModePathCommandParts(repoRoot, taskId, taskModePath),
+        ...buildGatePathCommandParts({ preflight_path: preflightCommandPath, artifact_path: rulePackCommandPath }),
+        ...buildRulePackTaskModePathParts(repoRoot, taskId, taskModePath, rulePackCommandPath),
         ...ruleFileNames.map((fileName) => (
             `--loaded-rule-file "${buildBundleRelativePath(repoRoot, `live/docs/agent-rules/${fileName}`)}"`
         )),
@@ -695,19 +801,74 @@ export function buildPostPreflightRulePackCommandForFiles(
     ].join(' ');
 }
 
-export function buildPostPreflightRulePackBindCommand(
+/** Typed arguments of a gate bound to the current preflight, from the same values its command renders. */
+function buildPreflightGateArguments(
+    repoRoot: string,
+    taskId: string,
+    preflightCommandPath: string,
+    taskModePath: string | null,
+    rulePackCommandPath?: string | null
+): NextStepPreflightGateArguments {
+    return {
+        task_id: taskId,
+        preflight_path: preflightCommandPath,
+        task_mode_path: resolvePreflightTaskModePathCommandValue(repoRoot, taskId, taskModePath, preflightCommandPath),
+        ...(rulePackCommandPath ? { rule_pack_path: rulePackCommandPath } : {})
+    };
+}
+
+function resolvePreflightTaskModePathCommandValue(
+    repoRoot: string, taskId: string, taskModePath: string | null, preflightCommandPath: string
+): string | null {
+    const defaultReviews = path.resolve(repoRoot, buildBundleRelativePath(repoRoot, 'runtime/reviews'));
+    const preflightDirectory = path.dirname(path.resolve(repoRoot, preflightCommandPath));
+    return taskModePath && path.relative(defaultReviews, preflightDirectory)
+        ? toRepoDisplayPath(repoRoot, taskModePath)
+        : resolveTaskModePathCommandValue(repoRoot, taskId, taskModePath);
+}
+
+function buildPreflightGateCommand(
+    cliPrefix: string, gate: string, { task_id, ...paths }: NextStepPreflightGateArguments, extra: string[] = []
+): string {
+    return [`${cliPrefix} gate ${gate}`, `--task-id "${task_id}"`, ...buildGatePathCommandParts(paths),
+        ...extra, '--repo-root "."'].join(' ');
+}
+
+export function buildPostPreflightRulePackBindInvocation(
     repoRoot: string,
     cliPrefix: string,
     taskId: string,
-    taskModePath: string | null
-): string {
-    return [
-        `${cliPrefix} gate bind-rule-pack-to-preflight`,
-        `--task-id "${taskId}"`,
-        `--preflight-path "${buildBundleRelativePath(repoRoot, `runtime/reviews/${taskId}-preflight.json`)}"`,
-        ...buildTaskModePathCommandParts(repoRoot, taskId, taskModePath),
-        '--repo-root "."'
-    ].join(' ');
+    taskModePath: string | null,
+    preflightCommandPath = buildBundleRelativePath(repoRoot, `runtime/reviews/${taskId}-preflight.json`),
+    rulePackCommandPath: string | null = null
+): { command: string; arguments: NextStepRulePackBindArguments } {
+    return {
+        command: [
+            `${cliPrefix} gate bind-rule-pack-to-preflight`,
+            `--task-id "${taskId}"`,
+            ...buildGatePathCommandParts({ preflight_path: preflightCommandPath, artifact_path: rulePackCommandPath }),
+            ...buildRulePackTaskModePathParts(repoRoot, taskId, taskModePath, rulePackCommandPath),
+            '--repo-root "."'
+        ].join(' '),
+        arguments: { ...buildPreflightGateArguments(repoRoot, taskId, preflightCommandPath, taskModePath),
+            ...(rulePackCommandPath ? { artifact_path: rulePackCommandPath } : {}),
+            ...(rulePackCommandPath && taskModePath ? { task_mode_path: toRepoDisplayPath(repoRoot, taskModePath) } : {}) }
+    };
+}
+
+export function buildCompileGateInvocation(
+    repoRoot: string,
+    cliPrefix: string,
+    taskId: string,
+    preflightCommandPath: string,
+    taskModePath: string | null,
+    rulePackCommandPath?: string | null
+): { command: string; arguments: NextStepPreflightGateArguments } {
+    const args = buildPreflightGateArguments(repoRoot, taskId, preflightCommandPath, taskModePath, rulePackCommandPath);
+    return {
+        command: buildPreflightGateCommand(cliPrefix, 'compile-gate', args),
+        arguments: args
+    };
 }
 
 export function buildCompileGateCommand(
@@ -715,29 +876,29 @@ export function buildCompileGateCommand(
     cliPrefix: string,
     taskId: string,
     preflightCommandPath: string,
-    taskModePath: string | null
+    taskModePath: string | null,
+    rulePackCommandPath?: string | null
 ): string {
-    return [
-        `${cliPrefix} gate compile-gate`,
-        `--task-id "${taskId}"`,
-        `--preflight-path "${preflightCommandPath}"`,
-        ...buildTaskModePathCommandParts(repoRoot, taskId, taskModePath),
-        '--repo-root "."'
-    ].join(' ');
+    return buildCompileGateInvocation(repoRoot, cliPrefix, taskId, preflightCommandPath, taskModePath, rulePackCommandPath).command;
 }
 
-export function buildQualityChecklistCommand(
+/**
+ * The command and its typed arguments; both are empty until the answers file is complete and valid. With them come
+ * the validation phases a PENDING_VALIDATION checklist would record from those answers, so routing can see a pending
+ * focused run; any other recorded status carries no candidate phases.
+ */
+export function buildQualityChecklistInvocation(
     repoRoot: string,
     cliPrefix: string,
     taskId: string,
     preflightCommandPath: string,
     taskModePath: string | null,
     answersTemplatePath?: string | null
-): string {
+): { command: string; arguments: NextStepQualityChecklistArguments | null; candidateValidationPhases?: QualityValidationPhases | null } {
     const absoluteAnswersPath = answersTemplatePath
         ? path.resolve(repoRoot, answersTemplatePath)
         : resolveDefaultQualityChecklistAnswersTemplatePath(repoRoot, taskId);
-    let answersTemplateIsExecutable = false;
+    let candidateValidationPhases: QualityValidationPhases | null = null;
     try {
         const assessment = assessQualityChecklistAnswersTemplateFile({
             repoRoot,
@@ -745,29 +906,55 @@ export function buildQualityChecklistCommand(
             preflightPath: preflightCommandPath,
             answersPath: absoluteAnswersPath
         });
-        answersTemplateIsExecutable = assessment.status === 'current'
-            && assessment.template !== null
-            && buildQualityChecklistArtifact({
+        const candidate = assessment.status === 'current' && assessment.template !== null
+            ? buildQualityChecklistArtifact({
                 repoRoot,
                 taskId,
                 preflightPath: preflightCommandPath,
                 answers: assessment.template
-            }).status !== 'CONFIG_ERROR';
+            })
+            : null;
+        if (!candidate || candidate.status === 'CONFIG_ERROR') {
+            return { command: '', arguments: null };
+        }
+        // Only answers that would record PENDING_VALIDATION wait on a focused run: ACTION_REQUIRED answers record the
+        // finding that explains why a case cannot run yet (a disabled case, a setup fix), so they are never preempted.
+        candidateValidationPhases = candidate.status === 'PENDING_VALIDATION' ? candidate.validation_phases ?? null : null;
     } catch {
-        return '';
-    }
-    if (!answersTemplateIsExecutable) {
-        return '';
+        return { command: '', arguments: null };
     }
     const answersPath = toRepoDisplayPath(repoRoot, absoluteAnswersPath);
-    return [
-        `${cliPrefix} gate quality-checklist`,
-        `--task-id "${taskId}"`,
-        `--preflight-path "${preflightCommandPath}"`,
-        ...buildTaskModePathCommandParts(repoRoot, taskId, taskModePath),
-        `--answers-path "${answersPath}"`,
-        '--repo-root "."'
-    ].join(' ');
+    return {
+        command: [
+            `${cliPrefix} gate quality-checklist`,
+            `--task-id "${taskId}"`,
+            `--preflight-path "${preflightCommandPath}"`,
+            ...buildTaskModePathCommandParts(repoRoot, taskId, taskModePath),
+            `--answers-path "${answersPath}"`,
+            '--repo-root "."'
+        ].join(' '),
+        // The quality-checklist gate takes no task-mode path; a nondefault one leaves the command agent-run.
+        arguments: resolveTaskModePathCommandValue(repoRoot, taskId, taskModePath)
+            ? null
+            : { task_id: taskId, preflight_path: preflightCommandPath, answers_path: answersPath },
+        candidateValidationPhases
+    };
+}
+
+/** Typed arguments of a plain review-context build; a focused-test binding keeps the command agent-run. */
+export function buildReviewContextArguments(
+    repoRoot: string,
+    taskId: string,
+    reviewType: string,
+    reviewDepth: number,
+    preflightCommandPath: string,
+    taskModePath: string | null
+): NextStepBuildReviewContextArguments {
+    return {
+        ...buildPreflightGateArguments(repoRoot, taskId, preflightCommandPath, taskModePath),
+        review_type: reviewType,
+        depth: reviewDepth
+    };
 }
 
 export function buildReviewContextCommand(
@@ -785,8 +972,8 @@ export function buildReviewContextCommand(
         `${cliPrefix} gate build-review-context`,
         `--review-type "${reviewType}"`,
         `--depth "${reviewDepth}"`,
-        `--preflight-path "${preflightCommandPath}"`,
-        ...buildTaskModePathCommandParts(repoRoot, taskId, taskModePath),
+        ...buildGatePathCommandParts({ preflight_path: preflightCommandPath,
+            task_mode_path: resolvePreflightTaskModePathCommandValue(repoRoot, taskId, taskModePath, preflightCommandPath) }),
         ...(focusedRequiredTest
             ? [`--focused-required-test-path ${quoteCommandValue(focusedRequiredTest)}`]
             : []),
@@ -802,18 +989,45 @@ export function buildRequiredReviewsCheckCommand(
     taskModePath: string | null,
     reviewAuthorshipAttestationDefaults?: Record<string, boolean>
 ): string {
-    const parts = [
-        `--preflight-path "${preflightCommandPath}"`
-    ];
+    return buildRequiredReviewsCheckInvocation(
+        repoRoot, cliPrefix, taskId, preflightCommandPath, taskModePath, reviewAuthorshipAttestationDefaults
+    ).command;
+}
+
+/**
+ * The required-reviews command and its typed step. With no required review there is nothing to attest. When Garda's
+ * own persisted delegated-review evidence proves every required lane, the step carries exactly the attestation the
+ * navigator prints and is mechanical. Otherwise the attestation is the agent's statement: the step is an agent
+ * boundary that carries the per-lane template the agent answers (`task <id> finish --review-authorship-attestation-json`).
+ * The gate validates every supplied attestation unchanged in all cases.
+ */
+export function buildRequiredReviewsCheckInvocation(
+    repoRoot: string,
+    cliPrefix: string,
+    taskId: string,
+    preflightCommandPath: string,
+    taskModePath: string | null,
+    reviewAuthorshipAttestationDefaults?: Record<string, boolean>,
+    rulePackCommandPath?: string | null
+): { command: string; boundary: 'mechanical' | 'agent'; arguments: NextStepRequiredReviewsCheckArguments } {
+    const args = buildPreflightGateArguments(repoRoot, taskId, preflightCommandPath, taskModePath, rulePackCommandPath);
     const attestationPlaceholder = buildReviewAuthorshipAttestationDefault(
         repoRoot,
         preflightCommandPath,
         reviewAuthorshipAttestationDefaults
     );
-    if (attestationPlaceholder) {
-        parts.push(`--review-authorship-attestation-json ${quoteCommandValue(attestationPlaceholder)}`);
-    }
-    return buildReviewPhaseCommand(repoRoot, cliPrefix, taskId, 'required-reviews-check', parts, taskModePath);
+    const proven = attestationPlaceholder !== null
+        && Object.values(JSON.parse(attestationPlaceholder) as Record<string, boolean>).every((value) => value === true);
+    return {
+        command: buildPreflightGateCommand(cliPrefix, 'required-reviews-check', args, attestationPlaceholder
+            ? [`--review-authorship-attestation-json ${quoteCommandValue(attestationPlaceholder)}`] : []),
+        boundary: attestationPlaceholder === null || proven ? 'mechanical' : 'agent',
+        arguments: {
+            ...args,
+            review_authorship_attestation_json: proven ? attestationPlaceholder : null,
+            review_authorship_attestation_template: attestationPlaceholder !== null && !proven ? attestationPlaceholder : null
+        }
+    };
 }
 
 function buildReviewAuthorshipAttestationDefault(
@@ -823,7 +1037,7 @@ function buildReviewAuthorshipAttestationDefault(
 ): string | null {
     try {
         const preflightPath = path.resolve(repoRoot, preflightCommandPath);
-        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        const preflight = JSON.parse(readInvocationTextFile(preflightPath)) as Record<string, unknown>;
         const requiredReviews = isPlainRecord(preflight.required_reviews)
             ? preflight.required_reviews
             : {};
@@ -842,14 +1056,24 @@ function buildReviewAuthorshipAttestationDefault(
     }
 }
 
+export function buildCompletionGateArguments(
+    repoRoot: string,
+    taskId: string,
+    preflightCommandPath: string,
+    taskModePath: string | null,
+    rulePackCommandPath?: string | null
+): NextStepPreflightGateArguments {
+    return buildPreflightGateArguments(repoRoot, taskId, preflightCommandPath, taskModePath, rulePackCommandPath);
+}
+
 export function buildCompletionGateCommand(
     repoRoot: string,
     cliPrefix: string,
     taskId: string,
     preflightCommandPath: string,
-    taskModePath: string | null
+    taskModePath: string | null,
+    rulePackCommandPath?: string | null
 ): string {
-    return buildReviewPhaseCommand(repoRoot, cliPrefix, taskId, 'completion-gate', [
-        `--preflight-path "${preflightCommandPath}"`
-    ], taskModePath);
+    return buildPreflightGateCommand(cliPrefix, 'completion-gate',
+        buildCompletionGateArguments(repoRoot, taskId, preflightCommandPath, taskModePath, rulePackCommandPath));
 }

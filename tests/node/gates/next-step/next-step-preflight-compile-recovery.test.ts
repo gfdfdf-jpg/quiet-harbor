@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { initGitRepo } from '../git-fixtures';
+import { readCoherentCycleReadiness } from '../../../../src/gates/next-step/next-step-preflight-recovery';
 
 import { formatNextStepText, resolveNextStep } from './next-step-test-support';
 import { getWorkspaceSnapshot } from './next-step-test-support';
@@ -24,6 +25,7 @@ import {
     getTaskModeDirtyWorkspaceBaselineChangedFiles,
     getTaskModeDirtyWorkspaceBaselineFileHashes
 } from '../../../../src/gates/next-step/next-step-lifecycle-command-builders';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -232,6 +234,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -261,6 +264,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -991,8 +995,9 @@ describe('gates/next-step preflight compile recovery', () => {
 
         assert.equal(result.next_gate, 'restart-coherent-cycle');
         assert.ok(command.includes('gate restart-coherent-cycle'));
-        assert.ok(command.includes("--task-intent 'Classified coherent-cycle task'"), command);
-        assert.ok(!command.includes("--task-intent 'Restart protected coherent cycle'"));
+        // The confirmation is for protected re-entry only. Beside it, --task-intent would state an operator-confirmed
+        // criteria change, so the command leaves the intent to the restart, which keeps the classified wording.
+        assert.ok(!command.includes('--task-intent'), command);
         assert.ok(command.includes('--operator-confirmed yes'));
         assert.ok(command.includes("--operator-confirmed-at-utc '<ISO-8601 timestamp>'"));
     });
@@ -1212,6 +1217,34 @@ describe('gates/next-step preflight compile recovery', () => {
 
         assert.equal(result.next_gate, 'restart-coherent-cycle');
         assert.ok(result.reason.includes('no persisted restart-completed event'), result.reason);
+    });
+
+    it('resumes the same review restart after compile failure and an independent compile pass', () => {
+        const repoRoot = makeTempRepo();
+        seedStartedTask(repoRoot, TASK_ID);
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, test: true });
+        seedCompilePass(repoRoot, TASK_ID);
+        appendEvent(repoRoot, TASK_ID, 'REVIEW_PHASE_STARTED', 'INFO', { review_type: 'test' });
+        appendEvent(repoRoot, TASK_ID, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
+        appendEvent(repoRoot, TASK_ID, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, test: true });
+        const taskModePath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`);
+        appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_CLASSIFIED', 'INFO', {
+            output_path: preflightPath.replace(/\\/gu, '/'),
+            output_sha256: fileSha256(preflightPath),
+            review_restart_origin: { review_type: 'test', task_mode_sha256: fileSha256(taskModePath) }
+        });
+        appendEvent(repoRoot, TASK_ID, 'COMPILE_GATE_FAILED', 'FAIL');
+
+        const readiness = () => readCoherentCycleReadiness(
+            repoRoot, eventsRoot(repoRoot), reviewsRoot(repoRoot), TASK_ID, preflightPath, taskModePath
+        );
+        assert.equal(readiness().reviewRestartOrigin, 'test');
+        seedCompilePass(repoRoot, TASK_ID);
+        assert.equal(readiness().reviewRestartOrigin, 'test', 'A separate successful compile cannot complete the review restart');
+
+        fs.appendFileSync(preflightPath, '\n');
+        assert.equal(readiness().reviewRestartOrigin, undefined, 'The route cannot use changed preflight bytes');
     });
 
     it('blocks restarted compile recovery when the persisted restart-completed event is missing', () => {
@@ -1799,5 +1832,57 @@ describe('gates/next-step preflight compile recovery', () => {
         assert.equal(result.next_gate, 'classify-change', result.reason);
         assert.ok(command.includes('--changed-file "src/app.ts"'), command);
         assert.ok(!command.includes('--changed-file "src/legacy.ts"'), command);
+    });
+
+    it('keeps an unchanged dirty baseline of another active task out of a planned-scope refresh', () => {
+        // OP-040: a normal (non-orchestrator) task with planned files must not adopt an unchanged
+        // baseline file that another allowed active task left in the worktree.
+        const repoRoot = makeTempRepo();
+        initGitRepo(repoRoot);
+        fs.mkdirSync(path.join(repoRoot, 'docs'), { recursive: true });
+        const otherTaskPath = path.join(repoRoot, 'docs', 'other-task.md');
+        fs.writeFileSync(otherTaskPath, 'unfinished work of another active task\n', 'utf8');
+        const otherTaskHash = fileSha256(otherTaskPath);
+        const baselineSnapshot = getWorkspaceSnapshot(repoRoot, 'git_auto', true, []);
+        seedStartedTask(repoRoot, TASK_ID);
+        writeJson(path.join(reviewsRoot(repoRoot), `${TASK_ID}-task-mode.json`), buildTaskModeArtifact({
+            taskId: TASK_ID,
+            entryMode: 'EXPLICIT_TASK_EXECUTION',
+            requestedDepth: 2,
+            effectiveDepth: 2,
+            taskSummary: 'Change planned source beside another active task',
+            startBanner: 'Garda captures my mind',
+            provider: 'Codex',
+            canonicalSourceOfTruth: 'Codex',
+            executionProviderSource: 'explicit_provider',
+            runtimeIdentityStatus: 'resolved',
+            plannedChangedFiles: ['src/app.ts'],
+            dirtyWorkspaceBaseline: {
+                detection_source: baselineSnapshot.detection_source,
+                include_untracked: baselineSnapshot.include_untracked,
+                changed_files: baselineSnapshot.changed_files,
+                changed_files_sha256: baselineSnapshot.changed_files_sha256,
+                scope_sha256: baselineSnapshot.scope_sha256,
+                file_hashes: { 'docs/other-task.md': otherTaskHash }
+            }
+        }));
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, {
+            changedFiles: ['src/app.ts']
+        });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.triggers = {
+            dirty_workspace_baseline_changed_files: ['docs/other-task.md'],
+            dirty_workspace_protected_files: ['docs/other-task.md'],
+            dirty_workspace_protected_file_hashes: { 'docs/other-task.md': otherTaskHash }
+        };
+        writeJson(preflightPath, preflight);
+        fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const plannedChange = 2;\n', 'utf8');
+
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const command = result.commands[0]?.command || '';
+
+        assert.equal(result.next_gate, 'classify-change', result.reason);
+        assert.ok(command.includes('--changed-file "src/app.ts"'), command);
+        assert.ok(!command.includes('docs/other-task.md'), command);
     });
 });

@@ -64,7 +64,9 @@ function getScopeBindingViolations(classification: ReviewRemediationDecisionClas
         changedFilesCount: classification.delta.changed_files.length, changedLinesTotal: classification.delta.changed_lines_total
     }), ...getReviewRemediationScopeReviewTypesViolations({
         repoRoot,
-        delta: classification.delta, profilePolicySnapshot: classification.profilePolicySnapshot
+        delta: classification.delta, profilePolicySnapshot: classification.profilePolicySnapshot,
+        authenticatedPreflightSha256: decision && 'preflight_sha256' in decision
+            && typeof decision.preflight_sha256 === 'string' ? decision.preflight_sha256 : undefined
     })];
 }
 
@@ -88,7 +90,7 @@ function getLaneDelta(classification: Extract<ReviewRemediationDecisionClassific
     const baseline = readAuthenticatedBaseline(candidate);
     if (baseline.fix_now_items.length !== 0) throw new Error(`Carried DELTA for '${reviewType}' does not start from a passed review.`);
     const childClassification = { ...classification, delta: candidate };
-    const scopeViolations = getScopeBindingViolations(childClassification);
+    const scopeViolations = getScopeBindingViolations(childClassification, decision);
     const historyViolations = getReviewRemediationDeltaHistoryViolations({
         repoRoot: resolveRemediationRepositoryRoot(candidate.baseline.artifact_path), delta: candidate, reviewType,
         profilePolicySnapshot: classification.profilePolicySnapshot,
@@ -166,6 +168,12 @@ export interface ReviewRemediationReviewContractValidationAuthority {
     authoritativeDecision: ReviewRemediationAuthoritativeDecisionBinding | null;
     authoritativeClassification: ReviewRemediationDecisionClassification | null;
     acceptedCurrentPassReplacement?: boolean;
+    /** Native preservation authority for unchanged reviewed work. The execution contract keeps its original preflight. */
+    preserved_current_scope?: {
+        current_preflight_sha256: string;
+        preserving_decision_sha256: string;
+        preserving_classification_sha256: string;
+    };
 }
 
 /**
@@ -327,12 +335,6 @@ const REVIEW_CONTRACT_RECONCILIATION_KEYS = [
     'protected_open_finding_ids_sha256',
     'resolvable_finding_ids',
     'resolvable_finding_ids_sha256'
-] as const;
-const REVIEWER_REMEDIATION_COVERAGE_KEYS = [
-    'contract_sha256',
-    'covered_delta_targets',
-    'inspected_prior_finding_ids',
-    'mode'
 ] as const;
 
 function hasExactKeys(value: Record<string, unknown>, expectedKeys: readonly string[]): boolean {
@@ -601,7 +603,10 @@ export function getRemediationContractClassificationBindingViolations(
             && Array.isArray(delta.scope.optional_context_files)
             ? delta.scope
             : null;
-        if (deltaScope) {
+        // A DELTA review reads targets inside the classification's scope, so its contract carries that scope.
+        // A lane in FULL reviews its own current preflight scope, which the caller checks against the
+        // authenticated preflight; the origin lane's DELTA union (the baseline files too) does not bound it.
+        if (contract.mode === 'DELTA' && deltaScope) {
             const expectedFullScope = normalizeCanonicalPaths(deltaScope.full_review_scope);
             if (JSON.stringify(contract.full_review_scope) !== JSON.stringify(expectedFullScope)) {
                 violations.push(
@@ -1213,6 +1218,17 @@ export function getReviewRemediationReviewContractViolations(
     return violations;
 }
 
+export function buildReviewerRemediationCoverageDeclaration(
+    contract: ReviewRemediationReviewContract
+): ReviewerRemediationCoverageDeclaration {
+    return {
+        mode: contract.mode,
+        contract_sha256: contract.contract_sha256,
+        covered_delta_targets: contract.delta?.required_delta_targets ?? [],
+        inspected_prior_finding_ids: contract.finding_reconciliation.resolvable_finding_ids
+    };
+}
+
 export function getReviewerRemediationCoverageViolations(
     declaration: unknown,
     contract: ReviewRemediationReviewContract
@@ -1221,15 +1237,16 @@ export function getReviewerRemediationCoverageViolations(
         return ['review_execution evidence declaration is required.'];
     }
     const violations: string[] = [];
-    if (!hasExactKeys(declaration, REVIEWER_REMEDIATION_COVERAGE_KEYS)) {
+    const expected = buildReviewerRemediationCoverageDeclaration(contract);
+    if (!hasExactKeys(declaration, Object.keys(expected))) {
         violations.push(
             'review_execution evidence declaration must contain exactly the canonical fields.'
         );
     }
-    if (declaration.mode !== contract.mode) {
-        violations.push(`review_execution evidence mode must be '${contract.mode}'.`);
+    if (declaration.mode !== expected.mode) {
+        violations.push(`review_execution evidence mode must be '${expected.mode}'.`);
     }
-    if (declaration.contract_sha256 !== contract.contract_sha256) {
+    if (declaration.contract_sha256 !== expected.contract_sha256) {
         violations.push('review_execution evidence contract_sha256 does not match the launch contract.');
     }
     const rawCoveredTargets = Array.isArray(declaration.covered_delta_targets)
@@ -1242,8 +1259,7 @@ export function getReviewerRemediationCoverageViolations(
             'review_execution evidence covered_delta_targets must be a present, canonical, duplicate-free string array.'
         );
     }
-    const expectedTargets = contract.delta?.required_delta_targets ?? [];
-    if (JSON.stringify(coveredTargets) !== JSON.stringify(expectedTargets)) {
+    if (JSON.stringify(coveredTargets) !== JSON.stringify(expected.covered_delta_targets)) {
         violations.push('review_execution evidence must exhaust every assigned delta target exactly once.');
     }
     const rawInspectedFindingIds = Array.isArray(declaration.inspected_prior_finding_ids)
@@ -1259,7 +1275,7 @@ export function getReviewerRemediationCoverageViolations(
             'review_execution evidence inspected_prior_finding_ids must be a present, canonical, duplicate-free string array.'
         );
     }
-    if (JSON.stringify(inspectedFindingIds) !== JSON.stringify(contract.finding_reconciliation.resolvable_finding_ids)) {
+    if (JSON.stringify(inspectedFindingIds) !== JSON.stringify(expected.inspected_prior_finding_ids)) {
         violations.push(
             'review_execution evidence may inspect only, and must exhaust, prior findings covered by the current delta.'
         );

@@ -1,7 +1,7 @@
 # Node Runtime Contract
 
 Version source: VERSION
-Frozen: 2026-05-20
+Runtime policy updated: 2026-10-23 (Garda 2.0)
 
 This document captures the current Node-only runtime surface.
 
@@ -9,24 +9,25 @@ This document captures the current Node-only runtime surface.
 
 - CLI aliases: `garda`, `gao`, `garda-agent-orchestrator`
 - Entrypoint: generated `bin/garda.js` (compiled from `src/bin/garda.ts`)
-- Runtime baseline: `Node.js ^22.13.0 || >=24.0.0`
+- Runtime baseline: `Node.js >=24.0.0`
 
 ## Compatibility Matrix
 
-Garda 1.4.x uses Node 24 LTS as the primary runtime line and supports Node 22.13+ as a compatibility runtime line. Node 22 support is official only at 22.13.0 and newer because repository dependencies and CI coverage are pinned to that lower bound. Other Node versions are outside the tested support matrix: doctor should warn about them, not block solely because of the version number.
+Garda 2.0 requires Node 24 or newer, with Node 24 LTS as the primary runtime and Node 24/26 in the configured test matrix. The engine range also admits newer versions; that does not claim test coverage beyond those two matrix entries. Doctor warns about versions below 24, without blocking solely because of the version number. Garda 1.4.x retains the earlier Node 22.13+ compatibility line.
 
-| Node.js line | Garda 1.4.x status | Contract |
+| Node.js line | Garda 2.0 status | Contract |
 |---|---|---|
-| Node 24 LTS | Supported primary runtime | Public CLI, lifecycle commands, gate commands, release validation, and cross-platform smoke are covered by CI and `package.json` engines. |
-| Node 22.13+ LTS | Supported compatibility runtime | Public CLI, lifecycle commands, gate commands, typecheck, test, release validation, and cross-platform smoke are covered by CI and runtime diagnostics. The SQLite projection remains capability-gated; runtimes without embedded FTS5 use canonical-file fallback. |
-| Node 23, Node 22 before 22.13, and Node 20 or older | Untested / not officially supported | Outside the tested `^22.13.0 || >=24.0.0` support matrix. Doctor reports a warning, but runtime version mismatch alone is not a hard block. |
+| Node 24 LTS | Supported primary runtime | Allowed by `package.json` engines and configured for CLI, lifecycle, gates, typecheck, tests, release validation, and cross-platform smoke. |
+| Node 26 | Supported test-matrix runtime | Configured for the same checks as Node 24. SQLite remains capability-gated; runtimes without embedded FTS5 use canonical-file fallback. |
+| Node 22.13+ | Garda 1.4.x only | The 1.4.x runtime contract is retained; Node 22 leaves the 2.0 matrix. |
+| Other versions below Node 24 | Untested / not officially supported | Outside `>=24.0.0`. Doctor reports a warning; runtime version mismatch alone is not a hard block. |
 
 ## Execution Modes
 
-- Source-repository mode: run `npm run build`, which compiles `src/bin/garda.ts` into `bin/garda.js`; that launcher then resolves compiled `dist/src/**/*.js`.
+- Source-repository mode: run `npm run build`, which compiles `src/bin/garda.ts` into `bin/garda.js`; that launcher then loads the compiled runtime bundle `dist/src/garda-runtime.js`.
 - Source-checkout install mode: `npm install` installs dependencies only; run `npm run build` explicitly before first CLI use. The package intentionally does not rely on consumer install lifecycle scripts such as `prepare`.
 - Test-staged mode: Node foundation tests may stage `.node-build/src/**/*.js`, and `bin/garda.js` can resolve that compiled output when `dist/` is intentionally absent in the fixture.
-- Packaged-install mode: under `node_modules`, `bin/garda.js` first delegates to a local workspace/source `bin/garda.js` when the current project already contains an orchestrator checkout or deployed bundle; otherwise it falls back to its packaged compiled runtime in `dist/src/**/*.js`.
+- Packaged-install mode: under `node_modules`, `bin/garda.js` first delegates to a local workspace/source `bin/garda.js` when the current project already contains an orchestrator checkout or deployed bundle; otherwise it falls back to its packaged compiled runtime bundle `dist/src/garda-runtime.js`.
 - Delegation trust binds the active `bin/garda.js` realpath back to its claimed package root and accepts local source/deployed runtimes only when their repo-owned provenance markers are present. Minimal package-shape lookalikes must fail closed as `runtime_kind=unknown`.
 - Raw `src/**/*.ts` files are compile-time inputs only; direct `.ts` execution is not part of the supported runtime contract.
 - Public CLI commands, gate names, and verification markers are the same in both modes.

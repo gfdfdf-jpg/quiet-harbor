@@ -1,4 +1,7 @@
-import { readRouteOrderedWitnesses } from './next-step-route-query-readers';
+import { readImmutableRouteOrderedWitnesses } from './next-step-route-query-readers';
+import { readInvocationVerifiedEventIndex, readTaskTimelineRouteQuery } from '../../gate-runtime/timeline/task-events-integrity';
+import { routeLatestNormalizedSequence } from '../../gate-runtime/timeline/task-route-query';
+import { readVerifiedOriginalEntryRefresh, readVerifiedRecoverySequence, type VerifiedTaskEventIndex } from '../../gate-runtime/timeline/task-verified-event-index';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { formatInstalledBundleMaintenanceGuidance } from '../protected-control-plane/installed-bundle-guard';
 import * as fs from 'node:fs';
@@ -23,6 +26,7 @@ import {
     buildCoherentCycleRestartCommand
 } from '../completion/completion-reporting';
 import {
+    collectOrderedTimelineEvents,
     type TimelineEventEntry
 } from '../completion/completion-evidence';
 import {
@@ -55,10 +59,17 @@ import {
     readCurrentStagedChangedFiles
 } from './next-step-lifecycle-command-builders';
 import {
+    collectImmutableTimelineEvents,
     findLatestTimelineEvent,
     getTimelineEventDetailString
 } from './next-step-timeline-readers';
 import { isPlainRecord } from '../../core/records';
+import {
+    describeReclassificationBoundStop,
+    readUnchangedReclassificationReadiness
+} from '../scope/unchanged-reclassification';
+import { COHERENT_RED_PENDING_EVENT, readCoherentRedCheckpoint, readReviewValidationCheckpoint } from '../../cli/commands/gate-flows/recovery/recovery-flow-validation-checkpoint';
+import { PreflightSupersededError } from '../task-mode/no-op';
 import { isTaskEntryRulePackLoadedEvent } from '../preflight/pre-preflight-cycle-anchor';
 import {
     filterProtectedRestartScopeGeneratedRuntimeArtifacts,
@@ -66,8 +77,18 @@ import {
 } from './next-step-protected-scope';
 import {
     getWorkflowConfigChangedFiles,
+    normalizeWorkflowConfigFileHashes,
     taskMetadataAllowsWorkflowConfigWork
 } from '../workflow-config/workflow-config-work-paths';
+import { getCurrentWorkflowConfigChanges } from '../workflow-config/workflow-config-work-changes';
+import { evaluateProtectedControlPlaneManifest } from '../protected-control-plane/protected-control-plane';
+import {
+    computePreflightCauseWitness,
+    hasProtectedOrchestratorWorkRecoverySignal,
+    hasProtectedPreflightRecoverySignal,
+    hasWorkflowConfigWorkRecoverySignal,
+    PREFLIGHT_CAUSE_WITNESS_FIELD
+} from '../preflight/preflight-cause-witness';
 
 export interface FailedGateRecovery {
     nextGate: string;
@@ -75,6 +96,8 @@ export interface FailedGateRecovery {
     reason: string;
     label?: string;
     command?: string;
+    /** T-403: the recorded cause is gone in the current files; the caller re-offers the failed classification. */
+    resolvedFailure?: boolean;
 }
 
 export interface RulePackReadiness {
@@ -87,6 +110,10 @@ export interface CoherentCycleReadiness {
     ready: boolean;
     reason: string;
     command: string | null;
+    reviewRestartOrigin?: string;
+    pendingRedPreflightSuperseded?: boolean;
+    /** The identical-reclassification rerun bound tripped (or could not be checked): a terminal stop, not a restart. */
+    reclassificationBoundReached?: boolean;
     /**
      * Set on a ready result when the latest preflight was refreshed in the original task entry after the only
      * compile pass. That pass cannot anchor the refreshed preflight, so the compile route must run compile-gate again.
@@ -110,6 +137,68 @@ const RESTART_COMPLETED_EVENT_TYPES = new Set([
 
 function resolveBundleRootForNextStep(repoRoot: string): string {
     return path.join(repoRoot, resolveBundleNameForTarget(repoRoot));
+}
+
+/**
+ * T-403 live re-evaluation of a protected classification failure (OP-056). The cause is gone only when, with the inputs
+ * classify-change itself uses, the workflow-config files match the task-mode baseline again, the protected manifest
+ * matches (or none exists) and no protected path is in the current scope. A resolved cause approves nothing: the
+ * caller only re-offers classify-change, which runs all of its checks again.
+ */
+export function isProtectedPreflightFailureResolved(
+    repoRoot: string,
+    taskMode: Record<string, unknown>,
+    readWorkspaceSnapshot: () => ReturnType<typeof readCurrentGitWorkspaceSnapshot> = () => readCurrentGitWorkspaceSnapshot(repoRoot, true)
+): boolean {
+    const baseline = normalizeWorkflowConfigFileHashes(taskMode.workflow_config_file_hashes);
+    if (!baseline || Object.keys(baseline).length === 0) {
+        return false;
+    }
+    // An unreadable Git workspace proves nothing: the scope reader would treat it as "no changed files".
+    const snapshot = readWorkspaceSnapshot();
+    if (!snapshot) {
+        return false;
+    }
+    const workflowConfigChanges = getCurrentWorkflowConfigChanges(repoRoot, baseline, { allowProtectedManifestFallback: false });
+    if (workflowConfigChanges.scan_error || workflowConfigChanges.changed_files.length > 0) {
+        return false;
+    }
+    const manifestStatus = evaluateProtectedControlPlaneManifest(repoRoot, null, true).status;
+    if (manifestStatus !== 'MATCH' && manifestStatus !== 'MISSING') {
+        return false;
+    }
+    return readCurrentProtectedScopeBeforePreflight(repoRoot, snapshot, () => snapshot, taskMode) === null;
+}
+
+/**
+ * The failed classification is re-offered once per observed resolution. A protected PREFLIGHT_FAILED earlier in this
+ * task-mode epoch means a retry already failed: a further re-offer needs a new resolution, that is, a content change of
+ * the inputs the live re-evaluation reads since the latest failure recorded their witness (the operator's rollback, or a
+ * manifest refresh). A retry that failed while the cause was still present therefore does not block the re-offer after
+ * the rollback, but a retry that failed after the cause was observed gone (the content unchanged since) does, so an
+ * endless retry loop stops. A missing recorded witness or an unreadable current one counts as unchanged (fail closed).
+ */
+export function isResolvedRetryExhausted(
+    events: readonly TimelineEventEntry[],
+    latestFailure: TimelineEventEntry,
+    taskModeSequence: number,
+    readCurrentCauseWitness: () => string | null
+): boolean {
+    const earlier = events.some((entry) => {
+        if (entry.event_type !== 'PREFLIGHT_FAILED' || entry.sequence >= latestFailure.sequence || entry.sequence < taskModeSequence) {
+            return false;
+        }
+        return hasProtectedPreflightRecoverySignal(getTimelineEventDetailString(entry, 'error'));
+    });
+    if (!earlier) {
+        return false;
+    }
+    const recorded = getTimelineEventDetailString(latestFailure, PREFLIGHT_CAUSE_WITNESS_FIELD).trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/u.test(recorded)) {
+        return true;
+    }
+    const current = readCurrentCauseWitness();
+    return current === null || current === recorded;
 }
 
 function isGardaSelfGuardDenyAgentEntry(repoRoot: string): boolean {
@@ -158,28 +247,6 @@ export function readPostPreflightRulePackReadiness(
         reason: violations.join(' '),
         rebind
     };
-}
-
-function hasProtectedOrchestratorWorkRecoverySignal(message: string): boolean {
-    const normalized = String(message || '').toLowerCase();
-    return normalized.includes('protected')
-        && normalized.includes('control-plane')
-        && normalized.includes('enter-task-mode')
-        && normalized.includes('--orchestrator-work');
-}
-
-function hasWorkflowConfigWorkRecoverySignal(message: string): boolean {
-    const normalized = String(message || '').toLowerCase();
-    if (!normalized.includes('--workflow-config-work')) {
-        return false;
-    }
-    return (
-        normalized.includes('workflow config files changed before')
-        && normalized.includes('task-mode')
-    ) || (
-        normalized.includes('protected orchestrator control-plane files')
-        && normalized.includes('--orchestrator-work')
-    );
 }
 
 function hasDirtyBaselineRecoverySignal(
@@ -374,6 +441,7 @@ function buildDirtyBaselineFailedPreflightRecovery(input: {
     taskMode: Record<string, unknown>;
     taskModePath: string | null;
     preflightCommandPath: string;
+    rulePackCommandPath?: string | null;
     latestPreflightFailure: NonNullable<ReturnType<typeof findLatestTimelineEvent>>;
     errorText: string;
 }): FailedGateRecovery {
@@ -410,6 +478,7 @@ function buildDirtyBaselineFailedPreflightRecovery(input: {
                 taskMode: input.taskMode,
                 taskModePath: input.taskModePath,
                 preflightCommandPath: input.preflightCommandPath,
+                rulePackCommandPath: input.rulePackCommandPath,
                 includePlannedScope: false,
                 changedFiles: splitCheckpointScope.changedFiles,
                 detectionSource: splitCheckpointScope.detectionSource
@@ -434,6 +503,7 @@ function buildDirtyBaselineFailedPreflightRecovery(input: {
                 taskMode: input.taskMode,
                 taskModePath: input.taskModePath,
                 preflightCommandPath: input.preflightCommandPath,
+                rulePackCommandPath: input.rulePackCommandPath,
                 includePlannedScope: false,
                 changedFiles: []
             })
@@ -457,6 +527,7 @@ function buildDirtyBaselineFailedPreflightRecovery(input: {
                 taskMode: input.taskMode,
                 taskModePath: input.taskModePath,
                 preflightCommandPath: input.preflightCommandPath,
+                rulePackCommandPath: input.rulePackCommandPath,
                 includePlannedScope: false,
                 changedFiles: plannedChangedFiles
             })
@@ -570,7 +641,8 @@ export function readFailedGateRecovery(
     taskMode: Record<string, unknown> | null,
     taskModePath: string | null,
     preflightCommandPath: string,
-    taskEntry: TaskQueueEntry | null = null
+    taskEntry: TaskQueueEntry | null = null,
+    rulePackCommandPath?: string | null
 ): FailedGateRecovery | null {
     if (!taskMode) {
         return null;
@@ -711,9 +783,24 @@ export function readFailedGateRecovery(
             taskMode,
             taskModePath,
             preflightCommandPath,
+            rulePackCommandPath,
             latestPreflightFailure,
             errorText
         });
+    }
+    // The route-ordered witnesses keep one event per type: the retry bound reads the complete timeline.
+    if (!isResolvedRetryExhausted(collectImmutableTimelineEvents(timelinePath, []), latestPreflightFailure,
+            latestTaskMode?.sequence ?? 0, () => computePreflightCauseWitness(repoRoot))
+        && isProtectedPreflightFailureResolved(repoRoot, taskMode)) {
+        return {
+            nextGate: 'classify-change',
+            title: 'Retry the failed classification: its recorded cause is resolved.',
+            reason:
+                `Latest PREFLIGHT_FAILED event (seq ${latestPreflightFailure.sequence}) reported a protected ${hasWorkflowConfigRecoverySignal ? 'workflow-config' : 'control-plane'} change, `
+                + 'but the current files no longer show it: the workflow-config files match the task-mode baseline, the protected manifest matches '
+                + 'and no protected path is in the task scope. Rerun the failed classification; it repeats all of its checks.',
+            resolvedFailure: true
+        };
     }
     if (isGardaSelfGuardDenyAgentEntry(repoRoot)) {
         return {
@@ -821,7 +908,11 @@ function getDefaultOutputFiltersPath(repoRoot: string): string {
     return path.resolve(repoRoot, buildBundleRelativePath(repoRoot, 'live/config/output-filters.json'));
 }
 
-function isOriginalEntryImplementationRefresh(events: TimelineEventEntry[], preflightSequence: number): boolean {
+function isOriginalEntryImplementationRefresh(events: TimelineEventEntry[], preflightSequence: number,
+    allowPendingCoherentRefresh = false): boolean {
+    const index = recoveryIndices.get(events);
+    const captured = index ? readVerifiedOriginalEntryRefresh(index, preflightSequence, allowPendingCoherentRefresh) : null;
+    if (captured !== null) return captured;
     const latestTaskMode = findLatestTimelineEvent(
         events,
         (entry) => entry.event_type === 'TASK_MODE_ENTERED' && entry.sequence < preflightSequence
@@ -829,11 +920,20 @@ function isOriginalEntryImplementationRefresh(events: TimelineEventEntry[], pref
     if (!latestTaskMode) {
         return false;
     }
+    const pending = allowPendingCoherentRefresh ? findLatestTimelineEvent(events, entry =>
+        entry.event_type === COHERENT_RED_PENDING_EVENT && entry.sequence > latestTaskMode.sequence
+        && entry.sequence < preflightSequence) : null;
+    const completed = pending ? findLatestTimelineEvent(events, entry =>
+        entry.event_type === 'COHERENT_CYCLE_RESTARTED' && entry.sequence > pending.sequence
+        && entry.sequence < preflightSequence) : null;
+    const pendingCurrentRun = !!pending && !completed;
     const earlierBoundaries = events.filter(
-        (entry) => (countNextStepWork('visit:next-step-preflight-recovery:event:826'), entry.sequence < preflightSequence && COHERENT_CYCLE_BOUNDARY_EVENTS.has(entry.event_type))
+        (entry) => (countNextStepWork('visit:next-step-preflight-recovery:event:826'), entry.sequence < preflightSequence && COHERENT_CYCLE_BOUNDARY_EVENTS.has(entry.event_type)
+            && (!pendingCurrentRun || entry.sequence > latestTaskMode.sequence))
     );
-    // Re-entry and review/completion recovery still require their native durable receipt.
-    return earlierBoundaries.length > 0 && earlierBoundaries.every(
+    // This exception only selects workspace refresh. Readiness/finalization still authenticate
+    // the pending checkpoint, current source and all gates; current review/completion barriers remain.
+    return (earlierBoundaries.length > 0 || pendingCurrentRun) && earlierBoundaries.every(
         (entry) => entry.event_type === 'IMPLEMENTATION_STARTED' && entry.sequence > latestTaskMode.sequence
     );
 }
@@ -849,7 +949,7 @@ export function readPendingPreflightRefresh(eventsRoot: string, taskId: string):
     if (errors.length > 0 || events.length === 0) return null;
     const boundary = findLatestTimelineEvent(events, entry => COHERENT_CYCLE_BOUNDARY_EVENTS.has(entry.event_type));
     if (!boundary) return null;
-    if (!isOriginalEntryImplementationRefresh(events, events[events.length - 1].sequence + 1)) {
+    if (!isOriginalEntryImplementationRefresh(events, events[events.length - 1].sequence + 1, true)) {
         return {
             boundaryEventType: boundary.event_type,
             nextGate: 'restart-coherent-cycle',
@@ -917,6 +1017,34 @@ export function readCoherentCycleReadiness(
         };
     }
 
+    const restartOrigin = latestPreflight.details?.review_restart_origin;
+    if (taskModePath && latestPreflight.actor === 'gate' && latestPreflight.outcome === 'INFO'
+        && latestPreflight.task_id === taskId && latestPreflight.integrity
+        && isPlainRecord(restartOrigin) && typeof restartOrigin.review_type === 'string'
+        && /^[a-z][a-z0-9-]*$/u.test(restartOrigin.review_type)
+        && isSha256(restartOrigin.task_mode_sha256)
+        && isSha256(latestPreflight.details?.output_sha256)
+        && resolveEventPath(repoRoot, latestPreflight.details?.output_path) === path.resolve(preflightPath)
+        && !events.some(entry => entry.sequence > latestPreflight.sequence && (
+            RESTART_COMPLETED_EVENT_TYPES.has(entry.event_type)
+            || entry.event_type === 'TASK_MODE_ENTERED'
+            || entry.event_type === 'REVIEW_PHASE_STARTED'
+            || entry.event_type === 'REVIEW_GATE_PASSED'
+            || entry.event_type === 'REVIEW_GATE_PASSED_WITH_OVERRIDE'
+            || entry.event_type === 'COMPLETION_GATE_FAILED'
+            || entry.event_type === 'COMPLETION_GATE_PASSED'
+        ))
+        && fileSha256(preflightPath) === latestPreflight.details?.output_sha256
+        && fileSha256(taskModePath) === restartOrigin.task_mode_sha256) {
+        return {
+            ready: false,
+            reason: 'The current preflight belongs to an unfinished review remediation restart. '
+                + 'Retry that restart so it can verify the original review and finish publishing the current review decisions.',
+            command: null,
+            reviewRestartOrigin: restartOrigin.review_type
+        };
+    }
+
     const latestBoundary = findLatestTimelineEvent(
         events,
         (entry) => entry.sequence < latestPreflight.sequence && COHERENT_CYCLE_BOUNDARY_EVENTS.has(entry.event_type)
@@ -951,6 +1079,32 @@ export function readCoherentCycleReadiness(
     }
 
     if (violations.length === 0) {
+        if (events.some(event => event.event_type === 'COHERENT_CYCLE_RED_PENDING')) {
+            try {
+                const checkpoint = readCoherentRedCheckpoint(repoRoot, taskId);
+                if (checkpoint && !checkpoint.completedArtifactPath) return { ready: true,
+                    reason: 'Authenticated coherent recovery awaits current RED and validation; normal gates remain mandatory.',
+                    command: null };
+            } catch (error) {
+                const pendingRedPreflightSuperseded = error instanceof PreflightSupersededError
+                    && findLatestTimelineEvent(events, entry => entry.event_type === COHERENT_RED_PENDING_EVENT
+                        || entry.event_type === 'COHERENT_CYCLE_RESTARTED')?.event_type === COHERENT_RED_PENDING_EVENT;
+                return { ready: false, reason: `Coherent RED checkpoint rejected: ${String(error)}`, command: null,
+                    pendingRedPreflightSuperseded };
+            }
+        }
+        if (events.some(event => event.event_type === 'REVIEW_CYCLE_VALIDATION_PENDING')) {
+            try {
+                const checkpoint = readReviewValidationCheckpoint(repoRoot, taskId);
+                if (checkpoint && !checkpoint.completedArtifactPath) return {
+                    ready: true,
+                    reason: 'Authenticated review recovery is prepared and awaits current validation; restart completion is still pending.',
+                    command: null
+                };
+            } catch (error) {
+                return { ready: false, reason: `Review recovery checkpoint rejected: ${String(error)}`, command: null };
+            }
+        }
         const latestCompilePass = findLatestTimelineEvent(
             events,
             (entry) => entry.event_type === 'COMPILE_GATE_PASSED' && entry.sequence > latestPreflight.sequence
@@ -1147,6 +1301,50 @@ export function readCoherentCycleReadiness(
                 command: null
             };
         }
+        const unchangedReclassification = readUnchangedReclassificationReadiness(preflightPath, events, latestPreflight, taskId);
+        // Route witnesses keep only the latest boundaries; the rerun bound needs the whole signed history. An unreadable
+        // history cannot prove the bound holds, so it stops like a tripped bound (fail closed).
+        const fullHistoryErrors: string[] = [];
+        const fullHistory = unchangedReclassification
+            ? collectOrderedTimelineEvents(timelinePath, fullHistoryErrors)
+            : [];
+        const boundDetail = unchangedReclassification
+            ? describeReclassificationBoundStop(fullHistory, fullHistoryErrors, taskId)
+            : null;
+        if (unchangedReclassification && boundDetail) {
+            const repeatedTaskMode = taskModePath ? safeReadJson(taskModePath) : null;
+            // Another round on the unchanged tree would loop, and a silent restart would drop passed reviews: stop
+            // with the cause named and leave the new review cycle to the user.
+            return {
+                ready: false,
+                reason: `Latest PREFLIGHT_CLASSIFIED (seq ${latestPreflight.sequence}) re-records the reviewed classification again, but `
+                    + `${boundDetail} Rerunning the unchanged cycle does not change that verdict. Fix the violations completion-gate `
+                    + 'names; the passed reviews stay valid while the tree is unchanged. Restart the cycle with new reviews only after '
+                    + 'the user approves it.',
+                command: buildCoherentCycleRestartCommand(
+                    repoRoot,
+                    taskId,
+                    normalizePath(preflightPath),
+                    taskModePath,
+                    getDefaultCommandsPath(repoRoot),
+                    getDefaultOutputFiltersPath(repoRoot),
+                    {
+                        requiresOperatorConfirmation: isPlainRecord(repeatedTaskMode)
+                            && (repeatedTaskMode.orchestrator_work === true || repeatedTaskMode.workflow_config_work === true),
+                        requiresReviewRestartApproval: true,
+                        taskIntent
+                    }
+                ),
+                reclassificationBoundReached: true
+            };
+        }
+        if (unchangedReclassification) {
+            return {
+                ready: true,
+                reason: `Latest preflight was refreshed after ${latestBoundaryType}. ${unchangedReclassification.reason}`,
+                command: null
+            };
+        }
     }
 
     const compileEvidence = safeReadJson(path.join(reviewsRoot, `${taskId}-compile-gate.json`));
@@ -1206,6 +1404,12 @@ export function resolveActiveTaskModeArtifactPath(
 
 function getLatestTimelineSequence(eventsRoot: string, taskId: string, eventType: string): number | null {
     const timelinePath = path.join(eventsRoot, `${taskId}.jsonl`);
+    // The fused verified-pass fact answers compatible native streams; the bounded route query covers the rest.
+    const index = readInvocationVerifiedEventIndex(timelinePath, taskId);
+    const captured = index ? readVerifiedRecoverySequence(index, eventType) : null;
+    if (captured) return captured.sequence;
+    const query = readTaskTimelineRouteQuery(timelinePath, taskId);
+    if (query) return routeLatestNormalizedSequence(query, eventType);
     const errors: string[] = [];
     const events = readOrderedRouteEvents(timelinePath, errors);
     let latestSequence: number | null = null;
@@ -1232,6 +1436,10 @@ export function isLatestCompletionCurrent(eventsRoot: string, taskId: string): b
     return latestTaskModeSequence == null || latestCompletionSequence >= latestTaskModeSequence;
 }
 
+const recoveryIndices = new WeakMap<TimelineEventEntry[], VerifiedTaskEventIndex>();
 function readOrderedRouteEvents(timelinePath: string, errors: string[]): TimelineEventEntry[] {
-    return readRouteOrderedWitnesses(timelinePath, errors, 'preflight');
+    const events = readImmutableRouteOrderedWitnesses(timelinePath, errors, 'preflight');
+    const index = readInvocationVerifiedEventIndex(timelinePath, path.basename(timelinePath, '.jsonl'));
+    if (index) recoveryIndices.set(events, index);
+    return events;
 }

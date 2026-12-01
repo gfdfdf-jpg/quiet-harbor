@@ -6,7 +6,7 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
 - Define available project skills.
 - Define deterministic trigger policy for mandatory invocations.
 - Avoid duplicating orchestration step sequence; canonical lifecycle is in:
-  `garda-agent-orchestrator/live/skills/orchestration/SKILL.md`.
+  `garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md`.
 
 ## Integrity Priority Rules
 - Honest execution and strict workflow compliance outrank speed, autonomy, context preservation, and token economy.
@@ -15,8 +15,6 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
 - If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.
 
 ## Available Project Skills
-- `garda-agent-orchestrator/live/skills/orchestration`
-- `garda-agent-orchestrator/live/skills/orchestration-depth1`
 - `garda-agent-orchestrator/live/skills/code-review`
 - `garda-agent-orchestrator/live/skills/db-review`
 - `garda-agent-orchestrator/live/skills/dependency-review`
@@ -81,7 +79,7 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
   - optional keys (when capability enabled): `required_reviews.api`, `required_reviews.test`, `required_reviews.performance`, `required_reviews.infra`, `required_reviews.dependency`
 
 ## Invocation Contract
-- Always start task execution with `orchestration`.
+- Start task execution through the `next-step` navigator contract in `80-task-workflow.md` (`Agent Start Contract`).
 - Provider-native agent profiles are only bridges and must route to this same skill catalog:
   - `.github/agents/orchestrator.md`
   - `.github/agents/reviewer.md`
@@ -120,8 +118,9 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
   `node garda-agent-orchestrator/bin/garda.js gate completion-gate --preflight-path "garda-agent-orchestrator/runtime/reviews/<task-id>-preflight.json" --task-id "<task-id>"`
 
 ## Trigger Source of Truth
-- Specialized trigger semantics are defined only in:
-  `garda-agent-orchestrator/live/skills/orchestration/references/review-trigger-matrix.md`
+- Specialized trigger semantics are defined only in the optional reference appendix:
+  `garda-agent-orchestrator/live/docs/agent-rules/90-review-trigger-matrix.md`
+- Load that appendix only on demand; do not add it to mandatory `TASK_ENTRY` or `POST_PREFLIGHT` rule-pack loads.
 - Trigger evaluation is executed only by preflight script.
 - Optional/manual reviewers never satisfy mandatory gates.
 

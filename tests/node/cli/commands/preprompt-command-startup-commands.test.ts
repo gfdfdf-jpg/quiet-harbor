@@ -116,6 +116,19 @@ test('preprompt selects controller instructions by the current action and keeps 
         const workflowRead = selected.controller_read_set.find(entry => entry.path.endsWith('/80-task-workflow.md'));
         assert.ok(workflowRead?.sections.includes(expectedPhase === 'implementation' ? '*' : 'Task Execution And Approval'));
         if (expectedPhase === 'completion') assert.ok(workflowRead?.sections.includes('Final User Report And Commit'));
+        if (expectedPhase === 'review_orchestration') {
+            for (const section of ['Review Orchestration', 'Reviewer Independence', 'Remediation Review Modes']) {
+                assert.ok(workflowRead?.sections.includes(section), `${gate}: ${section}`);
+            }
+        }
+        for (const entry of [...selected.controller_read_set, ...selected.before_code_edit_read_set]) {
+            assert.ok(!/\/live\/skills\/orchestration(?:-depth1)?\//u.test(entry.path), `${gate}: retired skill read ${entry.path}`);
+            if (entry.path.endsWith('/80-task-workflow.md')) {
+                const text = fs.readFileSync(path.join(process.cwd(), 'template/docs/agent-rules/80-task-workflow.md'), 'utf8');
+                const headings = new Set(text.split(/\r?\n/u).filter(line => /^#{1,6} /u.test(line)).map(line => line.replace(/^#{1,6} /u, '')));
+                assert.ok(entry.sections.every(section => section === '*' || headings.has(section)), `${gate}: ${entry.sections.join(', ')}`);
+            }
+        }
     }
     for (const status of ['UNKNOWN', 'DECOMPOSED', 'SPLIT_REQUIRED'] as const) {
         const selected = buildTaskContextSelection({
@@ -136,7 +149,7 @@ test('preprompt selects controller instructions by the current action and keeps 
         projectMemoryReadFirst: []
     });
     assert.equal(completed.phase, 'completion');
-    for (const source of completed.controller_read_set.filter(entry => entry.path.endsWith('/80-task-workflow.md') || entry.path.endsWith('/orchestration/SKILL.md'))) {
+    for (const source of completed.controller_read_set.filter(entry => entry.path.endsWith('/80-task-workflow.md'))) {
         const templatePath = source.path.replace('garda-agent-orchestrator/live/', 'template/');
         const text = fs.readFileSync(path.join(process.cwd(), templatePath), 'utf8');
         const headings = new Set(text.split(/\r?\n/u).filter(line => /^#{1,6} /u.test(line)).map(line => line.replace(/^#{1,6} /u, '')));

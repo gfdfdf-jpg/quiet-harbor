@@ -488,7 +488,9 @@ test('BASE_REQUIRED_PATHS is a frozen non-empty array', () => {
     assert.ok(BUNDLE_RUNTIME_INVENTORY_PATHS.includes('live/config/runtime-retention.json'));
     assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/config/garda.config.json'));
     assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/template/config/garda.config.json'));
-    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/skills/orchestration/skill.json'));
+    assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/skills/code-review/skill.json'));
+    assert.ok(!BASE_REQUIRED_PATHS.some((requiredPath) => /\/live\/skills\/orchestration(?:-depth1)?\//u.test(requiredPath)),
+        'retired baseline skills are not required layout paths');
     assert.ok(BASE_REQUIRED_PATHS.includes('garda-agent-orchestrator/live/skills/dependency-review/skill.json'));
     assert.ok(!BASE_REQUIRED_PATHS.includes('.qwen/settings.json'));
 });
@@ -527,9 +529,11 @@ test('RULE_FILES contains all 12 standard rule files', () => {
     assert.ok(!RULE_FILES.includes('40-command-reference.md'));
 });
 
-test('OPTIONAL_RULE_SUPPORT_FILES contains command reference appendix outside standard rule files', () => {
-    assert.deepEqual(OPTIONAL_RULE_SUPPORT_FILES, ['40-command-reference.md']);
-    assert.ok(!RULE_FILES.includes(OPTIONAL_RULE_SUPPORT_FILES[0]));
+test('OPTIONAL_RULE_SUPPORT_FILES contains the command reference and review trigger appendices outside standard rule files', () => {
+    assert.deepEqual(OPTIONAL_RULE_SUPPORT_FILES, ['40-command-reference.md', '90-review-trigger-matrix.md']);
+    for (const supportFile of OPTIONAL_RULE_SUPPORT_FILES) {
+        assert.ok(!RULE_FILES.includes(supportFile), supportFile);
+    }
 });
 
 test('PROJECT_COMMAND_PLACEHOLDERS contains expected placeholders', () => {

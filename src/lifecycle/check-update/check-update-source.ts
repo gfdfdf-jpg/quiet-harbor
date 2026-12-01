@@ -9,6 +9,7 @@ import {
     type ContainedDestination
 } from '../../core/contained-filesystem';
 import { pathExists, readTextFile } from '../../core/filesystem';
+import { readTransactionBytes } from '../../core/file-transaction-journal';
 import {
     DEFAULT_NPM_TIMEOUT_MS,
     spawnStreamed,
@@ -16,7 +17,8 @@ import {
     type SpawnStreamedOptions,
     type SpawnSyncWithTimeoutOptions
 } from '../../core/subprocess';
-import { compareVersionStrings } from '../common';
+import { BUNDLE_SYNC_ITEMS, compareVersionStrings } from '../common';
+import { scanProtectedPathHashes } from '../../gates/protected-control-plane/protected-control-plane';
 import { classifyNpmDiagnostic, createLifecycleDiagnosticError } from '../update/update-diagnostics';
 import {
     buildReleaseUpdateProvenance,
@@ -36,7 +38,41 @@ import { getErrorMessage, toObjectRecord } from './check-update-utils';
 
 export const DEFAULT_PACKAGE_NAME = PRIMARY_PACKAGE_NAME;
 export const DEFAULT_UPDATE_TEMP_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_NPM_INSTALL_PROOF_BYTES = 8 * 1024 * 1024;
 const ownedUpdateTempRoots = new Map<string, ContainedDestination>();
+const verifiedRegistryAcquisitions = new WeakMap<AcquiredUpdateSource, {
+    identity: string; payload: Readonly<Record<string, string>>;
+}>();
+
+function registryAcquisitionIdentity(source: AcquiredUpdateSource): string {
+    return JSON.stringify([source.sourceType, source.sourceReference, source.sourceRoot, source.packageName,
+        source.exactPackageSpec, source.resolvedPackageVersion, source.resolvedPackageIntegrity,
+        source.releaseProvenanceStatus, source.trustPolicy, source.trustOverrideUsed]);
+}
+
+function hasMatchingNativeInstallIntegrity(tempInstallRoot: string,
+    installed: { packageName: string; packageRoot: string }, resolved: ResolvedNpmUpdateSource): boolean {
+    if (!resolved.version || !resolved.integrity) return false;
+    try {
+        const bytes = readTransactionBytes(tempInstallRoot,
+            path.join(tempInstallRoot, 'node_modules', '.package-lock.json'), MAX_NPM_INSTALL_PROOF_BYTES);
+        if (!bytes) return false;
+        const proof = toObjectRecord(JSON.parse(bytes.toString('utf8')));
+        if (proof?.lockfileVersion !== 3) return false;
+        const packageKey = path.relative(tempInstallRoot, installed.packageRoot).replace(/\\/gu, '/');
+        if (packageKey !== `node_modules/${installed.packageName}`) return false;
+        const packages = toObjectRecord(proof.packages);
+        const entry = toObjectRecord(packages?.[packageKey]);
+        return entry?.version === resolved.version && entry?.integrity === resolved.integrity;
+    } catch {
+        return false;
+    }
+}
+
+export function readVerifiedRegistryPayload(source: AcquiredUpdateSource): Record<string, string> | null {
+    const acquired = verifiedRegistryAcquisitions.get(source);
+    return acquired?.identity === registryAcquisitionIdentity(source) ? { ...acquired.payload } : null;
+}
 
 interface NpmInvocation {
     command: string;
@@ -579,6 +615,9 @@ export async function acquireUpdateSource(options: AcquireUpdateSourceOptions): 
             tempInstallRoot,
             '--no-save',
             '--ignore-scripts',
+            // Acquisition reads package payloads; npm's executable shims are never used.
+            // POSIX shims are symlinks, which creator-owned contained cleanup rejects.
+            '--bin-links=false',
             '--package-lock=false',
             '--fund=false',
             '--audit=false',
@@ -614,7 +653,7 @@ export async function acquireUpdateSource(options: AcquireUpdateSourceOptions): 
             resolvedPackageVersion: resolvedPackageSpec.version,
             resolvedPackageIntegrity: resolvedPackageSpec.integrity
         });
-        acquiredSource = {
+        const candidate: AcquiredUpdateSource = {
             sourceType: 'npm',
             sourceReference: installPackageSpec,
             diagnosticSourceReference: effectiveDiagnosticSource,
@@ -633,9 +672,21 @@ export async function acquireUpdateSource(options: AcquireUpdateSourceOptions): 
             trustOverrideSource: trustResult.overrideSource || 'none',
             diagnosticTool: diagnosticTool || 'npm',
             cleanup() {
+                verifiedRegistryAcquisitions.delete(candidate);
                 cleanupTempInstall();
             }
         };
+        if (!npmViewRunner && !npmInstallRunner && !installedPackageRootResolver
+            && trustResult.trusted && !trustResult.overridden
+            && hasMatchingNativeInstallIntegrity(tempInstallRoot, installed, resolvedPackageSpec)
+            && provenance.releaseProvenanceStatus === 'NPM_REGISTRY_INTEGRITY_RECORDED') {
+            const payload = scanProtectedPathHashes(candidate.sourceRoot, [...BUNDLE_SYNC_ITEMS], { readOnly: true, noCache: true });
+            for (const file of Object.keys(payload)) bindContainedDestination(candidate.sourceRoot, path.join(candidate.sourceRoot, file));
+            verifiedRegistryAcquisitions.set(candidate, {
+                identity: registryAcquisitionIdentity(candidate), payload: Object.freeze(payload)
+            });
+        }
+        acquiredSource = candidate;
         return acquiredSource;
     } finally {
         if (!acquiredSource) {

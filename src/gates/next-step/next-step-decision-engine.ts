@@ -1,4 +1,5 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { carryNextStepCommandExecution } from './next-step-command-execution';
 export const NEXT_STEP_DECISION_CHECKPOINT_PRECEDENCE = Object.freeze([
     'task-metadata-validation',
     'task-id-casing',
@@ -79,6 +80,7 @@ function cloneAndFreezeProjectionValue<T>(value: T, ancestors: readonly object[]
     const snapshot = Object.fromEntries(
         Object.entries(value).map(([key, entry]) => (countNextStepWork('visit:next-step-decision-engine:event:79'), [key, cloneAndFreezeProjectionValue(entry, nextAncestors)]))
     );
+    carryNextStepCommandExecution(value, snapshot);
     return Object.freeze(snapshot) as T;
 }
 

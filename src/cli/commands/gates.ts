@@ -36,6 +36,7 @@ export {
 } from './gate-flows/command-run/command-run-flow';
 
 export {
+    formatClassifyChangeConsoleOutput,
     runClassifyChangeCommand,
     runCompileGateCommand
 } from './gate-flows/compile/compile-flow';

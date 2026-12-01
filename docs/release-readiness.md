@@ -5,6 +5,14 @@ Local `TASK.md` and `TASK_DONE.md` files are intentionally gitignored operator
 queues. Static preflight does not use them. The explicit candidate GO check reads
 current `TASK.md` release-lane blockers; task status is not CI or artifact proof.
 
+## Garda 2.0 Acceptance Contract
+
+[The versioned 2.0 acceptance contract](release-2.0-acceptance.md) defines the
+S0–S7 scope, generic support versus verified combinations, exact-candidate
+criteria, RC observation period and finite 1.x support draft. Its S0 definition
+does not declare a candidate accepted. T-440-2 must close it in S7 with the
+actual evidence bundle; the static and candidate checks below remain required.
+
 ## Local Release-Input Ownership
 
 Root-anchored `.github/CODEOWNERS` rules assign `scripts/**`,
@@ -48,7 +56,7 @@ candidate. Keep the candidate directory ignored or outside the checkout.
   pack-once candidate adapter; checksums identify bytes and do not claim signing.
 - Mandatory embedded parity must inspect actual items and return PASSED.
 - Authenticated `gh api` data must show a current successful CI run for the same
-  repository and commit, with the complete reviewed Node 22.13.0/24 test matrix,
+  repository and commit, with the complete reviewed Node 24/26 test matrix,
   Linux/Windows release validation and Linux/Windows/macOS packaged/lifecycle
    smoke. Required job steps cannot be skipped, including ripgrep provisioning
    and each release job's build and embedded bootstrap. The other OS's

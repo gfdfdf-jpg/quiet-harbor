@@ -40,6 +40,12 @@ export {
     type InspectTaskEventResult
 } from './task-events-integrity';
 export {
+    isAuthenticatedTaskHistoryStatus,
+    isSignedTaskEvent,
+    signedTaskHistoryEntries,
+    signedTaskHistoryEvents
+} from './task-history-authentication';
+export {
     MAX_TASK_TIMELINE_SNAPSHOT_BYTES,
     readTaskTimelineBoundedJsonlTail,
     readTaskTimelineFileMetadataSnapshot,

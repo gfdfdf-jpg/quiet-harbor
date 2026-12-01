@@ -73,7 +73,15 @@
   "files": [
     ".gitattributes",
     "bin",
-    "dist",
+    "dist/publish-runtime-manifest.json",
+    "dist/src/bin",
+    "dist/src/garda-runtime.js",
+    "dist/src/index.js",
+    "dist/src/cli/main.js",
+    "dist/src/cli/commands/update-runtime-*.js",
+    "dist/src/core/vendor-typescript.js",
+    "dist/src/lifecycle/update-availability/update-availability-worker.js",
+    "dist/src/reports/ui/lang-packs/garda-ui-*.json",
     "package.json",
     "tsconfig.json",
     "tsconfig.node-foundation.json",
@@ -98,6 +106,7 @@
     "docs/control-plane-isolation.md",
     "docs/database/sqlite-persistence.md",
     "docs/database/sqlite-query-adoption-evidence.md",
+    "docs/doctor-selftest-design.md",
     "docs/findings-contracts.md",
     "docs/manual-ci.md",
     "docs/node-platform-foundation.md",
@@ -107,6 +116,7 @@
     "docs/parent-task-completion.md",
     "docs/provider-client-evidence.md",
     "docs/providers.md",
+    "docs/release-2.0-acceptance.md",
     "docs/release-readiness.md",
     "docs/run-methods.md",
     "docs/sbom.md",
@@ -126,7 +136,9 @@
     "typescript-eslint": "^8.59.2"
   },
   "overrides": {
-    "brace-expansion": "5.0.12"
+    "brace-expansion": "5.0.12",
+    "glob": "14.0.2",
+    "minimatch": "11.0.1"
   },
   "c8": {
     "all": true,
@@ -160,7 +172,7 @@
     "excludeAfterRemap": true
   },
   "engines": {
-    "node": "^22.13.0 || >=24.0.0"
+    "node": ">=24.0.0"
   },
   "keywords": [
     "garda",

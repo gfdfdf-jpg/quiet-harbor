@@ -1,5 +1,10 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { types } from 'node:util';
+import { cloneFrozenJson } from '../../core/immutable-json';
+import { createInvocationReadMemoKey, isInvocationReadObservationActive, memoizeInvocationRead } from '../../core/invocation-read-observation';
+import { describeProcessInputs } from '../../core/next-step-measurement';
 import { readReviewCatalogConfigFile } from '../../core/review-catalog';
 import { joinOrchestratorPath } from '../../core/orchestrator-paths';
 import { collectKnownReviewSkillIds, matchConfiguredReviewSignal } from '../../policy/effective-review-snapshot';
@@ -19,10 +24,67 @@ import { resolveTaskProfileReviewTriggerPolicy } from '../../policy/task-profile
 import { classifyChange, getClassificationConfig } from '../preflight/classify-change';
 import { isSafeOrdinaryDocumentationPath } from '../preflight/classify-change-doc-safety';
 import { isOrchestratorSourceCheckout } from '../shared/helpers';
-import { reviewRemediationDeltaInternals, type ReviewRemediationDeltaClassification, type ReviewRemediationFileDelta } from './review-remediation-delta';
+import { resolveRemediationTaskRoleConfig, reviewRemediationDeltaInternals, type ReviewRemediationDeltaClassification, type ReviewRemediationFileDelta } from './review-remediation-delta';
 import { collectReviewRemediationChangedLineEvidence } from './review-remediation-readable-diff';
+import { collectReviewRemediationDeltaBoundarySignals } from './review-remediation-scope-boundary';
 
 const TRIGGERED_REVIEW_TYPES = ['db', 'security', 'refactor', 'api', 'performance', 'infra', 'dependency', 'test'];
+
+interface RemediationScopeConfig {
+    rawConfig: ReturnType<typeof getClassificationConfig>;
+    config: ReturnType<typeof getClassificationConfig>;
+    configSha256: string | null;
+}
+const REMEDIATION_SCOPE_CONFIG = createInvocationReadMemoKey<RemediationScopeConfig>('remediation-scope-config');
+const REMEDIATION_SCOPE_CLASSIFICATION = createInvocationReadMemoKey<ReturnType<typeof classifyChange>>('remediation-scope-classification');
+
+function hasStableMemoProperties(value: object, names: readonly string[]): boolean {
+    if (types.isProxy(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return false;
+    return names.every(name => {
+        const descriptor = Object.getOwnPropertyDescriptor(value, name);
+        return descriptor ? 'value' in descriptor : !(name in value);
+    });
+}
+
+function readRemediationScopeConfig(options: {
+    repoRoot: string;
+    delta: ReviewRemediationDeltaClassification;
+    authenticatedPreflightSha256?: string;
+}, reviewTriggerPolicy: ReturnType<typeof resolveTaskProfileReviewTriggerPolicy> | undefined): RemediationScopeConfig {
+    const { delta } = options;
+    const build = (): RemediationScopeConfig => {
+        const rawConfig = getClassificationConfig(options.repoRoot);
+        for (const patterns of [rawConfig.db_trigger_regexes, rawConfig.security_trigger_regexes, rawConfig.api_trigger_regexes,
+            rawConfig.dependency_trigger_regexes, rawConfig.infra_trigger_regexes]) {
+            patterns.forEach((pattern) => new RegExp(pattern, 'i'));
+        }
+        const baseConfig = getClassificationConfig(options.repoRoot, reviewTriggerPolicy ? { reviewTriggerPolicy } : {});
+        const config = delta.task_role_preflight_text === undefined ? baseConfig : resolveRemediationTaskRoleConfig({
+            repoRoot: options.repoRoot, taskId: delta.task_id, preflightText: delta.task_role_preflight_text,
+            authenticatedPreflightHashes: options.authenticatedPreflightSha256 ? [options.authenticatedPreflightSha256] : [],
+            config: baseConfig
+        });
+        const identity = describeProcessInputs(config);
+        return { rawConfig, config, configSha256: identity.opaque ? null : createHash('sha256').update(identity.text).digest('hex') };
+    };
+    if (!isInvocationReadObservationActive()
+        || !hasStableMemoProperties(options, ['repoRoot', 'delta', 'authenticatedPreflightSha256'])
+        || !hasStableMemoProperties(delta, ['task_id', 'task_role_preflight_text'])) return build();
+    const identity = describeProcessInputs([path.resolve(options.repoRoot), reviewTriggerPolicy, delta.task_id,
+        delta.task_role_preflight_text, options.authenticatedPreflightSha256]);
+    return identity.opaque ? build() : memoizeInvocationRead(REMEDIATION_SCOPE_CONFIG, identity.text,
+        () => cloneFrozenJson(build())).value;
+}
+
+function classifyRemediationScope(repoRoot: string, files: string[], scope: RemediationScopeConfig): ReturnType<typeof classifyChange> {
+    const isSourceCheckout = isOrchestratorSourceCheckout(repoRoot);
+    const classify = () => classifyChange({ repoRoot, normalizedFiles: [...files], classificationConfig: scope.config, isSourceCheckout });
+    if (!isInvocationReadObservationActive() || !scope.configSha256 || files.some(file => typeof file !== 'string')) return classify();
+    const key = JSON.stringify([path.resolve(repoRoot), scope.configSha256, files, isSourceCheckout]);
+    return memoizeInvocationRead(REMEDIATION_SCOPE_CLASSIFICATION, key, () => cloneFrozenJson(classify())).value;
+}
 
 export function resolveRemediationRepositoryRoot(baselineArtifactPath: string): string {
     const bundleRoot = path.resolve(path.dirname(baselineArtifactPath), '../..');
@@ -82,6 +144,7 @@ export function getReviewRemediationScopeReviewTypesViolations(options: {
     repoRoot: string;
     delta: ReviewRemediationDeltaClassification;
     profilePolicySnapshot: unknown;
+    authenticatedPreflightSha256?: string;
 }): string[] {
     const { delta } = options;
     const recorded = resolveReviewRemediationScopeReviewTypes(delta.mode_policy_assessment);
@@ -90,12 +153,8 @@ export function getReviewRemediationScopeReviewTypesViolations(options: {
         const snapshot = isPlainRecord(options.profilePolicySnapshot) ? options.profilePolicySnapshot : {};
         const reviewTriggerPolicy = snapshot.review_trigger_policy === undefined ? undefined
             : resolveTaskProfileReviewTriggerPolicy(snapshot as unknown as Parameters<typeof resolveTaskProfileReviewTriggerPolicy>[0]);
-        const rawConfig = getClassificationConfig(options.repoRoot);
-        for (const patterns of [rawConfig.db_trigger_regexes, rawConfig.security_trigger_regexes, rawConfig.api_trigger_regexes,
-            rawConfig.dependency_trigger_regexes, rawConfig.infra_trigger_regexes]) {
-            patterns.forEach((pattern) => new RegExp(pattern, 'i'));
-        }
-        const config = getClassificationConfig(options.repoRoot, reviewTriggerPolicy ? { reviewTriggerPolicy } : {});
+        const scopeConfig = readRemediationScopeConfig(options, reviewTriggerPolicy);
+        const { rawConfig, config } = scopeConfig;
         if (delta.documents_only && (!delta.changed_files.length || delta.changed_files.some((file) =>
             !isSafeOrdinaryDocumentationPath(file, config) || !delta.file_deltas.some((entry) => entry.path === file
                 && ['text', 'missing'].includes(entry.baseline_status) && ['text', 'missing'].includes(entry.current_status)
@@ -103,10 +162,7 @@ export function getReviewRemediationScopeReviewTypesViolations(options: {
             return ['remediation documents-only marker does not match safe ordinary documentation paths.'];
         }
         const files = delta.documents_only ? [] : delta.changed_files;
-        const classification = files.length ? classifyChange({
-            repoRoot: options.repoRoot, normalizedFiles: [...files], classificationConfig: config,
-            isSourceCheckout: isOrchestratorSourceCheckout(options.repoRoot)
-        }) : null;
+        const classification = files.length ? classifyRemediationScope(options.repoRoot, [...files], scopeConfig) : null;
         const triggers = classification?.triggers as unknown as Record<string, unknown> ?? {};
         const changedLineEvidence = delta.documents_only ? { lines: [], redactedChangedLine: false }
             : collectReviewRemediationChangedLineEvidence(delta.readable_diff);
@@ -114,8 +170,6 @@ export function getReviewRemediationScopeReviewTypesViolations(options: {
             changedLineEvidence.lines,
             rawConfig.security_trigger_name_tokens ?? []
         );
-        const signals = collectReviewRemediationProtectedBoundarySignals({ changedFiles: files, preflight: { triggers } });
-        if (changedLineEvidence.redactedChangedLine) signals.push('secret');
         const structuralPatterns = reviewRemediationDeltaInternals.compilePatterns(
             config.test_refactor_structural_trigger_regexes, 'structural test paths');
         const fileDeltas = delta.documents_only ? [] : delta.file_deltas.map((entry) => ({
@@ -124,11 +178,25 @@ export function getReviewRemediationScopeReviewTypesViolations(options: {
                 filePath: entry.path, operation: entry.operation, changedLines: entry.changed_lines,
                 lineDeltaUnavailableReason: null, baselineStatus: entry.baseline_status, currentStatus: entry.current_status,
                 testPathRegexes: config.test_trigger_regexes, fileRoles: config.file_roles, structuralPatterns,
-                structuralThreshold: config.test_refactor_changed_lines_threshold
+                structuralThreshold: config.test_refactor_changed_lines_threshold,
+                readableLines: delta.readable_diff.pages.filter(page => page.path === entry.path).flatMap(page => page.lines)
             })
         }));
+        if (delta.task_role_preflight_text !== undefined && !delta.documents_only
+            && (delta.file_deltas.some((entry, index) => entry.category !== fileDeltas[index].category)
+                || delta.category !== reviewRemediationDeltaInternals.aggregateFileCategories(fileDeltas))) {
+            return ['remediation task-role categories do not match independently classified fix paths.'];
+        }
         const newTestsOnly = fileDeltas.length && fileDeltas.every((entry) =>
             entry.operation === 'added' && entry.category === 'leaf_test');
+        const signalInputs = { changedFiles: files, preflight: { triggers }, fileDeltas };
+        const signals = collectReviewRemediationDeltaBoundarySignals(signalInputs);
+        // Previously recorded conservative assessments remain valid with their original API owner.
+        if (delta.mode_policy_assessment?.protected_boundary_signals?.includes('api_contract') && !signals.includes('api_contract')
+            && collectReviewRemediationProtectedBoundarySignals(signalInputs).includes('api_contract')) {
+            signals.push('api_contract');
+        }
+        if (changedLineEvidence.redactedChangedLine) signals.push('secret');
         const owners = [...new Set(newTestsOnly ? [] : signals.flatMap((signal) => PROTECTED_BOUNDARY_SIGNAL_OWNERS[signal] ?? []))].sort();
         const expected = [...new Set([...owners, ...collectReviewRemediationScopeReviewTypes({
             repoRoot: options.repoRoot, triggers, fileDeltas, securityWord, scopeCategory: classification?.scope_category
@@ -146,6 +214,50 @@ export function getReviewRemediationScopeReviewTypesViolations(options: {
 interface RemediationLaneEvidenceOptions {
     repoRoot: string; taskId: string; reviewType: string; details: Record<string, unknown>;
     timingEvents: readonly ReviewTimingTrustEventLike[]; trustedReceipts: ReadonlySet<string>;
+}
+
+/**
+ * The follow-up policy of the receipt's own cycle: the task-mode profile policy snapshot carried by the signed
+ * COMPILE_GATE_PASSED event of this task that was the latest compile before the receipt was first recorded
+ * (REVIEW_RECORDED of this review type and receipt sha256), and whose preflight hash equals the receipt's preflight
+ * binding. Local compile or preflight JSON is never consulted; a compile signed after the record, or a newer compile
+ * of another preflight before it, never lends its policy. Returns undefined (per-finding, fail closed) otherwise.
+ */
+export function readReceiptCycleFollowUpPolicyPreflight(repoRoot: string, taskId: string, receipt: {
+    preflightSha256: unknown; reviewType: string; receiptSha256: unknown;
+}): Record<string, unknown> | undefined {
+    const preflightSha256 = String(receipt.preflightSha256 || '').trim().toLowerCase();
+    const receiptSha256 = String(receipt.receiptSha256 || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/u.test(preflightSha256) || !/^[0-9a-f]{64}$/u.test(receiptSha256)) return undefined;
+    type CompilePolicy = { preflightSha256: string; snapshot: Record<string, unknown> | undefined } | null;
+    let latestCompile: CompilePolicy = null as CompilePolicy;
+    let recordedUnder: CompilePolicy | undefined = undefined as CompilePolicy | undefined;
+    try {
+        const inspection = inspectTaskEventFile(
+            joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${taskId}.jsonl`)), taskId, {
+                onIntegrityEvent: (event) => {
+                    if (recordedUnder !== undefined || event.actor !== 'gate' || event.task_id !== taskId) return;
+                    const details = isPlainRecord(event.details) ? event.details : null;
+                    if (event.event_type === 'COMPILE_GATE_PASSED') {
+                        const taskMode = isPlainRecord(details?.task_mode) ? details!.task_mode : null;
+                        latestCompile = event.outcome === 'PASS' && details?.task_id === taskId ? {
+                            preflightSha256: String(details.preflight_hash_sha256 || '').toLowerCase(),
+                            snapshot: taskMode?.profile_policy_snapshot_status === 'PASS' && isPlainRecord(taskMode.profile_policy_snapshot)
+                                ? taskMode.profile_policy_snapshot : undefined
+                        } : null;
+                    } else if (event.event_type === 'REVIEW_RECORDED' && details?.review_type === receipt.reviewType
+                        && String(details.receipt_sha256 || '').toLowerCase() === receiptSha256) {
+                        recordedUnder = latestCompile;
+                    }
+                }
+            });
+        if (inspection.status !== 'PASS' && inspection.status !== 'PASS_WITH_LEGACY_PREFIX') return undefined;
+    } catch {
+        return undefined;
+    }
+    const cycle = recordedUnder as CompilePolicy | undefined;
+    return cycle && cycle.preflightSha256 === preflightSha256 && cycle.snapshot
+        ? { profile_policy_snapshot: cycle.snapshot } : undefined;
 }
 
 function hasMatchingRemediationInvocation(options: RemediationLaneEvidenceOptions,
@@ -228,7 +340,13 @@ export function readAuthenticatedRemediationLaneReceipt(options: RemediationLane
                 expectedReceiptPath: reused ? stringValue('reused_from_receipt_path') || snapshot.resolvedPath
                     : String(options.details.receipt_path || snapshot.resolvedPath),
                 expectedReceiptSha256: reused ? stringValue('reused_from_receipt_sha256') || snapshot.actualSha256!
-                    : snapshot.actualSha256!, preferSnapshot: true, allowPendingGroupedFollowUp: true
+                    : snapshot.actualSha256!, preferSnapshot: true, allowPendingGroupedFollowUp: true,
+                // A grouped follow-up is only published at completion. Without the policy the pending
+                // follow-up of a passed review reads as a missing per-finding artifact, so the PASS
+                // counts as failed and its retained semantic validation evidence is dropped.
+                authenticatedPreflight: readReceiptCycleFollowUpPolicyPreflight(options.repoRoot, options.taskId, {
+                    preflightSha256: receipt.preflight_sha256, reviewType: options.reviewType,
+                    receiptSha256: options.details.receipt_sha256 })
             }) : null;
         const authenticated = validation.valid && timingTrusted && provenance?.attestation_type === 'reviewer_invocation_attestation'
             && snapshot.actualSha256 === options.details.receipt_sha256
@@ -251,6 +369,12 @@ export function readAuthenticatedRemediationLaneReceipt(options: RemediationLane
     }
 }
 
+/** Events that open a new task, preflight or review cycle; a review recorded before one belongs to an older cycle. */
+const REMEDIATION_CYCLE_BOUNDARY_EVENT_TYPES: ReadonlySet<string> = new Set([
+    'TASK_MODE_ENTERED', 'TASK_RESET', 'TASK_DISCARDED', 'PREFLIGHT_STARTED', 'PREFLIGHT_CLASSIFIED',
+    'REVIEW_CYCLE_RESTARTED', 'COHERENT_CYCLE_RESTARTED'
+]);
+
 export function collectRemediationLaneHistory(options: {
     repoRoot: string;
     taskId: string;
@@ -264,8 +388,37 @@ export function collectRemediationLaneHistory(options: {
     const timingEvents: ReviewTimingTrustEventLike[] = [];
     const trustedReceipts = new Set<string>();
     let boundaryReached = false;
+    let classifiedPreflight: { path: string; hash: string } | null = null;
+    let authenticatedPreflightSha256: string | null = null;
+    let latestCycleBoundarySequence = 0;
+    const pathKey = (value: unknown): string => {
+        const resolved = path.resolve(options.repoRoot, String(value || ''));
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
     const integrity = inspectTaskEventFile(timelinePath, options.taskId, {
         onIntegrityEvent: (event) => {
+            if (REMEDIATION_CYCLE_BOUNDARY_EVENT_TYPES.has(String(event.event_type))) {
+                latestCycleBoundarySequence = Number(isPlainRecord(event.integrity) ? event.integrity.task_sequence : 0) || 0;
+            }
+            if (['TASK_MODE_ENTERED', 'TASK_RESET', 'TASK_DISCARDED', 'PREFLIGHT_STARTED', 'PREFLIGHT_FAILED'].includes(String(event.event_type))) {
+                classifiedPreflight = null;
+                authenticatedPreflightSha256 = null;
+            } else if (event.event_type === 'PREFLIGHT_CLASSIFIED') {
+                classifiedPreflight = event.actor === 'gate' && ['INFO', 'PASS'].includes(String(event.outcome))
+                    && isPlainRecord(event.details) && typeof event.details.output_path === 'string' && event.details.output_path
+                    ? { path: pathKey(event.details.output_path), hash: String(event.details.output_sha256 || '').toLowerCase() } : null;
+                authenticatedPreflightSha256 = null;
+            } else if (event.event_type === 'COMPILE_GATE_PASSED') {
+                authenticatedPreflightSha256 = null;
+                if (event.actor === 'gate' && event.outcome === 'PASS' && isPlainRecord(event.details) && classifiedPreflight) {
+                    const hash = String(event.details.preflight_hash_sha256 || '').toLowerCase();
+                    authenticatedPreflightSha256 = event.details.task_id === options.taskId
+                        && typeof event.details.preflight_path === 'string' && pathKey(event.details.preflight_path) === classifiedPreflight.path
+                        && /^[a-f0-9]{64}$/u.test(hash) && (!classifiedPreflight.hash || classifiedPreflight.hash === hash) ? hash : null;
+                }
+            } else if (['COMPILE_GATE_FAILED', 'COMPILE_GATE_REFUSED'].includes(String(event.event_type))) {
+                authenticatedPreflightSha256 = null;
+            }
             if (!boundaryReached && event.event_type === 'REVIEWER_INVOCATION_ATTESTED') timingEvents.push(event);
             if (event.event_type === 'REVIEW_CYCLE_RESTARTED' && isPlainRecord(event.details)
                 && isPlainRecord(event.details.authoritative_review_decision)
@@ -304,7 +457,7 @@ export function collectRemediationLaneHistory(options: {
             if (details.receipt_sha256) recordsByReceipt.set(lane + ':' + String(details.receipt_sha256), record);
         }
     });
-    return { integrity, lanes, timingEvents, trustedReceipts };
+    return { integrity, lanes, timingEvents, trustedReceipts, authenticatedPreflightSha256, latestCycleBoundarySequence };
 }
 
 /** The latest recorded review of a lane in the task timeline. */

@@ -3,6 +3,7 @@ import * as path from 'node:path';
 
 import { PRODUCT_NAME } from './launcher-constants';
 import { looksLikeSourceCheckout } from './root-discovery';
+import { BUNDLE_SOURCE_NAME, clearRuntimeBundle, loadRuntimeBundle } from './derivation-source-receipts';
 
 export interface CliMainModule {
     runCliMainWithHandling: (argv?: string[], packageRoot?: string) => Promise<void>;
@@ -102,6 +103,7 @@ function waitForRuntimeBuildLock(runtimeRoot: string, deadline: number): boolean
 }
 
 function clearRuntimeRequireCache(runtimeRoot: string): void {
+    clearRuntimeBundle(runtimeRoot);
     const normalizedRoot = path.resolve(runtimeRoot) + path.sep;
     for (const cachedPath of Object.keys(require.cache)) {
         if (path.resolve(cachedPath).startsWith(normalizedRoot)) {
@@ -130,7 +132,17 @@ function readJsonObject(filePath: string): Record<string, unknown> | null {
     }
 }
 
-function assessRuntimeManifest(runtimeRoot: string): string[] {
+/** The publication manifest, not file presence, decides bundle mode, so a removed bundle never runs leftover files. */
+function isBundledRuntime(runtimeRoot: string): boolean {
+    return isFile(path.join(runtimeRoot, BUNDLE_SOURCE_NAME))
+        || readJsonObject(getRuntimeManifestPath(runtimeRoot))?.bundle !== undefined;
+}
+
+function isUiTranslationAsset(relativePath: string): boolean {
+    return /^src\/reports\/ui\/(?:lang-packs\/garda-ui-|[a-z-]+-text\/lang\/)[a-z0-9_-]+\.json$/iu.test(relativePath);
+}
+
+function assessRuntimeManifest(runtimeRoot: string, validateUiLanguagePacks: boolean): string[] {
     const manifestPath = getRuntimeManifestPath(runtimeRoot);
     if (!fs.existsSync(manifestPath)) {
         return [];
@@ -144,6 +156,7 @@ function assessRuntimeManifest(runtimeRoot: string): string[] {
     const buildRoot = path.dirname(runtimeRoot);
     const missingFiles = manifest.files
         .filter((relativePath): relativePath is string => typeof relativePath === 'string')
+        .filter((relativePath) => validateUiLanguagePacks || !isUiTranslationAsset(relativePath))
         .filter((relativePath) => !isFile(path.join(buildRoot, ...relativePath.split('/'))));
 
     return missingFiles.slice(0, 8).map((relativePath) => (
@@ -222,14 +235,17 @@ function assessRuntimeLanguagePacks(runtimeRoot: string): string[] {
     return diagnostics;
 }
 
-export function assessRuntimeCandidate(runtimeRoot: string): RuntimeCandidateAssessment {
-    const missingRequiredFiles = SOURCE_CHECKOUT_RUNTIME_REQUIRED_FILES
+export function assessRuntimeCandidate(runtimeRoot: string, validateUiLanguagePacks = true): RuntimeCandidateAssessment {
+    const requiredFiles = isBundledRuntime(runtimeRoot)
+        ? ['index.js', path.join('cli', 'main.js'), BUNDLE_SOURCE_NAME]
+        : SOURCE_CHECKOUT_RUNTIME_REQUIRED_FILES;
+    const missingRequiredFiles = requiredFiles
         .filter((relativePath) => !isFile(path.join(runtimeRoot, relativePath)))
         .map((relativePath) => `Runtime required file is missing: ${relativePath}`);
     const diagnostics = [
         ...missingRequiredFiles,
-        ...assessRuntimeManifest(runtimeRoot),
-        ...assessRuntimeLanguagePacks(runtimeRoot)
+        ...assessRuntimeManifest(runtimeRoot, validateUiLanguagePacks),
+        ...(validateUiLanguagePacks ? assessRuntimeLanguagePacks(runtimeRoot) : [])
     ];
 
     return {
@@ -302,7 +318,13 @@ export function getRuntimeCandidates(packageRoot: string): string[] {
     return candidates;
 }
 
-export function loadCliMainModule(packageRoot: string): CliMainModule {
+function isNavigationRequest(argv: readonly string[]): boolean {
+    const [command, gate] = argv.filter(arg => arg !== '--no-color' && arg !== '--offline' && arg !== '--force-network');
+    return command?.trim() === 'next-step' || (command?.trim() === 'gate' && gate?.trim() === 'next-step');
+}
+
+export function loadCliMainModule(packageRoot: string, argv: readonly string[] = []): CliMainModule {
+    const validateUiLanguagePacks = !isNavigationRequest(argv);
     const sourceCheckout = looksLikeSourceCheckout(packageRoot);
     const runtimeCandidates = getRuntimeCandidates(packageRoot);
     if (runtimeCandidates.length === 0) {
@@ -327,7 +349,7 @@ export function loadCliMainModule(packageRoot: string): CliMainModule {
         for (let attempt = 0; attempt < RUNTIME_LOAD_MAX_ATTEMPTS; attempt += 1) {
             waitForRuntimeBuildLock(runtimeRoot, runtimeLoadDeadline);
             if (sourceCheckout) {
-                const assessment = assessRuntimeCandidate(runtimeRoot);
+                const assessment = assessRuntimeCandidate(runtimeRoot, validateUiLanguagePacks);
                 if (!assessment.ready) {
                     sourceCheckoutAssessments.push(assessment);
                     clearRuntimeRequireCache(runtimeRoot);
@@ -343,6 +365,9 @@ export function loadCliMainModule(packageRoot: string): CliMainModule {
                 }
             }
             try {
+                if (isBundledRuntime(runtimeRoot)) {
+                    return loadRuntimeBundle(runtimeRoot, 'cli/main.js') as CliMainModule;
+                }
                 return require(path.join(runtimeRoot, 'cli', 'main.js')) as CliMainModule;
             } catch (error: unknown) {
                 lastError = error;

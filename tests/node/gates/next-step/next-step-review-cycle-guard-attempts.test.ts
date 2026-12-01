@@ -401,6 +401,11 @@ describe('gates/next-step review cycle guard attempts', () => {
         });
         assert.ok(text.includes('NextGate: review-cycle-attempt-guard'));
         assert.ok(text.includes('LatestFailedReview: review_type="security"'));
+        const markBlocked = result.review_cycle_block?.operator_choice_guidance
+            .find(guidance => guidance.startsWith('mark_blocked:')) ?? '';
+        assert.match(markBlocked, /if reset is disabled.*workflow set --target-root "\." --task-reset-enabled true --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"/u);
+        assert.ok(markBlocked.includes(`gate task-reset --task-id "${TASK_ID}" --reopen --confirm --repo-root "."`));
+        assert.match(text, /mark_blocked:.*gate task-reset/u);
     });
 
     it('blocks when the latest same-key review record fails after a later unique PASS key was inserted', () => {
@@ -921,7 +926,7 @@ describe('gates/next-step review cycle guard attempts', () => {
 
             assert.equal(result.timelineValid, true);
             assert.equal(result.attempts.length, 2);
-            assert.equal(reviewDirectoryReads, 1);
+            assert.equal(reviewDirectoryReads, 0, 'Exact snapshot membership must not enumerate the review catalog');
             assert.equal(immutableSnapshotReads.get(artifactSnapshotKey), 1);
             assert.equal(immutableSnapshotReads.get(receiptSnapshotKey), 1);
         } finally {

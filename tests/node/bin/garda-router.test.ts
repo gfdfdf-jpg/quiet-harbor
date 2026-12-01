@@ -79,6 +79,144 @@ function writeHealthyRuntimeCandidate(runtimeRoot: string, runtimeId = 'runtime'
     writeUiLanguagePack(runtimeRoot, 'ru', text);
 }
 
+function copyPublicLauncher(packageRoot: string): void {
+    const publicBin = path.resolve(__dirname, '../../../../bin');
+    fs.copyFileSync(path.join(publicBin, 'garda.js'), path.join(packageRoot, 'bin/garda.js'));
+    fs.cpSync(path.join(publicBin, 'garda'), path.join(packageRoot, 'bin/garda'), { recursive: true });
+}
+
+function writeSelectedRuntime(packageRoot: string, runtimeId: string): void {
+    const runtimeRoot = path.join(packageRoot, 'dist/src');
+    writeHealthyRuntimeCandidate(runtimeRoot, runtimeId);
+    writeFile(path.join(runtimeRoot, 'cli/main.js'),
+        `exports.runCliMainWithHandling = async function (argv) {
+  process.stdout.write(JSON.stringify({ runtime: ${JSON.stringify(runtimeId)}, argv }) + '\\n');
+};\n`);
+}
+
+function runPublicLauncher(packageRoot: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) {
+    return childProcess.spawnSync(process.execPath, [path.join(packageRoot, 'bin/garda.js'), ...args], {
+        cwd, encoding: 'utf8', timeout: 30_000,
+        env: { ...process.env, GARDA_NO_DELEGATE: '', ...env }
+    });
+}
+
+for (const location of ['cwd', 'ancestor', 'target-root', 'bundle'] as const) {
+    test(`T-196 public wrapper rejects discovered runtime execution (${location})`, () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-untrusted-'));
+        try {
+            const workspaceRoot = path.join(tempRoot, 'workspace');
+            const candidateRoot = location === 'bundle' ? path.join(workspaceRoot, 'garda-agent-orchestrator') : workspaceRoot;
+            const installedRoot = path.join(tempRoot, 'global/node_modules/garda-agent-orchestrator');
+            const marker = path.join(tempRoot, 'untrusted-executed');
+            createGardaPackageRoot(candidateRoot, '9.9.9', location === 'bundle'
+                ? { deployedBundle: true } : { sourceCheckout: true });
+            writeFile(path.join(candidateRoot, 'bin/garda.js'),
+                `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'untrusted');\n`);
+            createGardaPackageRoot(installedRoot, '2.3.0');
+            copyPublicLauncher(installedRoot);
+            writeSelectedRuntime(installedRoot, 'installed');
+            const cwd = location === 'ancestor' ? path.join(candidateRoot, 'nested/deep')
+                : location === 'target-root' ? path.join(tempRoot, 'caller') : workspaceRoot;
+            fs.mkdirSync(cwd, { recursive: true });
+            const args = location === 'target-root' ? ['status', '--target-root', candidateRoot] : ['--version'];
+            const result = runPublicLauncher(installedRoot, args, cwd);
+            assert.equal(result.error, undefined);
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(fs.existsSync(marker), false, 'discovered runtime must not execute without explicit runtime selection');
+            assert.deepEqual(JSON.parse(result.stdout), { runtime: 'installed', argv: args });
+        } finally { cleanupRouterTempRoot(tempRoot); }
+    });
+}
+
+for (const kind of ['source', 'deployed'] as const) {
+    test(`T-196 public wrapper preserves explicit runtime invocation (${kind})`, () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-explicit-'));
+        try {
+            const runtimeRoot = path.join(tempRoot, 'selected');
+            const hostileRoot = path.join(tempRoot, 'hostile');
+            const marker = path.join(tempRoot, 'hostile-executed');
+            createGardaPackageRoot(runtimeRoot, '2.4.0', kind === 'source'
+                ? { sourceCheckout: true } : { deployedBundle: true });
+            copyPublicLauncher(runtimeRoot);
+            writeSelectedRuntime(runtimeRoot, kind);
+            createGardaPackageRoot(hostileRoot, '9.9.9', { sourceCheckout: true });
+            writeFile(path.join(hostileRoot, 'bin/garda.js'),
+                `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'hostile');\n`);
+            const result = runPublicLauncher(runtimeRoot, ['--version'], hostileRoot);
+            assert.equal(result.error, undefined);
+            assert.equal(result.status, 0, result.stderr);
+            assert.deepEqual(JSON.parse(result.stdout), { runtime: kind, argv: ['--version'] });
+            assert.equal(fs.existsSync(marker), false);
+        } finally { cleanupRouterTempRoot(tempRoot); }
+    });
+}
+
+test('T-196 public wrapper keeps installed execution under nested node_modules and no-delegate', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-nested-installed-'));
+    try {
+        const hostileRoot = path.join(tempRoot, 'hostile');
+        const installedRoot = path.join(hostileRoot, 'node_modules/consumer/node_modules/garda-agent-orchestrator');
+        const marker = path.join(tempRoot, 'hostile-executed');
+        createGardaPackageRoot(hostileRoot, '9.9.9', { sourceCheckout: true });
+        writeFile(path.join(hostileRoot, 'bin/garda.js'),
+            `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'hostile');\n`);
+        createGardaPackageRoot(installedRoot, '2.3.0');
+        copyPublicLauncher(installedRoot);
+        writeSelectedRuntime(installedRoot, 'installed');
+        for (const noDelegate of ['', '1']) {
+            const result = runPublicLauncher(installedRoot, ['--help'], hostileRoot, { GARDA_NO_DELEGATE: noDelegate });
+            assert.equal(result.status, 0, result.stderr);
+            assert.deepEqual(JSON.parse(result.stdout), { runtime: 'installed', argv: ['--help'] });
+            assert.equal(fs.existsSync(marker), false);
+        }
+    } finally { cleanupRouterTempRoot(tempRoot); }
+});
+
+for (const mutation of ['missing', 'unknown', 'escaped-bin'] as const) {
+    test(`T-196 public wrapper rejects invalid discovered candidate (${mutation})`, () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-invalid-candidate-'));
+        try {
+            const candidateRoot = path.join(tempRoot, 'candidate');
+            const installedRoot = path.join(tempRoot, 'global/node_modules/garda-agent-orchestrator');
+            const marker = path.join(tempRoot, 'candidate-executed');
+            createGardaPackageRoot(candidateRoot, '9.9.9', mutation === 'unknown' ? {} : { sourceCheckout: true });
+            writeFile(path.join(candidateRoot, 'bin/garda.js'),
+                `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'candidate');\n`);
+            if (mutation === 'missing') fs.rmSync(path.join(candidateRoot, 'bin/garda.js'));
+            if (mutation === 'escaped-bin') {
+                const outsideBin = path.join(tempRoot, 'outside/bin');
+                fs.mkdirSync(path.dirname(outsideBin), { recursive: true });
+                fs.renameSync(path.join(candidateRoot, 'bin'), outsideBin);
+                fs.symlinkSync(outsideBin, path.join(candidateRoot, 'bin'), process.platform === 'win32' ? 'junction' : 'dir');
+            }
+            createGardaPackageRoot(installedRoot, '2.3.0');
+            copyPublicLauncher(installedRoot);
+            writeSelectedRuntime(installedRoot, 'installed');
+            const result = runPublicLauncher(installedRoot, ['--version'], candidateRoot);
+            assert.equal(result.status, 0, result.stderr);
+            assert.deepEqual(JSON.parse(result.stdout), { runtime: 'installed', argv: ['--version'] });
+            assert.equal(fs.existsSync(marker), false);
+        } finally { cleanupRouterTempRoot(tempRoot); }
+    });
+}
+
+test('T-196 replaced discovered candidate has no retained execution grant', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-replaced-candidate-'));
+    try {
+        const candidateRoot = path.join(tempRoot, 'candidate');
+        const installedRoot = path.join(tempRoot, 'global/node_modules/garda-agent-orchestrator');
+        createGardaPackageRoot(candidateRoot, '9.9.9', { sourceCheckout: true });
+        createGardaPackageRoot(installedRoot, '2.3.0');
+        const selected = resolveDelegatedLauncherTarget(['--version'], candidateRoot,
+            path.join(installedRoot, 'bin/garda.js'), installedRoot);
+        writeFile(path.join(candidateRoot, 'bin/garda.js'), 'throw new Error("replacement must not run");\n');
+        assert.equal(selected, null, 'a discovered candidate must never retain an execution grant');
+        assert.equal(resolveDelegatedLauncherTarget(['--version'], candidateRoot,
+            path.join(installedRoot, 'bin/garda.js'), installedRoot), null);
+    } finally { cleanupRouterTempRoot(tempRoot); }
+});
+
 function waitForChildExit(child: childProcess.ChildProcess): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) {
         if (child.exitCode === 0) {
@@ -145,7 +283,7 @@ function cleanupRouterTempRoot(tempRoot: string): void {
     });
 }
 
-test('global launcher delegates to source checkout in current workspace', () => {
+test('global launcher does not grant execution to a source checkout discovered in cwd', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-source-'));
     try {
         const sourceRoot = path.join(tempRoot, 'repo');
@@ -160,13 +298,13 @@ test('global launcher delegates to source checkout in current workspace', () => 
             globalPackageRoot
         );
 
-        assert.equal(delegatedCli, path.join(sourceRoot, 'bin', 'garda.js'));
+        assert.equal(delegatedCli, null);
     } finally {
         cleanupRouterTempRoot(tempRoot);
     }
 });
 
-test('global launcher stops after delegated CLI completes', () => {
+test('global launcher runs its installed runtime instead of a discovered bundle', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-delegated-once-'));
     try {
         const workspaceRoot = path.join(tempRoot, 'workspace');
@@ -186,6 +324,7 @@ test('global launcher stops after delegated CLI completes', () => {
             path.join(globalPackageRoot, 'bin', 'garda'),
             { recursive: true }
         );
+        writeSelectedRuntime(globalPackageRoot, 'installed');
 
         const result = childProcess.spawnSync(
             process.execPath,
@@ -199,14 +338,14 @@ test('global launcher stops after delegated CLI completes', () => {
 
         assert.equal(result.error, undefined);
         assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stdout, 'delegated-only\n');
+        assert.deepEqual(JSON.parse(result.stdout), { runtime: 'installed', argv: ['status'] });
         assert.equal(result.stderr, '');
     } finally {
         cleanupRouterTempRoot(tempRoot);
     }
 });
 
-test('global launcher delegates to deployed bundle when workspace contains managed bundle', () => {
+test('global launcher does not grant execution to a discovered deployed bundle', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-bundle-'));
     try {
         const workspaceRoot = path.join(tempRoot, 'workspace');
@@ -223,7 +362,7 @@ test('global launcher delegates to deployed bundle when workspace contains manag
             globalPackageRoot
         );
 
-        assert.equal(delegatedCli, path.join(bundleRoot, 'bin', 'garda.js'));
+        assert.equal(delegatedCli, null);
     } finally {
         cleanupRouterTempRoot(tempRoot);
     }
@@ -295,7 +434,7 @@ test('global launcher ignores default-named source checkouts outside the workspa
     }
 });
 
-test('global launcher delegates to preferred deployed bundle when fallback candidates also exist', () => {
+test('global launcher does not grant execution when multiple bundle candidates exist', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-bundle-preferred-'));
     try {
         const workspaceRoot = path.join(tempRoot, 'workspace');
@@ -314,13 +453,13 @@ test('global launcher delegates to preferred deployed bundle when fallback candi
             globalPackageRoot
         );
 
-        assert.equal(delegatedCli, path.join(preferredBundleRoot, 'bin', 'garda.js'));
+        assert.equal(delegatedCli, null);
     } finally {
         cleanupRouterTempRoot(tempRoot);
     }
 });
 
-test('global launcher ignores GARDA_BUNDLE_NAME and uses the fixed deployed bundle', () => {
+test('global launcher does not grant execution through GARDA_BUNDLE_NAME', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-env-bundle-'));
     const previousBundleName = process.env.GARDA_BUNDLE_NAME;
     try {
@@ -341,7 +480,7 @@ test('global launcher ignores GARDA_BUNDLE_NAME and uses the fixed deployed bund
             globalPackageRoot
         );
 
-        assert.equal(delegatedCli, path.join(preferredBundleRoot, 'bin', 'garda.js'));
+        assert.equal(delegatedCli, null);
     } finally {
         if (previousBundleName === undefined) {
             delete process.env.GARDA_BUNDLE_NAME;
@@ -435,7 +574,7 @@ test('global launcher does not delegate when cwd is inside a non-default deploye
     }
 });
 
-test('global launcher respects explicit --target-root when cwd is outside the workspace', () => {
+test('global launcher treats explicit --target-root as data rather than execution consent', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-target-root-'));
     try {
         const callerRoot = path.join(tempRoot, 'caller');
@@ -454,7 +593,7 @@ test('global launcher respects explicit --target-root when cwd is outside the wo
             globalPackageRoot
         );
 
-        assert.equal(delegatedCli, path.join(bundleRoot, 'bin', 'garda.js'));
+        assert.equal(delegatedCli, null);
     } finally {
         cleanupRouterTempRoot(tempRoot);
     }
@@ -637,6 +776,29 @@ test('loadCliMainModule skips source-checkout runtime with missing UI language p
 
         const module = loadCliMainModule(tempRoot) as ReturnType<typeof loadCliMainModule> & { runtimeId?: string };
         assert.equal(module.runtimeId, 'node-build');
+    } finally {
+        cleanupRouterTempRoot(tempRoot);
+    }
+});
+
+test('navigator startup is independent of UI translations and still checks runtime code', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-router-navigator-ui-isolation-'));
+    try {
+        const dist = path.join(tempRoot, 'dist', 'src');
+        const fallback = path.join(tempRoot, '.node-build', 'src');
+        createGardaPackageRoot(tempRoot, '2.4.0', { sourceCheckout: true });
+        writeHealthyRuntimeCandidate(dist, 'dist');
+        writeHealthyRuntimeCandidate(fallback, 'node-build');
+        const translations = 'src/reports/ui/lang-packs/garda-ui-ru.json';
+        fs.unlinkSync(path.join(tempRoot, 'dist', translations));
+        const manifest = path.join(tempRoot, 'dist', 'publish-runtime-manifest.json');
+        writeFile(manifest, JSON.stringify({ files: ['src/index.js', translations] }));
+        const runtime = (argv: string[]) => (loadCliMainModule(tempRoot, argv) as ReturnType<typeof loadCliMainModule> & { runtimeId?: string }).runtimeId;
+        assert.equal(runtime(['next-step', 'T-001']), 'dist');
+        assert.equal(runtime(['--offline', 'gate', 'next-step', 'T-001']), 'dist');
+        assert.equal(runtime(['ui']), 'node-build');
+        writeFile(manifest, JSON.stringify({ files: ['src/index.js', translations, 'src/cli/missing.js'] }));
+        assert.equal(runtime(['next-step', 'T-001']), 'node-build');
     } finally {
         cleanupRouterTempRoot(tempRoot);
     }

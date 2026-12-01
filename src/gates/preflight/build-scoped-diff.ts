@@ -1,11 +1,12 @@
 import { filterBuildOutputScopePaths, filterUntrackedBuildOutputPaths } from '../../core/build-output-paths';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { splitNulRecords } from '../../core/git-path-output';
 import { convertToGitPathspecs, filterDiffByHunks, parseUnifiedDiff, reassembleDiff } from '../../gate-runtime/scoped-diff';
 import { withReviewArtifactLock, writeArtifactFileAtomically } from '../../gate-runtime/review-artifacts';
 import { matchAnyRegex } from '../../gate-runtime/text-utils';
-import { fileSha256, normalizePath, resolveGitRoot, resolvePathInsideRepo, stringSha256, toStringArray, toPosix } from '../shared/helpers';
+import { normalizePath, resolveGitRoot, resolvePathInsideRepo, stringSha256, toStringArray, toPosix } from '../shared/helpers';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
 import { readReviewContextChangedFiles } from '../review-context/review-context-diff';
 import {
@@ -321,6 +322,8 @@ export interface BuildScopedDiffOptions {
     repoRoot: string;
     useStaged?: boolean;
     hunkLevel?: boolean;
+    /** When set, the preflight bytes this run reads must have this digest; a newer preflight is refused before any write. */
+    expectedPreflightSha256?: string | null;
 }
 
 /**
@@ -341,7 +344,14 @@ export function buildScopedDiff(options: BuildScopedDiffOptions) {
 
     const gitRepoRoot = resolveGitRoot(repoRoot);
 
-    const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+    const preflightBytes = fs.readFileSync(preflightPath);
+    const preflightSha256 = createHash('sha256').update(preflightBytes).digest('hex');
+    const expectedPreflightSha256 = String(options.expectedPreflightSha256 || '').trim().toLowerCase();
+    if (expectedPreflightSha256 && preflightSha256 !== expectedPreflightSha256) {
+        throw new Error(`Preflight changed after this scoped diff was selected (expected sha256 ${expectedPreflightSha256}, `
+            + `found ${preflightSha256}). Nothing was written; rerun next-step.`);
+    }
+    const preflight = JSON.parse(preflightBytes.toString('utf8'));
     const detectionSource = getDetectionSource(preflight);
     const requestedSplitCheckpointRange = parseSplitCheckpointDetectionSource(detectionSource);
     const splitCheckpointScope = requestedSplitCheckpointRange
@@ -369,7 +379,6 @@ export function buildScopedDiff(options: BuildScopedDiffOptions) {
         : options.useStaged === undefined ? 'preflight_detection_source' : 'explicit_option';
     const preflightMetrics = asPlainRecord(preflight.metrics);
     const stagedBaselineTrustMetadata = getStagedBaselineTrustMetadata(preflight);
-    const preflightSha256 = fileSha256(preflightPath);
     const pathsConfig = JSON.parse(fs.readFileSync(pathsConfigPath, 'utf8'));
     const triggers = pathsConfig.triggers || {};
     const triggerRegexes = toStringArray(triggers[reviewType]);
@@ -522,6 +531,13 @@ export function buildScopedDiff(options: BuildScopedDiffOptions) {
     }
 
     withReviewArtifactLock(metadataPath, () => {
+        // A run whose preflight was refreshed while its diff was built, by advance or by hand, never publishes over
+        // the newer generation's lane artifacts.
+        const currentPreflightSha256 = createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex');
+        if (currentPreflightSha256 !== preflightSha256) {
+            throw new Error(`Preflight changed while this scoped diff was built (read sha256 ${preflightSha256}, `
+                + `found ${currentPreflightSha256}). Nothing was written; rerun next-step.`);
+        }
         writeArtifactFileAtomically(outputPath, outputPayload);
         writeArtifactFileAtomically(metadataPath, JSON.stringify(result, null, 2) + '\n');
     });

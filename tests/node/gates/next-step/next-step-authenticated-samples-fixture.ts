@@ -6,8 +6,12 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { buildTaskAuditSummary } from '../../../../src/gates/task-audit/task-audit-summary';
-import { createAuthenticatedNextStepHistoryFixture, completeAuthenticatedHistoryFixture } from './next-step-authenticated-history-fixture';
+import { createAuthenticatedNextStepHistoryFixture, completeAuthenticatedHistoryFixture,
+    type AuthenticatedHistoryFixture } from './next-step-authenticated-history-fixture';
 import { measureHistoryRoute, type HistoryRouteMeasurement } from './next-step-authenticated-budget-fixture';
+import { resolveDefaultQualityChecklistArtifactPath, resolveDefaultQualityChecklistAnswersTemplatePath } from '../../../../src/gates/quality-checklist';
+import { readQualityChecklistReadiness } from '../../../../src/gates/next-step/next-step-quality-checklist-readiness';
+import { createNextStepEffectPlanner, createNextStepEffectExecutor } from '../../../../src/gates/next-step/next-step-effects';
 
 export interface HistorySample {
     cycles: number;
@@ -23,6 +27,47 @@ function assertNoReportHistory(route: HistoryRouteMeasurement): void {
     assert.equal(route.counters['visit:audit_review_attempt_event'] || 0, 0, route.route + ':attempt-history');
 }
 
+function measureCurrentQualityRepair(state: AuthenticatedHistoryFixture): HistoryRouteMeasurement {
+    const artifactPath = resolveDefaultQualityChecklistArtifactPath(state.repoRoot, state.taskId);
+    const answersPath = resolveDefaultQualityChecklistAnswersTemplatePath(state.repoRoot, state.taskId);
+    const originalArtifact = fs.readFileSync(artifactPath);
+    const originalAnswers = fs.existsSync(answersPath) ? fs.readFileSync(answersPath) : null;
+    try {
+        fs.mkdirSync(path.dirname(answersPath), { recursive: true });
+        fs.writeFileSync(answersPath, '{unsafe canonical answers', 'utf8');
+        // Invalid current evidence forces the real checklist route even when optional cadence would skip a missing artifact.
+        fs.writeFileSync(artifactPath, '{invalid current quality artifact', 'utf8');
+        const options = { repoRoot: state.repoRoot, taskId: state.taskId, reviewsRoot: getReviewsRoot(state.repoRoot),
+            preflightPath: state.preflightPath, preflightSha256: fileSha256(state.preflightPath),
+            preflight: JSON.parse(fs.readFileSync(state.preflightPath, 'utf8')) as Record<string, unknown>,
+            workflowConfig: JSON.parse(fs.readFileSync(path.join(state.repoRoot,
+                'garda-agent-orchestrator/live/config/workflow-config.json'), 'utf8')) as Record<string, unknown> };
+        // Execute the real owner plan to publish the repair template/binding and questions;
+        // no synthetic binding event or inline success replaces native production.
+        const planner = createNextStepEffectPlanner();
+        readQualityChecklistReadiness({ ...options, effects: planner });
+        const plan = planner.pendingPlan();
+        if (plan) readQualityChecklistReadiness({ ...options, effects: createNextStepEffectExecutor(plan) });
+        const preview = readQualityChecklistReadiness({ ...options, effects: createNextStepEffectPlanner() });
+        const repairPrefix = answersPath.replace(/\\/gu, '/') + '.repair.json';
+        const selectedPath = preview.answersTemplatePath?.replace(/\\/gu, '/') || '';
+        assert.ok(selectedPath.startsWith(repairPrefix), JSON.stringify({ reason: preview.reason,
+            status: preview.status, effect: preview.effect, selectedPath, repairPrefix }));
+        const suffix = selectedPath.slice(repairPrefix.length);
+        assert.ok(suffix === '' || suffix === '.recovery.json' || /^\.recovery\.(?:[2-9]|[1-9]\d+)\.json$/u.test(suffix));
+        const measured = measureHistoryRoute(state, 'current-quality-repair');
+        assert.equal(measured.nextGate, 'quality-checklist', measured.reason);
+        assert.ok(measured.counters.verified_quality_binding_lookup > 0);
+        assert.ok(measured.counters.verified_quality_repair_lookup > 0);
+        assertNoReportHistory(measured);
+        return measured;
+    } finally {
+        fs.writeFileSync(artifactPath, originalArtifact);
+        if (originalAnswers) fs.writeFileSync(answersPath, originalAnswers);
+        else if (fs.existsSync(answersPath)) fs.unlinkSync(answersPath);
+    }
+}
+
 /** Native construction and route assertions prevent malformed evidence from satisfying the work budget. */
 export async function collectAuthenticatedHistorySamples(cycles: number, lanes = 3, proveHistory = false, onCycle?: (completed: number) => void): Promise<HistorySample[]> {
     const routes: HistoryRouteMeasurement[] = [];
@@ -36,6 +81,7 @@ export async function collectAuthenticatedHistorySamples(cycles: number, lanes =
             assert.equal(measured.nextGate, 'record-review-result');
             assertNoReportHistory(measured);
         }
+        routes.push(measureCurrentQualityRepair(active));
     }, onCycle);
     for (const required of measure(fixture, 'required-reviews-check')) {
     assert.equal(required.nextGate, 'required-reviews-check', required.reason);

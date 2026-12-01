@@ -8,8 +8,13 @@ import { assertExistingPathIdentity, bindContainedDestination, type ContainedDes
 import type { ApprovedValidationContract, ValidationFileIdentity, ValidationRecipe } from './project-validation-contract';
 import { parseProjectValidationContract } from './project-validation-recipes';
 import { validationRelativePath } from './validation-relative-path';
+import { ProjectValidationAuthorityError } from './project-validation-errors';
 
 const MAXIMUM_FILE_BYTES = 128 * 1024 * 1024;
+// Audited executables are hashed as a stream and never retained, so their bound follows real
+// toolchains (a Node 26 Linux binary is about 143 MiB) instead of the retained input bound.
+export const MAXIMUM_TOOL_BYTES = 512 * 1024 * 1024;
+const TOOL_HASH_CHUNK_BYTES = 64 * 1024;
 
 export function validationDigest(value: unknown): string {
     return createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value)).digest('hex');
@@ -64,7 +69,7 @@ function observedValidationBinding(root: string, target: string): ContainedDesti
     }).value;
 }
 
-function readInvocationValidationFile(root: string, relative: string, maximumBytes: number): ValidationFileObservation & { bytes: Buffer } {
+function readInvocationValidationFile(root: string, relative: string, maximumBytes: number, retainBytes = true): ValidationFileObservation & { bytes: Buffer } {
     const target = path.resolve(root, relative), binding = observedValidationBinding(root, target);
     const before = observedInvocationValue(readInvocationPathObservation(target)!.targetIdentity);
     const bound = binding.existing.at(-1);
@@ -77,15 +82,19 @@ function readInvocationValidationFile(root: string, relative: string, maximumByt
         assertExistingPathIdentity(binding);
         return true;
     });
-    return { bytes: content.copyBytes(), modified_ns: before.mtimeNs.toString(), changed_ns: before.ctimeNs.toString(),
+    return { bytes: retainBytes ? content.copyBytes() : Buffer.alloc(0), modified_ns: before.mtimeNs.toString(), changed_ns: before.ctimeNs.toString(),
         created_ns: before.birthtimeNs.toString(), identity: { path: relative, sha256: content.sha256, size: content.size,
             identity: before.dev + ':' + before.ino + ':' + before.birthtimeNs } };
 }
 
 export function readObservedValidationFile(root: string, relative: string, maximumBytes = MAXIMUM_FILE_BYTES): ValidationFileObservation & { bytes: Buffer } {
-    relative = validationRelativePath(relative);
     if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 0 || maximumBytes > MAXIMUM_FILE_BYTES) throw new Error('Invalid validation file byte bound');
-    if (isInvocationReadObservationActive()) return readInvocationValidationFile(root, relative, maximumBytes);
+    return readBoundValidationFile(root, relative, maximumBytes, true);
+}
+
+function readBoundValidationFile(root: string, relative: string, maximumBytes: number, retainBytes: boolean): ValidationFileObservation & { bytes: Buffer } {
+    relative = validationRelativePath(relative);
+    if (isInvocationReadObservationActive()) return readInvocationValidationFile(root, relative, maximumBytes, retainBytes);
     const target = path.resolve(root, relative);
     const binding = bindContainedDestination(root, target);
     const descriptor = fs.openSync(target, 'r');
@@ -94,21 +103,27 @@ export function readObservedValidationFile(root: string, relative: string, maxim
         const bound = binding.existing.at(-1);
         if (binding.missingAt || !bound || before.dev !== bound.dev || before.ino !== bound.ino || before.birthtimeNs !== bound.birthtimeNs) throw new Error(`Validation descriptor does not match the bound file: ${relative}`);
         if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maximumBytes)) throw new Error(`Invalid validation input or byte bound: ${relative}`);
-        const buffer = Buffer.alloc(Number(before.size) + 1);
+        // A retained read allocates one extra byte to detect growth; a streamed read hashes fixed chunks.
+        const retained = retainBytes ? Buffer.alloc(Number(before.size) + 1) : null;
+        const chunk = retained ?? Buffer.alloc(TOOL_HASH_CHUNK_BYTES);
+        const digest = createHash('sha256');
         let offset = 0;
-        while (offset < buffer.length) {
-            const count = fs.readSync(descriptor, buffer, offset, buffer.length - offset, offset);
+        while (offset <= Number(before.size)) {
+            const count = retained
+                ? fs.readSync(descriptor, retained, offset, retained.length - offset, offset)
+                : fs.readSync(descriptor, chunk, 0, chunk.length, offset);
             if (count === 0) break;
+            if (!retained) digest.update(chunk.subarray(0, count));
             offset += count;
         }
         const after = fs.fstatSync(descriptor, { bigint: true });
         assertExistingPathIdentity(binding);
         if (before.dev !== after.dev || before.ino !== after.ino || before.birthtimeNs !== after.birthtimeNs || after.nlink !== 1n
             || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || offset !== Number(before.size)) throw new Error(`Validation input changed during read: ${relative}`);
-        const bytes = buffer.subarray(0, offset);
+        const bytes = retained ? retained.subarray(0, offset) : Buffer.alloc(0);
         countNextStepWork('file_hash:' + target);
         return { bytes, modified_ns: before.mtimeNs.toString(), changed_ns: before.ctimeNs.toString(),
-            created_ns: before.birthtimeNs.toString(), identity: { path: relative, sha256: validationDigest(bytes), size: bytes.length,
+            created_ns: before.birthtimeNs.toString(), identity: { path: relative, sha256: retained ? validationDigest(bytes) : digest.digest('hex'), size: offset,
             identity: `${before.dev}:${before.ino}:${before.birthtimeNs}` } };
     } finally { fs.closeSync(descriptor); }
 }
@@ -123,7 +138,7 @@ export function readValidationInputs(root: string, recipe: ValidationRecipe): Va
 export function readValidationTool(executable: string): ValidationFileIdentity {
     if (!path.isAbsolute(executable)) throw new Error('Audited executable must be an absolute path (resolve it before admission)');
     bindContainedDestination(path.parse(executable).root, executable);
-    return { ...readValidationFile(path.dirname(executable), path.basename(executable)).identity, path: executable };
+    return { ...readBoundValidationFile(path.dirname(executable), path.basename(executable), MAXIMUM_TOOL_BYTES, false).identity, path: executable };
 }
 export function approveProjectValidationContract(repoRoot: string, value: unknown): ApprovedValidationContract {
     const contract = parseProjectValidationContract(value);
@@ -139,26 +154,26 @@ export function approveProjectValidationContract(repoRoot: string, value: unknow
     return parseApprovedValidationContract({ schema_version: 1, contract, tools, dependencies });
 }
 export function parseApprovedValidationContract(value: unknown): ApprovedValidationContract {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid approved validation contract');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ProjectValidationAuthorityError('Invalid approved validation contract');
     const raw = value as ApprovedValidationContract;
-    if (raw.schema_version !== 1 || Object.keys(raw).some((key) => !['schema_version', 'contract', 'tools', 'dependencies'].includes(key))) throw new Error('Invalid approved validation contract version or properties');
+    if (raw.schema_version !== 1 || Object.keys(raw).some((key) => !['schema_version', 'contract', 'tools', 'dependencies'].includes(key))) throw new ProjectValidationAuthorityError('Invalid approved validation contract version or properties');
     const contract = parseProjectValidationContract(raw.contract);
     for (const field of ['tools', 'dependencies'] as const) {
         const entries = raw[field];
-        if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw new Error(`Missing approved ${field}`);
+        if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw new ProjectValidationAuthorityError(`Missing approved ${field}`);
     }
     const toolIds = contract.recipes.map((recipe) => recipe.id).sort();
     const deps = [...new Set(contract.recipes.flatMap((recipe) => recipe.inputs.filter((input) => input.role === 'helper' || input.role === 'config').map((input) => input.path)))].sort();
-    if (JSON.stringify(Object.keys(raw.tools).sort()) !== JSON.stringify(toolIds) || JSON.stringify(Object.keys(raw.dependencies).sort()) !== JSON.stringify(deps)) throw new Error('Approved identities do not cover the exact contract');
+    if (JSON.stringify(Object.keys(raw.tools).sort()) !== JSON.stringify(toolIds) || JSON.stringify(Object.keys(raw.dependencies).sort()) !== JSON.stringify(deps)) throw new ProjectValidationAuthorityError('Approved identities do not cover the exact contract');
     const tools: ApprovedValidationContract['tools'] = Object.create(null) as ApprovedValidationContract['tools'];
     const dependencies: ApprovedValidationContract['dependencies'] = Object.create(null) as ApprovedValidationContract['dependencies'];
-    for (const recipe of contract.recipes) tools[recipe.id] = parseFileIdentity(raw.tools[recipe.id], recipe.executable);
+    for (const recipe of contract.recipes) tools[recipe.id] = parseFileIdentity(raw.tools[recipe.id], recipe.executable, MAXIMUM_TOOL_BYTES);
     for (const dependency of deps) dependencies[dependency] = parseFileIdentity(raw.dependencies[dependency], dependency);
     return { schema_version: 1, contract, tools, dependencies };
 }
-export function parseFileIdentity(value: ValidationFileIdentity, expectedPath: string): ValidationFileIdentity {
+export function parseFileIdentity(value: ValidationFileIdentity, expectedPath: string, maximumBytes = MAXIMUM_FILE_BYTES): ValidationFileIdentity {
     if (!value || typeof value !== 'object' || Array.isArray(value) || value.path !== expectedPath || typeof value.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(value.sha256)
-        || !Number.isSafeInteger(value.size) || value.size < 0 || value.size > MAXIMUM_FILE_BYTES || typeof value.identity !== 'string'
-        || !/^\d+:\d+:\d+$/u.test(value.identity) || Object.keys(value).some((key) => !['path', 'sha256', 'size', 'identity'].includes(key))) throw new Error('Invalid approved file identity');
+        || !Number.isSafeInteger(value.size) || value.size < 0 || value.size > maximumBytes || typeof value.identity !== 'string'
+        || !/^\d+:\d+:\d+$/u.test(value.identity) || Object.keys(value).some((key) => !['path', 'sha256', 'size', 'identity'].includes(key))) throw new ProjectValidationAuthorityError('Invalid approved file identity');
     return { path: value.path, sha256: value.sha256, size: value.size, identity: value.identity };
 }

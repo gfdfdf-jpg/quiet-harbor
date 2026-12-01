@@ -16,15 +16,16 @@ describe('runInstall — preserve/update semantics and IDE settings', () => {
 
     function assertFinalReportGuidance(bundleRoot: string) {
         for (const relativePath of [
-            'docs/agent-rules/80-task-workflow.md',
-            'skills/orchestration/SKILL.md',
-            'skills/orchestration-depth1/SKILL.md'
+            'docs/agent-rules/80-task-workflow.md'
         ]) {
             const content = fs.readFileSync(path.join(bundleRoot, 'live', relativePath), 'utf8');
             assert.ok(content.includes('Do not add an agent-authored output-compaction line'), relativePath);
             assert.ok(content.includes('diagnostic/statistics telemetry remain active'), relativePath);
             assert.ok(!content.includes('Suppressed output:'), relativePath);
             assert.ok(!content.includes('savings are reported in the implementation summary'), relativePath);
+        }
+        for (const retiredSkill of ['orchestration', 'orchestration-depth1']) {
+            assert.ok(!fs.existsSync(path.join(bundleRoot, 'live', 'skills', retiredSkill)), `${retiredSkill} is no longer shipped`);
         }
     }
 

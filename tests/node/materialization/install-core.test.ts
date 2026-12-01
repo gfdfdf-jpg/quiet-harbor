@@ -79,7 +79,7 @@ describe('runInstall — core deploy and invariants', () => {
                 }
             };
             walk(projectRoot);
-            for (const expected of ['garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
+            for (const expected of ['garda-agent-orchestrator/live/skills/code-review/SKILL.md',
                 'garda-agent-orchestrator/live/docs/agent-rules/50-structure-and-docs.md']) {
                 assert.ok(installedGuidance.includes(expected), installedGuidance.join(', '));
             }

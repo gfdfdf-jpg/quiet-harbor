@@ -46,7 +46,7 @@ const TRUSTED_RELEASE_WORKFLOW_SHA256 = '461495504bbb5a33b18bebebe6f7d85873b019b
 // permitting CRLF and canonical quoting of the exact reviewed action pins.
 const TRUSTED_SECRET_WORKFLOW_CONTRACT_SHA256 = '8bc27162b24d5f8ea37e9afcb72836ce798501d0c861867c81c5db0bdb96b0d7';
 const TRUSTED_SBOM_WORKFLOW_CONTRACT_SHA256 = 'f73eab636918fd22d13607fadcf433291095071c420c477d26f1347e934aa408';
-const TRUSTED_MANUAL_SELECTOR_SHA256 = 'cb34c3544940e746ad023a8fa4c9e6de4b789fec05e1cdef106bbb7c0da034a5';
+const TRUSTED_MANUAL_SELECTOR_SHA256 = '305986e9c52f30a70e3c9f6abc5f16d78e6d4ca60c1d1350c0496b90295f8619';
 const REVIEWED_WORKFLOW_ACTION_PINS: Readonly<Record<string, { version: string; readinessReference: string }>> = {
     'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0': {
         version: 'v7.0.0',
@@ -613,7 +613,7 @@ function validateCiRuntimeMatrixContract(repoRoot: string): { passed: boolean; d
         adapter.assertCiContract(repoRoot, false);
         return { passed: true, details: [
             'Manual-only exact-SHA CI contract verified; 22 required suite jobs plus authorization.',
-            'Linux static/test jobs; Linux/Windows release; Linux/Windows/macOS lifecycle smoke; Node 22.13.0 and 24.'
+            'Linux static/test jobs; Linux/Windows release; Linux/Windows/macOS lifecycle smoke; Node 24 and 26.'
         ] };
     } catch (error) {
         return { passed: false, details: [error instanceof Error ? error.message : 'CI contract verification failed.'] };
@@ -1230,7 +1230,7 @@ function validateReleaseReadinessContracts(repoRoot: string): ReleaseReadinessRe
         checks,
         violations,
         'ci',
-        'CI keeps release validation on Linux and Windows, Node 22.13+ and Node 24 matrices, and lifecycle update smoke on all supported OS families',
+        'CI keeps release validation on Linux and Windows, Node 24 and Node 26 matrices, and lifecycle update smoke on all supported OS families',
         ciRuntimeMatrix.passed,
         ciRuntimeMatrix.details
     );

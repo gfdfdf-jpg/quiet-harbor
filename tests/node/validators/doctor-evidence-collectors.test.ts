@@ -93,16 +93,30 @@ test('checkRuntimeMismatch fails closed when the engine range is only partially 
     assert.equal(result.warnings?.length, 0);
 });
 
-test('nodeVersionSatisfiesRange identifies Node 22.13+ and Node 24+ as the tested support matrix', () => {
-    const supportedRange = '^22.13.0 || >=24.0.0';
+test('nodeVersionSatisfiesRange accepts Node 24+ and excludes the retired Node 22 line', () => {
+    const supportedRange = '>=24.0.0';
 
-    assert.equal(nodeVersionSatisfiesRange('v22.13.0', supportedRange), true);
-    assert.equal(nodeVersionSatisfiesRange('v22.19.1', supportedRange), true);
+    assert.equal(nodeVersionSatisfiesRange('v22.13.0', supportedRange), false);
+    assert.equal(nodeVersionSatisfiesRange('v22.19.1', supportedRange), false);
     assert.equal(nodeVersionSatisfiesRange('v24.0.0', supportedRange), true);
     assert.equal(nodeVersionSatisfiesRange('v26.0.0', supportedRange), true);
     assert.equal(nodeVersionSatisfiesRange('v22.12.0', supportedRange), false);
     assert.equal(nodeVersionSatisfiesRange('v23.0.0', supportedRange), false);
     assert.equal(nodeVersionSatisfiesRange('v20.19.0', supportedRange), false);
+});
+
+test('default runtime diagnostics retain a warning for Node 22 and accept Node 24 and 26', () => {
+    const retired = checkRuntimeMismatch({ currentVersion: 'v22.19.1' });
+    assert.equal(retired.passed, true);
+    assert.equal(retired.required_range, '>=24.0.0');
+    assert.equal(retired.violations.length, 0);
+    assert.equal(retired.warnings?.length, 1);
+    assert.match(retired.warnings![0], /v22\.19\.1.*outside the tested support matrix/u);
+    for (const currentVersion of ['v24.0.0', 'v26.0.0']) {
+        const supported = checkRuntimeMismatch({ currentVersion });
+        assert.equal(supported.passed, true);
+        assert.deepEqual(supported.warnings, []);
+    }
 });
 
 test('nodeVersionSatisfiesRange fails closed for trailing comparator garbage', () => {

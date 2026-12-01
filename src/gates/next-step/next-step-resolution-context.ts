@@ -1,13 +1,12 @@
 import { measureNextStepPhase } from '../../core/next-step-measurement';
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import {
-    resolveBundleNameForTarget
-} from '../../core/constants';
+import { getNodeCliCommandForTarget } from '../../materialization/command-constants';
 import {
     assertValidTaskId
 } from '../../gate-runtime/task-events';
+import { readInvocationVerifiedEventIndex } from '../../gate-runtime/timeline/task-events-integrity';
+import { verifiedEventPosition } from '../../gate-runtime/timeline/task-verified-event-index';
 import {
     resolveEventsRoot,
     resolveReviewsRoot
@@ -16,6 +15,8 @@ import {
     isPathRealpathInsideRoot,
     normalizePath
 } from '../shared/helpers';
+import { resolveRulePackArtifactPath } from '../rule-pack/rule-pack-artifact-store';
+import { isPlainRecord } from '../../core/records';
 import {
     toRepoDisplayPath
 } from './next-step-command-formatters';
@@ -32,6 +33,8 @@ export interface NextStepOptions {
     repoRoot: string;
     eventsRoot?: string | null;
     reviewsRoot?: string | null;
+    /** The bounded validation-inspection retry the previous answer stated (`<attempt>:<content witness>`). */
+    inspectionRetry?: string | null;
 }
 
 export interface NextStepResolutionContext {
@@ -45,17 +48,17 @@ export interface NextStepResolutionContext {
     readinessArtifacts: NextStepReadinessArtifacts;
     preflightPath: string;
     rulePackPath: string;
+    rulePackCommandPath: string | null;
     preflight: Record<string, unknown> | null;
     rulePack: Record<string, unknown> | null;
     taskMode: Record<string, unknown> | null;
     preflightSha256: string | null;
     taskEventsPath: string;
+    inspectionRetry: string | null;
 }
 
 export function buildCliPrefix(repoRoot: string): string {
-    return fs.existsSync(path.join(path.resolve(repoRoot), 'bin', 'garda.js'))
-        ? 'node bin/garda.js'
-        : `node ${resolveBundleNameForTarget(repoRoot)}/bin/garda.js`;
+    return getNodeCliCommandForTarget(repoRoot);
 }
 
 function assertRuntimeRootInsideRepo(repoRoot: string, runtimeRoot: string, label: string): void {
@@ -65,6 +68,35 @@ function assertRuntimeRootInsideRepo(repoRoot: string, runtimeRoot: string, labe
     throw new Error(
         `${label} must resolve inside repo root without symlink or junction escape: ${normalizePath(runtimeRoot)}.`
     );
+}
+
+function readActiveRulePackPath(repoRoot: string, taskId: string, taskEventsPath: string, preflightPath: string): string | null {
+    const index = readInvocationVerifiedEventIndex(taskEventsPath, taskId);
+    if (!index) return null;
+    const taskMode = index.byTrimmedType.TASK_MODE_ENTERED?.at(-1);
+    const taskModePosition = taskMode && verifiedEventPosition(taskMode);
+    if (taskModePosition === undefined) return null;
+    const events = index.byTrimmedType.RULE_PACK_LOADED ?? [];
+    let selectedArtifact: string | null = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+        const event = events[i];
+        if ((verifiedEventPosition(event) ?? -1) <= taskModePosition) break;
+        if (event.actor !== 'gate' || event.outcome !== 'PASS' || !event.integrity || !isPlainRecord(event.details)) continue;
+        const { stage, artifact_path: artifact, preflight_path: preflight } = event.details;
+        if (typeof artifact !== 'string' || !artifact.trim()) continue;
+        // Classification requires TASK_ENTRY. Keep its artifact for the full route so downstream
+        // readiness can request a POST_PREFLIGHT reload there if the stages were loaded separately.
+        if (stage === 'TASK_ENTRY') {
+            selectedArtifact = artifact;
+            break;
+        }
+        if (!selectedArtifact && stage === 'POST_PREFLIGHT' && typeof preflight === 'string'
+            && path.relative(preflightPath, path.resolve(repoRoot, preflight)) === '') {
+            selectedArtifact = artifact;
+        }
+    }
+    const artifactPath = selectedArtifact ? path.resolve(repoRoot, selectedArtifact) : null;
+    return artifactPath && isPathRealpathInsideRoot(artifactPath, repoRoot, { allowMissing: true }) ? artifactPath : null;
 }
 
 export function createNextStepResolutionContext(options: NextStepOptions): NextStepResolutionContext {
@@ -79,13 +111,17 @@ export function createNextStepResolutionContext(options: NextStepOptions): NextS
     const taskModePath = resolveActiveTaskModeArtifactPath(repoRoot, eventsRoot, reviewsRoot, taskId);
     const preflightArtifactPath = path.join(reviewsRoot, `${taskId}-preflight.json`);
     const preflightCommandPath = toRepoDisplayPath(repoRoot, preflightArtifactPath);
+    const taskEventsPath = path.join(eventsRoot, `${taskId}.jsonl`);
     const readinessArtifacts = readNextStepReadinessArtifacts({
         reviewsRoot,
         taskId,
         taskModePath,
-        preflightCommandPath
+        preflightCommandPath,
+        rulePackPath: readActiveRulePackPath(repoRoot, taskId, taskEventsPath, preflightArtifactPath)
     });
     const { preflightPath, rulePackPath } = readinessArtifacts.paths;
+    const rulePackCommandPath = path.relative(resolveRulePackArtifactPath(repoRoot, taskId, ''), rulePackPath) === ''
+        ? null : toRepoDisplayPath(repoRoot, rulePackPath);
     const { preflight, rulePack, taskMode, preflightSha256 } = readinessArtifacts;
 
     return {
@@ -99,11 +135,13 @@ export function createNextStepResolutionContext(options: NextStepOptions): NextS
         readinessArtifacts,
         preflightPath,
         rulePackPath,
+        rulePackCommandPath,
         preflight,
         rulePack,
         taskMode,
         preflightSha256,
-        taskEventsPath: path.join(eventsRoot, `${taskId}.jsonl`)
+        taskEventsPath,
+        inspectionRetry: options.inspectionRetry ?? null
     };
 
     });

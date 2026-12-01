@@ -160,3 +160,33 @@ test('an older classification can reconstruct exact preflight bytes from an auth
         } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
     }
 });
+
+test('T-469: a compile-reconstructed lost preflight keeps its authenticated classified intent, not the task title', () => {
+    const intent = 'Preserve the classified wording across a compile reconstruction';
+    const f = fixture(intent);
+    try {
+        const original = fs.readFileSync(f.preflightPath, 'utf8');
+        const payload = JSON.parse(original) as Record<string, unknown>;
+        const classified = [...readTaskTimelineEvents(f.repoRoot, f.taskId)].reverse().find(event => event.event_type === 'PREFLIGHT_CLASSIFIED');
+        assert.ok(classified);
+        const legacyDetails = { ...(classified.details as Record<string, unknown>) };
+        delete legacyDetails.output_sha256;
+        appendTaskEvent(getOrchestratorRoot(f.repoRoot), f.taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', 'legacy classification', legacyDetails);
+        appendTaskEvent(getOrchestratorRoot(f.repoRoot), f.taskId, 'COMPILE_GATE_PASSED', 'PASS', 'legacy compile', {
+            preflight_path: f.preflightPath.replace(/\\/gu, '/'),
+            preflight_hash_sha256: createHash('sha256').update(original).digest('hex'),
+            preflight_detection_source: payload.detection_source,
+            scope_authorized_files: payload.authorized_files,
+            scope_changed_files: payload.changed_files
+        });
+        fs.unlinkSync(preflightSnapshotPath(f.preflightPath));
+        fs.unlinkSync(f.preflightPath);
+        const candidate = readLostPreflightSnapshot(f.repoRoot, f.taskId, f.preflightPath);
+        assert.ok(candidate);
+        assert.equal(candidate.text, null, 'the retained snapshot is gone; only the compile binding authenticates the bytes');
+        const route = resolveNextStep({ repoRoot: f.repoRoot, taskId: f.taskId });
+        assert.equal(route.next_gate, 'classify-change', route.reason);
+        const argv = splitCommandLine(route.commands[0].command);
+        assert.equal(argv[argv.indexOf('--task-intent') + 1], intent, route.commands[0].command);
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+});

@@ -105,10 +105,10 @@ See **[docs/architecture.md](docs/architecture.md)** for full list of deployed f
 Tell your agent:
 
 ```
-Execute task T-001 from TASK.md strictly through the orchestrator. Use `next-step` as the navigator before the first gate, after each suggested command, and after failures.
+Execute task T-001 from TASK.md strictly through the orchestrator. Use `next-step` as the navigator before the first gate and whenever the preceding output gives no current next action.
 ```
 
-The orchestrator navigator prints the current mandatory command, then must be consulted again after each suggested command and after failures. Do not hardcode the gate order in the task prompt; `next-step` owns routing through task-mode, preflight, compile, review, doc-impact, completion, and recovery steps based on current evidence.
+Follow the current next action printed by the navigator, composite, or gate. Consult the navigator again when the output gives no action or the workspace has changed. Do not hardcode the gate order in the task prompt; `next-step` owns routing through task-mode, preflight, compile, review, doc-impact, completion, and recovery steps based on current evidence.
 
 The first fresh main-agent execution reply should emit exactly one English start banner from the repo-owned list (`Garda captures my mind` or `Garda rewrites my code`) before any edits and list the first gates it will run.
 
@@ -218,6 +218,7 @@ garda rollback --target-root "." --to-version "<target-version>" --init-answers-
 
 `check-update` is compare-first and uses `--apply` only when you want it to perform the update.
 `update` applies the update workflow directly unless `--dry-run` is used.
+Finish any active tasks or bring them to a terminal state on the installed Garda version before applying an update. When upgrading from 1.4.4, use the Garda 2.0 launcher to apply the upgrade with this check.
 `update git` uses a git clone source explicitly; without extra flags it uses the default GitHub repository and applies the update to the current workspace.
 `rollback` without `--to-version` restores the latest saved rollback snapshot and bundle backup from the last applied update; with `--to-version` it acquires that version, syncs the bundle, and re-materializes the workspace.
 
@@ -264,7 +265,7 @@ Custom project-specific skills still live under `garda-agent-orchestrator/live/s
 
 | Component | Requirement |
 |---|---|
-| Public CLI and gate commands | Node.js 24 LTS primary; Node.js 22.13+ compatibility |
+| Public CLI and gate commands | Node.js 24+; Node 24 LTS primary, Node 26 in the test matrix |
 | Task orchestration workspace | Local Git repository with the `git` CLI available; GitHub/GitLab/other remotes are optional and do not affect local gate logic |
 
 If you work on this repository itself in IntelliJ IDEA/WebStorm, open the root `tsconfig.json`; it extends `tsconfig.node-foundation.json` and is the editor-facing project file.
@@ -276,7 +277,7 @@ If you work on this repository itself in IntelliJ IDEA/WebStorm, open the root `
 | `garda: command not found` | Global install missing or `PATH` not refreshed | Run `npm install -g garda-agent-orchestrator` and open a new terminal |
 | `npx` fetches a stale version | npm cache holds an older package | Run `npx --yes --package garda-agent-orchestrator@latest garda setup` or clear cache with `npm cache clean --force` |
 | `EACCES` / permission denied on global install | No write access to the global `node_modules` prefix | Use `sudo npm install -g …` (Linux/macOS) or fix the npm prefix directory permissions |
-| Runtime diagnostics warn about an unsupported Node.js version | Active Node version is outside `^22.13.0 || >=24.0.0` | Use Node.js 24 LTS for the primary runtime path, or Node.js 22.13+ for the compatibility line |
+| Runtime diagnostics warn about an unsupported Node.js version | Active Node version is outside `>=24.0.0` | Use Node.js 24 LTS or Node 26 for Garda 2.0; keep Garda 1.4.x for Node 22 |
 | `garda verify` fails after update | `live/` materialization is out of sync with new templates | Run `garda init --target-root "."` to re-materialize, then `garda verify` again |
 | `validate-manifest` reports duplicate keys | MANIFEST.md has repeated file entries | Remove the duplicate lines in `MANIFEST.md` and rerun `garda gate validate-manifest` |
 | Agent skips init answers and re-asks all 6 questions | `runtime/init-answers.json` missing or unreadable | Verify the file exists and the path passed to the agent matches; rerun `garda setup` if lost |

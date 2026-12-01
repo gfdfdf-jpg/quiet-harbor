@@ -4,7 +4,7 @@ import { stringSha256 } from '../../gate-runtime/hash';
 import { buildReviewContextSections, type ReviewContextSectionsResult } from '../../gate-runtime/review-context';
 import { withReviewArtifactLock } from '../../gate-runtime/review-artifacts';
 import {
-    REVIEW_CONTEXT_OPAQUE_HANDOFF_INSTRUCTION,
+    REVIEW_CONTEXT_ROUTING_OPAQUE_HANDOFF_INSTRUCTION,
     REVIEWER_CLEANUP_AFTER_RECEIPT_INSTRUCTION,
     REVIEWER_FRESH_CONTEXT_LAUNCH_INSTRUCTION,
     REVIEWER_REAL_SUBAGENT_OR_STOP_INSTRUCTION,
@@ -46,6 +46,7 @@ import { getTaskModeEvidence } from '../task-mode/task-mode';
 import {
     buildReviewContextHandoffArtifactPaths,
     buildReviewContextHandoffArtifacts,
+    buildReviewerInstructionArtifacts,
     buildReviewEvidenceManifest,
     writeReviewContextArtifactFiles
 } from './review-context-artifacts';
@@ -70,7 +71,6 @@ import {
 } from './review-context-trust-boundary-analysis';
 import { buildReviewCoverageContract } from '../review/review-coverage-ledger';
 import { resolveAuthoritativeReviewValidationObligations } from './review-context-coverage';
-import { buildReviewerTerminalContractLines } from '../review/reviewer-execution-contract';
 import { resolveReviewCoverageChangedFiles } from './review-coverage-scope';
 import {
     buildRuleContextSectionsCacheKey,
@@ -436,8 +436,17 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
     assertArtifactRealpathInsideRepo(repoRoot, promptTemplateArtifactPath, 'PromptTemplateArtifactPath', { allowMissing: true });
     assertArtifactRealpathInsideRepo(repoRoot, outputTemplateArtifactPath, 'OutputTemplateArtifactPath', { allowMissing: true });
     assertArtifactRealpathInsideRepo(repoRoot, evidenceManifestArtifactPath, 'EvidenceManifestArtifactPath', { allowMissing: true });
-    const selectedSkill = resolveCatalogReviewSkillBinding(reviewLaneBinding.skill_ids, repoRoot);
+    const selectedSkill = resolveCatalogReviewSkillBinding(reviewLaneBinding.skill_ids, repoRoot, reviewLaneBinding);
     const compileGateEvidence = readCurrentCompileGateEvidence(repoRoot, taskId);
+    const instructionArtifactOptions = {
+        reviewType,
+        selectedSkill,
+        paths: handoffArtifactPaths,
+        coverageContract,
+        reviewExecutionContract,
+        reviewLaneBinding: customReviewLaneBinding
+    };
+    const instructionArtifacts = buildReviewerInstructionArtifacts(instructionArtifactOptions);
     const taskScopeMarkdown = buildTaskScopeMarkdown({
         taskId,
         reviewType,
@@ -459,8 +468,7 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
         promptTemplateArtifactPath,
         outputTemplateArtifactPath,
         evidenceManifestArtifactPath,
-        coverageContract,
-        reviewExecutionContract
+        instructionArtifacts
     });
 
     const readFileCallback = (rulePath: string): string => {
@@ -490,22 +498,18 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
         });
         options.ruleContextSectionsCache?.set(ruleContextSectionsCacheKey, ruleContextSections);
     }
+    // Reviewer terminal and role boundaries are bound by the role prompt artifact; the reviewer prompt does not repeat them.
     const promptArtifactText = [
         taskScopeMarkdown,
-        ruleContextSections.artifact_text,
-        buildReviewerTerminalContractLines().join('\n')
+        ruleContextSections.artifact_text
     ].join('\n\n');
     const handoffArtifacts = buildReviewContextHandoffArtifacts({
-        reviewType,
-        selectedSkill,
-        paths: handoffArtifactPaths,
+        ...instructionArtifactOptions,
         ruleContextSections,
         promptArtifactText,
         stripExamplesApplied,
         stripCodeBlocksApplied,
-        coverageContract,
-        reviewExecutionContract,
-        reviewLaneBinding: customReviewLaneBinding
+        instructionArtifacts
     });
     const scopedDiffMetadataSha256 = scopedDiffMetadataPath
         && fs.existsSync(scopedDiffMetadataPath)
@@ -544,7 +548,12 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
         },
         coverageContract,
         reviewExecutionContract,
-        reviewLaneBinding: customReviewLaneBinding
+        reviewLaneBinding: customReviewLaneBinding,
+        // The same values are written below to the review context JSON, the hash-bound source the manifest names.
+        reviewContextElisionSource: {
+            full_suite_validation: fullSuiteValidationEvidence,
+            trust_boundary_analysis: trustBoundaryAnalysis
+        }
     });
     const ruleContextArtifact = {
         ...handoffArtifacts.ruleContextArtifact,
@@ -614,6 +623,8 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
         },
         ...(customReviewLaneBinding ? { review_lane: customReviewLaneBinding } : {}),
         review_execution: reviewExecutionContract,
+        ...(reviewExecutionValidationAuthority?.preserved_current_scope
+            ? { review_execution_preserved_by: reviewExecutionValidationAuthority.preserved_current_scope } : {}),
         coverage_contract: coverageContract,
         coverage_scope: {
             changed_files: coverageChangedFiles,
@@ -684,7 +695,7 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
             fresh_context_required: !!requiredReview,
             fresh_context_instruction: requiredReview ? REVIEWER_FRESH_CONTEXT_LAUNCH_INSTRUCTION : null,
             opaque_handoff_required: !!requiredReview,
-            opaque_handoff_instruction: requiredReview ? REVIEW_CONTEXT_OPAQUE_HANDOFF_INSTRUCTION : null,
+            opaque_handoff_instruction: requiredReview ? REVIEW_CONTEXT_ROUTING_OPAQUE_HANDOFF_INSTRUCTION : null,
             reviewer_session_reuse_forbidden: !!requiredReview,
             reviewer_session_reuse_note: requiredReview ? REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION : null,
             cleanup_required_after_receipt: !!requiredReview,
@@ -723,6 +734,16 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
     }
 
     withReviewArtifactLock(outputPath, () => {
+        // Routing/launch binding may have refined the generated context before its receipt was recorded.
+        // Keep those exact old bytes before a wording update replaces the canonical context. Cached bytes
+        // carry no authority by themselves; historical receipts and timeline hashes still authenticate them.
+        if (taskId) {
+            try {
+                preserveReviewContextCopy({ repoRoot, taskId, reviewType, contextPath: outputPath }, fs.readFileSync(outputPath, 'utf8'));
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+            }
+        }
         writeReviewContextArtifactFiles({
             paths: handoffArtifactPaths,
             promptArtifactText: handoffArtifacts.promptArtifactText,
@@ -730,8 +751,10 @@ export function buildReviewContext(options: BuildReviewContextOptions) {
             promptTemplateArtifactText: handoffArtifacts.promptTemplateArtifactText,
             outputTemplateArtifactText: handoffArtifacts.outputTemplateArtifactText,
             evidenceManifestText: evidenceManifestArtifact.evidenceManifestText,
+            externalizedValueFiles: evidenceManifestArtifact.externalizedValueFiles,
             outputPath,
-            reviewContextPayload: result
+            reviewContextPayload: result,
+            repoRoot
         });
         if (taskId) preserveReviewContextCopy({ repoRoot, taskId, reviewType, contextPath: outputPath },
             fs.readFileSync(outputPath, 'utf8'));

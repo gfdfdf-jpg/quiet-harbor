@@ -1,5 +1,7 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { readPreservedReviewCoverage } from '../review-remediation/test-only-review-preservation';
 import { resolveHistoricalGroupedReuseWindow } from './review-reuse-historical-window';
 import {
     buildReviewVerdictTokenSet,
@@ -18,6 +20,7 @@ import * as gateHelpers from '../shared/helpers';
 import {
     computeReviewReuseCodeScopeFingerprint,
     computeReviewRelevantScopeFingerprint,
+    computeReviewContextReuseHash,
     getReviewContextReuseContractBindingMismatch,
     resolveReviewReceiptReuseContractBindings,
     type ReviewContextReuseContractBindings
@@ -47,6 +50,8 @@ import {
     isCustomReviewLaneInSnapshot
 } from '../review-context/review-context-lane';
 import { matchesReviewPolicyLaneReuse } from './review-reuse-policy-lane';
+import { stringSha256 } from '../../gate-runtime/hash';
+import { readTaskCriteriaBinding } from '../review-context/review-context-task-criteria-binding';
 
 export interface HistoricalReviewReuseCandidate {
     telemetryReceiptPath: string;
@@ -451,9 +456,10 @@ export function validateHistoricalReviewReuseCandidate(options: {
     taskId: string;
     reviewType: string;
     preflightPayload: Record<string, unknown>;
-    previousReviewContextReuseSha256?: string | null;
     previousReviewContextText?: string | null;
     currentReviewContext?: Record<string, unknown>;
+    /** The review depth the current classification prescribes, resolved as next-step resolves it. */
+    prescribedReviewDepth?: number | null;
     timelineEvents: readonly ReviewDependencyTimelineEvent[];
     latestCompilePassSequence: number;
     nonTestReviewScope: boolean;
@@ -506,6 +512,36 @@ export function validateHistoricalReviewReuseCandidate(options: {
     }
 
     const receipt = verifiedReceipt.receipt;
+    // A mutable context saved by an earlier build is not reviewed evidence. Only previous bytes bound to the
+    // receipt may supply the criteria and the reuse hash of an accepted review; otherwise the receipt's own
+    // criteria digest and reuse hashes decide.
+    let receiptBoundPreviousContext: Record<string, unknown> | null = null;
+    const previousText = options.previousReviewContextText;
+    if (previousText && [receipt.review_context_sha256, receipt.reused_from_review_context_sha256]
+        .some(hash => normalizeReceiptSha256(hash) === stringSha256(previousText))) {
+        try {
+            const previous: unknown = JSON.parse(previousText);
+            if (isRecord(previous)) receiptBoundPreviousContext = previous;
+        } catch { /* Invalid historical context cannot authorize reuse. */ }
+    }
+    const receiptBoundPreviousReuseSha256 = receiptBoundPreviousContext
+        ? computeReviewContextReuseHash(receiptBoundPreviousContext) : null;
+    const currentCriteria = readTaskCriteriaBinding(options.currentReviewContext?.task_criteria_binding);
+    if (!currentCriteria) return { accepted: false, reason: 'current task criteria binding is missing or invalid' };
+    const receiptCriteriaSha256 = normalizeReceiptSha256(receipt.task_criteria_binding_sha256);
+    if (receipt.task_criteria_binding_sha256 != null && !receiptCriteriaSha256) {
+        return { accepted: false, reason: 'receipt-bound task criteria hash is invalid' };
+    }
+    const reviewedContextSha256 = normalizeReceiptSha256(receipt.reused_existing_review === true
+        ? receipt.reused_from_review_context_sha256 : receipt.review_context_sha256);
+    const previousCriteria = previousText && stringSha256(previousText) === reviewedContextSha256
+        ? readTaskCriteriaBinding(receiptBoundPreviousContext?.task_criteria_binding) : null;
+    const reviewedReuseSha256 = normalizeReceiptSha256(receipt.reused_existing_review === true
+        ? receipt.reused_from_review_context_reuse_sha256 : receipt.review_context_reuse_sha256);
+    const criteriaMatch = receiptCriteriaSha256
+        ? receiptCriteriaSha256 === currentCriteria.sha256
+        : previousCriteria ? previousCriteria.sha256 === currentCriteria.sha256
+            : !!reviewedReuseSha256 && [options.currentContextReuseSha256, options.currentSchema3ContextReuseSha256].includes(reviewedReuseSha256);
     const sourceReceiptSha256 = normalizeReceiptSha256(
         verifiedReceipt.receiptSha256 || options.candidate.sourceReceiptSha256
     );
@@ -517,7 +553,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
     const historicalTrustLevel = String(receipt.trust_level || '').trim().toUpperCase();
     const sourceReceiptContextSha256 = normalizeReceiptSha256(receipt.review_context_sha256);
     const sourceReceiptContextReuseSha256 = normalizeReceiptSha256(receipt.review_context_reuse_sha256)
-        || normalizeReceiptSha256(options.previousReviewContextReuseSha256);
+        || receiptBoundPreviousReuseSha256;
     const sourceReceiptReviewScopeSha256 = normalizeReceiptSha256(receipt.review_scope_sha256);
     const sourceReceiptCodeScopeSha256 = normalizeReceiptSha256(receipt.code_scope_sha256);
     const historicalProvenanceContextSha256 = historicalReviewerProvenance?.attestation_type === 'reviewer_invocation_attestation'
@@ -554,10 +590,11 @@ export function validateHistoricalReviewReuseCandidate(options: {
     const documentationReview = options.codeScopeFingerprint.documentation_review;
     const acceptableContextReuseHashes = [
         expectedContextReuseSha256,
-        // Regenerated documentation contexts are mutable; receipt-bound hashes authenticate the reviewed bytes.
+        // Only receipt-bound previous bytes count: a context that a refused build merely saved was never reviewed
+        // (R2-1, T-468). Regenerated documentation contexts are mutable, so they rely on the receipt hashes alone.
         documentationReview
             ? null
-            : String(options.previousReviewContextReuseSha256 || '').trim().toLowerCase() || null
+            : receiptBoundPreviousReuseSha256
     ].filter((value): value is string => !!value);
     const historicalSchema3ContextReuseHashMatches = !!options.currentSchema3ContextReuseSha256
         && acceptableContextReuseHashes.includes(options.currentSchema3ContextReuseSha256);
@@ -864,17 +901,30 @@ export function validateHistoricalReviewReuseCandidate(options: {
     const reviewScopeChangedAfterPriorReview = !!expectedReviewScopeSha256
         && !!currentReviewScopeSha256
         && expectedReviewScopeSha256 !== currentReviewScopeSha256;
+    const reviewsRoot = path.join(options.repoRoot, 'garda-agent-orchestrator/runtime/reviews');
+    const authenticatedEmptyCodeScope = options.nonTestReviewScope && !options.hasCurrentCodeScope
+        && !!readPreservedReviewCoverage({ repoRoot: options.repoRoot, reviewsRoot,
+            taskId: options.taskId, reviewType: options.reviewType,
+            preflightPath: path.join(reviewsRoot, `${options.taskId}-preflight.json`) });
+    // A tolerated scope mismatch may follow a depth the changed scope prescribes, never one the agent chose (T-468).
+    // The reviewer source of truth cannot change inside a task mode; criteria and contracts are checked on every path.
+    const currentReviewDepth = options.currentReviewContext?.depth;
+    const scopeTolerantDepth = typeof currentReviewDepth === 'number' && (currentReviewDepth === options.prescribedReviewDepth
+        || (!!receiptBoundPreviousContext && currentReviewDepth === receiptBoundPreviousContext.depth));
     const testOnlyDeltaContextMismatch = !contextHashMatches
         && !contextReuseHashMatches
-        && options.allowTestOnlyDeltaContextMismatch === true
+        && scopeTolerantDepth
+        && (options.allowTestOnlyDeltaContextMismatch === true || authenticatedEmptyCodeScope)
         && options.nonTestReviewScope
-        && options.hasCurrentCodeScope
-        && codeScopeStillMatches
+        && (options.hasCurrentCodeScope || authenticatedEmptyCodeScope)
+        && (codeScopeStillMatches || authenticatedEmptyCodeScope)
         && reviewScopeChangedAfterPriorReview;
     const remediationPreservedScopeMismatch = !contextHashMatches
         && !contextReuseHashMatches
+        && scopeTolerantDepth
         && !!remediationPreservedScopeMismatchReason
-        && ((options.nonTestReviewScope && options.hasCurrentCodeScope && codeScopeStillMatches)
+        && ((options.nonTestReviewScope && (options.hasCurrentCodeScope || authenticatedEmptyCodeScope)
+            && (codeScopeStillMatches || authenticatedEmptyCodeScope))
             || scopeChangedOnlyByPreservingFix);
     if (!contextHashMatches && !receiptContextReuseHashMatches) {
         const contractBindingMismatch = getReviewContextReuseContractBindingMismatch(
@@ -887,6 +937,11 @@ export function validateHistoricalReviewReuseCandidate(options: {
                 reason: contractBindingMismatch
             };
         }
+    }
+    // Compatibility hashes reconcile regenerated inputs only after the reviewed criteria are authenticated.
+    // Apply this to every acceptance path, including preserved-scope and test-only repairs.
+    if (!criteriaMatch) {
+        return { accepted: false, reason: 'receipt-bound task criteria do not match the current task criteria; every mandatory review repeats in FULL' };
     }
     if (!contextHashMatches && !contextReuseHashMatches) {
         if (testOnlyDeltaContextMismatch || remediationPreservedScopeMismatch) {
@@ -923,7 +978,7 @@ export function validateHistoricalReviewReuseCandidate(options: {
             accepted: false,
             reason:
                 `review context inputs changed (context_sha256_match=${contextHashMatches}; ` +
-                `reuse_sha256_match=${contextReuseHashMatches})`
+                `reuse_sha256_match=${contextReuseHashMatches}; scope_tolerant_depth=${scopeTolerantDepth})`
         };
     }
 

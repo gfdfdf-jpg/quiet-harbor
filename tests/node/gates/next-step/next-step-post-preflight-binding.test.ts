@@ -7,6 +7,10 @@ import { createHash } from 'node:crypto';
 import { initGitRepo } from '../git-fixtures';
 
 import { commitGitFixturePaths, resolveNextStep } from './next-step-test-support';
+import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
+import {
+    executeTaskCompositeOperation, selectTaskCompositeAction
+} from '../../../../src/cli/commands/task-composite/task-composite-actions';
 import { getWorkspaceSnapshot } from './next-step-test-support';
 import { buildRulePackArtifact } from './next-step-test-support';
 import { buildTaskModeArtifact } from './next-step-test-support';
@@ -18,6 +22,7 @@ import { bindFixtureEffectiveReviewSnapshot } from './next-step-test-support';
 import {
     seedAuthenticatedReviewerLaunchFixture
 } from './next-step-reviewer-launch-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -250,6 +255,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -287,6 +293,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -560,7 +567,134 @@ describe('gates/next-step post preflight binding', () => {
         assert.equal(result.next_gate, 'build-scoped-diff');
         assert.ok(result.reason.includes('stale preflight_sha256'));
         assert.ok(result.commands[0].command.includes('gate build-scoped-diff'));
+
+        const execution = readNextStepCommandExecution(result.commands[0]);
+        assert.equal(execution?.boundary, 'mechanical');
+        const reviewsDisplayRoot = 'garda-agent-orchestrator/runtime/reviews';
+        assert.deepEqual(execution?.operation, { operation_id: 'build-scoped-diff', arguments: {
+            task_id: TASK_ID, review_type: 'security', preflight_path: `${reviewsDisplayRoot}/${TASK_ID}-preflight.json`,
+            output_path: `${reviewsDisplayRoot}/${TASK_ID}-security-scoped.diff`,
+            metadata_path: `${reviewsDisplayRoot}/${TASK_ID}-security-scoped.json`,
+            preflight_sha256: createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex')
+        } });
+        const action = selectTaskCompositeAction(result, 'advance', null);
+        assert.equal(action.kind, 'execute');
+        // Like build-review-context, a lane preparation step runs in start and advance; finish stops before it.
+        assert.equal(selectTaskCompositeAction(result, 'start', null).kind, 'execute');
+        assert.equal(selectTaskCompositeAction(result, 'finish', null).kind, 'stop');
     });
+
+    it('lets task advance run the typed scoped-diff step so the navigator moves past it', async () => {
+        const repoRoot = makeTempRepo();
+        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'paths.json'), {
+            triggers: { security: ['^src/'] }
+        });
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, security: true });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.budget_forecast = { requested_depth: 2, effective_depth: 2, total_forecast_tokens: 1600,
+            effective_forecast_tokens: 1200, token_economy_active_for_depth: true };
+        preflight.risk_aware_depth = { compression: { scoped_diffs: true } };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        seedCompilePass(repoRoot, TASK_ID);
+        const metadataPath = path.join(reviewsRoot(repoRoot), `${TASK_ID}-security-scoped.json`);
+        assert.equal(fs.existsSync(metadataPath), false);
+
+        const before = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(before.next_gate, 'build-scoped-diff');
+        const action = selectTaskCompositeAction(before, 'advance', null);
+        assert.ok(action.kind === 'execute');
+        // A status left by an earlier command in the same process must neither fail nor pass this step.
+        const inheritedExitCode = process.exitCode;
+        process.exitCode = 1;
+        let outcome: Awaited<ReturnType<typeof executeTaskCompositeOperation>>;
+        try {
+            outcome = await executeTaskCompositeOperation(action.operation, { repoRoot, entryInputs: null });
+            assert.equal(process.exitCode, 1);
+        } finally {
+            process.exitCode = inheritedExitCode;
+        }
+        const output = outcome.outputLines.join('\n');
+        assert.equal(outcome.passed, true, output);
+        assert.ok(outcome.outputLines.some(line => line.startsWith('MetadataPath:')), output);
+        const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8')) as Record<string, unknown>;
+        assert.equal(metadata.review_type, 'security');
+
+        const after = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.notEqual(after.next_gate, 'build-scoped-diff', after.reason);
+    });
+
+    it('refuses a scoped-diff step whose preflight changed after the navigator selected it, before any write', async () => {
+        const repoRoot = makeTempRepo();
+        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'paths.json'), {
+            triggers: { security: ['^src/'] }
+        });
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, security: true });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.budget_forecast = { requested_depth: 2, effective_depth: 2, total_forecast_tokens: 1600,
+            effective_forecast_tokens: 1200, token_economy_active_for_depth: true };
+        preflight.risk_aware_depth = { compression: { scoped_diffs: true } };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        seedCompilePass(repoRoot, TASK_ID);
+        const action = selectTaskCompositeAction(resolveNextStep({ taskId: TASK_ID, repoRoot }), 'advance', null);
+        assert.ok(action.kind === 'execute');
+        writeJson(preflightPath, { ...preflight, refreshed_after_selection: true });
+
+        await assert.rejects(executeTaskCompositeOperation(action.operation, { repoRoot, entryInputs: null }),
+            /Preflight changed after this scoped diff was selected/u);
+        assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-security-scoped.json`)), false);
+        assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-security-scoped.diff`)), false);
+    });
+
+    async function assertMidBuildPreflightRefreshRefused(withSelectedDigest: boolean): Promise<void> {
+        const repoRoot = makeTempRepo();
+        const pathsConfigPath = path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'config', 'paths.json');
+        writeJson(pathsConfigPath, { triggers: { security: ['^src/'] } });
+        seedStartedTask(repoRoot, TASK_ID);
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, security: true });
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
+        preflight.budget_forecast = { requested_depth: 2, effective_depth: 2, total_forecast_tokens: 1600,
+            effective_forecast_tokens: 1200, token_economy_active_for_depth: true };
+        preflight.risk_aware_depth = { compression: { scoped_diffs: true } };
+        writeJson(preflightPath, preflight);
+        seedPostPreflightRulePack(repoRoot, TASK_ID, preflightPath);
+        seedCompilePass(repoRoot, TASK_ID);
+        const action = selectTaskCompositeAction(resolveNextStep({ taskId: TASK_ID, repoRoot }), 'advance', null);
+        assert.ok(action.kind === 'execute' && action.operation.operation_id === 'build-scoped-diff');
+        const operation = withSelectedDigest ? action.operation
+            : { ...action.operation, arguments: { ...action.operation.arguments, preflight_sha256: '' } };
+        // The gate reads its paths config after the first preflight check: refresh the preflight at that moment.
+        const mutableFs = require('node:fs') as typeof import('node:fs');
+        const originalReadFileSync = mutableFs.readFileSync;
+        let refreshed = false;
+        mutableFs.readFileSync = new Proxy(originalReadFileSync, {
+            apply(target, receiver, args: Parameters<typeof fs.readFileSync>) {
+                if (!refreshed && path.resolve(String(args[0])) === path.resolve(pathsConfigPath)) {
+                    refreshed = true;
+                    writeJson(preflightPath, { ...preflight, refreshed_during_build: true });
+                }
+                return Reflect.apply(target, receiver, args);
+            }
+        });
+        try {
+            await assert.rejects(executeTaskCompositeOperation(operation, { repoRoot, entryInputs: null }),
+                /Preflight changed while this scoped diff was built/u);
+        } finally {
+            mutableFs.readFileSync = originalReadFileSync;
+        }
+        assert.equal(refreshed, true);
+        assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-security-scoped.json`)), false);
+        assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), `${TASK_ID}-security-scoped.diff`)), false);
+    }
+
+    it('refuses to publish a scoped diff when the preflight is refreshed while the diff is being built (advance with the selected digest)',
+        () => assertMidBuildPreflightRefreshRefused(true));
+
+    it('refuses to publish a scoped diff when the preflight is refreshed while the diff is being built (a manual run without a digest)',
+        () => assertMidBuildPreflightRefreshRefused(false));
 
     it('routes stale POST_PREFLIGHT evidence back to load-rule-pack after preflight refresh', () => {
         const repoRoot = makeTempRepo();
@@ -925,6 +1059,13 @@ describe('gates/next-step post preflight binding', () => {
         artifact.stages.post_preflight.loaded_rule_hashes[normalizedExtraRulePath] = fileSha256(extraRulePath);
         artifact.stages.post_preflight.loaded_rule_count = artifact.stages.post_preflight.loaded_rule_files.length;
         writeJson(rulePackPath, artifact);
+        // The extra rule was loaded through load-rule-pack, so its event records the stage that includes it.
+        appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
+            stage: 'POST_PREFLIGHT',
+            stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
+            preflight_path: normalizeForTimeline(path.join(reviewsRoot(repoRoot), `${TASK_ID}-preflight.json`)),
+            artifact_path: normalizeForTimeline(rulePackPath)
+        });
 
         fs.writeFileSync(extraRulePath, '# Project specific rule\n\nUpdated content.\n', 'utf8');
         commitGitFixturePaths(repoRoot, [

@@ -708,7 +708,32 @@ describe('strict reuse verified event selection', () => {
             assert.equal(result.valid, true);
             samples.push(['238', '317', '442'].map(line => measured!.work[`visit:review-reuse-telemetry-strict:event:${line}`] || 0));
         }
-        assert.deepEqual(samples[0], [1, 2, 1]);
+        assert.deepEqual(samples[0], [1, 1, 1]);
         assert.deepEqual(samples[1], samples[0]);
+    });
+
+    it('selects exact receipt and invocation witnesses without visiting other typed history', t => {
+        const fixture = buildStrictReuseFixture();
+        t.after(() => fs.rmSync(fixture.input.repoRoot, { recursive: true, force: true }));
+        const samples: number[][] = [];
+        for (const cycles of [2, 16]) {
+            const events = fixture.events.flatMap(event => {
+                const details = event.details, integrity = event.integrity;
+                assert.ok(details && typeof details === 'object' && !Array.isArray(details));
+                assert.ok(integrity && typeof integrity === 'object' && !Array.isArray(integrity));
+                return [event, ...Array.from({ length: cycles }, () => ({
+                    ...event, details: { ...details, receipt_sha256: 'f'.repeat(64) },
+                    integrity: { ...integrity, event_sha256: 'e'.repeat(64) }
+                }))];
+            });
+            const indexed = buildStrictSelectionIndex(events);
+            let measured: NextStepMeasurement | undefined;
+            const result = withNextStepMeasurement(() => validateStrictReusedReviewEvidence({ ...fixture.input, events: indexed.events }),
+                value => { measured = value; });
+            assert.equal(result.valid, true);
+            assert.deepEqual(result, validateStrictReusedReviewEvidence({ ...fixture.input, events }));
+            samples.push(['238', '317', '442'].map(line => measured!.work[`visit:review-reuse-telemetry-strict:event:${line}`] || 0));
+        }
+        assert.deepEqual(samples, [[1, 1, 1], [1, 1, 1]]);
     });
 });

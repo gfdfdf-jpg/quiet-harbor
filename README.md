@@ -60,7 +60,7 @@ For a disposable prototype, a small script, or occasional edits already covered 
 
 ## Quick Start
 
-Install [Node.js](https://nodejs.org/) 24 LTS (recommended) or 22.13+ on the Node 22 line, and [Git](https://git-scm.com/). Open a terminal in the local Git repository you want Garda to manage; run `git init` first if it is a new project.
+Install [Node.js](https://nodejs.org/) 24 LTS (recommended) or 26 for Garda 2.0, and [Git](https://git-scm.com/). Node 22 users should stay on Garda 1.4.x. Open a terminal in the local Git repository you want Garda to manage; run `git init` first if it is a new project.
 
 ```shell
 npm install -g garda-agent-orchestrator
@@ -167,22 +167,23 @@ See [Update availability](docs/configuration.md#update-availability) for cache a
 
 ## Runtime Baseline
 
-- **Node.js 24 LTS is the primary runtime baseline** for the public CLI, lifecycle commands, and gate commands. Node.js 22.13+ is also supported as the compatibility runtime line.
+- **Garda 2.0 requires Node.js 24 or newer.** Node 24 LTS is the primary runtime baseline for the public CLI, lifecycle commands, and gate commands; the configured test matrix covers Node 24 and Node 26.
 - **A local Git working tree is required.** Garda uses `git status` and `git diff` from the local repository to derive task scope, dirty-worktree baselines, zero-diff evidence, protected control-plane drift, and review freshness. The hosting service does not matter: GitHub, GitLab, Bitbucket, a private server, or no remote at all are all acceptable as long as the project is a local Git repository and the `git` CLI is available.
-- **1.4.x compatibility stance:** Node 22.13+ is covered by `package.json` engines, CI matrix coverage, release validation, runtime diagnostics, and documentation. Node 24 remains the primary line.
-- **Compatibility note:** Node 23, Node 22 versions before 22.13.0, and Node 20 or older are outside the tested support matrix. Runtime diagnostics warn for those versions instead of blocking execution solely because of the Node version.
-- **Compile-first runtime contract:** `src/**/*.ts` is the source of truth, `src/bin/garda.ts` compiles into the public `bin/garda.js` launcher, and that launcher executes compiled JavaScript from `dist/src/**/*.js` or the staged `.node-build/src/**/*.js` test build. Raw `src/**/*.ts` files are never executed directly.
+- **1.4.x compatibility stance:** Garda 1.4.x retains Node 22.13+ compatibility and Node 24 as its primary runtime. Node 22 is outside the 2.0 matrix.
+- **Compatibility note:** `package.json` allows `>=24.0.0`; the configured test matrix names Node 24 and Node 26. Runtime diagnostics warn for versions below 24 instead of blocking execution solely because of the Node version.
+- **Compile-first runtime contract:** `src/**/*.ts` is the source of truth, `src/bin/garda.ts` compiles into the public `bin/garda.js` launcher, and that launcher executes the compiled runtime bundle `dist/src/garda-runtime.js` or the staged per-file `.node-build/src/**/*.js` test build. Raw `src/**/*.ts` files are never executed directly.
 - **Compiled-only npm package:** published tarballs include `dist/**`, `bin/garda.js`, templates, metadata, and public documentation, but omit the repository `src/**` and `tests/**` trees. Consumer installs do not require TypeScript, devDependencies, or a build step.
 - **Strict TypeScript means compiler-enforced typing across all maintained code paths:** `tsconfig.build.json` runs `strict:true` for `src/**/*.ts`, and the wider repo graph (`tsconfig.node-foundation.json` / `tsconfig.tests.json`) covers `src/**/*.ts`, `tests/node/**/*.ts`, and `scripts/node-foundation/**/*.ts`.
 - **Release validation is explicit:** `npm run release:preflight` runs static readiness, a short `test:release-smoke` runtime-contract suite, then the full `validate:release` proof. `npm run validate:release` still requires a clean tracked/untracked worktree, proves `build -> embedded bundle parity when present -> regular tests/coverage -> explicit package smoke -> pack/install/invoke`, and checks the worktree again before release handoff.
-- **GitHub Actions CI mirrors the release hot path with fast quality coverage:** `ci.yml` runs `typecheck`, focused test shards, `validate:release:fast` on Linux and Windows, pack/install smoke, and a cross-platform lifecycle smoke that installs from the current workflow branch instead of drifting to the repository default branch. The local release handoff remains stricter: `npm run release:preflight` ends with the full `validate:release` proof.
+- **GitHub Actions CI requires an explicitly authorized `workflow_dispatch`:** selected `ci.yml` jobs run `typecheck`, focused test shards, `validate:release:fast` on Linux and Windows, pack/install smoke, and cross-platform lifecycle smoke from the exact selected commit. Security scans and SBOM generation also require authorized manual dispatch; pushes, pull requests, tags and schedules start no repository workflows. See `docs/manual-ci.md` in the [source repository](https://github.com/Garda-Studio/garda-agent-orchestrator) for manual CI selection. The local release handoff remains stricter: `npm run release:preflight` ends with the full `validate:release` proof.
 - Root `tsconfig.json` extends `tsconfig.node-foundation.json`, so editors like IntelliJ IDEA or WebStorm can discover the repository without custom setup.
 
-| Node.js line | 1.4.x support status | Release/CI contract |
+| Node.js line | 2.0 support status | Release/CI contract |
 |---|---|---|
-| Node 24 LTS | Official primary runtime | `package.json` allows `>=24.0.0`; GitHub Actions typecheck, unit, release validation, and cross-platform smoke run on Node 24. |
-| Node 22.13+ LTS | Official compatibility runtime | `package.json` allows `^22.13.0`; GitHub Actions typecheck, unit, release validation, and cross-platform smoke run on Node 22.13+. |
-| Node 23, Node 22 before 22.13, and Node 20 or older | Untested / not officially supported | Outside the `^22.13.0 || >=24.0.0` support matrix. Doctor warns, but runtime version mismatch alone is warning-only. |
+| Node 24 LTS | Official primary runtime | Allowed by `>=24.0.0`; configured for typecheck, tests, release validation, and cross-platform smoke. |
+| Node 26 | Official test-matrix runtime | Allowed by `>=24.0.0`; configured for the same CI and release checks as Node 24. |
+| Node 22.13+ | Garda 1.4.x only | Retained by the 1.4.x line; removed from the 2.0 matrix. |
+| Other versions below Node 24 | Untested / not officially supported | Outside `>=24.0.0`. Doctor warns; runtime version mismatch alone is warning-only. |
 
 ## Documentation
 
@@ -226,7 +227,7 @@ See **[CHANGELOG.md](CHANGELOG.md)** for the complete release notes.
 - The public CLI owns the validated runtime surface for lifecycle commands and gate routes.
 - Update trust is allowlist-first by default. Any bypass for local paths or non-standard update sources must be explicit via `--trust-override --no-prompt`, and ordinary CLI flows ignore the legacy `GARDA_UPDATE_TRUST_OVERRIDE` environment variable.
 - Lock diagnostics cover task-event locks under `garda-agent-orchestrator/runtime/task-events/*.lock` and review-artifact locks under `garda-agent-orchestrator/runtime/reviews/*.lock`. Use `garda doctor --cleanup-stale-locks --dry-run` before removing stale lock directories.
-- `bin/garda.js` is a generated launcher compiled from `src/bin/garda.ts`; repository builds run from `dist/src/**/*.js`, tests can stage `.node-build/src/**/*.js`, and packaged installs invoke the same compiled contract from `node_modules`.
+- `bin/garda.js` is a generated launcher compiled from `src/bin/garda.ts`; repository builds run from the bundle `dist/src/garda-runtime.js`, tests can stage `.node-build/src/**/*.js`, and packaged installs invoke the same compiled contract from `node_modules`.
 - Root `tsconfig.json` is the editor-facing entrypoint and simply extends `tsconfig.node-foundation.json`.
 - Installer is non-destructive for existing project files outside managed blocks.
 - Commit message format is project-defined; conventional commits are optional.
@@ -239,7 +240,7 @@ GARDA is an independent open-source project for governed AI coding workflows.
 Support helps cover AI tokens, model subscriptions, release validation,
 documentation, compatibility testing, and maintenance.
 
-- Ko-fi: https://ko-fi.com/gardaworkflow
+- Ko-fi: https://ko-fi.com/gardastudio
 - Crypto: https://nowpayments.io/donation/garda
 
 ## License

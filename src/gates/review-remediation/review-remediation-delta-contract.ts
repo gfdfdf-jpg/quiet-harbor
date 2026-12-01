@@ -5,7 +5,14 @@ import * as fs from 'node:fs';
 import { lstatFileIdentitySync } from '../../core/file-stat';
 import * as path from 'node:path';
 
-import { redactSecretText, sha256RedactedJsonPayload } from '../../core/redaction';
+import {
+    hasLineEvidenceDisallowedCharacter,
+    isStableRedactedLineEvidence,
+    redactLegacyRemediationLinesForHash,
+    redactSecretText,
+    redactSensitiveData,
+    sha256RedactedJsonPayload
+} from '../../core/redaction';
 import {
     getSafeWorktreePathState,
     type SafeWorktreePathState
@@ -13,6 +20,7 @@ import {
 import { isPathInsideRoot, normalizePath } from '../shared/helpers';
 
 export const REVIEW_REMEDIATION_DELTA_BASE_SCHEMA_VERSION = 2;
+export const REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION = 2;
 export const REVIEW_REMEDIATION_DELTA_MAX_TEXT_BYTES = 1024 * 1024;
 export const REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE = 4096;
 export const REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_LINES = 16384;
@@ -34,6 +42,7 @@ export type ReviewRemediationLineAnalysis =
     | 'unreviewable'
     | 'content_size_limit_exceeded'
     | 'line_count_limit_exceeded'
+    | 'redaction_line_mismatch'
     | 'snapshot_line_budget_exceeded'
     | 'snapshot_byte_budget_exceeded'
     | 'snapshot_file_budget_exceeded';
@@ -61,6 +70,8 @@ export interface ReviewRemediationDeltaBase {
     changed_files_sha256: string;
     entries: ReviewRemediationDeltaBaseEntry[];
     entries_sha256: string;
+    /** Absent on older bases. When present, the snapshot hash binds the version. */
+    line_evidence_version?: typeof REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION;
     snapshot_sha256: string;
 }
 
@@ -80,23 +91,54 @@ function splitLinesPreservingEndings(content: string): string[] {
     if (!content) {
         return [];
     }
+    return content.match(/[^\n]*\n|[^\n]+/gu) ?? [];
+}
+
+/** The pre-T-437 split of redacted text: CRLF, LF or CR ends a line. */
+function splitReleaseLines(content: string): string[] {
+    if (!content) {
+        return [];
+    }
     return content.match(/.*?(?:\r\n|\n|\r|$)/gu)?.filter((line) => line.length > 0) ?? [];
 }
 
-function buildBoundedLineEvidence(content: Buffer): {
+export interface BoundedLineEvidence {
     lineHashes: string[];
     redactedLines: string[];
     redactionApplied: boolean;
-} | null {
+}
+
+/**
+ * releaseLineCount is the number of lines the pre-T-437 capture stored as evidence for this file, or null when
+ * it stored none. Snapshot budgets are charged by it, so the files that get evidence are always among those the
+ * release gave evidence to.
+ */
+export type BoundedLineEvidenceResult =
+    | { evidence: BoundedLineEvidence; failure: null; releaseLineCount: number }
+    | { evidence: null; failure: 'line_count_limit_exceeded' | 'redaction_line_mismatch'; releaseLineCount: number | null };
+
+export function buildBoundedLineEvidence(
+    content: Buffer,
+    redact: (text: string) => string = (text) => redactSecretText(text, { preserveLineCount: true })
+): BoundedLineEvidenceResult {
+    return buildLineEvidence(content, redact, false);
+}
+
+function buildLineEvidence(
+    content: Buffer,
+    redact: (text: string) => string,
+    legacyHashOnly: boolean
+): BoundedLineEvidenceResult {
     if (content.length === 0) {
-        return { lineHashes: [], redactedLines: [], redactionApplied: false };
+        return { evidence: { lineHashes: [], redactedLines: [], redactionApplied: false }, failure: null, releaseLineCount: 0 };
     }
+    const lineLimitExceeded: BoundedLineEvidenceResult = { evidence: null, failure: 'line_count_limit_exceeded', releaseLineCount: null };
     const lineHashes: string[] = [];
     let start = 0;
     for (let index = 0; index < content.length; index += 1) {
         if (content[index] === 0x0a) {
             if (lineHashes.length >= REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE) {
-                return null;
+                return lineLimitExceeded;
             }
             lineHashes.push(sha256Buffer(content.subarray(start, index + 1)));
             start = index + 1;
@@ -104,20 +146,32 @@ function buildBoundedLineEvidence(content: Buffer): {
     }
     if (start < content.length) {
         if (lineHashes.length >= REVIEW_REMEDIATION_DELTA_MAX_LINES_PER_FILE) {
-            return null;
+            return lineLimitExceeded;
         }
         lineHashes.push(sha256Buffer(content.subarray(start)));
     }
     const decoded = content.toString('utf8');
-    const redacted = redactSecretText(decoded, { preserveLineCount: true });
-    const redactedLines = splitLinesPreservingEndings(redacted);
-    if (redactedLines.length !== lineHashes.length) {
-        return null;
+    const redacted = redact(decoded);
+    const legacyLines = legacyHashOnly ? splitLinesPreservingEndings(redacted) : null;
+    // Earlier captures charged lines when their redacted split agreed with the raw line hashes.
+    const chargedLineCount = (legacyLines ?? splitReleaseLines(redacted)).length;
+    const releaseLineCount = chargedLineCount === lineHashes.length ? lineHashes.length : null;
+    const mismatch: BoundedLineEvidenceResult = { evidence: null, failure: 'redaction_line_mismatch', releaseLineCount };
+    // Only TAB, LF and CRLF (or a final CR) may separate text: after any other control or separator character a
+    // secret could be kept in clear inside one LF-delimited line, so such a file gets no line evidence.
+    if (releaseLineCount === null || (!legacyHashOnly && hasLineEvidenceDisallowedCharacter(decoded))) {
+        return mismatch;
+    }
+    const redactedLines = legacyLines ?? splitLinesPreservingEndings(redacted);
+    // A redaction that changes the line structure, or lines the redacting serializer would rewrite (they could not
+    // be reloaded under their hash), leave no evidence; what is kept equals the lines the release kept.
+    if (redactedLines.length !== lineHashes.length || (!legacyHashOnly && !isStableRedactedLineEvidence(redactedLines))) {
+        return mismatch;
     }
     return {
-        lineHashes,
-        redactedLines,
-        redactionApplied: redacted !== decoded
+        evidence: { lineHashes, redactedLines, redactionApplied: redacted !== decoded },
+        failure: null,
+        releaseLineCount
     };
 }
 
@@ -205,12 +259,35 @@ function readExactObservedFile(fileDescriptor: number, expectedSize: number): Bu
     return offset === expectedSize ? buffer.subarray(0, offset) : null;
 }
 
+interface BuiltEntry {
+    entry: ReviewRemediationDeltaBaseEntry;
+    bytes_read: number;
+    redacted_bytes?: number;
+    /** Lines the release capture charged to the snapshot line budget for this file. */
+    charged_lines?: number;
+    /** The release capture found this file over the remaining line budget, which ends line evidence for the rest. */
+    exhausts_line_budget?: boolean;
+}
+
+/** What the release capture charged a file to the snapshot line budget: its evidence lines, or the rest of the budget. */
+function releaseLineCharge(
+    releaseLineCount: number | null,
+    remainingSnapshotLines: number
+): { charged_lines: number; exhausts_line_budget: boolean } {
+    if (releaseLineCount === null) return { charged_lines: 0, exhausts_line_budget: false };
+    return releaseLineCount > remainingSnapshotLines
+        ? { charged_lines: 0, exhausts_line_budget: true }
+        : { charged_lines: releaseLineCount, exhausts_line_budget: false };
+}
+
 function buildEntry(
     repoRoot: string,
     relativeFile: string,
     remainingSnapshotLines: number,
-    remainingSnapshotBytes: number
-): { entry: ReviewRemediationDeltaBaseEntry; bytes_read: number } {
+    remainingSnapshotBytes: number,
+    remainingRedactedBytes: number,
+    legacyHashOnly: boolean
+): BuiltEntry {
     const normalizedPath = normalizePath(relativeFile);
     const resolvedFile = resolveRepoFile(repoRoot, normalizedPath);
     if (!resolvedFile) {
@@ -367,8 +444,10 @@ function buildEntry(
             line_analysis: 'not_text'
         }, bytes_read: fileSize };
     }
-    const lineEvidence = buildBoundedLineEvidence(content);
-    if (!lineEvidence) {
+    const lineResult = legacyHashOnly
+        ? buildLineEvidence(content, redactLegacyRemediationLinesForHash, true)
+        : buildBoundedLineEvidence(content);
+    if (lineResult.failure !== null) {
         return { entry: {
             path: normalizedPath,
             status: symbolicLink ? 'symbolic_link' : 'text',
@@ -380,10 +459,13 @@ function buildEntry(
             redacted_lines_sha256: null,
             redaction_applied: false,
             line_count: null,
-            line_analysis: 'line_count_limit_exceeded'
-        }, bytes_read: fileSize };
+            line_analysis: lineResult.failure
+        }, bytes_read: fileSize, ...releaseLineCharge(lineResult.releaseLineCount, remainingSnapshotLines) };
     }
-    if (lineEvidence.lineHashes.length > remainingSnapshotLines) {
+    const lineEvidence = lineResult.evidence;
+    // New evidence follows the validator's redacted-byte cap. The old digest used only source-byte and line budgets.
+    const redactedBytes = Buffer.byteLength(lineEvidence.redactedLines.join(''), 'utf8');
+    if (lineEvidence.lineHashes.length > remainingSnapshotLines || (!legacyHashOnly && redactedBytes > remainingRedactedBytes)) {
         return { entry: {
             path: normalizedPath,
             status: symbolicLink ? 'symbolic_link' : 'text',
@@ -396,7 +478,7 @@ function buildEntry(
             redaction_applied: false,
             line_count: null,
             line_analysis: 'snapshot_line_budget_exceeded'
-        }, bytes_read: fileSize };
+        }, bytes_read: fileSize, ...releaseLineCharge(lineResult.releaseLineCount, remainingSnapshotLines) };
     }
     return { entry: {
         path: normalizedPath,
@@ -410,17 +492,19 @@ function buildEntry(
         redaction_applied: lineEvidence.redactionApplied,
         line_count: lineEvidence.lineHashes.length,
         line_analysis: 'available'
-    }, bytes_read: fileSize };
+    }, bytes_read: fileSize, redacted_bytes: redactedBytes, charged_lines: lineEvidence.lineHashes.length };
 }
 
-export function buildReviewRemediationDeltaBase(options: {
+interface DeltaSnapshotOptions {
     repoRoot: string;
     taskId: string;
     reviewType: string;
     reviewTreeStateSha256: string;
     changedFiles: readonly string[];
     deferSnapshotPath?: (filePath: string) => boolean;
-}): ReviewRemediationDeltaBase {
+}
+
+function captureDeltaSnapshot(options: DeltaSnapshotOptions, legacyHashOnly: boolean) {
     if (options.changedFiles.length > REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_FILES) {
         throw new Error(
             `Review remediation delta snapshot accepts at most ${REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_FILES} changed files.`
@@ -429,33 +513,74 @@ export function buildReviewRemediationDeltaBase(options: {
     const changedFiles = normalizeChangedFiles(options.changedFiles);
     let remainingSnapshotLines = REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_LINES;
     let remainingSnapshotBytes = REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_BYTES;
+    let remainingRedactedBytes = REVIEW_REMEDIATION_DELTA_MAX_SNAPSHOT_BYTES;
     const snapshotOrder = options.deferSnapshotPath
         ? [...changedFiles.filter((file) => !options.deferSnapshotPath!(file)), ...changedFiles.filter(options.deferSnapshotPath)]
         : changedFiles;
     const entries = snapshotOrder.map((file) => {
-        const built = buildEntry(options.repoRoot, file, remainingSnapshotLines, remainingSnapshotBytes);
+        const built = buildEntry(options.repoRoot, file, remainingSnapshotLines, remainingSnapshotBytes,
+            remainingRedactedBytes, legacyHashOnly);
         const entry = built.entry;
-        remainingSnapshotLines -= entry.line_hashes?.length || 0;
+        // Lines are charged as the release capture charged them, even for a file whose evidence is now withheld,
+        // so withholding evidence never frees budget for a file the release gave none.
+        remainingSnapshotLines -= built.charged_lines ?? 0;
         remainingSnapshotBytes -= built.bytes_read;
-        if (entry.line_analysis === 'snapshot_line_budget_exceeded') {
+        remainingRedactedBytes -= built.redacted_bytes ?? 0;
+        if (built.exhausts_line_budget) {
             remainingSnapshotLines = 0;
         }
         return entry;
     }).sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
-    const base = {
+    return {
         schema_version: REVIEW_REMEDIATION_DELTA_BASE_SCHEMA_VERSION,
         task_id: String(options.taskId || '').trim(),
         review_type: String(options.reviewType || '').trim().toLowerCase(),
         review_tree_state_sha256: String(options.reviewTreeStateSha256 || '').trim().toLowerCase(),
         changed_files: changedFiles,
         changed_files_sha256: sha256Text(changedFiles.join('\n')),
-        entries,
-        entries_sha256: sha256RedactedJsonPayload(entries)
+        entries
+    } as const;
+}
+
+export function buildReviewRemediationDeltaBase(options: DeltaSnapshotOptions): ReviewRemediationDeltaBase {
+    const snapshot = captureDeltaSnapshot(options, false);
+    const base = {
+        ...snapshot,
+        entries_sha256: sha256RedactedJsonPayload(snapshot.entries),
+        line_evidence_version: REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION
     } as const;
     return {
         ...base,
         snapshot_sha256: sha256RedactedJsonPayload(base)
     };
+}
+
+/** Compare a recorded 2.0 snapshot without exposing its historical line evidence to callers. */
+export function matchesLegacyReviewRemediationSnapshot(options: DeltaSnapshotOptions, recordedSha256: string): boolean {
+    const snapshot = captureDeltaSnapshot(options, true);
+    const redactedEntries = snapshot.entries.map(entry => {
+        const redacted = redactSensitiveData({ ...entry, redacted_lines: null }) as Record<string, unknown>;
+        const lines = entry.redacted_lines;
+        // The old serializer used text stability alone for this field.
+        if (lines !== null) {
+            const joined = lines.join('');
+            redacted.redacted_lines = redactSecretText(joined) === joined && lines.every(line => redactSecretText(line) === line)
+                ? lines : lines.map(() => '<redacted>');
+        }
+        return redacted;
+    });
+    const payload = redactSensitiveData({ ...snapshot, entries: null,
+        entries_sha256: sha256Text(`${JSON.stringify(redactedEntries, null, 2)}\n`) }) as Record<string, unknown>;
+    payload.entries = redactedEntries;
+    return sha256Text(`${JSON.stringify(payload, null, 2)}\n`) === recordedSha256;
+}
+
+/**
+ * Whether a delta base carries aligned line evidence. Only deciding a new DELTA (the classifier) requires it; a DELTA
+ * decided, built, launched or finished before the update completes as the earlier release would have completed it.
+ */
+export function hasAlignedLineEvidence(base: { line_evidence_version?: unknown }): boolean {
+    return base.line_evidence_version === REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION;
 }
 
 export function getReviewRemediationDeltaBaseViolations(
@@ -473,6 +598,9 @@ export function getReviewRemediationDeltaBaseViolations(
     const base = value as Partial<ReviewRemediationDeltaBase>;
     if (base.schema_version !== REVIEW_REMEDIATION_DELTA_BASE_SCHEMA_VERSION) {
         violations.push(`delta_base.schema_version must be ${REVIEW_REMEDIATION_DELTA_BASE_SCHEMA_VERSION}.`);
+    }
+    if (base.line_evidence_version !== undefined && !hasAlignedLineEvidence(base)) {
+        violations.push(`delta_base.line_evidence_version must be ${REVIEW_REMEDIATION_DELTA_LINE_EVIDENCE_VERSION} when present.`);
     }
     if (!String(base.task_id || '').trim()) {
         violations.push('delta_base.task_id is required.');
@@ -540,6 +668,7 @@ export function getReviewRemediationDeltaBaseViolations(
             'unreviewable',
             'content_size_limit_exceeded',
             'line_count_limit_exceeded',
+            'redaction_line_mismatch',
             'snapshot_line_budget_exceeded',
             'snapshot_byte_budget_exceeded',
             'snapshot_file_budget_exceeded'
@@ -586,7 +715,8 @@ export function getReviewRemediationDeltaBaseViolations(
             if (!Array.isArray(entry.redacted_lines)) {
                 violations.push(`delta_base.entries[${index}].redacted_lines must accompany line_hashes.`);
             } else {
-                redactedTextBytes += Buffer.byteLength(entry.redacted_lines.join(''), 'utf8');
+                const redactedText = entry.redacted_lines.join('');
+                redactedTextBytes += Buffer.byteLength(redactedText, 'utf8');
                 if (!Array.isArray(entry.line_hashes) || entry.redacted_lines.length !== entry.line_hashes.length) {
                     violations.push(`delta_base.entries[${index}].redacted_lines must match line_hashes length.`);
                 }
@@ -594,8 +724,11 @@ export function getReviewRemediationDeltaBaseViolations(
                     violations.push(`delta_base.entries[${index}].redacted_lines must contain only strings.`);
                 } else if (entry.redacted_lines.some((line) => redactSecretText(line) !== line)) {
                     violations.push(`delta_base.entries[${index}].redacted_lines contains unredacted secret-like text.`);
+                } else if (hasLineEvidenceDisallowedCharacter(redactedText)
+                    || entry.redacted_lines.some((line) => hasLineEvidenceDisallowedCharacter(line))) {
+                    violations.push(`delta_base.entries[${index}].redacted_lines contains a control or line separator character outside the line evidence allowlist.`);
                 }
-                if (entry.redacted_lines_sha256 !== sha256Text(entry.redacted_lines.join(''))) {
+                if (entry.redacted_lines_sha256 !== sha256Text(redactedText)) {
                     violations.push(`delta_base.entries[${index}].redacted_lines_sha256 does not match redacted_lines.`);
                 }
             }
@@ -615,7 +748,10 @@ export function getReviewRemediationDeltaBaseViolations(
     if (JSON.stringify(entryPaths) !== JSON.stringify(changedFiles)) {
         violations.push('delta_base entries must match changed_files exactly and in order.');
     }
-    if (base.entries_sha256 !== sha256RedactedJsonPayload(base.entries)) {
+    // Both seals contain the same entries. Redact them once, preserving the existing
+    // two independently serialized payloads and their exact hash format.
+    const redactedEntries = redactSensitiveData(base.entries);
+    if (base.entries_sha256 !== sha256Text(`${JSON.stringify(redactedEntries, null, 2)}\n`)) {
         violations.push('delta_base.entries_sha256 does not match entries.');
     }
     const snapshotPayload = {
@@ -626,9 +762,12 @@ export function getReviewRemediationDeltaBaseViolations(
         changed_files: base.changed_files,
         changed_files_sha256: base.changed_files_sha256,
         entries: base.entries,
-        entries_sha256: base.entries_sha256
+        entries_sha256: base.entries_sha256,
+        ...(base.line_evidence_version === undefined ? {} : { line_evidence_version: base.line_evidence_version })
     };
-    if (base.snapshot_sha256 !== sha256RedactedJsonPayload(snapshotPayload)) {
+    const redactedSnapshot = redactSensitiveData({ ...snapshotPayload, entries: null }) as Record<string, unknown>;
+    redactedSnapshot.entries = redactedEntries;
+    if (base.snapshot_sha256 !== sha256Text(`${JSON.stringify(redactedSnapshot, null, 2)}\n`)) {
         violations.push('delta_base.snapshot_sha256 does not match the baseline snapshot payload.');
     }
     return violations;

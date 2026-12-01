@@ -1,6 +1,7 @@
 import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -55,17 +56,219 @@ function createBaselineRepo(): string {
 }
 
 describe('gates/workspace/dirty-worktree-protection', () => {
+    it('T-204-2-F1 preserves literal tracked directories without widening dirty-file authority', () => {
+        const repoRoot = createBaselineRepo();
+        try {
+            writeFile(repoRoot, 'src/nested/tracked.ts', 'export const nested = 1;\n');
+            writeFile(repoRoot, 'src/[literal]/tracked.ts', 'export const literal = 1;\n');
+            runGit(repoRoot, ['add', '.']);
+            runGit(repoRoot, ['commit', '-m', 'directory fixtures']);
+            fs.mkdirSync(path.join(repoRoot, 'src/empty'));
+            writeFile(repoRoot, 'src/app.ts', 'export const app = "dirty";\n');
+            writeFile(repoRoot, 'src/nested/local.ts', 'export const local = 1;\n');
+            writeFile(repoRoot, 'src/ignored-local.ts', 'export const ignored = 1;\n');
+            const exact = captureDirtyWorkspaceBaseline(repoRoot, ['src/untouched.ts', 'missing.ts']);
+            assert.deepEqual(exact.entry_authorized_files, []);
+            let directoryBaseline: ReturnType<typeof captureDirtyWorkspaceBaseline> | undefined;
+            assert.doesNotThrow(() => {
+                directoryBaseline = captureDirtyWorkspaceBaseline(repoRoot,
+                    ['src', 'src/nested', 'src/[literal]', 'src/empty', 'missing-directory']);
+            }, 'Contained literal directory results must reach dirty-baseline admission.');
+            assert.ok(directoryBaseline);
+            assert.deepEqual(directoryBaseline.changed_files, exact.changed_files);
+            assert.deepEqual(directoryBaseline.entry_authorized_files, []);
+            assert.deepEqual(deriveProtectedDirtyWorkspaceScope(repoRoot, directoryBaseline, ['src'])?.protected_files,
+                ['src/app.ts', 'src/nested/local.ts']);
+            const explicitIgnored = captureDirtyWorkspaceBaseline(repoRoot, ['src/ignored-local.ts']);
+            assert.deepEqual(explicitIgnored.entry_authorized_files, ['src/ignored-local.ts']);
+            assert.ok(!directoryBaseline.changed_files.includes('src/nested/tracked.ts'));
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('T-204-2-F1 rejects foreign malformed and duplicate directory authority', () => {
+        const repoRoot = createBaselineRepo();
+        try {
+            const originalStatus = readGit(repoRoot, ['status', '--porcelain=v1', '-z']);
+            const originalSpawn = childProcess.spawnSync;
+            for (const output of ['src-sibling/app.ts\0', '../outside.ts\0', 'foreign/app.ts\0',
+                'src/app.ts', 'src/app.ts\0src/app.ts\0', 'src/app.ts\0\0', '\0']) {
+                let injected = false;
+                const queryMock = mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+                    const result = originalSpawn(...args);
+                    const gitArgs = args[1] as string[];
+                    if (args[0] === 'git' && gitArgs.includes('ls-files') && !gitArgs.includes('-s')) {
+                        result.stdout = output;
+                        injected = true;
+                    }
+                    return result;
+                }) as typeof originalSpawn);
+                try {
+                    assert.throws(() => captureDirtyWorkspaceBaseline(repoRoot, ['src']),
+                        /Git tracked(?:-path)? authority query failed/u, JSON.stringify(output));
+                    assert.equal(injected, true);
+                } finally {
+                    queryMock.mock.restore();
+                }
+            }
+            assert.equal(readGit(repoRoot, ['status', '--porcelain=v1', '-z']), originalStatus);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('T-204-2-F1 keeps exact-file and staged queries strict', () => {
+        const repoRoot = createBaselineRepo();
+        try {
+            writeFile(repoRoot, 'src/app.ts', 'export const app = "staged";\n');
+            runGit(repoRoot, ['add', 'src/app.ts']);
+            const baseline = captureDirtyWorkspaceBaseline(repoRoot, ['src/untouched.ts']);
+            const originalSpawn = childProcess.spawnSync;
+            for (const query of ['tracked', 'staged']) {
+                const requestedPath = query === 'tracked' ? 'src/untouched.ts' : 'src/app.ts';
+                for (const output of [requestedPath + '/foreign.ts\0', requestedPath + '\0' + requestedPath + '\0']) {
+                    let injected = false;
+                    const queryMock = mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+                        const result = originalSpawn(...args);
+                        const gitArgs = args[1] as string[];
+                        const matches = query === 'tracked' ? gitArgs.includes('ls-files') && !gitArgs.includes('-s')
+                            : gitArgs.includes('--name-only') && gitArgs.includes('--cached');
+                        if (args[0] === 'git' && matches) {
+                            result.stdout = output;
+                            injected = true;
+                        }
+                        return result;
+                    }) as typeof originalSpawn);
+                    try {
+                        const attempt = query === 'tracked'
+                            ? () => captureDirtyWorkspaceBaseline(repoRoot, ['src/untouched.ts'])
+                            : () => deriveTaskOwnedDirtyWorkspaceScope(repoRoot, baseline,
+                                ['src/app.ts'], { isExplicitTaskScope: true, useStaged: true });
+                        assert.throws(attempt, /Git (tracked(?:-path)?|staged-change|changed) authority query failed/u);
+                        assert.equal(injected, true);
+                    } finally {
+                        queryMock.mock.restore();
+                    }
+                }
+            }
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('T-204-2-F1 rejects directory replacement during the tracked query', () => {
+        const repoRoot = createBaselineRepo();
+        const originalSpawn = childProcess.spawnSync;
+        let replaced = false;
+        const queryMock = mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+            const result = originalSpawn(...args);
+            const gitArgs = args[1] as string[];
+            if (args[0] === 'git' && gitArgs.includes('ls-files') && !gitArgs.includes('-s')) {
+                fs.renameSync(path.join(repoRoot, 'src'), path.join(repoRoot, 'previous-src'));
+                fs.mkdirSync(path.join(repoRoot, 'src'));
+                replaced = true;
+            }
+            return result;
+        }) as typeof originalSpawn);
+        try {
+            assert.throws(() => captureDirtyWorkspaceBaseline(repoRoot, ['src']), /Git tracked(?:-path)? authority query failed/u);
+            assert.equal(replaced, true);
+        } finally {
+            queryMock.mock.restore();
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('T-204-2 rejects duplicate stage-zero dirty-baseline authority', () => {
+        const repoRoot = createBaselineRepo();
+        try {
+            writeFile(repoRoot, 'src/app.ts', 'export const app = "staged";\n');
+            runGit(repoRoot, ['add', 'src/app.ts']);
+            const baseline = captureDirtyWorkspaceBaseline(repoRoot);
+            const originalSpawn = childProcess.spawnSync;
+            const queryMock = mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+                const result = originalSpawn(...args);
+                if (args[0] === 'git' && (args[1] as string[]).includes('-s')) {
+                    result.stdout = `100644 ${'a'.repeat(40)} 0\tsrc/app.ts\0${result.stdout}`;
+                }
+                return result;
+            }) as typeof originalSpawn);
+            try {
+                assert.throws(() => captureDirtyWorkspaceBaseline(repoRoot), /Git (?:staged-)?index authority query failed/u);
+                assert.throws(() => deriveTaskOwnedDirtyWorkspaceScope(
+                    repoRoot, baseline, ['src/app.ts'], { isExplicitTaskScope: true, useStaged: true }
+                ), /Git (?:staged-)?index authority query failed/u);
+            } finally {
+                queryMock.mock.restore();
+            }
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('T-204-2 refuses unknown Git state in dirty admission', () => {
+        const repoRoot = createBaselineRepo();
+        try {
+            writeFile(repoRoot, 'src/app.ts', 'export const app = "staged";\n');
+            runGit(repoRoot, ['add', 'src/app.ts']);
+            runGit(repoRoot, ['rm', 'src/recreated.ts']);
+            runGit(repoRoot, ['mv', 'src/renamed-source.ts', 'src/staged-target.ts']);
+            const baseline = captureDirtyWorkspaceBaseline(repoRoot, ['src/untouched.ts']);
+            const originalStatus = readGit(repoRoot, ['status', '--porcelain=v1', '-z']);
+            const originalSpawn = childProcess.spawnSync;
+            const queries = ['tracked', '--name-only', '--diff-filter=D', '-s', 'ls-tree', 'cat-file', '--diff-filter=R'];
+            for (const query of queries) {
+                const failures = ['nonzero', 'ENOENT', 'ETIMEDOUT', 'ENOBUFS', 'spawn',
+                    ...(query === 'cat-file' ? [] : ['unterminated', 'malformed'])];
+                for (const failure of failures) {
+                    let injected = false;
+                    const queryMock = mock.method(childProcess, 'spawnSync', ((...args: Parameters<typeof originalSpawn>) => {
+                        const gitArgs = args[1] as string[];
+                        const matches = query === 'tracked'
+                            ? gitArgs.includes('ls-files') && !gitArgs.includes('-s')
+                            : gitArgs.includes(query);
+                        if (args[0] !== 'git' || !matches) return originalSpawn(...args);
+                        injected = true;
+                        if (failure === 'spawn') throw new Error('injected spawn failure');
+                        return {
+                            pid: 0, output: [], signal: null,
+                            status: ['unterminated', 'malformed'].includes(failure) ? 0 : failure === 'nonzero' ? 128 : null,
+                            stdout: failure === 'unterminated' ? 'malformed' : failure === 'malformed' ? 'invalid\0' : '',
+                            stderr: 'injected Git query failure',
+                            error: ['ENOENT', 'ETIMEDOUT', 'ENOBUFS'].includes(failure)
+                                ? Object.assign(new Error(`injected ${failure}`), { code: failure }) : undefined
+                        } as ReturnType<typeof originalSpawn>;
+                    }) as typeof originalSpawn);
+                    try {
+                        const attempt = query === '--diff-filter=R'
+                            ? () => deriveTaskOwnedDirtyWorkspaceScope(repoRoot, baseline, ['src/staged-target.ts'], { useStaged: true })
+                            : () => captureDirtyWorkspaceBaseline(repoRoot, ['src/untouched.ts']);
+                        assert.throws(attempt, /Git.*(authority|query|malformed|incomplete)/iu, `${query}: ${failure}`);
+                        assert.equal(injected, true, `${query}: ${failure} reached the authority query`);
+                    } finally {
+                        queryMock.mock.restore();
+                    }
+                }
+            }
+            assert.equal(readGit(repoRoot, ['status', '--porcelain=v1', '-z']), originalStatus);
+            assert.equal(fs.readFileSync(path.join(repoRoot, 'src/untouched.ts'), 'utf8'), 'export const untouched = "initial";\n');
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
     it('passes the shared finite Git timeout to mandatory baseline classification', () => {
         const repoRoot = createBaselineRepo();
         const observedTimeouts: Array<number | undefined> = [];
-        const originalClassifyGitChanges = gitChangeClassification.classifyGitChanges;
+        const originalCollectGitSnapshot = gitChangeClassification.collectGitChangeClassificationSnapshot;
         const classifyMock = mock.method(
             gitChangeClassification,
-            'classifyGitChanges',
-            ((...args: Parameters<typeof originalClassifyGitChanges>) => {
+            'collectGitChangeClassificationSnapshot',
+            ((...args: Parameters<typeof originalCollectGitSnapshot>) => {
                 observedTimeouts.push(args[1]?.timeoutMs);
-                return originalClassifyGitChanges(...args);
-            }) as typeof originalClassifyGitChanges
+                return originalCollectGitSnapshot(...args);
+            }) as typeof originalCollectGitSnapshot
         );
         try {
             captureDirtyWorkspaceBaseline(repoRoot);
@@ -239,10 +442,12 @@ describe('gates/workspace/dirty-worktree-protection', () => {
     it('owns both sides of a staged rename for a file that was dirty at task entry', () => {
         const repoRoot = createBaselineRepo();
         try {
-            writeFile(repoRoot, 'src/renamed-source.ts', 'export const renamed = "dirty baseline";\n');
+            runGit(repoRoot, ['mv', 'src/renamed-source.ts', 'src/данные source.ts']);
+            runGit(repoRoot, ['commit', '-m', 'literal path baseline']);
+            writeFile(repoRoot, 'src/данные source.ts', 'export const renamed = "dirty baseline";\n');
             const baseline = captureDirtyWorkspaceBaseline(repoRoot);
 
-            runGit(repoRoot, ['mv', 'src/renamed-source.ts', 'src/staged-target.ts']);
+            runGit(repoRoot, ['mv', 'src/данные source.ts', 'src/переименовано target.ts']);
             const stagedSnapshot = getWorkspaceSnapshot(repoRoot, 'git_staged_only', false, []);
             const taskOwnedScope = deriveTaskOwnedDirtyWorkspaceScope(
                 repoRoot,
@@ -251,13 +456,13 @@ describe('gates/workspace/dirty-worktree-protection', () => {
                 { isExplicitTaskScope: true, useStaged: true }
             );
 
-            assert.deepEqual(stagedSnapshot.changed_files, ['src/staged-target.ts']);
+            assert.deepEqual(stagedSnapshot.changed_files, ['src/переименовано target.ts']);
             assert.ok(taskOwnedScope);
             assert.deepEqual(taskOwnedScope.owned_files, [
-                'src/renamed-source.ts',
-                'src/staged-target.ts'
+                'src/данные source.ts',
+                'src/переименовано target.ts'
             ]);
-            assert.deepEqual(taskOwnedScope.delta_changed_preexisting_files, ['src/renamed-source.ts']);
+            assert.deepEqual(taskOwnedScope.delta_changed_preexisting_files, ['src/данные source.ts']);
             assert.deepEqual(taskOwnedScope.untouched_preexisting_files, []);
         } finally {
             fs.rmSync(repoRoot, { recursive: true, force: true });

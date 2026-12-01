@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import type { ReviewRemediationReviewContractValidationAuthority } from '../../../../gates/review-remediation/review-remediation-review-contract';
 import * as path from 'node:path';
 import { findLostReviewGateEvidence } from '../../../../gates/review/review-artifact-recovery';
 
@@ -26,6 +27,8 @@ import {
     materializeReusedReviewEvidence
 } from '../../../../gates/review-reuse/review-reuse-materialization';
 import * as gateHelpers from '../../../../gates/shared/helpers';
+import { getTaskModeEvidence } from '../../../../gates/task-mode/task-mode';
+import { getEffectiveDepthForPostPreflightRules } from '../../../../gates/next-step/next-step-lifecycle-command-builders';
 import {
     readTimelineEventsSummary,
     type TimelineEventsSummaryResult
@@ -163,6 +166,17 @@ function evaluateTestOnlyDeltaReuseEligibility(options: {
     };
 }
 
+/** The depth the current classification prescribes, resolved exactly as next-step resolves the review depth. */
+function resolvePrescribedReviewDepth(repoRoot: string, taskId: string, preflightPayload: Record<string, unknown>): number {
+    let taskMode: Record<string, unknown> | null = null;
+    try {
+        taskMode = getTaskModeEvidence(repoRoot, taskId) as unknown as Record<string, unknown>;
+    } catch {
+        taskMode = null;
+    }
+    return getEffectiveDepthForPostPreflightRules(preflightPayload, taskMode);
+}
+
 function resolveHistoricalArtifactPath(repoRoot: string, rawPath: unknown, fallbackPath: string): string {
     const text = String(rawPath || '').trim();
     if (!text) {
@@ -246,6 +260,7 @@ function collectHistoricalReviewReuseCandidates(options: {
 }
 
 export async function tryReuseReviewEvidence(options: {
+    reviewExecutionValidationAuthority?: ReviewRemediationReviewContractValidationAuthority | null;
     repoRoot: string;
     taskId: string;
     reviewType: string;
@@ -394,6 +409,7 @@ export async function tryReuseReviewEvidence(options: {
         computeSchema3ReviewContextReuseCompatibilityHash(currentReviewContext) || ''
     ).trim().toLowerCase() || null;
     const currentReviewContextContractBindings = resolveReviewContextReuseContractBindings(currentReviewContext);
+    const prescribedReviewDepth = resolvePrescribedReviewDepth(options.repoRoot, options.taskId, options.preflightPayload);
     const testOnlyDeltaReuseEligibility = evaluateTestOnlyDeltaReuseEligibility({
         repoRoot: options.repoRoot,
         taskId: options.taskId,
@@ -414,9 +430,9 @@ export async function tryReuseReviewEvidence(options: {
             taskId: options.taskId,
             reviewType: options.reviewType,
             preflightPayload: options.preflightPayload,
-            previousReviewContextReuseSha256: options.previousReviewContextReuseSha256,
             previousReviewContextText: options.previousReviewContextText,
             currentReviewContext,
+            prescribedReviewDepth,
             timelineEvents,
             latestCompilePassSequence,
             nonTestReviewScope,
@@ -442,6 +458,7 @@ export async function tryReuseReviewEvidence(options: {
             gateHelpers.joinOrchestratorPath(options.repoRoot, ''),
             options.taskId,
             () => materializeReusedReviewEvidence({
+                reviewExecutionValidationAuthority: options.reviewExecutionValidationAuthority,
                 repoRoot: options.repoRoot,
                 taskId: options.taskId,
                 reviewType: options.reviewType,

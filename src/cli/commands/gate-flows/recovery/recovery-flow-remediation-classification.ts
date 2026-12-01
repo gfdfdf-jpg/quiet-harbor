@@ -17,6 +17,8 @@ import type {
     ReviewRemediationScopeCategory
 } from './recovery-flow-types';
 
+const STRUCTURAL_TEST_OPERATIONS = new Set(['deleted', 'renamed', 'copied', 'type_changed', 'unmerged', 'unknown']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -203,15 +205,26 @@ function assessTestRefactorInvalidation(options: {
             changedLinesTotal: getChangedLinesForFiles(options.preflightPayload, semanticChangedFiles, options.changedFileStats)
         };
     }
+    const gitClassification = isRecord(options.preflightPayload) ? options.preflightPayload.git_change_classification : null;
+    const operations = isRecord(gitClassification) && Array.isArray(gitClassification.file_classifications)
+        ? gitClassification.file_classifications : [];
+    const structuralOperations = operations.flatMap(entry => {
+        if (!isRecord(entry) || typeof entry.path !== 'string' || typeof entry.change_kind !== 'string'
+            || !STRUCTURAL_TEST_OPERATIONS.has(entry.change_kind)) return [];
+        const filePath = entry.path;
+        return semanticChangedFiles.some(file => pathsReferToSameRelativeFile(file, filePath)) ? [filePath] : [];
+    });
+    if (structuralOperations.length) {
+        return { invalidatesRefactor: true, reason: 'structural_test_file_operation',
+            triggerFiles: normalizeChangedFiles(structuralOperations), changedLinesThreshold,
+            changedLinesTotal: getChangedLinesForFiles(options.preflightPayload, semanticChangedFiles, options.changedFileStats) };
+    }
     const changedLinesTotal = getChangedLinesForFiles(options.preflightPayload, semanticChangedFiles, options.changedFileStats);
-    if (changedLinesTotal !== null && changedLinesTotal > changedLinesThreshold) {
-        return {
-            invalidatesRefactor: true,
-            reason: 'test_domain_changed_lines_threshold',
-            triggerFiles: semanticChangedFiles,
-            changedLinesThreshold,
-            changedLinesTotal
-        };
+    // This fallback has counts and paths, not authenticated before/after source.
+    // Only the delta classifier can prove the assertion/comment-only exception.
+    if (semanticChangedFiles.length > 0 && changedLinesTotal !== null && changedLinesTotal > changedLinesThreshold) {
+        return { invalidatesRefactor: true, reason: 'test_changed_lines_threshold_without_source_proof',
+            triggerFiles: semanticChangedFiles, changedLinesThreshold, changedLinesTotal };
     }
     return {
         invalidatesRefactor: false,

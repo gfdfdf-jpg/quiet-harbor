@@ -37,6 +37,31 @@ export function copyDirRecursive(src: string, dst: string): void {
     }
 }
 
+/**
+ * Copy the package.json `files` surface the way npm publishes it, including glob entries such as
+ * `dist/src/reports/ui/lang-packs/garda-ui-*.json`. Literal entries that do not exist are skipped.
+ */
+export function copyPackageFiles(sourceRoot: string, destinationRoot: string, preserveTimestamps = false): void {
+    const entries = (JSON.parse(fs.readFileSync(path.join(sourceRoot, 'package.json'), 'utf8')) as { files: string[] }).files;
+    const copy = (relative: string) => {
+        fs.mkdirSync(path.dirname(path.join(destinationRoot, relative)), { recursive: true });
+        fs.cpSync(path.join(sourceRoot, relative), path.join(destinationRoot, relative), { recursive: true, preserveTimestamps });
+    };
+    for (const entry of entries) {
+        if (!entry.includes('*')) {
+            if (fs.existsSync(path.join(sourceRoot, entry))) copy(entry);
+            continue;
+        }
+        const base = entry.slice(0, entry.indexOf('*')).replace(/[^/]*$/u, '').replace(/\/$/u, '');
+        if (!fs.existsSync(path.join(sourceRoot, base))) continue;
+        for (const file of fs.readdirSync(path.join(sourceRoot, base), { recursive: true, withFileTypes: true })) {
+            if (!file.isFile()) continue;
+            const relative = path.relative(sourceRoot, path.join(file.parentPath, file.name)).split(path.sep).join('/');
+            if (path.posix.matchesGlob(relative, entry)) copy(relative);
+        }
+    }
+}
+
 // ── Test workspace: tmpDir with mock bundle, VERSION, template, .git ──────
 
 export interface InstallWorkspace {

@@ -4,6 +4,11 @@ import { runUpdateFromGit } from '../../lifecycle/update-git';
 import { runRollback } from '../../lifecycle/rollback';
 import { traceUpdateProgress } from '../../lifecycle/update/update-progress';
 import {
+    formatRetiredSkillCopyOutcomes,
+    planRetiredSkillCopyRemoval,
+    type RetiredSkillCopyOutcome
+} from '../../lifecycle/retired-skill-removal';
+import {
     bold,
     cyan,
     dim,
@@ -203,6 +208,51 @@ function printUpdateSection(title: string, rows: Array<[string, unknown]>): void
     console.log('');
 }
 
+function isRetiredSkillCopyOutcomeList(value: unknown): value is RetiredSkillCopyOutcome[] {
+    return Array.isArray(value) && value.length > 0 && value.every((entry) => entry && typeof entry === 'object'
+        && typeof (entry as RetiredSkillCopyOutcome).skillId === 'string' && typeof (entry as RetiredSkillCopyOutcome).action === 'string');
+}
+
+/**
+ * Adds what an update apply does, or would do, with leftover retired skill copies. When the lifecycle
+ * returned no outcomes, the plan is computed read-only: either nothing was applied (check-update
+ * without --apply, nothing to apply), or the runtime that applied the update does not handle them.
+ */
+function withRetiredSkillCopies(result: Record<string, unknown>, bundlePath: string): Record<string, unknown> {
+    if (isRetiredSkillCopyOutcomeList(result.retiredSkillCopies)) {
+        return { ...result, retiredSkillCopiesSource: 'lifecycle' };
+    }
+    try {
+        return {
+            ...result,
+            retiredSkillCopies: planRetiredSkillCopyRemoval(bundlePath),
+            retiredSkillCopiesPlanned: true,
+            retiredSkillCopiesSource: result.updateApplied === true ? 'not-handled-by-applying-runtime' : 'read-only-plan'
+        };
+    } catch {
+        return result;
+    }
+}
+
+function retiredSkillCopiesTitle(result: Record<string, unknown>, outcomes: readonly RetiredSkillCopyOutcome[]): string {
+    if (result.retiredSkillCopiesSource === 'not-handled-by-applying-runtime') {
+        return 'Retired skills (not handled by the runtime that applied this update; the next update with this version handles it)';
+    }
+    const planned = result.retiredSkillCopiesPlanned === true
+        || outcomes.some((entry) => entry.action === 'would-remove' || entry.action === 'would-keep');
+    return planned ? 'Retired skills (planned for update apply; nothing changed)' : 'Retired skills';
+}
+
+function printRetiredSkillCopies(result: Record<string, unknown>): void {
+    if (!isRetiredSkillCopyOutcomeList(result.retiredSkillCopies)) return;
+    if (result.retiredSkillCopies.every((entry) => entry.action === 'absent')) return;
+    printUpdateSection(retiredSkillCopiesTitle(result, result.retiredSkillCopies), formatRetiredSkillCopyOutcomes(result.retiredSkillCopies)
+        .map((line): [string, unknown] => {
+            const separator = line.indexOf(': ');
+            return [line.slice(0, separator), line.slice(separator + 2)];
+        }));
+}
+
 function formatHumanUpdateOutput(result: Record<string, unknown>): void {
     printUpdateSection('Result', [
         ['Status', result.checkUpdateResult],
@@ -231,6 +281,8 @@ function formatHumanUpdateOutput(result: Record<string, unknown>): void {
         ['Override source', result.trustOverrideSource],
         ['Provenance', formatProvenanceSummary(result)]
     ]);
+
+    printRetiredSkillCopies(result);
 
     printUpdateSection('Recovery', [
         ['Rollback status', result.rollbackStatus],
@@ -307,9 +359,9 @@ export async function handleUpdate(commandArgv: string[], packageJson: PackageJs
         markRuntimeRestartRequired();
     }
     const mergedUpdateResultBase = mergeUpdateLifecycleOutput(toKeyValueRecord(updateResult), lifecycleResult);
-    const mergedUpdateResult = updateResult.updateApplied
+    const mergedUpdateResult = withRetiredSkillCopies(updateResult.updateApplied
         ? finalizeAppliedUpdateOutput(mergedUpdateResultBase, bundlePath)
-        : mergedUpdateResultBase;
+        : mergedUpdateResultBase, bundlePath);
     if (options.json === true) {
         console.log(JSON.stringify(mergedUpdateResult, null, 2));
     } else {
@@ -377,9 +429,9 @@ export async function handleUpdateGit(commandArgv: string[], packageJson: Packag
         markRuntimeRestartRequired();
     }
     const mergedUpdateGitResultBase = mergeUpdateLifecycleOutput(updateResult, lifecycleResult);
-    const mergedUpdateGitResult = updateResult.updateApplied === true
+    const mergedUpdateGitResult = withRetiredSkillCopies(updateResult.updateApplied === true
         ? finalizeAppliedUpdateOutput(mergedUpdateGitResultBase, bundlePath)
-        : mergedUpdateGitResultBase;
+        : mergedUpdateGitResultBase, bundlePath);
     if (options.json === true) {
         console.log(JSON.stringify(mergedUpdateGitResult, null, 2));
     } else {
@@ -447,9 +499,9 @@ export async function handleCheckUpdate(commandArgv: string[], packageJson: Pack
         markRuntimeRestartRequired();
     }
     const mergedCheckResultBase = mergeUpdateLifecycleOutput(toKeyValueRecord(checkResult), lifecycleResult);
-    const mergedCheckResult = checkResult.updateApplied
+    const mergedCheckResult = withRetiredSkillCopies(checkResult.updateApplied
         ? finalizeAppliedUpdateOutput(mergedCheckResultBase, bundlePath)
-        : mergedCheckResultBase;
+        : mergedCheckResultBase, bundlePath);
     if (options.json === true) {
         console.log(JSON.stringify(mergedCheckResult, null, 2));
     } else {

@@ -9,12 +9,15 @@ import {
     writeContainedFile
 } from '../core/contained-filesystem';
 import { formatJson, readJsonFile } from '../core/json';
+import { readSkillContentInputs } from './skill-content-inputs';
+import { scanSkillContent, type SkillContentFinding } from './skill-content-scan';
 
 import {
     BASELINE_SKILL_DIRECTORIES,
     asObjectRecord,
     getPackTemplateRoot,
     getBuiltinSkillPackDefinition,
+    isRetiredBaselineSkillDirectory,
     listBuiltinSkillPacks,
     readBaselineSkillManifest,
     readSkillManifest,
@@ -74,7 +77,10 @@ export interface SkillPackListing {
     indexPath: string;
     headlinesPath: string;
     baselineSkillDirectories: string[];
+    /** Live skill directories that count as available; retired baseline ids are never listed here. */
     liveSkillDirectories: string[];
+    /** Leftover copies of retired baseline skills: kept on disk and content-scanned, never offered. */
+    ignoredRetiredSkillDirectories: string[];
     installedPackIds: string[];
     installedOptionalSkillDirectories: string[];
     builtinPacks: ListedBuiltinPack[];
@@ -206,7 +212,9 @@ export function listSkillPacks(bundleRoot: string, options: ListSkillPacksOption
         ? ensureSkillsHeadlinesCurrent(bundleRoot).headlinesPath
         : getSkillsHeadlinesConfigPath(bundleRoot);
     const installed = readInstalledSkillPacks(bundleRoot);
-    const liveSkillDirectories = listLiveSkillDirectories(bundleRoot);
+    const allLiveSkillDirectories = listLiveSkillDirectories(bundleRoot);
+    const liveSkillDirectories = allLiveSkillDirectories.filter((skillDir) => !isRetiredBaselineSkillDirectory(skillDir));
+    const ignoredRetiredSkillDirectories = allLiveSkillDirectories.filter(isRetiredBaselineSkillDirectory);
     const builtinPacks = listBuiltinSkillPacks(bundleRoot);
     const managedPackSkillDirs = new Set<string>();
 
@@ -231,6 +239,7 @@ export function listSkillPacks(bundleRoot: string, options: ListSkillPacksOption
         headlinesPath,
         baselineSkillDirectories: [...BASELINE_SKILL_DIRECTORIES],
         liveSkillDirectories,
+        ignoredRetiredSkillDirectories,
         installedPackIds: installed.installedPackIds,
         installedOptionalSkillDirectories,
         builtinPacks: builtinPacks.map((pack) => ({
@@ -294,6 +303,10 @@ export function addSkillPack(bundleRoot: string, packId: string) {
     const pack = getBuiltinSkillPackDefinition(bundleRoot, packId);
     if (!pack) {
         throw new Error(`Unknown skill pack '${packId}'.`);
+    }
+    const retiredSkillIds = [pack.id, ...pack.skillDirectories].filter(isRetiredBaselineSkillDirectory);
+    if (retiredSkillIds.length > 0) {
+        throw new Error(`Cannot install skill pack '${packId}' because it uses reserved retired baseline skill id '${retiredSkillIds[0]}'.`);
     }
 
     const templateRoot = getPackTemplateRoot(bundleRoot, packId);
@@ -410,6 +423,7 @@ function getErrorMessage(error: unknown): string {
 export function validateSkillPacks(bundleRoot: string) {
     const listing = listSkillPacks(bundleRoot, { refreshHeadlines: false });
     const issues: string[] = [];
+    const contentFindings: SkillContentFinding[] = [];
     const liveSkillsRoot = getLiveSkillsRoot(bundleRoot);
     const liveSkillsReadmePath = path.join(liveSkillsRoot, 'README.md');
 
@@ -450,9 +464,15 @@ export function validateSkillPacks(bundleRoot: string) {
         if (pack.collidesWithBaseline) {
             issues.push(`Optional skill pack '${pack.id}' collides with baseline skill id '${pack.id}'. Optional packs must not duplicate baseline skills.`);
         }
+        if (isRetiredBaselineSkillDirectory(pack.id)) {
+            issues.push(`Optional skill pack '${pack.id}' uses reserved retired baseline skill id '${pack.id}'.`);
+        }
         for (const skillDir of pack.skillDirectories) {
             if (BASELINE_SKILL_DIRECTORIES.includes(skillDir)) {
                 issues.push(`Optional skill pack '${pack.id}' includes skill directory '${skillDir}' that duplicates a baseline skill.`);
+            }
+            if (isRetiredBaselineSkillDirectory(skillDir)) {
+                issues.push(`Optional skill pack '${pack.id}' includes skill directory '${skillDir}' that uses a reserved retired baseline skill id.`);
             }
         }
     }
@@ -502,8 +522,24 @@ export function validateSkillPacks(bundleRoot: string) {
     const skillsHeadlinesValidation = validateSkillsHeadlines(bundleRoot);
     issues.push(...skillsHeadlinesValidation.issues);
 
+    // Leftover retired copies are never offered, but their content is still scanned.
+    const scannedSkillDirectories = [...listing.liveSkillDirectories, ...listing.ignoredRetiredSkillDirectories].sort();
+    for (const directory of scannedSkillDirectories) {
+        try {
+            const snapshot = readSkillContentInputs(path.join(liveSkillsRoot, directory));
+            for (const finding of scanSkillContent(snapshot.files)) {
+                const located = { ...finding, file: directory + '/' + finding.file };
+                contentFindings.push(located);
+                if (finding.severity === 'HIGH') issues.push(
+                    finding.rule_id + ' ' + finding.severity + ' ' + located.file + ':' + finding.line + ': ' + finding.excerpt);
+            }
+        } catch (error) {
+            issues.push("Skill '" + directory + "' content scan failed: " + getErrorMessage(error));
+        }
+    }
     return {
         ...listing,
+        contentFindings,
         issues,
         passed: issues.length === 0
     };

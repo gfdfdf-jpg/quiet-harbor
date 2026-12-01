@@ -35,9 +35,10 @@ import { buildStrictDecompositionDecisionArtifact } from './next-step-test-suppo
 import {
     seedAuthenticatedReviewerLaunchFixture
 } from './next-step-reviewer-launch-fixtures';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 export const TASK_ID = 'T-NEXT-1';
-export const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.';
+export const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first and whenever the preceding output gives no current next action. Follow a stated next action directly. Choose exactly one when the output offers alternatives.';
 export const requireFromTest = createRequire(__filename);
 export const NEXT_STEP_FULL_SUITE_TEST_CONFIG: FullSuiteValidationConfig = Object.freeze({
     enabled: true,
@@ -466,6 +467,7 @@ export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTR
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -503,6 +505,7 @@ export function seedPostPreflightRulePack(repoRoot: string, taskId: string, pref
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -726,7 +729,8 @@ export function seedCompilePass(
 export function writeGitAutoPreflight(
     repoRoot: string,
     taskId: string,
-    requiredReviews: Record<string, boolean>
+    requiredReviews: Record<string, boolean>,
+    options: { retainClassifiedSnapshot?: boolean } = {}
 ): string {
     const preflightPath = path.join(reviewsRoot(repoRoot), `${taskId}-preflight.json`);
     const snapshot = getWorkspaceSnapshot(repoRoot, 'git_auto', true, []);
@@ -760,8 +764,12 @@ export function writeGitAutoPreflight(
         review_execution_policy: reviewPolicyEvidence.reviewExecutionPolicy,
         effective_review_snapshot: reviewPolicyEvidence.effectiveReviewSnapshot
     });
+    // A real classification records its output hash and retains the classified bytes beside the preflight.
+    const classifiedSha256 = options.retainClassifiedSnapshot ? fileSha256(preflightPath) : null;
+    if (classifiedSha256) fs.copyFileSync(preflightPath, preflightPath.replace(/\.json$/u, '-snapshot.json'));
     appendEvent(repoRoot, taskId, 'PREFLIGHT_CLASSIFIED', 'INFO', {
         output_path: normalizeForTimeline(preflightPath),
+        ...(classifiedSha256 ? { output_sha256: classifiedSha256 } : {}),
         effective_review_snapshot: reviewPolicyEvidence.effectiveReviewSnapshot
     });
     seedPostPreflightRulePack(repoRoot, taskId, preflightPath);

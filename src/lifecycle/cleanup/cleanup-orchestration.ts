@@ -1,7 +1,12 @@
 import * as path from 'node:path';
 import { invalidateIndex as invalidateReviewsIndex } from '../../gate-runtime/reviews-index';
 import { pruneAggregateLogLocked, pruneAggregateTaskRecordsLocked } from '../../gate-runtime/task-events';
-import { resolveActiveTaskIds } from '../../core/active-task-state';
+import {
+    assertActiveTaskDiscoveryComplete,
+    describeIncompleteActiveTaskDiscovery,
+    resolveActiveTaskDiscovery,
+    type ResolveActiveTaskIdsOptions
+} from '../../core/active-task-state';
 import { assertCanonicalTaskId, taskIdsEqualCaseInsensitive } from '../../core/task-ids';
 import { pruneTimelineSummaryEntries } from '../../gate-runtime/timeline-summary';
 import { pruneMetricsFile } from '../../runtime/toxin-metrics';
@@ -135,6 +140,49 @@ function buildRuntimeRetentionSelectionOptions(
     };
 }
 
+interface CleanupActiveTaskDiscovery {
+    activeTaskIds: Set<string>;
+    /** Dry-run-only diagnostic explaining why the confirmed operation would be refused. */
+    discoveryErrors: Array<{ path: string; message: string }>;
+}
+
+/** Dry runs stay readable on unknown discovery but report it; any removal requires complete discovery. */
+function resolveCleanupActiveTaskIds(
+    targetRoot: string,
+    bundleRoot: string,
+    explicitTaskIds: readonly string[] | undefined,
+    destructive: boolean,
+    operation: string,
+    options: ResolveActiveTaskIdsOptions = {}
+): CleanupActiveTaskDiscovery {
+    const discovery = resolveActiveTaskDiscovery(targetRoot, bundleRoot, explicitTaskIds, options);
+    if (destructive) {
+        assertActiveTaskDiscoveryComplete(discovery, operation);
+    }
+    const diagnostic = describeIncompleteActiveTaskDiscovery(discovery, `confirmed ${operation}`);
+    // Runtime discovery that is not unknown leaves the queue as the source of the incomplete result.
+    const diagnosticPath = discovery.runtimeDiscoveryStatus === 'unknown'
+        ? path.join(bundleRoot, 'runtime', 'task-events')
+        : path.join(targetRoot, 'TASK.md');
+    return {
+        activeTaskIds: discovery.activeTaskIds,
+        discoveryErrors: diagnostic ? [{ path: diagnosticPath, message: diagnostic }] : []
+    };
+}
+
+/**
+ * A confirmed run refuses unknown discovery before it opens its mutation journal, so a rejected (for example linked)
+ * runtime receives no generation metadata either. The run itself checks discovery again before any deletion.
+ */
+function assertDiscoveryCompleteBeforeJournal(
+    targetRoot: string,
+    bundleRoot: string,
+    explicitTaskIds: readonly string[] | undefined,
+    operation: string
+): void {
+    assertActiveTaskDiscoveryComplete(resolveActiveTaskDiscovery(targetRoot, bundleRoot, explicitTaskIds), operation);
+}
+
 function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
     const { targetRoot, bundleRoot, dryRun = false } = options;
     validateTargetRoot(targetRoot, bundleRoot);
@@ -146,7 +194,9 @@ function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
 
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const now = options.now ?? new Date();
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds);
+    const { activeTaskIds, discoveryErrors } = resolveCleanupActiveTaskIds(
+        targetRoot, bundleRoot, options.activeTaskIds, !dryRun, 'runtime cleanup'
+    );
     const runtimeRetentionCandidates = collectRuntimeRetentionCandidates(
         targetRoot,
         bundleRoot,
@@ -163,6 +213,7 @@ function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
         runtimeRetentionCandidates.previewCandidates.map((item) => ({ path: item.path, category: item.category }))
     );
     const { removed, skipped, errors, totalFreedBytes } = processCleanupCandidates(candidates, dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
     applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun);
 
     let aggregateRetention: CleanupResult['aggregateRetention'];
@@ -205,13 +256,15 @@ function runCleanupUnjournaled(options: CleanupOptions): CleanupResult {
 
 export function runCleanup(options: CleanupOptions): CleanupResult {
     validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.dryRun === true
-        ? runCleanupUnjournaled(options)
-        : withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-runtime-cleanup',
-            () => runCleanupUnjournaled(options)
-        );
+    if (options.dryRun === true) {
+        return runCleanupUnjournaled(options);
+    }
+    assertDiscoveryCompleteBeforeJournal(options.targetRoot, options.bundleRoot, options.activeTaskIds, 'runtime cleanup');
+    return withLifecycleRuntimeMutationGeneration(
+        options.bundleRoot,
+        'lifecycle-runtime-cleanup',
+        () => runCleanupUnjournaled(options)
+    );
 }
 
 export function runCleanupWithLock(options: CleanupOptions): CleanupResult {
@@ -242,7 +295,7 @@ function runTaskRuntimePurgeUnjournaled(options: TaskRuntimePurgeOptions): TaskR
     const taskId = assertCanonicalTaskId(options.taskId);
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const dryRun = !confirm;
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds, {
+    const { activeTaskIds, discoveryErrors } = resolveCleanupActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds, !dryRun, 'task runtime purge', {
         includeAmbiguousRuntimeTasks: false
     });
     const activeTaskIdMatch = findActiveTaskIdMatch(activeTaskIds, taskId);
@@ -253,18 +306,20 @@ function runTaskRuntimePurgeUnjournaled(options: TaskRuntimePurgeOptions): TaskR
             dryRun,
             removed: [],
             skipped: [],
-            errors: [{
+            errors: [...discoveryErrors, {
                 path: runtimeDir,
                 message: `Task '${taskId}' is active as '${activeTaskIdMatch}'; task runtime purge is blocked.`
             }],
             totalFreedBytes: 0,
-            result: 'BLOCKED',
+            // An incomplete preview stays PARTIAL even when the selected task is already known to be active.
+            result: discoveryErrors.length > 0 ? 'PARTIAL' : 'BLOCKED',
             activeTaskProtected: true
         };
     }
 
     const candidates = collectTaskRuntimePurgeCandidates(runtimeDir, taskId);
     const { removed, skipped, errors, totalFreedBytes } = processCleanupCandidates(candidates, dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
     const taskIdsForSharedPrune = dryRun
         ? [taskId]
         : collectTaskIdsWithoutRemainingPurgeCandidates(runtimeDir, [taskId]);
@@ -285,13 +340,15 @@ function runTaskRuntimePurgeUnjournaled(options: TaskRuntimePurgeOptions): TaskR
 
 export function runTaskRuntimePurge(options: TaskRuntimePurgeOptions): TaskRuntimePurgeResult {
     validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.confirm === true
-        ? withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-task-runtime-purge',
-            () => runTaskRuntimePurgeUnjournaled(options)
-        )
-        : runTaskRuntimePurgeUnjournaled(options);
+    if (options.confirm !== true) {
+        return runTaskRuntimePurgeUnjournaled(options);
+    }
+    assertDiscoveryCompleteBeforeJournal(options.targetRoot, options.bundleRoot, options.activeTaskIds, 'task runtime purge');
+    return withLifecycleRuntimeMutationGeneration(
+        options.bundleRoot,
+        'lifecycle-task-runtime-purge',
+        () => runTaskRuntimePurgeUnjournaled(options)
+    );
 }
 
 export function runTaskRuntimePurgeWithLock(options: TaskRuntimePurgeOptions): TaskRuntimePurgeResult {
@@ -329,10 +386,17 @@ function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptio
 
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const dryRun = !confirm;
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds, {
-        includeAmbiguousRuntimeTasks: false,
-        includeStaleRuntimeActiveTasks: options.includeProblematicTasks !== true
-    });
+    const { activeTaskIds, discoveryErrors } = resolveCleanupActiveTaskIds(
+        targetRoot,
+        bundleRoot,
+        options.activeTaskIds,
+        !dryRun,
+        'task runtime batch purge',
+        {
+            includeAmbiguousRuntimeTasks: false,
+            includeStaleRuntimeActiveTasks: options.includeProblematicTasks !== true
+        }
+    );
     const allInventory = collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>());
     const taskSelection = selectTaskRuntimeBatchPurgeTaskIds(allInventory, {
         eligibleOlderThanDays: options.eligibleOlderThanDays,
@@ -355,6 +419,7 @@ function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptio
         ? collectTaskRuntimePurgeInventory(runtimeDir, new Set<string>(), selectedTaskIdSet)
         : [];
     const { removed, skipped, errors, totalFreedBytes } = processCleanupCandidates(candidates, dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
     const taskIdsForSharedPrune = dryRun
         ? selectedTaskIds
         : collectTaskIdsWithoutRemainingPurgeCandidates(runtimeDir, selectedTaskIds);
@@ -387,13 +452,15 @@ function runTaskRuntimeBatchPurgeUnjournaled(options: TaskRuntimeBatchPurgeOptio
 
 export function runTaskRuntimeBatchPurge(options: TaskRuntimeBatchPurgeOptions): TaskRuntimeBatchPurgeResult {
     validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.confirm === true
-        ? withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-task-runtime-batch-purge',
-            () => runTaskRuntimeBatchPurgeUnjournaled(options)
-        )
-        : runTaskRuntimeBatchPurgeUnjournaled(options);
+    if (options.confirm !== true) {
+        return runTaskRuntimeBatchPurgeUnjournaled(options);
+    }
+    assertDiscoveryCompleteBeforeJournal(options.targetRoot, options.bundleRoot, options.activeTaskIds, 'task runtime batch purge');
+    return withLifecycleRuntimeMutationGeneration(
+        options.bundleRoot,
+        'lifecycle-task-runtime-batch-purge',
+        () => runTaskRuntimeBatchPurgeUnjournaled(options)
+    );
 }
 
 export function runTaskRuntimeBatchPurgeWithLock(options: TaskRuntimeBatchPurgeOptions): TaskRuntimeBatchPurgeResult {
@@ -442,7 +509,9 @@ function runGcUnjournaled(options: GcOptions): GcResult {
 
     const runtimeDir = path.join(bundleRoot, 'runtime');
     const now = options.now ?? new Date();
-    const activeTaskIds = resolveActiveTaskIds(targetRoot, bundleRoot, options.activeTaskIds);
+    const { activeTaskIds, discoveryErrors } = resolveCleanupActiveTaskIds(
+        targetRoot, bundleRoot, options.activeTaskIds, !dryRun, 'runtime gc'
+    );
     const runtimeRetentionCandidates = collectRuntimeRetentionCandidates(
         targetRoot,
         bundleRoot,
@@ -478,6 +547,7 @@ function runGcUnjournaled(options: GcOptions): GcResult {
         errors,
         totalFreedBytes: standardFreedBytes
     } = processCleanupCandidates(allCandidates, dryRun, runtimeDir);
+    errors.unshift(...discoveryErrors);
     let totalFreedBytes = standardFreedBytes;
     applyTaskPurgeSharedSideEffects(runtimeDir, removed, dryRun);
 
@@ -599,13 +669,15 @@ function runGcUnjournaled(options: GcOptions): GcResult {
 
 export function runGc(options: GcOptions): GcResult {
     validateTargetRoot(options.targetRoot, options.bundleRoot);
-    return options.confirm === true
-        ? withLifecycleRuntimeMutationGeneration(
-            options.bundleRoot,
-            'lifecycle-runtime-gc',
-            () => runGcUnjournaled(options)
-        )
-        : runGcUnjournaled(options);
+    if (options.confirm !== true) {
+        return runGcUnjournaled(options);
+    }
+    assertDiscoveryCompleteBeforeJournal(options.targetRoot, options.bundleRoot, options.activeTaskIds, 'runtime gc');
+    return withLifecycleRuntimeMutationGeneration(
+        options.bundleRoot,
+        'lifecycle-runtime-gc',
+        () => runGcUnjournaled(options)
+    );
 }
 
 export function runGcWithLock(options: GcOptions): GcResult {

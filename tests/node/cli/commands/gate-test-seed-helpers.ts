@@ -1,4 +1,6 @@
+import { readTaskCriteriaBinding } from '../../../../src/gates/review-context/review-context-task-criteria-binding';
 import { seedAuthenticatedReviewerLaunchFixture } from '../../gates/next-step/next-step-reviewer-launch-fixtures';
+import { admitNativeReviewCadence } from '../../../../src/gates/review-attempts/review-cadence-admission';
 /**
  * Test helpers: rule/config seeding, artifact writers, evidence builders,
  * and gate-lifecycle orchestration for test fixtures.
@@ -1571,6 +1573,9 @@ export function writeReceiptBackedReviewArtifact(
         legacyMarkdownArtifact?: boolean;
         preserveExistingReviewContext?: boolean;
         authenticatedNavigatorLaunch?: boolean;
+        nativeCadenceAdmission?: boolean;
+        /** Record REVIEW_PHASE_STARTED exactly as build-review-context does (context path and digest). */
+        nativeReviewPhaseTelemetry?: boolean;
         beforeReceipt?: () => void;
         skipReceipt?: boolean;
         rawArtifactContent?: boolean;
@@ -1647,7 +1652,11 @@ export function writeReceiptBackedReviewArtifact(
     const skillIds: string[] = nativeLane?.definition.skill_ids || [reviewKey === 'test' ? 'testing-strategy' : 'code-review'];
     for (const skillId of skillIds) {
     appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_PHASE_STARTED', 'INFO', 'review started', {
-        review_type: reviewKey
+        review_type: reviewKey,
+        ...(options.nativeReviewPhaseTelemetry ? {
+            preflight_path: path.normalize(path.join(reviewsRoot, `${taskId}-preflight.json`)).replace(/\\/g, '/'),
+            output_path: reviewContextPath, review_context_sha256: reviewContextHash
+        } : {})
     });
     appendTaskEvent(orchestratorRoot, taskId, 'SKILL_SELECTED', 'INFO', 'selected', {skill_id: skillId});
     appendTaskEvent(orchestratorRoot, taskId, 'SKILL_REFERENCE_LOADED', 'INFO', 'loaded', {reference_path: `/live/skills/${skillId}/SKILL.md`});
@@ -1658,16 +1667,20 @@ export function writeReceiptBackedReviewArtifact(
         reviewer_session_id: reviewerEvidence.reviewerIdentity,
         reviewer_fallback_reason: reviewerEvidence.reviewerFallbackReason,
         delegation_used: reviewerEvidence.executionMode === 'delegated_subagent',
-        ...launchReviewExecutionBindings
-    }, {passThru: true});
+        ...launchReviewExecutionBindings,
+        // As emitted by the native routing gate: orchestrator actor, bound to the routed context digest.
+        ...(options.nativeReviewPhaseTelemetry ? { review_context_sha256: reviewContextHash } : {})
+    }, { passThru: true, ...(options.nativeReviewPhaseTelemetry ? { actor: 'orchestrator' } : {}) });
     const authenticatedLaunch = options.authenticatedNavigatorLaunch ? seedAuthenticatedReviewerLaunchFixture({
         repoRoot, taskId, reviewType: reviewKey, reviewerIdentity: reviewerEvidence.reviewerIdentity,
         reviewExecutionBindings: launchReviewExecutionBindings, uniqueAttempt: true, provider: 'Codex',
         reviewContextPath, reviewTreeStateSha256: reviewTreeStateSha256 || undefined, includeInvocation: false,
         reviewOutputPath: path.join(orchestratorRoot, 'runtime/tmp/reviews', taskId, reviewKey, 'review-output.md'),
         appendEvent: (_root, id, type, outcome, details) => {
+            // Native launch lifecycle events are emitted by the orchestrator.
             const event = appendTaskEvent(orchestratorRoot, id, type, outcome || 'INFO', type,
-                { ...details, ...launchReviewExecutionBindings }, { passThru: true });
+                { ...details, ...launchReviewExecutionBindings },
+                { passThru: true, ...(options.nativeReviewPhaseTelemetry ? { actor: 'orchestrator' } : {}) });
             assert.ok(event?.integrity?.event_sha256);
             return { task_sequence: event.integrity.task_sequence,
                 prev_event_sha256: event.integrity.prev_event_sha256 ?? null, event_sha256: event.integrity.event_sha256 };
@@ -1775,6 +1788,7 @@ export function writeReceiptBackedReviewArtifact(
         reviewExecutionFindingReconciliationSha256:
             reviewExecutionBindings.review_execution_finding_reconciliation_sha256,
         reviewContextReuseSha256,
+        taskCriteriaBindingSha256: readTaskCriteriaBinding(reviewContext.task_criteria_binding)?.sha256,
         reviewCoverageContractSha256: reviewContextContractBindings.coverageContractSha256,
         reviewRuleContextSha256: reviewContextContractBindings.ruleContextSha256,
         reviewArtifactSha256: artifactHash,
@@ -1885,7 +1899,7 @@ export function writeReceiptBackedReviewArtifact(
     fs.writeFileSync(artifactSnapshotPath, content, 'utf8');
 
     const reviewOutcome = /\bFAILED\b/u.test(verdict) ? 'FAIL' : 'PASS';
-    appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_RECORDED', reviewOutcome, 'recorded', {
+    const recordedDetails = {
         ...receipt,
         receipt_path: path.normalize(receiptPath).replace(/\\/g, '/'),
         receipt_sha256: receiptPayloadSha256,
@@ -1895,7 +1909,9 @@ export function writeReceiptBackedReviewArtifact(
         review_artifact_snapshot_path: path.normalize(artifactSnapshotPath).replace(/\\/g, '/'),
         review_artifact_snapshot_sha256: artifactHash,
         review_context_path: path.normalize(reviewContextPath).replace(/\\/g, '/')
-    });
+    };
+    appendTaskEvent(orchestratorRoot, taskId, 'REVIEW_RECORDED', options.nativeCadenceAdmission ? 'PASS' : reviewOutcome,
+        'recorded', options.nativeCadenceAdmission ? admitNativeReviewCadence(repoRoot, taskId, recordedDetails) : recordedDetails);
 }
 
 export function writeCleanReviewArtifact(repoRoot: string, taskId: string, reviewKey: string, verdict: string): void {
@@ -1924,6 +1940,7 @@ export function seedReusableReviewEvidence(
         omitReceiptExecutionBindings?: boolean;
         reviewFindingsValidationExecutionBindingOverrides?: Partial<ReviewExecutionEvidenceBindings>;
         reviewContextSchemaVersion?: 3 | 4;
+        omitTaskCriteriaBinding?: boolean;
         sourceOfTruth?: string;
         invocationTimingOverride?: {
             launchPreparedAtUtc?: string;
@@ -2131,6 +2148,7 @@ export function seedReusableReviewEvidence(
         reviewExecutionFindingReconciliationSha256:
             reviewExecutionBindings?.review_execution_finding_reconciliation_sha256,
         reviewContextReuseSha256: computeReviewContextReuseHash(reviewContext),
+        taskCriteriaBindingSha256: options.omitTaskCriteriaBinding ? null : readTaskCriteriaBinding(reviewContext.task_criteria_binding)?.sha256,
         reviewCoverageContractSha256,
         reviewRuleContextSha256,
         reviewArtifactSha256: artifactHash,

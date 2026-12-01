@@ -9,25 +9,165 @@ import { runHumanCommitCommand } from '../../../../src/cli/commands/gates';
 import { resolveNextStep } from '../../../../src/gates/next-step/next-step';
 import { readTaskQueueEntries } from '../../../../src/gates/next-step/next-step-task-queue';
 import { readTaskQueueStatusToken } from '../../../../src/core/active-task-state';
+import { isPlainRecord } from '../../../../src/core/records';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, readTaskTimelineJsonlEntries,
+    signedTaskHistoryEntries } from '../../../../src/gate-runtime/task-events';
 import { loadTaskFullSuiteConfig } from '../../../../src/gates/full-suite/task-full-suite-config';
 import { taskTestExecutionProofSatisfied } from '../../../../src/gates/full-suite/task-test-execution-proof';
+import { formatFinalUserReport } from '../../../../src/gates/task-audit/task-audit-summary-final-report';
 import { runGit } from '../../cli/commands/gate-test-helpers';
 import type { WalkScenario } from './navigator-walk';
+import { LEGACY_TASK_TARGET, executeLegacyLiteralSelection, legacyRepairFixture, legacyTaskFixture } from './walk-legacy-task-contract';
+import { NODE_WALK_FIXTURE } from './walk-fixture';
 
 const CONFIG = 'garda-agent-orchestrator/live/config/workflow-config.json';
 const TARGET = 'backend/application/src/test/java/example/StatusTest.java';
 const MODULE_COMMAND = `backend/mvnw${process.platform === 'win32' ? '.cmd' : ''} -f backend/pom.xml -pl application -am verify`;
 
+/**
+ * Field cases of the 1.4.4 false out-of-scope follow-ups. Before the materialize step creates a follow-up row for a
+ * failure the task narrowed away from, it reruns the recorded command once: a pass needs no row, anything else is a row.
+ * - stale (Talunari T-016): the run was refused before execution, so nothing is recorded and nothing reruns.
+ * - own (OnlineStore T-029-F1): the task's own command failed, the agent narrowed and fixed it, the rerun passes.
+ * - outside: a genuine unrelated failure fails again on the rerun and becomes exactly one follow-up row.
+ * - superset (Opus H1): the own command failed, a second test changed, the superset is selected; no dead end.
+ * - flaky: an unrelated test fails once and passes on the rerun; no row, and the reports say so.
+ * - docs-only: the genuine outside failure after the code change was reverted, so only documentation remains in scope;
+ *   the task still reaches DONE with one row and the materialize step runs once.
+ */
+export function fieldTaskTestFailureScenario(kind: 'stale' | 'own' | 'outside' | 'superset' | 'flaky' | 'docs-only'): WalkScenario {
+    const target = 'tests/app.test.ts', outside = kind === 'flaky' ? 'tests/flaky.test.cjs' : 'tests/unrelated.test.cjs';
+    const added = 'tests/app-new.test.cjs', flakyFlag = '.git/flaky-outside-once', docs = 'docs/guide.md';
+    const genuine = kind === 'outside' || kind === 'docs-only';
+    const focused = `node --test ${target}`;
+    const project = genuine || kind === 'flaky' ? `${focused} ${outside}` : focused;
+    const narrowed = kind === 'superset' ? `node --test ${target} ${added}`
+        : genuine || kind === 'flaky' ? focused : `node --test --test-reporter=tap ${target}`;
+    const red = 'test("changed regression", () => { throw new Error("task regression"); });';
+    const ownFailure = kind === 'own' || kind === 'superset';
+    let failureSeen = false, scopeChanged = false;
+    return {
+        id: `field-r144-test-failure-${kind}`,
+        disturbanceReason: {
+            stale: 'Talunari T-016: a stale test selection is refused before execution and creates no follow-up.',
+            own: 'OnlineStore T-029-F1: the task’s own command fails, the agent narrows and fixes it, and the rerun passes.',
+            outside: 'A genuine unrelated test failure fails again on the rerun and becomes one follow-up.',
+            superset: 'Opus H1: the own command fails, a second test changes, and the superset selection must not dead-end.',
+            flaky: 'An unrelated test fails once and passes on the rerun, so no follow-up is created.',
+            'docs-only': 'Opus HIGH-1 A: the code change is reverted after narrowing, so only documentation remains in scope.'
+        }[kind],
+        fixture: { ...NODE_WALK_FIXTURE, projectTestCommand: project },
+        get selectionTargets() { return kind === 'superset' && failureSeen ? [target, added] : [target]; },
+        ...(kind === 'stale' ? {} : { reselectAfterFailure: true }),
+        get testSelectionCommand() { return failureSeen ? narrowed : project; },
+        fullSuitePlacement: 'after_compile_before_reviews',
+        edits: [{ path: target, append: ownFailure ? `\n${red}\n` : '// Task regression.\n' },
+            ...(kind === 'docs-only' ? [{ path: docs, append: 'Task notes.\n' }] : [])],
+        expectedGates: ['task-test-selection', 'full-suite-validation', ...(kind === 'stale' ? [] : ['materialize-review-follow-up-tasks'])],
+        expectedFailingGates: ['full-suite-validation'],
+        expectedReviews: { test: 1 }, expectedModes: ['test:FULL'], enforceReviewExpectations: true,
+        ...(genuine ? { expectedDoneGuidance: /Task completed with recorded out-of-scope failures: tests\/unrelated\.test\.cjs/u }
+            : kind === 'stale' ? {} : { expectedDoneGuidance: /failed, then passed on recheck/u }),
+        setup: root => {
+            failureSeen = scopeChanged = false;
+            if (genuine) {
+                fs.writeFileSync(path.join(root, outside),
+                    'require("node:test")("unrelated regression", () => { throw new Error("outside scope"); });\n');
+            } else if (kind === 'flaky') {
+                fs.writeFileSync(path.join(root, outside), 'const fs = require("node:fs");\n'
+                    + `require("node:test")("flaky outside", () => { if (fs.existsSync("${flakyFlag}")) { fs.unlinkSync("${flakyFlag}"); throw new Error("flaky outside failure"); } });\n`);
+                fs.writeFileSync(path.join(root, flakyFlag), '');
+            } else return;
+            assert.equal(runGit(root, ['add', outside]).status, 0);
+            assert.equal(runGit(root, ['commit', '-qm', 'Seed a test outside the task scope']).status, 0);
+        },
+        execute: async (root, step) => {
+            // Talunari: the selected target changes after selection, before the run starts.
+            if (kind === 'stale' && !failureSeen && step.gate === 'full-suite-validation') {
+                fs.appendFileSync(path.join(root, target), '// Target edited after selection.\n');
+            }
+            return false;
+        },
+        prepare: async (root, steps) => {
+            const last = steps.at(-1);
+            if (failureSeen && !scopeChanged && kind === 'docs-only' && last?.gate === 'task-test-selection' && last.exitCode === 0
+                && readRecordedOutOfScopeFailures(root, 'T-WALK').length) {
+                // The failure is recorded; now the code change is reverted and only documentation remains in scope.
+                assert.equal(runGit(root, ['checkout', '--', target]).status, 0);
+                scopeChanged = true;
+                return;
+            }
+            if (failureSeen || last?.gate !== 'full-suite-validation' || !last.exitCode) return;
+            const artifact = JSON.parse(fs.readFileSync(path.join(root,
+                'garda-agent-orchestrator/runtime/reviews/T-WALK-full-suite-validation.json'), 'utf8'));
+            if (kind === 'stale') {
+                assert.equal(artifact.exit_code, null);
+                assert.equal(artifact.command_executed, false, 'a refusal before execution carries command_executed: false');
+                assert.match(artifact.violations.join('\n'), /changed after selection/u);
+            } else {
+                assert.equal(artifact.exit_code, 1);
+                assert.equal(artifact.out_of_scope_failure_detected, !ownFailure);
+            }
+            if (ownFailure) {
+                // The agent fixes its own regression; in the superset case it also adds a second test.
+                const file = path.join(root, target);
+                fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(red, 'test("changed regression", () => undefined);'));
+                if (kind === 'superset') fs.writeFileSync(path.join(root, added), 'require("node:test")("added widget case", () => undefined);\n');
+            }
+            failureSeen = true;
+        },
+        inspectResult: async (root, result) => {
+            assert.equal(result.outcome, 'done', result.detail);
+            assert.ok(failureSeen, 'the first task test run must fail or be refused');
+            const timeline = path.join(root, 'garda-agent-orchestrator/runtime/task-events/T-WALK.jsonl');
+            const history = inspectTaskEventFile(timeline, 'T-WALK');
+            assert.ok(isAuthenticatedTaskHistoryStatus(history.status), history.status);
+            const events = signedTaskHistoryEntries(readTaskTimelineJsonlEntries(timeline)).map(entry => entry.record);
+            const records = readRecordedOutOfScopeFailures(root, 'T-WALK');
+            const materialized = events.filter(event => event?.event_type === 'OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED');
+            const resolved = materialized.flatMap(event => isPlainRecord(event?.details) && Array.isArray(event.details.resolved_on_recheck)
+                ? event.details.resolved_on_recheck : []);
+            const queue = fs.readFileSync(path.join(root, 'TASK.md'), 'utf8');
+            const rows = (queue.match(/Resolve recorded out-of-scope test failures/gu) ?? []).length;
+            if (kind === 'stale') {
+                assert.deepEqual(records, [], 'a refused run is not an executed failure');
+                assert.deepEqual(materialized, [], 'nothing executed, so nothing reruns');
+                assert.equal(rows, 0);
+                return;
+            }
+            if (kind === 'docs-only') assert.ok(scopeChanged, 'the scope change must happen after the failure is recorded');
+            assert.deepEqual(records.map(record => [record.command, record.failing_tests]),
+                [[project, ownFailure ? [] : [outside]]], 'the executed failure the task narrowed away from is recorded');
+            assert.equal(result.steps.filter(step => step.gate === 'materialize-review-follow-up-tasks').length, 1,
+                'the materialize step runs once: no loop and no separate recheck step');
+            assert.equal(events.filter(event => event?.event_type === 'FULL_SUITE_VALIDATION_FAILED').length, 1,
+                'the rerun writes no task test events; the task test failure stays the only failed task run');
+            assert.equal(rows, genuine ? 1 : 0);
+            if (genuine) {
+                assert.deepEqual(resolved, []);
+                assert.match(queue, /\| ⬜ DRAFT\s*\|.*Resolve recorded out-of-scope test failures .*; Recheck: it exited 1/u);
+                return;
+            }
+            assert.deepEqual(resolved, [{ failure_event_sha256: records[0].failure_event_sha256, command: project, exit_code: 0 }],
+                'exactly one rerun of the recorded command passed');
+            const closeout = JSON.parse(fs.readFileSync(path.join(root, 'garda-agent-orchestrator/runtime/reviews/T-WALK-final-closeout.json'), 'utf8'));
+            const report = formatFinalUserReport(closeout);
+            assert.match(report, /failed, then passed on recheck \(failure event [0-9a-f]{64}; recheck event [0-9a-f]{64}\)/u, report);
+        }
+    };
+}
+
 function outOfScopeRepairScenario(): WalkScenario {
     const parent = 'T-WALK', child = parent + '-F1', repairPath = 'src/module-boundary.cjs';
     const lanes = ['code', 'security', 'performance', 'test'];
     const parentPath = 'tests/app.test.ts', parentEdit = '// Task-only regression.\n';
+    const childFixture = legacyRepairFixture(repairPath, 'tests/module-boundary.test.cjs', 'module boundary repair');
     let currentTask = parent, declared = false, restored = false, implemented = false;
     const committed = new Set<string>();
     return {
         id: 'coverage-full-suite-out-of-scope',
         preferredOutOfScopeRepair: true,
-        counterState: 'full-suite-child-tree',
+        counterState: 'task-local-full-suite-child-tree',
         fullSuitePlacement: 'after_compile_before_reviews',
         edits: [{ path: parentPath, append: parentEdit }],
         expectedGates: ['task-test-selection', 'full-suite-validation', 'materialize-full-suite-repair-task',
@@ -36,11 +176,17 @@ function outOfScopeRepairScenario(): WalkScenario {
         expectedReviews: { code: 1, security: 1, performance: 1, test: 2 },
         expectedModes: [...lanes.map(lane => lane + ':FULL'), 'test:FULL'],
         inspectTask: () => currentTask,
+        get fixture() { return currentTask === parent ? NODE_WALK_FIXTURE : childFixture; },
+        get taskTitle() { return currentTask === parent ? 'Change the status renderer' : 'tests/module-boundary.test.cjs verifies the repair in src/module-boundary.cjs'; },
+        get selectionTargets() { return currentTask === parent ? [parentPath] : ['tests/module-boundary.test.cjs']; },
+        get testSelectionCommand() { return currentTask === parent ? 'node scripts/full-suite-check.cjs' : childFixture.taskTestCommand; },
         setup: root => {
             fs.writeFileSync(path.join(root, repairPath), 'module.exports = false;\n');
+            fs.writeFileSync(path.join(root, 'tests/module-boundary.test.cjs'),
+                'require("node:test")("module boundary repair", () => require("node:assert/strict").equal(require("../src/module-boundary.cjs"), true));\n');
             fs.writeFileSync(path.join(root, 'scripts/full-suite-check.cjs'),
                 'if (!require("../src/module-boundary.cjs")) { console.error("FAIL tests/unrelated.test.cjs:1 ModuleBoundaryTest: pre-existing production module debt"); process.exitCode = 1; }\n');
-            runGit(root, ['add', repairPath, 'scripts/full-suite-check.cjs']);
+            runGit(root, ['add', repairPath, 'scripts/full-suite-check.cjs', 'tests/module-boundary.test.cjs']);
             runGit(root, ['commit', '-qm', 'Seed unrelated module debt in disposable fixture']);
         },
         prepare: async (root, steps, run) => {
@@ -85,7 +231,7 @@ function outOfScopeRepairScenario(): WalkScenario {
                     '--reason', 'One bounded production debt repair has one independent executable scope.',
                     '--scope-risk', 'Preserve suspended test-only parent WIP.',
                     ...(last.gate === 'shell-smoke-preflight' ? ['none'] : lanes).flatMap(lane => ['--expected-review-type', lane]),
-                    '--atomicity-constraint', 'One exact declared repair file.', '--repo-root', '.']);
+                    '--atomicity-constraint', 'One exact declared repair file.', '--estimated-changed-files', '4', '--repo-root', '.']);
             } else if (last?.gate === 'completion-gate' && last.exitCode === 0 && !committed.has(child)) {
                 assert.equal(runGit(root, ['add', repairPath]).status, 0);
                 const code = await runHumanCommitCommand(['--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString(),
@@ -109,9 +255,13 @@ function narrowingScenario(profile: 'balanced' | 'fast' | 'strict', unattributed
     return {
         id: 'coverage-full-suite-out-of-scope-narrow' + (profile === 'balanced' ? '' : '-' + profile) + (unattributed ? '-unattributed' : ''),
         profile,
+        fixture: { ...legacyTaskFixture(), selectionReason: 'tests/app.test.ts verifies the status regression in src/app.ts' },
         expectedDoneGuidance: unattributed ? /Task completed with recorded out-of-scope failures: not attributed/u
             : /Task completed with recorded out-of-scope failures: tests\/unrelated.test.cjs/u,
-        get testSelectionCommand() { return narrowAfterFailure ? 'node --test tests/app.test.ts' : undefined; },
+        get testSelectionCommand() { return narrowAfterFailure ? 'node --test tests/app.test.ts'
+            : profile === 'fast' ? 'node scripts/full-suite-check.cjs tests/app.test.ts' : undefined; },
+        selectionTargets: [LEGACY_TASK_TARGET],
+        execute: async (root, step) => profile === 'fast' && executeLegacyLiteralSelection(root, step),
         counterState: 'full-suite-out-of-scope-narrow',
         fullSuitePlacement: 'after_compile_before_reviews',
         edits: [{ path: profile === 'fast' ? 'src/app.ts' : 'tests/app.test.ts', append: '// task-only regression\n' }],
@@ -137,7 +287,7 @@ function narrowingScenario(profile: 'balanced' | 'fast' | 'strict', unattributed
                     '--reason', 'One bounded test regression has one independently executable scope.',
                     '--scope-risk', 'Retain unrelated suite failures in their separate follow-up.',
                     '--expected-review-type', latest.gate === 'shell-smoke-preflight' ? 'none' : 'test',
-                    '--atomicity-constraint', 'One test-only change.', '--repo-root', '.']);
+                    '--atomicity-constraint', 'One test-only change.', '--estimated-changed-files', '4', '--repo-root', '.']);
             }
             if (steps.some(step => step.gate === 'full-suite-validation' && step.exitCode !== 0)) {
                 // The next printed selector must be executable once its task command is chosen.
@@ -148,7 +298,7 @@ function narrowingScenario(profile: 'balanced' | 'fast' | 'strict', unattributed
                 }
                 if (last?.gate === 'materialize-review-follow-up-tasks' && last.exitCode === 0) {
                     const queue = fs.readFileSync(path.join(root, 'TASK.md'), 'utf8');
-                    assert.match(queue, /T-WALK-1.*Resolve recorded out-of-scope test failures/u);
+                    assert.match(queue, /\| T-WALK-1\s*\| ⬜ DRAFT\s*\|.*Resolve recorded out-of-scope test failures/u);
                     const record = readRecordedOutOfScopeFailures(root, 'T-WALK')[0];
                     assert.deepEqual(record.failing_tests, unattributed ? [] : ['tests/unrelated.test.cjs']);
                     if (unattributed) {
@@ -227,6 +377,92 @@ function moduleSelectionScenario(failFirst = false): WalkScenario {
             step.exitCode = 0;
             step.output = 'Fixed the selected StatusTest#status failure; refresh preflight and rerun.';
             return true;
+        }
+    };
+}
+
+export function recordedFailureRecheckScenario(): WalkScenario {
+    const parent = 'T-WALK', child = parent + '-1';
+    const unrelated = 'tests/unrelated.test.cjs', flag = '.git/reproduce-recorded-test-failure';
+    const command = 'node --test tests/app.test.ts ' + unrelated;
+    const narrow = narrowingScenario('balanced');
+    let currentTask = parent, narrowed = false;
+    return {
+        ...narrow,
+        id: 'field-onlinestore-t006-7-1-audit-only',
+        disturbanceReason: 'OnlineStore T-006-7-1: the retained test command passes on unchanged source in a grouped child task.',
+        inspectTask: () => currentTask,
+        inspectNavigation: result => {
+            if (currentTask !== child || result.next_gate !== 'task-test-selection') return;
+            const argv = splitCommandLine(result.commands[0].command);
+            assert.equal(argv[argv.indexOf('--task-test-command') + 1], command);
+            assert.equal(argv[argv.indexOf('--focused-required-test-path') + 1], LEGACY_TASK_TARGET);
+        },
+        expectedDoneGuidance: undefined,
+        expectedReviews: { test: 1 },
+        expectedModes: ['test:FULL'],
+        // OnlineStore selected the parent's tests literally too, so the child recheck has no symbolic mapping to carry.
+        execute: async (root, step) => executeLegacyLiteralSelection(root, step),
+        get testSelectionCommand() { return currentTask === child || !narrowed ? command : 'node --test tests/app.test.ts'; },
+        setup: root => {
+            fs.writeFileSync(path.join(root, unrelated),
+                'require("node:test")("recorded unrelated regression", () => require("node:assert/strict").equal(require("node:fs").existsSync("' + flag + '"), false));\n');
+            fs.writeFileSync(path.join(root, flag), '');
+            assert.equal(runGit(root, ['add', unrelated]).status, 0);
+            assert.equal(runGit(root, ['commit', '-qm', 'Seed a reproducible test outside the parent scope']).status, 0);
+        },
+        prepare: async (root, steps, run) => {
+            if (!steps.length) {
+                currentTask = parent;
+                narrowed = false;
+                handleSet({ targetRoot: root, localCommitEnabled: 'true', json: true,
+                    operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+            }
+            const last = steps.at(-1);
+            if (currentTask === child) {
+                if (last?.gate === 'record-no-op' && last.exitCode === 0) {
+                    assert.throws(() => handleSet({ targetRoot: root, taskId: child,
+                        fullSuiteCommand: 'node --test tests/app.test.ts', focusedRequiredTestPath: [LEGACY_TASK_TARGET],
+                        taskTestSelectionReason: child + ' verifies the retained regression command.', json: true }),
+                    /select the original authenticated failure command/u);
+                }
+                return;
+            }
+            await narrow.prepare?.(root, steps, run);
+            if (last?.gate === 'full-suite-validation' && last.exitCode !== 0) narrowed = true;
+            if (last?.gate !== 'completion-gate' || last.exitCode !== 0) return;
+            assert.equal(runGit(root, ['add', LEGACY_TASK_TARGET]).status, 0);
+            assert.equal(await runHumanCommitCommand(['--task-id', parent, '-m', 'test: accept parent regression'], { cwd: root }), 0);
+            fs.unlinkSync(path.join(root, flag));
+            const queuePath = path.join(root, 'TASK.md');
+            const queue = fs.readFileSync(queuePath, 'utf8');
+            const draftCell = /(\| T-WALK-1\s*\| )⬜ DRAFT/u;
+            assert.match(queue, draftCell);
+            // The operator promotes the real failure after accepting the parent.
+            fs.writeFileSync(queuePath, queue.replace(draftCell, '$1🟦 TODO'));
+            currentTask = child;
+        },
+        inspectResult: (root, result) => {
+            assert.equal(result.outcome, 'done', result.detail);
+            assert.equal(currentTask, child);
+            const childSteps = result.steps.filter(step => step.taskId === child);
+            assert.equal(result.events.filter(event => event.type === 'TASK_MODE_ENTERED').length, 1);
+            assert.equal(result.events.filter(event => event.type === 'NO_OP_RECORDED').length, 1);
+            assert.equal(childSteps.filter(step => step.gate === 'record-no-op').length, 1);
+            assert.equal(childSteps.filter(step => step.gate === 'task-test-selection').length, 1);
+            assert.equal(childSteps.filter(step => step.gate === 'full-suite-validation' && step.exitCode === 0).length, 1);
+            assert.ok(!childSteps.some(step => /reviewer-launch|build-review-context|restart-coherent-cycle/u.test(step.gate ?? '')));
+            assert.equal(loadTaskFullSuiteConfig(root, child).selection.command, command);
+            const docs = path.join(root, 'docs/guide.md');
+            const before = fs.readFileSync(docs);
+            try {
+                fs.appendFileSync(docs, '\nChanged after the zero-diff test selection.\n');
+                const stale = loadTaskFullSuiteConfig(root, child).selection;
+                assert.equal(stale.status, 'stale');
+                assert.match(stale.reason ?? '', /requires a native command binding and a clean workspace/u);
+            } finally {
+                fs.writeFileSync(docs, before);
+            }
         }
     };
 }

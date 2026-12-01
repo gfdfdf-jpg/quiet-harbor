@@ -3,8 +3,47 @@ import { isDeepStrictEqual } from 'node:util';
 import { createInvocationReadMemoKey, memoizeInvocationRead } from '../../core/invocation-read-observation';
 import { joinOrchestratorPath } from '../../core/orchestrator-paths';
 import { isPlainRecord } from '../../core/records';
-import { inspectTaskEventFile, readTaskTimelineJsonlEntries, withTaskTimelineReadSnapshot } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, readTaskTimelineJsonlEntries, signedTaskHistoryEntries,
+    withTaskTimelineReadSnapshot } from '../../gate-runtime/task-events';
 import { stringSha256 } from '../../gate-runtime/hash';
+
+/** Diagnostic references are not proof that individual tests failed.
+ * Current producers emit repository-relative paths; retain all legacy raw values
+ * in authenticated evidence, but never relabel opaque tokens as failed tests.
+ */
+export function displayableFailureReferences(refs: readonly string[]): readonly string[] | null {
+    return refs.length && refs.every(ref => ref.includes('/') && !ref.includes('\\')
+        && !/^[\s/]|[\s/]$/u.test(ref) && !/[\u0000-\u001f\u007f|:]/u.test(ref)
+        && ref.split('/').every(part => part !== '' && part !== '.' && part !== '..')) ? refs : null;
+}
+
+export function recordedFailureAttributionText(refs: readonly string[]): string {
+    const paths = displayableFailureReferences(refs);
+    return paths ? `Reported failure references (informational): ${paths.join(', ')}`
+        : 'Tests: not attributed' + (refs.length
+            ? '; Original diagnostic references are retained in the authenticated failure artifact' : '');
+}
+
+export function recordedFailureTestNames(artifact: Record<string, unknown>, refs: readonly string[]): string[] {
+    if (!Array.isArray(artifact.out_of_scope_failed_tests)) return [];
+    return [...new Set(artifact.out_of_scope_failed_tests.flatMap(test =>
+        isPlainRecord(test) && typeof test.file === 'string' && displayableFailureReferences([test.file])
+        && refs.includes(test.file) && typeof test.name === 'string' && test.name.length > 0 && test.name.length <= 512
+        && !/[\u0000-\u001f\u007f]/u.test(test.name)
+            ? [`${test.file}#${test.name}`] : []))];
+}
+
+/**
+ * A failed task test result observed a test process. A run that never spawned (a pre-run refusal, or a runner that
+ * could not be resolved or started) carries an explicit authenticated `command_executed: false`. Refusals recorded by
+ * older builds keep their authenticated pre-spawn shape: no exit code, no timeout and no retained output. Every other
+ * failure, including an ambiguous historical one, counts as executed.
+ */
+export function fullSuiteFailureExecuted(details: unknown): boolean {
+    if (!isPlainRecord(details) || details.command_executed === false) return false;
+    return details.command_executed !== undefined || details.exit_code !== null || details.timed_out === true
+        || (details.output_artifact_path !== undefined && details.output_artifact_path !== null);
+}
 
 export interface RecordedOutOfScopeFailure {
     task_id: string;
@@ -27,7 +66,8 @@ export function readRecordedOutOfScopeFailures(repoRoot: string, taskId: string)
         const eventsRoot = joinOrchestratorPath(repoRoot, 'runtime/task-events');
         const timeline = path.join(eventsRoot, `${taskId}.jsonl`);
         return withTaskTimelineReadSnapshot(eventsRoot, taskId, () => {
-            const entries = readTaskTimelineJsonlEntries(timeline);
+            // Only signed entries are evidence: a selection or failure found in an unsigned legacy prefix is ignored.
+            const entries = signedTaskHistoryEntries(readTaskTimelineJsonlEntries(timeline));
             const recorded = new Map<string, RecordedOutOfScopeFailure>();
             for (const entry of entries) {
                 if (entry.record?.event_type !== 'TASK_TEST_SELECTION_RECORDED' || entry.record.outcome !== 'PASS'
@@ -38,7 +78,9 @@ export function readRecordedOutOfScopeFailures(repoRoot: string, taskId: string)
                     || authority.workspace_root !== path.resolve(repoRoot)) continue;
                 const failures = authority.recorded_out_of_scope_failures;
                 if (!Array.isArray(failures)) continue;
-                if (inspectTaskEventFile(timeline, taskId).status !== 'PASS') throw new Error('Recorded out-of-scope failures have invalid task timeline integrity.');
+                if (!isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timeline, taskId).status)) {
+                    throw new Error('Recorded out-of-scope failures have invalid task timeline integrity.');
+                }
                 for (const value of failures) {
                     if (!isPlainRecord(value) || value.task_id !== taskId || !isPlainRecord(value.artifact)
                         || typeof value.failure_event_sha256 !== 'string' || typeof value.command !== 'string'
@@ -62,6 +104,8 @@ export function readRecordedOutOfScopeFailures(repoRoot: string, taskId: string)
                         || stringSha256(JSON.stringify(value.artifact, null, 2) + '\n') !== value.artifact_sha256) {
                         throw new Error('Recorded out-of-scope failure is not bound to its authenticated task cycle and full-suite artifact.');
                     }
+                    // A run that never started (including an older build's pre-run refusal) is not a failure to follow up.
+                    if (!fullSuiteFailureExecuted(source)) continue;
                     recorded.set(value.failure_event_sha256, value as unknown as RecordedOutOfScopeFailure);
                 }
             }
@@ -70,9 +114,47 @@ export function readRecordedOutOfScopeFailures(repoRoot: string, taskId: string)
     }).value;
 }
 
-export function recordedOutOfScopeNotice(repoRoot: string, taskId: string): string {
-    const records = readRecordedOutOfScopeFailures(repoRoot, taskId);
-    return records.length ? `Task completed with recorded out-of-scope failures: ${[...new Set(records.flatMap(record =>
-        record.failing_tests.length ? record.failing_tests : [`not attributed (command: ${record.command}; artifact: ${record.artifact_path})`]))].join(', ')}. See the recorded failure follow-up task and its authenticated full-suite evidence.` : '';
+/** Written only by the materialize step (`materialize-review-follow-up-tasks --review-type recorded-out-of-scope`). */
+export const OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED = 'OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED';
+
+export interface RecordedFailureResolvedOnRecheck {
+    record: RecordedOutOfScopeFailure;
+    /** The authenticated materialize event that reran the recorded command and saw it exit 0. */
+    event_sha256: string;
 }
 
+/** Recorded failures whose command failed, then passed when the materialize step reran it: no follow-up row. */
+export function readRecordedFailuresResolvedOnRecheck(repoRoot: string, taskId: string): RecordedFailureResolvedOnRecheck[] {
+    const records = readRecordedOutOfScopeFailures(repoRoot, taskId);
+    if (!records.length) return [];
+    const eventsRoot = joinOrchestratorPath(repoRoot, 'runtime/task-events');
+    const timeline = path.join(eventsRoot, `${taskId}.jsonl`);
+    return withTaskTimelineReadSnapshot(eventsRoot, taskId, () => {
+        // Only signed entries are evidence: a materialize event found in an unsigned legacy prefix is ignored.
+        const entries = signedTaskHistoryEntries(readTaskTimelineJsonlEntries(timeline)).filter(entry =>
+            entry.record?.event_type === OUT_OF_SCOPE_FOLLOW_UP_MATERIALIZED && entry.record.actor === 'gate'
+            && entry.record.outcome === 'PASS' && isPlainRecord(entry.record.details)
+            && Array.isArray(entry.record.details.resolved_on_recheck));
+        if (!entries.length) return [];
+        if (!isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timeline, taskId).status)) {
+            throw new Error('Recorded failure rechecks have invalid task timeline integrity.');
+        }
+        return records.flatMap(record => {
+            const entry = entries.find(item => (item.record!.details as { resolved_on_recheck: unknown[] }).resolved_on_recheck.some(value =>
+                isPlainRecord(value) && value.failure_event_sha256 === record.failure_event_sha256
+                && value.command === record.command && value.exit_code === 0));
+            return entry ? [{ record, event_sha256: stringSha256(entry.rawLine.trim())! }] : [];
+        });
+    });
+}
+
+export function recordedOutOfScopeNotice(repoRoot: string, taskId: string): string {
+    const resolved = readRecordedFailuresResolvedOnRecheck(repoRoot, taskId);
+    const open = readRecordedOutOfScopeFailures(repoRoot, taskId).filter(record =>
+        !resolved.some(item => item.record.failure_event_sha256 === record.failure_event_sha256));
+    const notices = open.length ? [`Task completed with recorded out-of-scope failures: ${[...new Set(open.flatMap(record =>
+        displayableFailureReferences(record.failing_tests) ?? [`not attributed (command: ${record.command}; artifact: ${record.artifact_path})`]))].join(', ')}. See the recorded failure follow-up task and its authenticated full-suite evidence.`] : [];
+    if (resolved.length) notices.push(`Recorded test failures that failed, then passed on recheck: ${resolved.map(({ record, event_sha256 }) =>
+        `'${record.command}' (failure event ${record.failure_event_sha256}; recheck event ${event_sha256})`).join(', ')}. No follow-up task is needed for them.`);
+    return notices.join(' ');
+}

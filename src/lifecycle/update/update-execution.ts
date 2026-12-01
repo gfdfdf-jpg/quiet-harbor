@@ -23,7 +23,17 @@ import { restoreRollbackSnapshot } from '../common';
 import { getLiveVersionPayload, type ResolvedUpdateSources } from './update-source';
 import { readPreservableCompileGateCommandFromFile } from '../agent-init/contract-migrations';
 import { captureWorkflowConfigMigration, recordWorkflowConfigMigration } from '../../core/workflow-config-migration';
+import { readUpdateTaskVerificationContext } from '../../core/update-task-receipt';
+import { bindContainedDestination } from '../../core/contained-filesystem';
+import { scanProtectedPathHashes } from '../../gates/protected-control-plane/protected-control-plane';
+import { formatVerifyResult, runVerify } from '../../validators/verify';
+import { formatManifestResult, validateManifest } from '../../validators/validate-manifest';
 import { traceUpdateProgress } from './update-progress';
+import {
+    planRetiredSkillCopyRemoval,
+    removeShippedRetiredSkillCopies,
+    type RetiredSkillCopyOutcome
+} from '../retired-skill-removal';
 
 export interface InstallRunnerOptions {
     targetRoot: string;
@@ -104,6 +114,21 @@ export interface UpdatePipelineStageResult {
     manifestStatus: string;
     invariantStatus: string;
     updatedVersion: string;
+    /** Per retired baseline skill id: removed, kept or absent (would-remove/would-keep on dry-run). */
+    retiredSkillCopies?: RetiredSkillCopyOutcome[];
+}
+
+const verifiedUpdatePipelines = new WeakMap<UpdatePipelineStageResult, {
+    transaction: object; root: string; bundle: string; protectedState: Record<string, string>;
+}>();
+
+/** Only this module's completed native pipeline can create a one-shot proof. */
+export function consumeVerifiedUpdatePipeline(stage: UpdatePipelineStageResult, transaction: object,
+    root: string, bundle: string): Record<string, string> | null {
+    const proof = verifiedUpdatePipelines.get(stage);
+    verifiedUpdatePipelines.delete(stage);
+    return proof && proof.transaction === transaction && proof.root === root && proof.bundle === bundle
+        ? { ...proof.protectedState } : null;
 }
 
 export interface ProjectMemoryLifecycleDiagnostics {
@@ -257,6 +282,7 @@ export function executeUpdatePipelineStages(options: {
     let contractMigrationCount = 0;
     let contractMigrationFiles: string[] = [];
     let rollbackStatus = 'NOT_NEEDED';
+    let retiredSkillCopies: RetiredSkillCopyOutcome[] = [];
     const preservedCompileGateCommand = dryRun
         ? null
         : readPreservableCompileGateCommandFromFile(path.join(
@@ -269,6 +295,10 @@ export function executeUpdatePipelineStages(options: {
         ));
 
     const expectedInvariantPaths = getExpectedBundleInvariantPaths(bundleRoot);
+    const taskVerification = readUpdateTaskVerificationContext();
+    if (taskVerification && (taskVerification.root !== path.resolve(normalizedTarget)
+        || taskVerification.bundle !== path.resolve(bundleRoot))) throw new Error('Task update native pipeline workspace mismatch.');
+    let verifiedProtectedState: Record<string, string> | null = null;
     const workflowMigration = dryRun ? null : captureWorkflowConfigMigration(
         normalizedTarget, rollbackSnapshotCreated ? rollbackSnapshotPath : normalizedTarget);
     let currentStage = 'INSTALL';
@@ -307,6 +337,7 @@ export function executeUpdatePipelineStages(options: {
             contractMigrationStatus = 'SKIPPED_DRY_RUN';
             verifyStatus = 'SKIPPED_DRY_RUN';
             manifestStatus = 'SKIPPED_DRY_RUN';
+            retiredSkillCopies = planRetiredSkillCopyRemoval(bundleRoot);
         } else {
             currentStage = 'MATERIALIZATION';
             traceUpdateProgress('lifecycle:materialization');
@@ -405,6 +436,13 @@ export function executeUpdatePipelineStages(options: {
                 verifyStatus = 'SKIPPED_NO_RUNNER';
             }
 
+            // Removal runs after verify on purpose: an older caller may pass its own verify, which
+            // still requires the retired copies. The rollback snapshot of live/ restores them if a
+            // later stage fails.
+            currentStage = 'RETIRED_SKILLS';
+            traceUpdateProgress('lifecycle:retired-skills');
+            retiredSkillCopies = removeShippedRetiredSkillCopies(normalizedTarget, bundleRoot);
+
             currentStage = 'MANIFEST_VALIDATION';
             traceUpdateProgress('lifecycle:manifest-validation');
             if (skipManifestValidation) {
@@ -466,6 +504,20 @@ export function executeUpdatePipelineStages(options: {
                 }
             }
             if (workflowMigration) recordWorkflowConfigMigration(normalizedTarget, workflowMigration);
+            if (taskVerification && !skipVerify && !skipManifestValidation
+                && verifyStatus === 'PASS' && manifestStatus === 'PASS') {
+                currentStage = 'TASK_UPDATE_VERIFICATION';
+                // Runner return values cannot stand in for native validation of the installed state.
+                const verified = runVerify({ targetRoot: normalizedTarget, sourceOfTruth: sources.sourceOfTruth,
+                    initAnswersPath: sources.initAnswersResolvedPath });
+                if (!verified.passed) throw new Error(formatVerifyResult(verified));
+                const manifest = validateManifest(path.join(bundleRoot, 'MANIFEST.md'), normalizedTarget);
+                if (!manifest.passed) throw new Error(formatManifestResult(manifest));
+                verifiedProtectedState = scanProtectedPathHashes(normalizedTarget, [...taskVerification.protectedRoots],
+                    { readOnly: true, noCache: true });
+                for (const file of Object.keys(verifiedProtectedState))
+                    bindContainedDestination(normalizedTarget, path.join(normalizedTarget, file));
+            }
         }
     } catch (error: unknown) {
         const errorMessage = getErrorMessage(error);
@@ -502,7 +554,7 @@ export function executeUpdatePipelineStages(options: {
         rollbackStatus = 'NOT_TRIGGERED';
     }
 
-    return {
+    const result = {
         installStatus,
         materializationStatus,
         workflowConfigMergeStatus,
@@ -518,6 +570,13 @@ export function executeUpdatePipelineStages(options: {
         manifestStatus,
         invariantStatus,
         updatedVersion,
-        rollbackStatus
+        rollbackStatus,
+        retiredSkillCopies
     };
+    if (taskVerification && verifiedProtectedState) {
+        Object.freeze(result);
+        verifiedUpdatePipelines.set(result, { transaction: taskVerification.transaction,
+            root: path.resolve(normalizedTarget), bundle: path.resolve(bundleRoot), protectedState: verifiedProtectedState });
+    }
+    return result;
 }

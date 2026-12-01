@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readValidationFile } from '../../core/project-validation-identity';
 import { isPlainRecord } from '../../core/records';
-import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus } from '../../gate-runtime/task-events';
 import { normalizePath } from '../shared/helpers';
 
 const MAX_PREFLIGHT_BYTES = 1024 * 1024;
@@ -73,7 +73,8 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
         && normalizePath(compileDetails?.preflight_path) === normalizePath(preflightPath)
         ? String(compileDetails?.preflight_hash_sha256 || '').trim().toLowerCase() : '';
     const sha256 = /^[a-f0-9]{64}$/u.test(classifiedSha256) ? classifiedSha256 : compileSha256;
-    if (inspection.status !== 'PASS' || !/^[a-f0-9]{64}$/u.test(sha256)
+    // onIntegrityEvent visits signed events only, so a legacy-prefixed history is a genuine PASS here (T-469).
+    if (!isAuthenticatedTaskHistoryStatus(inspection.status) || !/^[a-f0-9]{64}$/u.test(sha256)
         || normalizePath(details?.output_path) !== normalizePath(preflightPath)) return null;
     try {
         const current = readValidationFile(repoRoot, relative, MAX_PREFLIGHT_BYTES);
@@ -98,6 +99,9 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
         try { fs.lstatSync(snapshotPath); return null; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null; }
         if (!compileDetails || compileSha256 !== sha256) return null;
+        // The signed classification records the intent it used; a reconstruction must not fall back to the task title.
+        const classifiedSnapshot = isPlainRecord(details?.effective_review_snapshot) ? details.effective_review_snapshot : null;
+        const classifiedIntent = isPlainRecord(classifiedSnapshot?.inputs) ? classifiedSnapshot.inputs.task_intent : null;
         return {
             sha256,
             text: null,
@@ -105,7 +109,8 @@ export function readLostPreflightSnapshot(repoRoot: string, taskId: string, pref
                 task_id: taskId,
                 detection_source: compileDetails.preflight_detection_source || compileDetails.scope_detection_source,
                 authorized_files: compileDetails.scope_authorized_files,
-                changed_files: compileDetails.scope_changed_files
+                changed_files: compileDetails.scope_changed_files,
+                ...(typeof classifiedIntent === 'string' && classifiedIntent.trim() ? { task_intent: classifiedIntent } : {})
             },
             classifiedForecast: details?.budget_forecast
         };

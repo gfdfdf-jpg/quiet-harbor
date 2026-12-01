@@ -233,7 +233,7 @@ try {
         // The path was observed earlier in this invocation; the read made now must still reject a later replacement.
         assert.throws(() => withInvocationReadObservation(() => {
             readInvocationPathObservation(dependency); replaceKeepingSizeAndTime(dependency, original); generic();
-        }), /Invocation file changed before read/);
+        }), /Invocation (?:file changed before read|descriptor does not match observed file)/);
         replaceKeepingSizeAndTime(dependency, original);
         observedCapture();
     } else if (scenario === 'observed-graph-changed') {
@@ -308,9 +308,12 @@ try {
         const previous = nativeModule.prototype._compile;
         nativeModule.prototype._compile = function(source: string, file: string) { return Reflect.apply(previous, this, [source, file]); };
         require(bootstrap);
-        assert.equal(Object.getOwnPropertyDescriptor(globalThis, Symbol.for('garda.loaded-source-receipts.v1')), undefined,
+        const issuer = Object.getOwnPropertyDescriptor(globalThis, Symbol.for('garda.loaded-source-receipts.v1'))?.value as
+            { read?: unknown } | undefined;
+        assert.equal(issuer?.read, undefined,
             'A non-native loader closure must not acquire a receipt authority.');
         writePolicy(); assert.equal((require(policy) as { result(): string }).result(), 'A');
+        assert.throws(() => captureLoadedCodeClosure('garda.test-policy-code.v1', [require.resolve(policy)]), /receipts are unavailable/u);
     } else if (scenario === 'module-instance-replaced') {
         writePolicy(); const first = generic();
         delete require.cache[require.resolve(policy)]; require(policy);

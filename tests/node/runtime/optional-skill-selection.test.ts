@@ -980,57 +980,59 @@ test('getOptionalSkillSelectionGateViolations rejects unauthorized optional skil
     }
 });
 
-test('getOptionalSkillSelectionGateViolations ignores baseline skill loads under live/skills', () => {
-    const bundleRoot = makeBundleRoot();
-    try {
-        seedOptionalSkillWorkspace(bundleRoot);
-        fs.writeFileSync(
-            path.join(bundleRoot, 'live', 'config', 'optional-skill-selection-policy.json'),
-            JSON.stringify({ version: 1, mode: 'required' }, null, 2),
-            'utf8'
-        );
-        const orchestrationRoot = path.join(bundleRoot, 'live', 'skills', 'orchestration');
-        fs.mkdirSync(orchestrationRoot, { recursive: true });
-        fs.writeFileSync(path.join(orchestrationRoot, 'SKILL.md'), '# Orchestration\n', 'utf8');
+for (const skillId of ['code-review', 'orchestration', 'orchestration-depth1']) {
+    test(`getOptionalSkillSelectionGateViolations ignores ${skillId} skill loads under live/skills as baseline or retired baseline`, () => {
+        const bundleRoot = makeBundleRoot();
+        try {
+            seedOptionalSkillWorkspace(bundleRoot);
+            fs.writeFileSync(
+                path.join(bundleRoot, 'live', 'config', 'optional-skill-selection-policy.json'),
+                JSON.stringify({ version: 1, mode: 'required' }, null, 2),
+                'utf8'
+            );
+            const skillRoot = path.join(bundleRoot, 'live', 'skills', skillId);
+            fs.mkdirSync(skillRoot, { recursive: true });
+            fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), `# ${skillId}\n`, 'utf8');
 
-        const artifact = writeOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
-            taskText: 'Implement request validation for a Node.js API endpoint.',
-            changedPaths: ['src/api/orders.ts']
-        });
-        const eventsPath = path.join(bundleRoot, 'runtime', 'task-events', 'T-149.jsonl');
-        fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
-        fs.writeFileSync(eventsPath, [
-            JSON.stringify({
-                timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) - 1000).toISOString(),
-                event_type: 'TASK_MODE_ENTERED'
-            }),
-            JSON.stringify({
-                timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 500).toISOString(),
-                event_type: 'SKILL_SELECTED',
-                details: {
-                    skill_id: 'node-backend',
-                    trigger_reason: 'optional_skill_selection'
-                }
-            }),
-            JSON.stringify({
-                timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 1000).toISOString(),
-                event_type: 'SKILL_REFERENCE_LOADED',
-                details: {
-                    skill_id: 'orchestration',
-                    reference_path: path.join(orchestrationRoot, 'SKILL.md'),
-                    trigger_reason: 'bridge_route'
-                }
-            })
-        ].join('\n') + '\n', 'utf8');
+            const artifact = writeOptionalSkillSelectionArtifact(bundleRoot, 'T-149', {
+                taskText: 'Implement request validation for a Node.js API endpoint.',
+                changedPaths: ['src/api/orders.ts']
+            });
+            const eventsPath = path.join(bundleRoot, 'runtime', 'task-events', 'T-149.jsonl');
+            fs.mkdirSync(path.dirname(eventsPath), { recursive: true });
+            fs.writeFileSync(eventsPath, [
+                JSON.stringify({
+                    timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) - 1000).toISOString(),
+                    event_type: 'TASK_MODE_ENTERED'
+                }),
+                JSON.stringify({
+                    timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 500).toISOString(),
+                    event_type: 'SKILL_SELECTED',
+                    details: {
+                        skill_id: 'node-backend',
+                        trigger_reason: 'optional_skill_selection'
+                    }
+                }),
+                JSON.stringify({
+                    timestamp_utc: new Date(Date.parse(artifact.payload.timestamp_utc) + 1000).toISOString(),
+                    event_type: 'SKILL_REFERENCE_LOADED',
+                    details: {
+                        skill_id: skillId,
+                        reference_path: path.join(skillRoot, 'SKILL.md'),
+                        trigger_reason: 'bridge_route'
+                    }
+                })
+            ].join('\n') + '\n', 'utf8');
 
-        const violations = getOptionalSkillSelectionGateViolations(bundleRoot, 'T-149', {
-            taskEventsPath: eventsPath
-        });
-        assert.deepEqual(violations, []);
-    } finally {
-        fs.rmSync(bundleRoot, { recursive: true, force: true });
-    }
-});
+            const violations = getOptionalSkillSelectionGateViolations(bundleRoot, 'T-149', {
+                taskEventsPath: eventsPath
+            });
+            assert.deepEqual(violations, []);
+        } finally {
+            fs.rmSync(bundleRoot, { recursive: true, force: true });
+        }
+    });
+}
 
 test('getOptionalSkillSelectionGateViolations still catches unauthorized optional skill loads that predate artifact materialization but follow task-mode entry', () => {
     const bundleRoot = makeBundleRoot();

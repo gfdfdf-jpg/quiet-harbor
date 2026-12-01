@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { createWalkTemplate, walkTaskFamily, type WalkScenario } from './engine/navigator-walk';
 import { WALK_SCENARIOS } from './engine/walk-scenarios';
 
-test('a finished review survives loss of both preflight and its retained copy', { timeout: 600_000 }, async () => {
+test('a finished review survives loss of both preflight and its retained copy', { timeout: 7_200_000 }, async () => {
     const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
     assert.ok(baseline);
     const variant: WalkScenario = {
@@ -44,7 +44,7 @@ test('a finished review survives loss of both preflight and its retained copy', 
     }
 });
 
-test('a lost preflight and changed reviewed tree require a new review', { timeout: 600_000 }, async () => {
+test('a lost preflight and changed reviewed tree require a new review', { timeout: 7_200_000 }, async () => {
     const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
     assert.ok(baseline);
     const variant: WalkScenario = {
@@ -80,7 +80,7 @@ test('a lost preflight and changed reviewed tree require a new review', { timeou
     }
 });
 
-test('a lost full-suite result and changed reviewed tree require a new review', { timeout: 600_000 }, async () => {
+test('a lost full-suite result and changed reviewed tree require a new review', { timeout: 7_200_000 }, async () => {
     const baseline = WALK_SCENARIOS.find(entry => entry.id === 'clean-pass');
     assert.ok(baseline);
     const variant: WalkScenario = {

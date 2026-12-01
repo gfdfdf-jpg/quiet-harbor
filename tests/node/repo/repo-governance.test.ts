@@ -305,20 +305,17 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     const expectedMaterializedSharedRouterContent = normalize(buildSharedStartTaskWorkflowContent('.github/copilot-instructions.md'));
 
     const trackedCanonicalFiles = [
-        'template/skills/orchestration/SKILL.md',
         'template/docs/agent-rules/40-commands.md',
+        'template/docs/agent-rules/80-task-workflow.md',
         'template/docs/agent-rules/90-skill-catalog.md'
     ] as const;
 
     const materializedGeneratedFiles = [
         '.agents/workflows/start-task.md',
-        'garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
         'garda-agent-orchestrator/live/docs/agent-rules/40-commands.md',
+        'garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md',
         'garda-agent-orchestrator/live/docs/agent-rules/90-skill-catalog.md',
-        'garda-agent-orchestrator/live/skills/orchestration-depth1/SKILL.md',
         'garda-agent-orchestrator/template/.agents/workflows/start-task.md',
-        'garda-agent-orchestrator/template/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration-depth1/SKILL.md',
         'garda-agent-orchestrator/template/docs/agent-rules/40-commands.md',
         'garda-agent-orchestrator/template/docs/agent-rules/90-skill-catalog.md',
         'garda-agent-orchestrator/template/docs/agent-rules/80-task-workflow.md',
@@ -331,8 +328,7 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     }
 
     for (const relativePath of [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md',
+        'template/docs/agent-rules/80-task-workflow.md',
         'template/.agents/workflows/start-task.md'
     ]) {
         const content = readRepoFile(relativePath);
@@ -341,12 +337,21 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     }
 
     for (const relativePath of [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md',
+        'template/docs/agent-rules/80-task-workflow.md',
         'template/.agents/workflows/start-task.md'
     ]) {
         const content = readRepoFile(relativePath);
         assert.ok(!content.includes(legacyStartMarker), `${relativePath} must not keep the legacy start marker`);
+    }
+
+    assert.ok(materializedWorkspace !== null, 'materialized workspace must be initialized');
+    for (const retiredSkill of ['orchestration', 'orchestration-depth1']) {
+        for (const root of ['live', 'template']) {
+            assert.ok(
+                !fs.existsSync(path.join(materializedWorkspace.projectRoot, 'garda-agent-orchestrator', root, 'skills', retiredSkill)),
+                `retired ${retiredSkill} skill must not be materialized under ${root}/skills`
+            );
+        }
     }
 
     assert.equal(
@@ -358,15 +363,14 @@ test('start-banner contract stays synced across canonical guidance files', () =>
     for (const relativePath of materializedGeneratedFiles) {
         const content = readGeneratedRepoFile(relativePath);
         if (
-            relativePath.endsWith('/skills/orchestration/SKILL.md')
-            || relativePath.endsWith('/docs/agent-rules/40-commands.md')
+            relativePath.endsWith('/docs/agent-rules/40-commands.md')
+            || relativePath.endsWith('/docs/agent-rules/80-task-workflow.md')
             || relativePath.endsWith('/docs/agent-rules/90-skill-catalog.md')
         ) {
             assert.equal(content.includes('--start-banner "<repo-owned-banner>"'), false, `${relativePath} must not require the repo-owned start banner flag`);
         }
         if (
-            relativePath.endsWith('/skills/orchestration/SKILL.md')
-            || relativePath.endsWith('/skills/orchestration-depth1/SKILL.md')
+            relativePath.endsWith('/docs/agent-rules/80-task-workflow.md')
             || relativePath === '.agents/workflows/start-task.md'
             || relativePath.endsWith('/.agents/workflows/start-task.md')
         ) {
@@ -388,8 +392,6 @@ test('start-banner contract stays synced across canonical guidance files', () =>
         if (
             relativePath.endsWith('/template/entrypoints/canonical-rule-index.md')
             || relativePath.endsWith('/docs/agent-rules/80-task-workflow.md')
-            || relativePath.endsWith('/skills/orchestration/SKILL.md')
-            || relativePath.endsWith('/skills/orchestration-depth1/SKILL.md')
             || relativePath === '.agents/workflows/start-task.md'
             || relativePath.endsWith('/.agents/workflows/start-task.md')
         ) {
@@ -440,19 +442,10 @@ test('integrity-priority wording stays synced across tracked and materialized ru
 
 test('task-status ownership wording stays synced across orchestration guidance files', () => {
     const trackedFiles = [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md',
-        'template/skills/orchestration/references/stage-gates.md',
         'template/docs/agent-rules/80-task-workflow.md'
     ] as const;
 
     const materializedFiles = [
-        'garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/live/skills/orchestration-depth1/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration-depth1/SKILL.md',
-        'garda-agent-orchestrator/live/skills/orchestration/references/stage-gates.md',
-        'garda-agent-orchestrator/template/skills/orchestration/references/stage-gates.md',
         'garda-agent-orchestrator/live/docs/agent-rules/80-task-workflow.md',
         'garda-agent-orchestrator/template/docs/agent-rules/80-task-workflow.md'
     ] as const;
@@ -474,9 +467,6 @@ test('task-status ownership wording stays synced across orchestration guidance f
     }
 
     const trackedExpectedSnippets = new Map<string, string>([
-        ['template/skills/orchestration/SKILL.md', 'reconciles it to `IN_PROGRESS`'],
-        ['template/skills/orchestration-depth1/SKILL.md', 'gate flow owns `IN_PROGRESS`, `IN_REVIEW`, `SPLIT_REQUIRED`, and `DONE`'],
-        ['template/skills/orchestration/references/stage-gates.md', 'Completion finalization reconciles the task to `DONE`.'],
         ['template/docs/agent-rules/80-task-workflow.md', 'Gate flow owns forward `TASK.md` status transitions to `IN_PROGRESS`, `IN_REVIEW`, `SPLIT_REQUIRED`, and `DONE`']
     ]);
 
@@ -502,21 +492,6 @@ test('reviewer session contract stays synced across rule-pack guidance files', (
         'garda-agent-orchestrator/template/docs/agent-rules/80-task-workflow.md',
         'garda-agent-orchestrator/template/docs/agent-rules/90-skill-catalog.md'
     ] as const;
-    const skillSnippets = [
-        'do not reuse an existing reviewer session',
-        'close or release the reviewer',
-        'receipt persistence'
-    ] as const;
-    const trackedSkillFiles = [
-        'template/skills/orchestration/SKILL.md',
-        'template/skills/orchestration-depth1/SKILL.md'
-    ] as const;
-    const materializedSkillFiles = [
-        'garda-agent-orchestrator/live/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration/SKILL.md',
-        'garda-agent-orchestrator/live/skills/orchestration-depth1/SKILL.md',
-        'garda-agent-orchestrator/template/skills/orchestration-depth1/SKILL.md'
-    ] as const;
 
     for (const relativePath of trackedFiles) {
         const content = readRepoFile(relativePath);
@@ -529,20 +504,6 @@ test('reviewer session contract stays synced across rule-pack guidance files', (
         const content = readGeneratedRepoFile(relativePath);
         for (const snippet of requiredSnippets) {
             assert.ok(content.includes(snippet), `${relativePath} must include reviewer session contract snippet: ${snippet}`);
-        }
-    }
-
-    for (const relativePath of trackedSkillFiles) {
-        const content = readRepoFile(relativePath);
-        for (const snippet of skillSnippets) {
-            assert.ok(content.includes(snippet), `${relativePath} must include reviewer session skill snippet: ${snippet}`);
-        }
-    }
-
-    for (const relativePath of materializedSkillFiles) {
-        const content = readGeneratedRepoFile(relativePath);
-        for (const snippet of skillSnippets) {
-            assert.ok(content.includes(snippet), `${relativePath} must include reviewer session skill snippet: ${snippet}`);
         }
     }
 });

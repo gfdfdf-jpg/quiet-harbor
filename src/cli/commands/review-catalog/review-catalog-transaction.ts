@@ -7,6 +7,10 @@ import { writeFileAtomically } from '../../../core/filesystem';
 import { validateFreshOperatorConfirmation } from '../../../core/operator-confirmation';
 import { resolveActiveTaskIds } from '../../../core/task-queue/active-task-state';
 import { writeProtectedControlPlaneManifest } from '../../../gates/protected-control-plane/protected-control-plane';
+import { assertSkillRiskConfirmation, prepareSkillRiskPublication,
+    signSkillRiskConfirmation } from '../../../runtime/skill-content-risk-acceptance';
+import { readBoundedSkillInput } from '../../../runtime/skill-content-inputs';
+import { assertReviewCatalogSkillRiskPlan } from './review-catalog-plan';
 import { sha256Text } from './review-catalog-state';
 import {
     acquireReviewCatalogTransactionLock,
@@ -25,6 +29,7 @@ const MANAGED_CONFIG_FILE_NAMES = new Set([
     'review-capabilities.json',
     'profiles.json'
 ]);
+const MAX_CONFIRMATION_RECEIPT_BYTES = 64 * 1024;
 
 export interface CommitReviewCatalogManagementPlanOptions {
     repoRoot: string;
@@ -260,6 +265,7 @@ function buildConfirmationPayload(
 }
 
 function consumeConfirmationReceipt(
+    repoRoot: string,
     bundleRoot: string,
     plan: ReviewCatalogManagementPlan,
     rawReceiptSha256: string
@@ -275,8 +281,10 @@ function consumeConfirmationReceipt(
         throw new Error('Review catalog confirmation receipt must be a unique regular file.');
     }
     let parsed: Record<string, unknown>;
+    const receiptInput = readBoundedSkillInput(receiptPath, bundleRoot,
+        MAX_CONFIRMATION_RECEIPT_BYTES, 'Review catalog confirmation');
     try {
-        parsed = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as Record<string, unknown>;
+        parsed = JSON.parse(receiptInput.bytes.toString('utf8')) as Record<string, unknown>;
     } catch {
         throw new Error('Review catalog confirmation receipt is not valid JSON.');
     }
@@ -288,6 +296,7 @@ function consumeConfirmationReceipt(
     ) {
         throw new Error('Review catalog confirmation receipt integrity check failed.');
     }
+    assertSkillRiskConfirmation({ repoRoot, bundleRoot }, payload);
     if (
         parsed.schema_version !== 2
         || parsed.event_source !== 'review-catalog-management-confirmation'
@@ -355,7 +364,9 @@ export function issueReviewCatalogConfirmationReceipt(
         if (options.readCurrentStateSha256() !== expectedStateSha256) {
             throw new Error('Managed review configuration changed after preview; stale preview cannot be confirmed.');
         }
-        const payload = buildConfirmationPayload(options.plan, options.operatorConfirmedAtUtc);
+        assertReviewCatalogSkillRiskPlan(options, options.plan);
+        const payload = signSkillRiskConfirmation(options,
+            buildConfirmationPayload(options.plan, options.operatorConfirmedAtUtc));
         const receiptSha256 = sha256Text(JSON.stringify(payload));
         const confirmationRoot = resolveConfirmationDirectory(options.bundleRoot);
         const receiptPath = path.join(confirmationRoot, `${receiptSha256}.json`);
@@ -587,7 +598,8 @@ export function commitReviewCatalogManagementPlan(
             throw new Error('Managed review configuration changed after preview; stale preview cannot be applied.');
         }
         requireOperatorOnlyContext(options.repoRoot, options.bundleRoot, 'Review catalog apply');
-        consumeConfirmationReceipt(options.bundleRoot, options.plan, options.confirmationReceiptSha256);
+        assertReviewCatalogSkillRiskPlan(options, options.plan);
+        consumeConfirmationReceipt(options.repoRoot, options.bundleRoot, options.plan, options.confirmationReceiptSha256);
         const transactionId = randomUUID();
         const auditPath = path.join(options.bundleRoot, 'runtime', 'review-catalog-management-audit.jsonl');
         const activeTaskIds = resolveActiveTaskAudit(options.repoRoot, options.bundleRoot);
@@ -602,6 +614,16 @@ export function commitReviewCatalogManagementPlan(
             activeTaskIds
         );
         appendAuditRecord(options.bundleRoot, auditPath, preparedRecord);
+        let riskPublication: ReturnType<typeof prepareSkillRiskPublication> | undefined;
+        const publishCommittedAudit = (): void => {
+            assertReviewCatalogSkillRiskPlan(options, options.plan);
+            riskPublication = prepareSkillRiskPublication(options, options.plan.skill_content_bindings ?? [], {
+                ...buildAuditRecord(transactionId, 'COMMITTED', options.plan, backupPath, activeTaskIds),
+                confirmation_receipt_sha256: options.confirmationReceiptSha256
+            });
+            appendAuditRecord(options.bundleRoot, auditPath, riskPublication.record);
+            riskPublication.publish();
+        };
         if (options.plan.changed) {
             const writer = options.writeFile ?? ((filePath: string, content: string) => {
                 writeFileAtomically(filePath, content, { encoding: 'utf8' });
@@ -615,13 +637,7 @@ export function commitReviewCatalogManagementPlan(
                     throw new Error('Managed review configuration drifted during atomic publish.');
                 }
                 const protectedManifestPath = writeProtectedControlPlaneManifest(options.repoRoot);
-                appendAuditRecord(options.bundleRoot, auditPath, buildAuditRecord(
-                    transactionId,
-                    'COMMITTED',
-                    options.plan,
-                    backupPath,
-                    activeTaskIds
-                ));
+                publishCommittedAudit();
                 return {
                     status: 'APPLIED',
                     audit_path: normalizeOutputPath(auditPath),
@@ -630,7 +646,8 @@ export function commitReviewCatalogManagementPlan(
                 };
             } catch (error: unknown) {
                 try {
-                    restoreChanges(options.bundleRoot, options.plan.changes);
+                    try { riskPublication?.rollback(); }
+                    finally { restoreChanges(options.bundleRoot, options.plan.changes); }
                     writeProtectedControlPlaneManifest(options.repoRoot);
                     appendAuditRecord(options.bundleRoot, auditPath, buildAuditRecord(
                         transactionId,
@@ -651,14 +668,16 @@ export function commitReviewCatalogManagementPlan(
                 );
             }
         }
-        const protectedManifestPath = writeProtectedControlPlaneManifest(options.repoRoot);
-        appendAuditRecord(options.bundleRoot, auditPath, buildAuditRecord(
-            transactionId,
-            'COMMITTED',
-            options.plan,
-            null,
-            activeTaskIds
-        ));
+        let protectedManifestPath: string;
+        try {
+            protectedManifestPath = writeProtectedControlPlaneManifest(options.repoRoot);
+            publishCommittedAudit();
+        } catch (error) {
+            try { riskPublication?.rollback(); }
+            finally { appendAuditRecord(options.bundleRoot, auditPath,
+                buildAuditRecord(transactionId, 'ROLLED_BACK', options.plan, null, activeTaskIds, error)); }
+            throw error;
+        }
         return {
             status: 'NO_CHANGE',
             audit_path: normalizeOutputPath(auditPath),

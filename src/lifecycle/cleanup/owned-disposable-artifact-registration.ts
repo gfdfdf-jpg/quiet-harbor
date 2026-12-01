@@ -7,7 +7,7 @@ import { assertContainedDestination, assertExistingPathIdentity, bindContainedDe
 import { lstatFileIdentitySync } from '../../core/file-stat';
 import { isPlainRecord } from '../../core/records';
 import { assertCanonicalTaskId } from '../../core/task-ids';
-import { inspectTaskEventFile, withTaskTimelineReadSnapshot } from '../../gate-runtime/task-events';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, withTaskTimelineReadSnapshot } from '../../gate-runtime/task-events';
 import { isProcessLikelyAlive } from '../../gate-runtime/timeline/task-events-locking-metadata';
 import { getTaskModeEvidence, getTaskModeEvidenceViolations } from '../../gates/task-mode';
 import { withLifecycleOperationLock } from '../lock/lifecycle-lock';
@@ -81,7 +81,8 @@ function readCurrentRun(locations: ProducerLocations): string {
         } });
         const evidence = getTaskModeEvidence(locations.root, locations.taskId);
         const violations = getTaskModeEvidenceViolations(evidence);
-        if (integrity.status !== 'PASS' || !entryHash || !HASH_PATTERN.test(entryHash)
+        // onIntegrityEvent visits signed events only, so a legacy-prefixed history is a genuine PASS here.
+        if (!isAuthenticatedTaskHistoryStatus(integrity.status) || !entryHash || !HASH_PATTERN.test(entryHash)
             || violations.length || evidence.evidence_hash !== mode.sha256) {
             throw new Error(`Disposable registration requires an intact current native task entry and timeline: ${violations.join('; ') || integrity.status}.`);
         }
