@@ -1,4 +1,6 @@
 import { countNextStepWork } from '../../core/next-step-measurement';
+import { readReviewerProviderModel } from '../../gate-runtime/review/reviewer-provider-model';
+import { verifiedIndexForEvents, selectVerifiedEvents } from '../../gate-runtime/timeline/task-verified-event-index';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { toPosix } from '../shared/helpers';
@@ -231,6 +233,7 @@ function buildReviewTimingAuditEntry(
         review_type: reviewType,
         reviewer_identity: readAuditString(receipt.reviewer_identity),
         reviewer_execution_mode: readAuditString(receipt.reviewer_execution_mode),
+        ...readReviewerProviderModel(receipt),
         reused_existing_review: false,
         receipt_path: toPosix(receiptSnapshot.path),
         receipt_sha256: receiptSnapshot.sha256,
@@ -315,6 +318,8 @@ export function readReviewExecutionPolicyModeFromCurrentCycleTimeline(
     currentCycle: TaskCycleBindingSnapshot | null,
     repoRoot: string
 ): EffectiveReviewExecutionPolicyMode | null {
+    const indexed = verifiedIndexForEvents(events);
+    const candidates = indexed ? selectVerifiedEvents(indexed, ['PREFLIGHT_CLASSIFIED'], { normalized: true, ordered: true }) : events;
     const expectedPreflightPath = currentCycle?.preflight_path
         ? toPosix(currentCycle.preflight_path)
         : null;
@@ -322,9 +327,9 @@ export function readReviewExecutionPolicyModeFromCurrentCycleTimeline(
         ? parseTimestamp(currentCycle.compile_gate_timestamp).getTime()
         : 0;
 
-    for (let index = events.length - 1; index >= 0; index -= 1) {
+    for (let index = candidates.length - 1; index >= 0; index -= 1) {
         countNextStepWork('visit:task-audit-summary-review-timing-audit:event:321');
-        const event = events[index];
+        const event = candidates[index];
         const eventType = String(event.event_type || '').trim().toUpperCase();
         if (eventType !== 'PREFLIGHT_CLASSIFIED') {
             continue;

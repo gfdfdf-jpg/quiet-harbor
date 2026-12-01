@@ -25,7 +25,7 @@ import {
     type AuthoritativeReviewRemediationDecision,
     type ReviewRemediationDecisionClassification
 } from '../../../../gates/review-remediation/review-remediation-recovery-routing';
-import { resolveEvidenceOnlyCarriedLaneOrigin } from '../../../../gates/review-remediation/review-remediation-execution-authority';
+import { resolveEvidenceOnlyCarriedLaneOrigin, resolvePreservedDeltaReviewExecutionAuthority, resolvePersistedRemediationReviewExecutionAuthority } from '../../../../gates/review-remediation/review-remediation-execution-authority';
 import {
     buildReviewRemediationReviewContract,
     getReviewRemediationReviewContractViolations,
@@ -56,6 +56,9 @@ import {
     tryReuseReviewEvidence,
     type ReviewReuseResult
 } from './review-context-flow-historical-reuse';
+
+import { readTimelineEventsSummary as readReviewContextTimelineEventsSummary } from './review-context-command-binding';
+import type { TimelineEventsSummaryResult } from './review-context-command-binding';
 
 export {
     readTimelineEventsSummary,
@@ -555,6 +558,82 @@ function reviewContextMatchesExecutionContract(
     }
 }
 
+/** The persisted remediation policy build-review-context applies to one lane, with its current-pass evidence. */
+function resolveLanePersistedRemediationReusePolicy(options: {
+    repoRoot: string;
+    taskId: string;
+    reviewType: string;
+    preflightPath: string;
+    preflightPayload: Record<string, unknown>;
+    reviewContextPath: string;
+    timelinePath: string;
+    timelineSummary: TimelineEventsSummaryResult | null | undefined;
+}): {
+    currentPassReviewEvidence: ReturnType<typeof tryAcceptCurrentPassReviewEvidence>;
+    policy: PersistedRemediationReusePolicy;
+} {
+    const currentPassReviewEvidence = tryAcceptCurrentPassReviewEvidence({
+        repoRoot: options.repoRoot,
+        taskId: options.taskId,
+        reviewType: options.reviewType,
+        preflightPath: options.preflightPath,
+        preflightPayload: options.preflightPayload,
+        reviewContextPath: options.reviewContextPath,
+        timelineEventsSummary: options.timelineSummary
+    });
+    if (!options.timelineSummary) {
+        return { currentPassReviewEvidence, policy: emptyPersistedRemediationReusePolicy() };
+    }
+    const authenticatedFreshPassReviewEvidence = currentPassReviewEvidence.accepted
+        && currentPassReviewEvidence.reusedExistingReview === false
+        && currentPassReviewEvidence.reviewRecordedSequence !== null
+        ? {
+            reviewRecordedSequence: currentPassReviewEvidence.reviewRecordedSequence,
+            remediationMode: currentPassReviewEvidence.remediationMode,
+            authoritativeDecisionSha256:
+                currentPassReviewEvidence.remediationAuthoritativeDecisionSha256,
+            classificationSha256: currentPassReviewEvidence.remediationClassificationSha256
+        }
+        : null;
+    return {
+        currentPassReviewEvidence,
+        policy: resolvePersistedRemediationReusePolicy({
+            events: options.timelineSummary.events as unknown as Record<string, unknown>[],
+            taskId: options.taskId,
+            reviewType: options.reviewType,
+            preflightPath: options.preflightPath,
+            timelinePath: options.timelinePath,
+            preflightPayload: options.preflightPayload,
+            authenticatedFreshPassReviewEvidence
+        })
+    };
+}
+
+/**
+ * The refusal that build-review-context raises for this lane from its persisted remediation authority, or null.
+ * The navigator uses it so that it never offers a context build that would fail the same way again.
+ */
+export function readPersistedRemediationReviewContextRefusal(options: {
+    repoRoot: string;
+    taskId: string;
+    reviewType: string;
+    preflightPath: string;
+    preflightPayload: Record<string, unknown>;
+    reviewContextPath: string;
+    timelinePath: string;
+}): string | null {
+    try {
+        const { policy } = resolveLanePersistedRemediationReusePolicy({
+            ...options,
+            timelineSummary: readReviewContextTimelineEventsSummary(options.timelinePath)
+        });
+        return policy.failClosed ? policy.blockedReason || 'persisted remediation authority failed validation' : null;
+    } catch {
+        // The gate reports its own read failures; only a deterministic fail-closed refusal is predicted here.
+        return null;
+    }
+}
+
 export async function runBuildReviewContextCommand(
     options: BuildReviewContextCommandOptions
 ): Promise<BuildReviewContextCommandResult> {
@@ -629,50 +708,39 @@ export async function runBuildReviewContextCommand(
             taskModePath,
             runtimeReviewerIdentity
         });
-        currentPassReviewEvidence = tryAcceptCurrentPassReviewEvidence({
-            repoRoot,
-            taskId,
-            reviewType,
-            preflightPath,
-            preflightPayload,
-            reviewContextPath: outputPath,
-            timelineEventsSummary: timelineSummary
+        const lanePolicy = resolveLanePersistedRemediationReusePolicy({
+            repoRoot, taskId, reviewType, preflightPath, preflightPayload,
+            reviewContextPath: outputPath, timelinePath: String(timelinePath), timelineSummary
         });
-        if (timelineSummary) {
-            const authenticatedFreshPassReviewEvidence = currentPassReviewEvidence.accepted
-                && currentPassReviewEvidence.reusedExistingReview === false
-                && currentPassReviewEvidence.reviewRecordedSequence !== null
-                ? {
-                    reviewRecordedSequence: currentPassReviewEvidence.reviewRecordedSequence,
-                    remediationMode: currentPassReviewEvidence.remediationMode,
-                    authoritativeDecisionSha256:
-                        currentPassReviewEvidence.remediationAuthoritativeDecisionSha256,
-                    classificationSha256: currentPassReviewEvidence.remediationClassificationSha256
-                }
-                : null;
-            persistedRemediationReusePolicy = resolvePersistedRemediationReusePolicy({
-                events: timelineSummary.events as unknown as Record<string, unknown>[],
-                taskId,
-                reviewType,
-                preflightPath,
-                timelinePath: String(timelinePath),
-                preflightPayload,
-                authenticatedFreshPassReviewEvidence
-            });
-        }
+        currentPassReviewEvidence = lanePolicy.currentPassReviewEvidence;
+        persistedRemediationReusePolicy = lanePolicy.policy;
     }
-    const effectiveReviewExecutionContract = reviewExecutionContract
+    let effectiveReviewExecutionContract = reviewExecutionContract
         || persistedRemediationReusePolicy.reviewExecutionContract;
-    const effectiveReviewExecutionValidationAuthority = reviewExecutionValidationAuthority
+    let effectiveReviewExecutionValidationAuthority = reviewExecutionValidationAuthority
         || persistedRemediationReusePolicy.reviewExecutionValidationAuthority;
     if (persistedRemediationReusePolicy.failClosed) {
         throw new Error(persistedRemediationReusePolicy.blockedReason);
+    }
+    const latestFullSuiteEvent = timelineSummary?.events.slice().reverse().find((event) =>
+        /^FULL_SUITE_VALIDATION_(?:PASSED|WARNED|FAILED|SKIPPED)$/u.test(event.event_type));
+    let suiteSnapshotWriteFailed = false;
+    if (taskId && timelinePath && latestFullSuiteEvent?.details?.review_reuse_eligible === false) {
+        const inspection = inspectTaskEventFile(timelinePath, taskId, { onIntegrityEvent: (event) => {
+            if (/^FULL_SUITE_VALIDATION_(?:PASSED|WARNED|FAILED|SKIPPED)$/u.test(String(event.event_type))) {
+                suiteSnapshotWriteFailed = event.event_type === 'FULL_SUITE_VALIDATION_PASSED'
+                    && event.actor === 'gate' && event.outcome === 'PASS'
+                    && isPlainRecord(event.details) && event.details.review_reuse_eligible === false;
+            }
+        } });
+        suiteSnapshotWriteFailed &&= inspection.status === 'PASS' || inspection.status === 'PASS_WITH_LEGACY_PREFIX';
     }
     const effectiveReviewReuseBlockedReason = reviewReuseBlockedReason
         || (explicitLaneDecision?.reuse_eligible === false
             ? explicitLaneDecision.reason
             : '')
-        || persistedRemediationReusePolicy.blockedReason;
+        || persistedRemediationReusePolicy.blockedReason
+        || (suiteSnapshotWriteFailed ? 'full-suite snapshot write failed' : '');
     const effectiveRemediationPreservedScopeMismatchReason =
         (explicitLaneDecision?.reuse_eligible === true
             ? explicitLaneDecision.reason
@@ -692,6 +760,38 @@ export async function runBuildReviewContextCommand(
             previousReviewContextText = null;
             previousReviewContextReuseSha256 = null;
         }
+    }
+    const originalExecutionContract = effectiveReviewExecutionContract;
+    const originalExecutionAuthority = effectiveReviewExecutionValidationAuthority;
+    const preservationAuthority = reuseAuthority?.validationAuthority || originalExecutionAuthority;
+    let preservingDelta = false;
+    if (!effectiveReviewReuseBlockedReason && previousReviewContextText && taskId) {
+        try {
+            const previous = JSON.parse(previousReviewContextText) as Record<string, unknown>;
+            const execution = previous.review_execution as ReviewRemediationReviewContract | undefined;
+            const currentPreflightSha256 = execution?.mode === 'DELTA' ? fileSha256(preflightPath) : null;
+            const preservationOptions = execution?.mode === 'DELTA' && currentPreflightSha256
+                && execution.preflight_sha256 !== currentPreflightSha256 ? {
+                reviewsRoot: path.dirname(preflightPath), taskId, reviewType,
+                preflightSha256: currentPreflightSha256, preflightPath,
+                fullReviewScope: readReviewContextChangedFiles(preflightPayload.changed_files),
+                reviewExecution: execution, reviewContextPath: outputPath,
+                receiptPath: path.join(path.dirname(preflightPath), taskId + '-' + reviewType + '-receipt.json')
+            } : null;
+            // After the first carry-forward the policy may expose the historical authority, or none.
+            // Recover the separate current preservation decision from signed history before trying the
+            // not-yet-published decision supplied by restart-review-cycle.
+            const persisted = preservationOptions ? resolvePersistedRemediationReviewExecutionAuthority(preservationOptions) : null;
+            const preserved = persisted?.preserved_current_scope ? persisted
+                : preservationOptions && preservationAuthority ? resolvePreservedDeltaReviewExecutionAuthority({
+                    ...preservationOptions, preservingAuthority: preservationAuthority
+                }) : null;
+            if (preserved && execution) {
+                effectiveReviewExecutionContract = execution;
+                effectiveReviewExecutionValidationAuthority = preserved;
+                preservingDelta = true;
+            }
+        } catch { /* Unreadable origin stays on the ordinary FULL fallback. */ }
     }
     const currentPassReviewEvidenceAccepted = shouldAcceptCurrentPassReviewEvidence(
         currentPassReviewEvidence,
@@ -729,7 +829,7 @@ export async function runBuildReviewContextCommand(
         });
         return persistedQualityCommandResult;
     }
-    const result = buildReviewContext({
+    const buildCurrentContext = () => buildReviewContext({
         reviewType,
         depth,
         preflightPath,
@@ -748,6 +848,15 @@ export async function runBuildReviewContextCommand(
         reviewExecutionContract: effectiveReviewExecutionContract,
         reviewExecutionValidationAuthority: effectiveReviewExecutionValidationAuthority
     });
+    let result: ReturnType<typeof buildCurrentContext>;
+    try { result = buildCurrentContext(); }
+    catch (error) {
+        if (!preservingDelta) throw error;
+        effectiveReviewExecutionContract = originalExecutionContract;
+        effectiveReviewExecutionValidationAuthority = originalExecutionAuthority;
+        preservingDelta = false;
+        result = buildCurrentContext();
+    }
     let reviewReuseResult: ReviewReuseResult = {
         reused: false,
         receiptPath: null,
@@ -770,7 +879,6 @@ export async function runBuildReviewContextCommand(
             telemetryLockRetryMs: options.telemetryLockRetryMs
         });
 
-        const preservationAuthority = reuseAuthority?.validationAuthority || effectiveReviewExecutionValidationAuthority;
         try {
             reviewReuseResult = effectiveReviewReuseBlockedReason
                 ? {
@@ -781,6 +889,7 @@ export async function runBuildReviewContextCommand(
                     reason: effectiveReviewReuseBlockedReason
                 }
                 : await tryReuseReviewEvidence({
+                    reviewExecutionValidationAuthority: effectiveReviewExecutionValidationAuthority,
                     repoRoot,
                     taskId,
                     reviewType,
@@ -807,7 +916,21 @@ export async function runBuildReviewContextCommand(
         }
     }
 
-    if (effectivePersistedRemediationReuseRequired && !reviewReuseResult.reused) {
+    // A preserved DELTA context exists only to reuse the authenticated work. Never expose it as a fresh review fallback.
+    if (preservingDelta && !reviewReuseResult.reused) {
+        effectiveReviewExecutionContract = originalExecutionContract;
+        effectiveReviewExecutionValidationAuthority = originalExecutionAuthority;
+        result = buildCurrentContext();
+        if (taskId) await emitGeneratedReviewContextPreparationTelemetry({ repoRoot, taskId, reviewType, depth,
+            preflightPath, outputPath: result.output_path, ruleContextArtifactPath: result.rule_context.artifact_path,
+            selectedSkill: result.rule_context.selected_skill, telemetryLockTimeoutMs: options.telemetryLockTimeoutMs,
+            telemetryLockRetryMs: options.telemetryLockRetryMs });
+    }
+
+    // Authenticated remediation can require reuse of a preserved lane. If suite evidence
+    // rules out reuse, that lane must earn a fresh FULL review through the usual gates.
+    if (effectivePersistedRemediationReuseRequired && !reviewReuseResult.reused
+        && !suiteSnapshotWriteFailed && !reviewReuseResult.suiteBindingRejected) {
         throw new Error(
             `Persisted authoritative remediation decision requires accepted current-cycle reused evidence `
             + `for '${reviewType}', but that evidence is missing, stale, or forged. `

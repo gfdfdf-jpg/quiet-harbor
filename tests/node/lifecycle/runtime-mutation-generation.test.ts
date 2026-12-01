@@ -105,11 +105,41 @@ const WRITER_COVERAGE_EDGES = Object.freeze({
         edgeSourcePath: 'src/gate-runtime/review/review-artifacts.ts',
         edgeMarker: 'beginRuntimeMutationGeneration('
     },
+    taskModeReviewWrite: {
+        candidatePath: 'src/cli/commands/gate-flows/task-mode/task-mode-flow.ts',
+        ownerPath: 'src/gate-runtime/review/review-artifacts.ts',
+        edgeSourcePath: 'src/cli/commands/gate-flows/task-mode/task-mode-flow.ts',
+        edgeMarker: 'withReviewArtifactJsonWriter(artifactPath,'
+    },
     taskEventWrite: {
         candidatePath: 'src/gate-runtime/timeline/task-events-io.ts',
         ownerPath: 'src/gate-runtime/timeline/task-events-io.ts',
         edgeSourcePath: 'src/gate-runtime/timeline/task-events-io.ts',
         edgeMarker: 'beginRuntimeMutationGeneration('
+    },
+    baselineCheckEntry: {
+        candidatePath: 'src/gates/full-suite/baseline-checks.ts',
+        ownerPath: 'src/gate-runtime/timeline/task-events-io.ts',
+        edgeSourcePath: 'src/gates/full-suite/baseline-checks.ts',
+        edgeMarker: "appendMandatoryTaskEvent(joinOrchestratorPath(repoRoot, ''), taskId, BASELINE_CHECK_RECORDED_EVENT,"
+    },
+    baselineCheckEvaluation: {
+        candidatePath: 'src/gates/full-suite/baseline-checks.ts',
+        ownerPath: 'src/gate-runtime/timeline/task-events-io.ts',
+        edgeSourcePath: 'src/gates/full-suite/baseline-checks.ts',
+        edgeMarker: "appendMandatoryTaskEvent(joinOrchestratorPath(repoRoot, ''), taskId, BASELINE_CHECK_EVALUATED_EVENT,"
+    },
+    taskEventCanonicalAppend: {
+        candidatePath: 'src/gate-runtime/timeline/task-events-io-write.ts',
+        ownerPath: 'src/gate-runtime/timeline/task-events-io.ts',
+        edgeSourcePath: 'src/gate-runtime/timeline/task-events-io.ts',
+        edgeMarker: 'line = appendTaskEventLineSync('
+    },
+    taskEventCadenceHeadWrite: {
+        candidatePath: 'src/gate-runtime/timeline/task-cadence-runtime.ts',
+        ownerPath: 'src/gate-runtime/timeline/task-events-io.ts',
+        edgeSourcePath: 'src/gate-runtime/timeline/task-events-io-write.ts',
+        edgeMarker: 'commitCadenceAppend(cadencePublication)'
     },
     updateApply: {
         candidatePath: 'src/lifecycle/check-update/check-update-bundle-sync.ts',
@@ -252,6 +282,10 @@ const WRITER_COVERAGE_EDGES = Object.freeze({
 } satisfies Record<string, WriterCoverageEdge>);
 
 const NON_CANONICAL_MUTATION_CAPABILITIES = Object.freeze({
+    'src/core/auth/protected-coherent-scope.ts': {
+        sourceMarker: "'garda-private', 'coherent-scope'",
+        boundary: 'Git-private authenticated receipt and append rollback outside the six toxin roots'
+    },
     'src/lifecycle/cleanup/owned-disposable-artifact-inventory.ts': {
         sourceMarker: 'inventoryDisposableTree(',
         boundary: 'read-only transitive bounded disposable inventory and owner proof reads; mutation entrypoints are classified separately'
@@ -376,10 +410,12 @@ const NON_CANONICAL_MUTATION_CAPABILITIES = Object.freeze({
 
 const ROOT_WRITER_COVERAGE = Object.freeze({
     reviews: [
-        'reviewWrite', 'cleanupDirect', 'cleanupRemoval', 'cleanupStorage', 'dailyRetentionGc'
+        'reviewWrite', 'taskModeReviewWrite', 'cleanupDirect', 'cleanupRemoval', 'cleanupStorage', 'dailyRetentionGc'
     ],
     'task-events': [
-        'taskEventWrite', 'cleanupDirect', 'cleanupRemoval', 'cleanupStorage', 'dailyRetentionGc'
+        'taskEventWrite', 'taskEventCanonicalAppend', 'taskEventCadenceHeadWrite',
+        'baselineCheckEntry', 'baselineCheckEvaluation',
+        'cleanupDirect', 'cleanupRemoval', 'cleanupStorage', 'dailyRetentionGc'
     ],
     backups: [
         'backupWrite', 'rollbackIntegrityWrite', 'scheduledBackup', 'installDelegation', 'installBackupWrite',
@@ -419,7 +455,34 @@ const JOURNAL_OWNER_PATTERN = /(?:withLifecycleRuntimeMutationGeneration(?:ForPa
 // items that the sync backup replaces right afterwards (createRollbackSnapshot stays inside its generation journal).
 // 2026-11-06 read-reuse audit: review-artifacts.ts only shares already admitted bytes and their hash with other readers
 // of the same identity-checked file; no writer, journal owner or mutation edge changes.
-const BOUNDED_MUTATION_SURFACE_SHA256 = 'ec7daddd4fbb627064da7c3ede7c2fb1cf274fc3a61925545f984111574e7791';
+// 2026-11-07 CI audit since aa4243f5: the only bounded delta is migration snippet matching.
+// It reads current/legacy wording through a new uncached helper; all 28 writer edges and journals remain unchanged.
+// 2026-11-08 audit since 63f6b36f: 118 bounded files / 28 edges; only review-artifacts.ts changed. Read scopes in one
+// invocation share one captured review generation and defer its final check to invocation exit. The write guard now
+// checks that generation and any active barrier against a live realpath of the reviews directory. No writer, journal
+// owner or mutation edge changes.
+// 2026-11-14 fix-ci1 audit since e3269edf: 119 bounded files / 28 journal edges. Frozen review projections
+// only brand checked reads; migration warnings keep report/backup writes in rule-refresh-report-store;
+// both update callers add a read-only manual-selector preflight. Review, update-apply, rollback and report
+// writers retain their existing journal owners. All changed files and owner paths were reviewed.
+// 1.4.4 audit from 96111910 to ef836f3a: 119 bounded files and 28 journal edges. Only task-events-io.ts
+// changed in the seal. The optional synchronous guard checks the queue while the task-event lease is held.
+// The task-event writer still begins its generation before the lease, aborts unwritten or duplicate appends,
+// and settles persisted writes after releasing the task-event lease. Aggregate publication follows that lease.
+// Outside this source seal, grouped lane and queue recovery uses the queue and recoverable-file transaction locks,
+// and report staging and restoration use completion finalization. Grouped lineage and DONE still delegate to
+// the existing task-event journal owner.
+// 1.4.4 protected entry audit: 123 bounded files and 31 journal edges. Task-mode writes through
+// the review journal, timeline append and cadence publication share the task-event journal,
+// and the authenticated coherent-scope receipt and its rollback stay in Git-private state.
+// The update guard adds a read-only preflight. Bundle apply checks it under the lifecycle lock
+// before starting the existing mutation journal. The 124-file surface retains the 31 writer edges.
+// T-473 audit: entry recording and validation evaluation append mandatory task events through
+// task-events-io.ts. The review, completion and navigation baseline checks are readers.
+// The bounded surface now includes the baseline writer (125 files and 33 journal edges).
+// The terminal TASK.md update preflight reads the queue and timeline and formats reset guidance.
+// Bundle apply still owns the same journal boundary and the writer edges are unchanged.
+const BOUNDED_MUTATION_SURFACE_SHA256 = '5ef0b01c2576c2df8b12e4b34b2ca1a69010308bf98156f7a1290c613c82c88b';
 const READ_ONLY_FS_OPERATIONS = new Set([
     'access', 'accessSync', 'close', 'closeSync', 'exists', 'existsSync',
     'fstat', 'fstatSync', 'lstat', 'lstatSync', 'open', 'opendir', 'opendirSync',
@@ -480,8 +543,13 @@ function runLifecycleWriterWorker(modulePath: string, targetPath: string, startS
 
 function resolveBoundedMutationSurfaceRoots(repoRoot: string): string[] {
     return [
+        path.join(repoRoot, 'src', 'cli', 'commands', 'gate-flows', 'task-mode', 'task-mode-flow.ts'),
+        path.join(repoRoot, 'src', 'core', 'auth', 'protected-coherent-scope.ts'),
         path.join(repoRoot, 'src', 'gate-runtime', 'review', 'review-artifacts.ts'),
+        path.join(repoRoot, 'src', 'gate-runtime', 'timeline', 'task-cadence-runtime.ts'),
+        path.join(repoRoot, 'src', 'gate-runtime', 'timeline', 'task-events-io-write.ts'),
         path.join(repoRoot, 'src', 'gate-runtime', 'timeline', 'task-events-io.ts'),
+        path.join(repoRoot, 'src', 'gates', 'full-suite', 'baseline-checks.ts'),
         path.join(repoRoot, 'src', 'gates', 'review', 'review-copy-cleanup.ts'),
         path.join(repoRoot, 'src', 'lifecycle'),
         path.join(repoRoot, 'src', 'materialization', 'install'),
@@ -554,7 +622,8 @@ function discoverMutationCapableFiles(repoRoot: string): string[] {
 
     for (const [sourcePath, source] of sources) {
         const namespaceCalls = source.matchAll(/\bfs(?:\.promises)?\.([A-Za-z_$][\w$]*)\s*\(/gu);
-        if ([...namespaceCalls].some((match) => !READ_ONLY_FS_OPERATIONS.has(match[1]))) {
+        if ([...namespaceCalls].some((match) => !READ_ONLY_FS_OPERATIONS.has(match[1]))
+            || /\b(?:writeContainedFile|removeContainedPath|appendMandatoryTaskEvent)\s*\(/u.test(source)) {
             mutationCapablePaths.add(sourcePath);
             continue;
         }

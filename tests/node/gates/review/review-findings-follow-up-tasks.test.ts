@@ -7,8 +7,17 @@ import * as path from 'node:path';
 
 import {
     getReviewFindingsFollowUpTasksArtifactPath,
+    materializeReviewFindingsFollowUpTaskBatch,
     materializeReviewFindingsFollowUpTasks
 } from '../../../../src/gates/review/review-findings-follow-up-tasks';
+import {
+    buildReviewFollowUpAttemptInputSha256,
+    readMatchingReviewFollowUpBlockedAttempt,
+    resolveGardaRuntimeVersion
+} from '../../../../src/gates/review/review-follow-up-attempt-binding';
+import { resolveCompletedCloseoutRouteFromState } from '../../../../src/gates/next-step/next-step-closeout-routing';
+import { resolveGroupedFollowUpMaterializationRoute } from '../../../../src/gates/next-step/next-step-post-review-routes';
+import { runMaterializeReviewFollowUpTasksCommand } from '../../../../src/cli/commands/gate-flows/review/review-follow-up-task-flow';
 import {
     followUpArtifactMatchesCurrentTaskQueue,
     readReviewArtifactState,
@@ -17,6 +26,7 @@ import {
 import {
     buildBaselineOnlyPreImplementationRoute
 } from '../../../../src/gates/next-step/next-step-pre-implementation-routing';
+import { resolveNextStep } from '../../../../src/gates/next-step/next-step';
 import {
     readTaskTimelineEventWindow
 } from '../../../../src/gates/next-step/next-step-review-timeline-evidence';
@@ -128,6 +138,8 @@ function seedReviewArtifacts(repoRoot: string, options: {
     includeFullSuiteValidation?: boolean;
     includeReuseScopeBindings?: boolean;
     emptyFindings?: boolean;
+    evidenceLocations?: string[];
+    secondDeferredFinding?: boolean;
 } = {}): SeededReviewArtifacts {
     const taskId = options.taskId || TASK_ID;
     const reviewType = options.reviewType || REVIEW_TYPE;
@@ -208,8 +220,11 @@ function seedReviewArtifacts(repoRoot: string, options: {
         severity: followUpSeverity,
         title: options.title || 'Persist follow-up evidence',
         description: options.description || 'The review found a deferred workflow issue that needs a backlog task.',
-        evidence_locations: ['src/gates/review/example.ts:10', 'tests/node/gates/review/example.test.ts:20'],
+        evidence_locations: options.evidenceLocations || ['src/gates/review/example.ts:10', 'tests/node/gates/review/example.test.ts:20'],
         coverage_obligation_ids: ['C-001']
+    });
+    if (options.secondDeferredFinding) findingsBySeverity[followUpSeverity].push({
+        ...findingsBySeverity[followUpSeverity][0], id: 'F-002', title: 'Second deferred test finding'
     });
     if (options.includeFixNowFinding) {
         findingsBySeverity.high.push({
@@ -250,9 +265,9 @@ function seedReviewArtifacts(repoRoot: string, options: {
             validation_note_evidence_locations: [],
             coverage_evidence_locations: [],
             finding_evidence_locations: options.emptyFindings ? []
-                : ['src/gates/review/example.ts:10', 'tests/node/gates/review/example.test.ts:20'],
+                : options.evidenceLocations || ['src/gates/review/example.ts:10', 'tests/node/gates/review/example.test.ts:20'],
             residual_risk_evidence_locations: [],
-            total_evidence_locations: options.emptyFindings ? 0 : 2
+            total_evidence_locations: options.emptyFindings ? 0 : options.evidenceLocations?.length ?? 2
         },
         bindings: {
             input: {
@@ -344,7 +359,7 @@ function seedReviewArtifacts(repoRoot: string, options: {
             review_follow_up_task_closure_policy_source: 'preflight_profile_policy_snapshot'
         });
     }
-    const dispositionArtifact = options.emptyFindings ? buildReviewFindingsDispositionArtifact({
+    const dispositionArtifact = options.emptyFindings || options.secondDeferredFinding ? buildReviewFindingsDispositionArtifact({
         taskId, reviewType, validationArtifact: validationArtifact as unknown as ReviewFindingsValidationArtifact,
         validationArtifactPath, validationArtifactSha256,
         policyResolution: resolveLockedReviewFindingPolicyFromReceiptDispositionEvidence({
@@ -555,6 +570,7 @@ function seedReviewArtifacts(repoRoot: string, options: {
         });
     }
 
+    if (includeAuthenticatedSnapshot) appendEvent(repoRoot, taskId, 'COMPLETION_GATE_PASSED');
     return {
         reviewArtifactPath,
         validationArtifactPath,
@@ -637,17 +653,18 @@ function persistFollowUpReceiptEvent(
         review_artifact_snapshot_sha256: reviewArtifactSha256,
         review_context_path: path.join(path.dirname(artifacts.receiptPath), `${TASK_ID}-${receipt.review_type}-review-context.json`)
     });
+    appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED');
 }
 
 function restartGroupedCycleWithAcceptedReuse(
     repoRoot: string, artifactsInput: SeededReviewArtifacts | SeededReviewArtifacts[],
-    currentTreeStateSha256?: string
+    currentTreeStateSha256?: string,
+    currentTimestamp = '2026-07-17T14:30:00.000Z'
 ): number {
     const sourceArtifacts = Array.isArray(artifactsInput) ? artifactsInput : [artifactsInput];
     const reviewsRoot = path.dirname(sourceArtifacts[0].receiptPath);
     const preflightPath = path.join(reviewsRoot, `${TASK_ID}-preflight.json`);
     const compilePath = path.join(reviewsRoot, `${TASK_ID}-compile-gate.json`);
-    const currentTimestamp = '2026-07-17T14:30:00.000Z';
     const preflight = readJson(preflightPath);
     preflight.timestamp_utc = currentTimestamp;
     writeJson(preflightPath, preflight);
@@ -656,10 +673,14 @@ function restartGroupedCycleWithAcceptedReuse(
     compileGate.timestamp_utc = currentTimestamp;
     compileGate.preflight_hash_sha256 = preflightSha256;
     writeJson(compilePath, compileGate);
-    const compileIntegrity = appendEvent(repoRoot, TASK_ID, 'COMPILE_GATE_PASSED', 'PASS', {}, currentTimestamp);
+    const compileIntegrity = appendEvent(repoRoot, TASK_ID, 'COMPILE_GATE_PASSED', 'PASS', {
+        preflight_hash_sha256: preflightSha256,
+        task_mode: { profile_policy_snapshot_hash: (preflight.profile_policy_snapshot as Record<string, unknown>).snapshot_hash }
+    }, currentTimestamp);
     for (const artifacts of sourceArtifacts) {
         acceptGroupedReuseInCurrentCycle(repoRoot, artifacts, compileIntegrity.task_sequence, currentTreeStateSha256);
     }
+    appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED');
     return compileIntegrity.task_sequence;
 }
 
@@ -2554,6 +2575,30 @@ describe('review findings follow-up task materialization', () => {
         assert.ok(baselineRoute?.commands[0]?.command.includes('--orchestrator-work'));
         assert.ok(baselineRoute?.commands[0]?.command.includes('--planned-changed-file "src/gates/review/example.ts"'));
         assert.ok(baselineRoute?.commands[0]?.command.includes('--operator-confirmed yes'));
+        // T-437-F1: the same protected scope is known before the first entry, so its first command declares it.
+        // Under the self-guard of an installed project, entry refuses agent-declared orchestrator work outright.
+        const guardedEntry = resolveNextStep({ repoRoot, taskId: `${TASK_ID}-F1` });
+        assert.equal(guardedEntry.next_gate, 'operator-maintenance', guardedEntry.reason);
+        assert.match(guardedEntry.reason,
+            /The authenticated review follow-up scope includes protected Garda control-plane files: src\/gates\/review\/example\.ts\./u);
+        assert.doesNotMatch(guardedEntry.commands[0]?.command || '', /enter-task-mode/u);
+        // A Garda source checkout lets the agent declare orchestrator work with the operator's confirmation.
+        const sourceCheckoutMarker = path.join(repoRoot, 'package.json');
+        fs.writeFileSync(sourceCheckoutMarker, `${JSON.stringify({ name: 'garda-agent-orchestrator' })}\n`);
+        const freshEntry = resolveNextStep({ repoRoot, taskId: `${TASK_ID}-F1` });
+        fs.rmSync(sourceCheckoutMarker);
+        assert.equal(freshEntry.next_gate, 'enter-task-mode', freshEntry.reason);
+        assert.match(freshEntry.reason,
+            /The authenticated review follow-up scope includes protected orchestrator files: src\/gates\/review\/example\.ts\./u);
+        assert.equal(freshEntry.commands.length, 1);
+        const freshEntryCommand = freshEntry.commands[0].command;
+        assert.match(freshEntryCommand, / --orchestrator-work /u);
+        assert.ok(freshEntryCommand.includes('--planned-changed-file "src/gates/review/example.ts"'), freshEntryCommand);
+        assert.ok(freshEntryCommand.includes('--planned-changed-file "tests/node/gates/review/example.test.ts"'), freshEntryCommand);
+        assert.match(freshEntryCommand, /--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"/u);
+        assert.doesNotMatch(freshEntryCommand, /--upgrade-existing-task-mode|--workflow-config-work/u);
+        // The operator's confirmation is never supplied by the navigator or run by a composite.
+        assert.equal(freshEntry.commands[0].execution_boundary, 'operator');
         const partialPlannedRoute = buildBaselineOnlyPreImplementationRoute({
             repoRoot,
             cliPrefix: 'node bin/garda.js',
@@ -2974,9 +3019,10 @@ describe('review findings follow-up task materialization', () => {
             reviewType: REVIEW_TYPE,
             dispositionArtifactPath: nextCycleArtifacts.dispositionArtifactPath
         });
-        assert.equal(nextCycle.status, 'MATERIALIZED', nextCycle.output_lines.join('\n'));
-        assert.deepEqual(nextCycle.created_task_ids, [`${TASK_ID}-F2`]);
-        assert.equal(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).length, 2);
+        assert.equal(nextCycle.status, 'BLOCKED', nextCycle.output_lines.join('\n'));
+        assert.deepEqual(nextCycle.created_task_ids, []);
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), twoLaneTaskText);
+        assert.equal(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).length, 1);
     });
 
     it('materializes inherited, fixed, and safe fallback child profiles', () => {
@@ -4526,5 +4572,713 @@ describe('review findings follow-up task materialization', () => {
         assert.equal(taskRows(repoRoot).some((row) => row.taskId === `${TASK_ID}-F1`), false);
         const artifactRelativePath = path.relative(path.resolve(repoRoot), path.resolve(result.artifact_path));
         assert.ok(artifactRelativePath && !artifactRelativePath.startsWith('..') && !path.isAbsolute(artifactRelativePath));
+    });
+});
+
+function seedMixedReuseGroupedCycleWithoutChild(repoRoot: string, refactorEvidence?: string[]): {
+    lanes: string[];
+    artifacts: Record<string, SeededReviewArtifacts>;
+} {
+    // Field case OP-043: cycle 1 completes every lane, a fix restarts the cycle,
+    // cycle 2 reuses some lanes and reviews the rest freshly, and the first cycle
+    // never reached grouped follow-up materialization.
+    const reusedLanes: Array<[string, boolean]> = [['code', true], ['api', true], ['db', false], ['security', false]];
+    const freshLanes: Array<[string, boolean]> = [['refactor', true], ['test', false]];
+    const lanes = [...reusedLanes, ...freshLanes].map(([lane]) => lane);
+    seedGroupedPreflight(repoRoot);
+    const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+    const preflightPath = path.join(reviewsRoot, `${TASK_ID}-preflight.json`);
+    const preflight = readJson(preflightPath);
+    const emptyScopeSha256 = textSha256('');
+    preflight.metrics = { domain_scope_fingerprints: { legacy: {
+        review_scope_sha256: emptyScopeSha256, code_scope_sha256: emptyScopeSha256
+    } } };
+    (preflight.profile_policy_snapshot as Record<string, unknown>).review_finding_policy = {
+        schema_version: 1, policy_id: 'custom',
+        findings: { critical: 'fix_now', high: 'fix_now', medium: 'create_follow_up', low: 'ignore' },
+        residual_risk: 'ignore'
+    };
+    writeJson(preflightPath, preflight);
+    const compilePath = path.join(reviewsRoot, `${TASK_ID}-compile-gate.json`);
+    const compileGate = readJson(compilePath);
+    compileGate.preflight_hash_sha256 = fileSha256(preflightPath);
+    writeJson(compilePath, compileGate);
+    const artifacts: Record<string, SeededReviewArtifacts> = {};
+    for (const [lane, deferred] of reusedLanes) {
+        artifacts[lane] = seedReviewArtifacts(repoRoot, {
+            reviewType: lane, includeReuseScopeBindings: true, emptyFindings: !deferred
+        });
+        persistFollowUpReceiptEvent(repoRoot, artifacts[lane], readJson(artifacts[lane].receiptPath));
+    }
+    restartGroupedCycleWithAcceptedReuse(repoRoot, reusedLanes.map(([lane]) => artifacts[lane]));
+    for (const [lane, deferred] of freshLanes) {
+        artifacts[lane] = seedReviewArtifacts(repoRoot, {
+            reviewType: lane, includeReuseScopeBindings: true, emptyFindings: !deferred,
+            evidenceLocations: lane === 'refactor' ? refactorEvidence : undefined
+        });
+        persistFollowUpReceiptEvent(repoRoot, artifacts[lane], readJson(artifacts[lane].receiptPath));
+    }
+    for (const [lane] of reusedLanes) {
+        assert.equal(readJson(artifacts[lane].receiptPath).reused_existing_review, true);
+    }
+    for (const [lane] of freshLanes) {
+        assert.notEqual(readJson(artifacts[lane].receiptPath).reused_existing_review, true);
+    }
+    return { lanes, artifacts };
+}
+
+function resolveGroupedFollowUpNavigatorRoute(repoRoot: string, lanes: readonly string[]) {
+    const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+    const reviewStates = lanes.map(lane => readGroupedFollowUpState(repoRoot, lane));
+    return resolveGroupedFollowUpMaterializationRoute({ repoRoot, reviewsRoot, taskId: TASK_ID,
+        cliPrefix: 'node bin/garda.js', reviewStates }, true)
+        ?? resolveCompletedCloseoutRouteFromState({
+            postDoneDriftBlocked: false, postDoneDriftReason: '', finalReportContractReady: true,
+            finalReportContractBlocker: '', finalReport: null,
+            taskAuditCommand: 'node bin/garda.js gate task-audit-summary --task-id ' + TASK_ID
+        });
+}
+
+function runPrescribedMaterializationCommand(repoRoot: string, command: string) {
+    const options: Record<string, string> = {};
+    for (const match of command.matchAll(/--([a-z-]+) "([^"]*)"/gu)) {
+        options[match[1].replace(/-([a-z])/gu, (_match, letter: string) => letter.toUpperCase())] = match[2];
+    }
+    return runMaterializeReviewFollowUpTasksCommand({ ...options, repoRoot });
+}
+
+function blockedAttemptRecordPath(repoRoot: string): string {
+    return path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews',
+        `${TASK_ID}-review-follow-up-materialization-blocked-attempt.json`);
+}
+
+function followUpArtifactPathFor(artifacts: SeededReviewArtifacts): string {
+    return artifacts.dispositionArtifactPath.replace(/-findings-disposition\.json$/u, '-findings-follow-ups.json');
+}
+
+function readTaskEvents(repoRoot: string): Array<Record<string, unknown>> {
+    const eventsPath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events', `${TASK_ID}.jsonl`);
+    return fs.readFileSync(eventsPath, 'utf8').split(/\r?\n/u).filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+function readTaskEventTypes(repoRoot: string): string[] {
+    return readTaskEvents(repoRoot).map((event) => String(event.event_type));
+}
+
+function confirmedCommand(command: string, confirmedAtUtc: string): string {
+    return command
+        .replace('--operator-confirmed "<yes, only after genuine operator approval>"', '--operator-confirmed "yes"')
+        .replace('--operator-confirmed-at-utc "<ISO-8601 timestamp of the operator approval>"',
+            `--operator-confirmed-at-utc "${confirmedAtUtc}"`);
+}
+
+function seedStuckGroupedChild(repoRoot: string): {
+    lanes: string[];
+    artifacts: Record<string, SeededReviewArtifacts>;
+    taskPath: string;
+    queue: string;
+} {
+    const { lanes, artifacts } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+    // The old single-lane flow created the grouped child with only the code lane.
+    const first = materializeReviewFindingsFollowUpTasks({ repoRoot, taskId: TASK_ID, reviewType: 'code' });
+    assert.equal(first.status, 'MATERIALIZED', first.output_lines.join('\n'));
+    const prescribedRoute = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+    assert.equal(prescribedRoute.nextGate, 'materialize-review-follow-up-tasks');
+    const command = prescribedRoute.commands[0]?.command || '';
+    assert.match(command, /--review-types "api,refactor"/u);
+    const taskPath = path.join(repoRoot, 'TASK.md');
+    const queue = fs.readFileSync(taskPath, 'utf8');
+    const blocked = runPrescribedMaterializationCommand(repoRoot, command);
+    assert.notEqual(blocked.exitCode, 0);
+    assert.match(blocked.outputLines.join('\n'), /incomplete or inconsistent authenticated lane registry/u);
+    assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+    return { lanes, artifacts, taskPath, queue };
+}
+
+describe('grouped review follow-up batch materialization', () => {
+    afterEach(() => {
+        for (const tempRoot of tempRoots.splice(0)) {
+            fs.rmSync(tempRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('binds every deferred lane of a mixed fresh and reused cycle to one grouped child in one navigator step', () => {
+        const repoRoot = makeRepo();
+        const { lanes, artifacts } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        assert.equal(taskRows(repoRoot).some((row) => row.taskId.startsWith(`${TASK_ID}-F`)), false);
+
+        const prescribed: string[] = [];
+        for (let step = 0; step < lanes.length; step++) {
+            const route = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+            if (route.nextGate !== 'materialize-review-follow-up-tasks') break;
+            const command = route.commands[0]?.command || '';
+            prescribed.push(command);
+            const result = runPrescribedMaterializationCommand(repoRoot, command);
+            assert.equal(result.exitCode, 0, `${command}\n${result.outputLines.join('\n')}`);
+        }
+
+        assert.equal(prescribed.length, 1, prescribed.join('\n'));
+        assert.match(prescribed[0], /--review-types "api,code,refactor"/u);
+        assert.doesNotMatch(prescribed[0], /--review-type "/u);
+        const groupedRows = taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`));
+        assert.deepEqual(groupedRows.map((row) => row.taskId), [`${TASK_ID}-F1`]);
+        const child = groupedRows[0];
+        assert.deepEqual(
+            [...child.notes.matchAll(/review_follow_up_lane_binding=([a-z]+):/gu)].map((match) => match[1]),
+            ['api', 'code', 'refactor']
+        );
+        const scope = resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, child);
+        assert.equal(scope.status, 'valid', scope.diagnostics.join('\n'));
+        for (const lane of ['api', 'code', 'refactor']) {
+            assert.equal(readGroupedFollowUpState(repoRoot, lane).reviewFindingsFollowUpSatisfied, true, lane);
+            assert.equal(readJson(followUpArtifactPathFor(artifacts[lane])).status, 'MATERIALIZED', lane);
+        }
+        assert.notEqual(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+
+        // Reruns over the mixed child stay idempotent for the batch and for a
+        // single reused lane: the fresh refactor binding authenticates through
+        // its current receipt instead of requiring reuse evidence.
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(taskPath, 'utf8');
+        const batchRerun = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['refactor', 'code', 'api']
+        });
+        assert.equal(batchRerun.status, 'ALREADY_MATERIALIZED', batchRerun.output_lines.join('\n'));
+        assert.deepEqual(batchRerun.reused_task_ids, [`${TASK_ID}-F1`]);
+        assert.deepEqual(batchRerun.created_task_ids, []);
+        const singleRerun = materializeReviewFindingsFollowUpTasks({ repoRoot, taskId: TASK_ID, reviewType: 'api' });
+        assert.equal(singleRerun.status, 'ALREADY_MATERIALIZED', singleRerun.output_lines.join('\n'));
+        assert.deepEqual(singleRerun.reused_task_ids, [`${TASK_ID}-F1`]);
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.equal(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).length, 1);
+        assert.equal(resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, rowFor(repoRoot, `${TASK_ID}-F1`)).status, 'valid');
+        assert.notEqual(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('refuses a fresh single-lane publication when a prior grouped child already exists', () => {
+        const repoRoot = makeRepo();
+        const previous = seedPendingGroupedFollowUpForReuse(repoRoot);
+        restartGroupedCycleWithAcceptedReuse(repoRoot, previous);
+        const fresh = seedReviewArtifacts(repoRoot, { reviewType: 'refactor', includeReuseScopeBindings: true });
+        persistFollowUpReceiptEvent(repoRoot, fresh, readJson(fresh.receiptPath));
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(taskPath);
+        const oldArtifact = fs.readFileSync(followUpArtifactPathFor(previous));
+        const result = materializeReviewFindingsFollowUpTasks({
+            repoRoot, taskId: TASK_ID, reviewType: 'refactor'
+        });
+        assert.equal(result.status, 'BLOCKED');
+        assert.deepEqual(fs.readFileSync(taskPath), queue);
+        assert.deepEqual(fs.readFileSync(followUpArtifactPathFor(previous)), oldArtifact);
+        assert.ok(!fs.existsSync(followUpArtifactPathFor(fresh)));
+    });
+
+    it('recovers the field stuck state through an operator-confirmed batch command', () => {
+        const repoRoot = makeRepo();
+        const { lanes, taskPath, queue } = seedStuckGroupedChild(repoRoot);
+
+        const recoveryRoute = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(recoveryRoute.status, 'BLOCKED');
+        assert.equal(recoveryRoute.nextGate, 'operator-maintenance', `${recoveryRoute.title} :: ${recoveryRoute.reason}`);
+        assert.match(recoveryRoute.reason, /incomplete or inconsistent authenticated lane registry/u);
+        assert.match(recoveryRoute.reason, /Ask the operator to confirm that these lanes were never materialized/u);
+        assert.match(recoveryRoute.reason, /never fill them in without it/u);
+        assert.equal(recoveryRoute.commands.length, 1);
+        const recoveryCommand = recoveryRoute.commands[0].command;
+        assert.match(recoveryCommand, /--review-types "api,refactor"/u);
+        assert.match(recoveryCommand, /--operator-confirmed-unmaterialized-lanes "api,refactor"/u);
+        assert.match(recoveryCommand, /--operator-confirmed "<yes, only after genuine operator approval>"/u);
+        assert.doesNotMatch(recoveryCommand, /--operator-confirmed yes|--operator-confirmed "yes"/u);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).commands[0]?.command, recoveryCommand);
+
+        // The printed placeholders and a stale approval are rejected without writes.
+        const eventsBefore = readTaskEventTypes(repoRoot);
+        const unconfirmed = runPrescribedMaterializationCommand(repoRoot, recoveryCommand);
+        assert.notEqual(unconfirmed.exitCode, 0);
+        assert.match(unconfirmed.outputLines.join('\n'), /requires the exact value "yes"/u);
+        const stale = runPrescribedMaterializationCommand(repoRoot, confirmedCommand(recoveryCommand,
+            new Date(Date.now() - 11 * 60 * 1000).toISOString()));
+        assert.notEqual(stale.exitCode, 0);
+        assert.match(stale.outputLines.join('\n'), /stale/u);
+        const missingTimestamp = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'],
+            operatorConfirmedUnmaterializedLanes: ['api', 'refactor'], operatorConfirmed: 'yes'
+        });
+        assert.equal(missingTimestamp.status, 'BLOCKED');
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.deepEqual(readTaskEventTypes(repoRoot), eventsBefore);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'operator-maintenance');
+
+        const confirmedAtUtc = new Date().toISOString();
+        const recovered = runPrescribedMaterializationCommand(repoRoot, confirmedCommand(recoveryCommand, confirmedAtUtc));
+        assert.equal(recovered.exitCode, 0, recovered.outputLines.join('\n'));
+        assert.ok(recovered.outputLines.some((line) => line.startsWith(
+            `OperatorConfirmedLaneRecovery: lanes=api,refactor child=${TASK_ID}-F1 confirmed_at_utc=${confirmedAtUtc}`
+        )), recovered.outputLines.join('\n'));
+        const groupedRows = taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`));
+        assert.deepEqual(groupedRows.map((row) => row.taskId), [`${TASK_ID}-F1`]);
+        assert.deepEqual(
+            [...groupedRows[0].notes.matchAll(/review_follow_up_lane_binding=([a-z]+):/gu)].map((match) => match[1]),
+            ['api', 'code', 'refactor']
+        );
+        assert.equal(resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, groupedRows[0]).status, 'valid');
+        const recoveryEvents = readTaskEvents(repoRoot).filter((event) => event.event_type === 'REVIEW_FOLLOW_UP_LANES_RECOVERED');
+        assert.equal(recoveryEvents.length, 1);
+        const details = recoveryEvents[0].details as Record<string, unknown>;
+        assert.deepEqual(details.recovered_review_types, ['api', 'refactor']);
+        assert.equal(details.child_task_id, `${TASK_ID}-F1`);
+        assert.equal(details.operator_confirmed_at_utc, confirmedAtUtc);
+        assert.match(String(details.group_fingerprint), /^[0-9a-f]{64}$/u);
+        assert.match(String(details.cycle_id), /^[0-9a-f]{64}$/u);
+        assert.ok(recoveryEvents[0].integrity, 'recovery event must be integrity-bound');
+        assert.equal(fs.existsSync(blockedAttemptRecordPath(repoRoot)), false);
+        for (const lane of ['api', 'code', 'refactor']) {
+            assert.equal(readGroupedFollowUpState(repoRoot, lane).reviewFindingsFollowUpSatisfied, true, lane);
+        }
+        assert.notEqual(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+        assert.notEqual(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'operator-maintenance');
+
+        const recoveredQueue = fs.readFileSync(taskPath, 'utf8');
+        const rerun = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code', 'refactor'] });
+        assert.equal(rerun.status, 'ALREADY_MATERIALIZED', rerun.output_lines.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), recoveredQueue);
+        assert.equal(readTaskEvents(repoRoot).filter((event) => event.event_type === 'REVIEW_FOLLOW_UP_LANES_RECOVERED').length, 1);
+    });
+
+    it('stops repeating a refused grouped materialization until an input changes', () => {
+        const repoRoot = makeRepo();
+        const { lanes, taskPath, queue } = seedStuckGroupedChild(repoRoot);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'operator-maintenance');
+        // A changed input (here the queue rows) makes the old failure inapplicable.
+        fs.writeFileSync(taskPath, queue.replace('Parent notes.', 'Parent notes changed.'));
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+        fs.writeFileSync(taskPath, queue);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'operator-maintenance');
+        // So does a new parent timeline event.
+        appendEvent(repoRoot, TASK_ID, 'OPERATOR_NOTE_RECORDED', 'INFO', { note: 'repaired input' });
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('fingerprints lane validation artifacts and the timeline tail of the refused attempt', () => {
+        const repoRoot = makeRepo();
+        const { lanes, artifacts } = seedStuckGroupedChild(repoRoot);
+        const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+        const input = { repoRoot, reviewsRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'] };
+        const before = buildReviewFollowUpAttemptInputSha256(input);
+        assert.match(String(before), /^[0-9a-f]{64}$/u);
+        assert.equal(buildReviewFollowUpAttemptInputSha256(input), before);
+        const validationBytes = fs.readFileSync(artifacts.refactor.validationArtifactPath);
+        fs.writeFileSync(artifacts.refactor.validationArtifactPath, Buffer.concat([validationBytes, Buffer.from('\n')]));
+        assert.notEqual(buildReviewFollowUpAttemptInputSha256(input), before);
+        fs.writeFileSync(artifacts.refactor.validationArtifactPath, validationBytes);
+        assert.equal(buildReviewFollowUpAttemptInputSha256(input), before);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'operator-maintenance');
+    });
+
+    it('keeps the navigator prescription after refused single-lane and explicit-path runs', () => {
+        const repoRoot = makeRepo();
+        const { lanes } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        const created = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code'] });
+        assert.equal(created.status, 'MATERIALIZED', created.output_lines.join('\n'));
+        const route = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(route.nextGate, 'materialize-review-follow-up-tasks');
+        const command = route.commands[0]?.command || '';
+        // A current-group child exists, so even one pending lane uses the batch form.
+        assert.match(command, /--review-types "refactor"/u);
+        const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+
+        const typo = runMaterializeReviewFollowUpTasksCommand({
+            repoRoot, taskId: TASK_ID, reviewType: 'refactor',
+            dispositionArtifactPath: path.join(reviewsRoot, `${TASK_ID}-refactor-typo-findings-disposition.json`)
+        });
+
+        assert.notEqual(typo.exitCode, 0);
+        assert.equal(fs.existsSync(blockedAttemptRecordPath(repoRoot)), false);
+        const unchanged = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(unchanged.nextGate, 'materialize-review-follow-up-tasks');
+        assert.equal(unchanged.commands[0]?.command, command);
+        const prescribed = runPrescribedMaterializationCommand(repoRoot, command);
+        assert.equal(prescribed.exitCode, 0, prescribed.outputLines.join('\n'));
+        assert.notEqual(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('recovers a stuck state with exactly one pending reused lane', () => {
+        const repoRoot = makeRepo();
+        const { lanes } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        // The child was created earlier without the reused api lane.
+        const created = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, reviewTypes: ['code', 'refactor'] });
+        assert.equal(created.status, 'MATERIALIZED', created.output_lines.join('\n'));
+        const route = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(route.nextGate, 'materialize-review-follow-up-tasks');
+        const command = route.commands[0]?.command || '';
+        assert.match(command, /--review-types "api"/u);
+        const refused = runPrescribedMaterializationCommand(repoRoot, command);
+        assert.notEqual(refused.exitCode, 0);
+        assert.match(refused.outputLines.join('\n'), /incomplete or inconsistent authenticated lane registry/u);
+
+        const recoveryRoute = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(recoveryRoute.nextGate, 'operator-maintenance', `${recoveryRoute.title} :: ${recoveryRoute.reason}`);
+        const recoveryCommand = recoveryRoute.commands[0]?.command || '';
+        assert.match(recoveryCommand, /--review-types "api" --operator-confirmed-unmaterialized-lanes "api"/u);
+        const recovered = runPrescribedMaterializationCommand(repoRoot, confirmedCommand(recoveryCommand, new Date().toISOString()));
+        assert.equal(recovered.exitCode, 0, recovered.outputLines.join('\n'));
+        const child = rowFor(repoRoot, `${TASK_ID}-F1`);
+        assert.ok(child);
+        assert.deepEqual([...child.notes.matchAll(/review_follow_up_lane_binding=([a-z]+):/gu)].map((match) => match[1]),
+            ['api', 'code', 'refactor']);
+        assert.equal(resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, child).status, 'valid');
+        const after = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate;
+        assert.notEqual(after, 'materialize-review-follow-up-tasks');
+        assert.notEqual(after, 'operator-maintenance');
+    });
+
+    it('keeps offering the correct recovery after a confirmed run with a different lane set was refused', () => {
+        const repoRoot = makeRepo();
+        const { lanes } = seedStuckGroupedChild(repoRoot);
+        const offered = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).commands[0]?.command || '';
+        assert.match(offered, /--operator-confirmed-unmaterialized-lanes "api,refactor"/u);
+        const partial = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'], operatorConfirmedUnmaterializedLanes: ['api'],
+            operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+        });
+        assert.equal(partial.status, 'BLOCKED', partial.output_lines.join('\n'));
+        assert.equal(partial.admission_refusal_code, 'current_registry');
+        const stillOffered = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(stillOffered.nextGate, 'operator-maintenance');
+        assert.equal(stillOffered.commands[0]?.command, offered);
+    });
+
+    it('binds the blocked-attempt fingerprint to the running Garda version', () => {
+        const repoRoot = makeRepo();
+        seedStuckGroupedChild(repoRoot);
+        const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
+        const input = { repoRoot, reviewsRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'] };
+        assert.notEqual(resolveGardaRuntimeVersion(), 'unknown');
+        assert.equal(buildReviewFollowUpAttemptInputSha256(input),
+            buildReviewFollowUpAttemptInputSha256({ ...input, runtimeVersion: resolveGardaRuntimeVersion() }));
+        assert.notEqual(buildReviewFollowUpAttemptInputSha256(input),
+            buildReviewFollowUpAttemptInputSha256({ ...input, runtimeVersion: '99.0.0' }));
+        assert.ok(readMatchingReviewFollowUpBlockedAttempt(input));
+        // After an upgrade the old refusal no longer matches, so the batch is prescribed again.
+        assert.equal(readMatchingReviewFollowUpBlockedAttempt({ ...input, runtimeVersion: '99.0.0' }), null);
+    });
+
+    it('does not offer the same operator-confirmed recovery again after it was refused', () => {
+        const repoRoot = makeRepo();
+        const { lanes, artifacts } = seedStuckGroupedChild(repoRoot);
+        const recoveryCommand = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).commands[0]?.command || '';
+        assert.match(recoveryCommand, /--operator-confirmed-unmaterialized-lanes "api,refactor"/u);
+        fs.writeFileSync(followUpArtifactPathFor(artifacts.api), '{invalid');
+
+        const refused = runPrescribedMaterializationCommand(repoRoot, confirmedCommand(recoveryCommand, new Date().toISOString()));
+
+        assert.notEqual(refused.exitCode, 0);
+        assert.match(refused.outputLines.join('\n'), /has a follow-up artifact entry/u);
+        const stopped = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(stopped.nextGate, 'operator-maintenance', `${stopped.title} :: ${stopped.reason}`);
+        assert.deepEqual(stopped.commands, []);
+        assert.match(stopped.reason, /has a follow-up artifact entry/u);
+        assert.match(stopped.reason, /Operator recovery required; do not edit evidence or TASK\.md registries\./u);
+    });
+
+    it('rejects confirmation for a lane bound to any grouped child or linked from the parent', () => {
+        const repoRoot = makeRepo();
+        const { artifacts, taskPath, queue } = seedStuckGroupedChild(repoRoot);
+        const confirmation = {
+            reviewTypes: ['api', 'refactor'], operatorConfirmedUnmaterializedLanes: ['api', 'refactor'],
+            operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+        };
+        const childLine = queue.split('\n').find((line) => line.startsWith(`| ${TASK_ID}-F1 |`));
+        assert.ok(childLine);
+        const otherChild = `| ${TASK_ID}-F2 | TODO | P2 | workflow/review-follow-up-tasks | Older grouped follow-up | gpt-5.5 | ` +
+            `2026-07-13 | balanced | Child of \`${TASK_ID}\`. review_follow_up_lane_binding=api:1:${'a'.repeat(64)}:` +
+            `${'b'.repeat(64)}. |`;
+        const withOtherChild = queue.replace(childLine, `${childLine}\n${otherChild}`);
+        fs.writeFileSync(taskPath, withOtherChild);
+        const boundElsewhere = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, ...confirmation });
+        assert.equal(boundElsewhere.status, 'BLOCKED');
+        assert.ok(boundElsewhere.violations.some((violation) => violation.includes(`lane 'api' is already bound to '${TASK_ID}-F2'`)),
+            boundElsewhere.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), withOtherChild);
+
+        const linkedQueue = queue.replace('Parent notes.', 'Parent notes. Review follow-up tasks materialized: `'
+            + `${TASK_ID}-F9\`; artifact \`${normalizeForArtifact(followUpArtifactPathFor(artifacts.api))}\`.`);
+        fs.writeFileSync(taskPath, linkedQueue);
+        const linked = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, ...confirmation });
+        assert.equal(linked.status, 'BLOCKED');
+        assert.ok(linked.violations.some((violation) => violation.includes(`lane 'api' artifact is already linked from the parent`)),
+            linked.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), linkedQueue);
+        assert.equal(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).length, 1);
+    });
+
+    it('rejects a reused-lane rerun when a fresh binding is tampered, off-path or from another group', () => {
+        const repoRoot = makeRepo();
+        const { artifacts } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        assert.equal(materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code', 'refactor']
+        }).status, 'MATERIALIZED');
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(taskPath, 'utf8');
+        const freshPath = followUpArtifactPathFor(artifacts.refactor);
+        const freshBytes = fs.readFileSync(freshPath);
+        const rerunApi = () => materializeReviewFindingsFollowUpTasks({ repoRoot, taskId: TASK_ID, reviewType: 'api' });
+        assert.equal(rerunApi().status, 'ALREADY_MATERIALIZED');
+
+        const tampered = readJson(freshPath);
+        (tampered.source_receipt as Record<string, unknown>).receipt_sha256 = 'f'.repeat(64);
+        writeJson(freshPath, tampered);
+        assert.equal(rerunApi().status, 'BLOCKED');
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        fs.writeFileSync(freshPath, freshBytes);
+
+        const copiedReceiptPath = path.join(path.dirname(artifacts.refactor.receiptPath), 'copied-refactor-receipt.json');
+        fs.copyFileSync(artifacts.refactor.receiptPath, copiedReceiptPath);
+        const offPath = readJson(freshPath);
+        (offPath.source_receipt as Record<string, unknown>).receipt_path = normalizeForArtifact(copiedReceiptPath);
+        writeJson(freshPath, offPath);
+        assert.equal(rerunApi().status, 'BLOCKED');
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        fs.writeFileSync(freshPath, freshBytes);
+
+        const otherGroup = queue.replace(/review_follow_up_group_fingerprint=[0-9a-f]{64}/u,
+            `review_follow_up_group_fingerprint=${'c'.repeat(64)}`);
+        fs.writeFileSync(taskPath, otherGroup);
+        assert.equal(rerunApi().status, 'BLOCKED');
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), otherGroup);
+        fs.writeFileSync(taskPath, queue);
+        assert.equal(rerunApi().status, 'ALREADY_MATERIALIZED');
+    });
+
+    it('keeps confirmed recovery blocked for a lane whose follow-up artifact entry exists but is corrupted', () => {
+        const repoRoot = makeRepo();
+        const { artifacts, taskPath, queue } = seedStuckGroupedChild(repoRoot);
+        const corruptedPath = followUpArtifactPathFor(artifacts.api);
+        fs.writeFileSync(corruptedPath, '{invalid');
+        const eventsBefore = readTaskEventTypes(repoRoot);
+
+        const result = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'],
+            operatorConfirmedUnmaterializedLanes: ['api', 'refactor'],
+            operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+        });
+
+        assert.equal(result.status, 'BLOCKED', result.output_lines.join('\n'));
+        assert.ok(result.violations.some((violation) => violation.includes("lane 'api' has a follow-up artifact entry")),
+            result.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.equal(fs.readFileSync(corruptedPath, 'utf8'), '{invalid');
+        assert.deepEqual(readTaskEventTypes(repoRoot), eventsBefore);
+    });
+
+    it('rejects confirmed lanes outside the batch, without pending items or already bound', () => {
+        const repoRoot = makeRepo();
+        const { taskPath, queue } = seedStuckGroupedChild(repoRoot);
+        const eventsBefore = readTaskEventTypes(repoRoot);
+        const confirmation = { operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() };
+        const outsideBatch = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'],
+            operatorConfirmedUnmaterializedLanes: ['api', 'security'], ...confirmation
+        });
+        assert.equal(outsideBatch.status, 'BLOCKED');
+        assert.ok(outsideBatch.violations.some((violation) => violation.includes("'security' is not part of this --review-types batch")),
+            outsideBatch.violations.join('\n'));
+        const notPending = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'db', 'refactor'],
+            operatorConfirmedUnmaterializedLanes: ['api', 'db'], ...confirmation
+        });
+        assert.equal(notPending.status, 'BLOCKED');
+        assert.ok(notPending.violations.some((violation) => violation.includes("lane 'db' has no authenticated pending obligations")),
+            notPending.violations.join('\n'));
+        const alreadyBound = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code', 'refactor'],
+            operatorConfirmedUnmaterializedLanes: ['api', 'code'], ...confirmation
+        });
+        assert.equal(alreadyBound.status, 'BLOCKED');
+        assert.ok(alreadyBound.violations.some((violation) => violation.includes(`lane 'code' is already bound to '${TASK_ID}-F1'`)),
+            alreadyBound.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.deepEqual(readTaskEventTypes(repoRoot), eventsBefore);
+    });
+
+    it('keeps an erased already-bound lane blocked during confirmed recovery of other lanes', () => {
+        const repoRoot = makeRepo();
+        const { artifacts, taskPath, queue } = seedStuckGroupedChild(repoRoot);
+        fs.unlinkSync(followUpArtifactPathFor(artifacts.code));
+        const eventsBefore = readTaskEventTypes(repoRoot);
+
+        const result = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code', 'refactor'],
+            operatorConfirmedUnmaterializedLanes: ['api', 'refactor'],
+            operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString()
+        });
+
+        assert.equal(result.status, 'BLOCKED', result.output_lines.join('\n'));
+        assert.ok(result.violations.some((violation) => (
+            violation.includes('incomplete or inconsistent authenticated lane registry')
+        )), result.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.equal(fs.existsSync(followUpArtifactPathFor(artifacts.api)), false);
+        assert.deepEqual(readTaskEventTypes(repoRoot), eventsBefore);
+    });
+
+    it('keeps an erased reused lane blocked when the batch extends an existing grouped child', () => {
+        const repoRoot = makeRepo();
+        const artifacts = seedPendingGroupedFollowUpForReuse(repoRoot);
+        const testArtifacts = seedReviewArtifacts(repoRoot, { reviewType: 'test', includeReuseScopeBindings: true });
+        persistFollowUpReceiptEvent(repoRoot, testArtifacts, readJson(testArtifacts.receiptPath));
+        assert.equal(materializeReviewFindingsFollowUpTasks({
+            repoRoot, taskId: TASK_ID, reviewType: 'test', dispositionArtifactPath: testArtifacts.dispositionArtifactPath
+        }).status, 'ALREADY_MATERIALIZED');
+        restartGroupedCycleWithAcceptedReuse(repoRoot, [artifacts, testArtifacts]);
+        assert.equal(materializeReviewFindingsFollowUpTasks({
+            repoRoot, taskId: TASK_ID, reviewType: REVIEW_TYPE, dispositionArtifactPath: artifacts.dispositionArtifactPath
+        }).status, 'ALREADY_MATERIALIZED');
+        const erasedPath = followUpArtifactPathFor(testArtifacts);
+        const erasedBytes = fs.readFileSync(erasedPath);
+        fs.unlinkSync(erasedPath);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const originalQueue = fs.readFileSync(taskPath, 'utf8');
+        const queue = originalQueue
+            .replace(/review_follow_up_lane_binding=test:[^|]+?\.\s*/u, '')
+            .replace(/review_follow_up_lane_artifact=test:`[^`]+`\.\s*/u, '')
+            .replace('Review follow-up tasks materialized: `' + TASK_ID + '-F1`; artifact `'
+                + normalizeForArtifact(erasedPath) + '`.', '');
+        fs.writeFileSync(taskPath, queue);
+        const canonicalPath = followUpArtifactPathFor(artifacts);
+        const canonicalBytes = fs.readFileSync(canonicalPath);
+
+        const blocked = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: [REVIEW_TYPE, 'test']
+        });
+
+        assert.equal(blocked.status, 'BLOCKED', blocked.output_lines.join('\n'));
+        assert.ok(blocked.violations.some((violation) => (
+            violation.includes('incomplete or inconsistent authenticated lane registry')
+        )), blocked.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.deepEqual(fs.readFileSync(canonicalPath), canonicalBytes);
+        assert.equal(fs.existsSync(erasedPath), false);
+        assert.equal(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).length, 1);
+        const child = rowFor(repoRoot, `${TASK_ID}-F1`);
+        assert.ok(child);
+        assert.equal(resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, child).status, 'invalid');
+
+        fs.writeFileSync(erasedPath, erasedBytes);
+        fs.writeFileSync(taskPath, originalQueue);
+        const restored = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: [REVIEW_TYPE, 'test']
+        });
+        assert.equal(restored.status, 'ALREADY_MATERIALIZED', restored.output_lines.join('\n'));
+        assert.deepEqual(restored.reused_task_ids, [`${TASK_ID}-F1`]);
+        const restoredChild = rowFor(repoRoot, `${TASK_ID}-F1`);
+        assert.ok(restoredChild);
+        assert.equal(resolveAuthenticatedGroupedReviewFollowUpScope(repoRoot, restoredChild).status, 'valid');
+        assert.equal(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).length, 1);
+    });
+
+    it('publishes no lane and leaves TASK.md unchanged when one batch lane cannot be published', () => {
+        const repoRoot = makeRepo();
+        const { artifacts } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-batch-publish-outside-'));
+        tempRoots.push(outsideRoot);
+        const outsidePath = path.join(outsideRoot, 'preserved.txt');
+        fs.writeFileSync(outsidePath, 'preserved outside data');
+        fs.linkSync(outsidePath, followUpArtifactPathFor(artifacts.refactor));
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(taskPath, 'utf8');
+
+        const result = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code', 'refactor']
+        });
+
+        assert.equal(result.status, 'BLOCKED', result.output_lines.join('\n'));
+        assert.ok(result.violations.some((violation) => (
+            violation.startsWith('[refactor] Review findings follow-up materialization artifact write failed')
+        )), result.violations.join('\n'));
+        assert.ok(result.violations.some((violation) => (
+            violation.includes('TASK.md changes were rolled back after follow-up artifact write failure.')
+        )), result.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.equal(fs.readFileSync(outsidePath, 'utf8'), 'preserved outside data');
+        for (const lane of ['api', 'code']) {
+            assert.equal(fs.existsSync(followUpArtifactPathFor(artifacts[lane])), false, lane);
+        }
+        assert.deepEqual(result.created_task_ids, []);
+        // A publication failure with rollback is not an admission refusal.
+        assert.equal(result.admission_refusal_code, undefined);
+        assert.equal(fs.existsSync(blockedAttemptRecordPath(repoRoot)), false);
+    });
+
+    it('keeps prescribing the batch after a transient TASK.md lock failure', () => {
+        const repoRoot = makeRepo();
+        const { lanes } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        const route = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(route.nextGate, 'materialize-review-follow-up-tasks');
+        const command = route.commands[0]?.command || '';
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(taskPath, 'utf8');
+        const lockPath = `${taskPath}.garda-status-sync.lock`;
+        fs.writeFileSync(lockPath, 'held by another writer');
+
+        const failed = runPrescribedMaterializationCommand(repoRoot, command);
+
+        assert.notEqual(failed.exitCode, 0);
+        assert.match(failed.outputLines.join('\n'), /Could not acquire TASK\.md status-sync lock/u);
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        assert.equal(fs.existsSync(blockedAttemptRecordPath(repoRoot)), false);
+        const retryRoute = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes);
+        assert.equal(retryRoute.nextGate, 'materialize-review-follow-up-tasks', `${retryRoute.title} :: ${retryRoute.reason}`);
+        assert.equal(retryRoute.commands[0]?.command, command);
+
+        fs.unlinkSync(lockPath);
+        const retried = runPrescribedMaterializationCommand(repoRoot, command);
+        assert.equal(retried.exitCode, 0, retried.outputLines.join('\n'));
+        assert.deepEqual(taskRows(repoRoot).filter((row) => row.taskId.startsWith(`${TASK_ID}-F`)).map((row) => row.taskId),
+            [`${TASK_ID}-F1`]);
+        assert.notEqual(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('clears a recorded deterministic refusal when a later attempt fails transiently', () => {
+        const repoRoot = makeRepo();
+        const { lanes } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        assert.equal(materializeReviewFindingsFollowUpTasks({ repoRoot, taskId: TASK_ID, reviewType: 'code' }).status, 'MATERIALIZED');
+        const command = resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).commands[0]?.command || '';
+        const refused = runPrescribedMaterializationCommand(repoRoot, command);
+        assert.notEqual(refused.exitCode, 0);
+        assert.equal(fs.existsSync(blockedAttemptRecordPath(repoRoot)), true);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'operator-maintenance');
+
+        const lockPath = path.join(repoRoot, 'TASK.md.garda-status-sync.lock');
+        fs.writeFileSync(lockPath, 'held by another writer');
+        const transient = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'refactor'] });
+        fs.unlinkSync(lockPath);
+        assert.equal(transient.status, 'BLOCKED');
+        assert.equal(transient.admission_refusal_code, undefined, transient.violations.join('\n'));
+        assert.equal(fs.existsSync(blockedAttemptRecordPath(repoRoot)), false);
+        assert.equal(resolveGroupedFollowUpNavigatorRoute(repoRoot, lanes).nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('blocks the whole batch before mutating TASK.md when one lane fails source validation', () => {
+        const repoRoot = makeRepo();
+        const { artifacts } = seedMixedReuseGroupedCycleWithoutChild(repoRoot);
+        const receipt = readJson(artifacts.api.receiptPath);
+        receipt.review_output_sha256 = 'f'.repeat(64);
+        writeJson(artifacts.api.receiptPath, receipt);
+        const taskPath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(taskPath, 'utf8');
+
+        const result = materializeReviewFindingsFollowUpTaskBatch({
+            repoRoot, taskId: TASK_ID, reviewTypes: ['api', 'code', 'refactor']
+        });
+
+        assert.equal(result.status, 'BLOCKED', result.output_lines.join('\n'));
+        assert.ok(result.violations.length > 0);
+        assert.ok(result.violations.every((violation) => violation.startsWith('[api] ')), result.violations.join('\n'));
+        assert.equal(fs.readFileSync(taskPath, 'utf8'), queue);
+        for (const lane of ['code', 'refactor']) {
+            assert.equal(fs.existsSync(followUpArtifactPathFor(artifacts[lane])), false, lane);
+        }
     });
 });

@@ -17,6 +17,8 @@ import { getCurrentWorkflowConfigFileHashes } from '../../../../src/gates/workfl
 import { buildDefaultWorkflowConfig } from '../../../../src/core/workflow-config';
 import { GARDA_NO_DELEGATE_ENV } from '../../../../src/core/review-delegation-policy';
 import { initializeGitRepo, writeCleanReviewArtifact } from '../../cli/commands/gate-test-helpers';
+import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const COMPLETION_WORKSPACE_REMOVE_MAX_RETRIES = 10;
 const COMPLETION_WORKSPACE_REMOVE_RETRY_DELAY_MS = 100;
@@ -42,6 +44,31 @@ describe('gates/completion — protected control-plane', () => {
             fs.mkdirSync(path.dirname(fullPath), { recursive: true });
             fs.writeFileSync(fullPath, `# ${relativePath}\n`, 'utf8');
             return normalizePath(fullPath);
+        }
+
+        // The RULE_PACK_LOADED details load-rule-pack records for the POST_PREFLIGHT stage as it is stored now.
+        function buildRulePackLoadedDetails(rulePackPath: string, preflightPath: string): Record<string, unknown> {
+            return {
+                stage: 'POST_PREFLIGHT',
+                stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
+                artifact_path: normalizePath(rulePackPath),
+                preflight_path: normalizePath(preflightPath)
+            };
+        }
+
+        // Rewrites the fixture rule pack and republishes its stage digest, as a fresh load-rule-pack would.
+        function writeRulePack(
+            workspace: { rulePackPath: string; preflightPath: string; timelinePath: string },
+            rulePack: unknown
+        ): void {
+            writeJson(workspace.rulePackPath, rulePack);
+            const details = buildRulePackLoadedDetails(workspace.rulePackPath, workspace.preflightPath);
+            const entries = fs.readFileSync(workspace.timelinePath, 'utf8')
+                .split('\n')
+                .filter((line) => line.trim().length > 0)
+                .map((line) => JSON.parse(line) as Record<string, unknown>)
+                .map((entry) => (entry.event_type === 'RULE_PACK_LOADED' ? { ...entry, details } : entry));
+            fs.writeFileSync(workspace.timelinePath, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n', 'utf8');
         }
 
         function createCompletionWorkspace(
@@ -230,7 +257,11 @@ describe('gates/completion — protected control-plane', () => {
                 timelinePath,
                 [
                     { event_type: 'TASK_MODE_ENTERED', timestamp_utc: '2026-04-02T17:00:00.000Z' },
-                    { event_type: 'RULE_PACK_LOADED', timestamp_utc: '2026-04-02T17:00:01.000Z' },
+                    {
+                        event_type: 'RULE_PACK_LOADED',
+                        timestamp_utc: '2026-04-02T17:00:01.000Z',
+                        details: buildRulePackLoadedDetails(rulePackPath, preflightPath)
+                    },
                     { event_type: 'HANDSHAKE_DIAGNOSTICS_RECORDED', timestamp_utc: '2026-04-02T16:59:59.500Z', details: { artifact_hash: handshakeArtifactHash } },
                     { event_type: 'SHELL_SMOKE_PREFLIGHT_RECORDED', timestamp_utc: '2026-04-02T16:59:59.700Z', details: { artifact_hash: shellSmokeArtifactHash } },
                     { event_type: 'PREFLIGHT_CLASSIFIED', timestamp_utc: '2026-04-02T17:00:01.500Z' },
@@ -238,7 +269,7 @@ describe('gates/completion — protected control-plane', () => {
                     { event_type: 'COMPILE_GATE_PASSED', timestamp_utc: '2026-04-02T17:00:02.000Z' },
                     { event_type: 'REVIEW_PHASE_STARTED', timestamp_utc: '2026-04-02T17:00:03.000Z' },
                     { event_type: 'REVIEW_GATE_PASSED', timestamp_utc: '2026-04-02T17:00:04.000Z' }
-                ].map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+                ].map((entry) => JSON.stringify({ task_id: taskId, ...entry })).join('\n') + '\n',
                 'utf8'
             );
 
@@ -312,7 +343,7 @@ describe('gates/completion — protected control-plane', () => {
                 writeJson(workspace.preflightPath, preflight);
                 const rulePack = JSON.parse(fs.readFileSync(workspace.rulePackPath, 'utf8')) as Record<string, any>;
                 rulePack.stages.post_preflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 writeJson(manifestPath, { version: 2 });
                 const afterSha256 = fileSha256(manifestPath);
@@ -499,7 +530,7 @@ describe('gates/completion — protected control-plane', () => {
                 const stages = rulePack.stages as Record<string, unknown>;
                 const postPreflight = stages.post_preflight as Record<string, unknown>;
                 postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 const cycleBinding = {
                     task_id: 'T-1010',
@@ -654,7 +685,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 const result = runCompletionGate({
                     repoRoot: workspace.repoRoot,
@@ -711,7 +742,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
                 const timelineEntries = fs.readFileSync(workspace.timelinePath, 'utf8')
                     .trim()
                     .split('\n')
@@ -779,7 +810,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
                 const timelineEntries = fs.readFileSync(workspace.timelinePath, 'utf8')
                     .trim()
                     .split('\n')
@@ -846,7 +877,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 const staleReviewPath = path.join(path.dirname(workspace.preflightPath), 'T-1010-code.md');
                 fs.writeFileSync(
@@ -912,7 +943,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 const result = runCompletionGate({
                     repoRoot: workspace.repoRoot,
@@ -965,7 +996,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 const result = runCompletionGate({
                     repoRoot: workspace.repoRoot,
@@ -1051,7 +1082,7 @@ describe('gates/completion — protected control-plane', () => {
                 if (postPreflight) {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
 
                 const result = runCompletionGate({
                     repoRoot: workspace.repoRoot,
@@ -1118,17 +1149,11 @@ describe('gates/completion — protected control-plane', () => {
                     postPreflight.preflight_hash_sha256 = fileSha256(workspace.preflightPath);
                     postPreflight.required_reviews = preflight.required_reviews;
                 }
-                writeJson(workspace.rulePackPath, rulePack);
+                writeRulePack(workspace, rulePack);
                 fs.writeFileSync(appPath, 'const after = 2;\nconsole.log(after);\n', 'utf8');
                 writeCleanReviewArtifact(workspace.repoRoot, 'T-1010', 'code', 'REVIEW PASSED');
-                fs.appendFileSync(
-                    workspace.timelinePath,
-                    `${JSON.stringify({
-                        event_type: 'REVIEW_GATE_PASSED',
-                        timestamp_utc: '2026-04-02T17:00:10.000Z'
-                    })}\n`,
-                    'utf8'
-                );
+                appendTaskEvent(path.join(workspace.repoRoot, 'garda-agent-orchestrator'), 'T-1010',
+                    'REVIEW_GATE_PASSED', 'PASS', 'Fixture review gate passed.', {});
 
                 process.env[GARDA_NO_DELEGATE_ENV] = '1';
                 const result = runCompletionGate({

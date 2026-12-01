@@ -42,6 +42,7 @@ import {
     readSplitRequiredLatchEvidence,
     resolveSplitRequiredArtifactPath
 } from '../../../../src/gates/next-step/next-step-split-required-latch';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 export {
     buildDefaultWorkflowConfig,
@@ -52,7 +53,7 @@ export {
 };
 
 export const TASK_ID = 'T-NEXT-1';
-export const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.';
+export const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first and whenever the preceding output gives no current next action. Choose one command when the output offers alternatives.';
 export const requireFromTest = createRequire(__filename);
 export const NEXT_STEP_FULL_SUITE_TEST_CONFIG: FullSuiteValidationConfig = Object.freeze({
     enabled: true,
@@ -126,6 +127,9 @@ export function makeTempRepo(): string {
         ''
     ].join('\n'), 'utf8');
     fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const value = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, 'tests/fixture-task-validation.test.cjs'),
+        "require('node:test').test('fixture regression input', () => {});\n");
     fs.writeFileSync(
         path.join(repoRoot, 'garda-agent-orchestrator', 'live', 'skills', 'code-review', 'SKILL.md'),
         '# code-review fixture\n',
@@ -411,7 +415,7 @@ export function writeReviewCycleContinuation(
     });
 }
 
-export function seedStartedTask(repoRoot: string, taskId: string): void {
+export function seedStartedTask(repoRoot: string, taskId: string, rulePackPath?: string): void {
     activateStartedFixtureTask(repoRoot, taskId);
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-task-mode.json`), buildTaskModeArtifact({
         taskId,
@@ -428,7 +432,7 @@ export function seedStartedTask(repoRoot: string, taskId: string): void {
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-handshake.json`), { task_id: taskId, status: 'PASS' });
     writeJson(path.join(reviewsRoot(repoRoot), `${taskId}-shell-smoke.json`), { task_id: taskId, status: 'PASS' });
     appendEvent(repoRoot, taskId, 'TASK_MODE_ENTERED');
-    seedRulePack(repoRoot, taskId, 'TASK_ENTRY');
+    seedRulePack(repoRoot, taskId, 'TASK_ENTRY', '', rulePackPath);
     appendEvent(repoRoot, taskId, 'HANDSHAKE_DIAGNOSTICS_RECORDED');
     appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
 }
@@ -474,13 +478,14 @@ export function seedTaskModeOnly(repoRoot: string, taskId: string): void {
     appendEvent(repoRoot, taskId, 'TASK_MODE_ENTERED');
 }
 
-export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'POST_PREFLIGHT', taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
+export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'POST_PREFLIGHT', taskModePath = '',
+    rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`)): void {
     const artifact = buildRulePackArtifact({
         repoRoot,
         taskId,
         stage,
         taskModePath,
+        artifactPath: rulePackPath,
         loadedRuleFiles: [
             '00-core.md',
             '15-project-memory.md',
@@ -492,6 +497,7 @@ export function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTR
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -506,14 +512,15 @@ export function seedShellSmoke(repoRoot: string, taskId: string): void {
     appendEvent(repoRoot, taskId, 'SHELL_SMOKE_PREFLIGHT_RECORDED');
 }
 
-export function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = ''): void {
-    const rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`);
+export function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPath: string, taskModePath = '',
+    rulePackPath = path.join(reviewsRoot(repoRoot), `${taskId}-rule-pack.json`)): void {
     const artifact = buildRulePackArtifact({
         repoRoot,
         taskId,
         stage: 'POST_PREFLIGHT',
         preflightPath,
         taskModePath,
+        artifactPath: rulePackPath,
         loadedRuleFiles: [
             '00-core.md',
             '15-project-memory.md',
@@ -529,6 +536,7 @@ export function seedPostPreflightRulePack(repoRoot: string, taskId: string, pref
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });

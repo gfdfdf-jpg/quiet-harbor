@@ -18,6 +18,7 @@ import { buildEventIntegrityHash } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { writeBalancedTestProfilesConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
 const EXPECTED_SOURCE_RUNTIME_REBUILD_COMMAND = buildForcedSourceCheckoutRuntimeBuildCommand();
@@ -265,6 +266,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -302,6 +304,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -482,6 +485,34 @@ describe('gates/next-step provider and profile output', () => {
         assert.ok(result.commands[0].command.includes(expectedProviderReference));
         assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
         assert.ok(!result.commands[0].command.includes('<'));
+    });
+
+    it('detects Claude Code despite a global CODEX_HOME config variable', () => {
+        const repoRoot = makeTempRepo();
+        const result = withProviderEnv({ CLAUDECODE: '1', CODEX_HOME: 'C:\Users\operator\.codex' }, () => (
+            resolveNextStep({ taskId: TASK_ID, repoRoot })
+        ));
+
+        assert.equal(result.next_gate, 'enter-task-mode');
+        assert.ok(result.commands[0].command.includes('--provider "Claude"'), result.commands[0].command);
+        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
+    });
+
+    it('asks the agent to name its provider when session markers of several providers are present', () => {
+        const repoRoot = makeTempRepo();
+        const result = withProviderEnv({ CLAUDECODE: '1', CODEX_THREAD_ID: 'thread-1' }, () => (
+            resolveNextStep({ taskId: TASK_ID, repoRoot })
+        ));
+        const expectedProviderReference = usesPowerShellEnvironmentSyntax()
+            ? '--provider "$env:GARDA_EXECUTION_PROVIDER"'
+            : '--provider "$GARDA_EXECUTION_PROVIDER"';
+
+        assert.equal(result.next_gate, 'enter-task-mode');
+        assert.ok(result.commands[0].command.includes(expectedProviderReference), result.commands[0].command);
+        assert.ok(result.reason.includes('several providers are present (Claude, Codex)'), result.reason);
+        assert.ok(result.reason.includes('Pass your own execution provider at entry'), result.reason);
+        assert.ok(!result.commands[0].command.includes('--provider "Claude"'));
+        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
     });
 
     it('prints provider environment syntax for the shell that will run the command', () => {

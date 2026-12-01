@@ -2,7 +2,11 @@ import { after, before, afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { registerParentCompletionContract, readParentQueue, isCompletedReviewFollowUpBridge } from '../../../../src/gates/parent-audit/parent-audit-contract';
+import { registerParentCompletionContract, readParentCompletionContract, readParentQueue, isCompletedReviewFollowUpBridge } from '../../../../src/gates/parent-audit/parent-audit-contract';
+import { reconcileSuccessfulCompletionFinalizationAsync } from '../../../../src/cli/commands/gate-flows/completion/completion-finalization';
+import * as taskAudit from '../../../../src/gates/task-audit/task-audit-summary';
+import * as closeoutSync from '../../../../src/gates/task-audit/task-audit-summary-closeout-sync';
+import { readNativeDecomposedParentFacts } from '../../../../src/gates/task-audit/task-audit-summary-lifecycle';
 import { resolveParentAuditNavigation } from '../../../../src/gates/parent-audit/parent-audit-navigation';
 import { createNextStepEffectPlanner, createNextStepEffectExecutor, assertNextStepEffectExecutionComplete } from '../../../../src/gates/next-step/next-step-effects';
 import { resolveTaskQueueTransactionLockPath } from '../../../../src/core/task-queue/task-queue-repository';
@@ -10,8 +14,9 @@ import { transitionDecomposedParentsToDone } from '../../../../src/gates/next-st
 import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { buildStrictDecompositionDecisionArtifact } from '../../../../src/gates/task-mode/strict-decomposition-decision';
 import { parentDigest, readParentEvents } from '../../../../src/gates/parent-audit/parent-audit-auth';
-import { cleanupParentFixtures, parentFixture, PARENT_ID } from './parent-audit-test-support';
+import { cleanupParentFixtures, parentFixture, PARENT_ID, publishChild } from './parent-audit-test-support';
 import { completeRestoredParentAcceptance, hasRestoredParentAcceptanceEvidence } from '../../../../src/gates/parent-audit/parent-audit-restored-completion';
+import { runParentValidation } from '../../../../src/gates/parent-audit/parent-audit-validation';
 
 afterEach(cleanupParentFixtures);
 
@@ -120,6 +125,70 @@ test('manual grouping plans automatic completion without launching an aggregate 
     assert.equal(effects.pendingPlan()!.effects[0].kind, 'complete-accepted-parent');
 });
 
+test('parent acceptance with dirty source and no unstarted child requires an operator decision', async () => {
+    const fixture = await parentFixture({ origin: 'manual', enabled: true });
+    registerParentCompletionContract(fixture.root, PARENT_ID);
+    fs.writeFileSync(path.join(fixture.root, 'unrelated.txt'), 'Preserve unrelated work.\n');
+    const queue = readParentQueue(fixture.root);
+    const route = resolveParentAuditNavigation({ repoRoot: fixture.root, taskId: PARENT_ID, taskEntry: queue.entries.get(PARENT_ID)!,
+        taskEntries: queue.entries, cliPrefix: 'node bin/garda.js', eventsRoot: fixture.bundle + '/runtime/task-events' });
+    assert.equal(route?.status, 'BLOCKED');
+    assert.match(route?.reason ?? '', /Parent acceptance requires clean Git source/u);
+    assert.equal(route?.decision, 'operator');
+    assert.deepEqual(route?.commands, []);
+});
+
+for (const change of ['title', 'profile', 'child graph'] as const) {
+    test(`last child finalization checks the frozen parent after a ${change} edit`, async (t) => {
+        const fixture = await parentFixture({ pendingLastChild: true });
+        const contract = registerParentCompletionContract(fixture.root, PARENT_ID);
+        const finalChild = `${PARENT_ID}-2`;
+        const file = path.join(fixture.root, 'TASK.md');
+        let queue = fs.readFileSync(file, 'utf8');
+        if (change === 'title') {
+            queue = queue.replace(contract.title, 'Abschluss der übergeordneten Aufgabe');
+        } else if (change === 'profile') {
+            queue = queue.replace('| balanced | Decomposition source:', '| strict | Decomposition source:');
+        } else {
+            // Swap a linked child for another DONE row while keeping the final child and the graph size.
+            const replacement = `${PARENT_ID}-3`;
+            queue = queue.replace(`child tasks: ${PARENT_ID}-1,`, `child tasks: ${replacement},`)
+                + `| ${replacement} | DONE | P0 | test | Replacement | local | 2026-10-21 | balanced | Unrelated. |\n`;
+        }
+        fs.writeFileSync(file, queue);
+        assert.match(readParentQueue(fixture.root).entries.get(finalChild)!.status!, /IN_REVIEW/u);
+
+        const preflightPath = path.join(fixture.reviews, finalChild + '-preflight.json');
+        const completionEventDetails = { status: 'PASSED', outcome: 'PASS', preflight_path: preflightPath,
+            timeline_path: path.join(fixture.bundle, 'runtime/task-events', finalChild + '.jsonl'), violations: [] };
+        // The finalization retry has a completion pass and accepted SOURCE, with the DONE row still pending.
+        appendMandatoryTaskEvent(fixture.bundle, finalChild, 'COMPLETION_GATE_PASSED', 'PASS', 'Final child completion passed.', completionEventDetails);
+        await publishChild(fixture.root, finalChild, 'second.ts', 'export const second = 2;\n');
+
+        // Isolate the ordinary leaf report while exercising queue publication and parent qualification.
+        t.mock.method(taskAudit, 'buildTaskAuditSummary', () => ({ status: 'PASS', final_closeout: {
+            status: 'READY', artifact_state: 'MATERIALIZED', artifact_paths: {}
+        } }));
+        t.mock.method(closeoutSync, 'synchronizeFinalCloseoutArtifacts', () => undefined);
+        const completion = reconcileSuccessfulCompletionFinalizationAsync({
+            repoRoot: fixture.root, taskId: finalChild, preflightPath, completionEventDetails
+        });
+        if (change === 'title') {
+            assert.deepEqual((await completion).decomposed_parent_status_sync.updated_task_ids, [PARENT_ID]);
+            const entries = readParentQueue(fixture.root).entries;
+            assert.match(entries.get(finalChild)!.status!, /DONE/u);
+            assert.match(entries.get(PARENT_ID)!.status!, /DONE/u);
+            assert.equal(readParentCompletionContract(fixture.root, PARENT_ID)!.title, contract.title);
+            assert.equal(readNativeDecomposedParentFacts(fixture.root, PARENT_ID)!.facts.childGraphComplete, true);
+        } else {
+            await assert.rejects(completion, /Frozen parent identity or original child graph changed/u);
+            assert.equal(fs.readFileSync(file, 'utf8'), queue);
+        }
+        assert.equal(readParentEvents(fixture.root, PARENT_ID).some(event => event.event_type === 'DECOMPOSED_PARENT_COMPLETED'),
+            change === 'title');
+    });
+}
+
 test('accepted parent publication refuses an obstructed task-queue lock without throwing or publishing DONE', async () => {
     const fixture = await parentFixture({ origin: 'manual', enabled: true });
     registerParentCompletionContract(fixture.root, PARENT_ID);
@@ -137,6 +206,7 @@ test('accepted parent publication refuses an obstructed task-queue lock without 
     assertNextStepEffectExecutionComplete(effects, plan);
     assert.equal(refused!.status, 'BLOCKED');
     assert.equal(refused!.nextGate, 'task-status-sync');
+    assert.equal(refused!.decision, 'operator');
     assert.match(refused!.reason, /status publication failed.*task-queue lock.*rerun next-step/iu);
     assert.deepEqual(fs.readFileSync(path.join(fixture.root, 'TASK.md')), before);
     assert.equal(readParentEvents(fixture.root, PARENT_ID).some(event => event.event_type === 'DECOMPOSED_PARENT_COMPLETED'), false);
@@ -150,4 +220,38 @@ test('runtime grouping with audit enabled routes directly to one aggregate revie
     assert.equal(route!.nextGate, 'parent-audit');
     assert.match(route!.commands[0].command, /--phase prepare/u);
     assert.doesNotMatch(route!.commands[0].command, /unrelated-previous-task/u);
+});
+
+test('parent with a child marked DONE without native history names an operator-approved child reopen', async () => {
+    const fixture = await parentFixture({ origin: 'manual', children: false });
+    registerParentCompletionContract(fixture.root, PARENT_ID);
+    const queue = readParentQueue(fixture.root);
+    const resolve = () => resolveParentAuditNavigation({ repoRoot: fixture.root, taskId: PARENT_ID,
+        taskEntry: queue.entries.get(PARENT_ID)!, taskEntries: queue.entries, cliPrefix: 'node bin/garda.js',
+        eventsRoot: fixture.bundle + '/runtime/task-events' });
+    const clean = resolve();
+    fs.appendFileSync(path.join(fixture.root, 'first.ts'), '// preserve dirty source\n');
+    const dirty = resolve();
+    for (const route of [clean, dirty]) {
+        assert.equal(route?.status, 'BLOCKED');
+        assert.equal(route?.decision, 'operator');
+        assert.match(route!.commands[0].command, /task-reset --task-id "T-PARENT-1-1" --reopen --one-action --confirm --operator-confirmed yes/u);
+    }
+    assert.deepEqual(readParentQueue(fixture.root).bytes, queue.bytes);
+    assert.match(fs.readFileSync(path.join(fixture.root, 'first.ts'), 'utf8'), /preserve dirty source/u);
+});
+
+test('automatic parent with a failed frozen validation names the retained output and the exact rerun', async () => {
+    const fixture = await parentFixture({ originalCommand: 'node parent-check.cjs', declaredReport: 'stale' });
+    registerParentCompletionContract(fixture.root, PARENT_ID);
+    const proof = await runParentValidation(fixture.root, PARENT_ID, 0);
+    assert.equal(proof.status, 'FAILED');
+    const queue = readParentQueue(fixture.root);
+    const route = resolveParentAuditNavigation({ repoRoot: fixture.root, taskId: PARENT_ID, taskEntry: queue.entries.get(PARENT_ID)!,
+        taskEntries: queue.entries, cliPrefix: 'node bin/garda.js', eventsRoot: fixture.bundle + '/runtime/task-events' });
+    assert.equal(route?.status, 'BLOCKED');
+    assert.equal(route?.decision, 'operator');
+    assert.ok(route?.reason.includes(path.relative(fixture.root, proof.output_path!)));
+    assert.equal(route?.commands[0].command, 'node bin/garda.js gate parent-audit --task-id "T-PARENT-1" --phase validate --command-index 0 --repo-root "."');
+    assert.deepEqual(readParentQueue(fixture.root).bytes, queue.bytes);
 });

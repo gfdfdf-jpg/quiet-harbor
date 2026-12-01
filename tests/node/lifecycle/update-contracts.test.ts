@@ -101,7 +101,7 @@ function seedPrimaryInitializedWorkspace(projectRoot: string, bundleRoot: string
     compileGateCommand?: string;
     agentInitComplete?: boolean;
 } = {}) {
-    fs.writeFileSync(path.join(projectRoot, 'TASK.md'), '# TASK.md\n', 'utf8');
+    fs.copyFileSync(path.join(bundleRoot, 'template', 'TASK.md'), path.join(projectRoot, 'TASK.md'));
     fs.writeFileSync(path.join(bundleRoot, 'live', 'USAGE.md'), '# Usage\n', 'utf8');
     fs.mkdirSync(path.join(bundleRoot, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.writeFileSync(
@@ -143,7 +143,7 @@ function seedPrimaryInitializedWorkspaceWithoutAgentInitState(
     bundleRoot: string,
     options: { compileGateCommand?: string } = {}
 ) {
-    fs.writeFileSync(path.join(projectRoot, 'TASK.md'), '# TASK.md\n', 'utf8');
+    fs.copyFileSync(path.join(bundleRoot, 'template', 'TASK.md'), path.join(projectRoot, 'TASK.md'));
     fs.writeFileSync(path.join(bundleRoot, 'live', 'USAGE.md'), '# Usage\n', 'utf8');
     fs.mkdirSync(path.join(bundleRoot, 'live', 'docs', 'agent-rules'), { recursive: true });
     fs.writeFileSync(
@@ -687,6 +687,11 @@ describe('runUpdate', () => {
                 compileGateCommand: 'npm run build',
                 agentInitComplete: true
             });
+            const commandsPath = path.join(bundleRoot, 'live/docs/agent-rules/40-commands.md');
+            const commands = fs.readFileSync(commandsPath, 'utf8').replace(
+                '# Commands\n\n', '# Commands\n\n### Manual Validation Logs\n\nLog checks here.\n\n## Project Commands (Required)\n\n'
+            );
+            fs.writeFileSync(commandsPath, commands);
             const sourceBundleRoot = path.join(projectRoot, 'update-source');
             copyDirRecursive(bundleRoot, sourceBundleRoot);
             fs.writeFileSync(path.join(sourceBundleRoot, 'README.md'), 'configured workspace update\n', 'utf8');

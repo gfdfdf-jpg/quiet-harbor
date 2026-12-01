@@ -1,6 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -24,9 +25,11 @@ import { buildDomainScopeFingerprints } from './next-step-test-support';
 import { createNextStepResolutionContext } from '../../../../src/gates/next-step/next-step-resolution-context';
 import { resolveNextStepFromCliOptions } from '../../../../src/gates/next-step/next-step';
 import { readFailedTaskModePublicationRecoveryRoute } from '../../../../src/gates/next-step/next-step-startup-routing';
+import { readStrictDecompositionTaskPlan } from '../../../../src/gates/task-mode/strict-decomposition-plan';
+import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
 
 const TASK_ID = 'T-NEXT-1';
-const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first, rerun it after every suggested command, and follow only the single Commands entry it prints.';
+const EXPECTED_LOOP_LINE = 'Loop: run the Navigator first and whenever the preceding output gives no current next action. Choose one command when the output offers alternatives.';
 
 const ALL_REVIEW_FLAGS = Object.freeze({
     code: false,
@@ -280,6 +283,7 @@ function seedRulePack(repoRoot: string, taskId: string, stage: 'TASK_ENTRY' | 'P
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage,
+        stage_sha256: readRulePackStageSha256(rulePackPath, stage),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
 }
@@ -321,6 +325,7 @@ function seedPostPreflightRulePack(repoRoot: string, taskId: string, preflightPa
     writeJson(rulePackPath, artifact);
     appendEvent(repoRoot, taskId, 'RULE_PACK_LOADED', 'PASS', {
         stage: 'POST_PREFLIGHT',
+        stage_sha256: readRulePackStageSha256(rulePackPath, 'POST_PREFLIGHT'),
         preflight_path: normalizeForTimeline(preflightPath),
         artifact_path: normalizeForTimeline(rulePackPath)
     });
@@ -664,7 +669,23 @@ describe('gates/next-step startup routing', () => {
         assert.ok(result.commands[0].command.includes('--provider "Codex"'));
         const text = formatNextStepText(result);
         assert.ok(text.includes(EXPECTED_LOOP_LINE));
-        assert.ok(text.includes('AfterCommand: rerun'));
+        assert.ok(text.includes('AfterCommand: follow a current next action'));
+    });
+
+    it('blocks a draft task without offering a start command', () => {
+        const repoRoot = makeTempRepo();
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(queuePath, 'utf8');
+        for (const status of ['DRAFT', '⬜ DRAFT', '⬜️ DRAFT']) {
+            fs.writeFileSync(queuePath, queue.replace('| TODO |', `| ${status} |`));
+            const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
+                resolveNextStep({ taskId: TASK_ID, repoRoot })
+            ));
+            assert.equal(result.status, 'BLOCKED');
+            assert.ok(result.reason.startsWith(`Task ${TASK_ID} is a draft; the operator must change its status to TODO before it can start.`), result.reason);
+            assert.equal(result.route_decision, 'operator');
+            assert.deepEqual(result.commands.map(command => command.label), [SAFE_EXIT_LABEL]);
+        }
     });
 
     it('blocks malformed task required-review metadata before printing classify-change', () => {
@@ -683,7 +704,7 @@ describe('gates/next-step startup routing', () => {
         assert.equal(result.next_gate, 'task-metadata-validation');
         assert.match(result.reason, /invalid TASK\.md required-review declaration/);
         assert.match(result.reason, /Required reviews: lane, lane\./);
-        assert.equal(result.commands.length, 0);
+        assert.deepEqual(result.commands.filter(entry => entry.label !== SAFE_EXIT_LABEL), [], 'only the read-only reopen preview may accompany the operator decision');
     });
 
     it('does not suggest rewriting declarations to bypass an unavailable legacy review lane', () => {
@@ -700,20 +721,34 @@ describe('gates/next-step startup routing', () => {
         assert.match(result.title, /unavailable required review capability/u);
         assert.match(result.reason, /Do not remove or narrow/u);
         assert.doesNotMatch(result.reason, /Correct the task notes/u);
-        assert.deepEqual(result.commands, []);
+        assert.deepEqual(result.commands.filter(entry => entry.label !== SAFE_EXIT_LABEL), [], 'only the read-only reopen preview may accompany the operator decision');
     });
 
-    it('blocks a retained preflight which omitted legacy task requirements', () => {
+    it('recovers a retained preflight which omitted legacy task requirements after task entry', () => {
         const repoRoot = makeTempRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.',
             'Reviews: api; Required reviews: code.'));
         writePreflight(repoRoot, TASK_ID, { code: true, api: false }, { seedPostPreflight: false });
+        // Native startup must happen before refreshing an incomplete retained classification.
+        const startup = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(startup.status, 'BLOCKED');
+        assert.equal(startup.next_gate, 'enter-task-mode');
+        assert.equal(startup.commands.length, 1);
+        assert.match(startup.commands[0].command, /gate enter-task-mode/u);
+        seedStartedTask(repoRoot, TASK_ID);
+
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(result.status, 'BLOCKED');
         assert.equal(result.next_gate, 'task-metadata-validation');
         assert.match(result.reason, /preflight omits currently declared required reviews: api/u);
         assert.match(result.reason, /native recovery/u);
         assert.doesNotMatch(result.reason, /Correct the task notes/u);
+        assert.equal(result.commands.length, 1);
+        assert.match(result.commands[0].command, /gate classify-change/u);
+        // The native refresh/progress assertion lives in gates-task-required-reviews.test.ts;
+        // this minimal routing fixture has no compiled dependency graph or frozen profile policy.
+        assert.match(fs.readFileSync(taskPath, 'utf8'), /Reviews: api; Required reviews: code\./u);
     });
 
     it('uses task profile depth for fresh task-mode command defaults', () => {
@@ -1260,6 +1295,38 @@ describe('gates/next-step startup routing', () => {
         assert.ok(stalePreflight.commands[0].command.includes('--changed-file "src/app.ts"'));
     });
 
+    it('retries classify-change after PREFLIGHT_FAILED supersedes an over-limit strict preflight', () => {
+        const repoRoot = makeTempRepo();
+        fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
+            '# TASK.md',
+            '',
+            '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
+            '|---|---|---|---|---|---|---|---|---|',
+            `| ${TASK_ID} | IN_PROGRESS | P1 | shop | Show the order total | gpt-5.4 | 2026-06-17 | strict | Card: docs/order-total.md. |`,
+            ''
+        ].join('\n'), 'utf8');
+        fs.mkdirSync(path.join(repoRoot, 'docs'));
+        fs.writeFileSync(path.join(repoRoot, 'docs/order-total.md'), 'Scope: maximum two files (hard cap).\n', 'utf8');
+        assert.equal(readStrictDecompositionTaskPlan(repoRoot, TASK_ID).hard_file_cap, 2);
+        seedStartedTask(repoRoot, TASK_ID);
+        fs.writeFileSync(path.join(repoRoot, 'src/order.ts'), 'export const order = 1;\n', 'utf8');
+        const extraFile = 'src/extra.ts';
+        fs.writeFileSync(path.join(repoRoot, extraFile), 'export const extra = 1;\n', 'utf8');
+        writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS }, {
+            changedFiles: ['src/app.ts', 'src/order.ts', extraFile]
+        });
+        const overLimit = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(overLimit.next_gate, 'record-strict-decomposition-decision', overLimit.reason);
+        assert.match(overLimit.reason, /changed_files_count=3/u);
+
+        appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL');
+        fs.unlinkSync(path.join(repoRoot, extraFile));
+
+        const retry = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(retry.next_gate, 'classify-change', retry.reason);
+        assert.match(retry.commands[0]?.command ?? '', /gate classify-change/u);
+    });
+
     it('keeps stale preflight refresh scoped to planned files when dirty baseline contains older task files', () => {
         const repoRoot = makeTempRepo();
         initGitRepo(repoRoot);
@@ -1362,6 +1429,7 @@ describe('gates/next-step startup routing', () => {
         }));
         appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
             stage: 'TASK_ENTRY',
+            stage_sha256: readRulePackStageSha256(lateRulePackPath, 'TASK_ENTRY'),
             artifact_path: normalizeForTimeline(lateRulePackPath)
         });
 
@@ -1402,6 +1470,7 @@ describe('gates/next-step startup routing', () => {
         }));
         appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
             stage: 'TASK_ENTRY',
+            stage_sha256: readRulePackStageSha256(lateRulePackPath, 'TASK_ENTRY'),
             artifact_path: normalizeForTimeline(lateRulePackPath)
         });
 
@@ -1439,6 +1508,7 @@ describe('gates/next-step startup routing', () => {
         }));
         appendEvent(repoRoot, TASK_ID, 'RULE_PACK_LOADED', 'PASS', {
             stage: 'TASK_ENTRY',
+            stage_sha256: readRulePackStageSha256(lateRulePackPath, 'TASK_ENTRY'),
             artifact_path: normalizeForTimeline(lateRulePackPath)
         });
 

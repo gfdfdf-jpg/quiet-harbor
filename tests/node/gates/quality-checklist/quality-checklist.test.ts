@@ -45,7 +45,8 @@ function declaredQualityFixture(mode = 'passed', targetlessMode?: string, option
     fs.mkdirSync(path.dirname(configPath), { recursive: true }); fs.writeFileSync(configPath, JSON.stringify(config));
     fs.mkdirSync(path.join(root, 'src/security'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src/security/evidence.ts'), 'export const boundary = 1;\n');
-    fs.writeFileSync(path.join(root, 'RootSuite'), 'declared source with unknown syntax');
+    // Keep the intended bound control while exercising recipe evidence with unknown syntax.
+    fs.writeFileSync(path.join(root, 'RootSuite'), 'declared source with unknown syntax: opaque-1\n');
     fs.writeFileSync(path.join(root, 'driver'), 'process.stdout.write(process.argv[2]==="opaque"?"unknown success":"TAP version 13\\n"+(process.argv[2]==="failed"?"not ok":"ok")+" 1 - declared case\\n1..1\\n");process.exitCode=process.argv[2]==="failed"?7:0;');
     const recipe = { id: 'neutral', purpose: 'test', executable: process.execPath,
         argv: ['driver', mode, { target: 'opaque-1' }], cwd: '.', environment: {},
@@ -2615,7 +2616,7 @@ describe('quality-checklist gate', () => {
             const diagnostic = String(artifact.violations[0] || '');
 
             assert.equal(artifact.status, 'CONFIG_ERROR');
-            assert.match(diagnostic, /baseline_version '2026-06-26\.t843' differs from shipped '2026-07-21\.t969'/u);
+            assert.match(diagnostic, /baseline_version '2026-06-26\.t843' differs from shipped '2026-11-22\.t409'/u);
             assert.match(diagnostic, /classifier_intent_edge_cases/u);
             assert.match(diagnostic, /custom_garda_classifier_intent_edge_cases/u);
             assert.match(diagnostic, /Canonical enabled quality-check rule ids/u);
