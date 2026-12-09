@@ -1,0 +1,14 @@
+{
+  "id": "java-gradle-modules",
+  "title": "Java Gradle multi-project",
+  "tools": [["java", "-version"], ["gradle", "--version"]],
+  "compile": "gradle --no-daemon compileJava",
+  "task": "gradle --no-daemon :orders:test --tests example.orders.OrdersTest.doubleTask",
+  "full": "gradle --no-daemon test",
+  "source": "orders/src/main/java/example/orders/Orders.java",
+  "test": "orders/src/test/java/example/orders/OrdersTest.java",
+  "case": "doubleTask",
+  "selector": "example.orders.OrdersTest.doubleTask",
+  "passed": "OrdersTest > doubleTask() PASSED",
+  "failed": "OrdersTest > doubleTask() FAILED"
+}
