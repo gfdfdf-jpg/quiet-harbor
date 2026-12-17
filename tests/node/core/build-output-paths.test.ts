@@ -35,7 +35,7 @@ function fixture() {
 
 // Planned visibility follows the 1.4.4 native-entry contract (exact canonical paths, invocation-retained);
 // these cases keep the 2.0 excluded-output diagnostics on top of it.
-test('protects exact planned paths and reports only the remaining excluded output', () => {
+test('related checks protects exact planned paths and reports only the remaining excluded output', () => {
     const f = fixture();
     try {
         const scripts = ['bin/release.sh', 'nested/build/generate.py', 'out/handwritten.ts', 'dist/publish.sh'];
@@ -52,7 +52,7 @@ test('protects exact planned paths and reports only the remaining excluded outpu
 });
 
 for (const layout of ['directory', 'worktree'] as const) {
-    test(`retains nested-project planned source with ${layout} Git metadata`, () => {
+    test(`related checks retains nested-project planned source with ${layout} Git metadata`, () => {
         const f = fixture();
         const gitRoot = layout === 'directory' ? f.root : path.join(f.root, 'linked');
         const projectRoot = path.join(gitRoot, 'project');
@@ -72,7 +72,7 @@ for (const layout of ['directory', 'worktree'] as const) {
     });
 }
 
-test('rejects unsafe planned paths instead of silently hiding source', () => {
+test('related checks rejects unsafe planned paths instead of silently hiding source', () => {
     const f = fixture();
     try {
         publishWorkspacePlannedFiles(f.root, 'T-928', ['bin/release.sh']);
@@ -83,7 +83,7 @@ test('rejects unsafe planned paths instead of silently hiding source', () => {
     } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
 });
 
-test('bounds build-output diagnostics without counting protected source', () => {
+test('related checks bounds build-output diagnostics without counting protected source', () => {
     const f = fixture();
     try {
         publishWorkspacePlannedFiles(f.root, 'T-928', ['bin/release.sh']);
@@ -94,7 +94,7 @@ test('bounds build-output diagnostics without counting protected source', () => 
     } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
 });
 
-test('preflight and task-audit observe the same planned source and exclude real output', () => {
+test('related checks preflight and task-audit observe the same planned source and exclude real output', () => {
     const f = fixture();
     try {
         fs.mkdirSync(path.join(f.root, 'garda-agent-orchestrator'));
@@ -120,7 +120,7 @@ test('preflight and task-audit observe the same planned source and exclude real 
     } finally { clearWorkspacePlannedFiles(f.root); f.clean(); }
 });
 
-test('ignores only untracked build output while retaining tracked and ordinary untracked files', () => {
+test('related checks ignores only untracked build output while retaining tracked and ordinary untracked files', () => {
     const f = fixture();
     try {
         for (const directory of OUTPUTS) f.write(`nested/${directory}/результат.dat`);
@@ -150,7 +150,7 @@ test('build-output scope filtering selects tracked and staged-deleted output fro
     } finally { f.clean(); }
 });
 
-test('configured untracked build patterns replace defaults and preserve explicit empty configuration', () => {
+test('related checks configured untracked build patterns replace defaults and preserve explicit empty configuration', () => {
     const f = fixture();
     try {
         const config = 'garda-agent-orchestrator/live/config/paths.json';
@@ -166,7 +166,7 @@ test('configured untracked build patterns replace defaults and preserve explicit
     } finally { f.clean(); }
 });
 
-test('keeps ignored explicit Garda executable runtime in scope while filtering ordinary build output', () => {
+test('related checks keeps ignored explicit Garda executable runtime in scope while filtering ordinary build output', () => {
     const f = fixture();
     try {
         f.write('package.json', JSON.stringify({ name: 'garda-agent-orchestrator' }));
@@ -194,7 +194,7 @@ for (const [label, packageContents] of [
     ['missing', undefined], ['unrelated', '{"name":"ordinary-project"}'],
     ['lookalike', '{"name":"garda-agent-orchestrator-fork"}'], ['malformed', '{"name":']
 ] as const) {
-    test(`retains build filtering for ${label} Garda package identity`, () => {
+    test(`related checks retains build filtering for ${label} Garda package identity`, () => {
         const f = fixture();
         try {
             if (packageContents !== undefined) {
@@ -210,7 +210,7 @@ for (const [label, packageContents] of [
     });
 }
 
-test('legacy paths migration adds missing build defaults without rewriting project customization', () => {
+test('related checks legacy paths migration adds missing build defaults without rewriting project customization', () => {
     const defaults = { untracked_build_output_regexes: ['(^|/)target/', '\\.py[co]$'] };
     const legacy: Record<string, unknown> = { runtime_roots: ['custom/'] };
     assert.ok(migrateLegacyManagedPathRegexes(legacy, defaults).includes('untracked_build_output_regexes'));
@@ -227,7 +227,7 @@ for (const [label, patterns, expected] of [
     ['custom', ['(^|/)generated/'], ['src/explicit.ts', 'target/generated.ts', 'target/tracked.ts']],
     ['empty', [], ['generated/output.ts', 'src/explicit.ts', 'target/generated.ts', 'target/tracked.ts']]
 ] as const) {
-    test(`normalizes explicit path aliases before ${label} build policy`, () => {
+    test(`related checks normalizes explicit path aliases before ${label} build policy`, () => {
         const f = fixture();
         try {
             if (patterns !== undefined) {

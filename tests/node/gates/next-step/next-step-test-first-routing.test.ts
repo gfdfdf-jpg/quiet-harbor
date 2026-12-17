@@ -530,7 +530,7 @@ describe('next-step test-first expected-red routing', () => {
             && command.command.includes('opaque-checker')), JSON.stringify(blocked.commands));
         assert.match(blocked.reason, /fresh RED for the current test bytes/u);
         assert.match(blocked.reason, /with operator approval remove/u);
-        // the only task-reset text allowed is the read-only reopen preview; a real reset is never offered.
+        // related checks: the only task-reset text allowed is the read-only reopen preview; a real reset is never offered.
         assert.ok(!blocked.commands.some(command => command.label !== SAFE_EXIT_LABEL && command.command.includes('task-reset')));
         assert.ok(!blocked.commands.some(command => /task-reset.*--confirm/u.test(command.command)));
         const review = () => runBuildReviewContextCommand({ ...fixture, reviewType: 'code', depth: 2 });
@@ -605,7 +605,7 @@ describe('next-step test-first expected-red routing', () => {
         assert.ok(blocked.commands.some(command => command.command.includes('--expect-failure')), JSON.stringify(blocked.commands));
         const assertRecovery = (message: string) => assert.match(message, /with operator approval remove/u);
         assertRecovery(blocked.reason);
-        // the only task-reset text allowed is the read-only reopen preview; a real reset is never offered.
+        // related checks: the only task-reset text allowed is the read-only reopen preview; a real reset is never offered.
         assert.ok(!blocked.commands.some(command => command.label !== SAFE_EXIT_LABEL && command.command.includes('task-reset')));
         assert.ok(!blocked.commands.some(command => /task-reset.*--confirm/u.test(command.command)));
         const review = () => runBuildReviewContextCommand({ ...fixture, reviewType: 'code', depth: 2 });

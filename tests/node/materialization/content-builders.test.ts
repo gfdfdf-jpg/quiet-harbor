@@ -721,7 +721,7 @@ describe('buildProviderOrchestratorAgentContent', () => {
         assert.ok(result.includes(REVIEWER_FRESH_CONTEXT_LAUNCH_INSTRUCTION));
         assert.ok(result.includes(REVIEWER_SESSION_REUSE_BOUNDARY_INSTRUCTION));
         assert.ok(result.includes(REVIEWER_CLEANUP_AFTER_RECEIPT_INSTRUCTION));
-        assert.ok(result.includes('Codex (delegation-capable): use the current Codex client\'s declared subagent tool and schema'));
+        assert.ok(result.includes('Use your own subagent tool to launch a fresh reviewer with isolated context'));
         assert.ok(result.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
         assert.ok(result.includes('not ReviewerLaunchArtifactPath control metadata'));
     });
@@ -903,8 +903,8 @@ describe('client-declared reviewer launch guidance', () => {
             buildProviderOrchestratorAgentContent('Antigravity', 'AGENTS.md', '.antigravity/agents/orchestrator.md')
         ];
         assert.ok(surfaces.every(content => content.includes('current client\'s declared tool schema')));
-        assert.ok(surfaces.every(content => content.includes('when collaboration.spawn_agent is exposed, use fork_turns="none"')));
-        assert.ok(surfaces.every(content => content.includes('another isolation parameter only when that tool declares it')));
+        assert.ok(surfaces.every(content => content.includes('without inherited conversation history')));
+        assert.ok(surfaces.every(content => !content.includes('fork_turns=')));
         assert.ok(surfaces.every(content => !content.includes('multi_agent_v1.spawn_agent')));
         assert.ok(surfaces.every(content => !/Codex should use[^.]*fork_context=false/.test(content)));
         assert.ok(surfaces.every(content => content.includes('exact generated CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath')));

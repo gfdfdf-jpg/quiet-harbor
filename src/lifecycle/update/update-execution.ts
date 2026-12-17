@@ -1,6 +1,6 @@
 import type { RuleRefreshEntry } from '../../materialization/rule-refresh-files';
 import * as path from 'node:path';
-import { resolveBundleName } from '../../core/constants';
+import { DEFAULT_SOURCE_OF_TRUTH, resolveBundleName } from '../../core/constants';
 import { pathExists } from '../../core/filesystem';
 import { readJsonFile } from '../../core/json';
 import { runInstall } from '../../materialization/install';
@@ -24,7 +24,7 @@ import { getLiveVersionPayload, type ResolvedUpdateSources } from './update-sour
 import { readPreservableCompileGateCommandFromFile } from '../agent-init/contract-migrations';
 import { captureWorkflowConfigMigration, recordWorkflowConfigMigration } from '../../core/workflow-config-migration';
 import { readUpdateTaskVerificationContext } from '../../core/update-task-receipt';
-import { bindContainedDestination } from '../../core/contained-filesystem';
+import { bindContainedDestination, writeContainedFile } from '../../core/contained-filesystem';
 import { scanProtectedPathHashes } from '../../gates/protected-control-plane/protected-control-plane';
 import { formatVerifyResult, runVerify } from '../../validators/verify';
 import { formatManifestResult, validateManifest } from '../../validators/validate-manifest';
@@ -252,7 +252,7 @@ export function executeUpdatePipelineStages(options: {
         skipVerify,
         skipManifestValidation,
         lifecycleLockAlreadyHeld,
-        sources,
+        sources: originalSources,
         runners,
         rollbackSnapshotCreated,
         rollbackSnapshotPath,
@@ -279,6 +279,7 @@ export function executeUpdatePipelineStages(options: {
     let verifyStatus = 'NOT_RUN';
     let manifestStatus = 'NOT_RUN';
     let invariantStatus = 'NOT_RUN';
+    const sources = { ...originalSources };
     let updatedVersion = sources.bundleVersion;
     let contractMigrationCount = 0;
     let contractMigrationFiles: string[] = [];
@@ -307,6 +308,20 @@ export function executeUpdatePipelineStages(options: {
     try {
         currentStage = 'INSTALL';
         traceUpdateProgress('lifecycle:install');
+        // Keep the original answers inside the existing rollback transaction until validation succeeds.
+        const savedAnswers = sources.initAnswers as Record<string, unknown>;
+        const migrate = 'SourceOfTruth' in savedAnswers || 'ActiveAgentFiles' in savedAnswers || 'ProviderMinimalism' in savedAnswers;
+        if (migrate) {
+            if (!dryRun && !rollbackSnapshotCreated) throw new Error('Updating legacy rules requires a rollback snapshot.');
+            sources.sourceOfTruth = DEFAULT_SOURCE_OF_TRUTH;
+            sources.activeAgentFilesSeed = 'AGENTS.md';
+            sources.providerMinimalism = true;
+            sources.initAnswers = {
+                ...savedAnswers, SourceOfTruth: DEFAULT_SOURCE_OF_TRUTH, ActiveAgentFiles: 'AGENTS.md', ProviderMinimalism: 'true'
+            };
+            if (!dryRun) writeContainedFile(normalizedTarget, sources.initAnswersResolvedPath,
+                JSON.stringify(sources.initAnswers, null, 2) + '\n');
+        }
         if (installRunner) {
             installRunner({
                 targetRoot: normalizedTarget,
@@ -320,6 +335,7 @@ export function executeUpdatePipelineStages(options: {
             });
         } else {
             runInstall({
+                previewAnswers: dryRun && migrate ? sources.initAnswers : undefined,
                 targetRoot: normalizedTarget,
                 bundleRoot,
                 runInit: false,
@@ -477,8 +493,8 @@ export function executeUpdatePipelineStages(options: {
 
             const preserveExistingCheckpoints = doesAgentInitStateMatchAnswers(previousAgentInitState, {
                 AssistantLanguage: sources.assistantLanguage,
-                SourceOfTruth: sources.sourceOfTruth,
-                ActiveAgentFiles: activeEntryFiles
+                SourceOfTruth: originalSources.sourceOfTruth,
+                ActiveAgentFiles: getActiveAgentEntrypointFiles(originalSources.activeAgentFilesSeed, originalSources.sourceOfTruth)
             });
 
             writeAgentInitState(normalizedTarget, buildRefreshAgentInitState({
@@ -504,6 +520,14 @@ export function executeUpdatePipelineStages(options: {
                 } catch (_e) {
                     updatedVersion = 'unknown';
                 }
+            }
+            if (migrate) {
+                const answers = readJsonFile(sources.initAnswersResolvedPath) as Record<string, unknown>;
+                if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('Invalid migrated init answers.');
+                delete answers.SourceOfTruth;
+                delete answers.ActiveAgentFiles;
+                delete answers.ProviderMinimalism;
+                writeContainedFile(normalizedTarget, sources.initAnswersResolvedPath, JSON.stringify(answers, null, 2) + '\n');
             }
             if (workflowMigration) recordWorkflowConfigMigration(normalizedTarget, workflowMigration);
             if (taskVerification && !skipVerify && !skipManifestValidation

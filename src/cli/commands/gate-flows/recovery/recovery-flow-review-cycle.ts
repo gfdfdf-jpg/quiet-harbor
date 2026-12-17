@@ -1,3 +1,4 @@
+import { getHandshakeEvidence } from '../../../../gates/diagnostics/handshake-diagnostics';
 import { resolveRestartTaskIntent, taskIntentSha256 } from '../../../../gates/review-context/review-context-task-criteria-binding';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -684,6 +685,9 @@ export async function runRestartReviewCycleCommand(
         resolvedPreflightPath,
         previousPreflight
     } = runRecoveryFlowPreflightPipeline(options);
+    const priorHandshake = getHandshakeEvidence(repoRoot, resolvedTaskId, { taskModePath: resolvedTaskModePath });
+    const retainedDeclaration = priorHandshake.can_launch_subagents && priorHandshake.provider === previousTaskMode.provider
+        ? 'yes' : undefined;
     // A review restart completes before validation: selection and native evidence
     // belong to the new cycle. Review preparation still enforces those barriers.
     // A write after REVIEW_GATE_PASSED requires the user's approval before any mutation.
@@ -1233,6 +1237,7 @@ export async function runRestartReviewCycleCommand(
 
         if (prePreflightRefreshPlan.rerunHandshakeDiagnostics) {
             ensureStepPassed('handshake-diagnostics', runHandshakeDiagnosticsCommand({
+                canLaunchSubagents: retainedDeclaration,
                 repoRoot,
                 taskId: resolvedTaskId,
                 provider: previousTaskMode.provider || undefined,

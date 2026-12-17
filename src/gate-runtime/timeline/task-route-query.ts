@@ -1,4 +1,4 @@
-import { isAuthenticatedReviewRestartBoundary } from '../review/review-restart-boundary';
+import { isAuthenticatedReviewRestartBoundary, reviewRestartLanes } from '../review/review-restart-boundary';
 import { isInvocationReadObservationActive } from '../../core/invocation-read-observation';
 import { countNextStepWork } from '../../core/next-step-measurement';
 import { cloneJson, cloneFrozenJson } from '../../core/immutable-json';
@@ -120,7 +120,7 @@ export function beginRouteVerifiedPass() {
                 if (type === 'COHERENT_CYCLE_RESTARTED') {
                     if (isAuthenticatedReviewRestartBoundary(event, task, '')) appendRow(s.coherentRestarts, task, row);
                 } else if (Array.isArray(details.invalidated_review_types)) {
-                    for (const lane of new Set(details.invalidated_review_types.map(text))) {
+                    for (const lane of new Set(reviewRestartLanes(details))) {
                         if (isAuthenticatedReviewRestartBoundary(event, task, lane)) appendRow(s.laneRestarts, key(task, lane), row);
                     }
                 }

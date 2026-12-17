@@ -18,7 +18,7 @@ import { getNodeBundleCliCommand } from '../../materialization/command-constants
 import { getStatusSnapshot } from '../../validators/status';
 import { readActiveProfileHint } from '../../validators/task-command';
 import { buildAgentReportBlock, getAgentReportMessages } from './cli-format-output';
-import { claudeOrchestratorAccessPrompt, sourceOfTruthPrompt } from './cli-prompts';
+import { claudeOrchestratorAccessPrompt } from './cli-prompts';
 import {
     acquireSourceRoot,
     bold,
@@ -60,7 +60,7 @@ import {
 } from '../../runtime/agent-init-state';
 import { withLifecycleOperationLockAsync } from '../../lifecycle/common';
 import { readPreservableCompileGateCommandFromFile, runContractMigrations } from '../../lifecycle/contract-migrations';
-import { serializeInitAnswers } from '../../schemas/init-answers';
+import { persistedInitAnswers, serializeInitAnswers } from '../../schemas/init-answers';
 import { runInstall } from '../../materialization/install';
 import { runInit } from '../../materialization/init';
 import {
@@ -194,7 +194,7 @@ export async function collectSetupAnswersInteractively(
             { label: 'detailed', value: 'detailed' }
         ]
     });
-    const sourceOfTruth = await promptSingleSelect(sourceOfTruthPrompt(defaults.sourceOfTruth));
+    const sourceOfTruth = defaults.sourceOfTruth;
     const enforceNoAutoCommit = await promptSingleSelect({
         title: 'Set no-auto-commit guard mode',
         defaultLabel: defaults.enforceNoAutoCommit ? 'Yes' : 'No',
@@ -270,7 +270,7 @@ export function buildSetupHandoffText(snapshot: StatusSnapshot): string {
         lines.push(`  ${formatSetupHandoffLabel('Active agent files:')} ${snapshot.activeAgentFiles}`);
     }
     lines.push(`  ${formatSetupHandoffLabel('Give your agent:')} "${initPromptPath}"`);
-    lines.push(`  ${formatSetupHandoffLabel('Agent-init checks:')} validate language; confirm active agent files; update live project rules; ask about specialist skills; run the code-level agent-init gate.`);
+    lines.push(`  ${formatSetupHandoffLabel('Agent-init checks:')} validate language; update live project rules; ask about specialist skills; run the code-level agent-init gate.`);
     lines.push('');
     lines.push(formatSetupHandoffHeading('First Task Command'));
     lines.push(`  ${yellow('After agent-init passes, pick a task row from TASK.md and tell the agent:')}`);
@@ -422,7 +422,7 @@ export async function handleSetup(
                 CollectedVia: collectedVia,
                 ActiveAgentFiles: activeAgentFiles
             });
-            fs.writeFileSync(resolvedInitAnswersPath, JSON.stringify(serialized, null, 2), 'utf8');
+            fs.writeFileSync(resolvedInitAnswersPath, JSON.stringify(persistedInitAnswers(serialized), null, 2), 'utf8');
         }
 
         const installResult = runInstall({

@@ -73,7 +73,7 @@ function createFixture(t: TestContext, prefix: string, state: GitState) {
         entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: 2,
         taskSummary: 'Adjust nested helper logic' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    assert.equal(runHandshakeDiagnosticsCommand({ repoRoot, taskId }).exitCode, 0);
+    assert.equal(runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId }).exitCode, 0);
     assert.equal(runShellSmokePreflightCommand({ repoRoot, taskId }).exitCode, 0);
     if (state === 'rename') runGit(repoRoot, ['mv', '--', original, target]);
     else writeFile(repoRoot, target, CONTENT);

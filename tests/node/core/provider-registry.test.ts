@@ -1,5 +1,5 @@
 /**
- * Regression tests proving that the canonical provider registry stays
+ * related checks: Regression tests proving that the canonical provider registry stays
  * in sync with derived helpers (constants, materialization profiles, reviewer routing).
  */
 import { describe, it } from 'node:test';
@@ -29,7 +29,6 @@ import {
     detectProviderFromEnvironment,
     getProviderEnvironmentDetectionMarkers,
     getReviewSkillBridgeHostEntry,
-    getReviewerCapabilityTier,
     formatProviderIdList,
     RETIRED_PROVIDER_ORCHESTRATOR_PROFILES
 } from '../../../src/core/provider-registry';
@@ -81,43 +80,13 @@ describe('provider-registry: internal consistency', () => {
         assert.deepStrictEqual(getProviderEntries().filter((entry) => entry.requiresHostClient).map((entry) => entry.id), ['DeepSeek']);
         assert.strictEqual(normalizeProviderId('deepseek-reasoner'), 'DeepSeek');
         assert.strictEqual(getProviderEntrypointMap().DeepSeek, 'AGENTS.md');
-        assert.strictEqual(getReviewerCapabilityTier('DeepSeek'), 'delegation_required');
     });
 
-    it('delegation-required providers always expose launch metadata', () => {
-        for (const entry of getProviderEntries().filter((provider) => provider.reviewerCapabilityTier === 'delegation_required')) {
-            assert.ok(entry.reviewerLaunchLabel?.trim(), `${entry.id} is missing reviewerLaunchLabel`);
-            assert.ok(
-                entry.delegatedReviewerLaunchInstruction?.trim(),
-                `${entry.id} is missing delegatedReviewerLaunchInstruction`
-            );
+    it('does not prescribe client tools for a mandatory review', () => {
+        for (const entry of getProviderEntries()) {
+            assert.ok(!('delegatedReviewerLaunchInstruction' in entry));
+            assert.ok(!('reviewOutputCorrectionCapabilities' in entry));
         }
-    });
-
-    it('GitHub Copilot reviewer launch guidance forbids built-in specialized agents', () => {
-        // Field case: a built-in `code-review` agent answered in one line and forced a full reviewer relaunch.
-        const instruction = getProviderEntryById('GitHubCopilot')?.delegatedReviewerLaunchInstruction ?? '';
-        assert.ok(instruction.includes('agent_type=\"general-purpose\"'), instruction);
-        assert.match(instruction, /never a built-in specialized agent such as `code-review`/u);
-    });
-
-    it('Codex reviewer launch guidance names the real subagent handoff contract', () => {
-        const codex = getProviderEntryById('Codex');
-        assert.ok(codex);
-        const instruction = codex.delegatedReviewerLaunchInstruction;
-        assert.ok(instruction);
-        assert.match(instruction, /current Codex client's declared subagent tool and schema/);
-        assert.match(instruction, /when collaboration\.spawn_agent is exposed/);
-        assert.ok(instruction.includes('fork_turns="none"'));
-        assert.ok(instruction.includes('fork_context=false only if exposed'));
-        assert.doesNotMatch(instruction, /multi_agent_v1\.spawn_agent/);
-        assert.ok(instruction.includes('never infer launch capability from the provider label'));
-        assert.ok(instruction.includes('reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath'));
-        assert.ok(instruction.includes('not ReviewerLaunchArtifactPath control metadata'));
-        assert.ok(instruction.includes('if no fresh isolated launch is available, stop'));
-        assert.strictEqual(codex.id, 'Codex');
-        assert.strictEqual(codex.entrypointFile, 'AGENTS.md');
-        assert.strictEqual(codex.reviewerCapabilityTier, 'delegation_required');
     });
 
     it('registry entries are deeply frozen and immutable', () => {
@@ -189,14 +158,11 @@ describe('provider-registry: internal consistency', () => {
         assert.strictEqual(normalizeProviderId('OtherProvider'), null);
     });
 
-    it('normalizeExecutionProviderId keeps registered ids and aliases and records any other safe name as written', () => {
+    it('preserves the declared runtime name independently of setup aliases', () => {
         for (const entry of getProviderEntries()) {
-            for (const candidate of [entry.id, entry.displayLabel, ...entry.aliases]) {
-                assert.strictEqual(normalizeExecutionProviderId(candidate), normalizeProviderId(candidate), candidate);
-                assert.strictEqual(normalizeExecutionProviderId(candidate), entry.id, candidate);
-            }
+            assert.strictEqual(normalizeExecutionProviderId(entry.id), entry.id);
         }
-        assert.strictEqual(normalizeExecutionProviderId('  claude '), 'Claude');
+        assert.strictEqual(normalizeExecutionProviderId('  claude '), 'claude');
         assert.strictEqual(normalizeExecutionProviderId('Dot'), 'Dot');
         assert.strictEqual(normalizeExecutionProviderId('  Muse  '), 'Muse');
         assert.strictEqual(normalizeExecutionProviderId('qwen-opencode.local_2'), 'qwen-opencode.local_2');
@@ -421,60 +387,15 @@ describe('provider-registry: materialization profiles sync', () => {
 // ===========================================================================
 
 describe('provider-registry: reviewer routing sync', () => {
-    it('resolveReviewerRoutingPolicy capability_level matches registry tier for all providers', () => {
-        for (const entry of getProviderEntries()) {
-            const policy = resolveReviewerRoutingPolicy(entry.id);
-            const expectedTier = entry.reviewerCapabilityTier;
-            assert.strictEqual(
-                policy.capability_level, expectedTier,
-                `Routing policy mismatch for '${entry.id}': got '${policy.capability_level}', expected '${expectedTier}'`
-            );
+    it('requires the same independent review for registered and self-declared clients', () => {
+        for (const id of [...getProviderEntries().map(entry => entry.id), 'Grok', 'NewClient']) {
+            const policy = resolveReviewerRoutingPolicy(normalizeExecutionProviderId(id));
+            assert.strictEqual(policy.capability_level, 'delegation_required');
+            assert.strictEqual(policy.delegation_required, true);
+            assert.strictEqual(policy.fallback_allowed, false);
+            assert.strictEqual(policy.fallback_reason_required, false);
+            assert.strictEqual(policy.expected_execution_mode, 'delegated_subagent');
         }
-    });
-
-    it('getReviewerCapabilityTier returns correct tier for each provider', () => {
-        for (const entry of getProviderEntries()) {
-            assert.strictEqual(getReviewerCapabilityTier(entry.id), entry.reviewerCapabilityTier);
-        }
-    });
-
-    it('an unregistered execution provider gets the unknown-level delegated review policy', () => {
-        const policy = resolveReviewerRoutingPolicy(normalizeExecutionProviderId('Dot'));
-        assert.strictEqual(policy.capability_level, 'unknown');
-        assert.strictEqual(policy.delegation_required, true);
-        assert.strictEqual(policy.fallback_allowed, false);
-        assert.strictEqual(policy.fallback_reason_required, false);
-        assert.strictEqual(policy.expected_execution_mode, 'delegated_subagent');
-    });
-
-    it('getReviewerCapabilityTier returns null for unknown provider', () => {
-        assert.strictEqual(getReviewerCapabilityTier('UnknownProvider'), null);
-    });
-
-    it('delegation_required providers expose reviewer launch metadata', () => {
-        for (const entry of getProviderEntries().filter((e) => e.reviewerCapabilityTier === 'delegation_required')) {
-            assert.ok(entry.reviewerLaunchLabel?.trim(), `${entry.id} must define reviewerLaunchLabel`);
-            assert.ok(
-                entry.delegatedReviewerLaunchInstruction?.trim(),
-                `${entry.id} must define delegatedReviewerLaunchInstruction`
-            );
-        }
-    });
-
-    it('delegation_conditional providers are no longer present in the strict delegated review contract', () => {
-        const delegationConditional = getProviderEntries()
-            .filter((e) => e.reviewerCapabilityTier === 'delegation_conditional')
-            .map((e) => e.id)
-            .sort();
-        assert.deepStrictEqual(delegationConditional, []);
-    });
-
-    it('single_agent_only providers are no longer present in the strict delegated review contract', () => {
-        const singleAgent = getProviderEntries()
-            .filter((e) => e.reviewerCapabilityTier === 'single_agent_only')
-            .map((e) => e.id)
-            .sort();
-        assert.deepStrictEqual(singleAgent, []);
     });
 });
 

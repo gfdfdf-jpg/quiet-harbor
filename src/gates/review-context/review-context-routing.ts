@@ -1,4 +1,4 @@
-import { normalizeExecutionProviderId } from '../../core/provider-registry';
+import { normalizeExecutionProviderId } from '../../core/provider/execution-provider';
 import { normalizeRuntimeIdentitySource, normalizeSourceOfTruthValue } from '../review/reviewer-routing';
 
 function hasOwn(record: Record<string, unknown> | null, key: string): boolean {

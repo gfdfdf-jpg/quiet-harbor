@@ -66,7 +66,7 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 <!-- garda:rule-section:core-documents:start -->
 ## Core Documents
 - Source-of-truth entrypoint file (selected at install): canonical routing index for agent rules.
-- `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `QWEN.md` - supported root entrypoint files; `AGENTS.md` is intentionally shared by Codex and Cursor, and only the selected source-of-truth file is canonical.
+- `AGENTS.md` - shared workflow entrypoint for all agents.
 - `.claude/settings.local.json` - optional (when `ClaudeOrchestratorFullAccess=true`): Claude Code local permission allowlist for the Node CLI.
 - `.qwen/settings.json` - optional Qwen context bootstrap for the current canonical entrypoint (updated when the file already exists).
 - `TASK.md` - canonical task list for agent execution workflow.
@@ -82,7 +82,7 @@ Primary entry point: selected source-of-truth entrypoint (depends on configured 
 - `garda-agent-orchestrator/live/config/output-filters.json` - shared compile/review output filter profiles for gate compaction.
 - `garda-agent-orchestrator/live/config/skill-packs.json` - installed built-in domain packs managed by `garda skills`.
 - `garda-agent-orchestrator/live/USAGE.md` - post-init usage instructions rendered in the selected assistant language.
-- `node garda-agent-orchestrator/bin/garda.js agent-init` - hard code-level onboarding gate that records active agent files and final validation state.
+- `node garda-agent-orchestrator/bin/garda.js agent-init` - hard code-level onboarding gate that records project initialization and final validation state.
 - `node garda-agent-orchestrator/bin/garda.js gate enter-task-mode` - explicit task-mode boundary gate before preflight and implementation.
 - `node garda-agent-orchestrator/bin/garda.js gate classify-change` - path mode and required review preflight gate.
 - `node garda-agent-orchestrator/bin/garda.js gate compile-gate` - mandatory compile gate before review phase.

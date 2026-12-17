@@ -14,7 +14,7 @@ import {
 import { runUninstall } from '../../../lifecycle/uninstall';
 import { getActiveAgentEntrypointFiles } from '../../../materialization/common';
 import { runReinit } from '../../../materialization/reinit';
-import { claudeOrchestratorAccessPrompt, sourceOfTruthPrompt } from '../cli-prompts';
+import { claudeOrchestratorAccessPrompt } from '../cli-prompts';
 import {
     cyan,
     dim,
@@ -125,7 +125,7 @@ export async function handleReinit(commandArgv: string[], packageJson: PackageJs
 
     let assistantLanguage = (options.assistantLanguage !== undefined ? String(options.assistantLanguage) : null) || getInitAnswerValue(existingAnswers, 'AssistantLanguage') || DEFAULT_ASSISTANT_LANGUAGE;
     let assistantBrevity = tryNormalizeAssistantBrevity(options.assistantBrevity ?? getInitAnswerValue(existingAnswers, 'AssistantBrevity'), 'concise');
-    let sourceOfTruth = tryNormalizeSourceOfTruth(options.sourceOfTruth ?? getInitAnswerValue(existingAnswers, 'SourceOfTruth'), DEFAULT_SOURCE_OF_TRUTH);
+    const sourceOfTruth = tryNormalizeSourceOfTruth(options.sourceOfTruth ?? getInitAnswerValue(existingAnswers, 'SourceOfTruth'), DEFAULT_SOURCE_OF_TRUTH);
     const activeAgentFiles = getInitAnswerValue(existingAnswers, 'ActiveAgentFiles');
     let enforceNoAutoCommit = tryParseBooleanText(options.enforceNoAutoCommit ?? getInitAnswerValue(existingAnswers, 'EnforceNoAutoCommit'), true);
     let claudeOrchestratorFullAccess = tryParseBooleanText(options.claudeOrchestratorFullAccess ?? getInitAnswerValue(existingAnswers, 'ClaudeOrchestratorFullAccess'), false);
@@ -143,7 +143,6 @@ export async function handleReinit(commandArgv: string[], packageJson: PackageJs
                 { label: 'detailed', value: 'detailed' }
             ]
         });
-        sourceOfTruth = await promptSingleSelect(sourceOfTruthPrompt(sourceOfTruth));
         enforceNoAutoCommit = await promptSingleSelect({
             title: 'Set no-auto-commit guard mode',
             defaultLabel: enforceNoAutoCommit ? 'Yes' : 'No',

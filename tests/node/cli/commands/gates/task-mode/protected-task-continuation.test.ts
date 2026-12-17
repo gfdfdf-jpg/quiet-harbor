@@ -147,13 +147,13 @@ for (const flags of [{ workflowConfigWork: false }, { orchestratorWork: false }]
     });
 }
 
-test('authenticated continuation accepts the same supported provider alias', t => {
+test('authenticated continuation preserves the same declared agent name', t => {
     const f = fixture('github-copilot-cli');
     try {
         const later = Date.now() + 11 * 60_000;
         t.mock.method(Date, 'now', () => later);
         assert.equal(f.continue().exitCode, 0);
-        assert.equal(JSON.parse(fs.readFileSync(f.artifactPath, 'utf8')).provider, 'GitHubCopilot');
+        assert.equal(JSON.parse(fs.readFileSync(f.artifactPath, 'utf8')).provider, 'github-copilot-cli');
     } finally { f.cleanup(); }
 });
 

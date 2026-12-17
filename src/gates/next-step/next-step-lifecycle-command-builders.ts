@@ -304,9 +304,7 @@ export function quoteProviderForCommand(provider: string | null): string {
     if (provider) {
         return quoteCommandValue(provider);
     }
-    return usesPowerShellEnvironmentSyntax()
-        ? '"$env:GARDA_EXECUTION_PROVIDER"'
-        : '"$GARDA_EXECUTION_PROVIDER"';
+    return '"<provider>"';
 }
 
 /** Fresh-entry values of the ordinary enter-task-mode command; the runtime provider is never derived here. */

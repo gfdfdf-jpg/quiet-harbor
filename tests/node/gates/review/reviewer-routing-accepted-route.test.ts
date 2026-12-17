@@ -27,8 +27,8 @@ test('a route naming another provider does not replace the stated --provider or 
             assert.equal(identity.identity_status, 'contradictory', routedTo);
             assert.equal(identity.execution_provider, 'Claude', routedTo);
             assert.equal(identity.provider_bridge, null, routedTo);
-            assert.equal(identity.reviewer_subagent_launch_route, 'CLAUDE.md', routedTo);
-            assert.match(String(identity.reviewer_subagent_launch_remediation), /through 'CLAUDE\.md'/u, routedTo);
+            assert.equal(identity.reviewer_subagent_launch_route, 'AGENTS.md', routedTo);
+            assert.match(String(identity.reviewer_subagent_launch_remediation), /through 'AGENTS\.md'/u, routedTo);
             assert.ok(!String(identity.reviewer_subagent_launch_remediation).includes(routedTo), routedTo);
         }
     } finally {

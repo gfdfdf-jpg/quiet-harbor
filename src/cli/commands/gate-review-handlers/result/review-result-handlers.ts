@@ -17,7 +17,6 @@ import { recordOpenLowReviewFindings } from '../../../../core/task-queue/task-qu
 import { isConfirmedReviewFollowUpTaskSnapshot } from '../../../../core/review-follow-up-task-closure-policy';
 import { isPlainRecord } from '../../../../core/records';
 import { sha256RedactedJsonPayload } from '../../../../core/redaction';
-import { getReviewOutputCorrectionProviderCapabilities } from '../../../../core/provider/provider-registry';
 import {
     buildReviewReceipt,
     buildReviewReceiptReviewerInvocationProvenance,
@@ -1192,7 +1191,6 @@ function resolveAuthenticatedReviewOutputCorrectionCapabilities(options: {
         return unavailable;
     }
     const provider = getArtifactStringField(launchArtifact, 'provider');
-    const capabilities = getReviewOutputCorrectionProviderCapabilities(provider);
     const providerInvocationId = getArtifactStringField(
         launchArtifact,
         'provider_invocation_id',
@@ -1247,9 +1245,8 @@ function resolveAuthenticatedReviewOutputCorrectionCapabilities(options: {
         // A provider capability alone is not liveness evidence. The continuation
         // branch is enabled only while the still-unconsumed attempt is bound to an
         // actual provider invocation and its completed delegated launch.
-        liveReviewerContinuation:
-            capabilities.liveReviewerContinuation && hasProviderOwnedLiveSessionBinding,
-        apiConversationContinuation: capabilities.apiConversationContinuation,
+        liveReviewerContinuation: !!provider && hasProviderOwnedLiveSessionBinding,
+        apiConversationContinuation: false,
         providerId: provider || null,
         providerInvocationId: providerInvocationId || null
     };

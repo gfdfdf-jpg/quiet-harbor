@@ -20,7 +20,7 @@ node .\bin\garda.js
 node .\bin\garda.js --help
 node .\bin\garda.js setup --target-root . --no-prompt --assistant-language English --assistant-brevity concise --source-of-truth Codex --enforce-no-auto-commit false --claude-orchestrator-full-access false --token-economy-enabled true
 node .\bin\garda.js status --target-root .
-node .\bin\garda.js agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "AGENTS.md" --project-rules-updated yes --skills-prompted yes
+node .\bin\garda.js agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes
 node .\bin\garda.js doctor --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"
 ```
 
@@ -281,5 +281,5 @@ The agent should then:
 - fill project context files;
 - optionally use `garda skills suggest --target-root .` to recommend built-in packs from the compact skills index;
 - replace placeholders in `live/docs/agent-rules/40-commands.md`;
-- run `garda agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "<active-agent-files>" --project-rules-updated yes --skills-prompted yes`;
+- run `garda agent-init --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes`;
 - only after `agent-init` passes, run `garda doctor --target-root . --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json"`.

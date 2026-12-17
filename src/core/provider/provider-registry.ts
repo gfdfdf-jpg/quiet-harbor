@@ -1,22 +1,17 @@
 import * as path from 'node:path';
-import { redactSecretText } from '../redaction';
+import { normalizeExecutionProviderId } from './execution-provider';
+export { EXECUTION_PROVIDER_NAME_MAX_LENGTH, normalizeExecutionProviderId } from './execution-provider';
 
 /**
  * Canonical provider registry — the single source of truth for all provider
- * identities, entrypoints, aliases, bridge paths, and reviewer routing policy.
+ * identities, entrypoints, aliases, bridge paths, and legacy installation metadata.
  *
  * Every runtime helper that needs provider metadata MUST derive it from this
  * module instead of maintaining separate hardcoded lists.
  */
 
-export type ReviewerCapabilityTier = 'delegation_required' | 'delegation_conditional' | 'single_agent_only';
 export type ProviderBridgeProfileVariant = 'standard' | 'compact_router';
 export type ProviderBridgeSelfReferenceRequirement = 'none' | 'bridge_path';
-
-export interface ReviewOutputCorrectionProviderCapabilities {
-    readonly liveReviewerContinuation: boolean;
-    readonly apiConversationContinuation: boolean;
-}
 
 export interface ProviderEnvironmentDetection {
     /** Session markers: variables the provider sets in the shells its agent runs. Only these identify the runtime. */
@@ -40,14 +35,8 @@ export interface ProviderEntry {
     /** Canonical rule file when the native entrypoint imports it. */
     readonly canonicalEntrypointFile?: string;
     readonly entrypointIgnoreDirectory?: string;
-    /** Reviewer routing capability tier. */
-    readonly reviewerCapabilityTier: ReviewerCapabilityTier;
-    /** Historical model-provider identities need an explicitly selected concrete client. */
+    /** Legacy model names can also declare a separate client. */
     readonly requiresHostClient?: boolean;
-    /** Optional provider-specific delegated reviewer launch guidance. */
-    readonly delegatedReviewerLaunchInstruction?: string;
-    /** Provider-controller capabilities that remain available through reviewer-output validation. */
-    readonly reviewOutputCorrectionCapabilities?: ReviewOutputCorrectionProviderCapabilities;
     /** Provider orchestrator bridge definition (null when the provider has no dedicated bridge). */
     readonly bridge: ProviderBridgeDefinition | null;
     readonly reviewSkillBridgeHost?: boolean;
@@ -101,13 +90,6 @@ function validateProviderEntries(entries: readonly ProviderEntry[]): void {
     const environmentMarkerOwners = new Map<string, string>();
 
     for (const entry of entries) {
-        if (!entry.reviewerLaunchLabel?.trim()) {
-            throw new Error(`Delegation-required provider '${entry.id}' is missing reviewerLaunchLabel.`);
-        }
-        if (!entry.delegatedReviewerLaunchInstruction?.trim()) {
-            throw new Error(`Delegation-required provider '${entry.id}' is missing delegatedReviewerLaunchInstruction.`);
-        }
-
         const aliasCandidates = [entry.id, entry.displayLabel, ...entry.aliases];
         for (const alias of aliasCandidates) {
             const normalizedAlias = normalizeProviderLookupToken(alias);
@@ -195,8 +177,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         reviewerLaunchLabel: 'Claude Code',
         entrypointFile: 'CLAUDE.md',
         canonicalEntrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via Agent tool (`fork_context=false`).',
         bridge: null,
         environmentDetection: {
             // CLAUDECODE=1 is set in every Claude Code agent shell. The IDE extension exports the SSE port to
@@ -211,12 +191,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Codex',
         reviewerLaunchLabel: 'Codex',
         entrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'use the current Codex client\'s declared subagent tool and schema; when collaboration.spawn_agent is exposed, launch a new reviewer with fork_turns="none". Other Codex surfaces must use their declared isolation option (fork_context=false only if exposed); never infer launch capability from the provider label. Pass the exact reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath (not ReviewerLaunchArtifactPath control metadata); if no fresh isolated launch is available, stop and report the blocker.',
-        reviewOutputCorrectionCapabilities: {
-            liveReviewerContinuation: true,
-            apiConversationContinuation: false
-        },
         bridge: null,
         environmentDetection: {
             // CODEX_HOME only points at the Codex config directory and is often a global user variable.
@@ -230,8 +204,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Cursor',
         reviewerLaunchLabel: 'Cursor',
         entrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         environmentDetection: {
             markers: ['CURSOR_TRACE_ID', 'CURSOR_AGENT']
@@ -244,8 +216,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         requiresHostClient: true,
         reviewerLaunchLabel: 'DeepSeek',
         entrypointFile: 'AGENTS.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         aliases: [
             'deepseek',
@@ -265,8 +235,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Gemini',
         reviewerLaunchLabel: 'Gemini',
         entrypointFile: 'GEMINI.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         environmentDetection: {
             // Gemini CLI sets GEMINI_CLI=1 in the shells it runs.
@@ -279,8 +247,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Qwen',
         reviewerLaunchLabel: 'Qwen',
         entrypointFile: 'QWEN.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         environmentDetection: {
             markers: ['QWEN_CODE']
@@ -292,8 +258,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'GitHub Copilot',
         reviewerLaunchLabel: 'GitHub Copilot CLI',
         entrypointFile: '.github/copilot-instructions.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via `task` tool with `agent_type=\"general-purpose\"` (one reviewer per isolated task run; never a built-in specialized agent such as `code-review`, which ignores the Garda reviewer report contract).',
         bridge: null,
         reviewSkillBridgeHost: true,
         environmentDetection: {
@@ -331,8 +295,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Windsurf',
         reviewerLaunchLabel: 'Windsurf',
         entrypointFile: '.windsurf/rules/rules.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: {
             orchestratorRelativePath: '.windsurf/agents/orchestrator.md',
             managedDirectoryRelativePath: '.windsurf/agents',
@@ -349,8 +311,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         reviewerLaunchLabel: 'Junie',
         entrypointFile: '.junie/guidelines.md',
         entrypointIgnoreDirectory: '.junie/',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: null,
         aliases: ['junie', '.junie/guidelines.md']
     },
@@ -359,8 +319,6 @@ const PROVIDER_ENTRIES: readonly ProviderEntry[] = deepFreeze([
         displayLabel: 'Antigravity',
         reviewerLaunchLabel: 'Antigravity',
         entrypointFile: '.antigravity/rules.md',
-        reviewerCapabilityTier: 'delegation_required',
-        delegatedReviewerLaunchInstruction: 'launch clean-context reviewers via delegated reviewer sub-agents with isolated context.',
         bridge: {
             orchestratorRelativePath: '.antigravity/agents/orchestrator.md',
             managedDirectoryRelativePath: '.antigravity/agents',
@@ -388,17 +346,6 @@ export function getProviderEntryById(providerId: string): ProviderEntry | null {
     return PROVIDER_ENTRIES.find((entry) => entry.id.toLowerCase() === normalizedProviderId) || null;
 }
 
-/** Returns provider-controller correction transports available through output validation. */
-export function getReviewOutputCorrectionProviderCapabilities(
-    providerId: string
-): ReviewOutputCorrectionProviderCapabilities {
-    const capabilities = getProviderEntryById(providerId)?.reviewOutputCorrectionCapabilities;
-    return capabilities || {
-        liveReviewerContinuation: false,
-        apiConversationContinuation: false
-    };
-}
-
 /** Normalizes canonical ids, display labels, and explicit aliases to a canonical provider id. */
 export function normalizeProviderId(value: unknown): string | null {
     const normalizedInput = normalizeProviderLookupToken(value);
@@ -414,30 +361,6 @@ export function normalizeProviderId(value: unknown): string | null {
     }
 
     return null;
-}
-
-/** Longest execution provider name an agent outside the registry may record. */
-export const EXECUTION_PROVIDER_NAME_MAX_LENGTH = 64;
-const UNREGISTERED_EXECUTION_PROVIDER_PATTERN = /^[A-Za-z][A-Za-z0-9._-]*$/u;
-
-/**
- * Normalizes the execution provider an agent names for itself. A registered id, label or alias resolves to its
- * registry id exactly as `normalizeProviderId` does; any other name is kept as written (trimmed) so agents outside
- * the registry (they get the `unknown` reviewer capability policy) can record who they are. Empty or unsafe names
- * (longer than the bound, or other than a leading letter followed by letters, digits, '.', '_' and '-') return null,
- * and so does a name that secret redaction would change, because artifacts store it redacted and it could not be read back.
- * SourceOfTruth stays registry-only and keeps using `normalizeProviderId`.
- */
-export function normalizeExecutionProviderId(value: unknown): string | null {
-    const registered = normalizeProviderId(value);
-    if (registered || typeof value !== 'string') {
-        return registered;
-    }
-    const name = value.trim();
-    return name.length <= EXECUTION_PROVIDER_NAME_MAX_LENGTH && UNREGISTERED_EXECUTION_PROVIDER_PATTERN.test(name)
-        && redactSecretText(name) === name
-        ? name
-        : null;
 }
 
 /** Returns one provider entry by orchestrator bridge path (case-insensitive). */
@@ -627,9 +550,4 @@ export function getDirectoryScopedProviderEntrypointFiles(): readonly string[] {
         }
     }
     return Object.freeze([...scopedEntrypoints].sort());
-}
-
-/** Returns the reviewer capability tier for a given canonical provider id. */
-export function getReviewerCapabilityTier(providerId: string): ReviewerCapabilityTier | null {
-    return getProviderEntryById(providerId)?.reviewerCapabilityTier ?? null;
 }

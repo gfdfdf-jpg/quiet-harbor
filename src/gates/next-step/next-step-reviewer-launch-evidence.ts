@@ -21,9 +21,8 @@ import {
 } from '../../gate-runtime/timeline/task-events-helpers';
 
 import {
-    getProviderEntryById,
     normalizeExecutionProviderId
-} from '../../core/provider-registry';
+} from '../../core/provider/execution-provider';
 import {
     fileSha256,
     isPathRealpathInsideRoot,
@@ -1544,15 +1543,12 @@ export function buildProviderNativeReviewerLaunchTargetSummary(
     state?: DelegatedReviewLaunchArtifactState
 ): string {
     const provider = normalizeExecutionProviderId(taskMode?.provider);
-    const providerEntry = provider ? getProviderEntryById(provider) : null;
-    const label = providerEntry?.reviewerLaunchLabel || providerEntry?.displayLabel || provider || 'unresolved';
+    const label = provider || 'unresolved';
     const target = `ControllerLaunchTarget: ${label}.`;
     if (state === 'delegation_started' || state === 'delegation_start_recovery' || state === 'completion_recovery') {
         return target;
     }
-    const instruction = providerEntry?.delegatedReviewerLaunchInstruction || (provider
-        ? 'launch a clean-context delegated reviewer subagent with isolated context through your own sub-agent tool.'
-        : 'launch a provider-native/internal delegated reviewer subagent with a fresh isolated context.');
+    const instruction = 'Launch a fresh reviewer with isolated context using your own subagent tool. Stop if unavailable.';
     if (state === 'prepared') return `${target} ${REVIEWER_PROVIDER_HINT} ${instruction}`;
     return state === 'provider_failed'
         ? `Next attempt — ${target} ${REVIEWER_PROVIDER_HINT} ${instruction}`

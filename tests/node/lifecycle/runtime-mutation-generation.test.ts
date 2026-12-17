@@ -495,11 +495,11 @@ const JOURNAL_OWNER_PATTERN = /(?:withLifecycleRuntimeMutationGeneration(?:ForPa
 // stale runtime-active tasks that a fully read TASK.md no longer names and reports them; selection feeds the existing
 // purge inventory and removal path. No writer, journal owner or edge was added.
 // Batch 3 merge: union of the two audits above; the merge adds no writer, journal owner or edge.
-// 1.4.4 port: cleanup-wip-preview.ts, owned-disposable-artifact-inventory.ts and task-erasure-selection.ts only
+// 1.4.4 port (related checks): cleanup-wip-preview.ts, owned-disposable-artifact-inventory.ts and task-erasure-selection.ts only
 // change how queue statuses are read (DRAFT is inactive). No writer, journal owner or edge was added.
 // Port merge: union of the audits above; the merge adds no writer, journal owner or edge.
 // Ref-159 changes task-test lifecycle diagnostics and a cleanup description; writer ownership stays the same.
-// update.ts leaves .git/hooks/pre-commit out of the rollback items when .git is a linked-worktree pointer file;
+// related checks: update.ts leaves .git/hooks/pre-commit out of the rollback items when .git is a linked-worktree pointer file;
 // active-task-preflight.ts only changes refusal wording (read-only lstat). No writer, journal owner or edge was added.
 // F + Ref-114 merge: union of the audits above.
 // Archived-task fix: runtime-retention-policy.ts classifies a DONE task whose timeline was compacted into a verified

@@ -8,7 +8,8 @@ import {
     getLegacyBundleCliCommand,
     getLegacySourceCliCommand,
     getSourceCliCommand,
-    resolveBundleName
+    resolveBundleName,
+    DEFAULT_SOURCE_OF_TRUTH
 } from '../core/constants';
 import { pathExists, readTextFile } from '../core/filesystem';
 import { isPathInsideRoot } from '../core/paths';
@@ -219,7 +220,8 @@ export function readVerifyInitAnswers(targetRoot: string, initAnswersPath: strin
         }
     }
 
-    const artifactSourceOfTruth = getField(parsed, 'SourceOfTruth');
+    const artifactSourceOfTruth = getField(parsed, 'SourceOfTruth')
+        ?? (getField(parsed, 'ActiveAgentFiles') == null ? DEFAULT_SOURCE_OF_TRUTH : null);
     if (!artifactSourceOfTruth || !artifactSourceOfTruth.trim()) {
         violations.push(`Init answers artifact missing SourceOfTruth: ${resolvedPath}`);
     } else {

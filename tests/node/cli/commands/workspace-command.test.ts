@@ -108,7 +108,6 @@ test('interactive reinit prompts for saved Claude agent files and keeps the toke
 
     assert.deepEqual(questions, [
         'Set default response brevity',
-        'Set primary source-of-truth entrypoint',
         'Set no-auto-commit guard mode',
         'Allow Claude Code to run Garda, git diff/log and grep without asking each time?',
         'Set provider entrypoint minimalism mode'

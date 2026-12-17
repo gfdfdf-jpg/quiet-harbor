@@ -97,11 +97,11 @@ function getExplainDatabase(): readonly ExplainEntry[] {
     },
     {
         id: 'ACTIVE_AGENT_FILES_PENDING',
-        title: 'Active agent files not confirmed',
-        description: 'The agent-init flow has not yet confirmed which agent entrypoint files are active.',
+        title: 'Workspace rules pending registration',
+        description: 'Run agent-init to register the configured rules automatically.',
         remediation: [
-            "Re-open AGENT_INIT_PROMPT.md and confirm the active agent files.",
-            `Then run '${PRIMARY_CLI_NAME} agent-init --active-agent-files "<comma-separated list>"'.`
+            "Follow AGENT_INIT_PROMPT.md to complete project initialization.",
+            `Then run '${PRIMARY_CLI_NAME} agent-init'.`
         ]
     },
     {
@@ -141,7 +141,7 @@ function getExplainDatabase(): readonly ExplainEntry[] {
         remediation: [
             `Give your agent this canonical prompt: "${PROJECT_MEMORY_INIT_REFRESH_PROMPT}"`,
             "Re-open AGENT_INIT_PROMPT.md with your agent and enrich project-memory source files from real repository evidence.",
-            `Then run '${PRIMARY_CLI_NAME} agent-init --active-agent-files "<active agent files>" --project-rules-updated yes --skills-prompted yes --ordinary-doc-paths "<confirmed ordinary doc paths>"' to seed missing memory files, regenerate 15-project-memory.md, and record bootstrap status.`,
+            `Then run '${PRIMARY_CLI_NAME} agent-init --project-rules-updated yes --skills-prompted yes --ordinary-doc-paths "<confirmed ordinary doc paths>"' to seed missing memory files, regenerate 15-project-memory.md, and record bootstrap status.`,
             `Inspect ${bn}/runtime/project-memory/bootstrap-report.json for missing files or validation warnings.`
         ]
     },

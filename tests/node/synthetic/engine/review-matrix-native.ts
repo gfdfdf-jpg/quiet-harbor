@@ -218,12 +218,13 @@ export function nativeReviewMatrixScenario(input: StackManifest, entry: ReviewMa
     const scenario: WalkScenario = { ...base, id: matrixScenarioId(manifest.id, entry.id, mode, stackMode), mode,
         taskTitle: 'Common review transition: ' + entry.id, taskNotes: 'Acceptance: ' + entry.rule,
         get testSelectionCommand() { return invocations.map(invocation => invocation.command).join(' && '); },
+        wallClockReports: stackMode === 'auto',
         requiredLanes: entry.required, edits: [...base.edits, ...extraEdits,
             ...entry.changeIntentAfterSecurityPass ? [{ path: intentDocument, append: 'Document existing input behavior.\n' }] : [],
             ...entry.repairs.some(step => step.kind === 'helper') ? [{ path: helper, append: comment + ' initial task helper change\n' }] : []],
         remediationSequence: repairs, failureAttempts: Object.fromEntries([...new Set(repairs.map(step => step.reviewType))]
             .map(lane => [lane, repairs.filter(step => step.reviewType === lane).map(step => step.attempt)])),
-        ...matrixLaunchContract(entry), enforceReviewExpectations: true,
+        ...matrixLaunchContract(entry, mode), enforceReviewExpectations: true,
         ...(graph ? { dependencyGraph: graph } : {}),
         ...(entry.interruptTestRemediationCompile ? { expectedFailingGates: ['restart-review-cycle'],
             disturbanceReason: 'The stack compile command fails once during TEST remediation.' } : {}),
@@ -231,7 +232,7 @@ export function nativeReviewMatrixScenario(input: StackManifest, entry: ReviewMa
             progressBoundary: () => String(evidenceFaultApplied) } : {}),
         ...(entry.reportFault ? { disturbances: [{ kind: 'broken-report', lane: 'test' }],
             expectedFailingGates: ['record-review-result'], unreachableReviewer: entry.reportFault === 'unreachable' } : {}),
-        ...(entry.stopOnFailure ? { expectedBlockedGate: 'implementation',
+        ...(entry.stopOnFailure ? { expectedBlockedGate: 'implementation', expectedTerminalStatus: 'READY' as const,
             expectedGuidance: /Recorded 'test' review verdict is 'TEST REVIEW FAILED'\. Do not launch downstream reviewers or rerun 'test' before implementation changes are made\./u } : {}),
         configure: root => {
             addedTestDeclared = false;

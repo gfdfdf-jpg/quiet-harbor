@@ -29,7 +29,7 @@ node bin/garda.js setup --target-root .
 
 Complete the interactive setup answers for your language, provider entrypoint, and workspace policy. Setup creates the ignored local task queue, agent entrypoints, shared start-task router, and `garda-agent-orchestrator/live` configuration. These files are expected to be absent before setup; do not download another contributor's queue or copy their runtime receipts.
 
-Give the coding agent [AGENT_INIT_PROMPT.md](../AGENT_INIT_PROMPT.md) from the checkout. It must reuse existing answers, confirm active agent files, establish project context/memory, show the specialist-skills choice, and finish the real `agent-init` gate. Do not pass completion flags before those steps actually happened. See [agent onboarding](../HOW_TO.md#3-finish-setup-through-agent) and the [CLI reference](cli-reference.md).
+Give the coding agent [AGENT_INIT_PROMPT.md](../AGENT_INIT_PROMPT.md) from the checkout. It must reuse existing answers, use the configured rules automatically, establish project context/memory, show the specialist-skills choice, and finish the real `agent-init` gate. Do not pass completion flags before those steps actually happened. See [agent onboarding](../HOW_TO.md#3-finish-setup-through-agent) and the [CLI reference](cli-reference.md).
 
 Confirm readiness with the source CLI:
 

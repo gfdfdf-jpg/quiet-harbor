@@ -235,11 +235,8 @@ test('Codex-only interactive setup defaults to AGENTS.md and skips Claude and to
 
     assert.deepEqual(prompts.map(prompt => prompt.title), [
         'Set default response brevity',
-        'Set primary source-of-truth entrypoint',
         'Set no-auto-commit guard mode'
     ]);
-    assert.equal(prompts[1].defaultLabel, 'Codex (AGENTS.md)');
-    assert.equal(prompts[1].defaultValue, 'Codex');
     assert.equal(answers.sourceOfTruth, 'Codex');
     assert.equal(answers.activeAgentFiles, 'AGENTS.md');
 });
@@ -251,16 +248,14 @@ test('interactive setup asks about permissions when Claude is selected or saved 
     const cliHelpers = require('../../../../src/cli/commands/cli-helpers');
     const permissionsQuestion = 'Allow Claude Code to run Garda, git diff/log and grep without asking each time?';
     const prompts: string[] = [];
-    let selectedSourceOfTruth = 'Claude';
     context.mock.method(cliHelpers, 'promptTextInput', async (_title: string, defaultValue: string) => defaultValue);
     context.mock.method(cliHelpers, 'promptSingleSelect', async (prompt: PromptSingleSelectConfig) => {
         prompts.push(prompt.title);
-        if (prompt.title === 'Set primary source-of-truth entrypoint') return selectedSourceOfTruth;
         if (prompt.title === permissionsQuestion) return 'true';
         return prompt.defaultValue;
     });
 
-    const freshAnswers = await collectSetupAnswersInteractively(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH, {});
+    const freshAnswers = await collectSetupAnswersInteractively(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH, { sourceOfTruth: 'Claude' });
     // CLAUDE.md imports AGENTS.md, so selecting Claude keeps AGENTS.md active too.
     assert.equal(freshAnswers.activeAgentFiles, 'CLAUDE.md, AGENTS.md');
     assert.equal(freshAnswers.claudeOrchestratorFullAccess, 'true');
@@ -268,7 +263,6 @@ test('interactive setup asks about permissions when Claude is selected or saved 
 
     fs.mkdirSync(path.dirname(answersPath), { recursive: true });
     fs.writeFileSync(answersPath, JSON.stringify({ ActiveAgentFiles: 'AGENTS.md, CLAUDE.md', TokenEconomyEnabled: 'false' }));
-    selectedSourceOfTruth = 'Codex';
     prompts.length = 0;
     const savedAnswers = await collectSetupAnswersInteractively(workspaceRoot, INIT_ANSWERS_RELATIVE_PATH, {});
     assert.equal(savedAnswers.activeAgentFiles, 'CLAUDE.md, AGENTS.md');

@@ -11,7 +11,6 @@ import {
     resolveBundleNameForTarget
 } from '../../core/constants';
 import { quoteCommandValue as quoteShellCommandValue } from '../../core/command-quoting';
-import { formatProviderIdList } from '../../core/provider-registry';
 import type {
     NextStepCommand,
     NextStepResult
@@ -37,8 +36,7 @@ export function buildCommand(label: string, command: string): NextStepCommand {
 }
 
 export function formatExecutionProviderHint(): string {
-    return 'Pass your own execution provider at entry: replace the --provider placeholder with the provider you '
-        + `run in (${formatProviderIdList()}; an agent of any other provider passes its own name)`;
+    return 'Pass your own execution provider at entry and replace the --provider placeholder with your own client name';
 }
 
 export function buildNavigatorCommand(cliPrefix: string, taskId: string): string {

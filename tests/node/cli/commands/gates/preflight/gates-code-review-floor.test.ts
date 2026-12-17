@@ -74,7 +74,7 @@ function classifyFixture(t: TestContext, profile: Profile, changes: Record<strin
         entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: profile === 'fast' ? 1 : profile === 'strict' ? 3 : 2,
         taskSummary: 'Adjust widget processing' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    assert.equal(runHandshakeDiagnosticsCommand({ repoRoot, taskId }).exitCode, 0);
+    assert.equal(runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId }).exitCode, 0);
     assert.equal(runShellSmokePreflightCommand({ repoRoot, taskId }).exitCode, 0);
     for (const [filePath, content] of Object.entries(changes)) writeFile(repoRoot, filePath, content);
     const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', `${taskId}-preflight.json`);

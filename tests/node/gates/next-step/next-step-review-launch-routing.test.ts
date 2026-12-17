@@ -1442,7 +1442,7 @@ describe('gates/next-step', () => {
         assert.ok(result.reason.includes('launch artifact=missing or stale'));
         assert.ok(result.reason.includes('invocation=blocked until launch artifact'));
         assert.ok(result.reason.includes('ControllerLaunchTarget: Codex'));
-        assert.ok(result.reason.includes('launch a new reviewer with fork_turns="none"'));
+        assert.ok(result.reason.includes('Launch a fresh reviewer with isolated context using your own subagent tool'));
         assert.ok(result.reason.includes('launch one clean-context delegated reviewer with the exact CopyPasteReviewerLaunchPrompt or reviewer-facing ReviewerLaunchInputArtifactPath'));
         assertNoDefaultReviewerReservationGuidance(`${result.reason}\n${result.commands.map((entry) => entry.command).join('\n')}`);
         assert.equal(result.commands[0].label, 'Prepare delegated reviewer launch metadata');
@@ -1591,7 +1591,7 @@ describe('gates/next-step', () => {
         assert.ok(result.reason.includes('ControllerLaunchTarget: Codex'));
         assert.match(formatNextStepCompactText(result), /ControllerLaunchTarget: Codex.*--reviewer-provider/u);
         assert.doesNotMatch(result.reason, /reviewer_provider=/u);
-        assert.ok(result.reason.includes('launch a new reviewer with fork_turns="none"'));
+        assert.ok(result.reason.includes('Launch a fresh reviewer with isolated context using your own subagent tool'));
         assert.ok(result.reason.includes('launch artifact=prepared'));
         assert.ok(result.reason.includes('invocation=blocked until launch completion'));
         assertNoDefaultReviewerReservationGuidance(`${result.reason}\n${result.commands.map((entry) => entry.command).join('\n')}`);

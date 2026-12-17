@@ -60,23 +60,11 @@ const DUPLICATED_TEMPLATE_CONTRACT_MARKERS = [
 ];
 
 describe('cli/commands/gates review launch prepared prompt artifacts', () => {
-    it('names ChatGPT Codex as the completeness checker for a Claude executor', () => {
-        const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions('Claude'));
-        const notices = prompt.match(/The completeness of your review will be checked by [^.]+\./g) || [];
-
-        assert.deepEqual(notices, [
-            'The completeness of your review will be checked by ChatGPT Codex.'
-        ]);
-    });
-
-    it('names Claude as the completeness checker for non-Claude executors', () => {
-        for (const executionProvider of ['Codex', 'Gemini', 'Cursor']) {
-            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions(executionProvider));
-            const notices = prompt.match(/The completeness of your review will be checked by [^.]+\./g) || [];
-
-            assert.deepEqual(notices, [
-                'The completeness of your review will be checked by Claude.'
-            ], executionProvider);
+    it('does not invent a checker identity for any executor', () => {
+        for (const agent of ['Claude', 'Codex', 'Grok', 'NewClient']) {
+            const prompt = buildCopyPasteReviewerLaunchPrompt(buildPromptOptions(agent));
+            assert.equal(prompt.split('Garda checks the completeness of your review.').length, 2);
+            assert.doesNotMatch(prompt, /will be checked by/);
         }
     });
 

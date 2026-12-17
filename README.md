@@ -67,7 +67,7 @@ npm install -g garda-agent-orchestrator
 garda setup
 ```
 
-Then give your coding agent the local `garda-agent-orchestrator/AGENT_INIT_PROMPT.md` file created in your project ([preview the prompt](AGENT_INIT_PROMPT.md)). The agent reuses existing init answers, confirms active agent files, initializes or refreshes project memory from repository evidence, offers optional skill packs, and finishes with `garda agent-init`.
+Then give your coding agent the local `garda-agent-orchestrator/AGENT_INIT_PROMPT.md` file created in your project ([preview the prompt](AGENT_INIT_PROMPT.md)). The agent reuses existing init answers, uses the configured rules automatically, initializes or refreshes project memory from repository evidence, offers optional skill packs, and finishes with `garda agent-init`.
 
 `Setup: PASSED` with `Verify: PENDING_AGENT_CONTEXT` means installation is complete but agent initialization is still required; the workspace is not ready for task execution yet.
 
@@ -219,7 +219,7 @@ See **[CHANGELOG.md](CHANGELOG.md)** for the complete release notes.
 ## Important Notes
 
 - `garda setup` can collect the 6 init answers itself and write `runtime/init-answers.json` without an agent.
-- After CLI setup or update, use `AGENT_INIT_PROMPT.md` so the agent reuses existing init answers, clarifies language when it cannot recognize it confidently, explicitly confirms which agent entrypoint files are actively used, initializes or refreshes `live/docs/project-memory/**` from repository evidence, optionally manages built-in skill packs, and finishes with the hard `garda agent-init` gate. After `garda agent-init` passes, run `garda ui --actions` to inspect workspace state and guarded allow-listed settings; mutating actions still require confirmation.
+- After CLI setup or update, use `AGENT_INIT_PROMPT.md` so the agent reuses existing init answers, clarifies language when it cannot recognize it confidently, uses the configured rules automatically, initializes or refreshes `live/docs/project-memory/**` from repository evidence, optionally manages built-in skill packs, and finishes with the hard `garda agent-init` gate. After `garda agent-init` passes, run `garda ui --actions` to inspect workspace state and guarded allow-listed settings; mutating actions still require confirmation.
 - Setup and update reports always include the canonical project-memory init/refresh handoff prompt because users may be upgrading from stale or template-seeded memory.
 - With a valid `runtime/agent-init-state.json`, `garda status` and `garda preprompt task` surface the state-gated project-memory init/refresh prompt while the state does not yet record both `ProjectMemoryInitialized=true` and `ProjectMemoryValidated=true`. Malformed agent-init state is reported as invalid first; rerun `garda agent-init` after repair so the memory readiness fields can be trusted. Once both flags are true, green-path task startup does not ask for full memory initialization again.
 - Optional skills are discovered from the compact `live/config/skills-index.json` index. After the user selects a built-in pack, it should be installed into `live/skills/**` without reading the full optional `SKILL.md` immediately. Full optional skill files should be opened only later, when the selected skill is actually activated for a task or a hard activation rule requires it.

@@ -1079,6 +1079,8 @@ describe('runCheckUpdate', () => {
                 'utf8'
             );
 
+            const statePath = path.join(bundleRoot, 'runtime', 'agent-init-state.json');
+
             const result = await runCheckUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1086,13 +1088,19 @@ describe('runCheckUpdate', () => {
                 noPrompt: true,
                 apply: true,
                 trustOverride: true,
-                updateRunner: () => {}
+                updateRunner: () => {
+                    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+                    fs.writeFileSync(statePath, JSON.stringify({ OrchestratorVersion: '0.0.1', ProjectMemoryValidated: true }));
+                }
             });
 
             const finalVersion = fs.readFileSync(path.join(bundleRoot, 'VERSION'), 'utf8').trim();
             const liveVersion = JSON.parse(fs.readFileSync(path.join(bundleRoot, 'live', 'version.json'), 'utf8'));
             assert.equal(result.checkUpdateResult, 'UPDATED');
             assert.equal(liveVersion.Version, finalVersion);
+            assert.deepEqual(JSON.parse(fs.readFileSync(statePath, 'utf8')), {
+                OrchestratorVersion: finalVersion, ProjectMemoryValidated: true
+            });
         } finally {
             removePathRecursive(sourceRoot);
             removePathRecursive(projectRoot);

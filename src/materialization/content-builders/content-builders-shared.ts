@@ -5,7 +5,6 @@ import {
     getProviderEntrypointFiles,
     getProviderBridgeRelativePaths,
     RETIRED_PROVIDER_ORCHESTRATOR_PROFILES,
-    getProviderEntries,
     getRequiredReviewSkillBridgeHostEntry
 } from '../../core/provider-registry';
 import {
@@ -30,13 +29,9 @@ export const ANTIGRAVITY_INDEPENDENT_REVIEW_UNAVAILABLE_STOP_INSTRUCTION =
 const ANTIGRAVITY_ENTRYPOINT_FILE = '.antigravity/rules.md';
 
 export function getDelegationRequiredProviderLaunchLines(): readonly string[] {
-    return Object.freeze(
-        getProviderEntries()
-            .filter((entry) => entry.reviewerCapabilityTier === 'delegation_required')
-            .map((entry) => (
-                `- ${entry.reviewerLaunchLabel!} (delegation-capable): ${entry.delegatedReviewerLaunchInstruction!}`
-            ))
-    );
+    return Object.freeze([
+        '- Use your own subagent tool to launch a fresh reviewer with isolated context. Pass only the reviewer-facing CopyPasteReviewerLaunchPrompt or ReviewerLaunchInputArtifactPath, never the ReviewerLaunchArtifactPath control metadata. Stop if isolation is unavailable.'
+    ]);
 }
 
 export function getReviewSkillBridgeHost(): { bridgePath: string; providerLabel: string } {

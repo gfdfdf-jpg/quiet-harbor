@@ -191,6 +191,26 @@ test('native preflight readers preserve decisions and append order without consu
     }
 });
 
+test('remediation supersedes unfinished launches only for prepared lanes requiring a fresh reviewer', t => {
+    const f = fixture(t);
+    appendMandatoryTaskEvent(f.bundle, f.taskId, 'REVIEW_CYCLE_RESTARTED', 'PASS', 'Remediation.', {
+        task_id: f.taskId, event_type: 'REVIEW_CYCLE_RESTARTED', status: 'PASSED',
+        restart_reason: 'failed_review_remediation_cycle', invalidated_review_types: ['code'],
+        prepared_review_types: ['code', 'api', 'db'], launch_required_review_types: ['code', 'api', 'test'],
+        reused_review_types: ['db']
+    }, { actor: 'orchestrator' });
+    f.observe(() => {
+        assert.equal(inspectTaskEventFile(f.timeline, f.taskId).status, 'PASS');
+        const query = readTaskTimelineRouteQuery(f.timeline, f.taskId); assert.ok(query);
+        const event = readTaskTimelineJsonlEntries(f.timeline)[0].record!;
+        for (const lane of ['code', 'api', 'db', 'test']) {
+            const replaced = lane === 'code' || lane === 'api';
+            assert.equal(isAuthenticatedReviewRestartBoundary(event, f.taskId, lane), replaced);
+            assert.equal(routeLatestReviewRestartIndex(query, f.taskId, lane), replaced ? 0 : -1);
+        }
+    });
+});
+
 test('native restart and pin indexes keep first-boundary order, duplicates and preserved lanes', t => {
     const f = fixture(t);
     const details = { task_id: f.taskId, review_type: 'code', prepared_launch_event_sha256: 'a'.repeat(64) };

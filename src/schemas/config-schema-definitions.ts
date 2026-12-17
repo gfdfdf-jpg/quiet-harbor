@@ -1068,7 +1068,7 @@ export const initAnswersSchema: Record<string, unknown> = Object.freeze({
     properties: {
         AssistantLanguage: { type: 'string', minLength: 1, description: 'Natural language for assistant responses (e.g. "English").' },
         AssistantBrevity:  { type: 'string', enum: [...BREVITY_VALUES], description: 'Response brevity preference.' },
-        SourceOfTruth:     { type: 'string', enum: [...SOURCE_OF_TRUTH_VALUES], description: 'Selected agent provider whose entrypoint file is the canonical source of truth.' },
+        SourceOfTruth:     { type: 'string', enum: [...SOURCE_OF_TRUTH_VALUES], description: 'Legacy entrypoint selection read during workspace migration.' },
         EnforceNoAutoCommit:        { ...INIT_ANSWERS_BOOLEAN_LIKE },
         ClaudeOrchestratorFullAccess: { ...INIT_ANSWERS_BOOLEAN_LIKE },
         TokenEconomyEnabled:        { ...INIT_ANSWERS_BOOLEAN_LIKE },
@@ -1077,7 +1077,7 @@ export const initAnswersSchema: Record<string, unknown> = Object.freeze({
         ActiveAgentFiles:  { type: 'string', minLength: 1, description: 'Comma-separated list of active canonical agent entrypoint files.' }
     },
     required: [
-        'AssistantLanguage', 'AssistantBrevity', 'SourceOfTruth',
+        'AssistantLanguage', 'AssistantBrevity',
         'EnforceNoAutoCommit', 'ClaudeOrchestratorFullAccess', 'TokenEconomyEnabled',
         'CollectedVia'
     ],

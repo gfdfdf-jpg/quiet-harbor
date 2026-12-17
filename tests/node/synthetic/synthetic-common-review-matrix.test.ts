@@ -37,6 +37,16 @@ test('the five T-022-2 audit controls encode scope, changed intent, first review
     }
 });
 
+test('parallel siblings count once before CODE feedback and once after repair, TEST waits for CODE when required', () => {
+    const row = COMMON_REVIEW_MATRIX.find(entry => entry.id === 'failed-code-production')!;
+    const after = ['code:DELTA', 'refactor:FULL', 'api:FULL', 'test:FULL'];
+    const siblings = ['code:FULL', 'refactor:FULL', 'api:FULL'];
+    assert.deepEqual(matrixLaunchContract(row, 'parallel_all').expectedModes, [...siblings, 'test:FULL', ...after]);
+    assert.deepEqual(matrixLaunchContract(row, 'test_after_code').expectedModes, [...siblings, ...after]);
+    for (const mode of ['strict_sequential', 'code_first_optional'] as const)
+        assert.deepEqual(matrixLaunchContract(row, mode).expectedModes, ['code:FULL', ...after]);
+});
+
 test('one common review matrix instantiates every row on every stack and all four dependency modes', () => {
     const cells = commonReviewMatrixCells();
     assert.equal(cells.filter(cell => !cell.stackMode).length, COMMON_REVIEW_MATRIX.length * STACK_MANIFESTS.length * MATRIX_MODES.length);
@@ -44,8 +54,8 @@ test('one common review matrix instantiates every row on every stack and all fou
     for (const row of COMMON_REVIEW_MATRIX) for (const mode of MATRIX_MODES) {
         const contracts = STACK_MANIFESTS.map(stack => nativeReviewMatrixScenario(stack, row, mode));
         for (const scenario of contracts) {
-            assert.deepEqual(scenario.expectedModes, row.launches);
-            assert.deepEqual(scenario.expectedReviews, matrixLaunchContract(row).expectedReviews);
+            assert.deepEqual(scenario.expectedModes, matrixLaunchContract(row, mode).expectedModes);
+            assert.deepEqual(scenario.expectedReviews, matrixLaunchContract(row, mode).expectedReviews);
             assert.ok(scenario.fixture?.taskTestInvocations?.length);
             assert.ok(scenario.inspectResult);
             const directorySpellings = new Map<string, string>();
@@ -73,6 +83,7 @@ test('the matrix includes six strict-sequential report-writing cells with the or
         const stack = STACK_MANIFESTS.find(entry => entry.id === cell.stack)!;
         const scenario = nativeReviewMatrixScenario(stack, row, cell.mode, cell.stackMode);
         assert.ok(stack.adapter);
+        assert.equal(scenario.wallClockReports, true);
         assert.equal(scenario.id, cell.id);
         assert.deepEqual(scenario.expectedModes, row.launches);
     }
@@ -81,7 +92,7 @@ test('the matrix includes six strict-sequential report-writing cells with the or
 test('review matrix refuses missing cells, duplicate cells, foreign cells and absent native traces', () => {
     const cells = commonReviewMatrixCells().slice(0, 2);
     const valid: MatrixCellResult[] = cells.map(cell => ({ id: cell.id, outcome: 'done',
-        launches: [...COMMON_REVIEW_MATRIX.find(row => row.id === cell.row)!.launches], findings: [], nativeSteps: 50 }));
+        launches: matrixLaunchContract(COMMON_REVIEW_MATRIX.find(row => row.id === cell.row)!, cell.mode).expectedModes, findings: [], nativeSteps: 50 }));
     assert.deepEqual(reviewMatrixProblems(valid, cells), []);
     assert.ok(reviewMatrixProblems(valid.slice(0, 1), cells).some(problem => problem.startsWith('missing-cell:')));
     assert.ok(reviewMatrixProblems([...valid, valid[0]], cells).some(problem => problem.startsWith('duplicate-cell:')));

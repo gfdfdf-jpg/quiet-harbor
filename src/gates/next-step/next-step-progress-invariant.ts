@@ -5,7 +5,7 @@ import { readNextStepCommandExecution } from './next-step-command-execution';
 import { PARENT_SOURCE_PREREQUISITES_REASON } from '../parent-audit/parent-audit-source-prerequisites-reason';
 
 /**
- * the no-dead-end invariant of the navigator. A BLOCKED answer must carry a command that can move the task on
+ * related checks: the no-dead-end invariant of the navigator. A BLOCKED answer must carry a command that can move the task on
  * (an agent command: not a read-only diagnostic, not operator-only, not the safe-exit preview itself), unless its step is
  * one of two explicit, justified exemptions, named by a marker the producing route sets (`decision`) or, for gates whose
  * producers all share one purpose, by the lists below. The safe-exit preview never counts as progress: it is the fallback the
@@ -14,6 +14,7 @@ import { PARENT_SOURCE_PREREQUISITES_REASON } from '../parent-audit/parent-audit
 
 /** The agent's own stated work: the reason must name the action (edit the files, fill the answers, run the check). */
 export const AGENT_ACTION_GATES: readonly string[] = Object.freeze([
+    'agent-init',
     'implementation',
     'quality-checklist',
     'test-first-expected-failure',

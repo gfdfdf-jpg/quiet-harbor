@@ -1,17 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { SOURCE_OF_TRUTH_VALUES, resolveBundleName } from '../../core/constants';
+import { normalizeExecutionProviderId, EXECUTION_PROVIDER_NAME_MAX_LENGTH } from '../../core/provider/execution-provider';
+import { resolveBundleName } from '../../core/constants';
 import {
     resolveReviewDelegationPolicy,
     type ReviewDelegationPolicyResult
 } from '../../core/review-delegation-policy';
 import {
     getProviderEntriesByEntrypointFile,
-    getProviderEntryById,
-    normalizeExecutionProviderId,
-    normalizeProviderId,
-    getReviewerCapabilityTier,
-    EXECUTION_PROVIDER_NAME_MAX_LENGTH
+    normalizeProviderId
 } from '../../core/provider-registry';
 import { getCanonicalEntrypointFile, getProviderOrchestratorProfileDefinitions } from '../../materialization/common';
 import { getTaskModeEvidence, getTaskModeEvidenceViolations } from '../task-mode';
@@ -110,7 +107,8 @@ function normalizeRoutePath(value: unknown): string | null {
     if (!text) {
         return null;
     }
-    return text.replace(/^\.\//, '');
+    const relative = text.replace(/^\.\//, '');
+    return relative.toLowerCase() === 'agents.md' ? 'AGENTS.md' : relative;
 }
 
 function readJsonObjectIfExists(filePath: string): Record<string, unknown> | null {
@@ -132,30 +130,20 @@ export function resolveReviewerRoutingPolicy(
     sourceOfTruth: unknown,
     executionProviderSource?: unknown
 ): ReviewerRoutingPolicy {
-    const normalized = normalizeSourceOfTruthValue(sourceOfTruth);
-    const tier = normalized ? getReviewerCapabilityTier(normalized) : null;
+    const normalized = normalizeExecutionProviderId(sourceOfTruth);
     void executionProviderSource;
 
-    if (tier === 'delegation_required') {
-        return {
-            source_of_truth: normalized,
-            capability_level: 'delegation_required',
-            delegation_required: true,
-            fallback_allowed: false,
-            fallback_reason_required: false,
-            expected_execution_mode: 'delegated_subagent',
-            note: `${normalized} requires delegated_subagent execution for mandatory reviews.`
-        };
-    }
-
+    // The client name never grants a capability or a fallback.
     return {
         source_of_truth: normalized,
-        capability_level: 'unknown',
+        capability_level: normalized ? 'delegation_required' : 'unknown',
         delegation_required: true,
         fallback_allowed: false,
         fallback_reason_required: false,
         expected_execution_mode: 'delegated_subagent',
-        note: 'Provider delegation capability is unknown. Mandatory reviews still require delegated_subagent execution.'
+        note: normalized
+            ? `${normalized} requires delegated_subagent execution for mandatory reviews.`
+            : 'Provider delegation capability is unknown. Mandatory reviews still require delegated_subagent execution.'
     };
 }
 
@@ -288,7 +276,7 @@ function buildReviewerSubagentLaunchability(options: {
         return {
             status: 'launchable',
             route: options.routedTo || routeHint,
-            reason: `Reviewer subagent launch is attested via ${options.executionProviderSource} '${options.routedTo || routeHint || options.executionProvider}'.`,
+            reason: `Reviewer routing is available via ${options.executionProviderSource} '${options.routedTo || routeHint || options.executionProvider}'.`,
             remediation: null
         };
     }
@@ -297,7 +285,7 @@ function buildReviewerSubagentLaunchability(options: {
         return {
             status: 'launchable',
             route: routeHint,
-            reason: `Reviewer subagent launch is attested via explicit provider selection '${options.executionProvider}' inside the orchestrator runtime.`,
+            reason: `Reviewer routing is available via explicit provider selection '${options.executionProvider}' inside the orchestrator runtime.`,
             remediation: null
         };
     }
@@ -306,7 +294,7 @@ function buildReviewerSubagentLaunchability(options: {
         return {
             status: 'launchable',
             route: routeHint,
-            reason: `Reviewer subagent launch is attested via persisted task-mode runtime identity for '${options.executionProvider}'.`,
+            reason: `Reviewer routing is available via persisted task-mode runtime identity for '${options.executionProvider}'.`,
             remediation: null
         };
     }
@@ -386,7 +374,6 @@ export function resolveRuntimeReviewerIdentity(options: {
     const normalizedRepoRoot = path.resolve(options.repoRoot);
     const normalizedTaskId = String(options.taskId || '').trim();
     const workspaceCanonicalSourceOfTruth = readCanonicalSourceOfTruth(normalizedRepoRoot);
-    const allowLegacyFallback = options.allowLegacyFallback !== false;
     const taskMode = normalizedTaskId
         ? (options.taskModeEvidence || getTaskModeEvidence(normalizedRepoRoot, normalizedTaskId, String(options.taskModePath || '').trim()))
         : null;
@@ -399,6 +386,7 @@ export function resolveRuntimeReviewerIdentity(options: {
     );
     const hasPinnedTaskModeIdentity = !!(hasTaskModeArtifact && taskMode?.evidence_status === 'PASS');
     const taskModeIdentityBackfilled = !!(hasPinnedTaskModeIdentity && taskMode?.identity_backfilled_from_legacy);
+    const allowLegacyFallback = options.allowLegacyFallback !== false && taskModeIdentityBackfilled;
     const taskModeCanonicalSourceOfTruth = hasPinnedTaskModeIdentity
         ? normalizeSourceOfTruthValue(taskMode?.canonical_source_of_truth)
         : null;
@@ -435,7 +423,11 @@ export function resolveRuntimeReviewerIdentity(options: {
         ? normalizeRoutePath(taskMode?.routed_to)
         : null;
     const routedTo = explicitRoutedTo || (!hasExplicitProviderOverride ? taskModeRoutedTo : null) || null;
-    const routeIdentity = resolveExecutionProviderFromRoutePath(routedTo);
+    // AGENTS.md is shared. Only old, provider-specific paths can identify a legacy route.
+    const sharedRoute = routedTo === 'AGENTS.md' && (explicitProvider || taskModeProvider);
+    const routeIdentity = sharedRoute
+        ? { provider: sharedRoute, routeKind: 'provider_entrypoint' as const, bridgePath: null, providerCandidates: [sharedRoute] }
+        : resolveExecutionProviderFromRoutePath(routedTo);
     const violations: string[] = [];
 
     if (
@@ -450,7 +442,7 @@ export function resolveRuntimeReviewerIdentity(options: {
     if (explicitProviderRaw && !explicitProvider) {
         violations.push(
             `Runtime execution provider override '${explicitProviderRaw}' is not a safe provider name. ` +
-            `Use one of the registered providers (${SOURCE_OF_TRUTH_VALUES.join(', ')}) or name your own provider ` +
+            'Choose a name ' +
             `with a leading letter followed by letters, digits, '.', '_' or '-' (at most ${EXECUTION_PROVIDER_NAME_MAX_LENGTH} characters) ` +
             'that does not look like a secret token, which Garda would redact in its artifacts.'
         );
@@ -578,7 +570,7 @@ export function resolveRuntimeReviewerIdentity(options: {
     }
 
     const policy = resolveReviewerRoutingPolicy(executionProvider, executionProviderSource);
-    const executionEntrypoint = resolveCanonicalEntrypoint(executionProvider);
+    const executionEntrypoint = executionProvider ? canonicalEntrypoint || 'AGENTS.md' : null;
     const noDelegateMode = resolveReviewDelegationPolicy({ repoRoot: normalizedRepoRoot });
     let identityStatus: RuntimeProviderIdentityStatus = 'resolved';
     if (violations.length > 0) {
@@ -591,22 +583,17 @@ export function resolveRuntimeReviewerIdentity(options: {
         identityStatus = 'legacy_fallback';
     }
     // A route naming another provider than the stated one contributes no bridge of its own.
-    const providerBridge = (routeIdentity.provider === executionProvider ? routeIdentity.bridgePath : null)
-        || resolveKnownBridgePath(executionProvider);
+    const providerBridge = routeIdentity.provider === executionProvider ? routeIdentity.bridgePath : null;
     const reviewerLaunchability = buildReviewerSubagentLaunchability({
         repoRoot: normalizedRepoRoot,
         executionProvider,
         executionProviderSource,
         identityStatus,
-        // Route hints name only routes this resolver accepts for the provider: the routed path when it
-        // identifies that provider, the provider bridge, or the file the provider reads natively (CLAUDE.md,
-        // which imports AGENTS.md, for Claude). An unrecognized route, such as a retired 1.4.x bridge,
-        // is never handed back as remediation.
-        providerEntrypoint: executionProvider ? getProviderEntryById(executionProvider)?.entrypointFile ?? null : null,
+        providerEntrypoint: executionEntrypoint,
         providerBridge,
         routedTo: executionProvider && routeIdentity.providerCandidates.includes(executionProvider) ? routedTo : null,
-        acceptsRoute: (route) => !!executionProvider
-            && resolveExecutionProviderFromRoutePath(route).providerCandidates.includes(executionProvider),
+        acceptsRoute: (route) => !!executionProvider && (route === 'AGENTS.md'
+            || resolveExecutionProviderFromRoutePath(route).providerCandidates.includes(executionProvider)),
         preserveTaskModeLaunchability: hasPinnedTaskModeIdentity && !hasExplicitProviderOverride && !hasExplicitRouteOverride,
         taskModeReviewerSubagentLaunchStatus,
         taskModeReviewerSubagentLaunchRoute,

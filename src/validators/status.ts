@@ -1,4 +1,5 @@
 import { TASK_QUEUE_FILENAME } from '../core/orchestration-constants';
+import { formatPendingCheckpointDetail } from './status/status-rendering';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -64,6 +65,7 @@ export interface AgentInitializationReadinessSnapshot {
     bundlePath: string;
     primaryInitializationComplete: boolean;
     agentInitializationPendingReason: AgentInitializationPendingReason;
+    agentInitializationPendingReasons: AgentInitializationPendingCheckpoint[];
     missingProjectCommands: string[];
 }
 
@@ -356,6 +358,12 @@ function resolveAgentInitializationPendingReasons(
         return ['AGENT_STATE_STALE'];
     }
     const pendingReasons: AgentInitializationPendingCheckpoint[] = [];
+    if (
+        !agentInitStateResult.state.ProjectMemoryInitialized
+        || !agentInitStateResult.state.ProjectMemoryValidated
+    ) {
+        pendingReasons.push('PROJECT_MEMORY_PENDING');
+    }
     if (!agentInitStateResult.state.AssistantLanguageConfirmed) {
         pendingReasons.push('LANGUAGE_CONFIRMATION_PENDING');
     }
@@ -370,12 +378,6 @@ function resolveAgentInitializationPendingReasons(
     }
     if (!agentInitStateResult.state.OrdinaryDocPathsConfirmed) {
         pendingReasons.push('ORDINARY_DOC_PATHS_PENDING');
-    }
-    if (
-        !agentInitStateResult.state.ProjectMemoryInitialized
-        || !agentInitStateResult.state.ProjectMemoryValidated
-    ) {
-        pendingReasons.push('PROJECT_MEMORY_PENDING');
     }
     if (missingProjectCommands.length > 0) {
         pendingReasons.push('PROJECT_COMMANDS_PENDING');
@@ -445,8 +447,31 @@ export function getAgentInitializationReadinessSnapshot(
         bundlePath,
         primaryInitializationComplete,
         agentInitializationPendingReason,
+        agentInitializationPendingReasons,
         missingProjectCommands
     };
+}
+
+/** Source-only gate invocations have no installed workspace to initialize. */
+export function readTaskEntryInitializationRefusal(repoRoot: string): string | null {
+    const bundle = getBundlePath(repoRoot);
+    if (!pathExists(path.join(bundle, 'live', 'USAGE.md'))
+        && !pathExists(path.join(bundle, 'AGENT_INIT_PROMPT.md'))
+        && !pathExists(path.join(bundle, 'runtime', 'agent-init-state.json'))
+        && !pathExists(path.join(bundle, 'bin', 'garda.js'))) return null;
+    const readiness = getAgentInitializationReadinessSnapshot(repoRoot);
+    if (!readiness.primaryInitializationComplete) {
+        return 'Primary initialization incomplete. Run Garda setup before starting a new task.';
+    }
+    if (!readiness.agentInitializationPendingReasons.length) return null;
+    if (readiness.agentInitializationPendingReason === 'PROJECT_MEMORY_PENDING'
+        || readiness.agentInitializationPendingReason === 'AGENT_HANDOFF_REQUIRED') {
+        return 'Agent initialization incomplete. Follow ' + path.basename(bundle) + '/AGENT_INIT_PROMPT.md. '
+            + 'Inspect the repository and refresh project memory first. Validate memory before proposing settings or investigating the queued task.';
+    }
+    const pending = readiness.agentInitializationPendingReasons.map(reason => formatPendingCheckpointDetail(reason, readiness));
+    return 'Agent initialization incomplete. Follow ' + path.basename(bundle) + '/AGENT_INIT_PROMPT.md and finish agent-init. '
+        + pending.join(' ');
 }
 
 function readProviderComplianceResult(

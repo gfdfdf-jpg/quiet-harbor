@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
     getCanonicalEntrypointForSource,
+    persistedInitAnswers,
     serializeInitAnswers,
     validateInitAnswers
 } from '../../../src/schemas/init-answers';
@@ -95,12 +96,13 @@ test('initAnswersSchema has standard JSON Schema draft-07 metadata', () => {
 test('initAnswersSchema declares all required properties', () => {
     const required = initAnswersSchema.required as string[];
     for (const key of [
-        'AssistantLanguage', 'AssistantBrevity', 'SourceOfTruth',
+        'AssistantLanguage', 'AssistantBrevity',
         'EnforceNoAutoCommit', 'ClaudeOrchestratorFullAccess', 'TokenEconomyEnabled',
         'CollectedVia'
     ]) {
         assert.ok(required.includes(key), `${key} should be required`);
     }
+    assert.ok(!required.includes('SourceOfTruth'));
     assert.ok(!required.includes('ActiveAgentFiles'), 'ActiveAgentFiles should be optional');
 });
 
@@ -121,6 +123,10 @@ test('serialized init-answers validates against initAnswersSchema', () => {
         ActiveAgentFiles: 'AGENTS.md, CLAUDE.md'
     });
 
+    const shared = persistedInitAnswers({ ...serialized, ActiveAgentFiles: 'AGENTS.md' });
+    assert.equal('SourceOfTruth' in shared, false);
+    assert.equal(validateAgainstSchema(shared, initAnswersSchema).valid, true);
+    assert.equal(validateInitAnswers(shared).ClaudeOrchestratorFullAccess, false);
     const result = validateAgainstSchema(serialized, initAnswersSchema as Record<string, unknown>);
     assert.equal(result.valid, true, `Unexpected errors: ${JSON.stringify(result.errors)}`);
 });
@@ -160,7 +166,9 @@ test('all SourceOfTruth enum values pass schema validation', () => {
 test('initAnswersSchema rejects missing required properties', () => {
     const result = validateAgainstSchema({}, initAnswersSchema as Record<string, unknown>);
     assert.equal(result.valid, false);
-    assert.ok(result.errors.length >= 7);
+    for (const key of initAnswersSchema.required as string[]) {
+        assert.ok(result.errors.some(error => error.path.includes(key) || error.message.includes(key)), key);
+    }
 });
 
 test('initAnswersSchema rejects invalid SourceOfTruth enum value', () => {

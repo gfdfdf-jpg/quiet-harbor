@@ -411,6 +411,7 @@ export async function handleHandshakeDiagnostics(gateArgv: string[]): Promise<vo
         '--cli-path': { key: 'cliPath', type: 'string' },
         '--effective-cwd': { key: 'effectiveCwd', type: 'string' },
         '--canonical-entrypoint': { key: 'canonicalEntrypoint', type: 'string' },
+        '--can-launch-subagents': { key: 'canLaunchSubagents', type: 'string' },
         '--provider-bridge': { key: 'providerBridge', type: 'string' },
         '--artifact-path': { key: 'artifactPath', type: 'string' },
         '--metrics-path': { key: 'metricsPath', type: 'string' },

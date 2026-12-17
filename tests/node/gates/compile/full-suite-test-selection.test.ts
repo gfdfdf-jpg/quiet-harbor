@@ -26,7 +26,7 @@ describe('current task test selection', () => {
         assert.ok(violations[0].includes('checks/order.case'));
         assert.deepEqual(getFullSuiteTestSelectionViolations(root, 'node --test checks/order.case', ['checks/order.case']), []);
     });
-    it('a test created or deleted during one invocation fails it instead of reusing a stale existence answer', t => {
+    it('related checks: a test created or deleted during one invocation fails it instead of reusing a stale existence answer', t => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-test-existence-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         fs.mkdirSync(path.join(root, 'tests'), { recursive: true });

@@ -47,7 +47,7 @@ import {
     evaluateHiddenReviewTimingTrust,
     stripReviewTimingProvenanceTimestamps
 } from '../review/review-timing-trust';
-import { normalizeExecutionProviderId } from '../../core/provider-registry';
+import { normalizeExecutionProviderId } from '../../core/provider/execution-provider';
 import { normalizeRuntimeIdentitySource, normalizeSourceOfTruthValue, resolveReviewerRoutingPolicy } from '../review/reviewer-routing';
 import { reviewerIdentityMatchesDelegatedLaunchCycle } from '../../gate-runtime/review/reviewer-identity-contract';
 import {

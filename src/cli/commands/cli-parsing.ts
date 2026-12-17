@@ -300,7 +300,11 @@ export function readInitAnswersArtifact(targetRoot: string, initAnswersPath: str
     }
     const assistantLanguage = parseRequiredText(getInitAnswerValue(answers, 'AssistantLanguage'), 'AssistantLanguage');
     const assistantBrevity = normalizeAssistantBrevity(getInitAnswerValue(answers, 'AssistantBrevity'));
-    const sotValue = normalizeSourceOfTruth(getInitAnswerValue(answers, 'SourceOfTruth'));
+    const hasLegacySelection = Object.keys(answers).some(key =>
+        ['sourceoftruth', 'activeagentfiles'].includes(normalizeLogicalKey(key)));
+    const sotValue = hasLegacySelection
+        ? normalizeSourceOfTruth(getInitAnswerValue(answers, 'SourceOfTruth'))
+        : DEFAULT_SOURCE_OF_TRUTH;
     const enforceNoAutoCommit = parseBooleanText(getInitAnswerValue(answers, 'EnforceNoAutoCommit') ?? false, 'EnforceNoAutoCommit');
     const claudeOrchestratorFullAccess = parseBooleanText(getInitAnswerValue(answers, 'ClaudeOrchestratorFullAccess'), 'ClaudeOrchestratorFullAccess');
     const tokenEconomyEnabled = parseBooleanText(getInitAnswerValue(answers, 'TokenEconomyEnabled') ?? false, 'TokenEconomyEnabled');

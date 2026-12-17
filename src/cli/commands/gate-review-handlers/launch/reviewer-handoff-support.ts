@@ -15,10 +15,6 @@ import {
     resolveBundleNameForTarget
 } from '../../../../core/constants';
 import { buildReviewerSelfCheckCommand, quoteCommandValue } from '../../../../core/command-quoting';
-import {
-    getProviderEntryById,
-    normalizeProviderId
-} from '../../../../core/provider-registry';
 import { isOrchestratorSourceCheckout, normalizePath } from '../../../../gates/shared/helpers';
 import {
     resolveReviewerHandoffArtifactBindings,
@@ -294,10 +290,8 @@ export interface ReviewerLaunchPromptOptions {
 }
 
 export function buildReviewerCompletenessCheckNotice(executionProvider: unknown): string {
-    const checkingProvider = normalizeProviderId(executionProvider) === 'Claude'
-        ? 'ChatGPT Codex'
-        : 'Claude';
-    return `The completeness of your review will be checked by ${checkingProvider}.`;
+    void executionProvider;
+    return 'Garda checks the completeness of your review.';
 }
 
 export interface ReviewerLaunchInputHandoffArtifactOptions extends Omit<ReviewerLaunchPromptOptions, 'executionProvider' | 'reportTemplateJson'> {
@@ -706,12 +700,10 @@ export function resolveProviderLaunchMetadata(runtimeIdentity: ReturnType<typeof
     launchTool: string;
     launchInstruction: string;
 } {
-    const provider = runtimeIdentity.execution_provider || runtimeIdentity.canonical_source_of_truth || null;
-    const providerEntry = provider ? getProviderEntryById(provider) : null;
+    const provider = runtimeIdentity.execution_provider || null;
     return {
         provider,
-        launchTool: providerEntry?.reviewerLaunchLabel || provider || 'delegated_subagent',
-        launchInstruction: providerEntry?.delegatedReviewerLaunchInstruction
-            || 'launch a clean-context reviewer sub-agent with isolated context.'
+        launchTool: provider || 'delegated_subagent',
+        launchInstruction: 'Launch a fresh reviewer with isolated context using your own subagent tool. Stop if unavailable.'
     };
 }

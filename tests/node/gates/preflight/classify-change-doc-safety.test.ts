@@ -226,7 +226,7 @@ function prepareNativePreflight(profile: string, apiEnabled = defaultCapabilitie
     initializeGitRepo(repoRoot);
     assert.equal(runEnterTaskMode({ repoRoot, taskId, provider: 'Codex', taskSummary: 'Classify a single file' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    const handshake = runHandshakeDiagnosticsCommand({ repoRoot, taskId, provider: 'Codex', emitMetrics: false });
+    const handshake = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId, provider: 'Codex', emitMetrics: false });
     assert.equal(handshake.exitCode, 0, handshake.outputLines.join('\n'));
     const smoke = runShellSmokePreflightCommand({ repoRoot, taskId, emitMetrics: false });
     assert.equal(smoke.exitCode, 0, smoke.outputLines.join('\n'));

@@ -244,7 +244,7 @@ function buildPreflightGateHelpEntries(
         'handshake-diagnostics': {
             ...createSingleUsageEntry(
                 'Verify runtime identity, reviewer-subagent launchability, router presence, and CLI path before preflight.',
-                `${cliPrefix} gate handshake-diagnostics --task-id "${TASK_ID_PLACEHOLDER}" --repo-root "."`,
+                `${cliPrefix} gate handshake-diagnostics --can-launch-subagents "<yes|no>" --task-id "${TASK_ID_PLACEHOLDER}" --repo-root "."`,
                 true
             )
         },

@@ -145,7 +145,7 @@ Every one of the 19 fixtures has three compact `full` scenarios (generic mode):
 
 - `stack-<fixture>-review-edit`: after all four reviews pass, edit existing production code by one line, then by 241 lines after the affected reviews pass again. Code/test repeat in DELTA, then FULL; security/refactor remain passed.
 - `stack-<fixture>-lost-evidence`: lose the security receipt and validation artifact after the reviews. Only security and its explicitly declared test dependent repeat, once. Every declared task test command rebuilds validation, including both technologies of polyglot fixtures.
-- `stack-<fixture>-reset-and-wrong-gate`: an operator-authorized native reset, one mistaken completion-gate at the checkpoint, native re-entry, a direct missing-selection assertion, fresh selection and FULL reviews. The wrong gate adds no review cycle.
+- `stack-<fixture>-reset-and-wrong-gate`: an operator-authorized native reset, one mistaken completion-gate at the checkpoint, native re-entry, a direct missing-selection assertion (related checks), fresh selection and FULL reviews. The wrong gate adds no review cycle.
 
 Counts and mode allowances come from `reviewEconomyBound`, independently of the product's classification. An ambiguous receipt-loss mode accepts the rule's FULL/DELTA alternatives; a code edit has an exact mode. The fixture execution oracle checks current source/target hashes and each declared command. Every compact case must reach DONE; a recovery handoff remains a failure.
 

@@ -117,7 +117,7 @@ What it does:
 - prints `RecommendedUiCommand: garda ui --actions` as the post-agent-init UI inspection command
 
 Notes:
-- `setup` supports `--active-agent-files` for fully scripted flows, but ordinary onboarding leaves explicit active-agent-file confirmation to `garda agent-init`.
+- `setup` supports `--active-agent-files` for fully scripted flows, and defaults to `AGENTS.md`. Both setup and agent-init reuse saved entrypoints without prompting.
 - After CLI setup the workspace is still in agent handoff state, not ready for task execution.
 
 ### `garda agent-init`
@@ -125,7 +125,7 @@ Notes:
 Hard code-level onboarding gate. This command writes `runtime/agent-init-state.json` and blocks `Workspace ready` until it passes.
 
 ```text
-garda agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --active-agent-files "AGENTS.md, CLAUDE.md" --project-rules-updated yes --skills-prompted yes
+garda agent-init --target-root "." --init-answers-path "garda-agent-orchestrator/runtime/init-answers.json" --project-rules-updated yes --skills-prompted yes
 ```
 
 When `agent-init` passes and the workspace is ready for tasks, the final output prints `RecommendedUiCommand: garda ui --actions` so the operator can review workspace state and guarded allow-listed settings before or alongside choosing the first task. Mutating UI actions still require explicit confirmation.
@@ -1023,7 +1023,7 @@ The examples below are selected invocations, rather than a second gate inventory
 | `next-step` | Deterministic task navigator |
 | `parent-audit` | Parent completion policy, combined review and grouped follow-up |
 | `human-commit` | Authorized accepted-scope local commit |
-| `handshake-diagnostics` | Runtime and reviewer capability diagnostics |
+| `handshake-diagnostics` | The agent declares `--can-launch-subagents yes` or `--can-launch-subagents no` for this session. The same flag applies to `task <id> advance` at handshake. Only a positive declaration permits progress. Actual reviews still require separate evidence. |
 | `shell-smoke-preflight` | Local shell and CLI readiness checks |
 | `command-timeout-diagnostics` | Command timeout diagnostics |
 | `quality-checklist` | Scoped implementation self-check evidence |

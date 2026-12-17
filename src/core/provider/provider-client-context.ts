@@ -155,9 +155,8 @@ function resolveClient(identity: string | null, hostIdentity: string | null): Cl
     }
     const result: ClientResolution = { requestedProviderId: requested.id, clientId: null, refusals: [] };
     const host = findExplicitClient(hostIdentity);
-    if (requested.requiresHostClient) {
-        if (!hostIdentity) result.refusals.push('HOST_CLIENT_REQUIRED');
-        else if (!host) result.refusals.push('HOST_CLIENT_UNKNOWN');
+    if (requested.requiresHostClient && hostIdentity) {
+        if (!host) result.refusals.push('HOST_CLIENT_UNKNOWN');
         else if (host.requiresHostClient) result.refusals.push('HOST_CLIENT_NOT_CONCRETE');
         else result.clientId = host.id;
     } else if (hostIdentity && host?.id !== requested.id) {

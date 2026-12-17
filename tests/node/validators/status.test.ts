@@ -1,3 +1,4 @@
+import { readTaskEntryInitializationRefusal } from '../../../src/validators/status';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -964,13 +965,13 @@ test('getStatusSnapshot lists incomplete agent-init checkpoints even when verify
         });
 
         const snapshot = getStatusSnapshot(tmpDir);
-        assert.equal(snapshot.agentInitializationPendingReason, 'ACTIVE_AGENT_FILES_PENDING');
+        assert.equal(snapshot.agentInitializationPendingReason, 'PROJECT_MEMORY_PENDING');
         assert.deepEqual(snapshot.agentInitializationPendingReasons, [
+            'PROJECT_MEMORY_PENDING',
             'ACTIVE_AGENT_FILES_PENDING',
             'PROJECT_RULES_PENDING',
             'SKILLS_PROMPT_PENDING',
-            'ORDINARY_DOC_PATHS_PENDING',
-            'PROJECT_MEMORY_PENDING'
+            'ORDINARY_DOC_PATHS_PENDING'
         ]);
         assert.equal(snapshot.agentInitializationComplete, false);
         assert.equal(snapshot.readyForTasks, false);
@@ -979,10 +980,10 @@ test('getStatusSnapshot lists incomplete agent-init checkpoints even when verify
         assert.ok(output.includes('AgentInitPendingCheckpoints: 5'));
         assert.ok(output.includes('VerifyCheckpoint: PASS'));
         assert.ok(output.includes('ManifestValidationCheckpoint: PASS'));
-        assert.ok(output.includes('Active agent files: confirm active provider entrypoint files'));
-        assert.ok(output.includes('Project rules: update or accept project-specific live rules'));
-        assert.ok(output.includes('Specialist skills: ask the optional specialist-skills question'));
-        assert.ok(output.includes('Ordinary docs: confirm ordinary document paths'));
+        const refusal = readTaskEntryInitializationRefusal(tmpDir);
+        assert.match(refusal || '', /refresh project memory first/);
+        assert.doesNotMatch(refusal || '', /Ordinary docs: confirm|Specialist skills: ask/);
+        assert.doesNotMatch(output, /Ordinary docs: confirm|Specialist skills: ask|Project rules: update/);
         assert.ok(output.includes('Project memory: run agent-init to refresh project-memory checkpoints'));
         assert.ok(output.includes('ProjectMemoryInitRefreshPrompt: Initialize or refresh Garda project memory.'));
     } finally {
@@ -2041,7 +2042,7 @@ test('getStatusSnapshot surfaces protected-manifest INVALID and blocks readyForT
 });
 
 /* ------------------------------------------------------------------ */
-/*  formatStatusSnapshotCompact                               */
+/*  formatStatusSnapshotCompact (related checks)                               */
 /* ------------------------------------------------------------------ */
 
 test('formatStatusSnapshotCompact emits single line when ready', () => {

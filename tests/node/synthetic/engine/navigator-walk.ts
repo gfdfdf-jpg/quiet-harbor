@@ -135,6 +135,8 @@ export interface WalkScenario {
     /** Explicit repairs keyed by the failed lane and attempt, including mixed production/test sequences. */
     remediationSequence?: readonly WalkRemediationStep[];
     disturbances?: WalkDisturbance[];
+    /** Validation adapters compare process windows with real filesystem timestamps. */
+    wallClockReports?: boolean;
     /** Fresh reviewer launches per lane the review contract requires. */
     expectedReviews: Record<string, number>;
     /** Launch order and mode derived from the review rule table. */
@@ -521,11 +523,12 @@ export const WALK_PROVIDER = process.env.GARDA_SYNTHETIC_WALK_PROVIDER || 'Codex
  * Without a detected provider, next-step prints the environment reference the agent's shell expands:
  * `"$env:GARDA_EXECUTION_PROVIDER"` in PowerShell, `"$GARDA_EXECUTION_PROVIDER"` in POSIX shells
  * (Linux, macOS, Git Bash). The stand executes commands in-process, so it expands both forms itself.
- * A re-entry command asks for the current provider with `--provider "<provider>"`; the stand fills it too.
+ * A re-entry command asks for the current provider with `--provider "<provider>"` (related checks); the stand fills it too.
  */
 export function fillProviderValues(command: string, reviewer: string, fixedFiles: readonly string[]): string {
     return command
         .replace(/\$(?:env:)?GARDA_EXECUTION_PROVIDER\b/gu, WALK_PROVIDER)
+        .replace(/--can-launch-subagents "<yes\|no>"/gu, '--can-launch-subagents yes')
         .replace(/--provider "<provider>"/gu, `--provider "${WALK_PROVIDER}"`)
         .replace(/<agent:resolved-provider-reviewer-id-from-delegated-agent>/gu, 'agent:' + reviewer)
         .replace(/<provider-owned invocation id from delegated reviewer launch result>/gu, 'provider-' + reviewer)
@@ -852,7 +855,7 @@ function beginReviewer(context: WalkContext, command: string, lane: string, step
     context.reviews.push(review);
 }
 
-function completeReviewer(context: WalkContext, command: string, lane: string): void {
+async function completeReviewer(context: WalkContext, command: string, lane: string): Promise<void> {
     context.reviewerLaunchCommands[lane] = command;
     const review = [...context.reviews].reverse().find(entry => entry.lane === lane && entry.completed === null);
     if (!review) throw new Error('Reviewer completed without a recorded launch: ' + lane);
@@ -860,7 +863,10 @@ function completeReviewer(context: WalkContext, command: string, lane: string): 
     const shape = context.scenario.findingShapes?.[lane]?.[attempt];
     const failed = shape !== undefined || (context.scenario.failureAttempts?.[lane]?.includes(attempt)
         ?? attempt <= (context.scenario.failures?.[lane] ?? 0));
-    if (!takeDisturbance(context, 'fast-reviewer', lane)) clockOffsetMs += REVIEWER_WORK_MS;
+    if (!takeDisturbance(context, 'fast-reviewer', lane)) {
+        if (context.scenario.wallClockReports) await new Promise<void>(resolve => setTimeout(resolve, REVIEWER_WORK_MS));
+        else clockOffsetMs += REVIEWER_WORK_MS;
+    }
     writeReviewerReport(context.repoRoot, command, lane,
         takeDisturbance(context, 'broken-report', lane) ? 'broken' : failed ? 'failed' : 'clean', context.scenario, shape);
     const invalidShape = takeDisturbance(context, 'invalid-report-shape', lane);
@@ -1002,10 +1008,10 @@ async function runStep(context: WalkContext, step: WalkStep, command: string): P
     step.exitCode = run.exitCode;
     step.threw = run.threw;
     step.output = run.output.length > 8000 ? run.output.slice(0, 4000) + '\n[...truncated...]\n' + run.output.slice(-2000) : run.output;
-    clockOffsetMs += 1;
+    if (!context.scenario.wallClockReports) clockOffsetMs += 1;
     if (run.exitCode === 0 && takeDisturbance(context, 'repeat-command', String(step.gate))) {
         await runCommand(command);
-        clockOffsetMs += 1;
+        if (!context.scenario.wallClockReports) clockOffsetMs += 1;
     }
 }
 
@@ -1242,7 +1248,7 @@ async function walkSteps(context: WalkContext, from = 0, stopAt = -1, checkpoint
                         changedFiles: [...context.scenario.edits, ...walkRemediationEdits(context.scenario)].map(edit => edit.path) });
                     const wrongStarted = performance.now();
                     const wrong = await runGate(argv);
-                    clockOffsetMs += 1;
+                    if (!context.scenario.wallClockReports) clockOffsetMs += 1;
                     step.wrongGate = { gate: disturbance.gate, command: 'garda gate ' + argv.join(' '), ...wrong,
                         uncaught: !!wrong.threw && isUncaughtGateError(wrong.output),
                         output: wrong.output.length > 8000 ? wrong.output.slice(0, 4000) + '\n[...truncated...]\n' + wrong.output.slice(-2000) : wrong.output,
@@ -1410,7 +1416,7 @@ async function walkSteps(context: WalkContext, from = 0, stopAt = -1, checkpoint
         if (context.fixPending && result.next_gate === 'restart-review-cycle') await actWithoutGate(context, result);
         if (result.next_gate === 'complete-reviewer-launch'
             && !result.reason.includes('durable launched control artifact')) {
-            completeReviewer(context, command, lane);
+            await completeReviewer(context, command, lane);
             if (context.scenario.reviewerSelfCheck) step.reviewerSelfCheck = await runReviewerSelfCheck(context, command, lane);
         }
         if (result.next_gate === 'enter-task-mode' && context.applied.includes('reset-task')) {

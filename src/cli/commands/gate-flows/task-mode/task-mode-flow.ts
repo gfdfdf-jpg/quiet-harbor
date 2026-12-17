@@ -72,6 +72,8 @@ import {
 import { confirmReviewFollowUpTaskClosurePolicy } from '../../../../gates/review/review-findings-disposition-evidence';
 import { readTaskQueueEntries } from '../../../../core/task-queue-read';
 import { readTaskQueueDraftStartRefusal } from '../../../../core/task-queue/task-queue-status';
+import { readTaskEntryInitializationRefusal } from '../../../../validators/status';
+import { isTaskQueueActiveStatus } from '../../../../core/active-task-state';
 import {
     isDecomposedParentTask,
     isTodoParentWithChildTasks,
@@ -519,6 +521,12 @@ function runEnterTaskModeWithOwnershipLock(
         workflowConfigPlannedFiles
     } = resolveTaskModeEntryScope(repoRoot, options.plannedChangedFiles);
     const previousTaskMode = readImplementationTaskMode(repoRoot, taskId, options.coherentScopeApproval ? artifactPath : '');
+    const continuing = previousTaskMode?.evidence_status === 'PASS' && isTaskQueueActiveStatus(taskQueueEntry?.status ?? null);
+    const refusal = readTaskQueueDraftStartRefusal(taskId, taskQueueEntry?.status ?? null)
+        ?? (continuing ? null : readTaskEntryInitializationRefusal(repoRoot));
+    if (refusal) {
+        return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: ['TASK_MODE_ENTRY_REFUSED', refusal] };
+    }
     const preserveOwnershipBaseline = !!previousTaskMode && (
         previousTaskMode.evidence_status !== 'EVIDENCE_FILE_MISSING' || !!previousTaskMode.timeline_artifact_path
     );
@@ -536,10 +544,6 @@ function runEnterTaskModeWithOwnershipLock(
 
     const markdownWorkingPlan = readOptionalMarkdownWorkingPlan(repoRoot, taskId);
 
-    const draftRefusal = readTaskQueueDraftStartRefusal(taskId, taskQueueEntry?.status ?? null);
-    if (draftRefusal) {
-        return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: ['TASK_MODE_ENTRY_REFUSED', draftRefusal] };
-    }
     const taskQueueMetadata = readTaskQueueMetadata(repoRoot, taskId, taskQueueEntries);
 
     const activeTaskApproval = resolveActiveTaskEntryApproval({
@@ -703,9 +707,9 @@ function runEnterTaskModeWithOwnershipLock(
         reviewerExpectedExecutionMode: reviewerRoutingFields.reviewerExpectedExecutionMode,
         reviewerFallbackAllowed: reviewerRoutingFields.reviewerFallbackAllowed,
         reviewerFallbackReasonRequired: reviewerRoutingFields.reviewerFallbackReasonRequired,
-        reviewerSubagentLaunchStatus: routingDecision.reviewerSubagentLaunchStatus,
+        reviewerSubagentLaunchStatus: 'unknown',
         reviewerSubagentLaunchRoute: routingDecision.reviewerSubagentLaunchRoute,
-        reviewerSubagentLaunchReason: routingDecision.reviewerSubagentLaunchReason,
+        reviewerSubagentLaunchReason: 'Pending agent confirmation at handshake.',
         reviewerSubagentLaunchRemediation: routingDecision.reviewerSubagentLaunchRemediation,
         runtimeIdentityStatus: routingDecision.identityStatus,
         runtimeIdentityViolations: routingDecision.violations,
@@ -982,7 +986,7 @@ function runEnterTaskModeWithOwnershipLock(
             ...(routingDecision.executionProviderSource ? [`ExecutionProviderSource: ${routingDecision.executionProviderSource}`] : []),
             ...(routingDecision.identityStatus ? [`RuntimeIdentityStatus: ${routingDecision.identityStatus}`] : []),
             ...(routingDecision.routedTo ? [`RoutedTo: ${routingDecision.routedTo}`] : []),
-            ...(routingDecision.reviewerSubagentLaunchStatus ? [`ReviewerSubagentLaunchStatus: ${routingDecision.reviewerSubagentLaunchStatus}`] : []),
+            'ReviewerSubagentLaunchStatus: unknown',
             ...(routingDecision.reviewerSubagentLaunchRoute ? [`ReviewerSubagentLaunchRoute: ${routingDecision.reviewerSubagentLaunchRoute}`] : []),
             planSelection.diagnostic,
             ...(taskModeArtifact.plan ? [`PlanGuided: true`, `PlanPath: ${taskModeArtifact.plan.plan_path}`] : [`PlanGuided: false`]),

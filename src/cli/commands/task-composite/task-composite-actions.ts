@@ -50,6 +50,7 @@ export interface TaskCompositeOperationContext {
     readonly currentTestRoute?: NextStepResult;
     repoRoot: string;
     entryInputs: TaskCompositeEntryInputs | null;
+    canLaunchSubagents?: string | null;
     reviewerInputs?: TaskCompositeReviewerInputs | null;
     closeoutInputs?: TaskCompositeCloseoutInputs | null;
 }
@@ -248,7 +249,7 @@ export async function executeTaskCompositeOperation(
             return { passed: result.exitCode === 0, outputLines: result.outputLines };
         }
         case 'handshake-diagnostics': {
-            const result = runHandshakeDiagnosticsCommand({ repoRoot, taskId: operation.arguments.task_id,
+            const result = runHandshakeDiagnosticsCommand({ repoRoot, canLaunchSubagents: context.canLaunchSubagents, taskId: operation.arguments.task_id,
                 taskModePath: operation.arguments.task_mode_path });
             return { passed: result.exitCode === 0, outputLines: result.outputLines };
         }

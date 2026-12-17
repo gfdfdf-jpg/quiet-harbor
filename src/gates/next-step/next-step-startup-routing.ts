@@ -423,13 +423,6 @@ export interface NextStepStartupRouteOptions {
     pendingPolicyReview?: () => NextStepStartupRoute | null;
 }
 
-function describeUndetectedExecutionProvider(options: NextStepStartupRouteOptions): string {
-    const candidates = options.ambiguousExecutionProviders || [];
-    return candidates.length > 1
-        ? `session markers of several providers are present (${candidates.join(', ')}), so the runtime provider is not guessed.`
-        : 'the runtime provider could not be detected from GARDA_EXECUTION_PROVIDER or a provider session marker.';
-}
-
 function startupBoundaryCommand(
     options: NextStepStartupRouteOptions,
     label: string,
@@ -562,11 +555,7 @@ export function resolveNextStepStartupRoute(
     }
     if (!options.enterTaskModePassed) {
         const protectedPlan = readProtectedPlan();
-        const reason = options.defaultExecutionProvider
-            ? 'No TASK_MODE_ENTERED event exists for this task.'
-            : `No TASK_MODE_ENTERED event exists for this task, and ${describeUndetectedExecutionProvider(options)} `
-                + `${formatExecutionProviderHint()}, or set GARDA_EXECUTION_PROVIDER to it before running the command; `
-                + 'do not use SourceOfTruth as a runtime-provider fallback.';
+        const reason = 'No TASK_MODE_ENTERED event exists for this task. ' + formatExecutionProviderHint() + '.';
         if (protectedPlan?.selfGuardGuidance) {
             // Entry refuses this plan under the self-guard whatever the flags: never print an entry command here.
             return {
@@ -676,7 +665,7 @@ export function resolveNextStepStartupRoute(
             status: 'BLOCKED',
             nextGate: 'handshake-diagnostics',
             title: 'Run handshake diagnostics.',
-            reason: 'Runtime identity and reviewer launchability have not been recorded.',
+            reason: 'Confirm whether this session can launch a fresh isolated subagent. Replace <yes|no> with your answer.',
             commands: [startupDiagnosticCommand(options, 'handshake-diagnostics')]
         };
     }

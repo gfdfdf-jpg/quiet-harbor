@@ -1136,7 +1136,7 @@ describe('cli/commands/gates — task-start', () => {
             ],
             emitMetrics: false
         });
-        runHandshakeDiagnosticsCommand({
+        runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes',
             repoRoot,
             taskId,
             emitMetrics: false
@@ -1511,7 +1511,7 @@ describe('cli/commands/gates — task-start', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('records an unregistered execution provider as written with the unknown-level delegated review policy', () => {
+    it('records an unregistered execution provider as written with the common delegated review policy', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-900c-unregistered-provider';
         seedTaskQueue(repoRoot, taskId, 'TODO');
@@ -1532,15 +1532,15 @@ describe('cli/commands/gates — task-start', () => {
         assert.equal(taskModeArtifact.runtime_identity_status, 'resolved');
         assert.deepEqual(taskModeArtifact.runtime_identity_violations, []);
         assert.equal(taskModeArtifact.routed_to, null);
-        assert.equal(taskModeArtifact.reviewer_capability_level, 'unknown');
+        assert.equal(taskModeArtifact.reviewer_capability_level, 'delegation_required');
         assert.equal(taskModeArtifact.reviewer_expected_execution_mode, 'delegated_subagent');
         assert.equal(taskModeArtifact.reviewer_fallback_allowed, false);
-        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'launchable');
+        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'unknown');
 
         const identity = resolveRuntimeReviewerIdentity({ repoRoot, taskId, allowLegacyFallback: false });
         assert.equal(identity.execution_provider, 'Dot');
         assert.equal(identity.identity_status, 'resolved');
-        assert.equal(identity.capability_level, 'unknown');
+        assert.equal(identity.capability_level, 'delegation_required');
         assert.equal(identity.delegation_required, true);
         assert.equal(identity.fallback_allowed, false);
         assert.equal(identity.provider_bridge, null);
@@ -1595,8 +1595,8 @@ describe('cli/commands/gates — task-start', () => {
         const taskModeArtifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8'));
         assert.equal(taskModeArtifact.provider, 'Codex');
         assert.equal(taskModeArtifact.execution_provider_source, 'explicit_provider');
-        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'launchable');
-        assert.match(String(taskModeArtifact.reviewer_subagent_launch_reason || ''), /explicit provider selection/i);
+        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'unknown');
+        assert.match(String(taskModeArtifact.reviewer_subagent_launch_reason || ''), /pending agent confirmation/i);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
@@ -1620,29 +1620,29 @@ describe('cli/commands/gates — task-start', () => {
         assert.equal(taskModeArtifact.provider, 'GitHubCopilot');
         assert.equal(taskModeArtifact.execution_provider_source, 'provider_entrypoint');
         assert.equal(taskModeArtifact.routed_to, '.github/copilot-instructions.md');
-        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'launchable');
+        assert.equal(taskModeArtifact.reviewer_subagent_launch_status, 'unknown');
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('normalizes explicit provider tool aliases before writing task-mode evidence', () => {
+    it('preserves the agent declaration verbatim on the shared entrypoint', () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-900c-provider-tool-alias';
         seedTaskQueue(repoRoot, taskId, 'TODO');
-        seedInitAnswers(repoRoot, 'GitHubCopilot');
+        seedInitAnswers(repoRoot, 'Codex');
 
         const result = runEnterTaskMode({
             repoRoot,
             taskId,
-            taskSummary: 'Normalize provider tool alias at task-mode entry',
+            taskSummary: 'Preserve agent name at task-mode entry',
             provider: 'github-copilot-cli',
-            routedTo: '.github/copilot-instructions.md'
+            routedTo: 'AGENTS.md'
         });
 
         assert.equal(result.exitCode, 0);
         const taskModeArtifact = JSON.parse(fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-task-mode.json`), 'utf8'));
-        assert.equal(taskModeArtifact.provider, 'GitHubCopilot');
-        assert.equal(taskModeArtifact.canonical_source_of_truth, 'GitHubCopilot');
+        assert.equal(taskModeArtifact.provider, 'github-copilot-cli');
+        assert.equal(taskModeArtifact.canonical_source_of_truth, 'Codex');
         assert.equal(taskModeArtifact.execution_provider_source, 'provider_entrypoint');
         assert.equal(taskModeArtifact.runtime_identity_status, 'resolved');
         assert.deepEqual(taskModeArtifact.runtime_identity_violations, []);

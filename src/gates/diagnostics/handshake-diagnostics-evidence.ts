@@ -136,6 +136,7 @@ export function getHandshakeEvidence(repoRoot: string, taskId: string | null, ar
     }
     if (status === 'PASSED' && outcome === 'PASS') {
         result.evidence_status = 'PASS';
+        if (artifact.can_launch_subagents === true) result.can_launch_subagents = true;
         return result;
     }
 

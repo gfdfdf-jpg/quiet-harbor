@@ -43,6 +43,7 @@ import {
 } from './check-update-types';
 import { getErrorMessage, toObjectRecord } from './check-update-utils';
 
+const INIT_STATE_ITEM = 'runtime/agent-init-state.json';
 const DEFERRED_VERSION_ITEM = 'VERSION';
 const DEFERRED_LIVE_VERSION_PAYLOAD_ITEM = 'live/version.json';
 const SYNC_ROLLBACK_EVIDENCE_FILE_NAME = 'sync-rollback-result.json';
@@ -380,6 +381,9 @@ function collectRollbackSyncItems(sourceSyncItems: string[], deployedBundleRoot:
     if (fs.existsSync(path.join(deployedBundleRoot, DEFERRED_LIVE_VERSION_PAYLOAD_ITEM)) &&
         !rollbackItems.includes(DEFERRED_LIVE_VERSION_PAYLOAD_ITEM)) {
         rollbackItems.push(DEFERRED_LIVE_VERSION_PAYLOAD_ITEM);
+    }
+    if (fs.existsSync(path.join(deployedBundleRoot, INIT_STATE_ITEM)) && !rollbackItems.includes(INIT_STATE_ITEM)) {
+        rollbackItems.push(INIT_STATE_ITEM);
     }
     return rollbackItems;
 }
@@ -768,7 +772,17 @@ async function applyAvailableUpdateWhileLocked(options: ApplyAvailableUpdateOpti
                     syncDeferredVersionFile(versionSourcePath, versionDestPath, normalizedTarget);
                     result.syncItemsUpdated++;
                     result.syncedItems.push(DEFERRED_VERSION_ITEM);
-                    syncDeferredLiveVersionPayload(deployedBundleRoot, readTextFile(versionDestPath).trim());
+                    const version = readTextFile(versionDestPath).trim();
+                    syncDeferredLiveVersionPayload(deployedBundleRoot, version);
+                    // The lifecycle refresh ran while VERSION still named the previous bundle.
+                    const statePath = path.join(deployedBundleRoot, INIT_STATE_ITEM);
+                    if (!bindContainedDestination(deployedBundleRoot, statePath).missingAt) {
+                        const state = toObjectRecord(JSON.parse(readTextFile(statePath)));
+                        if (state && state.OrchestratorVersion !== version) {
+                            state.OrchestratorVersion = version;
+                            writeContainedFile(deployedBundleRoot, statePath, JSON.stringify(state, null, 2) + '\n');
+                        }
+                    }
                     testHooks?.afterDeferredVersionSync?.();
                 }
 

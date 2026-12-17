@@ -71,7 +71,7 @@ function refreshNativeTaskStartup(projectRoot: string): void {
         ...['00-core.md', '15-project-memory.md', '40-commands.md', '80-task-workflow.md', '90-skill-catalog.md']
             .flatMap((file) => ['--loaded-rule-file', `garda-agent-orchestrator/live/docs/agent-rules/${file}`]),
         '--repo-root', '.']);
-    nativeCli(projectRoot, ['gate', 'handshake-diagnostics', '--task-id', TASK_ID, '--repo-root', '.']);
+    nativeCli(projectRoot, ['gate', 'handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID, '--repo-root', '.']);
     nativeCli(projectRoot, ['gate', 'shell-smoke-preflight', '--task-id', TASK_ID, '--repo-root', '.']);
 }
 

@@ -57,7 +57,7 @@ function enter(root: string, planPath?: string, artifactPath?: string) {
 }
 
 function handshake(root: string, taskModePath?: string) {
-    const result = runHandshakeDiagnosticsCommand({ repoRoot: root, taskId: TASK_ID, taskModePath, emitMetrics: false });
+    const result = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot: root, taskId: TASK_ID, taskModePath, emitMetrics: false });
     const artifact = JSON.parse(fs.readFileSync(path.join(root, DEFAULT_BUNDLE_NAME, 'runtime', 'reviews', `${TASK_ID}-handshake.json`), 'utf8')) as HandshakeDiagnosticsArtifact;
     return { ...result, artifact };
 }

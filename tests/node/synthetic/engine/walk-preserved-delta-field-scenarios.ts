@@ -14,7 +14,7 @@ export const PRESERVED_DELTA_FIELD_ID = 'field-onlinesample-passed-delta-after-t
 /** Test only: every mutation is restored before the next native verification. Never edits the source checkout. */
 export function inspectPreservedDeltaAuthority(root: string, result: WalkResult, expectedTestRepeats = 1): void {
     assert.equal(result.outcome, 'done');
-    const firstTest = result.reviews.find(review => review.lane === 'test')!;
+    const firstTest = result.reviews.find(review => review.lane === 'test' && review.completed !== null)!;
     assert.ok(firstTest && firstTest.step !== undefined);
     assert.deepEqual(result.reviews.filter(review => review.step! > firstTest.step!).map(review => review.lane), Array.from({ length: expectedTestRepeats }, () => 'test'),
         'A TEST-only repair must preserve all accepted upstream reviews, including DELTA');

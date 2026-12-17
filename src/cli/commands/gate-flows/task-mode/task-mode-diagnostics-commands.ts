@@ -65,6 +65,7 @@ export interface HandshakeDiagnosticsCommandOptions {
     effectiveCwd?: unknown;
     canonicalEntrypoint?: unknown;
     providerBridge?: unknown;
+    canLaunchSubagents?: unknown;
     artifactPath?: string;
     metricsPath?: string;
     allowCurrentShellSmokePrecheck?: unknown;
@@ -129,6 +130,10 @@ export function runHandshakeDiagnosticsCommand(options: HandshakeDiagnosticsComm
         options.taskModePath || ''
     );
     const provider = routingDecision.provider;
+    const declaration = String(options.canLaunchSubagents ?? '').trim().toLowerCase();
+    if (declaration !== 'yes' && declaration !== 'no') {
+        throw new Error('Confirm whether this session can launch isolated reviewers with --can-launch-subagents yes or no.');
+    }
     const sequenceLockPath = resolvePrePreflightSequenceLockPath(repoRoot, taskId);
 
     return withFilesystemLock(sequenceLockPath, {}, () => {
@@ -171,10 +176,16 @@ export function runHandshakeDiagnosticsCommand(options: HandshakeDiagnosticsComm
             reviewerExpectedExecutionMode: reviewerRoutingFields.reviewerExpectedExecutionMode,
             reviewerFallbackAllowed: reviewerRoutingFields.reviewerFallbackAllowed,
             reviewerFallbackReasonRequired: reviewerRoutingFields.reviewerFallbackReasonRequired,
-            reviewerSubagentLaunchStatus: routingDecision.reviewerSubagentLaunchStatus,
+            reviewerSubagentLaunchStatus: declaration === 'no' ? 'blocked' : routingDecision.reviewerSubagentLaunchStatus,
             reviewerSubagentLaunchRoute: routingDecision.reviewerSubagentLaunchRoute,
-            reviewerSubagentLaunchReason: routingDecision.reviewerSubagentLaunchReason,
-            reviewerSubagentLaunchRemediation: routingDecision.reviewerSubagentLaunchRemediation,
+            reviewerSubagentLaunchReason: declaration === 'no'
+                ? 'The agent reported that this session cannot launch isolated reviewers.'
+                : routingDecision.reviewerSubagentLaunchStatus === 'launchable'
+                    ? 'The agent confirms this session can launch isolated reviewers.'
+                    : routingDecision.reviewerSubagentLaunchReason,
+            reviewerSubagentLaunchRemediation: declaration === 'no'
+                ? 'Continue with a session that can launch a fresh isolated reviewer and repeat the handshake.'
+                : routingDecision.reviewerSubagentLaunchRemediation,
             runtimeIdentityStatus: routingDecision.identityStatus,
             runtimeIdentityViolations: routingDecision.violations,
             precheckViolations: handshakePrecheckViolations
@@ -182,6 +193,8 @@ export function runHandshakeDiagnosticsCommand(options: HandshakeDiagnosticsComm
         const entryEvidence = getTaskModeEvidence(repoRoot, taskId, options.taskModePath || '');
         artifact.task_plan = buildTaskPlanDiagnostics(repoRoot, taskId, entryEvidence, entryEvidence.evidence_status);
 
+        artifact.can_launch_subagents = declaration === 'yes';
+        if (declaration === 'no') artifact.reviewer_subagent_launch_route = null;
         writeJsonArtifact(artifactPath, artifact);
 
         const artifactHash = gateHelpers.fileSha256(artifactPath);

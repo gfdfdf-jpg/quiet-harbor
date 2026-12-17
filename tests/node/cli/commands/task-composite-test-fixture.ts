@@ -175,7 +175,7 @@ export async function runPrintedCommand(repoRoot: string, expectedGate: string, 
     const next = resolveNextStep({ taskId: TASK_ID, repoRoot });
     assert.equal(next.next_gate, expectedGate, next.reason);
     assert.equal(next.commands.length, 1);
-    const argv = splitCommandLine(next.commands[0].command);
+    const argv = splitCommandLine(next.commands[0].command.replace('<yes|no>', 'yes'));
     const gateArgv = argv.slice(argv.indexOf('gate'));
     for (const [flag, value] of Object.entries(replacements)) {
         const index = gateArgv.indexOf(flag);

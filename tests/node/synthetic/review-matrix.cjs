@@ -55,7 +55,8 @@ async function run() {
     if (!['run', 'merge', 'inventory'].includes(action)) throw new Error('Use run, merge or inventory');
     if (action === 'inventory') { console.log(JSON.stringify({ catalogHash, rows: matrix.COMMON_REVIEW_MATRIX, cells: inventory,
         auditControls: matrix.COMMON_REVIEW_MATRIX.filter(row => row.id.startsWith('audit-')).map(row => ({ id: row.id, rule: row.rule,
-            expected: matrix.matrixLaunchContract(row) })) }, null, 2)); return; }
+            expected: matrix.matrixLaunchContract(row, 'strict_sequential'),
+            expectedByMode: Object.fromEntries(matrix.MATRIX_MODES.map(mode => [mode, matrix.matrixLaunchContract(row, mode)])) })) }, null, 2)); return; }
     if (!options.report) throw new Error('--report is required');
     const output = path.resolve(options.report);
     if (fs.existsSync(output)) throw new Error('Use a new report directory; failed runs are never overwritten');
@@ -109,7 +110,7 @@ async function run() {
         }
         problems.push(...matrix.reviewMatrixProblems(results, inventory));
         atomic(path.join(output, 'review-matrix-verdict.json'), { source, catalogHash, ...(stage !== 'all' ? { stage } : {}), expected: inventory.length,
-            completed: results.length, problems, verdict: problems.length ? 'FAIL' : 'PASS' });
+            completed: results.length, problems: [...new Set(problems)], verdict: problems.length ? 'FAIL' : 'PASS' });
         console.log('Common review matrix' + (stage !== 'all' ? ' (' + stage + ')' : '') + ': ' + results.length + '/' + inventory.length + ', ' + (problems.length ? 'FAIL' : 'PASS'));
         if (problems.length) { console.error(problems.slice(0, 30).join('\n')); process.exitCode = 1; }
         return;

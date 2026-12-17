@@ -144,7 +144,7 @@ export function runInstall(options: RunInstallOptions) {
         if (!pathExists(resolvedInitPath)) {
             throw new Error(`Init answers file not found: ${resolvedInitPath}`);
         }
-        const initAnswers = validateInitAnswers(readJsonFile(resolvedInitPath));
+        const initAnswers = validateInitAnswers(dryRun && options.previewAnswers ? options.previewAnswers : readJsonFile(resolvedInitPath));
 
         if (
             initAnswers.AssistantLanguage.toLowerCase()

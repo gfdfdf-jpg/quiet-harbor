@@ -915,7 +915,7 @@ describe('next-step reviewer launch evidence helpers', () => {
     it('names an unregistered execution provider as its own launch target and keeps unsafe names unresolved', () => {
         assert.equal(
             buildProviderNativeReviewerLaunchTargetSummary({ provider: 'Dot' }),
-            'ControllerLaunchTarget: Dot. launch a clean-context delegated reviewer subagent with isolated context through your own sub-agent tool.'
+            'ControllerLaunchTarget: Dot. Launch a fresh reviewer with isolated context using your own subagent tool. Stop if unavailable.'
         );
         assert.match(buildProviderNativeReviewerLaunchTargetSummary({ provider: 'Dot; rm' }), /^ControllerLaunchTarget: unresolved\. /);
         assert.match(buildProviderNativeReviewerLaunchTargetSummary(null), /^ControllerLaunchTarget: unresolved\. /);

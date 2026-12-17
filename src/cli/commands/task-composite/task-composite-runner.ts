@@ -83,6 +83,7 @@ export interface TaskCompositeRunOptions {
     repoRoot: string;
     mode: TaskCompositeMode;
     entryInputs: TaskCompositeEntryInputs | null;
+    canLaunchSubagents?: string | null;
     reviewerInputs?: TaskCompositeReviewerInputs | null;
     closeoutInputs?: TaskCompositeCloseoutInputs | null;
     /** Test seams; production uses the navigator, the existing gate entry points and the shipped allowlist. */
@@ -241,6 +242,11 @@ export async function runTaskComposite(options: TaskCompositeRunOptions): Promis
                 next
             });
         }
+        if (action.operation.operation_id === 'handshake-diagnostics' && !options.canLaunchSubagents && completed.length) {
+            return finish('STOPPED', { failed: null, next, stop: {
+                kind: 'agent', reason: 'Confirm isolated reviewer launch capability with --can-launch-subagents yes or no.'
+            } });
+        }
         const stateKey = executableStateKey(result, action.operation);
         if (executedStates.has(stateKey)) {
             const warning = recordTaskCompositeRecommendationStop(options.repoRoot, options.taskId, result, action.operation, 'repeated-state');
@@ -287,6 +293,7 @@ export async function runTaskComposite(options: TaskCompositeRunOptions): Promis
         let outcome: TaskCompositeOperationOutcome;
         try {
             outcome = await execute(action.operation, {
+                canLaunchSubagents: options.canLaunchSubagents,
                 repoRoot: options.repoRoot, entryInputs: options.entryInputs, reviewerInputs: options.reviewerInputs,
                 closeoutInputs: options.closeoutInputs,
                 // No await or mutation between the production navigator decision and this exact validation.

@@ -90,7 +90,7 @@ function createFixture(requiredValidation = false, expectedRed = false) {
             repoRoot, taskId: TASK_ID, stage: 'TASK_ENTRY', loadedRuleFiles: RULE_FILES, emitMetrics: false
         });
         assert.equal(rules.exitCode, 0, rules.outputLines.join('\n'));
-        const handshake = runHandshakeDiagnosticsCommand({ repoRoot, taskId: TASK_ID, emitMetrics: false });
+        const handshake = runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId: TASK_ID, emitMetrics: false });
         assert.equal(handshake.exitCode, 0, handshake.outputLines.join('\n'));
         const smoke = runShellSmokePreflightCommand({ repoRoot, taskId: TASK_ID, emitMetrics: false });
         assert.equal(smoke.exitCode, 0, smoke.outputLines.join('\n'));

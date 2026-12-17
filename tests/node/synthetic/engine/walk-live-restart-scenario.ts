@@ -65,7 +65,8 @@ export function localCompileEnvironmentRecovery(): WalkScenario {
         fixture: { ...NODE_WALK_FIXTURE, files: { ...NODE_WALK_FIXTURE.files,
             'scripts/build-check.cjs': 'const port = Number(require("node:fs").readFileSync(' + JSON.stringify(LOCAL_COMPILER_PORT) + ', "utf8"));\n'
                 + 'const check = require("node:net").createConnection({ host: "127.0.0.1", port });\n'
-                + 'check.on("connect", () => check.end());\n'
+                // The synchronous compiler blocks the parent server. Do not wait for its FIN.
+                + 'check.on("connect", () => check.destroy());\n'
                 + 'check.on("error", error => { console.error(error.message); process.exitCode = 1; });\n'
         } },
         edits: [{ path: 'src/app.ts', append: '// Check local project build dependency.\n' },

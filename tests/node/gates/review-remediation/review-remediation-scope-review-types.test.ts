@@ -450,7 +450,7 @@ for (const contractFile of [null, 'catalog/src/main/java/catalog/api/Publication
     }
 });
 
-test('keeps code and performance reviews when unchanged tests exceed the shared line budget', () => {
+test('related checks keeps code and performance reviews when unchanged tests exceed the shared line budget', () => {
     const repoRoot = createTempRepo();
     try {
         const taskId = 'T-530';
@@ -765,7 +765,7 @@ for (const name of ['another-project', 'garda-agent-orchestrator']) test(
     }
 });
 
-test('a code file renamed into a test-data path keeps the refactor review and the recorded scope', () => {
+test('related checks: a code file renamed into a test-data path keeps the refactor review and the recorded scope', () => {
     const repoRoot = createTempRepo();
     try {
         initializeGitRepo(repoRoot);

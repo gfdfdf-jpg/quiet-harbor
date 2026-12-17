@@ -151,7 +151,10 @@ function readReviewerAction(result: NextStepResult): NextStepRecommendedAction |
  */
 export function selectNextStepRecommendedAction(result: NextStepResult): NextStepRecommendedAction | null {
     if (result.review_cycle_block || isNextStepAdvanceRecommendationUnavailable(result)) return null;
-    if (selectTaskCompositeAction(result, 'advance', null).kind === 'execute') return action(result, 'advance', 'mechanical');
+    if (selectTaskCompositeAction(result, 'advance', null).kind === 'execute') {
+        return action(result, 'advance', 'mechanical', result.next_gate === 'handshake-diagnostics'
+            ? ['--can-launch-subagents', '"<yes|no>"'] : []);
+    }
     if (selectTaskCompositeAction(result, 'finish', null).kind === 'execute') return action(result, 'finish', 'closeout');
     const attestation = singleOperation(result, 'agent');
     if (attestation?.operation_id === 'required-reviews-check' && attestation.arguments.review_authorship_attestation_template) {

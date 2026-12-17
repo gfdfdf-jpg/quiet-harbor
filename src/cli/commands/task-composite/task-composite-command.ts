@@ -33,6 +33,7 @@ const START_OPTION_DEFINITIONS = {
 
 const ADVANCE_OPTION_DEFINITIONS = {
     ...COMMON_OPTION_DEFINITIONS,
+    '--can-launch-subagents': { key: 'canLaunchSubagents', type: 'string' },
     '--reviewer-phase': { key: 'reviewerPhase', type: 'string' },
     '--review-type': { key: 'reviewType', type: 'string' },
     '--reviewer-identity': { key: 'reviewerIdentity', type: 'string' },
@@ -82,7 +83,7 @@ function readEntryInputs(parsed: ParsedOptionsRecord): TaskCompositeEntryInputs 
 function readReviewerInputs(parsed: ParsedOptionsRecord): TaskCompositeReviewerInputs | null {
     const phase = optionalText(parsed.reviewerPhase);
     if (!phase && Object.values(ADVANCE_OPTION_DEFINITIONS).every(({ key }) =>
-        key === 'repoRoot' || key === 'asJson' || parsed[key] === undefined)) return null;
+        key === 'repoRoot' || key === 'asJson' || key === 'canLaunchSubagents' || parsed[key] === undefined)) return null;
     if (phase !== 'started' && phase !== 'returned') {
         throw new Error('Reviewer bookkeeping requires --reviewer-phase started or returned.');
     }
@@ -197,6 +198,7 @@ export async function handleTaskComposite(taskId: string, mode: TaskCompositeMod
         repoRoot: path.resolve(String(parsed.repoRoot || '.')),
         mode,
         entryInputs: mode === 'start' ? readEntryInputs(parsed) : null,
+        canLaunchSubagents: optionalText(parsed.canLaunchSubagents),
         reviewerInputs: mode === 'advance' ? readReviewerInputs(parsed) : null,
         closeoutInputs: mode === 'finish'
             ? { reviewAuthorshipAttestationJson: optionalText(parsed.reviewAuthorshipAttestationJson) } : null

@@ -68,12 +68,12 @@ describe('provider client context: identity and evidence boundaries', () => {
         }
     });
 
-    it('requires a concrete host for the historical DeepSeek provider without falling back', () => {
+    it('accepts a self-declared DeepSeek client without a separate host', () => {
         const context = resolveProviderClientContext({ clientIdentity: 'DeepSeek' });
         assert.equal(context.requestedProviderId, 'DeepSeek');
-        assert.equal(context.clientId, null);
-        assert.equal(context.status, 'refused');
-        assert.deepEqual(context.refusals, ['HOST_CLIENT_REQUIRED']);
+        assert.equal(context.clientId, 'DeepSeek');
+        assert.equal(context.status, 'unverified');
+        assert.deepEqual(context.refusals, []);
     });
 
     it('keeps the historical provider separate from an explicitly selected host and model', () => {

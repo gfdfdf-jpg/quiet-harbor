@@ -39,6 +39,21 @@ export function isAuthenticatedReviewRestartBoundary(
     if (eventType === 'COHERENT_CYCLE_RESTARTED') {
         return true;
     }
-    return Array.isArray(details.invalidated_review_types)
-        && details.invalidated_review_types.some((entry) => String(entry || '').trim() === reviewType);
+    return reviewRestartLanes(details).includes(reviewType);
+}
+
+// A preserved domain may still have an unfinished parallel launch. When remediation
+// prepares a fresh launch, the old delegation cannot own the replacement context.
+export function reviewRestartLanes(details: Record<string, unknown>): string[] {
+    if (!Array.isArray(details.invalidated_review_types)) return [];
+    const lanes = details.invalidated_review_types.map(entry => String(entry || '').trim());
+    if (details.restart_reason === 'failed_review_remediation_cycle'
+        && Array.isArray(details.launch_required_review_types) && Array.isArray(details.prepared_review_types)
+        && Array.isArray(details.reused_review_types)) {
+        for (const lane of details.launch_required_review_types) {
+            if (typeof lane === 'string' && details.prepared_review_types.includes(lane)
+                && !details.reused_review_types.includes(lane)) lanes.push(lane);
+        }
+    }
+    return lanes;
 }

@@ -4,9 +4,7 @@
 
 # Garda Agent Orchestrator Rule Index
 
-This file can serve as the source of truth for agent workflow rules.
-At setup, source of truth is selected via `-SourceOfTruth` ({{SOURCE_OF_TRUTH_VALUES}}).
-Non-selected entrypoint files must only redirect to the selected source-of-truth file.
+`AGENTS.md` contains the shared workflow rules for all agents.
 
 ## How To Use This File
 1. Always read `garda-agent-orchestrator/live/docs/agent-rules/00-core.md`.
@@ -30,7 +28,7 @@ Non-selected entrypoint files must only redirect to the selected source-of-truth
 - Active profile selection comes from `garda-agent-orchestrator/live/config/profiles.json` and the `TASK.md` `Profile` column; do not present `depth=<1|2|3>` as normal user task-start guidance.
 - If task entry warns about modified files outside scope, ask the operator once whether to include them or leave them out. Use the existing staged or explicit scope for the agreed files.
 - After opening downstream workflow files (`40-commands.md`, `80-task-workflow.md`, `90-skill-catalog.md`, and any risk-specific rule pack), record them via `node garda-agent-orchestrator/bin/garda.js gate load-rule-pack ...`.
-- If provider-native agent directories are available, execute through provider bridge profiles (`.windsurf/agents/orchestrator.md`, `.antigravity/agents/orchestrator.md`).
+- At task entry, replace `<provider>` with your own client name. At handshake, answer `--can-launch-subagents` yourself based on the actual tools available in this session. Use `yes` only if you can start a fresh, isolated reviewer, otherwise use `no` and stop. Never ask the user to identify your client or capabilities.
 - Provider bridge profiles must resolve skills and lanes from `garda-agent-orchestrator/live/docs/agent-rules/90-skill-catalog.md`, `garda-agent-orchestrator/live/config/review-capabilities.json`, and the immutable current-task review snapshot (including skills added after init). They must not load the full optional `review-catalog.json` during normal task or reviewer execution.
 
 ## Rule Routing

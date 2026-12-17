@@ -663,11 +663,11 @@ describe('gates/next-step startup routing', () => {
         assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.ok(result.commands[0].command.includes('gate enter-task-mode'));
-        assert.ok(!result.commands[0].command.includes('<'));
+        assert.ok(!result.commands[0].command.replace('<provider>', '').includes('<'));
         assert.ok(result.commands[0].command.includes('--requested-depth "2"'));
         assert.ok(result.commands[0].command.includes('--task-summary "Make next-step output executable in tests"'));
         assert.equal(result.commands[0].command.includes('--start-banner'), false);
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'));
         const text = formatNextStepText(result);
         assert.ok(text.includes(EXPECTED_LOOP_LINE));
         assert.ok(text.includes('AfterCommand: follow a current next action, or rerun the Navigator.'));
@@ -826,10 +826,10 @@ describe('gates/next-step startup routing', () => {
 
         assert.equal(result.next_gate, 'enter-task-mode');
         assert.ok(result.commands[0].command.includes('--requested-depth "3"'));
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'));
     });
 
-    it('prefers GitHub Copilot runtime markers over a Claude source-of-truth default', () => {
+    it('requires self-identification despite environment markers and saved setup preferences', () => {
         const repoRoot = makeTempRepo();
         writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
             SourceOfTruth: 'Claude'
@@ -841,7 +841,7 @@ describe('gates/next-step startup routing', () => {
 
         assert.equal(result.status, 'READY');
         assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "GitHubCopilot"'));
+        assert.ok(result.commands[0].command.includes('--provider "<provider>"'));
         assert.equal(result.commands[0].command.includes('--provider "Claude"'), false);
     });
 
@@ -1345,7 +1345,7 @@ describe('gates/next-step startup routing', () => {
         appendEvent(repoRoot, TASK_ID, 'PREFLIGHT_FAILED', 'FAIL');
         fs.unlinkSync(path.join(repoRoot, extraFile));
 
-        // The superseded preflight no longer counts; the linked card's file cap alone asks for the decision.
+        // The superseded preflight no longer counts; the linked card's file cap alone asks for the decision (related checks).
         const retry = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.equal(retry.next_gate, 'record-strict-decomposition-decision', retry.reason);
         assert.doesNotMatch(retry.reason, /changed_files_count=3/u);

@@ -86,7 +86,7 @@ async function exerciseFreshness(
     initializeGitRepo(repoRoot);
     assert.equal(runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Documentation executable freshness fixture' }).exitCode, 0);
     assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
-    assert.equal(runHandshakeDiagnosticsCommand({ repoRoot, taskId }).exitCode, 0);
+    assert.equal(runHandshakeDiagnosticsCommand({ canLaunchSubagents: 'yes', repoRoot, taskId }).exitCode, 0);
     assert.equal(runShellSmokePreflightCommand({ repoRoot, taskId }).exitCode, 0);
     writeFile(repoRoot, 'src/app.js', 'const value = 2;\n');
     if (staged) runGit(repoRoot, ['add', '--', 'src/app.js']);

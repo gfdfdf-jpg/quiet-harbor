@@ -116,6 +116,30 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
         assert.deepEqual(timelineEvents(repoRoot), []);
     });
 
+    it('requires agent initialization before a new start, advance or direct entry without suggesting a reset', async () => {
+        const repoRoot = cloneWorkspace();
+        const state = path.join(repoRoot, DEFAULT_BUNDLE_NAME, 'runtime', 'agent-init-state.json');
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        const queue = fs.readFileSync(queuePath, 'utf8');
+        fs.unlinkSync(state);
+        const next = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(next.status, 'BLOCKED');
+        assert.equal(next.next_gate, 'agent-init');
+        assert.deepEqual(next.commands, []);
+        for (const args of [
+            ['task', TASK_ID, 'start', ...PROVIDER_ARGS],
+            ['task', TASK_ID, 'advance'],
+            ['gate', 'enter-task-mode', '--task-id', TASK_ID, ...PROVIDER_ARGS]
+        ]) {
+            const result = await cli(repoRoot, args);
+            assert.match(result.text, /Agent initialization incomplete/u);
+            assert.doesNotMatch(result.text, /task-reset/u);
+            if (args[0] === 'gate') assert.notEqual(result.exitCode, 0);
+            assert.deepEqual(timelineEvents(repoRoot), []);
+            assert.equal(fs.readFileSync(queuePath, 'utf8'), queue);
+        }
+    });
+
     it('start and advance stop at a draft without entering task mode', async () => {
         const repoRoot = cloneWorkspace();
         const queuePath = path.join(repoRoot, 'TASK.md');
@@ -134,6 +158,20 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
             assert.deepEqual(timelineEvents(repoRoot), []);
             assert.equal(fs.readFileSync(queuePath, 'utf8'), draft);
         }
+    });
+
+    it('requires an agent declaration at handshake even for a known name and blocks a negative answer', async () => {
+        const repoRoot = cloneWorkspace();
+        assert.equal((await cli(repoRoot, ['task', TASK_ID, 'start', ...PROVIDER_ARGS])).exitCode, 0);
+        await runPrintedCommand(repoRoot, 'load-rule-pack');
+        const before = timelineEvents(repoRoot);
+        const missing = await cli(repoRoot, ['task', TASK_ID, 'advance']);
+        assert.notEqual(missing.exitCode, 0);
+        assert.match(missing.text, /--can-launch-subagents/);
+        assert.deepEqual(timelineEvents(repoRoot), before);
+        const blocked = await cli(repoRoot, ['task', TASK_ID, 'advance', '--can-launch-subagents', 'no']);
+        assert.notEqual(blocked.exitCode, 0);
+        assert.ok(!timelineEvents(repoRoot).includes('HANDSHAKE_DIAGNOSTICS_RECORDED:PASS'));
     });
 
     it('advance never enters task mode', async () => {
@@ -232,7 +270,7 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
         const repoRoot = cloneWorkspace();
         assert.equal((await cli(repoRoot, ['task', TASK_ID, 'start', ...PROVIDER_ARGS])).exitCode, 0);
         await runPrintedCommand(repoRoot, 'load-rule-pack');
-        const run = await runTaskComposite({ repoRoot, taskId: TASK_ID, mode: 'advance', entryInputs: null,
+        const run = await runTaskComposite({ repoRoot, taskId: TASK_ID, mode: 'advance', entryInputs: null, canLaunchSubagents: 'yes',
             execute: async () => ({ passed: true, outputLines: [] }) });
         assert.equal(run.stop?.kind, 'repeated-state');
         const fresh = resolveNextStep({ repoRoot, taskId: TASK_ID });
@@ -331,7 +369,8 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
         assert.ok(rootedRecommendation);
         assert.deepEqual(rootedRecommendation, recommendation);
         assert.doesNotMatch(rootedRecommendation.command, /--events-root|--reviews-root/u);
-        const argv = splitCommandLine(rootedRecommendation.command);
+        assert.match(rootedRecommendation.command, /--can-launch-subagents "<yes\|no>"/u);
+        const argv = splitCommandLine(rootedRecommendation.command.replace('<yes|no>', 'yes'));
         const advanced = await cli(repoRoot, [...argv.slice(argv.indexOf('task')), '--as-json']);
         assert.equal(advanced.exitCode, 0, advanced.text);
         const parsed = JSON.parse(advanced.text) as {
@@ -362,7 +401,7 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
             await runPrintedCommand(repoRoot, 'load-rule-pack');
             fs.writeFileSync(path.join(repoRoot, file), content);
             // The JSON contract covers stdout. Forward diagnostics on stderr even on success.
-            const advanced = await runCliWithCapturedOutput(['task', TASK_ID, 'advance', '--as-json'], { cwd: repoRoot });
+            const advanced = await runCliWithCapturedOutput(['task', TASK_ID, 'advance', '--can-launch-subagents', 'yes', '--as-json'], { cwd: repoRoot });
             if (advanced.errors.length) process.stderr.write(advanced.errors.join('\n') + '\n');
             assert.equal(advanced.exitCode, 0, [...advanced.logs, ...advanced.errors].join('\n'));
             const parsed = JSON.parse(advanced.logs.join('\n')) as { next: { next_gate: string; hints: string[] } };
@@ -391,7 +430,7 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
         assert.equal((await cli(composite, ['task', TASK_ID, 'start', ...PROVIDER_ARGS])).exitCode, 0);
         await runPrintedCommand(composite, 'load-rule-pack');
         writeTaskEdit(composite);
-        assert.equal((await cli(composite, ['task', TASK_ID, 'advance'])).exitCode, 0);
+        assert.equal((await cli(composite, ['task', TASK_ID, 'advance', '--can-launch-subagents', 'yes'])).exitCode, 0);
 
         assert.deepEqual(timelineEvents(composite), timelineEvents(individual));
         const readPreflight = (root: string) => JSON.parse(fs.readFileSync(
@@ -419,7 +458,7 @@ describe('task <id> start/advance composite runner', { concurrency: false }, () 
         await runPrintedCommand(repoRoot, 'load-rule-pack');
         writeTaskEdit(repoRoot);
         const failed = await runTaskComposite({
-            taskId: TASK_ID, repoRoot, mode: 'advance', entryInputs: null,
+            taskId: TASK_ID, repoRoot, mode: 'advance', entryInputs: null, canLaunchSubagents: 'yes',
             execute: async (operation, context) => operation.operation_id === 'shell-smoke-preflight'
                 ? { passed: false, outputLines: ['SHELL_SMOKE_PREFLIGHT_FAILED'] }
                 : executeTaskCompositeOperation(operation, context)

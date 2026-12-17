@@ -48,7 +48,7 @@ import { resolveReviewContextRoutingIdentity } from '../../../../src/gates/revie
 
         it('marks unknown providers as delegated-only until proven otherwise', () => {
             const policy = resolveReviewerRoutingPolicy('UnknownProvider');
-            assert.equal(policy.capability_level, 'unknown');
+            assert.equal(policy.capability_level, 'delegation_required');
             assert.equal(policy.delegation_required, true);
             assert.equal(policy.fallback_allowed, false);
             assert.equal(policy.fallback_reason_required, false);
@@ -111,7 +111,7 @@ import { resolveReviewContextRoutingIdentity } from '../../../../src/gates/revie
             fs.rmSync(repoRoot, { recursive: true, force: true });
         });
 
-        it('routes an unregistered task-mode execution provider by its own name with the unknown-level delegated policy', () => {
+        it('routes an unregistered task-mode execution provider by its own name with the common delegated policy', () => {
             const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-build-review-context-'));
             const orchestratorRoot = path.join(repoRoot, 'garda-agent-orchestrator');
             fs.mkdirSync(path.join(orchestratorRoot, 'runtime', 'reviews'), { recursive: true });
@@ -143,7 +143,7 @@ import { resolveReviewContextRoutingIdentity } from '../../../../src/gates/revie
             assert.equal(result.reviewer_routing.execution_provider, 'Dot');
             assert.equal(result.reviewer_routing.canonical_source_of_truth, 'Codex');
             assert.equal(result.reviewer_routing.identity_status, 'resolved');
-            assert.equal(result.reviewer_routing.capability_level, 'unknown');
+            assert.equal(result.reviewer_routing.capability_level, 'delegation_required');
             assert.equal(result.reviewer_routing.delegation_required, true);
             assert.equal(result.reviewer_routing.expected_execution_mode, 'delegated_subagent');
             assert.equal(result.reviewer_routing.fallback_allowed, false);

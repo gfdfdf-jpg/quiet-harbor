@@ -123,9 +123,25 @@ export function selectCommonReviewCells(cells: readonly MatrixCell[], shard: { i
     return cells.filter((_cell, index) => index % shard.total === shard.index - 1)
         .filter((_cell, index) => index % partition.total === partition.index - 1);
 }
-export function matrixLaunchContract(row: ReviewMatrixRow): Pick<WalkScenario, 'expectedModes' | 'expectedReviews'> {
-    return { expectedModes: [...row.launches], expectedReviews: Object.fromEntries([...new Set(row.launches.map(value => value.split(':')[0]))]
-        .map(lane => [lane, row.launches.filter(value => value.startsWith(lane + ':')).length])) };
+export function matrixLaunchContract(row: ReviewMatrixRow, mode: MatrixMode): Required<Pick<WalkScenario, 'expectedModes' | 'expectedReviews'>> {
+    const expectedModes = [...row.launches];
+    // The row describes sequential admission. Other policies may start siblings
+    // before feedback arrives. Those launches count even when never completed.
+    const trigger = row.changeIntentAfterSecurityPass ? 'security' : row.repairs[0]?.lane;
+    if (trigger && trigger !== 'test' && mode !== 'strict_sequential') {
+        const lanes = MATRIX_LANES.filter(lane => lane === 'code' || lane === 'test' || row.required.includes(lane));
+        const first = lanes.indexOf(trigger as typeof MATRIX_LANES[number]);
+        const end = mode === 'code_first_optional' ? (first === 0 ? 1 : lanes.length - 1)
+            : mode === 'test_after_code' && first === 0 ? lanes.length - 1 : lanes.length;
+        if (first < 0) throw new Error('Missing failure lane for ' + row.id);
+        expectedModes.splice(first + 1, 0, ...lanes.slice(first + 1, end).map(lane => lane + ':FULL'));
+    }
+    const expectedReviews: Record<string, number> = {};
+    for (const launch of expectedModes) {
+        const lane = launch.split(':')[0];
+        expectedReviews[lane] = (expectedReviews[lane] ?? 0) + 1;
+    }
+    return { expectedModes, expectedReviews };
 }
 export interface MatrixCellResult { id: string; outcome: string; launches: string[]; findings: string[]; nativeSteps: number }
 /** Completeness is independent of execution: missing, duplicate, foreign, partial or extra-launch cells refuse GREEN. */
@@ -139,7 +155,7 @@ export function reviewMatrixProblems(results: readonly MatrixCellResult[], expec
         const entry = COMMON_REVIEW_MATRIX.find(row => row.id === cell.row)!;
         if (result.outcome !== (entry.stopOnFailure ? 'blocked' : 'done')) problems.push('outcome:' + result.id);
         if (!Number.isSafeInteger(result.nativeSteps) || result.nativeSteps < 1) problems.push('missing-native-trace:' + result.id);
-        if (JSON.stringify(result.launches) !== JSON.stringify(entry.launches)) problems.push('review-contract:' + result.id);
+        if (JSON.stringify(result.launches) !== JSON.stringify(matrixLaunchContract(entry, cell.mode).expectedModes)) problems.push('review-contract:' + result.id);
         for (const finding of result.findings) problems.push('native:' + result.id + ':' + finding);
     }
     for (const cell of expected) if (!seen.has(cell.id)) problems.push('missing-cell:' + cell.id);

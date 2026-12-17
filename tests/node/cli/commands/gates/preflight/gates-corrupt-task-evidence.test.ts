@@ -130,7 +130,7 @@ test('a stale protected snapshot after review routes coherent restart before and
         });
 
         const before = nextStep(repoRoot);
-        const refused = runCli(repoRoot, ['handshake-diagnostics', '--task-id', TASK_ID]);
+        const refused = runCli(repoRoot, ['handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID]);
         assert.equal(refused.code, EXIT_GATE_FAILURE, refused.output);
         assert.match(refused.output, /already has valid SHELL_SMOKE_PREFLIGHT_RECORDED evidence/u);
         const after = nextStep(repoRoot);
@@ -183,7 +183,7 @@ test('lost startup and corrupt preflight rebuild startup evidence before classif
         // Nothing is repaired silently: the corrupt preflight stays until classify-change replaces it.
         assert.equal(fs.readFileSync(preflight, 'utf8'), '{broken');
         assert.ok(fs.existsSync(snapshot));
-        const rerun = runCli(repoRoot, ['handshake-diagnostics', '--task-id', TASK_ID]);
+        const rerun = runCli(repoRoot, ['handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID]);
         assert.equal(rerun.code, 0, rerun.output);
         assert.equal(nextStep(repoRoot).next_gate, 'shell-smoke-preflight');
         runShellSmokeForTask(repoRoot, TASK_ID);
@@ -228,7 +228,7 @@ test('real CLI rebuilds lost or corrupt handshake evidence before preflight thro
                     assert.doesNotMatch(classify.output, /task-reset/u, label);
                 }
 
-                const rerun = runCli(repoRoot, ['handshake-diagnostics', '--task-id', TASK_ID]);
+                const rerun = runCli(repoRoot, ['handshake-diagnostics', '--can-launch-subagents', 'yes', '--task-id', TASK_ID]);
                 assert.equal(rerun.code, 0, `${label}: ${rerun.output}`);
                 assert.notEqual(fs.readFileSync(handshake, 'utf8'), content, label);
                 assert.equal(nextStep(repoRoot).next_gate, 'shell-smoke-preflight', label);

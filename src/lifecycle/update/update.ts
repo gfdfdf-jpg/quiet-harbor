@@ -104,6 +104,7 @@ function planPreSyncBundleSnapshot(targetRoot: string, bundleRoot: string, lifec
     if (!Number.isFinite(backupCreatedAt) || backupCreatedAt < acquiredAt || backupCreatedAt > startedAt) {
         throw new Error('Update sync backup metadata belongs to a different lifecycle operation.');
     }
+    const initStateItem = 'runtime/agent-init-state.json';
     const allowedItems = new Set<string>([...BUNDLE_SYNC_ITEMS, ...RETIRED_PUBLIC_BUNDLE_ASSETS, 'live/version.json']);
     const plannedItems = sentinel.plannedSyncItems;
     if (!Array.isArray(plannedItems) || !plannedItems.every((item) => typeof item === 'string' && allowedItems.has(item))
@@ -113,9 +114,11 @@ function planPreSyncBundleSnapshot(targetRoot: string, bundleRoot: string, lifec
         || !Object.prototype.hasOwnProperty.call(metadata.preexistingMap, 'VERSION')
         || plannedItems.some((item) => !Object.prototype.hasOwnProperty.call(metadata.preexistingMap, item))
         || Object.keys(metadata.preexistingMap).some((item) =>
-            item !== 'VERSION' && item !== 'live/version.json' && !plannedItems.includes(item))) {
+            item !== 'VERSION' && item !== 'live/version.json' && item !== initStateItem && !plannedItems.includes(item))) {
         throw new Error('Update sync backup metadata does not cover the current sync plan and VERSION.');
     }
+    // Deferred version metadata is backed up, never copied from the package as a planned item.
+    allowedItems.add(initStateItem);
     const bundleName = resolveBundleName();
     const replacedSnapshotPaths = new Set<string>();
     for (const item of Object.keys(metadata.preexistingMap)) {
@@ -229,6 +232,7 @@ export function getUpdateRollbackItems(rootPath: string, initAnswersResolvedPath
         ...Object.keys(RETIRED_PROVIDER_ORCHESTRATOR_PROFILES).map(file => path.posix.dirname(file)),
         '.gitignore',
         ...hookItems,
+        resolveBundleName() + '/runtime/agent-init-state.json',
         resolveBundleName() + '/live',
         resolveBundleName() + '/live/docs/project-memory',
         ...BUNDLE_SYNC_ITEMS.map((item) => `${resolveBundleName()}/${item}`),

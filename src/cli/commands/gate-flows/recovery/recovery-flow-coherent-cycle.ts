@@ -1,3 +1,4 @@
+import { getHandshakeEvidence } from '../../../../gates/diagnostics/handshake-diagnostics';
 import { resolveRestartTaskIntent } from '../../../../gates/review-context/review-context-task-criteria-binding';
 import { prepareOperatorTaskIntentUpdate, recordOperatorTaskIntentUpdate } from '../../../../gates/review-context/review-context-task-intent';
 import { EXIT_GATE_FAILURE } from '../../../exit-codes';
@@ -21,7 +22,6 @@ import { readProtectedCoherentScope } from '../../../../core/auth/protected-cohe
 import type { TaskEvent } from '../../../../gate-runtime/timeline/task-events-io-types';
 import { getRulePackEvidence } from '../../../../gates/rule-pack/rule-pack';
 import { isPlainRecord } from '../../../../core/records';
-import { resolveProviderFromEnvironment } from '../../../../core/provider/provider-registry';
 import { acquireFilesystemLockAsync, assertValidTaskId, readTaskEventAppendState, releaseFilesystemLock } from '../../../../gate-runtime/task-events';
 import { collectLostRecordedReviewEvidenceTypes } from '../../../../gates/review-remediation/review-evidence-only-restart-scope';
 import { resolveOrchestratorRoot } from '../compile/gate-flow-helpers';
@@ -146,6 +146,9 @@ async function runCoherentCycleRestart(
         resolvedTaskModePath,
         resolvedPreflightPath
     } = runRecoveryFlowTaskModePipeline(options);
+    const priorHandshake = getHandshakeEvidence(repoRoot, resolvedTaskId, { taskModePath: resolvedTaskModePath });
+    const retainedDeclaration = priorHandshake.can_launch_subagents && priorHandshake.provider === previousTaskMode.provider
+        ? 'yes' : undefined;
     const scopeBinding = { repoRoot, taskId: resolvedTaskId, taskModePath: resolvedTaskModePath,
         plannedFiles: previousTaskMode.planned_changed_files };
     const pendingScope = readPendingCoherentScope({ ...scopeBinding, options });
@@ -362,11 +365,8 @@ async function runCoherentCycleRestart(
 
         const scopedRequest = scopeApproval ? normalizedCoherentRequest(repoRoot, options) : null;
         const scopeRequestSha256 = scopeApproval ? coherentScopeRequestSha256(repoRoot, options) : null;
-        // Like the navigator's re-entry commands, the restart runs as the provider that runs it now; the saved
-        // provider is kept when none is detected or a pending scope already re-entered, and its route only while
-        // the provider is unchanged.
-        const restartProvider = (pendingScope ? null : resolveProviderFromEnvironment()) || previousTaskMode.provider || undefined;
-        const restartRoutedTo = restartProvider === previousTaskMode.provider ? previousTaskMode.routed_to || undefined : undefined;
+        const restartProvider = previousTaskMode.provider || undefined;
+        const restartRoutedTo = previousTaskMode.routed_to || undefined;
         const entry = pendingScope ? null : runEnterTaskModeCommand({
             repoRoot,
             taskId: resolvedTaskId,
@@ -428,6 +428,7 @@ async function runCoherentCycleRestart(
         const startup = pendingScope ? readPendingCoherentScopeStartup({ ...scopeBinding, timelinePath }) : null;
         if (sealedStartup && !startup?.smoke) throw new Error(MISSING_PENDING_SCOPE_STARTUP);
         if (!startup?.handshake) ensureRestartStepPassed('handshake-diagnostics', runHandshakeDiagnosticsCommand({
+            canLaunchSubagents: retainedDeclaration,
             repoRoot, taskId: resolvedTaskId, provider: restartProvider, emitMetrics: options.emitMetrics
         }));
         if (!startup?.smoke) ensureRestartStepPassed('shell-smoke-preflight', runShellSmokePreflightCommand({

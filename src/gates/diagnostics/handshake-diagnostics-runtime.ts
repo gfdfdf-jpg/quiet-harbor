@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { SOURCE_TO_ENTRYPOINT_MAP } from '../../core/constants';
 import { redactPath } from '../../core/redaction';
 import { assertValidTaskId } from '../../gate-runtime/task-events';
-import { normalizeExecutionProviderId } from '../../core/provider-registry';
+import { normalizeExecutionProviderId } from '../../core/provider/execution-provider';
 import { SHARED_START_TASK_WORKFLOW_RELATIVE_PATH } from '../../materialization/common';
 import {
     normalizeSourceOfTruthValue,

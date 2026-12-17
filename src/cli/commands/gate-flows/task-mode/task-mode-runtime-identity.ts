@@ -1,4 +1,3 @@
-import { getProviderEntryById } from '../../../../core/provider-registry';
 import {
     resolveReviewerRoutingPolicy
 } from '../../../../gates/review/reviewer-routing';
@@ -57,20 +56,8 @@ export function buildTaskModeIdentitySuggestionCommand(
     } else {
         commandParts.push('--provider "<provider>"');
     }
-    // Without a known provider no route is safe to suggest: the workspace entry file (AGENTS.md) is
-    // rejected for providers with their own entry file (Claude reads CLAUDE.md), so `--provider` alone
-    // is the command that passes for every shipped provider. A provider outside the registry has no accepted route at
-    // all: any route, the workspace entry file included, would contradict it.
-    const safeRoutedIdentityHint = routingDecision.identityStatus !== 'contradictory' && routingDecision.provider
-        && getProviderEntryById(routingDecision.provider)
-        ? (
-            routingDecision.reviewerSubagentLaunchRoute
-            || routingDecision.routedTo
-            || routingDecision.providerBridge
-            || routingDecision.executionEntrypoint
-            || routingDecision.canonicalEntrypoint
-        )
-        : null;
+    const safeRoutedIdentityHint = routingDecision.identityStatus !== 'contradictory'
+        && routingDecision.provider ? routingDecision.routedTo : null;
     if (safeRoutedIdentityHint) {
         commandParts.push(`--routed-to ${quotePowerShellCliValue(safeRoutedIdentityHint)}`);
     }

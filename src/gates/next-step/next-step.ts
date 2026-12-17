@@ -247,10 +247,6 @@ import {
     resolveIgnoredRemediationCommandChangedFiles
 } from '../review-remediation/ignored-remediation-targets';
 import {
-    detectProviderFromEnvironment,
-    type ProviderEnvironmentDetectionResult
-} from '../../core/provider-registry';
-import {
     evaluateScopeBudgetGuard,
     normalizeScopeBudgetGuardConfig,
     readScopeBudgetChangedFilesCount,
@@ -278,7 +274,8 @@ import {
     buildTaskQueueStatusContract,
     type TaskQueueStatusContract
 } from '../../core/task-queue-status-contract';
-import { readTaskQueueDraftStartRefusal } from '../../core/task-queue/task-queue-status';
+import { isTaskQueueTerminalStatus, readTaskQueueDraftStartRefusal } from '../../core/task-queue/task-queue-status';
+import { readTaskEntryInitializationRefusal } from '../../validators/status';
 import {
     isTaskQueueActiveStatus,
     isTaskQueueDoneStatus,
@@ -1758,10 +1755,6 @@ function buildNextStepProfileSummary(
     return summary;
 }
 
-function resolveProviderFromEnvironment(): ProviderEnvironmentDetectionResult {
-    return detectProviderFromEnvironment(process.env);
-}
-
 function isGardaSelfGuardDenyAgentEntry(repoRoot: string): boolean {
     return isGardaSelfGuardDenyAgentEntryForBundle(
         isOrchestratorSourceCheckout(repoRoot),
@@ -3111,8 +3104,7 @@ export function resolveNextStepDecisionRoute(
             taskRequiredReviewSelectionStale = error instanceof TaskRequiredReviewSelectionError;
         }
     }
-    const executionProviderDetection = resolveProviderFromEnvironment();
-    const defaultExecutionProvider = executionProviderDetection.provider;
+    const defaultExecutionProvider = null;
     const profileSummary = buildNextStepProfileSummary(repoRoot, taskEntry, taskMode, preflight);
     const findingPolicyResolution = resolveLockedReviewFindingPolicyFromPreflight(
         preflight || {
@@ -3648,9 +3640,14 @@ export function resolveNextStepDecisionRoute(
         return buildRouteResult({ ...resultBase, ...timelineIntegrityRoute });
     }
     const draftRefusal = readTaskQueueDraftStartRefusal(taskId, taskEntry?.status ?? null);
-    if (draftRefusal) {
-        return buildRouteResult({ ...resultBase, status: 'BLOCKED', nextGate: null, decision: 'operator',
-            title: 'Wait for the operator to promote the draft.', reason: draftRefusal, commands: [] });
+    const entryRefusal = draftRefusal ?? (taskEntry && !isTaskQueueTerminalStatus(taskEntry.status)
+        && !(taskMode && isGatePassed(summary, 'enter-task-mode') && isTaskQueueActiveStatus(taskEntry.status))
+        ? readTaskEntryInitializationRefusal(repoRoot) : null);
+    if (entryRefusal) {
+        return buildRouteResult({ ...resultBase, status: 'BLOCKED', nextGate: draftRefusal ? null : 'agent-init',
+            decision: draftRefusal ? 'operator' : null,
+            title: draftRefusal ? 'Wait for the operator to promote the draft.' : 'Complete workspace initialization before task entry.',
+            reason: entryRefusal, commands: [] });
     }
     const indexedTaskEntry = taskMode ? readInvocationVerifiedEventIndex(taskEventsPath, taskId) : null;
     const pendingScopeDetails = indexedTaskEntry?.byType.TASK_MODE_ENTERED?.at(-1)?.details;
@@ -3731,7 +3728,7 @@ export function resolveNextStepDecisionRoute(
     const diagnosticTaskModePath = resolveTaskModePathCommandValue(repoRoot, taskId, taskModePath);
     const diagnosticTaskModeFlag = buildGatePathCommandParts({ task_mode_path: diagnosticTaskModePath }).map(flag => ` ${flag}`).join('');
     const diagnosticArguments = { task_id: taskId, ...(diagnosticTaskModePath ? { task_mode_path: diagnosticTaskModePath } : {}) };
-    const handshakeDiagnosticsCommand = `${cliPrefix} gate handshake-diagnostics --task-id "${taskId}"${diagnosticTaskModeFlag} --repo-root "."`;
+    const handshakeDiagnosticsCommand = `${cliPrefix} gate handshake-diagnostics --task-id "${taskId}"${diagnosticTaskModeFlag} --can-launch-subagents "<yes|no>" --repo-root "."`;
     const shellSmokePreflightCommand = `${cliPrefix} gate shell-smoke-preflight --task-id "${taskId}"${diagnosticTaskModeFlag} --repo-root "."`;
     const startupEvidenceRestartCommand = (requiresReviewRestartApproval = false): string => buildCoherentCycleRestartCommand(
         repoRoot, taskId, preflightCommandPath, taskModePath, null, null, {
@@ -4415,9 +4412,6 @@ export function resolveNextStepDecisionRoute(
         failedPublicationRecovery: readFailedTaskModePublicationRecoveryRoute(repoRoot, eventsRoot, taskId, cliPrefix, reviewsRoot, taskModePath),
         lostTaskModePolicyRecovery: () => readLostTaskModePolicyRecoveryRoute(repoRoot, eventsRoot, taskId, cliPrefix, reviewsRoot, taskModePath),
         defaultExecutionProvider,
-        ambiguousExecutionProviders: executionProviderDetection.source === 'ambiguous'
-            ? executionProviderDetection.candidates
-            : [],
         enterTaskModeCommand: buildEnterTaskModeCommand(
             repoRoot, cliPrefix, taskId, taskEntry, defaultExecutionProvider, taskMode, unapprovedActiveTaskOwners
         ),
