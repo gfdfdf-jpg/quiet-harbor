@@ -975,7 +975,7 @@ describe('gates/full-suite-validation', () => {
             fs.rmSync(tempDir, { recursive: true, force: true });
         });
 
-        it('rejects shell pipes before launch and records command provenance', async () => {
+        it('rejects shell pipes before launch and records command provenance', async context => {
             const repoRoot = path.resolve(process.cwd());
             const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-fsv-cli-compound-command-'));
             const configDir = path.join(tempDir, 'garda-agent-orchestrator', 'live', 'config');
@@ -1007,6 +1007,10 @@ describe('gates/full-suite-validation', () => {
                     out_of_scope_failure_policy: 'AUDIT_AND_BLOCK'
                 }
             }), 'utf8');
+            // Exercise the execution boundary with a malformed retained command. A new
+            // selection would reject the pipe before the CLI can record its provenance.
+            const retained = context.mock.method(selection, 'readTaskTestSelection',
+                () => ({ status: 'current' as const, command, targets: [] }));
             const preflightPath = path.join(reviewsDir, 'T-COMPOUND-preflight.json');
             writeFullSuitePreflight(tempDir, preflightPath, {
                 task_id: 'T-COMPOUND',
@@ -1018,7 +1022,7 @@ describe('gates/full-suite-validation', () => {
                 '--task-id', 'T-COMPOUND',
                 '--preflight-path', preflightPath,
                 '--repo-root', tempDir
-            ], { cwd: repoRoot });
+            ], { cwd: repoRoot }).finally(() => retained.mock.restore());
 
             assert.equal(result.exitCode, EXIT_GATE_FAILURE, `stdout=${result.logs.join('\n')}\nstderr=${result.errors.join('\n')}`);
             assert.equal(fs.existsSync(sideEffectPath), false);

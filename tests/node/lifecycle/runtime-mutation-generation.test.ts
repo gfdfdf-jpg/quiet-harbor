@@ -517,7 +517,7 @@ const JOURNAL_OWNER_PATTERN = /(?:withLifecycleRuntimeMutationGeneration(?:ForPa
 // Baseline evaluations now record the compile event digest. Both baseline events still use
 // appendMandatoryTaskEvent and the same task timeline journal owner.
 // Full-suite reuse now requires the current selection plan. Its journal writes are unchanged.
-const BOUNDED_MUTATION_SURFACE_SHA256 = '43be50728cd22e03de937056a7822653d8461eecd43c7deff5304caba9b588cd';
+const BOUNDED_MUTATION_SURFACE_SHA256 = 'e788fc85dafb30047c6860737d658d41f34d210bdfe9f5e66fdb74a92d343c0d';
 const READ_ONLY_FS_OPERATIONS = new Set([
     'access', 'accessSync', 'close', 'closeSync', 'exists', 'existsSync',
     'fstat', 'fstatSync', 'lstat', 'lstatSync', 'open', 'opendir', 'opendirSync',

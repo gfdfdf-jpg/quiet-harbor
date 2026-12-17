@@ -42,7 +42,7 @@ const TRUSTED_RELEASE_PUBLISH_JOB_SHA256 = 'f56e5bb50dd0bf1ee2e3ad729623248e82f7
 const TRUSTED_RELEASE_WORKFLOW_SHA256 = '0ce973949eb5852009efc6b22379fa0bdae5a4c8dba3dec16ce05bba0ec1aeb6';
 // Bind all manual workflow bytes, including executable scalar comments, while
 // permitting CRLF and canonical quoting of the exact reviewed action pins.
-const TRUSTED_SECRET_WORKFLOW_CONTRACT_SHA256 = '8bc27162b24d5f8ea37e9afcb72836ce798501d0c861867c81c5db0bdb96b0d7';
+const TRUSTED_SECRET_WORKFLOW_CONTRACT_SHA256 = 'f4672aff59bc5ab3558f28c670abb360c1b75ddf4d34b72e429c80b7bf40e38b';
 const TRUSTED_SBOM_WORKFLOW_CONTRACT_SHA256 = 'f73eab636918fd22d13607fadcf433291095071c420c477d26f1347e934aa408';
 const TRUSTED_MANUAL_SELECTOR_SHA256 = '351512af57baaef0de80bc113895b4bdbb1b43ad203981e2bc9f1ae324d5a878';
 const REVIEWED_WORKFLOW_ACTION_PINS: Readonly<Record<string, { version: string; readinessReference: string }>> = {

@@ -1827,7 +1827,7 @@ test('UI profile writer rebuilds its plan under the shared lock before persistin
         const payload = await response.json();
         assert.equal(payload.status, 'state_conflict');
         assert.equal(payload.code, 'state_conflict');
-        assert.match(String(payload.error), /already exists/iu);
+        assert.equal(payload.error, 'Profile state changed. Refresh the preview before executing.');
         assert.equal(
             JSON.parse(fs.readFileSync(targetProfilesPath, 'utf8')).user_profiles['ui-race'].description,
             'competing-writer'
@@ -1913,7 +1913,7 @@ test('UI profile writer reports executed when only post-commit lock release fail
         assert.equal(response.status, 200);
         const payload = await response.json();
         assert.equal(payload.status, 'executed');
-        assert.match(String(payload.warning), /release failure/iu);
+        assert.equal(payload.warning, 'Profile applied. Check the local audit log for a lock release warning.');
         assert.ok(JSON.parse(fs.readFileSync(profilesPath, 'utf8')).user_profiles['committed-ui-profile']);
     } finally {
         fsModule.ftruncateSync = originalFtruncateSync;

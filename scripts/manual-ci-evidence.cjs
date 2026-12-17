@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 // Ref-021 changes the reviewed runtime choices from Node 22/24 to 24/26; Ref-119 adds the real-toolchain job.
-const CI_WORKFLOW_SHA256 = 'aa4f9349b1b382e2c4c5f717e421b7747699cd9919774938e05e2f01b351f091';
+const CI_WORKFLOW_SHA256 = '3be3b88ddf83c6612e8d356586fc13319afba73c01fc14c89e6d48f1e8d4fc6f';
 const SELECTOR_SHA256 = '351512af57baaef0de80bc113895b4bdbb1b43ad203981e2bc9f1ae324d5a878';
 // Accepted common-baseline scripts, including the current coverage commands and the packaging suite watchdog.
 const CI_SCRIPTS_SHA256 = '963a1d4f2d4336b431443916d69e12ce8ab701553effea378c7f3afad54d60a7';

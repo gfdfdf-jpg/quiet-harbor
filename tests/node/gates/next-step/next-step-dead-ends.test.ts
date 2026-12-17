@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { stripVTControlCharacters } from 'node:util';
 import { selectTaskCompositeAction } from '../../../../src/gates/next-step/next-step-composite-action';
 import { buildGateHelpText } from '../../../../src/cli/commands/gate-command-help';
 import type { RecordedTaskInvocationReader } from '../../../../src/gates/next-step/next-step-validation-routes';
@@ -74,7 +75,8 @@ test('focused reruns require agent review and preserve the recorded groups and c
     const hint = buildNextStepInstruction({ ...base, status: 'BLOCKED', next_gate: 'run-intermediate-command',
         reason: route().reason })!;
     assert.match(hint, /--group .*api\/test.ts.*--group .*backend\/test.ts/u);
-    assert.match(buildGateHelpText('run-intermediate-command'), /--group .*selected_cases.*--group .*selected_cases/u);
+    assert.match(stripVTControlCharacters(buildGateHelpText('run-intermediate-command')),
+        /--group .*selected_cases.*--group .*selected_cases/u);
 });
 
 test('compact output keeps every bound --selected-case claim of a focused run before the checklist', () => {
