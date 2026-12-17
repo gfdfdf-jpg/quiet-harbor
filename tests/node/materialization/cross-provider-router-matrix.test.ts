@@ -120,18 +120,19 @@ describe('cross-provider-router-matrix: root-entrypoint canonical blocks', () =>
             );
         });
 
-        it(`${provider}: canonical block renders provider list from registry`, () => {
+        it(`${provider}: canonical block accepts a self-declared client without listing providers`, () => {
             const block = buildCanonicalManagedBlock(canonicalFile, canonicalRuleIndexTemplateContent);
-            assert.ok(block.includes(`(\`${formatProviderIdList('`, `')}\`)`));
+            assert.match(block, /replace `<provider>` with your own client name/u);
+            assert.ok(!block.includes(`(\`${formatProviderIdList('`, `')}\`)`));
             assert.ok(!block.includes('{{SOURCE_OF_TRUTH_VALUES}}'));
         });
 
-        it(`${provider}: canonical block references all provider bridge paths`, () => {
+        it(`${provider}: canonical block omits retired bridge paths`, () => {
             const block = buildCanonicalManagedBlock(canonicalFile, canonicalRuleIndexTemplateContent);
             for (const bp of BRIDGE_PATHS) {
                 assert.ok(
-                    block.includes(bp),
-                    `${provider}: canonical block missing bridge path: ${bp}`
+                    !block.includes(bp),
+                    `${provider}: canonical block contains retired bridge path: ${bp}`
                 );
             }
         });
@@ -607,10 +608,10 @@ describe('cross-provider-router-matrix: mixed active-agent setups', () => {
         }
     });
 
-    it('canonical entrypoint always includes all bridge paths regardless of active set', () => {
+    it('canonical entrypoint uses the shared workflow without provider bridges', () => {
         const block = buildCanonicalManagedBlock('QWEN.md', canonicalRuleIndexTemplateContent);
         for (const bp of BRIDGE_PATHS) {
-            assert.ok(block.includes(bp), `Canonical QWEN.md missing bridge path: ${bp}`);
+            assert.ok(!block.includes(bp), `Canonical QWEN.md contains retired bridge path: ${bp}`);
         }
     });
 

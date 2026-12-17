@@ -62,7 +62,7 @@ describe('cli/commands/gates', () => {
         runShellSmokeForTask(repoRoot, taskId);
         loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
 
-        await runCompileGateCommand({
+        const compile = await runCompileGateCommand({
             repoRoot,
             taskId,
             preflightPath,
@@ -70,6 +70,7 @@ describe('cli/commands/gates', () => {
             outputFiltersPath,
             emitMetrics: false
         });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
         writeCleanReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
 
         const reviewResult = runRequiredReviewsCheckCommand({

@@ -430,90 +430,25 @@ afterEach(() => {
 });
 
 describe('gates/next-step provider and profile output', () => {
-    it('uses execution provider environment instead of source-of-truth metadata', () => {
-        const repoRoot = makeTempRepo();
-        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
-            SourceOfTruth: 'Claude'
+    for (const [source, env] of [
+        ['Claude', { GARDA_EXECUTION_PROVIDER: 'Codex' }],
+        ['Qwen', { QWEN_CODE: '1', CODEX_HOME: '/tmp/codex-home' }],
+        ['Codex', { GARDA_EXECUTION_PROVIDER: 'Codex', QWEN_CODE: '1' }],
+        ['Codex', {}],
+        ['Codex', { CLAUDECODE: '1', CODEX_HOME: '/tmp/codex-home' }],
+        ['Codex', { CLAUDECODE: '1', CODEX_THREAD_ID: 'thread-1' }]
+    ] as const) {
+        it(`requests the session name independently of ${source} and ${Object.keys(env).join(', ')}`, () => {
+            const repoRoot = makeTempRepo();
+            writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
+                SourceOfTruth: source
+            });
+            const result = withProviderEnv(env, () => resolveNextStep({ taskId: TASK_ID, repoRoot }));
+            assert.equal(result.next_gate, 'enter-task-mode');
+            assert.ok(result.commands[0].command.includes('--provider "<provider>"'), result.commands[0].command);
+            assert.ok(result.reason.includes('own'), result.reason);
         });
-
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
-        assert.ok(!result.commands[0].command.includes('<'));
-        assert.ok(!result.commands[0].command.includes('--provider "Claude"'));
-    });
-
-    it('detects Qwen shell marker before Codex home fallback', () => {
-        const repoRoot = makeTempRepo();
-        writeJson(path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'init-answers.json'), {
-            SourceOfTruth: 'Qwen'
-        });
-
-        const result = withProviderEnv({ QWEN_CODE: '1', CODEX_HOME: '/tmp/codex-home' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Qwen"'));
-        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
-    });
-
-    it('keeps explicit GARDA_EXECUTION_PROVIDER authoritative over provider markers', () => {
-        const repoRoot = makeTempRepo();
-
-        const result = withProviderEnv({ GARDA_EXECUTION_PROVIDER: 'Codex', QWEN_CODE: '1' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Codex"'));
-        assert.ok(!result.commands[0].command.includes('--provider "Qwen"'));
-    });
-
-    it('does not fabricate a provider when execution provider is unavailable', () => {
-        const repoRoot = makeTempRepo();
-        const result = withProviderEnv({}, () => resolveNextStep({ taskId: TASK_ID, repoRoot }));
-        const expectedProviderReference = usesPowerShellEnvironmentSyntax()
-            ? '--provider "$env:GARDA_EXECUTION_PROVIDER"'
-            : '--provider "$GARDA_EXECUTION_PROVIDER"';
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.reason.includes('GARDA_EXECUTION_PROVIDER'));
-        assert.ok(result.commands[0].command.includes(expectedProviderReference));
-        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
-        assert.ok(!result.commands[0].command.includes('<'));
-    });
-
-    it('detects Claude Code despite a global CODEX_HOME config variable', () => {
-        const repoRoot = makeTempRepo();
-        const result = withProviderEnv({ CLAUDECODE: '1', CODEX_HOME: 'C:\Users\operator\.codex' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes('--provider "Claude"'), result.commands[0].command);
-        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
-    });
-
-    it('asks the agent to name its provider when session markers of several providers are present', () => {
-        const repoRoot = makeTempRepo();
-        const result = withProviderEnv({ CLAUDECODE: '1', CODEX_THREAD_ID: 'thread-1' }, () => (
-            resolveNextStep({ taskId: TASK_ID, repoRoot })
-        ));
-        const expectedProviderReference = usesPowerShellEnvironmentSyntax()
-            ? '--provider "$env:GARDA_EXECUTION_PROVIDER"'
-            : '--provider "$GARDA_EXECUTION_PROVIDER"';
-
-        assert.equal(result.next_gate, 'enter-task-mode');
-        assert.ok(result.commands[0].command.includes(expectedProviderReference), result.commands[0].command);
-        assert.ok(result.reason.includes('several providers are present (Claude, Codex)'), result.reason);
-        assert.ok(result.reason.includes('Pass your own execution provider at entry'), result.reason);
-        assert.ok(!result.commands[0].command.includes('--provider "Claude"'));
-        assert.ok(!result.commands[0].command.includes('--provider "Codex"'));
-    });
+    }
 
     it('prints provider environment syntax for the shell that will run the command', () => {
         assert.equal(usesPowerShellEnvironmentSyntax({}, 'win32'), true);

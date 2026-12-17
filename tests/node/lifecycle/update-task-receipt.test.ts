@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../cli/commands/gate-test-repo-bootstrap';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -193,6 +194,7 @@ async function lifecycleFixture(run: (root: string, bundle: string, source: Acqu
             seedTaskQueue(root, TASK_ID, 'TODO', 'balanced');
             fs.writeFileSync(path.join(root, 'TASK.md'), '# TASK.md\n\n## Active Queue\n\n'
                 + fs.readFileSync(path.join(root, 'TASK.md'), 'utf8'));
+            seedCompletedAgentInitialization(root);
             runGit(root, ['add', '.']);
             if (runGit(root, ['status', '--porcelain']).stdout.trim())
                 runGit(root, ['-c', 'core.hooksPath=', 'commit', '-m', 'test: verified update fixture']);
@@ -203,9 +205,9 @@ async function lifecycleFixture(run: (root: string, bundle: string, source: Acqu
         }
         let entryHash = '';
         if (enterTask) {
-            const entered = runEnterTaskMode({ taskId: TASK_ID, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2',
+            const entered = runEnterTaskMode({ provider: 'Codex', taskId: TASK_ID, entryMode: 'EXPLICIT_TASK_EXECUTION', requestedDepth: '2',
                 taskSummary: 'Update the app', plannedChangedFiles: ['src/app.ts'], repoRoot: root });
-            assert.equal(entered.exitCode, 0);
+            assert.equal(entered.exitCode, 0, entered.outputLines.join('\n'));
             const mode = fs.readFileSync(path.join(bundle, 'runtime/reviews', `${TASK_ID}-task-mode.json`));
             entryHash = updateReceiptDigest(mode);
         }

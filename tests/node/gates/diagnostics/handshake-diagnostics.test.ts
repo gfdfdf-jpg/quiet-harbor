@@ -177,7 +177,7 @@ describe('gates/handshake-diagnostics', () => {
             const rejected = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-02D',
                 repoRoot: tempDir,
-                provider: 'GitHub Copilot',
+                provider: 'GitHubCopilot',
                 routedTo: '.github/agents/orchestrator.md'
             });
 
@@ -190,14 +190,14 @@ describe('gates/handshake-diagnostics', () => {
             const retried = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-02D',
                 repoRoot: tempDir,
-                provider: 'GitHub Copilot',
+                provider: 'GitHubCopilot',
                 routedTo: rejected.reviewer_subagent_launch_route
             });
             assert.equal(retried.status, 'PASSED', retried.violations.join('\n'));
             assert.equal(retried.runtime_identity_status, 'resolved');
         });
 
-        it('names CLAUDE.md, not AGENTS.md, when a Claude session routed to AGENTS.md is rejected', () => {
+        it('accepts the shared AGENTS.md route for a Claude session', () => {
             scaffoldWorkspace(tempDir, {
                 entrypoint: 'CLAUDE.md',
                 startTaskRouter: true,
@@ -205,21 +205,20 @@ describe('gates/handshake-diagnostics', () => {
             });
             fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# Entrypoint', 'utf8');
 
-            const rejected = buildHandshakeDiagnostics({
+            const shared = buildHandshakeDiagnostics({
                 taskId: 'T-TEST-02E',
                 repoRoot: tempDir,
                 provider: 'Claude',
                 routedTo: 'AGENTS.md'
             });
 
-            assert.equal(rejected.status, 'FAILED');
-            assert.equal(rejected.runtime_identity_status, 'contradictory');
-            assert.equal(rejected.reviewer_subagent_launch_route, 'CLAUDE.md');
-            assert.match(String(rejected.reviewer_subagent_launch_remediation), /through 'CLAUDE\.md'/);
+            assert.equal(shared.status, 'PASSED', shared.violations.join('\n'));
+            assert.equal(shared.runtime_identity_status, 'resolved');
+            assert.equal(shared.provider_bridge, null);
         });
 
-        it('names the native entry file, not a missing provider bridge, when a rejected route is retried', () => {
-            for (const [provider, entrypoint, bridge] of [
+        it('accepts AGENTS.md without a provider bridge for legacy installations', () => {
+            for (const [provider, entrypoint] of [
                 ['Windsurf', '.windsurf/rules/rules.md', '.windsurf/agents/orchestrator.md'],
                 ['Antigravity', '.antigravity/rules.md', '.antigravity/agents/orchestrator.md']
             ] as const) {
@@ -230,26 +229,16 @@ describe('gates/handshake-diagnostics', () => {
                     canonicalSourceOfTruth: provider
                 });
 
-                const rejected = buildHandshakeDiagnostics({
+                const shared = buildHandshakeDiagnostics({
                     taskId: 'T-TEST-02F',
                     repoRoot: root,
                     provider,
                     routedTo: 'AGENTS.md'
                 });
 
-                assert.equal(rejected.status, 'FAILED', provider);
-                assert.equal(rejected.runtime_identity_status, 'contradictory', provider);
-                assert.equal(rejected.reviewer_subagent_launch_route, entrypoint, provider);
-                assert.ok(!String(rejected.reviewer_subagent_launch_remediation).includes(bridge), provider);
-
-                const retried = buildHandshakeDiagnostics({
-                    taskId: 'T-TEST-02F',
-                    repoRoot: root,
-                    provider,
-                    routedTo: rejected.reviewer_subagent_launch_route
-                });
-                assert.equal(retried.status, 'PASSED', `${provider}: ${retried.violations.join('\n')}`);
-                assert.equal(retried.runtime_identity_status, 'resolved', provider);
+                assert.equal(shared.status, 'PASSED', shared.violations.join('\n'));
+                assert.equal(shared.runtime_identity_status, 'resolved');
+                assert.equal(shared.provider_bridge, null);
             }
         });
 
@@ -417,7 +406,7 @@ describe('gates/handshake-diagnostics', () => {
             assert.ok(result.diagnostics.some(d => d.check === 'cli_path' && d.status === 'error'));
         });
 
-        it('detects Antigravity bridge', () => {
+        it('ignores the retired Antigravity bridge', () => {
             scaffoldWorkspace(tempDir, {
                 entrypoint: '.antigravity/rules.md',
                 bridge: '.antigravity/agents/orchestrator.md',
@@ -431,8 +420,8 @@ describe('gates/handshake-diagnostics', () => {
                 provider: 'Antigravity'
             });
 
-            assert.equal(result.provider_bridge, '.antigravity/agents/orchestrator.md');
-            assert.equal(result.provider_bridge_exists, true);
+            assert.equal(result.provider_bridge, null);
+            assert.equal(result.provider_bridge_exists, false);
         });
 
         it('keeps missing provider bridge non-blocking for explicit provider sessions', () => {
@@ -450,11 +439,11 @@ describe('gates/handshake-diagnostics', () => {
 
             assert.equal(result.status, 'PASSED');
             assert.equal(result.outcome, 'PASS');
-            assert.equal(result.provider_bridge, '.windsurf/agents/orchestrator.md');
+            assert.equal(result.provider_bridge, null);
             assert.equal(result.provider_bridge_exists, false);
             assert.ok(result.diagnostics.some((entry) => (
                 entry.check === 'provider_bridge'
-                && entry.status === 'warning'
+                && entry.status === 'ok'
             )));
             assert.ok(!result.violations.some(v => v.includes('Provider bridge') && v.includes('missing')));
         });

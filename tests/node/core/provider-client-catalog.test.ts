@@ -71,7 +71,10 @@ describe('Desktop CLI identity declarations', () => {
         assert.equal(resolveProviderClientContext({ clientIdentity: 'Gemini' }).clientId, 'Gemini');
         assert.equal(resolveProviderClientContext({ clientIdentity: 'Windsurf' }).clientId, 'Windsurf');
         assert.equal(resolveProviderClientContext({ clientIdentity: 'antigravity-cli' }).clientId, 'Antigravity');
-        assert.deepEqual(resolveProviderClientContext({ clientIdentity: 'DeepSeek' }).refusals, ['HOST_CLIENT_REQUIRED']);
+        const deepSeek = resolveProviderClientContext({ clientIdentity: 'DeepSeek' });
+        assert.equal(deepSeek.clientId, 'DeepSeek');
+        assert.equal(deepSeek.status, 'unverified');
+        assert.deepEqual(deepSeek.refusals, []);
         assert.ok(!getProviderClientCatalog().some(entry => ['Gemini', 'Windsurf', 'DeepSeek'].includes(entry.clientId)));
     });
 

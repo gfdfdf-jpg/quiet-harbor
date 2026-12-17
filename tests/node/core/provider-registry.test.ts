@@ -195,7 +195,7 @@ describe('provider-registry: internal consistency', () => {
     });
 
     it('resolves runtime provider from registry-owned environment markers', () => {
-        assert.strictEqual(resolveProviderFromEnvironment({ GARDA_EXECUTION_PROVIDER: 'codex' }), 'Codex');
+        assert.strictEqual(resolveProviderFromEnvironment({ GARDA_EXECUTION_PROVIDER: 'codex' }), 'codex');
         assert.strictEqual(
             resolveProviderFromEnvironment({ GITHUB_COPILOT_CLI: '1', CLAUDE_CODE_SSE_PORT: '1' }),
             'GitHubCopilot'
@@ -228,7 +228,7 @@ describe('provider-registry: internal consistency', () => {
         assert.deepStrictEqual(detectProviderFromEnvironment({}), { provider: null, source: 'none', candidates: [] });
         assert.deepStrictEqual(
             detectProviderFromEnvironment({ GARDA_EXECUTION_PROVIDER: 'claude', CODEX_THREAD_ID: 't-1', QWEN_CODE: '1' }),
-            { provider: 'Claude', source: 'explicit', candidates: ['Claude'] }
+            { provider: 'claude', source: 'explicit', candidates: ['claude'] }
         );
     });
 

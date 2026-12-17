@@ -1151,12 +1151,12 @@ describe('Full update-then-rollback filesystem integrity', () => {
     it('removes files introduced by update when they did not exist before', async () => {
         const { projectRoot, bundleRoot, answersPath } = setupUpdateWorkspace(repoRoot);
         try {
-            // Ensure CLAUDE.md does NOT exist before update
-            const claudePath = path.join(projectRoot, 'CLAUDE.md');
-            if (fs.existsSync(claudePath)) fs.rmSync(claudePath);
-            assert.ok(!fs.existsSync(claudePath));
+            // Ensure AGENTS.md does NOT exist before update
+            const agentsPath = path.join(projectRoot, 'AGENTS.md');
+            if (fs.existsSync(agentsPath)) fs.rmSync(agentsPath);
+            assert.ok(!fs.existsSync(agentsPath));
 
-            // Run update (will create CLAUDE.md)
+            // Run update (will create AGENTS.md)
             runUpdate({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1165,8 +1165,8 @@ describe('Full update-then-rollback filesystem integrity', () => {
                 skipManifestValidation: true
             });
 
-            // CLAUDE.md should now exist
-            assert.ok(fs.existsSync(claudePath), 'Update should create CLAUDE.md');
+            // AGENTS.md should now exist
+            assert.ok(fs.existsSync(agentsPath), 'Update should create AGENTS.md');
 
             // Rollback should remove it since it didn't exist before
             const rollbackResult = await runRollback({
@@ -1175,8 +1175,8 @@ describe('Full update-then-rollback filesystem integrity', () => {
             });
             assert.equal(rollbackResult.restoreStatus, 'SUCCESS');
 
-            // CLAUDE.md should be gone — it was not present pre-update
-            assert.ok(!fs.existsSync(claudePath),
+            // AGENTS.md should be gone — it was not present pre-update
+            assert.ok(!fs.existsSync(agentsPath),
                 'Files that did not exist before update must be removed by rollback');
         } finally {
             removePathRecursive(projectRoot);

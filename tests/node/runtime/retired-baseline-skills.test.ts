@@ -247,7 +247,7 @@ test('the current verify passes on an updated installation that keeps leftover r
     const repoRoot = findRepoRoot();
     const workspace = setupInstallationWithRetiredSkills(repoRoot, { fullBundle: true });
     t.after(() => fs.rmSync(workspace.projectRoot, { recursive: true, force: true }));
-    const verifyOptions = { targetRoot: workspace.projectRoot, sourceOfTruth: 'Claude', initAnswersPath: workspace.answersPath };
+    const verifyOptions = { targetRoot: workspace.projectRoot, sourceOfTruth: 'Codex', initAnswersPath: workspace.answersPath };
 
     const result = runUpdate({
         targetRoot: workspace.projectRoot,

@@ -2435,6 +2435,7 @@ export function writeHandshakeArtifact(repoRoot: string, taskId: string, provide
     fs.writeFileSync(path.join(reviewsRoot, `${taskId}-handshake.json`), JSON.stringify({
         schema_version: 1,
         timestamp_utc: new Date().toISOString(),
+        can_launch_subagents: true,
         event_source: 'handshake-diagnostics',
         task_id: taskId,
         status: 'PASSED',

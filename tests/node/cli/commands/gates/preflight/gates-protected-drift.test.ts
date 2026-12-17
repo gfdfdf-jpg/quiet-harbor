@@ -745,6 +745,8 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
         provider_bridge_exists: providerBridgePath !== null,
         routed_to: routedTo,
         execution_provider_source: 'explicit_provider',
+        reviewer_subagent_launch_status: 'launchable',
+        can_launch_subagents: true,
         runtime_identity_status: 'resolved',
         start_task_router_path: '.agents/workflows/start-task.md',
         start_task_router_exists: true,

@@ -3,6 +3,7 @@
  * Deliberately independent of the synthetic walk engine and its fixtures.
  * The tour's compile/RED/checklist/focused/closeout routes depend on universal-fallbacks.
  */
+import { seedCompletedAgentInitialization } from '../cli/commands/gate-test-repo-bootstrap';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -128,6 +129,7 @@ function fixture(options: { rename?: boolean; maven?: boolean; polyglot?: boolea
     config.compile_gate.command = options.tour ? UNCONFIGURED_COMPILE_GATE_COMMAND : `node --check ${runner}`;
     config.optional_quality_checks.enabled = options.tour === true;
     write('garda-agent-orchestrator/live/config/workflow-config.json', JSON.stringify(config));
+    seedCompletedAgentInitialization(root);
     initializeGitRepo(root); writeProtectedControlPlaneManifest(root); process.chdir(root);
     const entry = quiet(() => runEnterTaskMode({ repoRoot: root, taskId: TASK, entryMode: 'EXPLICIT_TASK_EXECUTION',
         requestedDepth: '2', taskSummary: 'Verify task behavior across selected sources.', plannedChangedFiles: [source, ...targets] }));

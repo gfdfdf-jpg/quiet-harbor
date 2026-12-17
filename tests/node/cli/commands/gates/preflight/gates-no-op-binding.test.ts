@@ -1,3 +1,5 @@
+import { seedInitAnswers } from '../../gate-test-seed-helpers';
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { selectConfiguredTaskTests, runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../../../task-test-selection-fixtures';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -47,21 +49,22 @@ function resolveSourceCliPath(): string {
 
 function createFixture(requiredValidation = false, expectedRed = false) {
     const repoRoot = makeTempRepo();
+    seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     if (expectedRed) {
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.',
             `Test-first: expected-red.${requiredValidation ? ' Required reviews: code.' : ''}`));
     }
+    const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
+    const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+    workflow.compile_gate.command = 'node --check bin/garda.js';
     if (requiredValidation) {
         const taskPath = path.join(repoRoot, 'TASK.md');
         fs.writeFileSync(taskPath, fs.readFileSync(taskPath, 'utf8').replace('Test queue entry.', 'Required reviews: code.'));
-        const workflowPath = path.join(repoRoot, 'garda-agent-orchestrator/live/config/workflow-config.json');
-        const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
-        workflow.compile_gate.command = 'node --check bin/garda.js';
         workflow.full_suite_validation.enabled = true;
         workflow.full_suite_validation.placement = 'after_compile_before_reviews';
         workflow.full_suite_validation.command = 'node --test validation.test.cjs';
-        fs.writeFileSync(workflowPath, `${JSON.stringify(workflow, null, 2)}\n`);
         fs.writeFileSync(path.join(repoRoot, 'validation.test.cjs'), [
             "const { test } = require('node:test');",
             "const assert = require('node:assert/strict');",
@@ -70,6 +73,7 @@ function createFixture(requiredValidation = false, expectedRed = false) {
             ''
         ].join('\n'));
     }
+    fs.writeFileSync(workflowPath, `${JSON.stringify(workflow, null, 2)}\n`);
     fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# Codex fixture\n');
     fs.mkdirSync(path.join(repoRoot, '.agents/workflows'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, '.agents/workflows/start-task.md'), '# Start task fixture\n');

@@ -298,3 +298,37 @@ export {
     removeManagedTestTempDirectory,
     removeTempRepoWithRetry
 };
+
+export function seedCompletedAgentInitialization(repoRoot: string): void {
+    const bundle = path.join(repoRoot, 'garda-agent-orchestrator');
+    const runtimeRoot = path.join(bundle, 'runtime');
+    fs.mkdirSync(runtimeRoot, { recursive: true });
+    fs.mkdirSync(path.join(bundle, 'live'), { recursive: true });
+    const usage = path.join(bundle, 'live', 'USAGE.md');
+    if (!fs.existsSync(usage)) fs.writeFileSync(usage, '# Fixture usage\n');
+    fs.writeFileSync(path.join(runtimeRoot, 'agent-init-state.json'), JSON.stringify({
+        Version: 1,
+        UpdatedAt: '2026-05-17T00:00:00.000Z',
+        OrchestratorVersion: '1.1.0',
+        AssistantLanguage: 'English',
+        SourceOfTruth: 'Codex',
+        AssistantLanguageConfirmed: true,
+        ActiveAgentFilesConfirmed: true,
+        ProjectRulesUpdated: true,
+        SkillsPromptCompleted: true,
+        OrdinaryDocPathsConfirmed: true,
+        OrdinaryDocPaths: [],
+        VerificationPassed: true,
+        ManifestValidationPassed: true,
+        ActiveAgentFiles: ['AGENTS.md'],
+        LastSeededFullSuiteCommand: 'npm test',
+        ProjectMemoryInitialized: true,
+        ProjectMemoryValidated: true,
+        ProjectMemoryMode: 'strict',
+        ProjectMemoryDir: 'live/docs/project-memory',
+        ProjectMemoryReadFirst: ['live/docs/project-memory/README.md', 'live/docs/project-memory/compact.md'],
+        ProjectMemorySummaryRule: 'live/docs/agent-rules/15-project-memory.md',
+        ProjectMemoryBootstrapReport: 'runtime/project-memory/bootstrap-report.json',
+        ProjectMemoryWarnings: []
+    }, null, 2));
+}

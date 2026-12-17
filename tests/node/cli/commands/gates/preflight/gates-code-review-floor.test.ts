@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../../../task-test-selection-fixtures';
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -41,6 +42,7 @@ function classifyFixture(t: TestContext, profile: Profile, changes: Record<strin
     const repoRoot = createTempRepo(t);
     const taskId = 'T-code-floor';
     seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     seedTaskQueue(repoRoot, taskId, 'TODO', profile);
     const outputFiltersPath = writeBudgetOutputFilters(repoRoot);
     writeFile(repoRoot, 'garda-agent-orchestrator/live/config/profiles.json',

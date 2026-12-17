@@ -134,7 +134,7 @@ test('verify passes after removal and the headlines no longer hash the removed m
     const result = update(workspace, { skipVerify: false, verifyRunner });
     assert.equal(result.verifyStatus, 'PASS');
     assert.deepEqual(outcomes(result).map((entry) => entry.action), ['removed', 'removed']);
-    const verifyResult = runVerify({ targetRoot: workspace.projectRoot, sourceOfTruth: 'Claude', initAnswersPath: workspace.answersPath });
+    const verifyResult = runVerify({ targetRoot: workspace.projectRoot, sourceOfTruth: 'Codex', initAnswersPath: workspace.answersPath });
     assert.equal(verifyResult.passed, true, formatVerifyResult(verifyResult));
     assert.deepEqual(validateSkillPacks(workspace.bundleRoot).issues, []);
     assert.deepEqual(listSkillPacks(workspace.bundleRoot, { refreshHeadlines: false }).ignoredRetiredSkillDirectories, []);
@@ -306,7 +306,7 @@ test('a changed copy that cannot be moved back stays in staging, is reported as 
     assert.equal(staged.length, 1);
     assert.deepEqual(readTree(path.join(workspace.bundleRoot, 'runtime', 'retired-skill-removal', staged[0])), edited);
     assert.deepEqual(validateSkillPacks(workspace.bundleRoot).issues, [], 'index and headlines match live/skills');
-    const verifyResult = runVerify({ targetRoot: workspace.projectRoot, sourceOfTruth: 'Claude', initAnswersPath: workspace.answersPath });
+    const verifyResult = runVerify({ targetRoot: workspace.projectRoot, sourceOfTruth: 'Codex', initAnswersPath: workspace.answersPath });
     assert.equal(verifyResult.passed, true, formatVerifyResult(verifyResult));
 });
 

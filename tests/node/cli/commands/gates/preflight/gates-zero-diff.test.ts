@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -95,6 +96,7 @@ function createTempRepo(): string {
         '# code-review fixture\n',
         'utf8'
     );
+    seedCompletedAgentInitialization(root);
     seedRuleFiles(root);
     writeTestCompileFixture(root);
     const workflowConfig = buildDefaultWorkflowConfig();
@@ -158,10 +160,12 @@ function withDefaultTaskModeRouting<T extends { repoRoot?: string; provider?: un
 }
 
 function runEnterTaskMode(options: Parameters<typeof runEnterTaskModeCommand>[0]) {
-    return runEnterTaskModeCommand(withDefaultTaskModeRouting({
+    const result = runEnterTaskModeCommand(withDefaultTaskModeRouting({
         startBanner: 'Garda captures my mind',
         ...options
     }));
+    assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+    return result;
 }
 
 function seedRuleFiles(repoRoot: string): void {
@@ -328,6 +332,8 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
         provider_bridge_exists: providerBridgePath !== null,
         routed_to: routedTo,
         execution_provider_source: 'explicit_provider',
+        reviewer_subagent_launch_status: 'launchable',
+        can_launch_subagents: true,
         runtime_identity_status: 'resolved',
         start_task_router_path: '.agents/workflows/start-task.md',
         start_task_router_exists: true,

@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -231,6 +232,7 @@ function getInitializedTempRepoTemplate(): string {
     if (initializedTempRepoTemplate === null) {
         initializedTempRepoTemplate = createRunScopedTempRepo();
         ensureSkillsHeadlinesCurrent(path.join(initializedTempRepoTemplate, 'garda-agent-orchestrator'));
+        seedCompletedAgentInitialization(initializedTempRepoTemplate);
         writeProfilesConfig(initializedTempRepoTemplate);
         initializeGitRepo(initializedTempRepoTemplate);
     }
@@ -452,6 +454,7 @@ function seedRemediationRepoBase(repoRoot: string): void {
         fs.mkdirSync(skillRoot, { recursive: true });
         fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), `# ${skillId}\n\nReview fixture entrypoint.\n`, 'utf8');
     }
+    seedCompletedAgentInitialization(repoRoot);
     writeCurrentReviewCycleValidationSource(repoRoot);
     writeProfilesConfig(repoRoot);
 }

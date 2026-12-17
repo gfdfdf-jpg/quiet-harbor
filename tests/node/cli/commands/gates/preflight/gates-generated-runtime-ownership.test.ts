@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../gate-test-repo-bootstrap';
 import { runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../../../task-test-selection-fixtures';
 import * as compileGate from '../../../../../../src/gates/compile/compile-gate';
 import { describe, it, type TestContext } from 'node:test';
@@ -41,6 +42,7 @@ function createFixture(t: TestContext, prefix: string, state: GitState) {
     const original = `${prefix}/runtime/reviews/helper.js`;
     const target = state === 'rename' ? `${prefix}/runtime/reviews/renamed-helper.js` : original;
     seedInitAnswers(repoRoot);
+    seedCompletedAgentInitialization(repoRoot);
     seedTaskQueue(repoRoot, taskId, 'TODO', 'balanced');
     writeFile(repoRoot, 'garda-agent-orchestrator/live/config/profiles.json',
         fs.readFileSync(path.join(SOURCE_ROOT, 'template/config/profiles.json')));

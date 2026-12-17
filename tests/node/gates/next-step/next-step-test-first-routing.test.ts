@@ -1,3 +1,4 @@
+import { seedCompletedAgentInitialization } from '../../cli/commands/gate-test-repo-bootstrap';
 import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
 import { readNextStepCommandExecution } from '../../../../src/gates/next-step/next-step-command-execution';
 import { runFullSuiteValidationWithSelection as runFullSuiteValidationCommand } from '../../task-test-selection-fixtures';
@@ -204,6 +205,7 @@ function buildRecipeFixture(mode = 'failed', testPath = 'specifications/case', o
     fs.mkdirSync(path.join(bundle, 'live/config'), { recursive: true });
     const config = buildDefaultWorkflowConfig();
     if (options.navigation) {
+        seedCompletedAgentInitialization(repoRoot);
         const router = path.join(repoRoot, '.agents/workflows/start-task.md');
         fs.mkdirSync(path.dirname(router), { recursive: true });
         fs.writeFileSync(router, '# Fixture task router\nFollow next-step.\n');

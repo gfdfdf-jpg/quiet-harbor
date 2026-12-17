@@ -222,7 +222,7 @@ describe('runUpdate', () => {
             }
             fs.writeFileSync(path.join(projectRoot, 'CLAUDE.md'), `${MANAGED_START}\nPrevious guidance\n${MANAGED_END}\n`);
             runUpdate({ targetRoot: projectRoot, bundleRoot, initAnswersPath: answersPath, skipVerify: true, skipManifestValidation: true });
-            assert.equal(fs.readFileSync(path.join(projectRoot, 'CLAUDE.md'), 'utf8').trimEnd(), '@AGENTS.md');
+            assert.equal(fs.existsSync(path.join(projectRoot, 'CLAUDE.md')), false);
             assert.match(fs.readFileSync(path.join(projectRoot, 'AGENTS.md'), 'utf8'), /## Rule Routing/u);
             assert.equal(fs.existsSync(copilot), false);
             assert.equal(fs.readFileSync(junie, 'utf8'), customized);
@@ -2000,8 +2000,8 @@ describe('runUpdate', () => {
             assert.equal(capturedCalled, true, 'materializationRunner should receive update-provided init options');
             const capturedOptions = captured!;
             assert.equal(capturedOptions.claudeOrchestratorFullAccess, true);
-            assert.equal(capturedOptions.providerMinimalism, false);
-            assert.equal(capturedOptions.activeAgentFilesSeed, 'CLAUDE.md, AGENTS.md');
+            assert.equal(capturedOptions.providerMinimalism, true);
+            assert.equal(capturedOptions.activeAgentFilesSeed, 'AGENTS.md');
         } finally {
             removePathRecursive(projectRoot);
         }

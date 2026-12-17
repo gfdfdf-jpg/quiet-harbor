@@ -1123,6 +1123,7 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
     fs.writeFileSync(path.join(reviewsRoot, `${taskId}-handshake.json`), JSON.stringify({
         schema_version: 1,
         timestamp_utc: new Date().toISOString(),
+        can_launch_subagents: true,
         event_source: 'handshake-diagnostics',
         task_id: taskId,
         status: 'PASSED',
@@ -1136,6 +1137,7 @@ function writeHandshakeArtifact(repoRoot: string, taskId: string, provider = 'Co
         provider_bridge_exists: providerBridgePath !== null,
         routed_to: routedTo,
         execution_provider_source: 'explicit_provider',
+        reviewer_subagent_launch_status: 'launchable',
         runtime_identity_status: 'resolved',
         start_task_router_path: '.agents/workflows/start-task.md',
         start_task_router_exists: true,
