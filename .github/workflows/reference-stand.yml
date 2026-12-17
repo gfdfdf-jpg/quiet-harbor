@@ -7,12 +7,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: hosted-rc12-50178205877
+  group: hosted-rc12-repair-01
   cancel-in-progress: false
 
 jobs:
   ci:
-    name: Wait for CI 50178205877
+    name: Wait for CI repair-01
     runs-on: ubuntu-latest
     timeout-minutes: 330
     steps:
@@ -23,25 +23,26 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = gfdfdf-jpg/quiet-harbor
-          test "$GITHUB_REF" = refs/heads/codex/rc12-hosted-queue
+          test "$GITHUB_REF" = refs/heads/codex/rc12-repair-queue-01
           test "$GITHUB_RUN_ATTEMPT" = 1
-          echo "Waiting for https://github.com/$GITHUB_REPOSITORY/actions/runs/50178205877"
-          for i in {1..310}; do
-            if ! data=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/50178205877"); then
+          for run in 50184065488 50184072537 50184079836 50184087664 50184095114 50184102953 50184109821 50184116454 50184122760 50184129731 50184136589 50184143192 50184213305 50184219678 50184226532 50184234281; do
+            for i in {1..310}; do
+              if ! data=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run"); then
+                sleep 60
+                continue
+              fi
+              jq -e '.head_sha == "e02e244900516fee81ff721446f8249d8d0067c2" and
+                .head_branch == "codex/rc12-repair-01" and .event == "workflow_dispatch" and
+                .run_attempt == 1 and .path == ".github/workflows/ci.yml"' <<< "$data" >/dev/null
+              if [[ $(jq -r .status <<< "$data") == completed ]]; then
+                jq -e '.conclusion == "success"' <<< "$data"
+                continue 2
+              fi
               sleep 60
-              continue
-            fi
-            jq -e '.head_sha == "25f86b58fdb02a22c9776ca34a452a4607cc024a" and
-              .head_branch == "codex/rc12-validation-7d3d05b" and .event == "workflow_dispatch" and
-              .run_attempt == 1 and .path == ".github/workflows/ci.yml"' <<< "$data" >/dev/null
-            if [[ $(jq -r .status <<< "$data") == completed ]]; then
-              jq -e '.conclusion == "success"' <<< "$data"
-              exit 0
-            fi
-            sleep 60
+            done
+            echo "::error::Timed out waiting for $run"
+            exit 1
           done
-          echo "::error::Timed out waiting for CI"
-          exit 1
 
   linux:
     needs: ci

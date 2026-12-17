@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: 25f86b58fdb02a22c9776ca34a452a4607cc024a
+          ref: e02e244900516fee81ff721446f8249d8d0067c2
           fetch-depth: 0
           persist-credentials: false
       - name: Load pinned public test fixtures
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: 25f86b58fdb02a22c9776ca34a452a4607cc024a
+          ref: e02e244900516fee81ff721446f8249d8d0067c2
           fetch-depth: 0
           persist-credentials: false
       - name: Load pinned public test fixtures
@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: 25f86b58fdb02a22c9776ca34a452a4607cc024a
+          ref: e02e244900516fee81ff721446f8249d8d0067c2
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ needs.plan.outputs.node }}
