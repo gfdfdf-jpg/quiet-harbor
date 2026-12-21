@@ -461,7 +461,7 @@ export function readTaskEntryInitializationRefusal(repoRoot: string): string | n
         && !pathExists(path.join(bundle, 'bin', 'garda.js'))) return null;
     const readiness = getAgentInitializationReadinessSnapshot(repoRoot);
     if (!readiness.primaryInitializationComplete) {
-        return 'Primary initialization incomplete. Run Garda setup before starting a new task.';
+        return 'Primary initialization incomplete. Run Garda setup before starting a new task. If you used a custom answers path, reuse it with setup --init-answers-path and --preserve-agent-state to populate the default runtime answers.';
     }
     if (!readiness.agentInitializationPendingReasons.length) return null;
     if (readiness.agentInitializationPendingReason === 'PROJECT_MEMORY_PENDING'

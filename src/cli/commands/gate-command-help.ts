@@ -244,7 +244,7 @@ function buildPreflightGateHelpEntries(
         'handshake-diagnostics': {
             ...createSingleUsageEntry(
                 'Verify runtime identity, reviewer-subagent launchability, router presence, and CLI path before preflight.',
-                `${cliPrefix} gate handshake-diagnostics --can-launch-subagents "<yes|no>" --task-id "${TASK_ID_PLACEHOLDER}" --repo-root "."`,
+                `${cliPrefix} gate handshake-diagnostics --task-id "${TASK_ID_PLACEHOLDER}" --can-launch-subagents "<yes|no>" --repo-root "."`,
                 true
             )
         },
@@ -296,8 +296,9 @@ function buildPreflightGateHelpEntries(
         'restart-coherent-cycle': {
             ...createGateHelpEntry(
                 'Refresh preflight and downstream compile evidence for the current task after scope drift. This reruns the configured compile gate and can take the full project compile duration. Confirmation flags are required when re-entering protected task mode requires fresh operator approval; an ordinary unprotected restart does not require them. Pass --task-intent only for an intent the operator states: together with --operator-confirmed it records an operator-confirmed criteria change and every mandatory review repeats in FULL; without --task-intent the restart keeps the classified intent. After files changed past REVIEW_GATE_PASSED the restart starts a new review cycle and requires the user\'s approval (--review-restart-approved yes with the approval time); revert the change instead unless the user approves. Follow next-step for the applicable command.',
-                [`${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" [--task-intent "<operator-stated task intent>"] --changed-file "src/<file>" [--planned-changed-file "<operator-approved additional file>"] [--allow-plan-drift --allow-plan-drift-reason "<approved reason>"] [--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"] [--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp of the user approval>"] --repo-root "."`,
-                `${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" --resume-pending-scope "<request SHA-256 from next-step>" --repo-root "."`,
+                [`${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" [--can-launch-subagents yes|no] [--task-intent "<operator-stated task intent>"] --changed-file "src/<file>" [--planned-changed-file "<operator-approved additional file>"] [--allow-plan-drift --allow-plan-drift-reason "<approved reason>"] [--operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>"] [--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp of the user approval>"] --repo-root "."`,
+                `${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" --planned-changed-file "<related file>" --allow-plan-drift-reason "<test failure diagnosis JSON>" --repo-root "."`,
+                `${cliPrefix} gate restart-coherent-cycle --task-id "${TASK_ID_PLACEHOLDER}" [--can-launch-subagents yes|no] --resume-pending-scope "<request SHA-256 from next-step>" --repo-root "."`,
                 ],
                 true
             )
@@ -305,12 +306,12 @@ function buildPreflightGateHelpEntries(
         'restart-review-cycle': {
             ...createSingleUsageEntry(
                 'Refresh failed-review remediation evidence after a small blocker fix, requiring main-agent impact analysis and preserving review reuse boundaries.',
-                `${cliPrefix} gate restart-review-cycle --task-id "${TASK_ID_PLACEHOLDER}" --task-intent "<task summary>" --changed-file "src/<file>" --impact-analysis "${REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE}" [--allow-plan-drift --allow-plan-drift-reason "<approved reason>"] [--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp of the user approval>"] --repo-root "."`,
+                `${cliPrefix} gate restart-review-cycle --task-id "${TASK_ID_PLACEHOLDER}" [--can-launch-subagents yes|no] --task-intent "<task summary>" --changed-file "src/<file>" --impact-analysis "${REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE}" [--allow-plan-drift --allow-plan-drift-reason "<approved reason>"] [--review-restart-approved yes --review-restart-approved-at-utc "<ISO-8601 timestamp of the user approval>"] --repo-root "."`,
                 true
             )
         },
         'compile-gate': {
-            ...createGateHelpEntry('Run the mandatory compile/build/type-check commands selected by the guarded compile flow; selected task tests belong to task-test-validation.', [
+            ...createGateHelpEntry('Run the mandatory compile/build/type-check commands selected by the guarded compile flow; --compile-command adds a task-local build to the configured build when present; selected task tests belong to task-test-validation.', [
                 `${cliPrefix} gate compile-gate --task-id "${TASK_ID_PLACEHOLDER}" --preflight-path "${buildBundleRelativePath(bundleName, `runtime/reviews/${TASK_ID_PLACEHOLDER}-preflight.json`)}" --repo-root "."`,
                 `${cliPrefix} gate compile-gate --task-id "${TASK_ID_PLACEHOLDER}" --compile-command "<task-compile-command>" --repo-root "."`,
                 `${cliPrefix} gate compile-gate --task-id "${TASK_ID_PLACEHOLDER}" --compile-not-applicable-reason "<why this stack has no separate compile phase>" --repo-root "."`,
@@ -566,7 +567,7 @@ function buildLifecycleGateHelpEntries(
         },
         'human-commit': {
             ...createSingleUsageEntry(
-                'Commit completed and audited task scope. Authenticated ON needs no confirmation; OFF or missing authority requires --operator-confirmed yes and --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" from a fresh operator yes. Both modes retain task, staged-scope and post-commit audit checks.',
+                'Commit completed and audited task scope. Authenticated ON needs no confirmation; OFF or missing authority requires --operator-confirmed yes and --operator-confirmed-at-utc "<ISO-8601 timestamp of the answer>" from a fresh operator yes. For one explicitly approved out-of-task commit, replace --task-id with --operator-scope "refs/heads/<branch>:<HEAD commit>:<staged tree>" and pass both confirmation flags. Operator scope always needs a fresh yes and never records task acceptance.',
                 `${cliPrefix} gate human-commit --task-id "<task-id>" --message "<commit message>" --repo-root "."`,
                 false
             )
@@ -587,10 +588,12 @@ function buildLifecycleGateHelpEntries(
         },
         'task-reset': {
             ...createGateHelpEntry(
-                'Clear task runtime artifacts and explicitly choose whether the task returns to TODO for rerun or ends as DONE terminal discard. Requires --dry-run or --confirm guard.',
+                'Clear task runtime artifacts and explicitly choose whether the task returns to TODO for rerun or ends as DONE terminal discard. Requires --dry-run or --confirm guard. '
+                + 'When reset is disabled, preview with --dry-run. With fresh operator approval, --one-action authorizes only this reset and leaves the setting unchanged.',
                 [
                     `${cliPrefix} gate task-reset --task-id "${TASK_ID_PLACEHOLDER}" --reopen --dry-run --repo-root "."`,
                     `${cliPrefix} gate task-reset --task-id "${TASK_ID_PLACEHOLDER}" --reopen --confirm --repo-root "."`,
+                    `${cliPrefix} gate task-reset --task-id "${TASK_ID_PLACEHOLDER}" --reopen --one-action --confirm --operator-confirmed yes --operator-confirmed-at-utc "<ISO-8601 timestamp>" --repo-root "."`,
                     `${cliPrefix} gate task-reset --task-id "${TASK_ID_PLACEHOLDER}" --discard --confirm --repo-root "."`,
                     `${cliPrefix} gate task-reset --task-id "${TASK_ID_PLACEHOLDER}" --to-status "TODO" --confirm --repo-root "."`
                 ],

@@ -286,26 +286,38 @@ function failCarriedTargets(error: unknown): never {
         + ' Include each required target or declare its entrypoint mapping with --task-test-plan, then select again.');
 }
 
+/**
+ * One template clause per unchanged regression target. The changed path stays a placeholder:
+ * only the agent knows which changed task file a regression test really covers.
+ */
+function formatRelationshipTemplates(taskId: string, targets: readonly string[], taskFiles: readonly string[]): string {
+    return `Example clause${targets.length > 1 ? 's' : ''}: `
+        + targets.map(target => `"${taskId}: ${target} verifies <changed file path>"`).join('; ')
+        + (taskFiles.length ? `. Changed task files: ${taskFiles.join(', ')}.` : '.');
+}
+
 function validateRelevance(taskId: string, reason: string, targets: string[], taskFiles: string[], declaration: TaskValidationDeclaration = {}): void {
+    const unjustified = targets.filter(target => {
+        if (taskFiles.includes(target)) return false;
+        const explanations = [reason, ...(declaration.targets ?? []).filter(claim => claim.path === target).map(claim => claim.reason ?? '')];
+        return !explanations.flatMap(explanation => explanation.split(/[;\n]/u)).some(clause => clause.includes(target)
+            && taskFiles.some(file => clause.includes(file))
+            && /\b(?:asserts|covers|exercises|guards|validates|verifies)\b/iu.test(clause));
+    });
     if (reason.length < 20 || !reason.includes(taskId) || /<[^>]+>/u.test(reason)
         || !/\b(?:asserts|covers|exercises|guards|validates|verifies)\b/iu.test(reason)) {
         fail(`--reason must explain which current task behavior the selected tests cover: at least 20 characters, the task ID '${taskId}', `
             + 'one of the verbs asserts, covers, exercises, guards, validates or verifies, and no <placeholders>. '
-            + `Example: "${taskId}: <test path> verifies <changed file path>" with the real repository-relative paths.`);
+            + `Example: "${taskId}: <test path> verifies <changed file path>" with the real repository-relative paths.`
+            + (unjustified.length ? ' Each unchanged regression target also needs its own clause. '
+                + formatRelationshipTemplates(taskId, unjustified, taskFiles) : ''));
     }
-    for (const target of targets) {
-        if (taskFiles.includes(target)) continue;
-        const explanations = [reason, ...(declaration.targets ?? []).filter(claim => claim.path === target).map(claim => claim.reason ?? '')];
-        const justified = explanations.flatMap(explanation => explanation.split(/[;\n]/u)).some(clause => clause.includes(target)
-            && taskFiles.some(file => clause.includes(file))
-            && /\b(?:asserts|covers|exercises|guards|validates|verifies)\b/iu.test(clause));
-        if (!justified) {
-            const example = taskFiles.length ? `"${taskId}: ${target} verifies ${taskFiles[0]}"` : `"${taskId}: ${target} verifies <changed file path>"`;
-            fail(`unchanged regression target '${target}' needs an explicit relationship to a declared or current changed task file in --reason: `
-                + 'one clause (text between semicolons or line breaks) must contain the full repository-relative target path, the full path of a changed task file, '
-                + `and one of the verbs asserts, covers, exercises, guards, validates or verifies. Example clause: ${example}`
-                + (taskFiles.length ? `. Changed task files: ${taskFiles.join(', ')}.` : '.'));
-        }
+    if (unjustified.length) {
+        fail(`unchanged regression target${unjustified.length > 1 ? 's' : ''} ${unjustified.map(target => `'${target}'`).join(', ')} `
+            + `need${unjustified.length > 1 ? '' : 's'} an explicit relationship to a declared or current changed task file in --reason: `
+            + 'for each target, one clause (text between semicolons or line breaks) must contain the full repository-relative target path, '
+            + 'the full path of a changed task file it really covers, and one of the verbs asserts, covers, exercises, guards, validates or verifies. '
+            + formatRelationshipTemplates(taskId, unjustified, taskFiles));
     }
 }
 
@@ -381,9 +393,16 @@ export function resolveTaskTestSelectionAuthority(
     for (const target of targets) readTarget(root, target);
     const preflight = readCurrentPreflight(roots, taskId, bound.entryHash);
     const classification = getClassificationConfig(root);
+    const taskFiles = new Set([...bound.plannedFiles, ...preflight.changedFiles.map(changedPath)]);
     for (const target of targets) {
-        if (isClassifiedProductCodePath(target, classification))
-            fail(`product code '${target}' cannot be selected as a test target. Declare the real regression test with --focused-required-test-path <test-path> or --task-test-plan.`);
+        if (!isClassifiedProductCodePath(target, classification)) continue;
+        // Inline tests may share a production file. Keep its source role and require
+        // a symbolic command binding, which mandates independent semantic test review.
+        const mappings = (declaration.targets ?? []).filter(claim => claim.path === target);
+        if (!taskFiles.has(target) || !mappings.length
+            || mappings.some(claim => !claim.entrypoint || !claim.reason?.trim())) {
+            fail(`product code '${target}' cannot be selected as a test target without an explicit in-scope inline test mapping. Declare a separate regression test with --focused-required-test-path <test-path> or name the test command entrypoint and reason in --task-test-plan.`);
+        }
     }
     const reason = options.taskTestSelectionReason.trim();
     const recheck = preflight.recordedFailureRecheck;

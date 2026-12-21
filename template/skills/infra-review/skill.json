@@ -1,0 +1,11 @@
+{
+  "id": "infra-review",
+  "name": "Infrastructure Review",
+  "summary": "Review deployment, configuration and operational changes for rollout and recovery risks.",
+  "tags": ["core", "review", "infrastructure"],
+  "aliases": ["infra review", "deployment review"],
+  "references": [],
+  "cost_hint": "medium",
+  "priority": 100,
+  "autoload": "required_when_preflight_requires"
+}

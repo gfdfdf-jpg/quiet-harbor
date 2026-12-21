@@ -66,7 +66,7 @@ import {
     handleRecordReviewRouting
 } from '../../../../../../src/cli/commands/gate-review-handlers';
 import { buildEventIntegrityHash } from '../../../../../../src/gate-runtime/task-events-helpers';
-import { runFullSuiteValidationCommand, runIntermediateCommandCommand } from '../../../../../../src/cli/commands/gates';
+import { runClassifyChangeCommand, runFullSuiteValidationCommand, runIntermediateCommandCommand } from '../../../../../../src/cli/commands/gates';
 import { readTaskOwnedFocusedIntermediateEvidence } from '../../../../../../src/gates/review/focused-intermediate-evidence';
 import { readNativeCaseObligations } from '../../../../../../src/gates/review/native-case-semantics';
 import { readInterruptedCompileRecovery } from '../../../../../../src/cli/commands/gate-flows/recovery/recovery-flow-interrupted-coherent-cycle';
@@ -78,9 +78,327 @@ import { loadTaskFullSuiteConfig } from '../../../../../../src/gates/full-suite/
 import { splitCommandLine } from '../../../../../../src/core/command-line';
 import { buildFullSuiteValidationEvidence } from '../../../../../../src/gates/review-context/review-context-validation-evidence';
 import { runCliWithCapturedOutput } from '../../gate-test-cli-capture';
+import { readProtectedCoherentScope } from '../../../../../../src/core/auth/protected-coherent-scope';
 
 describe('cli/commands/gates – review-cycle restart suite', () => {
     const OPTIONAL_SKILL_HEADLINES_PATH = 'garda-agent-orchestrator/live/config/skills-headlines.json';
+
+    for (const staged of [false, true]) it('expands approved source work once for implementation, review and tests, staged=' + staged, async t => {
+        const repoRoot = createTempRepo(t);
+        const taskId = 'T-EXPAND-SOURCE';
+        const summary = 'Keep child completion checks consistent';
+        const original = 'src/gates/task-mode/task-mode-flow.ts';
+        const additions = ['src/gates/task-mode/task-mode-plan.ts', 'src/gates/next-step/next-step-closeout-routing.ts',
+            ...Array.from({ length: 5 }, (_, i) => 'tests/child-' + i + '.test.ts')];
+        seedRemediationRepoBase(repoRoot);
+        markAsSourceCheckout(repoRoot);
+        for (const file of [original, ...additions]) {
+            fs.mkdirSync(path.dirname(path.join(repoRoot, file)), { recursive: true });
+            fs.writeFileSync(path.join(repoRoot, file), 'export const original = true;\n');
+        }
+        writeWorkflowConfig(repoRoot);
+        writeProtectedControlPlaneManifest(repoRoot);
+        initializeGitRepo(repoRoot);
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot, 'Codex');
+        const entered = runEnterTaskMode({ repoRoot, taskId, taskSummary: summary, plannedChangedFiles: [original],
+            provider: 'Codex', orchestratorWork: true, operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+        assert.equal(entered.exitCode, 0, entered.outputLines.join('\n'));
+        loadTaskEntryRulePack(repoRoot, taskId);
+        runHandshakeForTask(repoRoot, taskId);
+        runShellSmokeForTask(repoRoot, taskId);
+        fs.appendFileSync(path.join(repoRoot, original), '// updated check\n');
+        if (staged) assert.equal(runGit(repoRoot, ['add', '--', original]).status, 0);
+        const preflightPath = path.join(getReviewsRoot(repoRoot), taskId + '-preflight.json');
+        const classified = runClassifyChangeCommand({ repoRoot, taskId, taskIntent: summary, outputPath: preflightPath,
+            ...(staged ? { useStaged: true, includeUntracked: false } : { changedFiles: [original] }), emitMetrics: false });
+        assert.equal(JSON.parse(classified.outputText).task_id, taskId);
+        const index = runGit(repoRoot, ['write-tree']).stdout;
+        if (staged) fs.writeFileSync(path.join(repoRoot, 'attachment.png'), 'unrelated');
+        loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+        const restart = (files: string[], preflight = fileSha256(preflightPath)) => runCliWithCapturedOutput([
+            'gate', 'restart-coherent-cycle', '--task-id', taskId,
+            ...files.flatMap(file => ['--planned-changed-file', file]),
+            '--allow-plan-drift-reason', JSON.stringify(Object.fromEntries(files.map(file => [file, {
+                preflight, reason: 'Child completion consistency', change: 'Use confirmed completion'
+            }]))), '--repo-root', '.'
+        ], { cwd: repoRoot });
+        const before = readTaskTimelineEvents(repoRoot, taskId);
+        assert.notEqual((await restart(additions, '0'.repeat(64))).exitCode, 0);
+        assert.notEqual((await restart(['garda-agent-orchestrator/src/entry.ts'])).exitCode, 0);
+        const busy = path.join(repoRoot, additions[0]);
+        const old = fs.readFileSync(busy);
+        fs.appendFileSync(busy, '// unrelated change\n');
+        assert.notEqual((await restart(additions)).exitCode, 0);
+        fs.writeFileSync(busy, old);
+        assert.deepEqual(readTaskTimelineEvents(repoRoot, taskId), before);
+        const result = await restart(additions);
+        assert.equal(result.exitCode, 0, [...result.logs, ...result.errors].join('\n'));
+        assert.deepEqual(getTaskModeEvidence(repoRoot, taskId).planned_changed_files.sort(), [original, ...additions].sort());
+        const entries = readTaskTimelineEvents(repoRoot, taskId).slice(before.length).filter(event => event.event_type === 'TASK_MODE_ENTERED');
+        assert.equal(entries.length, 1);
+        const proof = (entries[0].details as { coherent_scope_approval: Record<string, unknown> }).coherent_scope_approval;
+        assert.ok(proof.agent_scope_expansion);
+        assert.equal(runGit(repoRoot, ['write-tree']).stdout, index);
+        if (staged) assert.equal(fs.readFileSync(path.join(repoRoot, 'attachment.png'), 'utf8'), 'unrelated');
+        assert.equal(proof.approved_at_utc, undefined);
+    });
+
+    it('adds two clean tests after failed intermediate validation with unrelated work at entry', async t => {
+        const repoRoot = createTempRepo(t), taskId = 'T-VALIDATION', summary = 'Check stock changes';
+        const source = 'src/stock.cjs', tests = ['tests/stock.test.cjs', 'tests/store.test.cjs'];
+        seedRemediationRepoBase(repoRoot);
+        for (const file of [source, ...tests]) {
+            fs.mkdirSync(path.dirname(path.join(repoRoot, file)), { recursive: true });
+            fs.writeFileSync(path.join(repoRoot, file), 'module.exports = 1;\n');
+        }
+        fs.writeFileSync(path.join(repoRoot, 'package.json'), JSON.stringify({ scripts: {
+            validate: 'node -e "console.error(\'stock.test.cjs: reserve failed\');process.exit(1)"'
+        } }));
+        writeWorkflowConfig(repoRoot);
+        writeProtectedControlPlaneManifest(repoRoot);
+        initializeGitRepo(repoRoot);
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot, 'Codex');
+        fs.writeFileSync(path.join(repoRoot, 'unrelated.txt'), 'pending');
+        const entered = runEnterTaskMode({ repoRoot, taskId, taskSummary: summary, plannedChangedFiles: [source], provider: 'ExampleClient' });
+        assert.equal(entered.exitCode, 0, entered.outputLines.join('\n'));
+        loadTaskEntryRulePack(repoRoot, taskId);
+        runHandshakeForTask(repoRoot, taskId, 'ExampleClient');
+        runShellSmokeForTask(repoRoot, taskId, 'ExampleClient');
+        fs.appendFileSync(path.join(repoRoot, source), '// updated\n');
+        const preflightPath = path.join(getReviewsRoot(repoRoot), taskId + '-preflight.json');
+        runClassifyChangeCommand({ repoRoot, taskId, taskIntent: summary, outputPath: preflightPath,
+            changedFiles: [source], emitMetrics: false });
+        loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+        const failed = await runIntermediateCommandCommand({ repoRoot, taskId, preflightPath,
+            command: 'npm run validate', commandSource: 'validation' });
+        assert.notEqual(failed.exitCode, 0);
+        assert.match(failed.outputLines.join('\n'), /node .*garda\.js gate restart-coherent-cycle.*--repo-root "\.".*--planned-changed-file.*--allow-plan-drift-reason/u);
+        assert.match(failed.outputLines.join('\n'), /Omit --changed-file and --allow-plan-drift/u);
+        const restart = (observed: string) => runCliWithCapturedOutput([
+            'gate', 'restart-coherent-cycle', '--task-id', taskId,
+            ...tests.flatMap(file => ['--planned-changed-file', file]),
+            '--allow-plan-drift-reason', JSON.stringify(Object.fromEntries(tests.map(file => [file, {
+                test: tests[0], observed, reason: 'Wrong fixture', change: 'Use existing integration fixture'
+            }]))), '--repo-root', '.'
+        ], { cwd: repoRoot });
+        assert.notEqual((await restart('unknown case')).exitCode, 0);
+        const previousProvider = process.env.GARDA_EXECUTION_PROVIDER;
+        try {
+            process.env.GARDA_EXECUTION_PROVIDER = 'Codex';
+            const result = await restart('reserve failed');
+            assert.equal(result.exitCode, 0, [...result.logs, ...result.errors].join('\n'));
+            assert.equal(getTaskModeEvidence(repoRoot, taskId).provider, 'ExampleClient');
+        } finally {
+            if (previousProvider === undefined) delete process.env.GARDA_EXECUTION_PROVIDER;
+            else process.env.GARDA_EXECUTION_PROVIDER = previousProvider;
+        }
+        assert.deepEqual(getTaskModeEvidence(repoRoot, taskId).planned_changed_files.sort(), [source, ...tests].sort());
+        assert.equal(fs.readFileSync(path.join(repoRoot, 'unrelated.txt'), 'utf8'), 'pending');
+    });
+
+    it('widens one failed mandatory test cycle for its diagnosed ordinary source, without granting protected scope', async t => {
+        const taskId = 'T-REPAIR-SCOPE';
+        const repoRoot = createTempRepo(t);
+        const source = 'src/app.cjs';
+        const otherSource = 'src/other.cjs';
+        const protectedSource = 'src/cli/commands/gate-flows/recovery/recovery-flow-coherent-cycle.ts';
+        const test = 'tests/repair-scope.test.cjs';
+        const summary = 'Validate application behavior after a selected failure';
+        seedRemediationRepoBase(repoRoot);
+        markAsSourceCheckout(repoRoot);
+        fs.mkdirSync(path.join(repoRoot, path.dirname(protectedSource)), { recursive: true });
+        const cleanSource = 'module.exports = 1;\r\n';
+        // The explicit unset state is inert; the route refuses normalization for any declared filter.
+        fs.writeFileSync(path.join(repoRoot, '.gitattributes'),
+            source + ' text eol=crlf\n' + otherSource + ' text eol=crlf -filter\n');
+        fs.writeFileSync(path.join(repoRoot, source), cleanSource);
+        fs.writeFileSync(path.join(repoRoot, otherSource), 'module.exports = 7;\r\n');
+        fs.writeFileSync(path.join(repoRoot, protectedSource), 'export const recovery = true;\n');
+        fs.writeFileSync(path.join(repoRoot, test), '// New regression is added after task entry.\n');
+        const configPath = writeWorkflowConfig(repoRoot);
+        const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        config.full_suite_validation = { ...config.full_suite_validation, enabled: true,
+            placement: 'after_compile_before_reviews', command: 'node --test --test-reporter=tap ' + test };
+        fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+        writeProtectedControlPlaneManifest(repoRoot);
+        initializeGitRepo(repoRoot);
+        fs.chmodSync(path.join(repoRoot, source), 0o755);
+        runGit(repoRoot, ['update-index', '--chmod=+x', '--', source]);
+        runGit(repoRoot, ['commit', '-m', 'test fixture: track the ordinary runtime source as executable']);
+        assert.match(runGit(repoRoot, ['ls-tree', 'HEAD', '--', source]).stdout, /^100755 blob /u);
+        assert.equal(fs.readFileSync(path.join(repoRoot, source), 'utf8'), cleanSource);
+        assert.equal(runGit(repoRoot, ['show', 'HEAD:' + source]).stdout, 'module.exports = 1;\n');
+        assert.equal(runGit(repoRoot, ['status', '--porcelain', '--', source, otherSource]).stdout.trim(), '');
+        assert.match(runGit(repoRoot, ['check-attr', '--all', '--', otherSource]).stdout, /src\/other\.cjs: filter: unset/u);
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot, 'Codex');
+        const entered = runEnterTaskMode({ repoRoot, taskId, taskSummary: summary, plannedChangedFiles: [test], provider: 'Codex' });
+        assert.equal(entered.exitCode, 0, entered.outputLines.join('\n'));
+        loadTaskEntryRulePack(repoRoot, taskId);
+        runHandshakeForTask(repoRoot, taskId);
+        runShellSmokeForTask(repoRoot, taskId);
+        const setupFailureKey = 'GARDA_TEST_FIXTURE_PRE_TEST_FAILURE';
+        const testSource = "if (process.env." + setupFailureKey + " === 'yes') process.exit(9);\n"
+            + "require('node:test').test('application value', () => require('node:assert/strict').equal(require('../src/app.cjs'), 2));\n";
+        fs.writeFileSync(path.join(repoRoot, test), testSource);
+        const preflightPath = runExplicitPreflight(repoRoot, taskId, summary, [test]);
+        loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+        const compile = await runCompileGateCommand({ repoRoot, taskId, preflightPath, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        const restart = (files: string[], reason?: string, ...args: string[]) => runCliWithCapturedOutput([
+            'gate', 'restart-coherent-cycle', '--task-id', taskId, ...args,
+            ...files.flatMap(file => ['--planned-changed-file', file]),
+            ...(reason ? ['--allow-plan-drift-reason', reason] : []), '--repo-root', '.'
+        ], { cwd: repoRoot });
+        async function expectRefused(files: string[], reason: string | undefined, cue: RegExp) {
+            const before = readTaskTimelineEvents(repoRoot, taskId);
+            const refused = await restart(files, reason);
+            assert.notEqual(refused.exitCode, 0);
+            assert.match([...refused.logs, ...refused.errors].join('\n'), cue);
+            assert.deepEqual(readTaskTimelineEvents(repoRoot, taskId), before);
+        }
+        const claim = (candidate: string, testFile = test, explanation = 'The application value assertion expects <2> but the module returned <1>.',
+            observed = 'application value', change = 'Return the expected application value from this module.') =>
+            JSON.stringify({ [candidate]: { test: testFile, observed, reason: explanation, change } });
+        const reason = claim(source);
+        await expectRefused([source], reason, /current.*failed.*task.test/iu);
+        const nestedContext = process.env.NODE_TEST_CONTEXT;
+        const setupFailure = process.env[setupFailureKey];
+        try {
+            delete process.env.NODE_TEST_CONTEXT;
+            selectConfiguredTaskTests(repoRoot, taskId, preflightPath);
+            process.env[setupFailureKey] = 'yes';
+            const setupOnly = await runFullSuiteValidationCommand({ repoRoot, taskId, preflightPath });
+            assert.equal(setupOnly.exitCode, EXIT_GATE_FAILURE, setupOnly.outputText);
+            await expectRefused([source], reason, /executed selected test failure/iu);
+            delete process.env[setupFailureKey];
+            const failed = await runFullSuiteValidationCommand({ repoRoot, taskId, preflightPath });
+            assert.equal(failed.exitCode, EXIT_GATE_FAILURE, failed.outputText);
+        } finally {
+            if (setupFailure === undefined) delete process.env[setupFailureKey];
+            else process.env[setupFailureKey] = setupFailure;
+            if (nestedContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+            else process.env.NODE_TEST_CONTEXT = nestedContext;
+        }
+        await expectRefused([source], undefined, /operator|not required/iu);
+        await expectRefused([source], claim(source, test, '................'), /diagnos.*path/iu);
+        await expectRefused([protectedSource], claim(protectedSource), /protected/iu);
+        await expectRefused([source], claim(source + '.extra'), /diagnos.*path/iu);
+        await expectRefused([source, otherSource], claim(source, test,
+            'Fix the wrong application value. ' + otherSource + ' is mentioned but has no repair.'), /diagnos.*path/iu);
+        await expectRefused([source], claim(source, 'tests/unrelated.test.cjs'), /exact selected test target/iu);
+        await expectRefused([source], claim(source, test, 'A request note, with no attested observation.', 'some other case'),
+            /observed assertion failure/iu);
+        await expectRefused([source], claim(source, test, 'A request note, with no proposed repair.', 'application value', ''),
+            /diagnos.*path/iu);
+        // Synthetic empty Git config keys have no executable; observe the real read-only probe's isolation.
+        runGit(repoRoot, ['config', '--local', 'filter.garda-fixture.clean', '']);
+        runGit(repoRoot, ['config', '--local', 'filter.garda-fixture.process', '']);
+        const gitTraceKey = 'GIT_TRACE2_EVENT';
+        const previousTrace = process.env[gitTraceKey];
+        const gitTrace = path.join(getOrchestratorRoot(repoRoot), 'runtime', 'auto-scope-git-trace.jsonl');
+        try {
+            process.env[gitTraceKey] = gitTrace;
+            await expectRefused([otherSource], claim(otherSource), /tracked baseline after safe Git normalization/iu);
+        } finally {
+            if (previousTrace === undefined) delete process.env[gitTraceKey];
+            else process.env[gitTraceKey] = previousTrace;
+        }
+        const gitStarts = fs.readFileSync(gitTrace, 'utf8').trim().split(/\r?\n/u)
+            .map(line => JSON.parse(line) as { event: string; argv?: string[] });
+        const isolatedDiffs = gitStarts.filter(event => event.event === 'start'
+            && event.argv?.includes('diff') && event.argv.includes('--no-ext-diff'));
+        assert.equal(isolatedDiffs.length, 2);
+        assert.equal(isolatedDiffs.filter(event => event.argv?.includes('--cached')).length, 1);
+        assert.ok(isolatedDiffs.every(event => event.argv?.includes('filter.garda-fixture.clean=')
+            && event.argv.includes('filter.garda-fixture.process=') && event.argv.includes('core.fsmonitor=false')));
+        for (const flag of ['assume-unchanged', 'skip-worktree']) {
+            runGit(repoRoot, ['update-index', '--' + flag, '--', otherSource]);
+            try {
+                await expectRefused([source], reason, /hidden index flags/iu);
+            } finally {
+                runGit(repoRoot, ['update-index', '--no-' + flag, '--', otherSource]);
+            }
+        }
+        // A metadata-only gitlink has no nested checkout. The probe must refuse before any nested status read.
+        const gitlink = 'fixture-gitlink';
+        const gitlinkObject = runGit(repoRoot, ['rev-parse', 'HEAD']).stdout.trim();
+        runGit(repoRoot, ['update-index', '--add', '--cacheinfo', '160000,' + gitlinkObject + ',' + gitlink]);
+        try {
+            await expectRefused([source], reason, /gitlinks require the existing operator path/iu);
+        } finally {
+            runGit(repoRoot, ['update-index', '--force-remove', '--', gitlink]);
+        }
+        fs.writeFileSync(path.join(repoRoot, source), 'module.exports = 9;\r\n');
+        await expectRefused([source], reason, /outside the current task|workspace/iu);
+        fs.writeFileSync(path.join(repoRoot, source), cleanSource);
+        const unrelated = path.join(repoRoot, 'foreign.cjs');
+        fs.writeFileSync(unrelated, 'module.exports = 9;\n');
+        await expectRefused([source], reason, /outside the current task|workspace/iu);
+        fs.unlinkSync(unrelated);
+        fs.appendFileSync(path.join(repoRoot, test), '// Scope bytes changed after the failure.\n');
+        await expectRefused([source], reason, /current|stale|changed/iu);
+        fs.writeFileSync(path.join(repoRoot, test), testSource);
+        const failedEvent = readTaskTimelineEvents(repoRoot, taskId)
+            .filter(event => event.event_type === 'FULL_SUITE_VALIDATION_FAILED').at(-1);
+        const failedEventSha = (failedEvent?.integrity as Record<string, unknown> | undefined)?.event_sha256;
+        assert.match(String(failedEventSha), /^[a-f0-9]{64}$/u);
+        const failurePath = path.join(getReviewsRoot(repoRoot), taskId + '-full-suite-validation.json');
+        const failureArtifactSha = fileSha256(failurePath);
+        assert.equal(failureArtifactSha, (failedEvent?.details as Record<string, unknown> | undefined)?.artifact_sha256);
+        const candidateSha = fileSha256(path.join(repoRoot, source));
+        const retainedFailure = fs.readFileSync(failurePath);
+        try {
+            // Same decoded mandatory failure and source bytes, but not the artifact signed by the native event.
+            fs.appendFileSync(failurePath, '\n');
+            await expectRefused([source], reason, /requires an executed selected test failure with the current task and workspace binding/iu);
+        } finally {
+            fs.writeFileSync(failurePath, retainedFailure);
+        }
+        const interrupted = await restart([source], reason, '--can-launch-subagents', 'no');
+        assert.equal(interrupted.exitCode, EXIT_GATE_FAILURE, [...interrupted.logs, ...interrupted.errors].join('\n'));
+        const pending = readProtectedCoherentScope(repoRoot, taskId);
+        assert.ok(pending && !pending.revoked_by_reset && !pending.ended_by);
+        const resume = ['gate', 'restart-coherent-cycle', '--task-id', taskId, '--resume-pending-scope',
+            String(pending.admission.request_sha256), '--can-launch-subagents', 'yes', '--repo-root', '.'];
+        const changed = await runCliWithCapturedOutput([...resume, '--planned-changed-file', 'other.ts'], { cwd: repoRoot });
+        assert.notEqual(changed.exitCode, 0);
+        const reopened = await runCliWithCapturedOutput(resume, { cwd: repoRoot });
+        assert.equal(reopened.exitCode, 0, [...reopened.logs, ...reopened.errors].join('\n'));
+        assert.match(reopened.logs.join('\n'), /COHERENT_CYCLE_RESTARTED/u);
+        assert.deepEqual(getTaskModeEvidence(repoRoot, taskId).planned_changed_files, [source, test]);
+        const events = readTaskTimelineEvents(repoRoot, taskId);
+        const entry = events.filter(event => event.event_type === 'TASK_MODE_ENTERED').at(-1);
+        const approval = (entry?.details as { coherent_scope_approval?: Record<string, unknown> } | undefined)?.coherent_scope_approval;
+        assert.ok(approval);
+        assert.deepEqual(approval.added_files, [source]);
+        assert.deepEqual(approval.agent_task_test_repair, {
+            authority: 'agent_task_test_repair',
+            reason,
+            failure_event_sha256: failedEventSha,
+            failure_artifact_sha256: failureArtifactSha,
+            candidate_content_sha256: { [source]: candidateSha }
+        });
+        assert.equal(Object.hasOwn(approval, 'approved_at_utc'), false);
+        assert.equal(events.filter(event => event.event_type === 'TASK_MODE_ENTERED').length, 2);
+        fs.writeFileSync(path.join(repoRoot, source), 'module.exports = 2;\r\n');
+        const refreshed = runExplicitPreflight(repoRoot, taskId, summary, [source, test]);
+        loadPostPreflightRulePack(repoRoot, taskId, refreshed);
+        const recompile = await runCompileGateCommand({ repoRoot, taskId, preflightPath: refreshed, emitMetrics: false });
+        assert.equal(recompile.exitCode, 0, recompile.outputLines.join('\n'));
+        try {
+            delete process.env.NODE_TEST_CONTEXT;
+            selectConfiguredTaskTests(repoRoot, taskId, refreshed);
+            assert.deepEqual(loadTaskFullSuiteConfig(repoRoot, taskId).selection.targets, [test]);
+            const passed = await runFullSuiteValidationCommand({ repoRoot, taskId, preflightPath: refreshed });
+            assert.equal(passed.exitCode, 0, passed.outputText);
+        } finally {
+            if (nestedContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+            else process.env.NODE_TEST_CONTEXT = nestedContext;
+        }
+    });
     function seedRemediationRepoBase(repoRoot: string): void {
         seedRemediationRepoBaseWithoutProfiles(repoRoot);
         fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
@@ -1120,6 +1438,28 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             changedFiles
         );
         loadPostPreflightRulePack(repoRoot, taskId, initialPreflightPath);
+        const nodeTestContext = process.env.NODE_TEST_CONTEXT;
+        const runFocused = async (preflightPath: string) => {
+            try {
+                delete process.env.NODE_TEST_CONTEXT;
+                for (let index = 0; index < selectors.length; index++) {
+                    const selector = selectors[index];
+                    const focusedTest = focusedTests[index];
+                    const result = await runIntermediateCommandCommand({
+                        repoRoot, taskId, preflightPath, commandSource: 'targeted-test',
+                        command: 'node --test --test-name-pattern=' + selector + ' ' + focusedTest,
+                        selectedCases: [{ source: focusedTest, case_id: selector, selector }]
+                    });
+                    assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+                }
+            } finally {
+                if (nodeTestContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+                else process.env.NODE_TEST_CONTEXT = nodeTestContext;
+            }
+        };
+        const scopeContent = (preflightPath: string) => JSON.parse(fs.readFileSync(preflightPath, 'utf8')).metrics.scope_content_sha256;
+        const initialScopeContent = scopeContent(initialPreflightPath);
+        if (drift) await runFocused(initialPreflightPath);
         const initialCompile = await runCompileGateCommand({
             repoRoot,
             taskId,
@@ -1130,6 +1470,10 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             ...(drift ? { allowPlanDrift: true, allowPlanDriftReason: driftReason } : {})
         });
         assert.equal(initialCompile.exitCode, 0, initialCompile.outputLines.join('\n'));
+        if (drift) {
+            const healthy = resolveNextStep({ repoRoot, taskId });
+            assert.ok(!healthy.commands.some(entry => /\brestart-(?:coherent|review)-cycle\b/u.test(entry.command)), healthy.reason);
+        }
 
         const enterRestart = runEnterTaskMode({
             repoRoot,
@@ -1159,6 +1503,10 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             'Resume interrupted coherent restart',
             changedFiles
         );
+        if (drift) {
+            assert.ok(initialScopeContent);
+            assert.equal(scopeContent(recoveredPreflightPath), initialScopeContent);
+        }
         loadPostPreflightRulePack(repoRoot, taskId, recoveredPreflightPath);
         const compileOptions = { repoRoot, taskId, preflightPath: recoveredPreflightPath, commandsPath,
             outputFiltersPath, emitMetrics: false };
@@ -1174,23 +1522,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             assert.equal(failed.exitCode, EXIT_GATE_FAILURE, failed.outputLines.join('\n'));
             assert.match(failed.outputLines.join('\n'), /Plan drift detected/u);
         }
-        const nodeTestContext = process.env.NODE_TEST_CONTEXT;
-        try {
-            delete process.env.NODE_TEST_CONTEXT;
-            for (let index = 0; index < selectors.length; index++) {
-                const selector = selectors[index];
-                const focusedTest = focusedTests[index];
-                const result = await runIntermediateCommandCommand({
-                    repoRoot, taskId, preflightPath: recoveredPreflightPath, commandSource: 'targeted-test',
-                    command: 'node --test --test-name-pattern=' + selector + ' ' + focusedTest,
-                    selectedCases: [{ source: focusedTest, case_id: selector, selector }]
-                });
-                assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
-            }
-        } finally {
-            if (nodeTestContext === undefined) delete process.env.NODE_TEST_CONTEXT;
-            else process.env.NODE_TEST_CONTEXT = nodeTestContext;
-        }
+        await runFocused(recoveredPreflightPath);
         const recoveredCompile = await runCompileGateCommand({ ...compileOptions,
             ...(drift ? { allowPlanDrift: true, allowPlanDriftReason: driftReason } : {}) });
         assert.equal(recoveredCompile.exitCode, 0, recoveredCompile.outputLines.join('\n'));
@@ -1201,6 +1533,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             assert.equal(selectedBefore?.status, 'current');
             const navigation = resolveNextStep({ repoRoot, taskId });
             assert.equal(navigation.next_gate, 'restart-coherent-cycle', navigation.reason);
+            assert.match(navigation.reason, /no persisted restart-completed event/u);
             restartArguments = splitCommandLine(navigation.commands[0].command);
             assert.ok(!restartArguments.includes('--allow-plan-drift'), 'the restart must reuse bound evidence, not apply the override to a fresh compile');
             try {
@@ -1419,7 +1752,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.match(restartResult.outputLines.join('\n'), /COHERENT_CYCLE_RESTARTED/u);
         const compileEvidence = JSON.parse(
             fs.readFileSync(path.join(getReviewsRoot(repoRoot), `${taskId}-compile-gate.json`), 'utf8')
-        ) as Record<string, any>;
+        ) as { compile_generated_protected_artifacts?: { changed_files: string[]; entries: { after_sha256: string }[] } };
         assert.deepEqual(
             compileEvidence.compile_generated_protected_artifacts?.changed_files,
             [manifestFile]
@@ -1762,6 +2095,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             '```'
         ].join('\n'), 'utf8');
 
+        runHandshakeForTask(repoRoot, taskId);
         const restartResult = await runRestartCoherentCycleCommand({
             repoRoot,
             taskId,
@@ -1787,7 +2121,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('a coherent restart re-enters as the provider that runs it, not the saved one', async () => {
+    it('a coherent restart retains the task opener and capability despite another client environment', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-903a-restart-coherent-cycle-provider-takeover';
         fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'TASK.md\ngarda-agent-orchestrator/runtime/\n', 'utf8');
@@ -1865,18 +2199,13 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             '```'
         ].join('\n'), 'utf8');
 
-        // Claude takes over the task Codex entered.
+        runHandshakeForTask(repoRoot, taskId);
         const previousProvider = process.env.GARDA_EXECUTION_PROVIDER;
         process.env.GARDA_EXECUTION_PROVIDER = 'Claude';
         let restartResult: Awaited<ReturnType<typeof runRestartCoherentCycleCommand>>;
         try {
             restartResult = await runRestartCoherentCycleCommand({
-                repoRoot,
-                taskId,
-                preflightPath,
-                commandsPath,
-                outputFiltersPath,
-                emitMetrics: false
+                repoRoot, taskId, preflightPath, commandsPath, outputFiltersPath, emitMetrics: false
             });
         } finally {
             if (previousProvider === undefined) delete process.env.GARDA_EXECUTION_PROVIDER;
@@ -1886,14 +2215,58 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
         assert.match(restartResult.outputLines.join('\n'), /COHERENT_CYCLE_RESTARTED/);
 
         const refreshedTaskModeArtifact = JSON.parse(fs.readFileSync(taskModePath, 'utf8')) as Record<string, unknown>;
-        assert.equal(refreshedTaskModeArtifact.provider, 'Claude');
-        assert.notEqual(refreshedTaskModeArtifact.routed_to, 'AGENTS.md', 'the previous provider route is not carried over');
+        assert.equal(refreshedTaskModeArtifact.provider, 'Codex');
+        assert.equal(refreshedTaskModeArtifact.routed_to, 'AGENTS.md');
         const events = readTaskTimelineEvents(repoRoot, taskId);
         const handshake = [...events].reverse().find((event) => event.event_type === 'HANDSHAKE_DIAGNOSTICS_RECORDED');
         assert.ok(handshake, 'the restart reran handshake diagnostics');
-        assert.equal((handshake.details as Record<string, unknown>).provider, 'Claude');
+        assert.equal((handshake.details as Record<string, unknown>).provider, 'Codex');
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
+    it('resumes an approved pending scope with its recorded provider despite changed session markers', async t => {
+        const taskId = 'T-903a-pending-provider';
+        const { repoRoot, commandsPath, outputFiltersPath } = prepareProtectedCoherentRestartFixture(taskId);
+        t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        const source = 'src/app.ts';
+        fs.appendFileSync(path.join(repoRoot, source), 'export const updated = true;\n');
+        const preflightPath = runExplicitPreflight(repoRoot, taskId,
+            'Restart a protected coherent cycle after recovery routing', [source]);
+        loadPostPreflightRulePack(repoRoot, taskId, preflightPath);
+        const previousProvider = process.env.GARDA_EXECUTION_PROVIDER;
+        try {
+            process.env.GARDA_EXECUTION_PROVIDER = 'Claude';
+            const interrupted = await runRestartCoherentCycleCommand({
+                repoRoot, taskId, preflightPath, commandsPath, outputFiltersPath, changedFiles: [source],
+                plannedChangedFiles: [source, 'src/companion.ts'], taskIntent: 'Complete an approved recovery scope',
+                canLaunchSubagents: '', operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString(), emitMetrics: false
+            });
+            assert.equal(interrupted.exitCode, EXIT_GATE_FAILURE, interrupted.outputLines.join('\n'));
+            assert.match(interrupted.outputLines.join('\n'), /--can-launch-subagents/u);
+            const pending = readProtectedCoherentScope(repoRoot, taskId);
+            assert.ok(pending && !pending.revoked_by_reset && !pending.ended_by);
+            const declaration = await runCliWithCapturedOutput([
+                'gate', 'handshake-diagnostics', '--task-id', taskId, '--provider', 'Codex',
+                '--can-launch-subagents', 'yes', '--repo-root', '.'
+            ], { cwd: repoRoot });
+            assert.equal(declaration.exitCode, 0, [...declaration.logs, ...declaration.errors].join('\n'));
+
+            process.env.GARDA_EXECUTION_PROVIDER = 'AnotherClient';
+            const resumed = await runRestartCoherentCycleCommand({
+                repoRoot, taskId, resumePendingScope: String(pending.admission.request_sha256)
+            });
+            assert.equal(resumed.exitCode, 0, resumed.outputLines.join('\n'));
+            assert.match(resumed.outputLines.join('\n'), /COHERENT_CYCLE_RESTARTED/u);
+            assert.equal(getTaskModeEvidence(repoRoot, taskId).provider, 'Codex');
+            const events = readTaskTimelineEvents(repoRoot, taskId);
+            assert.equal(events.filter(event => event.event_type === 'TASK_MODE_ENTERED').length, 2);
+            const smoke = [...events].reverse().find(event => event.event_type === 'SHELL_SMOKE_PREFLIGHT_RECORDED');
+            assert.equal((smoke?.details as Record<string, unknown> | undefined)?.provider, 'Codex');
+        } finally {
+            if (previousProvider === undefined) delete process.env.GARDA_EXECUTION_PROVIDER;
+            else process.env.GARDA_EXECUTION_PROVIDER = previousProvider;
+        }
     });
 
     it('restart-review-cycle reuses the latest coherent restart floor for legacy task-mode artifacts after an older review pass', { concurrency: false }, async () => {
@@ -2102,6 +2475,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             taskSummary: 'Replay prior git_auto scope as explicit changed files during cycle restart'
         });
 
+        runHandshakeForTask(repoRoot, taskId);
         const restartResult = await runRestartCoherentCycleCommand({
             repoRoot,
             taskId,
@@ -2186,6 +2560,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             taskSummary: 'Replay zero-diff git_auto scope during cycle restart'
         });
 
+        runHandshakeForTask(repoRoot, taskId);
         const restartResult = await runRestartCoherentCycleCommand({
             repoRoot,
             taskId,
@@ -2265,6 +2640,7 @@ describe('cli/commands/gates – review-cycle restart suite', () => {
             emitMetrics: false
         });
 
+        runHandshakeForTask(repoRoot, taskId);
         const restartResult = await runRestartCoherentCycleCommand({
             repoRoot,
             taskId,

@@ -7,6 +7,7 @@ import { prepareOperatorTaskIntentUpdate, recordOperatorTaskIntentUpdate } from 
 import { classifyChange, getClassificationConfig } from '../../../../src/gates/preflight/classify-change';
 import { buildTaskCriteria, buildTaskCriteriaMarkdown } from '../../../../src/gates/review-context/review-context-task-criteria';
 import { joinOrchestratorPath } from '../../../../src/core/orchestrator-paths';
+import { readOptionalMarkdownWorkingPlan, resolveMarkdownWorkingPlanPath } from '../../../../src/gates/task-mode/task-mode-plan';
 import { assessTrustBoundaryAnalysisApplicability } from '../../../../src/core/trust-boundary-analysis';
 
 import {
@@ -73,6 +74,20 @@ test('task criteria: row bookkeeping, other rows and whitespace do not change th
     assert.equal(hasTaskCriteriaChanged(before, binding(repoRoot)), false);
     fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [...HEADER, row({ title: '  Change the status renderer ' }), ''].join('\r\n'));
     assert.equal(hasTaskCriteriaChanged(before, binding(repoRoot, 'Change the status renderer  ')), false);
+}));
+
+test('a pause reason belongs in the working plan, not the criteria reviewed for the active attempt', () => withRepo((repoRoot, write) => {
+    const active = { status: 'IN_REVIEW', notes: 'Keep the API.' };
+    write([row(active)]);
+    const before = binding(repoRoot);
+    const workingPlan = resolveMarkdownWorkingPlanPath(repoRoot, before.task_id);
+    fs.mkdirSync(path.dirname(workingPlan), { recursive: true });
+    const pauseReason = 'Waiting for the original report.';
+    fs.writeFileSync(workingPlan, pauseReason);
+    assert.equal(readOptionalMarkdownWorkingPlan(repoRoot, before.task_id)?.byte_count, Buffer.byteLength(pauseReason));
+    assert.deepEqual(binding(repoRoot), before);
+    write([row({ ...active, notes: `${active.notes} ${pauseReason}` })]);
+    assert.equal(hasTaskCriteriaChanged(before, binding(repoRoot)), true);
 }));
 
 test('task criteria: title, notes and case are criteria; intent wording is audited separately', () => withRepo((repoRoot, write) => {

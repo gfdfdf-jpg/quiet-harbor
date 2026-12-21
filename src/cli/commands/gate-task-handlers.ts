@@ -218,6 +218,7 @@ export async function handleBindRulePackToPreflight(gateArgv: string[]): Promise
 export async function handleRestartCoherentCycle(gateArgv: string[]): Promise<void> {
     const defs = {
         '--resume-pending-scope': { key: 'resumePendingScope', type: 'string' },
+        '--can-launch-subagents': { key: 'canLaunchSubagents', type: 'string' },
         '--task-id': { key: 'taskId', type: 'string' },
         '--task-mode-path': { key: 'taskModePath', type: 'string' },
         '--preflight-path': { key: 'preflightPath', type: 'string' },
@@ -247,6 +248,7 @@ export async function handleRestartCoherentCycle(gateArgv: string[]): Promise<vo
 
 export async function handleRestartReviewCycle(gateArgv: string[]): Promise<void> {
     const defs = {
+        '--can-launch-subagents': { key: 'canLaunchSubagents', type: 'string' },
         '--task-id': { key: 'taskId', type: 'string' },
         '--task-mode-path': { key: 'taskModePath', type: 'string' },
         '--preflight-path': { key: 'preflightPath', type: 'string' },

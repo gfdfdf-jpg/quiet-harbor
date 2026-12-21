@@ -165,6 +165,7 @@ export interface FullSuiteValidationResult {
     failure_chunks: string[][];
     out_of_scope_failure_policy: OutOfScopeFailurePolicy;
     out_of_scope_failure_detected: boolean;
+    in_scope_failure_detected?: boolean;
     out_of_scope_failure_refs?: string[];
     out_of_scope_failed_tests?: Array<{ file: string; name: string }>;
     out_of_scope_audit_verdict: 'BLOCKED' | 'WARNED' | 'NOT_APPLICABLE';

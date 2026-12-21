@@ -7,14 +7,14 @@ import { spawnSync } from 'node:child_process';
 import { splitCommandLine } from '../../../../src/core/command-line';
 import { handleGate } from '../../../../src/cli/commands/gate-command';
 import { runClassifyChangeCommand, runLoadRulePackCommand, runRecordNoOpCommand } from '../../../../src/cli/commands/gates';
-import { appendTaskEvent, inspectTaskEventFile } from '../../../../src/gate-runtime/task-events';
+import { appendTaskEvent, inspectTaskEventFile, readTaskTimelineJsonlEntries } from '../../../../src/gate-runtime/task-events';
 import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../../../../src/gates/task-mode/no-op';
 import { handleWorkflow } from '../../../../src/cli/commands/workflow-command';
 import { readWorkflowConfigState } from '../../../../src/cli/commands/workflow/workflow-command-state';
 import { writeWorkflowConfig } from '../../../../src/cli/commands/workflow/workflow-command-mutation';
 import { getCurrentWorkflowConfigFileHashes } from '../../../../src/gates/workflow-config/workflow-config-work';
 import { resolveProtectedControlPlaneManifestPath } from '../../../../src/gates/shared/helpers';
-import { readPreflightWorkspaceReadiness } from '../../../../src/gates/next-step/next-step-preflight-workspace-readiness';
+import { findCoherentConfigAuditStart, readPreflightWorkspaceReadiness } from '../../../../src/gates/next-step/next-step-preflight-workspace-readiness';
 import { getWorkspaceSnapshot, resolveNextStep } from './next-step-test-support';
 import { initGitRepo } from '../git-fixtures';
 import { buildOperatorConfirmationArgs } from '../../cli/commands/operator-confirmation-test-helpers';
@@ -57,6 +57,8 @@ function interruptCommittedPolicyMutation(repoRoot: string, enabled: boolean): v
 
 function makeChild(options: {
     recordNoOp?: boolean;
+    compileChange?: boolean;
+    localCommitChange?: boolean;
     policyChange?: boolean;
     policyRestore?: boolean;
     twoCommands?: boolean;
@@ -84,7 +86,8 @@ function makeChild(options: {
     }
     const originalConfigBytes = fs.readFileSync(configPath);
     fs.writeFileSync(path.join(repoRoot, PARENT_FILE), 'export const parent = 1;\n');
-    initGitRepo(repoRoot, { gitignoreContent: `TASK.md\ngarda-agent-orchestrator/runtime/\n${WORKFLOW_CONFIG_FILE}\n` });
+    initGitRepo(repoRoot, { gitignoreContent: `TASK.md\ngarda-agent-orchestrator/runtime/\n${WORKFLOW_CONFIG_FILE}\n`
+        + (options.localCommitChange ? 'garda-agent-orchestrator/live/config/local-commit-enablement-receipt.json\n' : '') });
     fs.appendFileSync(path.join(repoRoot, PARENT_FILE), 'export const pendingParent = 2;\n');
     const parentHash = fileSha256(path.join(repoRoot, PARENT_FILE));
     const baseline = getWorkspaceSnapshot(repoRoot, 'git_auto', true, []);
@@ -117,7 +120,11 @@ function makeChild(options: {
     if (options.twoCommands) {
         setWorkflow(repoRoot, ['--full-suite-command', 'node --test tests/first.test.js']);
     }
-    setWorkflow(repoRoot, ['--full-suite-command', 'node --test tests/affected.test.js']);
+    if (options.compileChange || options.localCommitChange) {
+        fs.appendFileSync(path.join(repoRoot, CHILD_FILE), 'export const added = 1;\n');
+        if (options.compileChange) setWorkflow(repoRoot, ['--compile-gate-command', 'node --check src/app.ts']);
+        if (options.localCommitChange) setWorkflow(repoRoot, ['--local-commit-enabled', 'true']);
+    } else setWorkflow(repoRoot, ['--full-suite-command', 'node --test tests/affected.test.js']);
     const auditRecords = fs.readFileSync(path.join(bundleRoot, 'runtime/workflow-config-audit.jsonl'), 'utf8')
         .trim().split(/\r?\n/u).map((line) => JSON.parse(line) as Record<string, unknown>);
     if (!options.initialFormatting) {
@@ -151,6 +158,10 @@ function makeChild(options: {
     });
     const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
     assert.equal(preflight.task_id, TASK_ID, classified.outputText);
+    if (options.compileChange || options.localCommitChange) {
+        assert.ok((preflight.changed_files as string[]).includes(CHILD_FILE));
+        return { repoRoot, preflightPath, preflight, taskModePath, baseline, parentHash };
+    }
     assert.deepEqual(preflight.changed_files, []);
     const rules = runLoadRulePackCommand({
         repoRoot, taskId: TASK_ID, stage: 'POST_PREFLIGHT', preflightPath,
@@ -252,6 +263,53 @@ describe('authenticated zero-diff closeout beside protected parent WIP', () => {
     it('rejects committed policy changes interrupted before their accepted audit binding', () => {
         const result = readiness(makeChild({ interruptedPolicyRoundTrip: true }));
         assert.equal(result.ready, false, result.reason);
+    });
+
+    it('carries the audit anchor only across a sealed same-scope coherent restart', () => {
+        const fixture = makeChild({ compileChange: true });
+        const bundle = path.join(fixture.repoRoot, 'garda-agent-orchestrator');
+        const timeline = path.join(bundle, 'runtime/task-events', `${TASK_ID}.jsonl`);
+        const mode = fixture.taskModePath;
+        const restartPath = path.join(reviewsRoot(fixture.repoRoot), `${TASK_ID}-coherent-cycle-restart.json`);
+        const metadata = {
+            artifact_path: mode,
+            profile_policy_snapshot_hash: '1'.repeat(64),
+            dirty_workspace_baseline_sha256: '2'.repeat(64),
+            planned_source_visibility_sha256: '3'.repeat(64)
+        };
+        appendTaskEvent(bundle, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Entry before an audited change.', metadata, { actor: 'gate', passThru: false });
+        const initialIndex = readTaskTimelineJsonlEntries(timeline).length - 1;
+        appendTaskEvent(bundle, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Coherent re-entry.', metadata, { actor: 'gate', passThru: false });
+        const reentryIndex = readTaskTimelineJsonlEntries(timeline).length - 1;
+        const start = () => findCoherentConfigAuditStart(fixture.repoRoot, readTaskTimelineJsonlEntries(timeline), reentryIndex);
+        assert.equal(start(), reentryIndex, 'a bare re-entry must not carry a previous audit');
+        const completion = {
+            task_mode_path: mode, task_mode_sha256: fileSha256(mode), restart_artifact_path: restartPath
+        };
+        writeJson(restartPath, completion);
+        appendTaskEvent(bundle, TASK_ID, 'COHERENT_CYCLE_RESTARTED', 'PASS', 'Coherent restart completed.', {
+            ...completion, restart_artifact_sha256: fileSha256(restartPath)
+        }, { actor: 'orchestrator', passThru: false });
+        assert.equal(start(), initialIndex);
+        fs.appendFileSync(restartPath, '\n');
+        assert.equal(start(), reentryIndex, 'changed restart evidence cannot carry an old audit');
+    });
+
+    it('keeps unchanged excluded work outside an authenticated local commit grant', () => {
+        const fixture = makeChild({ localCommitChange: true });
+        const result = readiness(fixture);
+        assert.equal(result.ready, true, result.reason);
+        const receipt = path.join(fixture.repoRoot, 'garda-agent-orchestrator/live/config/local-commit-enablement-receipt.json');
+        fs.unlinkSync(receipt);
+        assert.equal(readiness(fixture).ready, false, 'a configured flag without its grant is insufficient');
+    });
+
+    it('keeps unchanged excluded work outside an audited compile-only change', () => {
+        const fixture = makeChild({ compileChange: true });
+        const result = readiness(fixture);
+        assert.equal(result.ready, true, result.reason);
+        fs.appendFileSync(path.join(fixture.repoRoot, PARENT_FILE), 'export const later = 1;\n');
+        assert.equal(readiness(fixture).ready, false);
     });
 
     for (const initialFormatting of ['compact', 'crlf', 'no-final-newline'] as const) {

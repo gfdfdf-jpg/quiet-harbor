@@ -29,6 +29,7 @@ import type {
     FinalCloseoutTaskCycleDiagnostics,
     FinalCloseoutWorkflowConfigAuditSummary
 } from './task-audit-summary';
+import type { FinalCloseoutCheckResults } from './task-audit-summary-types';
 import type {
     FinalCloseoutAuditedScopeProvenance,
     FinalCloseoutChangeMetrics,
@@ -57,6 +58,7 @@ export interface BuildFinalCloseoutArtifactInput {
     repoRoot: string;
     eventsRoot: string;
     taskId: string;
+    openedBy?: string | null;
     auditStatus: 'PASS' | 'BLOCKED' | 'INCOMPLETE';
     finalReportContract: FinalReportContract;
     finalCloseoutJsonPath: string;
@@ -84,6 +86,8 @@ export interface BuildFinalCloseoutArtifactInput {
     fullSuiteValidationRequiredForLifecycle: boolean;
     /** Historical format label only; it never changes the audit status. */
     taskTestEvidence?: TaskTestEvidenceFormatSummary | null;
+    /** Report-only check results; they never change the audit status. */
+    checkResults?: FinalCloseoutCheckResults | null;
     reviewExecutionPolicyMode: EffectiveReviewExecutionPolicyMode;
     projectMemoryImpactEvidence: ProjectMemoryImpactLifecycleEvidence;
     orchestratorDefectCapture: FinalCloseoutOrchestratorDefectCaptureSummary;
@@ -351,6 +355,8 @@ function buildFullSuiteTimeoutSummary(
     const forecastExcludedSampleCount = normalizeOptionalNumber(timeoutForecast.excluded_sample_count);
     const summary: FinalCloseoutFullSuiteTimeoutSummary = {
         artifact_present: true,
+        ...(isRecord(artifact.command_provenance) && artifact.command_provenance.source === 'task_scoped_test_selection'
+            ? { task_selection: true } : {}),
         status: typeof artifact.status === 'string' && artifact.status.trim() ? artifact.status.trim() : null,
         timed_out: normalizeOptionalBoolean(artifact.timed_out),
         timeout_blocker: normalizeOptionalBoolean(timeoutPolicy.timeout_blocker),
@@ -517,6 +523,7 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
         schema_version: 1,
         event_source: 'task-audit-summary',
         task_id: input.taskId,
+        ...(input.openedBy ? { opened_by: input.openedBy } : {}),
         generated_utc: new Date().toISOString(),
         audit_status: input.auditStatus,
         status: input.finalReportContract.status,
@@ -586,7 +593,8 @@ export function buildFinalCloseoutArtifact(input: BuildFinalCloseoutArtifactInpu
             review_execution_policy_summary_line: buildReviewExecutionPolicySummaryLine(input.reviewExecutionPolicyMode),
             full_suite_timeout: fullSuiteTimeoutSummary,
             workflow_config_audit: workflowConfigAuditSummary,
-            ...(input.taskTestEvidence ? { task_test_evidence: input.taskTestEvidence } : {})
+            ...(input.taskTestEvidence ? { task_test_evidence: input.taskTestEvidence } : {}),
+            ...(input.checkResults ? { check_results: input.checkResults } : {})
         },
         docs: input.docsSummary,
         project_memory: projectMemory,

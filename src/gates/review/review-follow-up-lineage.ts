@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readValidationFile } from '../../core/project-validation-identity';
+import { taskIdsEqualCaseInsensitive } from '../../core/task-ids';
 import * as path from 'node:path';
 import { isGroupedPublicationAuthorization } from '../completion/grouped-completion-evidence';
 import { isPlainRecord } from '../../core/records';
@@ -10,6 +12,7 @@ import {
 } from '../../gate-runtime/timeline/task-timeline-read-snapshot';
 import { inspectTaskEventFile } from '../../gate-runtime/task-events';
 import { readReviewArtifactFileSha256 } from '../../gate-runtime/review-artifacts';
+import { isPathInsideRoot } from '../../core/orchestrator-paths';
 import { isPathRealpathInsideRoot, joinOrchestratorPath } from '../shared/helpers';
 
 export const GROUPED_PUBLICATION_EVENT = 'REVIEW_FOLLOW_UP_CHILD_PUBLISHED';
@@ -140,6 +143,62 @@ function childRegistryMatches(taskId: string, publication: GroupedPublication, r
 function publishedArtifactMatches(repoRoot: string, lane: PublishedLane): boolean {
     const artifactPath = path.resolve(repoRoot, lane.artifact_path);
     return isPathRealpathInsideRoot(artifactPath, repoRoot) && readReviewArtifactFileSha256(artifactPath) === lane.artifact_sha256;
+}
+
+
+function groupedEntryArtifactIssue(repoRoot: string, reviewsRoot: string, lane: PublishedLane): string | null {
+    const artifactPath = path.resolve(repoRoot, lane.artifact_path);
+    if (artifactPath === reviewsRoot || !isPathInsideRoot(artifactPath, reviewsRoot)
+        || !isPathInsideRoot(artifactPath, repoRoot)) return 'path is outside the review evidence directory';
+    const relative = path.relative(repoRoot, artifactPath).split(path.sep).join('/');
+    try {
+        // Bind the descriptor and all ancestors, including the review directory, to the bytes being hashed.
+        const { identity } = readValidationFile(repoRoot, relative);
+        return identity.sha256 === lane.artifact_sha256 ? null : 'hash mismatch';
+    } catch (error: unknown) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable or not a contained regular file';
+    }
+}
+
+/** Check the parent's canonical, byte-bound lane artifacts before admitting a grouped child. */
+export function readGroupedFollowUpEntryRefusal(
+    repoRoot: string,
+    taskId: string,
+    taskNotes: string | null | undefined
+): string | null {
+    const parentId = taskId.replace(/-f[1-9][0-9]*$/iu, '');
+    if (parentId === taskId) return null;
+    const restoreRegistry = 'Restore the original authenticated grouped follow-up publication evidence and TASK.md bindings for '
+        + parentId + ' and ' + taskId + ', then rerun the navigator. Do not edit the recorded hashes.';
+    const publications = readGroupedPublications(repoRoot, parentId);
+    // A verified timeline without this grouped child differs from unavailable provenance for a follow-up ID.
+    if (!publications) {
+        const timeline = joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', parentId + '.jsonl'));
+        return restoreRegistry + ' Check the parent timeline at ' + path.relative(repoRoot, timeline)
+            + '. Resetting the child cannot recover parent history. If the original evidence is lost, keep this child blocked and propose a separate task for a fresh independent review of the parent changes.';
+    }
+    const publication = publications.get(taskId);
+    const matchesPublishedChild = [...publications.keys()].some(childId => taskIdsEqualCaseInsensitive(childId, taskId));
+    const claimsGrouped = /(?:^|\s)review_follow_up_(?:group_fingerprint|snapshot_sha256|cycle|lane_binding|lane_artifact)=/iu
+        .test(taskNotes ?? '');
+    if (!publication && !matchesPublishedChild && !claimsGrouped) return null;
+    if (!publication || !matchesCanonicalGroupedEntry(repoRoot, parentId, publication)) return restoreRegistry;
+    const reviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+    const issues = publication.lanes.flatMap(lane => {
+        const reason = groupedEntryArtifactIssue(repoRoot, reviewsRoot, lane);
+        return reason ? [lane.review_type + ': ' + reason + ' (' + lane.artifact_path + ')'] : [];
+    });
+    return issues.length > 0
+        ? 'Authenticated grouped follow-up review evidence is not ready for ' + taskId + ': ' + issues.join('; ')
+            + '. Restore the original reports from the same parent review cycle at the listed paths, then rerun the navigator or start.'
+        : null;
+}
+
+function matchesCanonicalGroupedEntry(repoRoot: string, parentId: string, publication: GroupedPublication): boolean {
+    try {
+        const queue = parseCanonicalActiveTaskQueue(readInvocationTextFile(path.join(repoRoot, TASK_QUEUE_FILENAME)));
+        return groupedQueueHasUnambiguousRows(parentId, queue) && childRegistryMatches(parentId, publication, queue.rows);
+    } catch { return false; }
 }
 
 export function groupedPublicationMatchesQueue(

@@ -8,6 +8,46 @@ import { createRequire } from 'node:module';
 import { resolveNextStep } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { syncDecomposedParentsToDone } from '../../../../src/gates/next-step/next-step-task-queue-status-sync';
+import { replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
+import { initializeGitRepo } from '../../cli/commands/gate-test-helpers';
+import { appendTaskEvent, getOrchestratorRoot, prepareCurrentReviewPhase,
+    writePreflight as writeChildPreflight, writeReceiptBackedReviewArtifact } from '../../cli/commands/gates/review-result/gates-command-review-result-fixtures';
+import { runCompileGateCommand } from '../../../../src/cli/commands/gates';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../cli/commands/gate-test-repo-bootstrap';
+import { completeAuthenticatedHistoryFixture } from './next-step-authenticated-history-fixture';
+
+function withFixtureStatus(content: string, id: string, status: string): string {
+    const rows = content.split('\n');
+    const index = rows.findIndex(line => line.split('|')[1]?.trim() === id);
+    assert.notEqual(index, -1, id);
+    rows[index] = replaceTaskMdTableCell(rows[index], 1, ` ${status} `)!;
+    return rows.join('\n');
+}
+
+async function acceptFixtureLeaves(repoRoot: string, parentId: string, leafIds: string[], publish = false): Promise<void> {
+    const queuePath = path.join(repoRoot, 'TASK.md');
+    const before = fs.readFileSync(queuePath, 'utf8');
+    fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\n/TASK.md\n', 'utf8');
+    const initial = leafIds.reduce((text, id) => withFixtureStatus(text, id, 'TODO').split('\n').map(line =>
+        line.split('|')[1]?.trim() === id ? replaceTaskMdTableCell(line, 7, ' balanced ')! : line).join('\n'), before);
+    fs.writeFileSync(queuePath, withFixtureStatus(initial, parentId, publish ? 'DECOMPOSED' : 'TODO'), 'utf8');
+    writeTestCompileFixture(repoRoot);
+    initializeGitRepo(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), '// Accepted fixture edit.\n', 'utf8');
+    for (const taskId of leafIds) {
+        const preflightPath = writeChildPreflight(repoRoot, taskId, { scope_category: 'code', required_reviews: { code: true } });
+        prepareCurrentReviewPhase(repoRoot, taskId, preflightPath);
+        appendTaskEvent(getOrchestratorRoot(repoRoot), taskId, 'IMPLEMENTATION_STARTED', 'INFO', 'Native child status fixture.', {});
+        const compile = await runCompileGateCommand({ repoRoot, taskId, preflightPath, compileCommand: TEST_COMPILE_GATE_COMMAND, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
+        await completeAuthenticatedHistoryFixture({ repoRoot, taskId, preflightPath, lanes: ['code'] });
+    }
+    if (!publish) {
+        const current = fs.readFileSync(queuePath, 'utf8');
+        fs.writeFileSync(queuePath, withFixtureStatus(current, parentId, '🟪 DECOMPOSED'), 'utf8');
+    }
+}
 
 const TASK_ID = 'T-NEXT-1';
 const requireFromTest = createRequire(__filename);
@@ -143,7 +183,7 @@ afterEach(() => {
 });
 
 describe('gates/next-step decomposed parent status sync', () => {
-    it('marks nested decomposed parents DONE when all explicit descendants are DONE', () => {
+    it('marks nested decomposed parents DONE when all explicit descendants are DONE', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -164,21 +204,19 @@ describe('gates/next-step decomposed parent status sync', () => {
             ''
         ].join('\n'), 'utf8');
 
+        await acceptFixtureLeaves(repoRoot, 'T-322', ['T-416', 'T-417', 'T-414', 'T-415', 'T-410', 'T-411', 'T-412']);
         const result = resolveNextStep({ taskId: 'T-322', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this bare fixture does not provide.
-        assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'decomposed-parent-obligations');
-        assert.ok(result.reason.includes('Child completion synchronized the parent queue status'), result.reason);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
         assert.ok(taskMd.includes('| T-322 | 🟩 DONE |'));
         assert.match(taskMd, /\| T-409\s+\| 🟩 DONE \| P1\s+\| workflow\/task-queue-formatting-nested \| Nested parent\s+\|/u);
         assert.match(taskMd, /\| T-413\s+\| 🟩 DONE \| P1\s+\| workflow\s+\| Nested advisory parent\s+\|/u);
         assert.doesNotMatch(taskMd, /^\|---\|---\|---\|---\|---\|---\|---\|---\|---\|$/mu);
     });
 
-    it('reflows the canonical Active Queue table when decomposed parents are marked DONE', () => {
+    it('reflows the canonical Active Queue table when decomposed parents are marked DONE', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -196,15 +234,17 @@ describe('gates/next-step decomposed parent status sync', () => {
             ''
         ].join('\n'), 'utf8');
 
+        const queuePath = path.join(repoRoot, 'TASK.md');
+        const compact = fs.readFileSync(queuePath, 'utf8');
+        await acceptFixtureLeaves(repoRoot, 'T-980', ['T-981']);
+        // The authorized leaf is already accepted; test reflow on the initial compact table.
+        fs.writeFileSync(queuePath, compact, 'utf8');
         const result = resolveNextStep({ taskId: 'T-980', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
         const [upperQueue, lowerSummary] = taskMd.split('## Блок очереди');
 
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this bare fixture does not provide.
-        assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'decomposed-parent-obligations');
-        assert.ok(result.reason.includes('Child completion synchronized the parent queue status'), result.reason);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
         assert.match(upperQueue, /\| T-980\s+\| 🟩 DONE \| P1\s+\| workflow\s+\| Parent\s+\| gpt-5\.5 \| 2026-05-06 \| strict\s+\| Execute child tasks `T-981` through normal gates; preserve escaped \\| pipe\. \|/u);
         assert.match(upperQueue, /\| T-981\s+\| 🟩 DONE \| P1\s+\| workflow\/task-queue-formatting \| Child with longer area \| gpt-5\.5 \| 2026-05-06 \| strict\s+\| Complete\.\s+\|/u);
         assert.doesNotMatch(upperQueue, /^\|---\|---\|---\|---\|---\|---\|---\|---\|---\|$/mu);
@@ -212,7 +252,7 @@ describe('gates/next-step decomposed parent status sync', () => {
         assert.ok(lowerSummary.includes('| RU-1 | untouched | P1 | ru | lower table | me | 2026-06-04 | balanced | stays compact |'));
     });
 
-    it('does not rewrite TASK.md when decomposed parents are already DONE', () => {
+    it('does not rewrite TASK.md when decomposed parents are already DONE', async () => {
         const repoRoot = makeTempRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
         const content = [
@@ -227,14 +267,16 @@ describe('gates/next-step decomposed parent status sync', () => {
         ].join('\n');
         fs.writeFileSync(taskPath, content, 'utf8');
 
+        await acceptFixtureLeaves(repoRoot, 'T-990', ['T-991'], true);
+        const accepted = fs.readFileSync(taskPath, 'utf8');
         const result = syncDecomposedParentsToDone(repoRoot, 'T-990', ['T-990']);
         const updated = fs.readFileSync(taskPath, 'utf8');
 
         assert.equal(result.outcome, 'already_synced');
-        assert.equal(updated, content);
+        assert.equal(updated, accepted);
     });
 
-    it('revalidates decomposed parent completion at write time before marking DONE', () => {
+    it('revalidates decomposed parent completion at write time before marking DONE', async () => {
         const repoRoot = makeTempRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
         const allDoneContent = [
@@ -246,10 +288,10 @@ describe('gates/next-step decomposed parent status sync', () => {
             '| T-801 | 🟩 DONE | P1 | workflow | Child | gpt-5.5 | 2026-05-06 | strict | Complete. |',
             ''
         ].join('\n');
-        const changedContent = allDoneContent.replace(
-            '| T-801 | 🟩 DONE |',
-            '| T-801 | TODO |'
-        );
+        fs.writeFileSync(taskPath, allDoneContent, 'utf8');
+        await acceptFixtureLeaves(repoRoot, 'T-800', ['T-801']);
+        const qualifiedQueue = fs.readFileSync(taskPath, 'utf8');
+        const changedContent = withFixtureStatus(qualifiedQueue, 'T-801', 'TODO');
         fs.writeFileSync(taskPath, changedContent, 'utf8');
 
         const mutableFs = requireFromTest('node:fs') as typeof fs;
@@ -262,7 +304,7 @@ describe('gates/next-step decomposed parent status sync', () => {
             if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(taskPath)) {
                 taskMdReadCount += 1;
                 if (taskMdReadCount === 1) {
-                    return allDoneContent;
+                    return qualifiedQueue;
                 }
             }
             return originalReadFileSync(filePath, options);
@@ -272,16 +314,14 @@ describe('gates/next-step decomposed parent status sync', () => {
             const result = syncDecomposedParentsToDone(repoRoot, 'T-800', ['T-800']);
 
             assert.equal(result.outcome, 'write_failed');
-            assert.match(result.error_message || '', /write-time revalidation/u);
-            const taskMd = originalReadFileSync(taskPath, 'utf8') as string;
-            assert.ok(taskMd.includes('| T-800 | 🟪 DECOMPOSED |'));
-            assert.ok(taskMd.includes('| T-801 | TODO |'));
+            assert.match(result.error_message || '', /(?:Child has not completed: T-801|write-time revalidation)/u);
+            assert.equal(originalReadFileSync(taskPath, 'utf8'), changedContent);
         } finally {
             mutableFs.readFileSync = originalReadFileSync as unknown as typeof fs.readFileSync;
         }
     });
 
-    it('revalidates already-DONE nested parent descendants at write time before marking root DONE', () => {
+    it('revalidates already-DONE nested parent descendants at write time before marking root DONE', async () => {
         const repoRoot = makeTempRepo();
         const taskPath = path.join(repoRoot, 'TASK.md');
         const allDoneContent = [
@@ -294,9 +334,11 @@ describe('gates/next-step decomposed parent status sync', () => {
             '| T-902 | 🟩 DONE | P1 | workflow | Nested child | gpt-5.5 | 2026-05-06 | strict | Complete. |',
             ''
         ].join('\n');
-        const changedContent = allDoneContent
-            .replace('| T-901 | 🟪 DECOMPOSED |', '| T-901 | 🟩 DONE |')
-            .replace('| T-902 | 🟩 DONE |', '| T-902 | TODO |');
+        fs.writeFileSync(taskPath, allDoneContent, 'utf8');
+        await acceptFixtureLeaves(repoRoot, 'T-900', ['T-902']);
+        const qualifiedQueue = fs.readFileSync(taskPath, 'utf8');
+        assert.match(qualifiedQueue, /\|\s*T-901\s*\|\s*🟩 DONE\s*\|/u, 'Nested group must be natively accepted before the race');
+        const changedContent = withFixtureStatus(qualifiedQueue, 'T-902', 'TODO');
         fs.writeFileSync(taskPath, changedContent, 'utf8');
 
         const mutableFs = requireFromTest('node:fs') as typeof fs;
@@ -309,7 +351,7 @@ describe('gates/next-step decomposed parent status sync', () => {
             if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(taskPath)) {
                 taskMdReadCount += 1;
                 if (taskMdReadCount === 1) {
-                    return allDoneContent;
+                    return qualifiedQueue;
                 }
             }
             return originalReadFileSync(filePath, options);
@@ -319,17 +361,14 @@ describe('gates/next-step decomposed parent status sync', () => {
             const result = syncDecomposedParentsToDone(repoRoot, 'T-900', ['T-900']);
 
             assert.equal(result.outcome, 'write_failed');
-            assert.match(result.error_message || '', /write-time revalidation/u);
-            const taskMd = originalReadFileSync(taskPath, 'utf8') as string;
-            assert.ok(taskMd.includes('| T-900 | 🟪 DECOMPOSED |'));
-            assert.ok(taskMd.includes('| T-901 | 🟩 DONE |'));
-            assert.ok(taskMd.includes('| T-902 | TODO |'));
+            assert.match(result.error_message || '', /(?:Child has not completed: T-902|write-time revalidation)/u);
+            assert.equal(originalReadFileSync(taskPath, 'utf8'), changedContent);
         } finally {
             mutableFs.readFileSync = originalReadFileSync as unknown as typeof fs.readFileSync;
         }
     });
 
-    it('ignores T-408-style operational backticks after an explicit child list', () => {
+    it('ignores operational backticks after an explicit child list', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -343,20 +382,18 @@ describe('gates/next-step decomposed parent status sync', () => {
             ''
         ].join('\n'), 'utf8');
 
+        await acceptFixtureLeaves(repoRoot, 'T-408', ['T-420', 'T-421', 'T-422']);
         const result = resolveNextStep({ taskId: 'T-408', repoRoot });
         const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
 
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this bare fixture does not provide.
-        assert.equal(result.status, 'BLOCKED');
-        assert.equal(result.next_gate, 'decomposed-parent-obligations');
-        assert.ok(result.reason.includes('Child completion synchronized the parent queue status'), result.reason);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
         assert.ok(!result.reason.includes('next-step'));
         assert.ok(!result.reason.includes('DECOMPOSED`'));
         assert.ok(taskMd.includes('| T-408 | 🟩 DONE |'));
     });
 
-    it('rolls back decomposed parent DONE sync when mandatory completion event append fails', () => {
+    it('rolls back decomposed parent DONE sync when mandatory completion event append fails', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -380,6 +417,7 @@ describe('gates/next-step decomposed parent status sync', () => {
             'task-events',
             'T-950.jsonl'
         );
+        await acceptFixtureLeaves(repoRoot, 'T-950', ['T-951']);
         const mutableFs = requireFromTest('node:fs') as typeof fs;
         const originalOpenSync = mutableFs.openSync;
         mutableFs.openSync = ((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
@@ -406,7 +444,7 @@ describe('gates/next-step decomposed parent status sync', () => {
         }
     });
 
-    it('records a compensating status event before rolling back when completion event append fails', () => {
+    it('records a compensating status event before rolling back when completion event append fails', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -424,6 +462,7 @@ describe('gates/next-step decomposed parent status sync', () => {
             'task-events',
             'T-960.jsonl'
         );
+        await acceptFixtureLeaves(repoRoot, 'T-960', ['T-961']);
         const mutableFs = requireFromTest('node:fs') as typeof fs;
         const originalOpenSync = mutableFs.openSync;
         let targetOpenCount = 0;

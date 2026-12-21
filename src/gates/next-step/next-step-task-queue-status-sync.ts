@@ -4,8 +4,8 @@ import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
 import { writeTaskQueueFile } from '../../core/task-queue/task-queue-repository';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { inspectParentCompletion } from '../parent-audit/parent-audit-state';
-import { isCompletedReviewFollowUpBridge, requiresParentCompletionContract } from '../parent-audit/parent-audit-contract';
+import { inspectParentAutoClose, type NativeAutoCloseContext, type NativeParentProof } from '../parent-audit/parent-audit-state';
+import { isCompletedReviewFollowUpBridge } from '../parent-audit/parent-audit-contract';
 
 import {
     formatTaskQueueStatusCell,
@@ -53,6 +53,7 @@ export interface DecomposedParentBatchStatusSyncResult {
     next_status: 'DONE';
     error_message: string | null;
     status_contracts: Record<string, TaskQueueStatusContract>;
+    native_parent_proofs?: Record<string, NativeParentProof>;
 }
 
 const decomposedParentStatusSyncErrors = new WeakMap<DecomposedParentBatchStatusSyncResult, unknown>();
@@ -269,11 +270,12 @@ export function syncTaskQueueStatusFromStrictDecompositionToDecomposed(
     });
 }
 
-function buildDecomposedParentBatchStatusSyncResult(params: {
+export function buildDecomposedParentBatchStatusSyncResult(params: {
     taskPath: string;
     rootTaskId: string;
     taskIds: string[];
     updatedTaskIds?: string[];
+    nativeParentProofs?: Record<string, NativeParentProof>;
     previousStatuses?: Record<string, string | null>;
     outcome: TaskQueueStatusSyncResult['outcome'];
     errorMessage?: string | null;
@@ -286,6 +288,7 @@ function buildDecomposedParentBatchStatusSyncResult(params: {
         root_task_id: params.rootTaskId,
         task_ids: taskIds,
         updated_task_ids: params.updatedTaskIds || [],
+        ...(params.nativeParentProofs ? { native_parent_proofs: params.nativeParentProofs } : {}),
         previous_statuses: params.previousStatuses || {},
         next_status: 'DONE',
         error_message: params.errorMessage || null,
@@ -355,7 +358,8 @@ export function rollbackDecomposedParentStatusSync(
 export function syncDecomposedParentsToDone(
     repoRoot: string,
     rootTaskId: string,
-    requestedTaskIds: string[]
+    requestedTaskIds: string[],
+    nativeAutoClose?: NativeAutoCloseContext
 ): DecomposedParentBatchStatusSyncResult {
     const taskPath = path.join(repoRoot, TASK_QUEUE_FILENAME);
     const uniqueRequestedTaskIds = [...new Set(requestedTaskIds)];
@@ -449,14 +453,27 @@ export function syncDecomposedParentsToDone(
                 }
             }
 
+            const root = inspectParentAutoClose(repoRoot, rootTaskId, nativeAutoClose);
+            if (!root.ready && !isCompletedReviewFollowUpBridge(repoRoot, rootEntry, taskEntries)) {
+                return failClosed(root.violations.join(' ') || 'Register and satisfy the explicit parent completion contract before DONE.');
+            }
             const updatedTaskIds: string[] = [];
+            const nativeParentProofs: Record<string, NativeParentProof> = {};
             for (const completedTaskId of freshTaskIds) {
-                if (isCompletedReviewFollowUpBridge(repoRoot, taskEntries.get(completedTaskId), taskEntries)) continue;
-                const nativeParent = inspectParentCompletion(repoRoot, completedTaskId);
-                if ((!nativeParent && requiresParentCompletionContract(repoRoot, completedTaskId, taskEntries.get(completedTaskId)?.notes ?? null))
-                    || (nativeParent && !nativeParent.ready)) {
-                    return failClosed(nativeParent?.violations.join(' ') || 'Register and satisfy the explicit parent completion contract before DONE.');
+                const childEntry = taskEntries.get(completedTaskId);
+                if (isCompletedReviewFollowUpBridge(repoRoot, childEntry, taskEntries)) continue;
+                // The native root proof already verified DONE descendants and their exact receipts over the combined scope.
+                if (root.childCompletions && completedTaskId !== rootTaskId && isTaskQueueDoneStatus(childEntry?.status ?? null)) continue;
+                const nativeParent = completedTaskId === rootTaskId ? root : inspectParentAutoClose(repoRoot, completedTaskId, nativeAutoClose);
+                if (!nativeParent.ready) {
+                    return failClosed(nativeParent.violations.join(' ') || 'Register and satisfy the explicit parent completion contract before DONE.');
                 }
+                const proof: NativeParentProof | null = nativeParent.childCompletions && nativeParent.childCompletionScope ? {
+                    childCompletions: nativeParent.childCompletions,
+                    childCompletionScope: nativeParent.childCompletionScope,
+                    nativeParentPublication: nativeParent.nativeParentPublication ?? null,
+                    nativeStatusPublished: nativeParent.nativeStatusPublished === true
+                } : null;
                 const completedEntry = taskEntries.get(completedTaskId);
                 if (!completedEntry) {
                     return buildDecomposedParentBatchStatusSyncResult({
@@ -471,6 +488,10 @@ export function syncDecomposedParentsToDone(
                 const previousStatus = readTaskQueueStatusToken(completedEntry.status || '');
                 previousStatuses[completedTaskId] = previousStatus;
                 if (isTaskQueueDoneStatus(completedEntry.status)) {
+                    if (proof && !proof.nativeParentPublication) {
+                        nativeParentProofs[completedTaskId] = proof;
+                        updatedTaskIds.push(completedTaskId);
+                    }
                     continue;
                 }
                 if (previousStatus !== 'DECOMPOSED') {
@@ -510,6 +531,7 @@ export function syncDecomposedParentsToDone(
                     });
                 }
                 lines[row.lineIndex] = updatedLine;
+                if (proof) nativeParentProofs[completedTaskId] = proof;
                 updatedTaskIds.push(completedTaskId);
             }
 
@@ -537,12 +559,14 @@ export function syncDecomposedParentsToDone(
                             'TASK.md changed during decomposed parent status sync; rerun next-step so write-time revalidation can use the latest task queue snapshot.'
                     });
                 }
-                writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(lines.join(newline)));
+                const content = lines.join(newline);
+                if (content !== originalContent) writeTaskQueueFile(taskPath, formatActiveTaskQueueTable(content));
                 return buildDecomposedParentBatchStatusSyncResult({
                     taskPath,
                     rootTaskId,
                     taskIds: freshTaskIds,
                     updatedTaskIds,
+                    nativeParentProofs,
                     previousStatuses,
                     outcome: 'updated',
                     errorMessage: null

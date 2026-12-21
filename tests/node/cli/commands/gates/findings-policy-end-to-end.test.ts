@@ -10,6 +10,7 @@ import { describe, it } from 'node:test';
 import { runDocImpactGateCommand, runRequiredReviewsCheckCommand } from '../../../../../src/cli/commands/gates';
 import { readTaskQueueStatus, syncTaskQueueStatusDetailed } from '../../../../../src/cli/commands/gate-flows/task/task-queue-sync';
 import { runTaskAuditSummaryCommand } from '../../../../../src/cli/commands/gate-flows/task/task-summary-flow';
+import { handleSet } from '../../../../../src/cli/commands/workflow/workflow-command-set';
 import { resolveTaskQueueTransactionLockPath } from '../../../../../src/core/task-queue/task-queue-repository';
 import { formatActiveTaskQueueTable } from '../../../../../src/core/task-md-table';
 import { buildReviewContext } from '../../../../../src/gates/review-context/build-review-context';
@@ -34,7 +35,6 @@ import {
     attestReviewerInvocationForTest,
     prepareCurrentReviewPhase,
     runCliWithCapturedOutput,
-    runEnterTaskMode,
     seedInitAnswers,
     writeCompilePassEvidence,
     writePreflight,
@@ -100,6 +100,7 @@ describe('findings policy end-to-end lifecycle', () => {
         ['clean', 'completes authenticated empty-findings ingestion through final audit'],
         ['deferred', 'publishes grouped deferred findings only after completion and lists the child in the final report'],
         ['ledger-failure', 'keeps committed DONE and report on a ledger write failure and preserves them through native human-commit'],
+        ['late-commit', 'registers a grouped task commit after enabling local commits after DONE'],
         ['alternate-completion', 'refuses a grouped completion with alternate compile evidence without writing lifecycle state']
     ]) it(title, async (context) => {
         const deferred = scenario !== 'clean';
@@ -294,7 +295,7 @@ describe('findings policy end-to-end lifecycle', () => {
             }
             assert.equal(completion.exitCode, 0, [...completion.errors, ...completion.logs].join('\n'));
 
-            if (scenario === 'ledger-failure') {
+            if (scenario === 'ledger-failure' || scenario === 'late-commit') {
                 assert.equal(resolveNextStep({ repoRoot, taskId }).next_gate, 'materialize-review-follow-up-tasks');
                 const published = await runCliWithCapturedOutput(['gate', 'materialize-review-follow-up-tasks',
                     '--task-id', taskId, '--review-types', 'code', '--repo-root', repoRoot], { cwd: repoRoot });
@@ -315,6 +316,7 @@ describe('findings policy end-to-end lifecycle', () => {
                 const artifacts = ['-final-closeout.json', '-final-closeout.md', '-final-user-report.md']
                     .map(suffix => path.join(fixture.reviewsRoot, taskId + suffix));
                 const committedReport = artifacts.map(file => fs.readFileSync(file));
+                assert.match(committedReport[2].toString('utf8'), /^Opened by: Codex$/mu);
                 assert.ok(!fs.existsSync(resolveTaskHistoryLedgerPath(orchestratorRoot, taskId)));
                 const ledgerRecovery = resolveNextStep({ repoRoot, taskId });
                 assert.equal(ledgerRecovery.next_gate, 'task-audit-summary', ledgerRecovery.reason);
@@ -332,8 +334,20 @@ describe('findings policy end-to-end lifecycle', () => {
                 const staleLedgerRecovery = resolveNextStep({ repoRoot, taskId });
                 assert.equal(staleLedgerRecovery.next_gate, 'task-audit-summary', staleLedgerRecovery.reason);
                 fs.writeFileSync(ledgerPath, committedLedger);
+                if (scenario === 'late-commit') {
+                    handleSet({ targetRoot: repoRoot, localCommitEnabled: 'true', json: true,
+                        operatorConfirmed: 'yes', operatorConfirmedAtUtc: new Date().toISOString() });
+                }
                 runGit(repoRoot, ['add', '--', 'src/app.ts']);
                 const headBefore = runGit(repoRoot, ['rev-parse', 'HEAD']).stdout.trim();
+                if (scenario === 'late-commit') {
+                    fs.appendFileSync(artifacts[2], 'unexpected edit\n');
+                    const rejected = await runCliWithCapturedOutput(['gate', 'human-commit', '--task-id', taskId,
+                        '--message', 'test: reject changed report'], { cwd: repoRoot });
+                    assert.notEqual(rejected.exitCode, 0);
+                    assert.equal(runGit(repoRoot, ['rev-parse', 'HEAD']).stdout.trim(), headBefore);
+                    fs.writeFileSync(artifacts[2], committedReport[2]);
+                }
                 const humanCommit = await runCliWithCapturedOutput(['gate', 'human-commit', '--task-id', taskId,
                     '--operator-confirmed', 'yes', '--operator-confirmed-at-utc', new Date().toISOString(),
                     '--message', 'test: grouped report preservation'], { cwd: repoRoot });
@@ -1122,7 +1136,9 @@ describe('findings policy end-to-end lifecycle', () => {
         const childTaskId = 'T-979-e2e-child';
         const unrelatedParentTaskId = 'T-979-e2e-unrelated-parent';
         const unrelatedTaskId = 'T-979-e2e-unrelated';
+        const handwrittenParent = 'T-979-e2e-handwritten-parent';
         try {
+            fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\n/TASK.md\ngarda-agent-orchestrator/runtime/\n', 'utf8');
             fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
                 '## Active Queue',
                 '',
@@ -1132,6 +1148,7 @@ describe('findings policy end-to-end lifecycle', () => {
                 `| ${childTaskId} | IN_PROGRESS | P1 | workflow | Child | gpt-5.5 | 2026-07-23 | default | Child of \`${parentTaskId}\`. |`,
                 `| ${unrelatedParentTaskId} | DECOMPOSED | P1 | workflow | Unrelated parent | gpt-5.5 | 2026-07-23 | default | Review follow-up tasks materialized: \`${unrelatedTaskId}\`. |`,
                 `| ${unrelatedTaskId} | DONE | P1 | workflow | Unrelated task | gpt-5.5 | 2026-07-23 | default | Complete. |`,
+                `| ${handwrittenParent} | DECOMPOSED | P1 | workflow | Unaccepted group | local | 2026-07-23 | default | Child tasks: ${childTaskId}, ${unrelatedTaskId}. |`,
                 '',
                 '## Operator Decisions',
                 `- ${childTaskId} operator decision (2026-12-10): Preserve the public API.`,
@@ -1139,7 +1156,23 @@ describe('findings policy end-to-end lifecycle', () => {
                 ''
             ].join('\n'), 'utf8');
             seedInitAnswers(repoRoot, 'Codex');
-            runEnterTaskMode({ repoRoot, taskId: childTaskId, taskSummary: 'Materialize one grouped review follow-up.' });
+            const completeReviewedChild = async (taskId: string, preflightPath: string) => {
+                const review = runRequiredReviewsCheckCommand({
+                    repoRoot, taskId, preflightPath, codeReviewVerdict: 'REVIEW PASSED',
+                    reviewAuthorshipAttestationJson: '{"code":true}',
+                    outputFiltersPath: writeBudgetOutputFilters(repoRoot), emitMetrics: false
+                });
+                assert.equal(review.exitCode, 0, review.outputLines.join('\n'));
+                const docImpact = runDocImpactGateCommand({
+                    repoRoot, taskId, preflightPath, decision: 'NO_DOC_UPDATES', behaviorChanged: false,
+                    changelogUpdated: false, rationale: 'Grouped residual-risk fixture changes no documentation.', emitMetrics: false
+                });
+                assert.equal(docImpact.exitCode, 0, docImpact.outputLines.join('\n'));
+                const completion = await runCliWithCapturedOutput([
+                    'gate', 'completion-gate', '--task-id', taskId, '--preflight-path', preflightPath, '--repo-root', repoRoot
+                ], { cwd: repoRoot });
+                assert.equal(completion.exitCode, 0, [...completion.errors, ...completion.logs].join('\n'));
+            };
             const unrelatedClosure = syncDecomposedParentsToDone(
                 repoRoot,
                 unrelatedParentTaskId,
@@ -1151,14 +1184,20 @@ describe('findings policy end-to-end lifecycle', () => {
                 scope_category: 'code',
                 required_reviews: { code: true }
             });
+            prepareCurrentReviewPhase(repoRoot, childTaskId, preflightPath);
+            appendTaskEvent(getOrchestratorRoot(repoRoot), childTaskId, 'IMPLEMENTATION_STARTED', 'INFO', 'Grouped child fixture implementation.', {});
+            writeCompilePassEvidence(repoRoot, childTaskId, preflightPath);
             writeReceiptBackedReviewArtifact(
                 repoRoot,
                 childTaskId,
                 'code',
-                'REVIEW FAILED',
+                'REVIEW PASSED',
                 undefined,
-                { findingSeverity: null, residualRisk: true }
+                { findingSeverity: null, residualRisk: true, authenticatedNavigatorLaunch: true,
+                    nativeCadenceAdmission: true, nativeReviewPhaseTelemetry: true }
             );
+            await completeReviewedChild(childTaskId, preflightPath);
+            assert.equal(readTaskQueueStatus(repoRoot, childTaskId), 'IN_REVIEW');
             const materialized = materializeReviewFindingsFollowUpTasks({
                 repoRoot,
                 taskId: childTaskId,
@@ -1174,7 +1213,13 @@ describe('findings policy end-to-end lifecycle', () => {
                 [...new Set(followUpArtifact.items.map((item) => item.source_item_kind))],
                 ['residual_risk']
             );
-            assert.equal(syncTaskQueueStatusDetailed(repoRoot, childTaskId, 'DONE').outcome, 'updated');
+            const published = await runCliWithCapturedOutput([
+                'gate', 'task-audit-summary', '--task-id', childTaskId, '--repo-root', repoRoot
+            ], { cwd: repoRoot });
+            assert.equal(published.exitCode, 0, published.exitCode === 0 ? undefined : [...published.errors, ...published.logs,
+                JSON.stringify(buildTaskAuditSummary({ repoRoot, taskId: childTaskId }).blockers)].join('\n'));
+            assert.equal(readTaskQueueStatus(repoRoot, childTaskId), 'DONE');
+            assert.equal(readTaskQueueStatus(repoRoot, parentTaskId), 'DECOMPOSED');
 
             const premature = syncDecomposedParentsToDone(repoRoot, parentTaskId, [parentTaskId]);
             assert.equal(premature.outcome, 'write_failed');
@@ -1211,43 +1256,10 @@ describe('findings policy end-to-end lifecycle', () => {
             assert.equal(criteria.operator_decisions.current?.text, 'Preserve the public API.');
             assert.match(buildTaskCriteriaMarkdown(criteria).join('\n'), /valid task-scoped operator decisions in force/u);
             writeReceiptBackedReviewArtifact(repoRoot, followUpTaskId, 'code', 'REVIEW PASSED');
-            const followUpReviewGate = runRequiredReviewsCheckCommand({
-                repoRoot,
-                taskId: followUpTaskId,
-                preflightPath: followUpPreflightPath,
-                codeReviewVerdict: 'REVIEW PASSED',
-                reviewAuthorshipAttestationJson: '{"code":true}',
-                outputFiltersPath: writeBudgetOutputFilters(repoRoot),
-                emitMetrics: false
-            });
-            assert.equal(followUpReviewGate.exitCode, 0, followUpReviewGate.outputLines.join('\n'));
-            const followUpDocImpact = runDocImpactGateCommand({
-                repoRoot,
-                taskId: followUpTaskId,
-                preflightPath: followUpPreflightPath,
-                decision: 'NO_DOC_UPDATES',
-                behaviorChanged: false,
-                changelogUpdated: false,
-                rationale: 'Residual-risk follow-up closure fixture changes no documentation.',
-                emitMetrics: false
-            });
-            assert.equal(followUpDocImpact.exitCode, 0, followUpDocImpact.outputLines.join('\n'));
-            const followUpCompletion = await runCliWithCapturedOutput([
-                'gate', 'completion-gate',
-                '--task-id', followUpTaskId,
-                '--preflight-path', followUpPreflightPath,
-                '--repo-root', repoRoot
-            ], { cwd: repoRoot });
-            assert.equal(
-                followUpCompletion.exitCode,
-                0,
-                [...followUpCompletion.errors, ...followUpCompletion.logs].join('\n')
-            );
+            await completeReviewedChild(followUpTaskId, followUpPreflightPath);
             assert.equal(readTaskQueueStatus(repoRoot, followUpTaskId), 'DONE');
-            assert.match(
-                fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8'),
-                new RegExp(`\\|\\s*${parentTaskId}\\s*\\|\\s*(?:🟩\\s*)?DONE\\s*\\|`, 'u')
-            );
+            assert.equal(readTaskQueueStatus(repoRoot, parentTaskId), 'DONE');
+            assert.equal(readTaskQueueStatus(repoRoot, handwrittenParent), 'DECOMPOSED');
 
             const audit = buildTaskAuditSummary({
                 taskId: childTaskId,

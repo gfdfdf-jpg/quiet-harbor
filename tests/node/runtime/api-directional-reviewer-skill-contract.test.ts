@@ -16,7 +16,7 @@ import {
 
 type Example = Record<string, unknown>;
 
-const SKILL_ROOT = path.join(getRepoRoot(), 'template', 'skill-packs', 'quality-architecture', 'skills', 'api-contract-review');
+const SKILL_ROOT = path.join(getRepoRoot(), 'template', 'skills', 'api-contract-review');
 const instructions = fs.readFileSync(path.join(SKILL_ROOT, 'SKILL.md'), 'utf8');
 
 function readExamples(heading: string): Example[] {

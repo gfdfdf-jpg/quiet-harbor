@@ -34,6 +34,7 @@ import {
 } from '../review-context/review-context-lane';
 
 export interface FinalCloseoutReviewIntegrityAttestation {
+    reviewed_index_modes?: Record<string, string>;
     schema_version: 1;
     enforcement_mode: 'ADVISORY' | 'BLOCKING';
     status: 'INDEPENDENT_REVIEW_ATTESTED' | 'NO_REVIEW_REQUIRED' | 'DEGRADED_OR_UNVERIFIABLE';
@@ -251,6 +252,7 @@ function discoverReviewIntegrityObservationTypes(
 }
 
 function collectReviewIntegrityIssues(options: {
+    reviewedIndexModes: Map<string, string>;
     requiredReviewTypes: string[]; reviewsRoot: string; taskId: string; preflightSha256?: string | null;
     repoRoot?: string | null; currentPreflight?: Record<string, unknown> | null;
     timelineEvents?: readonly ReviewReuseTelemetryEventLike[]; strictVerification: boolean; initialIssues?: string[];
@@ -418,6 +420,20 @@ function collectReviewIntegrityIssues(options: {
             reviewContextTreeState?.tree_state_sha256 ?? reviewContextTreeState?.treeStateSha256
         );
         const receiptReviewTreeStateHash = normalizeSha256Text(receipt.review_tree_state_sha256);
+        // The signed receipt binds the index state even when validation used working-tree bytes.
+        if (!reusedExistingReview && expectedPreflightSha256 && recordedPreflightHash === expectedPreflightSha256
+            && reviewContextTreeStateHash && reviewContextTreeStateHash === receiptReviewTreeStateHash
+            && Array.isArray(reviewContextTreeState?.entries)) {
+            for (const entry of reviewContextTreeState.entries) {
+                if (!isPlainRecord(entry) || !isPlainRecord(entry.staged) || entry.staged.path !== entry.path
+                    || typeof entry.path !== 'string' || entry.has_staged_change !== true) continue;
+                const mode = entry.staged.mode;
+                if (mode !== '100644' && mode !== '100755') continue;
+                const previous = options.reviewedIndexModes.get(entry.path);
+                if (previous && previous !== mode) issues.push(`${reviewType}: inconsistent reviewed Git mode for ${entry.path}`);
+                options.reviewedIndexModes.set(entry.path, mode);
+            }
+        }
         const reusedFromReviewTreeStateHash = normalizeSha256Text(receipt.reused_from_review_tree_state_sha256);
         if (reusedExistingReview) {
             if (!options.repoRoot) {
@@ -604,7 +620,9 @@ function buildReviewIntegrityAttestationUnlocked(options: {
         options.reviewTrustSummary?.status === 'INDEPENDENT_AUDITED'
         && options.reviewTrustSummary.independent_review_attested === true;
     const strictVerification = requiredReviewCount > 0;
+    const reviewedIndexModes = new Map<string, string>();
     const observedIssues = collectReviewIntegrityIssues({
+        reviewedIndexModes,
         requiredReviewTypes: observationReviewTypes,
         reviewsRoot: options.reviewsRoot,
         taskId: options.taskId,
@@ -690,6 +708,8 @@ function buildReviewIntegrityAttestationUnlocked(options: {
         required_review_types: requiredReviewTypes,
         independent_review_completed: independentReviewCompleted,
         completion_review_attested: completionReviewAttested,
+        ...(completionReviewAttested && reviewedIndexModes.size
+            ? { reviewed_index_modes: Object.fromEntries(reviewedIndexModes) } : {}),
         completion_review_attestation_not_required: false,
         completion_allowed: completionAllowed,
         fake_or_fallback_artifacts_observed: fakeOrFallbackObserved,

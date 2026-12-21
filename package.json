@@ -1,6 +1,6 @@
 {
   "name": "garda-agent-orchestrator",
-  "version": "2.0.0-rc.12",
+  "version": "2.0.0-rc.19",
   "description": "Governed local runtime for AI coding agents with task lifecycle, mandatory gates, reviews, and auditable completion.",
   "repository": {
     "type": "git",
@@ -66,6 +66,7 @@
     "sbom:generate": "cyclonedx-npm --output-file sbom.cdx.json --spec-version 1.5 --output-reproducible",
     "typecheck": "npm run validate:dependencies && tsc -p tsconfig.node-foundation.json",
     "validate:dependencies": "node scripts/node-foundation/build-scripts.cjs check-dependencies.js",
+    "architecture:check": "node scripts/node-foundation/build-scripts.cjs check-architecture.js",
     "typecheck:unused": "tsc -p tsconfig.node-foundation.json --noEmit --pretty false --noUnusedLocals --noUnusedParameters",
     "prepack": "npm run validate:clean-worktree && npm run build:publish-runtime && npm run validate:clean-worktree && node scripts/package-legacy-entrypoint-compat.cjs create",
     "postpack": "node scripts/package-legacy-entrypoint-compat.cjs remove"

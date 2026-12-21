@@ -236,14 +236,17 @@ test('review-capabilities enable updates repo-local config deterministically', (
     }
 });
 
-test('review-capabilities enable infra prints a working install command only for the shipped devops-k8s pack', (t) => {
+test('review-capabilities offers the devops-k8s fallback on a legacy installation without infra-review', (t) => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'gao infra '));
     t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
     const target = path.join(workspace, process.platform === 'win32' ? 'target dir' : 'target\\dir with spaces');
     const repo = findRepoRoot();
     const bundle = path.join(target, 'garda-agent-orchestrator');
     const config = path.join(bundle, 'live', 'config', 'review-capabilities.json');
-    fs.cpSync(path.join(repo, 'template', 'skills'), path.join(bundle, 'live', 'skills'), { recursive: true });
+    fs.cpSync(path.join(repo, 'template', 'skills'), path.join(bundle, 'live', 'skills'), {
+        recursive: true,
+        filter: source => path.basename(source) !== 'infra-review'
+    });
     fs.cpSync(path.join(repo, 'template', 'skill-packs'), path.join(bundle, 'template', 'skill-packs'), { recursive: true });
     const launcher = path.join(repo, 'bin', 'garda.js');
     const options = { cwd: workspace, encoding: 'utf8', windowsHide: true, timeout: 30000 } as const;

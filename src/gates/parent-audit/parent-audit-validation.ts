@@ -38,9 +38,11 @@ export function parentValidationKind(command: string): string {
     return 'validation-' + parentDigest(command).slice(0, 24);
 }
 
-export function readParentValidations(root: string, contract: ParentCompletionContract): Array<ParentValidation | null> {
+export function readParentValidations(root: string, contract: ParentCompletionContract,
+    acceptedSiblingWorktreePaths?: ReadonlySet<string>): Array<ParentValidation | null> {
     if (!contract.original_commands.length) return [];
-    const source = captureParentSource(root), children = parentChildSourceIdentity(readAcceptedParentChildren(root, contract));
+    const source = captureParentSource(root, acceptedSiblingWorktreePaths);
+    const children = parentChildSourceIdentity(readAcceptedParentChildren(root, contract, acceptedSiblingWorktreePaths));
     return contract.original_commands.map(command => {
         const proof = readParentRecord<ParentValidation>(root, contract.task_id, parentValidationKind(command));
         if (!proof || proof.status === 'RUNNING' || proof.command !== command || proof.contract_sha256 !== parentRecordDigest(contract)

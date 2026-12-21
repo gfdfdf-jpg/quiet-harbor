@@ -36,6 +36,11 @@ export async function handleInstall(commandArgv: string[], packageJson: PackageJ
     if (handleStandardFlags(options, packageJson)) return;
 
     const targetRoot = resolveTargetRoot(options.targetRoot);
+    const dryRun = options.dryRun === true;
+    // A preview only reads the project; the lifecycle lock would create runtime folders in it.
+    const runLocked = (callback: () => Promise<void>) => dryRun
+        ? callback()
+        : withLifecycleOperationLockAsync(targetRoot, 'install', callback);
 
     const source = await acquireSourceRoot(
         typeof options.repoUrl === 'string' ? options.repoUrl : undefined,
@@ -43,7 +48,7 @@ export async function handleInstall(commandArgv: string[], packageJson: PackageJ
         packageRoot
     );
     try {
-        await withLifecycleOperationLockAsync(targetRoot, 'install', async () => {
+        await runLocked(async () => {
             const bundlePath = getBundlePath(targetRoot);
             const bundleHadMaterializedLiveBeforeInstall = hasMaterializedWorkflowConfigBaseline(bundlePath);
             const preservedCompileGateCommand = options.dryRun
@@ -71,7 +76,7 @@ export async function handleInstall(commandArgv: string[], packageJson: PackageJ
                 assistantBrevity: answers.assistantBrevity,
                 sourceOfTruth: answers.sourceOfTruth,
                 initAnswersPath: answers.resolvedPath,
-                dryRun: options.dryRun === true,
+                dryRun,
                 initRunner(initOptions) {
                     return runInit({
                         ...initOptions,

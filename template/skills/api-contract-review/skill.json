@@ -1,0 +1,11 @@
+{
+  "id": "api-contract-review",
+  "name": "API Contract Review",
+  "summary": "Reviews API and interface contracts for backward compatibility, schema correctness, and breaking-change risk before merge.",
+  "tags": ["api", "contract", "review", "compatibility", "schema"],
+  "aliases": ["api-review", "contract-review", "schema-review", "breaking-change-review"],
+  "references": ["checklist.md"],
+  "cost_hint": "low",
+  "priority": 88,
+  "autoload": "required_when_preflight_requires"
+}

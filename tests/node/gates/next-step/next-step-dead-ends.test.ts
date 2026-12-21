@@ -97,6 +97,8 @@ test('compact output keeps every bound --selected-case claim of a focused run be
     const instruction = compact.split('\n').find(line => line.startsWith('Instruction: ')) ?? '';
     for (const hint of [route.reason, instruction]) {
         assert.match(hint, /bash test\.sh.*"test\.sh" as the selector for each real case_id/u);
+        assert.match(hint, /--filter=Suite use Suite.*--filter=Suite\.case use Suite\.case/u);
+        assert.match(hint, /--report-file '\{"path":"[^"]+","max_bytes":\d+\}'.*report_files.*--group/u);
     }
     assert.equal(instruction.match(/ --selected-case '/gu)?.length, obligations.length);
     for (const obligation of obligations) {

@@ -58,7 +58,9 @@ export function collectReviewRemediationDeltaBoundarySignals(options: {
     const testOnly = changedFiles.length > 0 && fileDeltas.length === changedFiles.length
         && changedFiles.every(file => fileDeltas.some(entry => entry.path === file && isRemediationTestCode(entry)));
     const securityTriggered = isPlainRecord(preflight) && isPlainRecord(preflight.triggers) && preflight.triggers.security === true;
+    const schemaTestOnly = testOnly && changedFiles.every(file => !/(?:^|[._/-])migrations?(?:[._/-]|$)/iu.test(file));
     return testOnly ? signals.filter(signal => !['api_contract', 'database'].includes(signal)
+        && !(schemaTestOnly && signal === 'schema_or_migration')
         && (options.securityWord || securityTriggered || !['auth_or_permission', 'security'].includes(signal))) : signals;
 }
 

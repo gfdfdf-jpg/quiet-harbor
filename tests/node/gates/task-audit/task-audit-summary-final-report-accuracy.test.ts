@@ -81,12 +81,12 @@ describe('final report: aggregate parent acceptance', () => {
         const report = formatFinalUserReport(aggregateParent());
         assert.ok(report.includes('Status: DONE'), report);
         assert.ok(report.includes('Reviews:\nnone required on the parent'), report);
-        assert.ok(report.includes('Test run: no direct parent run; see child acceptance'), report);
+        assert.ok(report.includes('Full test suite: no direct parent run; see child acceptance'), report);
         assert.ok(report.includes('Child acceptance:\nStatus: accepted\nAccepted children: T-10-1 (commit aaaaaaaaaaaa), T-10-2 (audited no-op)'), report);
         assert.ok(report.includes('no direct parent review or parent test run is claimed'), report);
         assert.ok(!report.includes('WARNING: review evidence is degraded or unverifiable'), report);
         assert.ok(report.includes('Direct parent reviews: not applicable; 1 observation(s)'), report);
-        assert.ok(!report.includes('Test run: passed'), report);
+        assert.ok(!report.includes('Full test suite: passed'), report);
     });
 
     it('keeps an incomplete aggregate blocked and names the children not yet proven', () => {
@@ -111,16 +111,73 @@ describe('final report: aggregate parent acceptance', () => {
         }
     });
 
-    it('leaves an ordinary leaf report unchanged', () => {
+    it('does not infer a full run or build from a completed leaf without check evidence', () => {
         const report = formatFinalUserReport(closeout({
             review_timing_audit: { entries: [timingEntry('code', { delegation_to_result_ms: 65_000 })], visible_summary_line: '' }
         }));
         assert.ok(report.includes('code(1): passed (1m 05s)'), report);
-        assert.ok(report.includes('Test run: passed'), report);
+        assert.ok(report.includes('Full test suite: result unavailable\nBuild: result unavailable\n'
+            + 'Targeted tests (current files): result unavailable'), report);
         assert.ok(!report.includes('Child acceptance:'), report);
 
         const degradedLeaf = formatFinalUserReport(closeout({ review_integrity_attestation: PARENT_ATTESTATION }));
         assert.ok(degradedLeaf.includes('WARNING: review evidence is degraded or unverifiable.'), degradedLeaf);
+    });
+});
+
+type CheckResults = NonNullable<NonNullable<FinalCloseoutArtifact['workflow']>['check_results']>;
+
+function withChecks(selected: Partial<CheckResults['selected_checks']>, overrides: Partial<CheckResults> = {},
+    workflow: Partial<NonNullable<FinalCloseoutArtifact['workflow']>> = {}): FinalCloseoutArtifact {
+    return closeout({ workflow: { mandatory_full_suite_enabled: false, visible_summary_line: 'Mandatory full-suite: false', ...workflow,
+        check_results: { compile_gate: 'PASS', task_test_gate: 'NOT_REQUIRED', ...overrides,
+            selected_checks: { status: 'CONFIRMED', commands: [], count_complete: true, ...selected } } } });
+}
+
+describe('final report: selected checks, build, task tests and reviews stay separate', () => {
+    it('keeps confirmed selected checks of several modules when the full run is disabled', () => {
+        const report = formatFinalUserReport(withChecks({
+            commands: ['node --test tests/billing.test.js', 'node --test tests/orders.test.js'] }));
+        assert.ok(report.includes('Reviews:\ncode(0): passed'), report);
+        assert.ok(report.includes('Full test suite: not required\nBuild: passed\n'
+            + 'Targeted tests (current files): passed, 2 distinct command(s)\n'
+            + '- node --test tests/billing.test.js\n- node --test tests/orders.test.js'), report);
+    });
+
+    it('reports no count without complete evidence and claims nothing without checks', () => {
+        const uncounted = formatFinalUserReport(withChecks({ commands: ['node --test tests/billing.test.js'], count_complete: false }));
+        assert.ok(uncounted.includes('Targeted tests (current files): passed (count unavailable)\n- node --test tests/billing.test.js'), uncounted);
+        assert.ok(!uncounted.includes('distinct command'), uncounted);
+        const none = formatFinalUserReport(withChecks({ status: 'NONE' }));
+        assert.ok(none.includes('Targeted tests (current files): none confirmed for the current files'), none);
+        assert.ok(!/^- /mu.test(none), none);
+        const unavailable = formatFinalUserReport(withChecks({ status: 'UNAVAILABLE', count_complete: false },
+            { compile_gate: 'MISSING' }));
+        assert.ok(unavailable.includes('Build: not confirmed for the current files'), unavailable);
+        assert.ok(unavailable.includes('Targeted tests (current files): unavailable (no current authenticated binding)'), unavailable);
+    });
+
+    it('never reports a passing task test run of another file version as passed', () => {
+        const fullSuite = { status: 'PASSED', timed_out: false, warnings: [] } as unknown as NonNullable<NonNullable<FinalCloseoutArtifact['workflow']>['full_suite_timeout']>;
+        const stale = formatFinalUserReport(withChecks({ status: 'NONE' }, { task_test_gate: 'MISSING' },
+            { mandatory_full_suite_enabled: true, full_suite_timeout: fullSuite }));
+        assert.ok(stale.includes('Full test suite: latest passing run is not confirmed for the current files'), stale);
+        assert.ok(!stale.includes('Full test suite: passed'), stale);
+        const current = formatFinalUserReport(withChecks({ status: 'NONE' }, { task_test_gate: 'PASS' },
+            { mandatory_full_suite_enabled: true, full_suite_timeout: fullSuite }));
+        assert.ok(current.includes('Full test suite: passed'), current);
+        const selected = formatFinalUserReport(withChecks({ status: 'NONE' }, { task_test_gate: 'PASS' },
+            { mandatory_full_suite_enabled: true, full_suite_timeout: { ...fullSuite, task_selection: true } }));
+        assert.match(selected, /Selected task tests: passed\nFull test suite: not confirmed/u);
+        assert.doesNotMatch(selected, /Full test suite: passed/u);
+        assert.doesNotMatch(selected, /Targeted tests .*none confirmed/u);
+        const withAdditional = formatFinalUserReport(withChecks({
+            status: 'CONFIRMED', commands: ['node --test tests/billing.test.js'], count_complete: true
+        }, { task_test_gate: 'PASS' }, {
+            mandatory_full_suite_enabled: true, full_suite_timeout: { ...fullSuite, task_selection: true }
+        }));
+        assert.match(withAdditional, /Selected task tests: passed/u);
+        assert.match(withAdditional, /Additional targeted tests \(current files\): passed/u);
     });
 });
 

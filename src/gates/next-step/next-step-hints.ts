@@ -117,7 +117,7 @@ export const COMPACTION_CHECKPOINT_HINT = 'Hint: if you have not compacted since
     + 'compact and re-read the rules, or suggest it to the operator; if declined or already done, continue.';
 
 export function buildPlanBeforeCodeHint(markdownPlanPath: string): string {
-    return `Hint: no task plan is attached; write a short plan in ${markdownPlanPath} before coding.`;
+    return `Hint: Optional plan: use ${markdownPlanPath} only if useful and writable. Otherwise continue without it.`;
 }
 
 /**

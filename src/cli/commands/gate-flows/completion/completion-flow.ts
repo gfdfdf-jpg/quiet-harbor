@@ -1,7 +1,8 @@
-import { assertNoStagedInstalledBundle } from '../../../../gates/protected-control-plane/installed-bundle-guard';
+import { assertNoStagedInstalledBundle, INSTALLED_BUNDLE_GUIDANCE, installedBundleScopePaths } from '../../../../gates/protected-control-plane/installed-bundle-guard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import {
     EXIT_GENERAL_FAILURE
 } from '../../../exit-codes';
@@ -12,6 +13,7 @@ import {
 } from '../../../../core/subprocess';
 import { createGitPathSelector, GIT_PATH_LISTING_MAX_BUFFER_BYTES } from '../../../../core/git-helpers';
 import {
+    OPERATOR_CONFIRMATION_MAX_FUTURE_SKEW_MS,
     parseOperatorConfirmationYes,
     validateFreshOperatorConfirmation
 } from '../../../../core/operator-confirmation';
@@ -41,9 +43,11 @@ import {
 } from '../../../gate-cli/gates-parser';
 import { requireResolvedPath } from '../../shared-command-utils';
 import { assertGenericTaskEventAdmission } from '../../../../gate-runtime/timeline/task-event-generic-admission';
+import { fsyncDirectoryBestEffort } from '../../../../core/filesystem';
 import { assertContainedDestination, bindContainedDestination, ensureContainedDirectory } from '../../../../core/contained-filesystem';
 import { authenticateLocalCommitWorkflowAudit, resolveLocalCommitAvailability } from '../../../../core/auth/local-commit-availability';
 import { buildTaskAuditSummary, synchronizeFinalCloseoutArtifacts } from '../../../../gates/task-audit/task-audit-summary';
+import { verifyGroupedCloseoutBeforeCommit } from '../../../../gates/task-audit/task-audit-summary-closeout-sync';
 import { resolveArtifactPathForRead } from '../../../../gates/task-events-summary/task-events-summary-artifacts';
 import { normalizeGitChangeClassificationEvidence } from '../../../../core/git-change-classification';
 import {
@@ -72,15 +76,26 @@ export interface HumanCommitOptions {
     cwd?: string;
 }
 
+type OperatorCommitScope = { branch: string; head: string; tree: string; confirmedAtUtc: string };
+type TaskCommitInvocation = CommonCommitInvocation & {
+    taskId: string; operatorConfirmation: { confirmed: boolean; confirmedAtUtc: string | null } | null;
+};
+type CommonCommitInvocation = { commitArgs: string[]; cwd: string };
+type OperatorCommitInvocation = CommonCommitInvocation & {
+    operatorScope: OperatorCommitScope; approvalMonotonicDeadlineMs: number;
+};
+const OPERATOR_SCOPE_CONFIRMATION_MAX_AGE_MS = 5 * 60 * 1000;
+
 function parseHumanCommitInvocation(
     gitArgs: unknown,
     options: HumanCommitOptions
-): { commitArgs: string[]; cwd: string; taskId: string; operatorConfirmation: { confirmed: boolean; confirmedAtUtc: string | null } | null } {
+): TaskCommitInvocation | OperatorCommitInvocation {
     const invocationCwd = options.cwd || process.cwd();
     let cwd = invocationCwd;
     let operatorConfirmed = false;
     let operatorConfirmedAtUtc: string | null = null;
     let taskId = '';
+    let operatorScope: string | undefined;
     const commitArgs: string[] = [];
     const rawArgs = gateHelpers.toStringArray(gitArgs).filter(function (item: string) {
         return String(item || '').trim() !== '';
@@ -88,6 +103,11 @@ function parseHumanCommitInvocation(
 
     for (let index = 0; index < rawArgs.length; index += 1) {
         const argument = rawArgs[index];
+        if (argument === '--operator-scope') {
+            if (operatorScope !== undefined || !rawArgs[index + 1]) throw new Error('--operator-scope requires exactly one approved scope.');
+            operatorScope = rawArgs[++index];
+            continue;
+        }
         if (argument === '--task-id') {
             if (taskId || !rawArgs[index + 1]) throw new Error('--task-id requires exactly one task identity.');
             taskId = assertValidTaskId(rawArgs[++index]);
@@ -135,6 +155,27 @@ function parseHumanCommitInvocation(
         commitArgs.push(argument);
     }
 
+    const messageOnly = commitArgs.length === 2 && ['-m', '--message'].includes(commitArgs[0])
+        || commitArgs.length === 1 && /^--message=.+/u.test(commitArgs[0]);
+    if (operatorScope !== undefined) {
+        if (taskId) throw new Error('--operator-scope and --task-id are mutually exclusive.');
+        const match = /^(refs\/heads\/[^:]+):([a-f0-9]{40}|[a-f0-9]{64}):([a-f0-9]{40}|[a-f0-9]{64})$/u.exec(operatorScope);
+        if (!match || match[0] !== operatorScope || match[2].length !== match[3].length) {
+            throw new Error('--operator-scope requires a full branch ref and full object IDs: refs/heads/<branch>:<HEAD commit>:<staged tree>.');
+        }
+        validateFreshOperatorConfirmation({
+            actionLabel: 'operator-scope commit', confirmed: operatorConfirmed, confirmedAtUtc: operatorConfirmedAtUtc,
+            requireConfirmedAtUtc: true, instruction: 'Show the exact staged changes and scope to the owner and obtain a fresh explicit yes.'
+        });
+        if (!messageOnly) throw new Error('Native local commits accept only --message; amend, pathspec, hooks and index overrides are forbidden.');
+        const scope = { branch: match[1], head: match[2], tree: match[3],
+            confirmedAtUtc: new Date(operatorConfirmedAtUtc!).toISOString() };
+        const admittedAgeMs = Math.max(0, Date.now() - Date.parse(scope.confirmedAtUtc));
+        const invocation = { commitArgs, cwd, operatorScope: scope,
+            approvalMonotonicDeadlineMs: performance.now() + OPERATOR_SCOPE_CONFIRMATION_MAX_AGE_MS - admittedAgeMs };
+        assertOperatorScopeConfirmationFresh(invocation);
+        return invocation;
+    }
     const permission = resolveLocalCommitAvailability(cwd);
     if (!permission.enabled || operatorConfirmed || operatorConfirmedAtUtc) validateFreshOperatorConfirmation({
         actionLabel: 'human-commit',
@@ -149,14 +190,12 @@ function parseHumanCommitInvocation(
     }
 
     if (!taskId) throw new Error('Native local commits require --task-id for completed, audited task scope.');
-    const messageOnly = commitArgs.length === 2 && ['-m', '--message'].includes(commitArgs[0])
-        || commitArgs.length === 1 && /^--message=.+/u.test(commitArgs[0]);
     if (!messageOnly) throw new Error('Native local commits accept only --message; amend, pathspec, hooks and index overrides are forbidden.');
     return { commitArgs, cwd, taskId, operatorConfirmation: permission.enabled ? null
         : { confirmed: operatorConfirmed, confirmedAtUtc: operatorConfirmedAtUtc } };
 }
 
-function isNativeCommitAuthorizationCurrent(invocation: ReturnType<typeof parseHumanCommitInvocation>): boolean {
+function isNativeCommitAuthorizationCurrent(invocation: TaskCommitInvocation): boolean {
     if (!invocation.operatorConfirmation) return resolveLocalCommitAvailability(invocation.cwd).enabled;
     try {
         validateFreshOperatorConfirmation({ actionLabel: 'human-commit', ...invocation.operatorConfirmation,
@@ -435,12 +474,15 @@ function assertAcceptedNativeIndexContent(
         GIT_PATH_LISTING_MAX_BUFFER_BYTES), true, inScope);
     const base = prepared.head ? readNativeGitFileEntries(prepared.git(['ls-tree', '-r', '-z', prepared.head], undefined, false,
         GIT_PATH_LISTING_MAX_BUFFER_BYTES), false, inScope) : new Map();
+    const attestation = audit.final_closeout.review_integrity_attestation;
+    const reviewedModes = attestation?.completion_review_attested ? attestation.reviewed_index_modes : undefined;
     for (const file of files) {
         const bytes = snapshots.get(file);
         const entry = index.get(file);
         if (bytes === null && !entry) continue;
-        if (!entry || !bytes || !['100644', '100755'].includes(entry.mode)
-            || entry.mode !== (base.get(file)?.mode ?? '100644')) {
+        const acceptedMode = reviewedModes && Object.hasOwn(reviewedModes, file)
+            ? reviewedModes[file] : base.get(file)?.mode ?? '100644';
+        if (!entry || !bytes || !['100644', '100755'].includes(entry.mode) || entry.mode !== acceptedMode) {
             throw new Error('Native commit staged mode differs from accepted working-tree scope; use native staged validation for mode changes.');
         }
         const acceptedObjectId = prepared.git(['hash-object', `--path=${file}`, '--stdin'], bytes).trim();
@@ -483,17 +525,19 @@ function isPureRenameSourceDeletion(
 }
 
 function assertNativeCommitReadiness(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>
+    invocation: TaskCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>
 ) {
-    const audit = buildTaskAuditSummary({ taskId: invocation.taskId, repoRoot: invocation.cwd });
+    const audit = buildTaskAuditSummary({ taskId: invocation.taskId, repoRoot: invocation.cwd, isolatedTaskCommit: true });
     if (audit.status !== 'PASS' || !['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(audit.integrity_status)) {
         throw new Error(`Native local commit requires completion and task audit PASS: ${audit.status}.`);
     }
     const acceptedFiles = new Set(audit.final_closeout.implementation_summary.changed_files ?? []);
-    const stagedFiles = prepared.git(['diff', '--cached', '--no-renames', '--name-only', '-z']).split('\0').filter(Boolean);
+    const diff = ['diff', '--cached', '--no-renames', '--name-only', '-z'];
+    const staged = prepared.git(diff, undefined, true).split('\0').filter(Boolean);
     const renameSources = readAcceptedRenameSources(invocation.cwd, audit, acceptedFiles);
+    const stagedFiles = staged.filter(file => acceptedFiles.has(file) || renameSources.has(file));
     const sourceFiles = stagedFiles.filter((file) => renameSources.has(file));
-    if (stagedFiles.length === 0 || stagedFiles.some((file) => !acceptedFiles.has(file) && !renameSources.has(file))
+    if (stagedFiles.length === 0
         || !isPureRenameSourceDeletion(prepared, sourceFiles, renameSources, new Set(stagedFiles))) {
         throw new Error('Native local commit rejects empty or unrelated staged scope.');
     }
@@ -505,11 +549,26 @@ function assertNativeCommitReadiness(
     if (invocation.operatorConfirmation && !authenticateLocalCommitWorkflowAudit(invocation.cwd, {}, false, true).local_commit_authentication) {
         throw new Error('Confirmed native commit requires workspace-native source authentication.');
     }
+    if (staged.length !== stagedFiles.length) {
+        const selected = new Set(stagedFiles);
+        const renames = prepared.git(['diff', '--cached', '--find-renames', '--diff-filter=R', '--name-status', '-z'],
+            undefined, true).split('\0');
+        for (let i = 0; i + 2 < renames.length; i += 3) {
+            if (selected.has(renames[i + 1]) !== selected.has(renames[i + 2]))
+                throw new Error('Native local commit rejects a rename across unrelated staged scope.');
+        }
+        // Restore unrelated entries to HEAD only in the private index used by hooks and commit-tree.
+        const extra = staged.filter(file => !selected.has(file));
+        prepared.git(['--literal-pathspecs', 'reset', '-q', '--no-refresh', '--pathspec-from-file=-', '--pathspec-file-nul'],
+            Buffer.from(extra.join('\0') + '\0'), true);
+        if (prepared.git(diff, undefined, true) !== stagedFiles.join('\0') + '\0')
+            throw new Error('Native commit could not isolate the accepted paths.');
+    }
     return { audit, indexBytes, tree: prepared.git(['write-tree'], undefined, true).trim() };
 }
 
 function assertNativeCommitPublication(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>,
+    invocation: TaskCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>,
     accepted: ReturnType<typeof assertNativeCommitReadiness>
 ): void {
     bindContainedDestination(invocation.cwd, prepared.commitIndex);
@@ -525,8 +584,82 @@ function assertNativeCommitPublication(
     }
 }
 
+function assertOperatorScopeConfirmationFresh(invocation: OperatorCommitInvocation): void {
+    const ageMs = Date.now() - Date.parse(invocation.operatorScope.confirmedAtUtc);
+    if (ageMs < -OPERATOR_CONFIRMATION_MAX_FUTURE_SKEW_MS) {
+        throw new Error('Operator-scope confirmation timestamp is in the future; obtain a fresh yes.');
+    }
+    // A wall-clock correction must not extend an in-flight approval's remaining duration.
+    if (ageMs > OPERATOR_SCOPE_CONFIRMATION_MAX_AGE_MS || performance.now() > invocation.approvalMonotonicDeadlineMs) {
+        throw new Error('Operator-scope confirmation expired; show the current scope and obtain a fresh yes.');
+    }
+}
+
+function hasDirectOperatorCheckout(prepared: ReturnType<typeof prepareNativeCommit>, branch: string): boolean {
+    // Recursing through another symbolic ref would leave part of the checkout identity unlocked.
+    return prepared.git(['symbolic-ref', '--quiet', '--no-recurse', 'HEAD']).replace(/\r?\n$/u, '') === branch
+        && prepared.git(['for-each-ref', '--format=%(symref)', '--', branch]).trim() === '';
+}
+
+function assertOperatorCommitReady(
+    invocation: OperatorCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>
+): void {
+    const scope = invocation.operatorScope;
+    assertOperatorScopeConfirmationFresh(invocation);
+    prepared.git(['check-ref-format', scope.branch]);
+    if ('refs/heads/' + prepared.git(['branch', '--show-current']).replace(/\r?\n$/u, '') !== scope.branch
+        || !hasDirectOperatorCheckout(prepared, scope.branch)) {
+        throw new Error('Operator-scope branch differs from the approved branch; review and confirm the current scope.');
+    }
+    if (prepared.head !== scope.head || prepared.readHead() !== scope.head) {
+        throw new Error('Operator-scope parent differs from the approved HEAD; review and confirm the current scope.');
+    }
+    if (prepared.git(['rev-parse', 'HEAD^{tree}']).trim() === scope.tree) {
+        throw new Error('Operator-scope commit requires nonempty staged changes.');
+    }
+    bindContainedDestination(invocation.cwd, prepared.commitIndex);
+    if (prepared.git(['write-tree'], undefined, true).trim() !== scope.tree
+        || prepared.git(['diff-index', '--cached', '--no-renames', '--ignore-submodules=none',
+            '--name-only', '-z', scope.tree, '--'])) {
+        throw new Error('Operator-scope staged changes differ from the approved tree; review and confirm the current scope.');
+    }
+    const protectedPaths = installedBundleScopePaths(invocation.cwd, prepared.git(['diff-tree', '--no-commit-id', '-r',
+        '--no-renames', '--diff-filter=d', '--name-only', '-z', scope.head, scope.tree, '--']).split('\0').filter(Boolean));
+    if (protectedPaths.length) {
+        throw new Error('Installed Garda bundle cannot be committed: ' + protectedPaths.join(', ') + '. ' + INSTALLED_BUNDLE_GUIDANCE);
+    }
+}
+
+function consumeOperatorCommitConfirmation(
+    invocation: OperatorCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>
+): void {
+    const scope = invocation.operatorScope;
+    const metadata = path.resolve(invocation.cwd, prepared.git(['rev-parse', '--git-common-dir']).replace(/\r?\n$/u, ''));
+    // The local worktree's Git metadata owns consumption across all linked checkouts.
+    const namespace = bindContainedDestination(path.parse(metadata).root, metadata);
+    if (namespace.missingAt) throw new Error('Operator-scope common Git metadata is unavailable.');
+    const directory = path.join(namespace.path, 'garda-consumed-operator-commits');
+    ensureContainedDirectory(namespace.path, directory);
+    fsyncDirectoryBestEffort(namespace.path);
+    const receipt = path.join(directory, scope.confirmedAtUtc.replace(/[^0-9]/gu, '') + '.json');
+    assertContainedDestination(bindContainedDestination(namespace.path, receipt));
+    assertContainedDestination(namespace);
+    // Reserve before hooks; ambiguous failures consume the approval instead of permitting replay.
+    let fd: number;
+    try { fd = fs.openSync(receipt, 'wx', 0o600); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            throw new Error('Operator-scope confirmation was already used; obtain a new explicit yes.');
+        }
+        throw error;
+    }
+    try { fs.writeFileSync(fd, JSON.stringify(scope) + '\n'); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fsyncDirectoryBestEffort(directory);
+}
+
 async function runNativeCommitHook(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>,
+    invocation: CommonCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>,
     hook: string, args: string[] = []
 ): Promise<number> {
     const result = await spawnStreamed('git', ['hook', 'run', '--ignore-missing', hook, ...(args.length ? ['--', ...args] : [])], {
@@ -546,7 +679,7 @@ function readNativeCommitSetting(prepared: ReturnType<typeof prepareNativeCommit
 }
 
 function createAcceptedNativeCommit(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>, tree: string
+    invocation: CommonCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>, tree: string
 ): string {
     const messagePath = `${prepared.commitIndex}.message`;
     bindContainedDestination(invocation.cwd, messagePath);
@@ -562,23 +695,95 @@ function createAcceptedNativeCommit(
 
 function assertPublishedNativeCommitIdentity(
     prepared: ReturnType<typeof prepareNativeCommit>,
-    acceptedTree: string | undefined, publishedCommit: string | undefined
+    acceptedTree: string | undefined, publishedCommit: string | undefined, ref = 'HEAD'
 ): void {
-    if (!acceptedTree || !publishedCommit || prepared.readHead() !== publishedCommit
-        || prepared.git(['rev-parse', 'HEAD^{tree}']).trim() !== acceptedTree) {
+    const currentCommit = ref === 'HEAD' ? prepared.readHead() : prepared.git(['rev-parse', '--verify', ref]).trim();
+    if (!acceptedTree || !publishedCommit || currentCommit !== publishedCommit
+        || prepared.git(['rev-parse', ref + '^{tree}']).trim() !== acceptedTree) {
         throw new Error('Local commit identity or tree changed; post-commit acceptance is blocked. Preserve the commit for diagnosis.');
     }
     const parentMatches = prepared.head === null
-        ? prepared.git(['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(/\s+/u).length === 1
-        : prepared.git(['rev-parse', 'HEAD^']).trim() === prepared.head;
+        ? prepared.git(['rev-list', '--parents', '-n', '1', ref]).trim().split(/\s+/u).length === 1
+        : prepared.git(['rev-parse', ref + '^']).trim() === prepared.head;
     if (!parentMatches) throw new Error('Local commit parent changed; post-commit acceptance is blocked.');
 }
 
+function publishOperatorRef(
+    prepared: ReturnType<typeof prepareNativeCommit>, invocation: OperatorCommitInvocation, commit: string, reflog: string
+): void {
+    // Check after all final Git inspections, immediately before dispatching publication.
+    assertOperatorScopeConfirmationFresh(invocation);
+    const scope = invocation.operatorScope;
+    // Even if checkout changes after the last inspection, never publish through moving HEAD.
+    try { prepared.git(['update-ref', '--no-deref', '-m', reflog, scope.branch, commit, scope.head]); }
+    catch (updateError) {
+        let observed: string;
+        try { observed = prepared.git(['rev-parse', '--verify', scope.branch]).trim(); }
+        catch (inspectionError) {
+            throw new Error('Git did not report the operator ref update and the approved branch could not be inspected. '
+                + 'Inspect the branch before attempting another approval.', { cause: new AggregateError([updateError, inspectionError]) });
+        }
+        if (observed === scope.head) throw updateError;
+        if (observed !== commit) {
+            throw new Error('Git did not report the operator ref update and the branch moved to an unexpected commit. '
+                + 'Inspect branch history before retrying.', { cause: updateError });
+        }
+        assertPublishedNativeCommitIdentity(prepared, scope.tree, commit, scope.branch);
+        process.stderr.write('Git did not report the ref update result; verified the intended operator commit and will run the post-commit hook.\n');
+    }
+}
+
+async function runOperatorPostCommitHook(
+    invocation: OperatorCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>, commit: string
+): Promise<number> {
+    const { branch } = invocation.operatorScope;
+    const locks: Array<{ parent: ReturnType<typeof bindContainedDestination>; lockPath: string; fd: number }> = [];
+    const errors: unknown[] = [];
+    let result: number | undefined;
+    // Git reads remain available to the hook; cooperating Git writers cannot move either ref under it.
+    try {
+        try {
+            for (const ref of ['HEAD', branch]) {
+                const refPath = prepared.git(['rev-parse', '--path-format=absolute', '--git-path', ref]).replace(/\r?\n$/u, '');
+                if (!path.isAbsolute(refPath)) throw new Error('Git did not identify an absolute operator commit ref path.');
+                const parent = bindContainedDestination(path.parse(refPath).root, path.dirname(refPath));
+                assertContainedDestination(parent);
+                const lockPath = refPath + '.lock';
+                locks.push({ parent, lockPath, fd: fs.openSync(lockPath, 'wx', 0o600) });
+            }
+            if (!hasDirectOperatorCheckout(prepared, branch) || prepared.readHead() !== commit) {
+                throw new Error('The active checkout no longer matches the approved commit.');
+            }
+        } catch (error) {
+            throw new Error('Cannot run the post-commit hook in the approved checkout. Preserve the published commit for diagnosis.',
+                { cause: error });
+        }
+        result = await runNativeCommitHook(invocation, prepared, 'post-commit');
+    } catch (error) {
+        errors.push(error);
+    } finally {
+        for (const { parent, lockPath, fd } of locks.reverse()) {
+            try {
+                let owned: fs.BigIntStats;
+                try { owned = fs.fstatSync(fd, { bigint: true }); }
+                finally { fs.closeSync(fd); }
+                assertContainedDestination(parent);
+                const current = fs.lstatSync(lockPath, { bigint: true });
+                if (owned.dev !== current.dev || owned.ino !== current.ino) errors.push(new Error('Git ref lock changed: ' + lockPath));
+                else fs.unlinkSync(lockPath);
+            } catch (error) { errors.push(error); }
+        }
+    }
+    if (result === undefined && errors.length === 1) throw errors[0];
+    if (errors.length || result === undefined) throw new AggregateError(errors, 'Could not finish operator post-commit cleanup; inspect the published commit.');
+    return result;
+}
+
 function finalizeNativeCommit(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>,
+    invocation: TaskCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>,
     acceptedTree: string | undefined, publishedCommit: string | undefined
 ) {
-    const audit = buildTaskAuditSummary({ taskId: invocation.taskId, repoRoot: invocation.cwd });
+    const audit = buildTaskAuditSummary({ taskId: invocation.taskId, repoRoot: invocation.cwd, isolatedTaskCommit: true });
     synchronizeFinalCloseoutArtifacts(audit);
     if (audit.status !== 'PASS') throw new Error(`Post-commit task audit failed: ${audit.status}. Preserve the commit for diagnosis.`);
     assertPublishedNativeCommitIdentity(prepared, acceptedTree, publishedCommit);
@@ -586,7 +791,7 @@ function finalizeNativeCommit(
 }
 
 function buildNativeSourceAcceptanceSnapshot(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>,
+    invocation: TaskCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>,
     accepted: NativeSourceAcceptance
 ) {
     if (accepted.audit.task_id !== invocation.taskId || accepted.audit.point_in_time_snapshot?.status !== 'STABLE'
@@ -674,7 +879,7 @@ function flushSourceAcceptanceDirectories(binding: ReturnType<typeof bindContain
 }
 
 function publishNativeSourceAcceptance(
-    invocation: ReturnType<typeof parseHumanCommitInvocation>, prepared: ReturnType<typeof prepareNativeCommit>,
+    invocation: TaskCommitInvocation, prepared: ReturnType<typeof prepareNativeCommit>,
     accepted: NativeSourceAcceptance
 ): void {
     const { root, orchestratorRoot, artifactPath, proof, bytes } = buildNativeSourceAcceptanceSnapshot(invocation, prepared, accepted);
@@ -725,14 +930,28 @@ function publishNativeSourceAcceptance(
 
 export async function runHumanCommitCommand(gitArgs: unknown, options: HumanCommitOptions = {}): Promise<number> {
     const invocation = parseHumanCommitInvocation(gitArgs, options);
-    assertNoStagedInstalledBundle(invocation.cwd);
+    if ('taskId' in invocation) assertNoStagedInstalledBundle(invocation.cwd);
     const prepared = prepareNativeCommit(invocation.cwd);
     let accepted: ReturnType<typeof assertNativeCommitReadiness> | undefined;
     let publicationAttempted = false;
     let publishedCommit: string | undefined;
     let postCommitHookSucceeded = false;
     try {
-        accepted = assertNativeCommitReadiness(invocation, prepared);
+        const operator = 'operatorScope' in invocation ? invocation : null;
+        if (operator) {
+            assertOperatorCommitReady(operator, prepared);
+            // Other storage backends need a Git-owned cross-ref lock mechanism of their own.
+            const refStorage = readNativeCommitSetting(prepared, operator.cwd, 'extensions.refStorage');
+            if (refStorage && refStorage !== 'files') {
+                throw new Error('Operator-scope commits require Git file refs to bind hook execution to the approved checkout.');
+            }
+            consumeOperatorCommitConfirmation(operator, prepared);
+        } else if ('taskId' in invocation) accepted = assertNativeCommitReadiness(invocation, prepared);
+        const assertReady = () => {
+            if (operator) assertOperatorCommitReady(operator, prepared);
+            else if ('taskId' in invocation && accepted) assertNativeCommitPublication(invocation, prepared, accepted);
+        };
+        const tree = operator?.operatorScope.tree ?? accepted!.tree;
         const messagePath = `${prepared.commitIndex}.message`;
         const message = invocation.commitArgs.length === 1 ? invocation.commitArgs[0].slice('--message='.length) : invocation.commitArgs[1];
         bindContainedDestination(invocation.cwd, messagePath);
@@ -741,21 +960,38 @@ export async function runHumanCommitCommand(gitArgs: unknown, options: HumanComm
             const exitCode = await runNativeCommitHook(invocation, prepared, hook, [...args]);
             if (exitCode !== 0) return exitCode;
         }
-        assertNativeCommitPublication(invocation, prepared, accepted);
-        const commit = createAcceptedNativeCommit(invocation, prepared, accepted.tree);
-        assertNativeCommitPublication(invocation, prepared, accepted);
+        assertReady();
+        const commit = createAcceptedNativeCommit(invocation, prepared, tree);
+        if ('taskId' in invocation) verifyGroupedCloseoutBeforeCommit(invocation.cwd, invocation.taskId);
+        assertReady();
         publicationAttempted = true;
-        prepared.git(['update-ref', '-m', `commit: ${message.split('\n')[0]}`, 'HEAD', commit, prepared.head ?? '0'.repeat(commit.length)]);
+        const reflog = 'commit: ' + message.split('\n')[0];
+        if (operator) {
+            publishOperatorRef(prepared, operator, commit, reflog);
+        } else {
+            prepared.git(['update-ref', '-m', reflog, 'HEAD', commit, prepared.head ?? '0'.repeat(commit.length)]);
+        }
         publishedCommit = commit;
-        const hookExit = await runNativeCommitHook(invocation, prepared, 'post-commit');
+        const hookExit = operator
+            ? await runOperatorPostCommitHook(operator, prepared, commit)
+            : await runNativeCommitHook(invocation, prepared, 'post-commit');
         postCommitHookSucceeded = hookExit === 0;
         return hookExit;
     } finally {
         try {
             if (publicationAttempted || prepared.readHead() !== prepared.head) {
-                const audit = finalizeNativeCommit(invocation, prepared, accepted?.tree, publishedCommit);
-                if (postCommitHookSucceeded && accepted && publishedCommit) {
-                    publishNativeSourceAcceptance(invocation, prepared, { commit: publishedCommit, tree: accepted.tree, audit });
+                if ('operatorScope' in invocation) {
+                    // Even a lost Git response is reconciled before the normal post-commit flow.
+                    if (publishedCommit) {
+                        const { branch, tree } = invocation.operatorScope;
+                        assertPublishedNativeCommitIdentity(prepared, tree, publishedCommit, branch);
+                        if (postCommitHookSucceeded) process.stdout.write('Operator local commit verified: ' + publishedCommit + '. No task acceptance was recorded.\n');
+                    }
+                } else {
+                    const audit = finalizeNativeCommit(invocation, prepared, accepted?.tree, publishedCommit);
+                    if (postCommitHookSucceeded && accepted && publishedCommit) {
+                        publishNativeSourceAcceptance(invocation, prepared, { commit: publishedCommit, tree: accepted.tree, audit });
+                    }
                 }
             }
         } finally {

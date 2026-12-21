@@ -519,6 +519,7 @@ describe('runTaskResetCommand — TASK_RESET_DISABLED', () => {
             assert.equal(result.artifacts.length, 0);
             assert.equal(result.aggregateLinesRemoved, 0);
             assert.ok(result.outputLines.some((l) => l.includes('TaskResetEnabled: false')));
+            assert.match(result.outputLines.join('\n'), /fresh operator approval.*--one-action/u);
             assert.ok(!result.outputLines.some((l) => l.includes('ArtifactsFound:')));
             assert.ok(result.outputLines.some((l) => l.includes('--task-reset-enabled true')));
             assert.ok(fs.existsSync(eventsFile), 'events file should remain');

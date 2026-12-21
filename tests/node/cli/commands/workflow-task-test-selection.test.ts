@@ -59,20 +59,22 @@ function capture<T>(run: () => T): T {
     try { return run(); } finally { console.log = log; }
 }
 
-function fixture(options: { prompt?: boolean; legacy?: boolean; enabled?: boolean; heldOwner?: boolean; noPlanned?: boolean; disableQuality?: boolean; unrelatedFailure?: boolean; flakyUnrelated?: boolean; mutateSelectionDuringFailure?: boolean; afterCompile?: boolean; broadConfigured?: boolean; suppressTestReview?: boolean; baselineVersion?: string; unsignedHistoryPrefix?: boolean } = {}) {
+function fixture(options: { prompt?: boolean; legacy?: boolean; enabled?: boolean; heldOwner?: boolean; noPlanned?: boolean; disableQuality?: boolean; unrelatedFailure?: boolean; flakyUnrelated?: boolean; mutateSelectionDuringFailure?: boolean; afterCompile?: boolean; broadConfigured?: boolean; suppressTestReview?: boolean; baselineVersion?: string; unsignedHistoryPrefix?: boolean; regression?: string } = {}) {
     const root = createTempRepo();
     const bundle = path.join(root, 'garda-agent-orchestrator');
     const configPath = path.join(bundle, 'live/config/workflow-config.json');
     const originalCwd = process.cwd();
     fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(root, SOURCE), 'export const widget = 1;\n');
+    fs.writeFileSync(path.join(root, SOURCE), options.regression ? 'exports.widget = 1;\n' : 'export const widget = 1;\n');
     fs.writeFileSync(path.join(root, HELD_SOURCE), 'export const heldWidget = 2;\n');
     fs.writeFileSync(path.join(root, HELD_TARGET), "require('node:test').test('held widget', () => {});\n");
     for (const target of [TARGET, SECOND_TARGET]) {
         fs.writeFileSync(path.join(root, target), "const test = require('node:test'); const assert = require('node:assert/strict'); test('widget', () => assert.equal(1, 1));\n");
     }
-    if (options.flakyUnrelated) {
+    if (options.regression) {
+        fs.writeFileSync(path.join(root, SECOND_TARGET), options.regression);
+    } else if (options.flakyUnrelated) {
         // Fails only while the flag exists and removes it: the unrelated failure happens once.
         fs.writeFileSync(path.join(root, SECOND_TARGET), "const fs = require('node:fs'); require('node:test').test('ModuleBoundaryTest', () => { "
             + "if (fs.existsSync('.git/flaky-once')) { fs.unlinkSync('.git/flaky-once'); throw new Error('module debt'); } });\n");
@@ -102,7 +104,7 @@ function fixture(options: { prompt?: boolean; legacy?: boolean; enabled?: boolea
     if (options.baselineVersion) config.optional_quality_checks.baseline_version = options.baselineVersion;
     config.full_suite_validation.enabled = options.enabled !== false;
     if (options.afterCompile) config.full_suite_validation.placement = 'after_compile_before_reviews';
-    if (options.noPlanned) {
+    if (options.noPlanned || options.regression) {
         config.compile_gate.command = `node --check ${TARGET}`;
         config.full_suite_validation.command = `node --test ${SECOND_TARGET}`;
     }
@@ -155,13 +157,25 @@ function prepareChangedTestPreflight(f: ReturnType<typeof fixture>, newTarget?: 
     return classifyCurrent(f);
 }
 
-function classifyCurrent(f: ReturnType<typeof fixture>): string {
+function classifyCurrent(f: ReturnType<typeof fixture>, options: { expectRefreshTarget?: string; changedFiles?: string[] } = {}): string {
     assert.equal(capture(() => loadTaskEntryRulePack(f.root, TASK_ID)).exitCode, 0);
     capture(() => runHandshakeForTask(f.root, TASK_ID));
     capture(() => runShellSmokeForTask(f.root, TASK_ID));
+    let { changedFiles } = options;
+    const { expectRefreshTarget } = options;
+    if (expectRefreshTarget) {
+        const other = path.join(f.root, HELD_TARGET);
+        const original = fs.readFileSync(other);
+        fs.appendFileSync(other, '// unrelated edit\n');
+        const refresh = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        fs.writeFileSync(other, original);
+        assert.equal(refresh.next_gate, 'classify-change', refresh.reason);
+        changedFiles = [...refresh.commands[0].command.matchAll(/--changed-file "([^"]+)"/gu)].map(match => match[1]);
+        assert.deepEqual(changedFiles.sort(), [SOURCE, TARGET, expectRefreshTarget].sort());
+    }
     const preflightPath = path.join(f.bundle, 'runtime/reviews', `${TASK_ID}-preflight.json`);
     capture(() => runClassifyChangeCommand({ repoRoot: f.root, taskId: TASK_ID,
-        taskIntent: 'Update widget behavior and its owning tests.', includeUntracked: true,
+        taskIntent: 'Update widget behavior and its owning tests.', includeUntracked: true, changedFiles,
         outputPath: preflightPath, emitMetrics: false }));
     return preflightPath;
 }
@@ -313,18 +327,21 @@ for (const mapping of ['symbolic', 'support'] as const) {
     });
 }
 
-test('native compile gate refuses a narrower task command than configured mandatory compilation', async () => {
+test('native compile gate runs the configured mandatory build and an additional task build', async () => {
     const f = fixture({ noPlanned: true });
     try {
         const preflightPath = prepareChangedTestPreflight(f);
         assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
-        const refused = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
+        const additional = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
             compileCommand: `node --check ${SOURCE}`, emitMetrics: false });
-        assert.notEqual(refused.exitCode, 0);
-        assert.match(refused.outputLines.join('\n'), /configured mandatory compile command.*--compile-command/isu);
+        assert.equal(additional.exitCode, 0, additional.outputLines.join('\n'));
+        const evidencePath = path.join(f.root, 'garda-agent-orchestrator/runtime/reviews', `${TASK_ID}-compile-gate.json`);
+        assert.deepEqual(JSON.parse(fs.readFileSync(evidencePath, 'utf8')).compile_commands,
+            [f.config.compile_gate.command, `node --check ${SOURCE}`]);
         const accepted = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath,
             compileCommand: f.config.compile_gate.command, emitMetrics: false });
         assert.equal(accepted.exitCode, 0, accepted.outputLines.join('\n'));
+        assert.deepEqual(JSON.parse(fs.readFileSync(evidencePath, 'utf8')).compile_commands, [f.config.compile_gate.command]);
     } finally { f.cleanup(); }
 });
 
@@ -717,8 +734,7 @@ for (const enabled of [true, false]) {
     });
 }
 
-async function runBroadFailure(f: ReturnType<typeof fixture>, includeRegression = false) {
-    const preflightPath = prepareChangedTestPreflight(f);
+async function runBroadFailure(f: ReturnType<typeof fixture>, includeRegression = false, preflightPath = prepareChangedTestPreflight(f)) {
     const command = `node --test ${TARGET} ${SECOND_TARGET}`;
     select(f.root, { command, targets: includeRegression ? [TARGET, SECOND_TARGET] : [TARGET],
         reason: `${TASK_ID} ${TARGET} covers ${TARGET}; ${SECOND_TARGET} guards ${TARGET}` });
@@ -1454,6 +1470,53 @@ test('recorded outside failures refuse parent, unrelated, ambiguous and non-grou
     } finally { f.cleanup(); }
 });
 
+for (const mode of ['git_auto', 'explicit_changed_files']) {
+    test(`a stale selected test outside the entry plan is repaired with the original task and targets (${mode})`, async () => {
+        const regression = (input: number) => "require('node:test').test('widget accepts a valid input', () => { "
+            + `const accepts = require('../${SOURCE}').widget === ${input}; `
+            + "require('node:assert/strict').equal(accepts, true); });\n";
+        const f = fixture({ disableQuality: true, afterCompile: true, regression: regression(1) });
+        try {
+            const queue = () => fs.readFileSync(path.join(f.root, 'TASK.md'), 'utf8');
+            const before = queue();
+            fs.writeFileSync(path.join(f.root, SOURCE), 'exports.widget = 2;\n');
+            const initial = classifyCurrent(f, { changedFiles: mode === 'git_auto' ? undefined : [SOURCE, TARGET] });
+            assert.equal(JSON.parse(fs.readFileSync(initial, 'utf8')).detection_source, mode);
+            const { command } = await runBroadFailure(f, true, initial);
+            const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+            assert.equal(route.next_gate, 'implementation', route.reason);
+            assert.equal(route.commands.length, 1);
+            fs.writeFileSync(path.join(f.root, SECOND_TARGET), regression(2));
+            const preflightPath = classifyCurrent(f, { expectRefreshTarget: SECOND_TARGET });
+            assert.ok(JSON.parse(fs.readFileSync(preflightPath, 'utf8')).changed_files.includes(SECOND_TARGET));
+            select(f.root, { command, targets: [TARGET, SECOND_TARGET],
+                reason: `${TASK_ID} ${TARGET} covers ${SOURCE}; ${SECOND_TARGET} verifies valid input for ${SOURCE}` });
+            assert.equal(capture(() => loadPostPreflightRulePack(f.root, TASK_ID, preflightPath)).exitCode, 0);
+            const compile = await runCompileGateCommand({ repoRoot: f.root, taskId: TASK_ID, preflightPath, emitMetrics: false });
+            assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+            const passed = await nativeSuite({ repoRoot: f.root, taskId: TASK_ID, preflightPath });
+            assert.equal(passed.exitCode, 0, passed.outputText);
+            assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, [TARGET, SECOND_TARGET]);
+            assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
+            assert.equal(queue(), before);
+        } finally { f.cleanup(); }
+    });
+}
+
+test('a project command failing both a selected test and an outside test routes to the current task first', async () => {
+    const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true, afterCompile: true, broadConfigured: true });
+    try {
+        fs.writeFileSync(path.join(f.root, TARGET), "require('node:test').test('widget', () => { throw new Error('own regression'); });\n");
+        await runBroadFailure(f);
+        const route = resolveNextStep({ repoRoot: f.root, taskId: TASK_ID });
+        assert.equal(route.next_gate, 'implementation', route.reason);
+        assert.match(route.reason, /directly related test and fixtures in this task/u);
+        assert.equal(route.commands.length, 1);
+        assert.match(route.commands[0].command, /task-test-validation/u);
+        assert.deepEqual(readRecordedOutOfScopeFailures(f.root, TASK_ID), []);
+    } finally { f.cleanup(); }
+});
+
 test('a selected regression failure is in task scope and cannot be dropped by narrowing', async () => {
     const f = fixture({ noPlanned: true, disableQuality: true, unrelatedFailure: true });
     try {
@@ -1911,6 +1974,31 @@ test('selector rejects gate-disable and no-op piggyback requests before all writ
     } finally { f.cleanup(); }
 });
 
+test('inline tests in an in-scope source file use an explicit symbolic mapping and retain semantic review', () => {
+    const f = fixture({ suppressTestReview: true });
+    try {
+        fs.writeFileSync(path.join(f.root, SOURCE),
+            "const assert = require('node:assert/strict'); const widget = 2; require('node:test').test('widget', () => assert.equal(widget, 2));\n");
+        classifyCurrent(f);
+        const command = `node --test ${SOURCE} ${TARGET}`;
+        const reason = `${TASK_ID}: ${SOURCE} verifies widget behavior; ${TARGET} covers ${SOURCE}`;
+        assert.throws(() => select(f.root, { command, targets: [SOURCE, TARGET], reason }), /product code.*test target/i);
+        assert.throws(() => select(f.root, {
+            command: `node --test ${HELD_SOURCE} ${TARGET}`, targets: [HELD_SOURCE, TARGET], reason: `${TASK_ID}: ${HELD_SOURCE} covers ${SOURCE}`,
+            extra: ['--task-test-plan', JSON.stringify({ targets: [{ path: HELD_SOURCE, entrypoint: HELD_SOURCE, reason: 'Attempts to bind unrelated source.' }] })]
+        }), /product code.*test target/i);
+        const mapping = { targets: [{ path: SOURCE, entrypoint: SOURCE, reason: 'Executes the inline widget test in the source file.' }] };
+        select(f.root, { command, targets: [SOURCE, TARGET], reason, extra: ['--task-test-plan', JSON.stringify(mapping)] });
+        const plan = loadTaskFullSuiteConfig(f.root, TASK_ID).selection.plan;
+        assert.equal(plan?.requires_semantic_review, true);
+        assert.equal(plan?.targets.find(target => target.path === SOURCE)?.association, 'symbolic');
+        const preflightPath = classifyCurrent(f);
+        const preflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8'));
+        assert.notEqual(preflight.scope_category, 'test-only');
+        assert.equal(preflight.required_reviews.test, true);
+    } finally { f.cleanup(); }
+});
+
 test('selector rejects empty authority, unrelated and linked targets, no-op interpreters and foreign commands', () => {
     const f = fixture();
     try {
@@ -1952,6 +2040,54 @@ test('explicit multiple targets use native validation and broader commands keep 
         assert.deepEqual(audit.task_test_selection_authority.targets.map((item: { path: string }) => item.path), [TARGET, SECOND_TARGET]);
         assert.ok(select(f.root, { command: `node --test ${TARGET} ${SECOND_TARGET}` }));
         assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, [TARGET]);
+    } finally { f.cleanup(); }
+});
+
+test('unchanged regression targets get one template each and a correct reason passes on the first attempt', () => {
+    const f = fixture();
+    try {
+        const command = `node --test ${TARGET} ${SECOND_TARGET} ${HELD_TARGET}`;
+        const targets = [TARGET, SECOND_TARGET, HELD_TARGET];
+        const before = fs.readFileSync(f.configPath);
+        // Missing both relationships: one refusal names every unchanged target with its own template.
+        assert.throws(() => select(f.root, { command, targets, reason: `${TASK_ID} ${TARGET} covers ${SOURCE}` }), (error: Error) => {
+            assert.match(error.message, /unchanged regression targets .*need an explicit relationship/u);
+            for (const target of [SECOND_TARGET, HELD_TARGET]) {
+                assert.ok(error.message.includes(`"${TASK_ID}: ${target} verifies <changed file path>"`), error.message);
+                // No changed file is guessed for a regression test.
+                assert.ok(!error.message.includes(`${target} verifies ${SOURCE}`), error.message);
+            }
+            assert.ok(error.message.includes(`Changed task files: ${SOURCE}`), error.message);
+            return true;
+        });
+        // One relationship supplied: only the target without its required relationship is named.
+        assert.throws(() => select(f.root, { command, targets,
+            reason: `${TASK_ID} ${TARGET} covers ${SOURCE}; ${SECOND_TARGET} guards ${SOURCE}` }), (error: Error) => {
+            assert.ok(error.message.includes(`unchanged regression target '${HELD_TARGET}' needs`), error.message);
+            assert.ok(error.message.includes(`Example clause: "${TASK_ID}: ${HELD_TARGET} verifies <changed file path>"`), error.message);
+            assert.ok(!error.message.includes(`'${SECOND_TARGET}'`), error.message);
+            return true;
+        });
+        // A malformed reason already lists the per-target templates in its first refusal.
+        assert.throws(() => select(f.root, { command, targets, reason: 'because it is available' }), (error: Error) => {
+            assert.match(error.message, /--reason must explain/u);
+            for (const target of [SECOND_TARGET, HELD_TARGET]) {
+                assert.ok(error.message.includes(`"${TASK_ID}: ${target} verifies <changed file path>"`), error.message);
+            }
+            return true;
+        });
+        assert.deepEqual(fs.readFileSync(f.configPath), before);
+    } finally { f.cleanup(); }
+});
+
+test('a correct per-target reason is accepted on the very first selection attempt', () => {
+    const f = fixture();
+    try {
+        const targets = [TARGET, SECOND_TARGET, HELD_TARGET];
+        const result = select(f.root, { command: `node --test ${targets.join(' ')}`, targets,
+            reason: `${TASK_ID}: ${TARGET} covers ${SOURCE}; ${SECOND_TARGET} verifies ${SOURCE}; ${HELD_TARGET} guards ${SOURCE}` });
+        assert.ok(result && result.action === 'set' && result.changed);
+        assert.deepEqual(loadTaskFullSuiteConfig(f.root, TASK_ID).selection.targets, targets);
     } finally { f.cleanup(); }
 });
 

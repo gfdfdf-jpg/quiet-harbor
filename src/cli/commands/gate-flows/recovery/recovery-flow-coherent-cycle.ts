@@ -14,7 +14,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolveDefaultReviewsPath } from '../../../gate-cli/gates-artifacts';
 import { parseBooleanOption } from '../../../gate-cli/gates-parser';
 import { resolveTaskModeEntryScope } from '../task-mode/task-mode-entry-scope';
-import { confirmCoherentScopeExpansion, readCoherentScopePredecessor } from '../task-mode/task-mode-coherent-scope-approval';
+import { confirmCoherentScopeExpansion, readCoherentScopePredecessor, readAgentScopeExpansion } from '../task-mode/task-mode-coherent-scope-approval';
 import { taskIntentSha256 } from '../../../../gates/review-context/review-context-task-intent';
 import { MISSING_PENDING_SCOPE_STARTUP, readPendingCoherentScopeStartup, readPendingCoherentScope, coherentScopeRequestSha256,
     recordCoherentScopeIntent, bindCoherentScopeStage } from './recovery-flow-pending-coherent-scope';
@@ -121,14 +121,15 @@ export async function runRestartCoherentCycleCommand(
     const { handle } = await acquireFilesystemLockAsync(lockPath, {});
     try {
         if (options.resumePendingScope === undefined) return await runCoherentCycleRestart(options);
-        if (Object.keys(options).some(key => !['repoRoot', 'taskId', 'resumePendingScope'].includes(key)
+        if (Object.keys(options).some(key => !['repoRoot', 'taskId', 'resumePendingScope', 'canLaunchSubagents'].includes(key)
             && options[key as keyof RestartCoherentCycleCommandOptions] !== undefined))
             throw new Error('Resume the protected pending scope without additional recovery arguments.');
         const state = readProtectedCoherentScope(repoRoot, taskId);
         if (!state || state.revoked_by_reset || state.ended_by || state.admission.request_sha256 !== options.resumePendingScope
             || !isPlainRecord(state.admission.request))
             throw new Error('The requested protected coherent scope is missing, changed or already ended. Run next-step.');
-        return await runCoherentCycleRestart({ ...state.admission.request, taskId, repoRoot });
+        // The current session declares its capability separately from the sealed file list.
+        return await runCoherentCycleRestart({ ...state.admission.request, taskId, repoRoot, canLaunchSubagents: options.canLaunchSubagents });
     } finally {
         releaseFilesystemLock(handle);
     }
@@ -146,12 +147,13 @@ async function runCoherentCycleRestart(
         resolvedTaskModePath,
         resolvedPreflightPath
     } = runRecoveryFlowTaskModePipeline(options);
-    const priorHandshake = getHandshakeEvidence(repoRoot, resolvedTaskId, { taskModePath: resolvedTaskModePath });
-    const retainedDeclaration = priorHandshake.can_launch_subagents && priorHandshake.provider === previousTaskMode.provider
-        ? 'yes' : undefined;
     const scopeBinding = { repoRoot, taskId: resolvedTaskId, taskModePath: resolvedTaskModePath,
         plannedFiles: previousTaskMode.planned_changed_files };
     const pendingScope = readPendingCoherentScope({ ...scopeBinding, options });
+    // A restart continues the same task, even when a different client runs the command.
+    const restartProvider = previousTaskMode.provider || undefined;
+    const priorHandshake = getHandshakeEvidence(repoRoot, resolvedTaskId, { taskModePath: resolvedTaskModePath });
+    const retainedDeclaration = priorHandshake.can_launch_subagents ? 'yes' : undefined;
     // Until classification is bound, a retry uses only the authenticated replay scope and can recreate its output.
     const previousPreflight = pendingScope ? null : getPreflightContext(resolvedPreflightPath, resolvedTaskId);
     if (pendingScope?.preflightPath) getPreflightContext(resolvedPreflightPath, resolvedTaskId);
@@ -219,7 +221,20 @@ async function runCoherentCycleRestart(
         repoRoot, taskId: resolvedTaskId, previousIntent: previousTaskIntent, taskIntent: taskSummary,
         operatorConfirmed: options.operatorConfirmed, operatorConfirmedAtUtc: options.operatorConfirmedAtUtc
     }) : null;
-    const unrequiredRestart = operatorIntentUpdate || pendingScope ? null : readUnrequiredCoherentRestart(repoRoot, resolvedTaskId);
+    const addedFiles = expansion?.filter(file => !previousTaskMode.planned_changed_files.includes(file)).sort() ?? [];
+    const diagnoseRepair = predecessor && options.operatorConfirmed === undefined && options.operatorConfirmedAtUtc === undefined
+        && options.allowPlanDriftReason !== undefined;
+    if (diagnoseRepair && (options.taskIntent !== undefined || parseBooleanOption(options.allowPlanDrift, false)
+        || options.changedFiles !== undefined || options.useStaged !== undefined || options.includeUntracked !== undefined
+        || options.preflightOutputPath !== undefined || options.commandsPath !== undefined || options.outputFiltersPath !== undefined
+        || options.reviewRestartApproved !== undefined || options.reviewRestartApprovedAtUtc !== undefined))
+        throw new Error('Selected-test scope repair must keep the original intent, classification scope, and mandatory commands.');
+    const agentExpansion = diagnoseRepair ? readAgentScopeExpansion({
+        repoRoot, taskId: resolvedTaskId, preflightPath: resolvedPreflightPath, taskMode: previousTaskMode,
+        addedFiles, reason: String(options.allowPlanDriftReason).trim()
+    }) : null;
+    const unrequiredRestart = operatorIntentUpdate || pendingScope || agentExpansion
+        ? null : readUnrequiredCoherentRestart(repoRoot, resolvedTaskId);
     if (unrequiredRestart) {
         return {
             outputLines: [
@@ -248,14 +263,15 @@ async function runCoherentCycleRestart(
         : pendingScope?.pending.replay_scope;
     if (!replayScope) throw new Error('Coherent restart requires its original preflight or an authenticated replay scope.');
     const scopeApproval = pendingScope?.approval ?? (expansion && predecessor ? {
-        approved_at_utc: String(options.operatorConfirmedAtUtc ?? '').trim(),
-        added_files: expansion.filter(file => !previousTaskMode.planned_changed_files.includes(file)).sort(),
+        ...(agentExpansion ? agentExpansion
+            : { approved_at_utc: String(options.operatorConfirmedAtUtc ?? '').trim() }),
+        added_files: addedFiles,
         task_intent_sha256: taskIntentSha256(resolvedTaskId, taskSummary),
         ...predecessor
     } : null);
     if (scopeApproval && !pendingScope) {
         if (!scopeApproval.added_files.length) throw new Error('Approved scope expansion must add a planned file.');
-        confirmCoherentScopeExpansion(options.operatorConfirmed, scopeApproval.approved_at_utc);
+        if (!agentExpansion) confirmCoherentScopeExpansion(options.operatorConfirmed, scopeApproval.approved_at_utc ?? '');
         replayScope.plannedChangedFiles = resolveTaskModeEntryScope(repoRoot,
             [...replayScope.plannedChangedFiles, ...scopeApproval.added_files]).plannedChangedFiles;
         const admitted = replayScope.plannedChangedFiles.filter(file => !previousTaskMode.planned_changed_files.includes(file)).sort();
@@ -365,8 +381,6 @@ async function runCoherentCycleRestart(
 
         const scopedRequest = scopeApproval ? normalizedCoherentRequest(repoRoot, options) : null;
         const scopeRequestSha256 = scopeApproval ? coherentScopeRequestSha256(repoRoot, options) : null;
-        const restartProvider = previousTaskMode.provider || undefined;
-        const restartRoutedTo = previousTaskMode.routed_to || undefined;
         const entry = pendingScope ? null : runEnterTaskModeCommand({
             repoRoot,
             taskId: resolvedTaskId,
@@ -395,7 +409,7 @@ async function runCoherentCycleRestart(
             workflowConfigFileHashesOverride: previousTaskMode.workflow_config_file_hashes,
             workflowConfigCompatibilityBaselineFilesOverride: previousTaskMode.workflow_config_compatibility_baseline_files,
             provider: restartProvider,
-            routedTo: restartRoutedTo,
+            routedTo: previousTaskMode.routed_to || undefined,
             planPath: previousTaskMode.plan?.plan_path || undefined,
             emitMetrics: options.emitMetrics
         });
@@ -428,7 +442,7 @@ async function runCoherentCycleRestart(
         const startup = pendingScope ? readPendingCoherentScopeStartup({ ...scopeBinding, timelinePath }) : null;
         if (sealedStartup && !startup?.smoke) throw new Error(MISSING_PENDING_SCOPE_STARTUP);
         if (!startup?.handshake) ensureRestartStepPassed('handshake-diagnostics', runHandshakeDiagnosticsCommand({
-            canLaunchSubagents: retainedDeclaration,
+            canLaunchSubagents: options.canLaunchSubagents ?? retainedDeclaration,
             repoRoot, taskId: resolvedTaskId, provider: restartProvider, emitMetrics: options.emitMetrics
         }));
         if (!startup?.smoke) ensureRestartStepPassed('shell-smoke-preflight', runShellSmokePreflightCommand({

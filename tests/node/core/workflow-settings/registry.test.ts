@@ -72,7 +72,7 @@ const EXPECTED_CONTRACT = [
     ["project-memory-enabled", "project_memory_maintenance.enabled", "--project-memory-enabled", "boolean", true, {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-mode", "project_memory_maintenance.mode", "--project-memory-mode", "enum", "update", {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-run-before-final-closeout", "project_memory_maintenance.run_before_final_closeout", "--project-memory-run-before-final-closeout", "boolean", true, {"kind": "workflow", "section": "project-memory"}],
-    ["project-memory-require-user-approval-for-writes", "project_memory_maintenance.require_user_approval_for_writes", "--project-memory-require-user-approval-for-writes", "boolean", true, {"kind": "workflow", "section": "project-memory"}],
+    ["project-memory-require-user-approval-for-writes", "project_memory_maintenance.require_user_approval_for_writes", "--project-memory-require-user-approval-for-writes", "boolean", false, {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-max-compact-summary-chars", "project_memory_maintenance.max_compact_summary_chars", "--project-memory-max-compact-summary-chars", "integer", 12000, {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-read-strategy", "project_memory_maintenance.read_strategy", "--project-memory-read-strategy", "enum", "index_first", {"kind": "workflow", "section": "project-memory"}],
     ["project-memory-impact-retention-days", "project_memory_maintenance.impact_artifact_retention_days", "--project-memory-impact-artifact-retention-days", "integer", 30, {"kind": "workflow", "section": "project-memory"}],

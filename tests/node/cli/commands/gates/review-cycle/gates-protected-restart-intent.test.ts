@@ -92,8 +92,9 @@ function assertIntactCycleRoutesForward(repoRoot: string, taskId: string): void 
 
 async function prepareProtectedTaskAtNavigatorRestart(taskId: string, classifiedIntent: string) {
     const fixture = await prepareProtectedTask(taskId, classifiedIntent);
-    // Lost startup and compile evidence: the navigator rebuilds the cycle through restart-coherent-cycle.
-    fs.rmSync(path.join(getReviewsRoot(fixture.repoRoot), `${taskId}-handshake.json`));
+    // Lose shell-smoke and compile evidence, but retain the same provider's recorded capability.
+    // These cases verify intent during coherent restart, not recovery of a lost handshake.
+    fs.rmSync(path.join(getReviewsRoot(fixture.repoRoot), `${taskId}-shell-smoke.json`));
     fs.rmSync(path.join(getReviewsRoot(fixture.repoRoot), `${taskId}-compile-gate.json`));
     const next = resolveNextStep({ repoRoot: fixture.repoRoot, taskId });
     assert.equal(next.next_gate, 'restart-coherent-cycle', JSON.stringify(next));

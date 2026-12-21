@@ -1,3 +1,6 @@
+import { readTaskQueueEntries } from '../../core/task-queue-read';
+import { normalizeExecutionProviderId } from '../../core/provider/execution-provider';
+import { readTaskQueueStatusToken } from '../../core/task-queue/task-queue-status';
 import { readInvocationPathObservation, readInvocationTextFile } from '../../core/invocation-file-observation';
 import { isInvocationReadObservationActive } from '../../core/invocation-read-observation';
 import { readTaskTimelineNavigationQuery } from '../../gate-runtime/timeline/task-events-integrity';
@@ -13,6 +16,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readNativeParentObligationProofs } from './task-audit-summary-parent-obligation-proofs';
+import { readRegisteredParentObligations } from '../parent-audit/parent-audit-state';
 import {
     assertValidTaskId,
     inspectTaskEventFile,
@@ -100,6 +104,7 @@ import {
 } from './task-audit-summary-review-evidence';
 import { buildFinalCloseoutArtifact } from './task-audit-summary-closeout-artifact';
 import { buildTaskTestEvidenceFormatSummary } from '../../core/task-test-evidence-format';
+import { readTaskOwnedIntermediateExecutionEvidence } from '../review/focused-intermediate-evidence';
 import {
     readPreflightSummary,
     readProfileReviewDecisions
@@ -114,6 +119,7 @@ import {
     buildOrchestratorDefectCaptureSummary
 } from './task-audit-summary-orchestrator-defects';
 import type {
+    FinalCloseoutCheckResults,
     FinalCloseoutTaskCycleDiagnostics,
     PointInTimeSnapshot,
     TaskAuditSummaryOptions,
@@ -146,6 +152,41 @@ export type {
     ReviewFindingsValidationFailureAudit
 } from './task-audit-summary-review-findings';
 
+/**
+ * Gate statuses come from the current-cycle lifecycle outcomes. Selected checks reuse the authenticated native
+ * execution reader bound to the current preflight and file content: a stale or failed run is never listed, and a
+ * repeated run of one command is one check. Without a current binding the result stays unavailable.
+ */
+export function readFinalCloseoutCheckResults(options: {
+    taskQueueEntries?: ReadonlyMap<string, { status: string | null }>;
+    repoRoot: string;
+    reviewsRoot: string;
+    eventsRoot: string;
+    taskId: string;
+    gates: ReadonlyArray<{ gate: string; status: 'PASS' | 'FAIL' | 'MISSING' }>;
+    preflightPath: string | null;
+    preflightSha256: string | null;
+    scopeContentSha256: string | null;
+}): FinalCloseoutCheckResults {
+    const gateStatus = (name: string) => options.gates.find(gate => gate.gate === name)?.status ?? 'NOT_REQUIRED';
+    const selection = options.preflightPath && options.preflightSha256 && options.scopeContentSha256
+        ? readTaskOwnedIntermediateExecutionEvidence({ repoRoot: options.repoRoot, reviewsRoot: options.reviewsRoot,
+            inspection: readTaskQueueStatusToken((options.taskQueueEntries ?? readTaskQueueEntries(options.repoRoot)).get(options.taskId)?.status ?? null)
+                === 'DONE' ? 'retained_completed' : 'active',
+            eventsRoot: options.eventsRoot, taskId: options.taskId, latestPerCommand: true, commandSources: ['targeted-test', 'node-test'],
+            expectedPreflightPath: options.preflightPath,
+            expectedPreflightSha256: options.preflightSha256, expectedScopeContentSha256: options.scopeContentSha256 })
+        : null;
+    const commands = selection?.entries.map(entry => entry.command) ?? [];
+    const status = commands.length > 0 ? 'CONFIRMED'
+        : selection && (selection.candidate_count > 0 || selection.warnings.length === 0) ? 'NONE' : 'UNAVAILABLE';
+    return {
+        compile_gate: gateStatus('compile-gate'),
+        task_test_gate: gateStatus('full-suite-validation'),
+        selected_checks: { status, commands, count_complete: status !== 'UNAVAILABLE' && selection?.truncated === false }
+    };
+}
+
 const NO_COMMIT_REQUIRED_MESSAGE = 'No commit required: no committable changes are present.';
 const NO_COMMIT_CONFIRMATION_MESSAGE = 'No commit confirmation required.';
 const AGGREGATE_STARTUP_GATES = new Set([
@@ -162,8 +203,11 @@ function buildNativeAggregateAudit(options: TaskAuditSummaryOptions, events: Rea
     if (!taskMetadata && !parentMarker) return null;
     let proof: ReturnType<typeof readNativeParentObligationProofs> = null;
     const blockers: TaskAuditSummaryResult['blockers'] = [];
-    try { proof = readNativeParentObligationProofs(repoRoot, taskId,
-        childTaskId => buildTaskAuditSummaryForPurpose({ repoRoot, taskId: childTaskId }, inspectReviewHistory)); }
+    try {
+        proof = (parentMarker ? readRegisteredParentObligations(repoRoot, taskId, true) : null)
+            ?? readNativeParentObligationProofs(repoRoot, taskId,
+                childTaskId => buildTaskAuditSummaryForPurpose({ repoRoot, taskId: childTaskId }, inspectReviewHistory));
+    }
     catch (error: unknown) { blockers.push({ gate: 'decomposed-parent-obligations', reason: error instanceof Error ? error.message : String(error) }); }
     // The proof reader authenticates the restore archive, child SOURCE, graph,
     // queue and final snapshot rechecks. This selects ordinary implementation
@@ -200,6 +244,7 @@ function buildNativeAggregateAudit(options: TaskAuditSummaryOptions, events: Rea
     } : { status: 'STABLE', gate: null, message: null, recommended_action: null, lock_path: null };
     const status = blockers.length ? 'BLOCKED' : inFlight ? 'INCOMPLETE' : 'PASS';
     const generated = new Date().toISOString(), ready = status === 'PASS';
+    const childCompletions = proof?.native.facts.childCompletions;
     const entryIndex = events.map(event => (countNextStepWork('visit:task-audit-summary:180'), event.event_type)).lastIndexOf('TASK_MODE_ENTERED');
     const startup = buildLifecycleGateOutcomes(
         getLifecycleGates(false, false).filter(gate => (countNextStepWork('visit:task-audit-summary:182'), AGGREGATE_STARTUP_GATES.has(gate.gate))),
@@ -208,7 +253,7 @@ function buildNativeAggregateAudit(options: TaskAuditSummaryOptions, events: Rea
     const contract: FinalReportContract = { status: ready ? 'READY' : 'NOT_READY',
         blocker: ready ? null : blockers.map(blocker => (countNextStepWork('visit:task-audit-summary:186'), blocker.reason)).join(' ') || point.message,
         required_order: ['verbatim Garda final user report', 'short agent-authored summary of what changed'],
-        implementation_summary_requirements: ['native aggregate proof and child source provenance'],
+        implementation_summary_requirements: [childCompletions ? 'required native child closeouts' : 'native aggregate proof and child source provenance'],
         commit_command_template: 'No commit command required.', commit_command_suggestion: NO_COMMIT_REQUIRED_MESSAGE,
         commit_question: NO_COMMIT_CONFIRMATION_MESSAGE };
     const evidence: EvidenceArtifact[] = (proof?.native.childSources || []).map(source => (countNextStepWork('visit:task-audit-summary:191'), ({
@@ -236,12 +281,15 @@ function buildNativeAggregateAudit(options: TaskAuditSummaryOptions, events: Rea
                 scope_category: 'decomposed-parent', active_profile: taskMetadata?.profile || null },
             review_integrity_attestation: reviewIntegrity,
             workflow: { mandatory_full_suite_enabled: proof?.native.requirements.requiredProofs.includes('full-suite-composition') === true,
-                visible_summary_line: 'Native original command composition and child SOURCE acceptance; no direct parent review execution is claimed.' },
-            docs: { decision: 'AGGREGATE_SOURCE_PROVENANCE', behavior_changed: false, changelog_updated: false, docs_updated: [] },
+                visible_summary_line: childCompletions ? 'Authenticated native child closeouts; no direct parent review execution is claimed.'
+                    : 'Native original command composition and child SOURCE acceptance; no direct parent review execution is claimed.' },
+            docs: { decision: childCompletions ? 'NATIVE_CHILD_COMPLETION' : 'AGGREGATE_SOURCE_PROVENANCE', behavior_changed: false, changelog_updated: false, docs_updated: [] },
             aggregate_acceptance: {
                 status: ready ? 'ACCEPTED' : 'INCOMPLETE',
                 child_task_ids: [...(proof?.native.facts.childTaskIds || [])],
-                accepted_children: (proof?.native.childSources || []).map(source => ({
+                accepted_children: childCompletions ? childCompletions.map(child => ({
+                    task_id: child.taskId, basis: 'native-completion' as const, completion_event_sha256: child.sha256
+                })) : (proof?.native.childSources || []).map(source => ({
                     task_id: source.taskId, basis: source.noOpAcceptanceAudit ? 'audited-no-op' as const : 'commit' as const,
                     commit_sha: source.commitSha
                 }))
@@ -669,7 +717,8 @@ function buildTaskAuditSummaryFromSnapshot(options: TaskAuditSummaryOptions, ins
                     preflight: preflightSummary, events: fileOrderedEvents
                 });
                 return recoveredContentHash;
-            } : undefined
+            } : undefined,
+            undefined, options.isolatedTaskCommit
         );
         if (postDoneDriftBlocker) {
             blockers.push(postDoneDriftBlocker);
@@ -1080,6 +1129,9 @@ function buildTaskAuditSummaryFromSnapshot(options: TaskAuditSummaryOptions, ins
         repoRoot,
         eventsRoot,
         taskId: safeTaskId,
+        // Restarts append more entries. Only the first one identifies the task opener.
+        openedBy: normalizeExecutionProviderId((fileOrderedEvents.find(event =>
+            event.event_type === 'TASK_MODE_ENTERED')?.details as Record<string, unknown> | undefined)?.provider),
         auditStatus: getAuditStatus(),
         finalReportContract,
         finalCloseoutJsonPath,
@@ -1111,6 +1163,12 @@ function buildTaskAuditSummaryFromSnapshot(options: TaskAuditSummaryOptions, ins
             artifact: fullSuiteValidation,
             events
         }),
+        checkResults: readFinalCloseoutCheckResults({ repoRoot, reviewsRoot, eventsRoot, taskId: safeTaskId, gates,
+            taskQueueEntries: options.taskQueueEntries,
+            preflightPath: currentCycle?.preflight_path ?? null, preflightSha256: currentCycle?.preflight_sha256 ?? null,
+            scopeContentSha256: preflight && typeof preflight.metrics === 'object' && preflight.metrics !== null
+                && typeof (preflight.metrics as Record<string, unknown>).scope_content_sha256 === 'string'
+                ? (preflight.metrics as Record<string, unknown>).scope_content_sha256 as string : null }),
         reviewExecutionPolicyMode,
         projectMemoryImpactEvidence: readProjectMemoryImpactEvidence(),
         orchestratorDefectCapture,

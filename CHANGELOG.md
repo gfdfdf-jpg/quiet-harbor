@@ -4,6 +4,9 @@
 
 Unreleased development candidate. The latest stable release is 1.4.4.
 
+- An approved JSON task plan can require specific checks before completion. Garda reuses current successful results and reports missing checks without enabling project-wide tests.
+- The [task navigator reference](docs/cli-reference.md#garda-next-step) describes how to restore a grouped follow-up's original review reports when entry is blocked.
+
 - The default review execution mode is now `code_first_optional`: the code review runs alone first, after its PASS every other required specialist review (db, security, refactor, API, performance, infra, dependency and custom review lanes) runs in parallel, and the test review runs last. Without a required code review the specialist reviews start together. Projects that set a mode explicitly keep it, and an active task keeps its frozen policy.
 - Review-cycle auto-split records a skipped baseline check when no task or project test command is available. Each child still runs its own required checks.
 - After narrowing a timed-out test run, Garda creates the grouped follow-up from the recorded failure without running the command again. The timeout proposal shows the next available numeric child ID.

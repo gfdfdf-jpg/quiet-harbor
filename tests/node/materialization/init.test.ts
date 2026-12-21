@@ -5,6 +5,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 
 import { runInit, mergeConfig, USAGE_CONTRACT_MARKERS } from '../../../src/materialization/init';
+import { buildBuiltInReviewTypeDefinitions } from '../../../src/core/review-catalog';
+import { resolveCatalogReviewSkillBinding } from '../../../src/gates/review-context/review-context-skill-binding';
 import { handleWorkflow } from '../../../src/cli/commands/workflow-command';
 import { getLifecycleOperationLockPath } from '../../../src/lifecycle/common';
 import { PROJECT_MEMORY_INIT_REFRESH_PROMPT } from '../../../src/core/project-memory-rollout';
@@ -646,12 +648,12 @@ describe('runInit', () => {
                 enabled: true,
                 mode: 'update',
                 run_before_final_closeout: true,
-                require_user_approval_for_writes: true,
+                require_user_approval_for_writes: false,
                 max_compact_summary_chars: 12000,
                 read_strategy: 'index_first',
                 impact_artifact_retention_days: 30
             });
-            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=true');
+            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=false');
 
             const initReport = fs.readFileSync(result.initReportPath, 'utf8');
             assert.ok(initReport.includes(`Project memory init/refresh prompt: ${PROJECT_MEMORY_INIT_REFRESH_PROMPT}`));
@@ -1161,7 +1163,8 @@ describe('runInit', () => {
             assert.ok(usage.includes('Missing catalogs remain legacy-compatible.'));
             assert.ok(usage.includes('affect future task snapshots only'));
             assert.ok(usage.includes('ordinary_doc_paths'));
-            assert.ok(usage.includes('Task-test validation is currently disabled.'));
+            assert.ok(usage.includes('workflow show --target-root'));
+            assert.ok(!usage.includes('Task-test validation is currently disabled.'));
             assert.ok(usage.includes('garda-agent-orchestrator/'));
             assert.ok(!usage.includes('Use `depth=<1|2|3>` only when you intentionally want a one-run override'));
         } finally {
@@ -1169,16 +1172,9 @@ describe('runInit', () => {
         }
     });
 
-    it('synchronizes optional review capabilities from live specialist skills', () => {
+    it('installs all built-in review skills without optional packs', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {
-            const apiSkillRoot = path.join(bundleRoot, 'live', 'skills', 'api-contract-review');
-            const testSkillRoot = path.join(bundleRoot, 'live', 'skills', 'testing-strategy');
-            fs.mkdirSync(apiSkillRoot, { recursive: true });
-            fs.mkdirSync(testSkillRoot, { recursive: true });
-            fs.writeFileSync(path.join(apiSkillRoot, 'SKILL.md'), '# api-contract-review\n', 'utf8');
-            fs.writeFileSync(path.join(testSkillRoot, 'SKILL.md'), '# testing-strategy\n', 'utf8');
-
             runInit({
                 targetRoot: projectRoot,
                 bundleRoot,
@@ -1191,9 +1187,15 @@ describe('runInit', () => {
                 path.join(bundleRoot, 'live', 'config', 'review-capabilities.json'),
                 'utf8'
             ));
-            assert.equal(capabilities.api, true);
-            assert.equal(capabilities.test, true);
-            assert.equal(capabilities.dependency, true);
+            assert.deepEqual(capabilities, {
+                code: true, db: true, security: true, refactor: true, api: true,
+                test: true, performance: true, infra: true, dependency: true
+            });
+            for (const lane of buildBuiltInReviewTypeDefinitions()) {
+                const binding = resolveCatalogReviewSkillBinding(lane.skill_ids, projectRoot);
+                assert.ok(binding.skill_entrypoint_exists, lane.id);
+                assert.match(binding.skill_sha256 ?? '', /^[a-f0-9]{64}$/u, lane.id);
+            }
         } finally {
             fs.rmSync(projectRoot, { recursive: true, force: true });
         }

@@ -4,8 +4,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import test from 'node:test';
 import { resolveNextStep } from './next-step-test-support';
+import { runCliWithCapturedOutput } from '../../cli/commands/gate-test-cli-capture';
 import { readReviewArtifactState } from '../../../../src/gates/next-step/next-step-review-artifact-readers';
-import { createAuthenticatedNextStepHistoryFixture, type AuthenticatedHistoryFixture } from './next-step-authenticated-history-fixture';
+import {
+    createAuthenticatedNextStepHistoryFixture, writeReturnedReviewerOutput, type AuthenticatedHistoryFixture
+} from './next-step-authenticated-history-fixture';
 import * as fixture from '../../cli/commands/gates/review-cycle/gates-review-cycle-fixtures';
 import { runIntermediateCommandCommand } from '../../../../src/cli/commands/gate-flows/command-run/command-run-flow';
 import { buildReviewRemediationBaselineArtifact } from '../../../../src/gates/review-remediation/review-remediation-baseline';
@@ -141,6 +144,44 @@ function assertFixFirst(result: ReturnType<typeof resolveNextStep>): void {
     assert.deepEqual(result.review.launchable_review_types, []);
     assert.ok(result.commands.every(entry => !/quality-checklist|build-review-context|record-review-routing/u.test(entry.command)));
 }
+
+test('failed review admits missing project source before edits without restarting an unchanged scope', { timeout: 900_000 }, async () => {
+    const state = await createFailedReviewWithStaleChecklist();
+    const { repoRoot, taskId, preflightPath } = state;
+    const route = resolveNextStep(state);
+    assertFixFirst(route);
+    const hash = fixture.fileSha256(preflightPath);
+    assert.ok(route.reason.includes('--planned-changed-file') && route.reason.includes(hash!));
+    const file = 'src/shared/Amount.ts';
+    const restart = (paths: string[], preflight = hash) => runCliWithCapturedOutput([
+        'gate', 'restart-coherent-cycle', '--task-id', taskId, '--repo-root', '.',
+        ...paths.flatMap(name => ['--planned-changed-file', name]),
+        ...(paths.length ? ['--allow-plan-drift-reason', JSON.stringify(Object.fromEntries(paths.map(name =>
+            [name, { preflight, reason: 'Correct inconsistent rounding', change: 'Share the existing amount policy' }])))] : [])
+    ], { cwd: repoRoot });
+    const before = fixture.readTaskTimelineEvents(repoRoot, taskId).length;
+    assert.notEqual((await restart([])).exitCode, 0);
+    assert.notEqual((await restart([file], '0'.repeat(64))).exitCode, 0);
+    assert.notEqual((await restart(['.git/hooks/src/example.ts'])).exitCode, 0);
+    fs.mkdirSync(path.join(repoRoot, 'src/shared'), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, file), 'unowned');
+    assert.notEqual((await restart([file])).exitCode, 0);
+    assert.equal(fs.readFileSync(path.join(repoRoot, file), 'utf8'), 'unowned');
+    fs.unlinkSync(path.join(repoRoot, file));
+    assert.equal(fixture.readTaskTimelineEvents(repoRoot, taskId).length, before);
+    const result = await restart([file, 'src/ledger/Balance.ts']);
+    assert.equal(result.exitCode, 0, [...result.logs, ...result.errors].join('\n'));
+    assert.equal(fs.existsSync(path.join(repoRoot, file)), false);
+    const entries = fixture.readTaskTimelineEvents(repoRoot, taskId).slice(before).filter(e => e.event_type === 'TASK_MODE_ENTERED');
+    assert.equal(entries.length, 1);
+    const scope = (entries[0].details as { coherent_scope_approval: {
+        added_files: string[]; approved_at_utc?: string;
+        agent_scope_expansion: { candidate_content_sha256: Record<string, string> }
+    } }).coherent_scope_approval;
+    assert.deepEqual(scope.added_files, ['src/ledger/Balance.ts', file]);
+    assert.equal(scope.agent_scope_expansion.candidate_content_sha256[file], 'absent');
+    assert.equal(scope.approved_at_utc, undefined);
+});
 
 function changeReviewedCode(state: AuthenticatedHistoryFixture): void {
     // Keep the runnable case named by the checklist when replacing its assertion during remediation.
@@ -322,4 +363,51 @@ test('a fix that continues after the remediation restart keeps the failed-lane r
     assert.doesNotMatch(expired.title, /Restart failed 'code' review remediation cycle/u);
     assert.ok(expired.commands.every(item => !/gate restart-review-cycle .*--review-type "code"/u.test(item.command)
         || /--review-restart-approved|--operator-confirmed/u.test(item.command)), expired.reason);
+});
+
+// After a security rejection, task advance offered decomposition although the already-started test reviewer had
+// returned its report. That report belongs to the unchanged, compiled cycle and is recorded first; the review-cycle
+// guard and the security fix keep their place on the next navigation.
+async function rejectSecurityWhileTestReturns(mode: 'parallel_all' | 'strict_sequential', maxFailedNonTestReviews?: number) {
+    const state = await createAuthenticatedNextStepHistoryFixture(1, 5, undefined, undefined,
+        { reviewExecutionPolicyMode: mode, maxFailedNonTestReviews, pendingLanes: ['security', 'test'] });
+    fixture.writeReceiptBackedReviewArtifact(state.repoRoot, state.taskId, 'security', 'SECURITY REVIEW FAILED', undefined,
+        { authenticatedNavigatorLaunch: true, findingSeverity: 'medium',
+            caseResolutions: fixture.buildCurrentReviewCycleCaseResolutions(state.repoRoot, state.taskId) });
+    retainRecordedBaseline(state, 'security', false);
+    const seen: { returned?: ReturnType<typeof resolveNextStep> } = {};
+    fixture.writeReceiptBackedReviewArtifact(state.repoRoot, state.taskId, 'test', 'TEST REVIEW PASSED', undefined,
+        { authenticatedNavigatorLaunch: true,
+            caseResolutions: fixture.buildCurrentReviewCycleCaseResolutions(state.repoRoot, state.taskId),
+            beforeReceipt: () => {
+                const output = writeReturnedReviewerOutput(state, 'test');
+                try {
+                    seen.returned = resolveNextStep({ ...state, reviewerLaneRequest: { reviewType: 'test', phase: 'returned' } });
+                } finally { fs.rmSync(output, { force: true }); }
+            } });
+    assert.ok(seen.returned);
+    return { state, returned: seen.returned };
+}
+
+test('a returned parallel test report is recorded before the review-cycle split after a security rejection', { timeout: 900_000 }, async () => {
+    // A failed limit of 1 (2 under parallel reviews) is already exceeded by the fixture's first rejected cycle.
+    const { state, returned } = await rejectSecurityWhileTestReturns('parallel_all', 1);
+    assert.equal(returned.next_gate, 'record-review-result', returned.reason);
+    assert.notEqual(returned.status, 'SPLIT_REQUIRED');
+    assert.ok(returned.commands.every(item => !/split-decision|record-strict-decomposition-decision|--review-type "security"/u
+        .test(item.command)), returned.reason);
+    assert.ok(returned.commands.some(item => /--review-type "test"/u.test(item.command)), returned.reason);
+
+    // Recorded in its own cycle, the test result is not launched again; the guard still decides the next step.
+    const recorded = resolveNextStep(state);
+    assert.ok(['split-required-latch', 'review-cycle-attempt-guard'].includes(recorded.next_gate ?? ''), recorded.reason);
+    assert.ok(recorded.commands.every(item => !/--review-type "test"/u.test(item.command)), recorded.reason);
+});
+
+test('a sequential test report waiting on a rejected security review is not recorded ahead of the fix', { timeout: 900_000 }, async () => {
+    const { returned } = await rejectSecurityWhileTestReturns('strict_sequential');
+    assert.equal(returned.next_gate, 'implementation', returned.reason);
+    assert.match(returned.title, /Fix failed 'security' review findings/u);
+    assert.equal(returned.review.failed_review_type, 'security');
+    assert.ok(returned.commands.every(item => !/record-review-result/u.test(item.command)), returned.reason);
 });

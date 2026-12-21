@@ -17,6 +17,7 @@ import { withTaskTimelineReadSnapshot } from '../../gate-runtime/task-events';
 import { buildTaskAuditSummary } from '../task-audit/task-audit-summary';
 import { readParentQueue, parentEventHash } from './parent-audit-contract';
 import { readParentEvents, parentDigest, parentRecordDigest } from './parent-audit-auth';
+import { assertCompletionPublicationNotRevoked, readRegisteredParentObligations } from './parent-audit-state';
 import type { ParentCompletionContract } from './parent-audit-types';
 import { assertFullSuiteRepairParentWipPreserved } from './parent-audit-full-suite-wip';
 
@@ -33,19 +34,23 @@ function isCurrentQueueLockMetadata(root: string, change: GitPorcelainV1Entry): 
     });
 }
 
-export function captureParentSource(root: string) {
+export function captureParentSource(root: string, acceptedSiblingWorktreePaths?: ReadonlySet<string>) {
     const [commitSha, treeSha, parents] = runGit(root, ['--no-replace-objects', 'show', '--no-patch', '--format=%H%n%T%n%P', 'HEAD'], GIT_OPTIONS).trim().split(/\r?\n/u);
     const source = { commitSha, treeSha, parentCommitSha: parents?.split(' ')[0] || null };
     validateNativeParentGitSource(root, source, parents?.split(' ') || []);
     const changes = parsePorcelainV1Z(runGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], GIT_OPTIONS));
-    if (changes.some(change => !isCurrentQueueLockMetadata(root, change))
+    if (changes.some(change => !isCurrentQueueLockMetadata(root, change)
+        && !(acceptedSiblingWorktreePaths?.has(change.path)
+            && ((change.indexStatus === ' ' && ['M', 'D'].includes(change.worktreeStatus))
+                || (change.indexStatus === '?' && change.worktreeStatus === '?'))))
         || splitNulRecords(runGit(root, ['ls-files', '-v', '-z'], GIT_OPTIONS)).some(record => /^[a-zS]/u.test(record))) {
         throw new Error('Parent acceptance requires clean Git source without hidden index flags.');
     }
     return source;
 }
 
-export function readAcceptedParentChildren(root: string, contract: ParentCompletionContract): NativeChildSourceAcceptance[] {
+export function readAcceptedParentChildren(root: string, contract: ParentCompletionContract,
+    acceptedSiblingWorktreePaths?: ReadonlySet<string>): NativeChildSourceAcceptance[] {
     return withNativeParentReadScope(root, contract.task_id, scope => {
         const { bytes, entries } = readParentQueue(root), key = parentRecordDigest(contract);
         const cached = scope.childSources.get(key);
@@ -56,7 +61,7 @@ export function readAcceptedParentChildren(root: string, contract: ParentComplet
         scope.sourceEpoch ??= readParentSourceEpoch(root);
         const sources = mergeNativeChildSources(contract.child_task_ids.map(childId => {
             if (!isTaskQueueDoneStatus(entries.get(childId)?.status ?? null)) throw new Error('Child has not completed: ' + childId);
-            return readAcceptedParentChild(root, childId, scope);
+            return readAcceptedParentChild(root, childId, scope, acceptedSiblingWorktreePaths);
         }));
         const assertCurrent = () => {
             if (!readParentQueue(root).bytes.equals(bytes)) throw new Error('Child graph changed during SOURCE qualification.');
@@ -67,9 +72,12 @@ export function readAcceptedParentChildren(root: string, contract: ParentComplet
     }, () => true);
 }
 
-function readAcceptedParentChild(root: string, childId: string, scope: ParentReadScope): NativeChildSourceAcceptance[] {
+function readAcceptedParentChild(root: string, childId: string, scope: ParentReadScope,
+    acceptedSiblingWorktreePaths?: ReadonlySet<string>): NativeChildSourceAcceptance[] {
     const readAudit = scope.readChildAudit ?? ((taskId: string) => buildTaskAuditSummary({ repoRoot: root, taskId }));
-    const nested = readNativeParentObligationProofs(root, childId, readAudit);
+    const nested = (acceptedSiblingWorktreePaths
+        ? readRegisteredParentObligations(root, childId, false, acceptedSiblingWorktreePaths) : null)
+        ?? readNativeParentObligationProofs(root, childId, readAudit);
     if (nested) {
         if (nested.status !== 'QUALIFIED') throw new Error('Nested child is not accepted: ' + childId + ': ' + nested.violations.join(' | '));
         const assertFinalized = () => {
@@ -82,6 +90,10 @@ function readAcceptedParentChild(root: string, childId: string, scope: ParentRea
     const eventsRoot = joinOrchestratorPath(root, 'runtime/task-events');
     try { return withTaskTimelineReadSnapshot(eventsRoot, childId, () => {
         const timeline = path.join(eventsRoot, childId + '.jsonl'), snapshot = captureTaskTimelineReadSnapshotSha256(timeline);
+        const events = readParentEvents(root, childId);
+        const accepted = [...events].reverse().find(event => event.event_type === 'COMPLETION_GATE_PASSED')
+            ?? [...events].reverse().find(event => event.event_type === 'TASK_SOURCE_COMMIT_ACCEPTED');
+        if (accepted) assertCompletionPublicationNotRevoked(events, accepted, 'Child');
         const source = readNativeChildSourceAcceptance(root, childId, readAudit), observed = JSON.stringify(source);
         scope.proofRechecks.push(() => {
             if (JSON.stringify(readNativeChildSourceAcceptance(root, childId, readAudit)) !== observed) {

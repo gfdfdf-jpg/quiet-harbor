@@ -61,8 +61,15 @@ Optional human-readable plans live at `garda-agent-orchestrator/runtime/plans/<t
 
 ## Developer Checks
 
+For changes to Garda itself, run `npm run architecture:check -- --changed` at the
+start and again before review. Compare both reports if the checkout already has
+edits. Point out new or worsened dependencies and complexity in the review handoff.
+These are advisory signals. Keep unrelated cleanup out of the task. See the
+[architecture check and refactoring plan](docs/architecture-check.md).
+
 | Command | Purpose |
 |---|---|
+| `npm run architecture:check` | Inspect source structure and static dependency cycles locally. |
 | `npm run build` | Compile the publishable runtime. |
 | `npm run typecheck` | Check dependency boundaries and TypeScript types. |
 | `npm run typecheck:unused` | Check unused locals and parameters. |

@@ -13,8 +13,39 @@ import { buildTaskModeArtifact } from './next-step-test-support';
 import { buildEventIntegrityHash } from './next-step-test-support';
 import { buildDefaultWorkflowConfig } from './next-step-test-support';
 import { buildDomainScopeFingerprints } from './next-step-test-support';
-import { SAFE_EXIT_LABEL } from '../../../../src/gates/next-step/next-step-progress-invariant';
 import { readRulePackStageSha256 } from '../rule-pack/rule-pack-stage-digest';
+import { replaceTaskMdTableCell } from '../../../../src/core/task-md-table';
+import { initializeGitRepo, runGit } from '../../cli/commands/gate-test-helpers';
+import { appendTaskEvent, getOrchestratorRoot, prepareCurrentReviewPhase,
+    writePreflight as writeChildPreflight, writeReceiptBackedReviewArtifact } from '../../cli/commands/gates/review-result/gates-command-review-result-fixtures';
+import { runCompileGateCommand } from '../../../../src/cli/commands/gates';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../cli/commands/gate-test-repo-bootstrap';
+import { completeAuthenticatedHistoryFixture } from './next-step-authenticated-history-fixture';
+
+async function acceptFixtureChildren(repoRoot: string, ids: string[]): Promise<void> {
+    const queuePath = path.join(repoRoot, 'TASK.md');
+    const before = fs.readFileSync(queuePath, 'utf8');
+    fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\n/TASK.md\n', 'utf8');
+    const rows = before.split('\n').map(line => ids.some(id => line.startsWith(`| ${id} |`))
+        ? replaceTaskMdTableCell(replaceTaskMdTableCell(line, 1, ' TODO ')!, 7, ' balanced ')! : line);
+    fs.writeFileSync(queuePath, rows.join('\n'), 'utf8');
+    writeTestCompileFixture(repoRoot);
+    // This older fixture initialized Git before building the real queue; keep that queue operational and local.
+    if (runGit(repoRoot, ['ls-files', '--', 'TASK.md']).stdout.trim()) {
+        runGit(repoRoot, ['rm', '--cached', '--', 'TASK.md']);
+    }
+    initializeGitRepo(repoRoot);
+    fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), '// Accepted fixture edit.\n', 'utf8');
+    for (const taskId of ids) {
+        const preflightPath = writeChildPreflight(repoRoot, taskId, { scope_category: 'code', required_reviews: { code: true } });
+        prepareCurrentReviewPhase(repoRoot, taskId, preflightPath);
+        appendTaskEvent(getOrchestratorRoot(repoRoot), taskId, 'IMPLEMENTATION_STARTED', 'INFO', 'Native child routing fixture.', {});
+        const compile = await runCompileGateCommand({ repoRoot, taskId, preflightPath, compileCommand: TEST_COMPILE_GATE_COMMAND, emitMetrics: false });
+        assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+        writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
+        await completeAuthenticatedHistoryFixture({ repoRoot, taskId, preflightPath, lanes: ['code'] });
+    }
+}
 
 const TASK_ID = 'T-NEXT-1';
 
@@ -729,7 +760,7 @@ describe('gates/next-step decomposed parent routing', () => {
         assert.ok(result.reason.includes('T-625 -> T-625-13'));
     });
 
-    it('ignores parent and continuation mentions when routing nested decomposed parents', () => {
+    it('ignores parent and continuation mentions when routing nested decomposed parents', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -749,6 +780,7 @@ describe('gates/next-step decomposed parent routing', () => {
             ''
         ].join('\n'), 'utf8');
 
+        await acceptFixtureChildren(repoRoot, ['T-416', 'T-417']);
         const parentResult = resolveNextStep({ taskId: 'T-322', repoRoot });
         const nestedResult = resolveNextStep({ taskId: 'T-409', repoRoot });
         const completedNestedResult = resolveNextStep({ taskId: 'T-413', repoRoot });
@@ -765,16 +797,13 @@ describe('gates/next-step decomposed parent routing', () => {
         assert.ok(nestedResult.reason.includes('T-409 -> T-415'));
         assert.equal(nestedResult.reason.includes('T-410'), false);
 
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this fixture does not provide.
-        assert.equal(completedNestedResult.status, 'BLOCKED', completedNestedResult.reason);
-        assert.equal(completedNestedResult.next_gate, 'decomposed-parent-obligations');
-        assert.ok(completedNestedResult.reason.includes('Child completion synchronized the parent queue status'), completedNestedResult.reason);
+        assert.equal(completedNestedResult.status, 'DONE', completedNestedResult.reason);
+        assert.equal(completedNestedResult.next_gate, null);
         assert.equal(completedNestedResult.reason.includes('T-410'), false);
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-413 | 🟩 DONE |'));
     });
 
-    it('does not route completed explicit leaves to same-sentence continuation tasks', () => {
+    it('does not route completed explicit leaves to same-sentence continuation tasks', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -791,13 +820,11 @@ describe('gates/next-step decomposed parent routing', () => {
             ''
         ].join('\n'), 'utf8');
 
+        await acceptFixtureChildren(repoRoot, ['T-413', 'T-414', 'T-415']);
         const result = resolveNextStep({ taskId: 'T-409', repoRoot });
 
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this fixture does not provide.
-        assert.equal(result.status, 'BLOCKED', result.reason);
-        assert.equal(result.next_gate, 'decomposed-parent-obligations');
-        assert.ok(result.reason.includes('Child completion synchronized the parent queue status'), result.reason);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
         assert.equal(result.reason.includes('T-410'), false);
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-409 | 🟩 DONE |'));
     });
@@ -831,7 +858,7 @@ describe('gates/next-step decomposed parent routing', () => {
         assert.ok(result.reason.includes('legacy BLOCKED split umbrella'));
     });
 
-    it('does not run parent gates when a decomposed parent has no unfinished child', () => {
+    it('does not run parent gates when a decomposed parent has no unfinished child', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
@@ -844,44 +871,37 @@ describe('gates/next-step decomposed parent routing', () => {
             ''
         ].join('\n'), 'utf8');
 
+        await acceptFixtureChildren(repoRoot, ['T-601', 'T-602']);
         const result = resolveNextStep({ taskId: 'T-600', repoRoot });
 
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this fixture does not provide.
-        assert.equal(result.status, 'BLOCKED', result.reason);
-        assert.equal(result.next_gate, 'decomposed-parent-obligations');
-        assert.ok(result.reason.includes('Child completion synchronized the parent queue status'), result.reason);
+        assert.equal(result.status, 'DONE', result.reason);
+        assert.equal(result.next_gate, null);
         assert.ok(fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8').includes('| T-600 | 🟩 DONE |'));
     });
 
-    it('keeps aggregate acceptance visible after gate-owned child completion on repeated next-step calls', () => {
+    it('keeps native acceptance visible after gate-owned child completion on repeated next-step calls', async () => {
         const repoRoot = makeTempRepo();
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
             '# TASK.md',
             '',
             '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
             '|---|---|---|---|---|---|---|---|---|',
-            '| T-603 | 🟪 DECOMPOSED | P1 | workflow | Parent | gpt-5.4 | 2026-05-05 | strict | Split into child tasks `T-604` through `T-605`. |',
-            '| T-604 | 🟩 DONE | P1 | workflow | Child one | gpt-5.4 | 2026-05-05 | strict | Complete. |',
-            '| T-605 | 🟩 DONE | P1 | workflow | Child two | gpt-5.4 | 2026-05-05 | strict | Complete. |',
+            '| T-9630 | 🟪 DECOMPOSED | P1 | workflow | Parent | gpt-5.4 | 2026-05-05 | strict | Split into child tasks `T-9631` through `T-9632`. |',
+            '| T-9631 | 🟩 DONE | P1 | workflow | Child one | gpt-5.4 | 2026-05-05 | strict | Complete. |',
+            '| T-9632 | 🟩 DONE | P1 | workflow | Child two | gpt-5.4 | 2026-05-05 | strict | Complete. |',
             ''
         ].join('\n'), 'utf8');
 
-        const firstResult = resolveNextStep({ taskId: 'T-603', repoRoot });
-        const secondResult = resolveNextStep({ taskId: 'T-603', repoRoot });
-
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this fixture does not provide.
-        assert.equal(firstResult.status, 'BLOCKED', firstResult.reason);
-        assert.equal(firstResult.next_gate, 'decomposed-parent-obligations');
-        assert.ok(firstResult.reason.includes('Child completion synchronized the parent queue status'), firstResult.reason);
-        assert.equal(secondResult.status, 'BLOCKED');
-        assert.equal(secondResult.next_gate, 'decomposed-parent-obligations');
-        // no agent command can progress this parent: only the operator's read-only reopen preview is offered.
-        assert.deepEqual(secondResult.commands.map(entry => entry.label), [SAFE_EXIT_LABEL]);
-        assert.match(secondResult.reason, /Current parent decomposition reference is missing or invalid/);
-        assert.doesNotMatch(secondResult.reason, /Treat this task as terminal/);
-        assert.notEqual(secondResult.next_gate, 'task-reset');
+        await acceptFixtureChildren(repoRoot, ['T-9631', 'T-9632']);
+        const timelinePath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'task-events', 'T-9630.jsonl');
+        const timeline = fs.readFileSync(timelinePath, 'utf8');
+        assert.equal((timeline.match(/"event_type":"DECOMPOSED_PARENT_COMPLETED"/gu) ?? []).length, 1);
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            const result = resolveNextStep({ taskId: 'T-9630', repoRoot });
+            assert.equal(result.status, 'DONE', result.reason);
+            assert.equal(result.next_gate, null);
+        }
+        assert.equal(fs.readFileSync(timelinePath, 'utf8'), timeline);
     });
 
     it('does not treat ordinary blocked task notes as decomposed parents', () => {

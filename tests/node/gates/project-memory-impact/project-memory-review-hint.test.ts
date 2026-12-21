@@ -46,13 +46,28 @@ describe('gates/project-memory-impact review hint', () => {
         });
     });
 
+    it('does not read hint excerpts through a linked parent outside the fixture repository', () => {
+        const root = memoryFixture();
+        const external = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-memory-hint-external-'));
+        roots.push(external);
+        const link = path.join(root, 'linked-memory');
+        fs.writeFileSync(path.join(external, 'risks.md'), 'Composite runner external fixture marker.\n');
+        fs.symlinkSync(external, link, process.platform === 'win32' ? 'junction' : 'dir');
+        assert.deepEqual(findProjectMemoryReviewPointers(root, ['linked-memory/risks.md', RISKS], CHANGED), {
+            pointers: [`${RISKS}:3 (### Composite runner boundaries)`], omitted: 0
+        });
+    });
+
     it('explains a review without edits instead of implying that memory files were updated', () => {
         const root = memoryFixture();
         const hint = buildProjectMemoryReviewHint({ repoRoot: root, affectedMemoryFiles: [MODULE_MAP, RISKS],
             updatedMemoryFiles: [], changedFiles: CHANGED });
-        assert.match(hint, /Garda detected no edit to a candidate memory file\. The command records a review without edits/u);
+        assert.match(hint, /Garda detected no edit to a candidate memory file\. This does not show that the files remain accurate/u);
+        assert.match(hint, /current authenticated task and preflight evidence verify their scope/u);
+        assert.match(hint, /do not ask for the same approval again/u);
         assert.match(hint, /--skipped-memory-file/u);
-        assert.match(hint, /edit that file first and list it with --updated-memory-file instead/u);
+        assert.match(hint, /List actual edits \(including ignored local edits\) with --updated-memory-file/u);
+        assert.match(hint, /--confirm-updated records proof, not permission/u);
         assert.match(hint, /risks\.md:3 \(### Composite runner boundaries\)/u);
 
         const edited = buildProjectMemoryReviewHint({ repoRoot: root, affectedMemoryFiles: [MODULE_MAP, RISKS],
@@ -62,6 +77,23 @@ describe('gates/project-memory-impact review hint', () => {
             changedFiles: CHANGED }), '');
         assert.match(buildProjectMemoryReviewHint({ repoRoot: root, affectedMemoryFiles: [MODULE_MAP],
             updatedMemoryFiles: [], changedFiles: CHANGED }), /No candidate line names a changed module/u);
+    });
+
+    it('keeps manual project-memory guidance out of structured command entries', () => {
+        const route = resolvePostReviewCloseoutRoute({
+            requiredReviews: { requiredReviewsGatePassed: true, zeroDiffNoReviewCloseout: false,
+                command: { label: 'Review', command: 'review' } },
+            docImpact: { docImpactGatePassed: true, compatibilityHint: '', command: { label: 'Docs', command: 'docs' } },
+            fullSuite: { enabled: false, gatePassed: false, notRequiredForDocsOnly: false, placement: 'before_completion',
+                configPath: 'workflow-config.json', commandText: '', timeoutForecastLine: null,
+                command: { label: 'Suite', command: 'suite' } },
+            projectMemory: { required: true, evidenceCurrent: false, visibleSummaryLine: 'ProjectMemory: update needed',
+                affectedMemoryFiles: [RISKS], violations: [], command: { label: 'Memory', command: '' } },
+            completion: { completionGatePassed: false, command: { label: 'Complete', command: 'complete' } }
+        });
+        assert.equal(route.nextGate, 'project-memory-impact');
+        assert.deepEqual(route.commands, []);
+        assert.match(route.reason, /No copyable project-memory command is provided/u);
     });
 
     it('adds the hint to the project-memory-impact route', () => {

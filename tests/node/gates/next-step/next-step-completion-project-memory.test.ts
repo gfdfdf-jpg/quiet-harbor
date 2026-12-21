@@ -8,6 +8,7 @@ import { splitCommandLine } from '../../../../src/core/command-line';
 import { collectOrderedTimelineEvents } from '../../../../src/gates/completion/completion-evidence';
 import { validateProjectMemoryImpactForCompletion } from '../../../../src/gates/completion/completion-project-memory';
 import { runCliWithCapturedOutput } from '../../cli/commands/gate-test-helpers';
+import { PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE } from '../../../../src/gates/project-memory-impact/project-memory-impact-next-step';
 import {
     assessProjectMemoryImpact,
     getProjectMemoryImpactLifecycleEvidence,
@@ -38,6 +39,7 @@ import {
     writePreflight,
     seedCompilePass,
     seedReviewGatePass,
+    writeReviewEvidence,
     seedDocImpactPass} from './next-step-completion-fixtures';
 
 const PROJECT_MEMORY_ORDER_VIOLATION =
@@ -461,6 +463,143 @@ describe('gates/next-step', () => {
 
         assert.match(formatted, /ProjectMemoryCommandSkippedFiles: .*garda-agent-orchestrator\/live\/docs\/project-memory\/commands\.md/);
 
+    });
+
+    it('records a necessary in-scope module-map edit after current accepted code review without a second approval', async t => {
+        const repoRoot = makeTempRepo();
+        t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+        writeProjectMemoryWorkflowConfig(repoRoot, { enabled: true, mode: 'update' });
+        seedProjectMemory(repoRoot);
+        seedBaseStartedTask(repoRoot, TASK_ID);
+        writeStrictDecompositionDecision(repoRoot, TASK_ID, {
+            decision: 'single-cycle', taskProfile: 'balanced', expectedReviewTypes: ['code']
+        });
+        initGitRepo(repoRoot);
+
+        const changedFiles = ['src/cli/commands/project-memory-routing.ts'];
+        const source = path.join(repoRoot, changedFiles[0]);
+        fs.mkdirSync(path.dirname(source), { recursive: true });
+        fs.writeFileSync(source, 'export const routeOwner = "accepted-scope";\n', 'utf8');
+        const preflightPath = writePreflight(repoRoot, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true }, { changedFiles });
+        seedCompilePass(repoRoot, TASK_ID, undefined, changedFiles);
+        writeReviewEvidence(repoRoot, TASK_ID, 'code', { includeLaunchArtifact: true });
+        seedReviewGatePass(repoRoot, TASK_ID);
+
+        const before = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(before.next_gate, 'project-memory-impact', before.reason);
+        assert.equal(before.project_memory?.evidence_status, 'MISSING');
+        assert.equal(assessProjectMemoryImpact({ repoRoot, taskId: TASK_ID, preflightPath }).artifact.require_user_approval_for_writes, false);
+        const memoryDir = 'garda-agent-orchestrator/live/docs/project-memory/';
+        const moduleMap = memoryDir + 'module-map.md';
+        const candidates = before.project_memory?.affected_memory_files ?? [];
+        assert.ok(candidates.includes(moduleMap));
+        assert.match(formatNextStepText(before), /current authenticated task and preflight evidence verify their scope/u);
+
+        const originalModuleMap = fs.readFileSync(path.join(repoRoot, moduleMap), 'utf8');
+        const readOnly = await runCliWithCapturedOutput(['gate', 'project-memory-impact',
+            '--task-id', TASK_ID, '--mode', 'check', '--preflight-path', preflightPath, '--repo-root', '.'], { cwd: repoRoot });
+        assert.equal(readOnly.exitCode, 0, [...readOnly.logs, ...readOnly.errors].join('\n'));
+        assert.match([...readOnly.logs, ...readOnly.errors].join('\n'), /check or read-only mode does not authorize edits/iu);
+        assert.equal(fs.readFileSync(path.join(repoRoot, moduleMap), 'utf8'), originalModuleMap);
+
+        const pending = ['gate', 'project-memory-impact', '--task-id', TASK_ID, '--mode', 'update',
+            '--preflight-path', preflightPath, '--repo-root', '.'];
+        const updatePath = path.join(reviewsRoot(repoRoot), '..', 'project-memory', `${TASK_ID}-update.json`);
+        const assessment = await runCliWithCapturedOutput(pending, { cwd: repoRoot });
+        assert.equal(assessment.exitCode, 3);
+        assert.equal(fs.existsSync(updatePath), false);
+
+        fs.appendFileSync(path.join(repoRoot, moduleMap), '\nThe project-memory routing module owns the accepted-scope projection.\n');
+        const confirmation = [...pending, '--confirm-updated', '--updated-memory-file', moduleMap,
+            ...candidates.filter(file => file !== moduleMap).flatMap(file => ['--skipped-memory-file', file]),
+            '--skip-unchanged-candidates-rationale',
+            'Reviewed command and compact guidance: this fixture changes module ownership only, not the existing commands or workflow.'];
+        const first = await runCliWithCapturedOutput(confirmation, { cwd: repoRoot });
+        assert.equal(first.exitCode, 0, [...first.logs, ...first.errors].join('\n'));
+        const originalUpdate = fs.readFileSync(updatePath, 'utf8');
+        assert.deepEqual(JSON.parse(originalUpdate).updated_memory_files, [moduleMap]);
+        const repeated = await runCliWithCapturedOutput(pending, { cwd: repoRoot });
+        assert.equal(repeated.exitCode, 0, [...repeated.logs, ...repeated.errors].join('\n'));
+        assert.equal(fs.readFileSync(updatePath, 'utf8'), originalUpdate);
+        assert.equal(getProjectMemoryImpactLifecycleEvidence({ repoRoot, taskId: TASK_ID, preflightPath }).evidence_status, 'CURRENT');
+
+        const notCandidate = memoryDir + 'stack.md';
+        assert.ok(!candidates.includes(notCandidate));
+        // Test independent replay rejection of each receipt list, even with a correct file hash.
+        const fixtureTail = 'plain text on the next line of a fixture filename';
+        for (const kind of ['updated', 'skipped'] as const) {
+            const forged = JSON.parse(originalUpdate);
+            forged[`${kind}_memory_files`].push(notCandidate);
+            forged[`${kind}_file_hashes`][notCandidate] = fileSha256(path.join(repoRoot, notCandidate));
+            if (kind === 'skipped') forged.skipped_memory_files.push(memoryDir + 'invalid fixture name\n' + fixtureTail);
+            fs.writeFileSync(updatePath, JSON.stringify(forged), 'utf8');
+            try {
+                const unaudited = await runCliWithCapturedOutput(pending, { cwd: repoRoot });
+                assert.equal(unaudited.exitCode, 3, `Invalid persisted ${kind} list must fail independently`);
+                assert.ok(unaudited.logs.some(line => line.includes('outside the affected project-memory scope')
+                    && line.includes(notCandidate)), `Rejected persisted ${kind} path must be named`);
+                assert.ok(!unaudited.logs.some(line => line.startsWith(fixtureTail)));
+                assert.ok(!unaudited.logs.some(line => line.startsWith('  - ') && line.includes('invalid fixture name')));
+                const remediation = unaudited.logs.find(line => line.startsWith('RemediationCommand: '));
+                assert.ok(remediation);
+                assert.ok(!remediation.includes(notCandidate));
+                assert.doesNotMatch(remediation, /--updated-memory-file/u);
+                assert.match(remediation, /--skipped-memory-file/u);
+            } finally {
+                fs.writeFileSync(updatePath, originalUpdate, 'utf8');
+            }
+        }
+        const manualCommand = buildProjectMemoryImpactCommand('node bin/garda.js', TASK_ID,
+            "garda-agent-orchestrator/runtime/reviews/Owner's status & notes.json",
+            buildProjectMemoryNextStepSummary(repoRoot, getProjectMemoryImpactLifecycleEvidence({
+                repoRoot, taskId: TASK_ID, preflightPath
+            })));
+        assert.equal(manualCommand, '');
+
+
+        for (const option of ['--updated-memory-file', '--skipped-memory-file']) {
+            const outOfScope = await runCliWithCapturedOutput([...confirmation, option, notCandidate], { cwd: repoRoot });
+            assert.equal(outOfScope.exitCode, 3);
+            assert.match([...outOfScope.logs, ...outOfScope.errors].join('\n'), /outside the affected project-memory scope/u);
+            assert.equal(fs.readFileSync(updatePath, 'utf8'), originalUpdate);
+        }
+        const protectedFile = await runCliWithCapturedOutput([...confirmation, '--updated-memory-file',
+            'garda-agent-orchestrator/live/docs/agent-rules/00-core.md'], { cwd: repoRoot });
+        assert.equal(protectedFile.exitCode, 3);
+        assert.match([...protectedFile.logs, ...protectedFile.errors].join('\n'), /Updated memory file must be under/u);
+        assert.equal(fs.readFileSync(updatePath, 'utf8'), originalUpdate);
+
+        // In each independent run the candidate content matches its receipt, but its identity is unverifiable.
+        const alias = path.join(repoRoot, 'memory-identity-fixture.md');
+        const candidatesToTest = [
+            { kind: 'Updated', file: moduleMap, hashes: 'updated_file_hashes' },
+            { kind: 'Skipped', file: memoryDir + 'commands.md', hashes: 'skipped_file_hashes' }
+        ];
+        for (const { kind, file, hashes } of candidatesToTest) {
+            assert.ok(candidates.includes(file));
+            const mapPath = path.join(repoRoot, file);
+            fs.linkSync(mapPath, alias);
+            try {
+                assert.equal(fileSha256(mapPath), JSON.parse(originalUpdate)[hashes][file]);
+                const replay = await runCliWithCapturedOutput(pending, { cwd: repoRoot });
+                assert.equal(replay.exitCode, 3, `${kind} receipt must fail independently`);
+                assert.ok(replay.logs.some(line => line.includes(`${kind} memory file cannot be verified within the repository`)
+                    && line.includes(file)));
+                const fresh = await runCliWithCapturedOutput(confirmation, { cwd: repoRoot });
+                assert.equal(fresh.exitCode, 3);
+                assert.ok(fresh.logs.some(line => line.includes('Memory file evidence cannot be verified within the repository')
+                    && line.includes(file)));
+                assert.equal(fs.readFileSync(updatePath, 'utf8'), originalUpdate);
+            } finally {
+                fs.unlinkSync(alias);
+            }
+        }
+
+        fs.appendFileSync(preflightPath, '\n', 'utf8');
+        const stale = await runCliWithCapturedOutput(pending, { cwd: repoRoot });
+        assert.equal(stale.exitCode, 3);
+        assert.match([...stale.logs, ...stale.errors].join('\n'), /different impact fingerprint/u);
+        assert.equal(fs.readFileSync(updatePath, 'utf8'), originalUpdate);
     });
 
     it('prints changed project-memory candidates as updated files in the confirmation command', () => {
@@ -900,8 +1039,15 @@ describe('gates/next-step', () => {
             const run = await runCliWithCapturedOutput(splitCommandLine(command).slice(2), { cwd: repoRoot });
             assert.equal(run.exitCode, 0, [...run.logs, ...run.errors].join('\n'));
         };
-        assert.match(result.commands[0].command, /--skipped-memory-file/u);
-        await runGate(result.commands[0].command);
+        const suggested = result.commands[0].command;
+        assert.match(suggested, /--skipped-memory-file/u);
+        assert.ok(suggested.includes(PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE));
+        const unresolved = await runCliWithCapturedOutput(splitCommandLine(suggested).slice(2), { cwd: repoRoot });
+        assert.equal(unresolved.exitCode, 3);
+        assert.match([...unresolved.logs, ...unresolved.errors].join('\n'), /rationale must be concrete, not a placeholder/u);
+        assert.equal(fs.existsSync(path.join(reviewsRoot(repoRoot), '..', 'project-memory', `${TASK_ID}-update.json`)), false);
+        await runGate(suggested.replace(PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE,
+            'Reviewed the seeded maps; this fixture only adds a boolean source marker and changes no documented ownership or contract.'));
         const docs = resolveNextStep({ taskId: TASK_ID, repoRoot });
         assert.equal(docs.next_gate, 'doc-impact-gate', docs.reason);
         assert.equal(docs.project_memory?.status, 'NO_UPDATE_NEEDED');

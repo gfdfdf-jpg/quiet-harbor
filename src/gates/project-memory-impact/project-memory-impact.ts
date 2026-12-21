@@ -358,7 +358,7 @@ function collectProjectMemoryImpact(options: ProjectMemoryImpactOptions, runtime
         compact,
         update_evidence: updateEvidence,
         impact_fingerprint_sha256: impactFingerprint,
-        next_step: buildProjectMemoryImpactNextStep(status, affectedMemoryFiles),
+        next_step: buildProjectMemoryImpactNextStep(status, affectedMemoryFiles, mode !== 'update' || configured.require_user_approval_for_writes),
         violations
     };
 

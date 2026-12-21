@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { resolveGardaCliPrefix } from '../../../../core/garda-cli-prefix';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { inspectValidationCommand, type ValidationCommandDescriptor } from '../../../../core/validation-command-contract';
@@ -704,15 +705,19 @@ async function runOneIntermediateCommand(options: RunIntermediateCommandOptions,
     const commandAdmission = inspectValidationCommand(command, commandPurpose);
     if (!commandAdmission.supported || !commandAdmission.descriptor || !conventionalInvocation && (!nativeScopeBefore.scope_content_sha256
         || !isLiteralIntermediateInvocation(command))) {
-        const message = 'Command is not eligible for auditable intermediate compaction for the selected source. '
-            + (nativeScopeBefore.scope_content_sha256
-                ? 'Use one literal project command without shell operators, redirection or environment assignments.'
-                : preflightPath
+        let message = commandAdmission.violation || 'Use one literal project command without shell operators, redirection or environment assignments.';
+        if (commandAdmission.supported && commandAdmission.descriptor && !nativeScopeBefore.scope_content_sha256) {
+            message = `This command requires a current preflight for --command-source ${commandSource}. `
+                + (preflightPath
                     ? `${nativeScopeBefore.error || 'The supplied preflight could not be authenticated.'} `
-                        + `Refresh the preflight: run ${buildNextStepRecoveryCommand(repoRoot, taskId)} and follow its classification guidance before retrying.`
-                    : 'Add --preflight-path to run the literal project command against the current preflight, '
-                    + 'or use a conventional focused form (for example `mvn -q -Dtest=<Class> test`, '
-                    + '`gradle test --tests <Class> --console=plain`, `python -m pytest <file>`, `go test ./<package>`).');
+                    : 'No --preflight-path was supplied. ')
+                + `Run ${buildNextStepRecoveryCommand(repoRoot, taskId)}, follow the Navigator and retry with --preflight-path "<current-preflight>".`;
+            const invocation = commandAdmission.descriptor.invocations[0];
+            if (invocation?.argv.includes('--test') && /^node(?:\.exe)?$/iu.test(invocation.executable)
+                && invocation.argv.some(token => /^--test-name-pattern(?:=|$)/u.test(token))) {
+                message += ' Keep --test-name-pattern with a current preflight. For an unfiltered Node test file, use --command-source node-test --command "node --test <test-file>".';
+            }
+        }
         return {
             exitCode: EXIT_GATE_FAILURE,
             outputLines: formatRejectedLines(message, commandSource, command),
@@ -756,6 +761,7 @@ async function runOneIntermediateCommand(options: RunIntermediateCommandOptions,
         if (selection) await appendStart(gateHelpers.joinOrchestratorPath(repoRoot, ''), taskId,
             'INTERMEDIATE_COMMAND_STARTED', 'STARTED', 'Native intermediate command selection captured before execution.', {
                 command_source: commandSource, command, execution_id: executionId,
+                owner_pid: process.pid, deadline_ms: Date.now() + timeoutMs,
                 expected_failure: options.expectFailure === true,
                 artifact_path: artifacts.artifactPath, selected_case_selection: selection,
                 ...(reportEvidence ? { report_evidence: reportEvidence } : {}),
@@ -827,6 +833,10 @@ async function runOneIntermediateCommand(options: RunIntermediateCommandOptions,
             artifacts.artifactPath,
             artifacts.outputPath,
         );
+        if (commandSource === 'targeted-test' && status === 'FAILED' && !expectFailure) {
+            statusLines.push('Diagnose this failure in the current task. Fix a regression or correct stale test data without weakening assertions. '
+                + 'Resolve environment errors before retrying. A focused probe alone cannot establish an unrelated failure or create a DRAFT.');
+        }
         if (commandPurpose === 'test' && selection && options.selectedCases === undefined
             && getCurrentIntermediateTestTargets(repoRoot, command, nativeScopeBefore.changed_files, selection).length === 0) {
             statusLines.push('No changed test file matched the command. Add --selected-case <file> to identify the source '
@@ -914,6 +924,14 @@ async function runOneIntermediateCommand(options: RunIntermediateCommandOptions,
             minimumSavedTokens: 0,
         });
         const outputLines = [...visibleLines, `OutputTelemetry: ${formatTelemetryLine(telemetry)}`];
+        if (commandSource === 'validation' && status === 'FAILED' && result.exitCode && !result.outputTruncated) {
+            outputLines.push('If the log identifies a failing test, request unchanged tracked test files together before editing: '
+                + `${resolveGardaCliPrefix(repoRoot)} gate restart-coherent-cycle --task-id "${taskId}" --repo-root "." `
+                + '--planned-changed-file "<path>" --allow-plan-drift-reason "<JSON>"\n'
+                + 'Pass the JSON as one argument. Repeat the path flag and JSON entry for each test, including the failing test. '
+                + 'Omit --changed-file and --allow-plan-drift.\n'
+                + '{"<path>":{"test":"<failing test path>","observed":"<exact log text>","reason":"<why>","change":"<fix>"}}');
+        }
         return {
             exitCode: grouped && status !== 'PASSED' || reports?.violations.length ? EXIT_GATE_FAILURE : expectFailure
                 ? (status === 'PENDING_REVIEW' ? EXIT_SUCCESS : EXIT_GATE_FAILURE)

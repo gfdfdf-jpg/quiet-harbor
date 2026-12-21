@@ -1622,6 +1622,8 @@ describe('cli/commands/gates – review-cycle remediation reuse basics', {
         assert.match(output, /RemediationFixClassification: test_hook_isolation; invalidated_review_types=code, security, refactor, test; preserved_review_types=none/);
         assertDeferredReviewValidation(restartResult, ['code', 'security', 'refactor', 'test']);
         // The restart completes before current validation; all invalidated contexts stay owed.
+        assert.match(output, /NextStep: Rerun next-step and follow the current required gate/);
+        assert.doesNotMatch(output, /NextStep: Launch/);
         assert.match(output, /PreparedReviewTypes: none/);
         assert.match(output, /PendingReviewTypes: code, security, refactor, test/);
         const resumedReuse = await resumeReviewReuseAfterChecklist(

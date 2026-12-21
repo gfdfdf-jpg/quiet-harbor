@@ -63,7 +63,7 @@ function isUpdateGitCheckOnly(commandArgv: string[]): boolean {
     return String(commandArgv[0] || '').trim().toLowerCase() === 'git' && hasFlag(commandArgv, '--check-only');
 }
 
-function hasRemoteSourceOverride(commandArgv: string[]): boolean {
+export function hasRemoteSourceOverride(commandArgv: string[]): boolean {
     return hasFlag(commandArgv, '--repo-url') || hasFlag(commandArgv, '--branch');
 }
 

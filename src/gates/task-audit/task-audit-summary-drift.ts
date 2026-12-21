@@ -516,7 +516,9 @@ export function buildPostDoneWorkspaceDriftBlocker(
     preflight: Record<string, unknown> | null,
     finalCloseoutJsonPath: string,
     workspaceSnapshotRequest?: WorkspaceSnapshotRequest,
-    recoverContentHash?: () => string | null
+    recoverContentHash?: () => string | null,
+    acceptedSiblingFiles?: readonly string[],
+    isolatedTaskCommit = false
 ): BlockerEntry | null {
     const authenticatedWorkspaceSnapshotRequest = workspaceSnapshotRequest
         ? resolveWorkspaceSnapshotRequest(repoRoot, workspaceSnapshotRequest)
@@ -546,7 +548,10 @@ export function buildPostDoneWorkspaceDriftBlocker(
     const currentChangedFiles = snapshot.changed_files.map(toPosix).filter(Boolean);
     const unexpectedWorkspace = getUnexpectedPostDoneWorkspaceFiles(
         repoRoot,
-        currentChangedFiles,
+        // A sibling can explain an extra path, never a change to this task's
+        // protected baseline, staged files or audited content.
+        isolatedTaskCommit ? currentChangedFiles.filter(file => auditedSet.has(file))
+            : acceptedSiblingFiles ? currentChangedFiles.filter(file => !acceptedSiblingFiles.includes(file)) : currentChangedFiles,
         [...auditedSet],
         preflight,
         snapshot.git_change_classification
@@ -716,7 +721,10 @@ export function getUnexpectedPostDoneWorkspaceFiles(
     const untracked = new Set(classification?.untracked_files.map(toPosix));
     const outside = canonicalPathList([...currentChangedFiles, ...changedProtectedFiles]
         .map(toPosix).filter(entry => entry && !auditedSet.has(entry) && !unchangedProtectedFiles.has(entry)));
-    const unrelated = (file: string) => untracked.has(file) && !tracked.has(file) && !changedProtectedFiles.has(file);
+    // Explicit tasks can finish in sequence without a commit between them.
+    // Keep checking their accepted bytes and any protected entry baseline.
+    const unrelated = (file: string) => !changedProtectedFiles.has(file)
+        && (preflight?.detection_source === 'explicit_changed_files' || (untracked.has(file) && !tracked.has(file)));
     return {
         unrelatedFiles: outside.filter(unrelated),
         unexpectedFiles: outside.filter(file => !unrelated(file)),

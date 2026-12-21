@@ -70,6 +70,7 @@ import {
     type ReviewFollowUpTaskClosurePolicySnapshot
 } from '../../../../core/review-follow-up-task-closure-policy';
 import { confirmReviewFollowUpTaskClosurePolicy } from '../../../../gates/review/review-findings-disposition-evidence';
+import { readGroupedFollowUpEntryRefusal } from '../../../../gates/review/review-follow-up-lineage';
 import { readTaskQueueEntries } from '../../../../core/task-queue-read';
 import { readTaskQueueDraftStartRefusal } from '../../../../core/task-queue/task-queue-status';
 import { readTaskEntryInitializationRefusal } from '../../../../validators/status';
@@ -527,6 +528,11 @@ function runEnterTaskModeWithOwnershipLock(
     if (refusal) {
         return { exitCode: EXIT_GATE_FAILURE, startupReused: false, outputLines: ['TASK_MODE_ENTRY_REFUSED', refusal] };
     }
+    const followUpEntryRefusal = readGroupedFollowUpEntryRefusal(repoRoot, taskId, taskQueueEntry?.notes);
+    if (followUpEntryRefusal) {
+        return { exitCode: EXIT_GATE_FAILURE, startupReused: false,
+            outputLines: ['TASK_MODE_ENTRY_REFUSED', followUpEntryRefusal] };
+    }
     const preserveOwnershipBaseline = !!previousTaskMode && (
         previousTaskMode.evidence_status !== 'EVIDENCE_FILE_MISSING' || !!previousTaskMode.timeline_artifact_path
     );
@@ -570,25 +576,32 @@ function runEnterTaskModeWithOwnershipLock(
         validation_carry: capturePolicyValidationCarry(repoRoot, taskId)
     };
     const recoveryValidationCarry = approvedPolicyDigest === null ? capturePolicyValidationCarry(repoRoot, taskId, true) : null;
+    const stagedExpansion = options.coherentScopeApproval?.agent_scope_expansion
+        && options.pendingCoherentScope?.replay_scope.detectionSource === 'git_staged_only';
     const preservedScope = resolveTaskModeScopeUpgrade({
         repoRoot, taskId, artifactPath,
         requested: upgradeExistingTaskMode || preserveOwnershipBaseline,
         requireCompleteUpgradeScope: upgradeExistingTaskMode,
         previousTaskMode: preserveOwnershipBaseline && previousTaskMode ? previousTaskMode : undefined,
         orchestratorWork, workflowConfigWork, plannedChangedFiles,
-        currentDirtyWorkspaceBaseline, dirtyWorkflowConfigFiles
+        currentDirtyWorkspaceBaseline: stagedExpansion && currentDirtyWorkspaceBaseline.staged_files
+            ? { ...currentDirtyWorkspaceBaseline, changed_files: currentDirtyWorkspaceBaseline.staged_files }
+            : currentDirtyWorkspaceBaseline,
+        dirtyWorkflowConfigFiles
     });
     const scopeUpgrade = upgradeExistingTaskMode || activeTaskApproval ? preservedScope : null;
     const dirtyWorkspaceBaseline = preservedScope?.dirtyWorkspaceBaseline || currentDirtyWorkspaceBaseline;
 
     const equalFiles = (left: string[], right: string[]): boolean => JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+    // Authenticate the original grant. The exact additions are revalidated under the append lock before publication.
+    const agentExpansion = options.coherentScopeApproval?.agent_scope_expansion && options.pendingCoherentScope && upgradeExistingTaskMode;
     const protectedContinuation = (upgradeExistingTaskMode || preserveOwnershipBaseline) && preservedScope && previousTaskMode
         && ['IN_PROGRESS', 'IN_REVIEW'].includes(String(readTaskQueueStatus(repoRoot, taskId)))
         && !String(options.operatorConfirmed || '').trim() && !String(options.operatorConfirmedAtUtc || '').trim()
         && previousTaskMode.orchestrator_work === orchestratorWork && previousTaskMode.workflow_config_work === workflowConfigWork
         && previousTaskMode.provider === routingDecision.provider && previousTaskMode.task_summary === redactSecretText(String(options.taskSummary || '').trim())
         && previousTaskMode.routed_to === routingDecision.routedTo
-        && equalFiles(previousTaskMode.planned_changed_files, plannedChangedFiles)
+        && (agentExpansion || equalFiles(previousTaskMode.planned_changed_files, plannedChangedFiles))
         ? resolveProtectedTaskContinuation({ repoRoot, taskId, artifactPath, currentConfigHashes: workflowConfigFileHashes }) : null;
 
     assertTaskModeProtectedEntryAllowed({
@@ -610,6 +623,7 @@ function runEnterTaskModeWithOwnershipLock(
             || options.allowedDirtyWorkflowConfigFiles,
         taskQueueMetadata,
         protectedContinuation,
+        continuationFiles: agentExpansion ? previousTaskMode?.planned_changed_files : undefined,
         inheritedWorkspaceFiles: dirtyWorkspaceBaseline.changed_files.filter(file => !plannedChangedFiles.includes(file)
             && !planSelection.plan?.scope_files?.includes(file))
     });
@@ -851,6 +865,8 @@ function runEnterTaskModeWithOwnershipLock(
                 plan_guided: !!taskModeArtifact.plan,
                 plan_path: taskModeArtifact.plan?.plan_path ?? null,
                 plan_sha256: taskModeArtifact.plan?.plan_sha256 ?? null,
+                ...(typeof planSelection.plan?.has_required_validation_commands === 'boolean'
+                    ? { plan_has_required_validation_commands: planSelection.plan.has_required_validation_commands } : {}),
                 markdown_working_plan_path: taskModeArtifact.markdown_working_plan?.working_plan_path ?? null,
                 markdown_working_plan_sha256: taskModeArtifact.markdown_working_plan?.working_plan_sha256 ?? null,
                 task_profile: taskModeArtifact.task_profile,

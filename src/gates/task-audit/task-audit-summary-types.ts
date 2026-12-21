@@ -28,6 +28,7 @@ import type { WorkspaceSnapshotRequest } from '../workspace/workspace-snapshot-c
 import type { TaskTestEvidenceFormatSummary } from '../../core/task-test-evidence-format';
 
 export interface TaskAuditSummaryOptions {
+    isolatedTaskCommit?: boolean;
     taskId: string;
     repoRoot: string;
     eventsRoot?: string | null;
@@ -46,6 +47,7 @@ export interface ParentAuditEventReference {
 export type DecomposedParentRequiredProof =
     | 'authenticated-decomposition'
     | 'source-qualified-child-acceptance'
+    | 'native-child-completion'
     | 'preserved-parent-wip'
     | 'full-suite-composition'
     | 'parent-memory-impact'
@@ -60,6 +62,7 @@ export interface DecomposedParentAuditFacts {
     childGraphComplete: boolean;
     decomposition: ParentAuditEventReference | null;
     completion: ParentAuditEventReference | null;
+    childCompletions?: readonly ParentAuditEventReference[];
     historicalFailures: readonly string[];
     fullSuiteRequired: boolean;
     projectMemoryRequired: boolean | null;
@@ -73,10 +76,26 @@ export interface DecomposedParentAuditRequirements {
     violations: string[];
 }
 
+/**
+ * Check results confirmed for the audited files. Gate statuses come from the current-cycle lifecycle outcomes;
+ * selected checks list distinct commands of authenticated passing runs bound to the current preflight and file
+ * content. `count_complete` is false when the bounded read could not see every run, so no count is reported.
+ */
+export interface FinalCloseoutCheckResults {
+    compile_gate: 'PASS' | 'FAIL' | 'MISSING' | 'NOT_REQUIRED';
+    task_test_gate: 'PASS' | 'FAIL' | 'MISSING' | 'NOT_REQUIRED';
+    selected_checks: {
+        status: 'CONFIRMED' | 'NONE' | 'UNAVAILABLE';
+        commands: string[];
+        count_complete: boolean;
+    };
+}
+
 export interface FinalCloseoutArtifact {
     schema_version: 1;
     event_source: 'task-audit-summary';
     task_id: string;
+    opened_by?: string;
     generated_utc: string;
     audit_status: 'PASS' | 'BLOCKED' | 'INCOMPLETE';
     status: 'READY' | 'NOT_READY';
@@ -103,12 +122,13 @@ export interface FinalCloseoutArtifact {
         full_suite_timeout?: FinalCloseoutFullSuiteTimeoutSummary | null;
         workflow_config_audit?: FinalCloseoutWorkflowConfigAuditSummary | null;
         task_test_evidence?: TaskTestEvidenceFormatSummary | null;
+        check_results?: FinalCloseoutCheckResults | null;
     } | null;
     docs: FinalCloseoutDocsSummary;
     project_memory?: FinalCloseoutProjectMemorySummary | null;
     orchestrator_defect_capture?: FinalCloseoutOrchestratorDefectCaptureSummary;
     known_non_blocking_signals?: KnownNonBlockingSignal[];
-    /** Present only for a decomposed parent: the children whose SOURCE provenance carries the aggregate acceptance. */
+    /** Present only for a decomposed parent: the children whose native completion or SOURCE proves acceptance. */
     aggregate_acceptance?: FinalCloseoutAggregateAcceptance | null;
     token_economy: ReturnType<typeof buildTokenEconomySummary> | null;
     task_cycle_diagnostics?: FinalCloseoutTaskCycleDiagnostics;
@@ -128,7 +148,8 @@ export interface FinalCloseoutAggregateAcceptance {
     /** ACCEPTED only when the aggregate audit passed; otherwise the listed children are what was proven so far. */
     status: 'ACCEPTED' | 'INCOMPLETE';
     child_task_ids: string[];
-    accepted_children: Array<{ task_id: string; basis: 'commit' | 'audited-no-op'; commit_sha: string }>;
+    accepted_children: Array<{ task_id: string; basis: 'commit' | 'audited-no-op'; commit_sha: string }
+        | { task_id: string; basis: 'native-completion'; completion_event_sha256: string }>;
 }
 
 export interface FinalCloseoutTaskCycleDiagnostics {
@@ -144,6 +165,7 @@ export interface FinalCloseoutTaskCycleDiagnostics {
 }
 
 export interface FinalCloseoutFullSuiteTimeoutSummary {
+    task_selection?: boolean;
     artifact_present: boolean;
     status: string | null;
     timed_out: boolean | null;

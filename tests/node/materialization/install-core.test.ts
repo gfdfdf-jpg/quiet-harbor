@@ -1055,6 +1055,74 @@ describe('runInstall — core deploy and invariants', () => {
         }
     });
 
+    it('keeps a user Claude ignore appended after the managed block across repeated updates', () => {
+        for (const access of ['true', 'false']) {
+            for (const userLine of ['.claude/settings.local.json', '.claude/']) {
+                const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+                try {
+                    const answersPath = writeInitAnswers(bundleRoot, {
+                        AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                        EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: access,
+                        TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE'
+                    });
+                    const install = () => runInstall({ targetRoot: projectRoot, bundleRoot, runInit: false,
+                        assistantLanguage: 'English', assistantBrevity: 'concise', sourceOfTruth: 'Claude',
+                        initAnswersPath: answersPath });
+                    const gitignorePath = path.join(projectRoot, '.gitignore');
+                    const settingsPath = path.join(projectRoot, '.claude', 'settings.local.json');
+                    const label = `${access} ${userLine}`;
+
+                    install();
+                    fs.appendFileSync(gitignorePath, userLine + '\n', 'utf8');
+                    install();
+                    const updated = fs.readFileSync(gitignorePath, 'utf8');
+                    const lines = updated.split(/\r?\n/);
+                    assert.equal(lines.filter(line => line === userLine).length, 1, label);
+                    assert.equal(lines[lines.length - 2], userLine, label);
+                    const settingsIgnored = access === 'true' || userLine === '.claude/settings.local.json';
+                    assert.equal(lines.filter(line => line === '.claude/settings.local.json').length,
+                        settingsIgnored ? 1 : 0, label);
+                    assert.equal(fs.existsSync(settingsPath), access === 'true', label);
+
+                    install();
+                    assert.equal(fs.readFileSync(gitignorePath, 'utf8'), updated, label);
+                    assert.equal(fs.existsSync(settingsPath), access === 'true', label);
+                } finally {
+                    fs.rmSync(projectRoot, { recursive: true, force: true });
+                }
+            }
+        }
+    });
+
+    it('removes the managed Claude settings ignore when access is turned off without creating settings', () => {
+        const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
+        try {
+            const answers = {
+                AssistantLanguage: 'English', AssistantBrevity: 'concise', SourceOfTruth: 'Claude',
+                EnforceNoAutoCommit: 'false', ClaudeOrchestratorFullAccess: 'false',
+                TokenEconomyEnabled: 'true', CollectedVia: 'CLI_NONINTERACTIVE'
+            };
+            const answersPath = writeInitAnswers(bundleRoot, answers);
+            const gitignorePath = path.join(projectRoot, '.gitignore');
+            fs.writeFileSync(gitignorePath, [
+                '# garda-agent-orchestrator managed ignores',
+                '.claude/settings.local.json',
+                'TASK.md',
+                ''
+            ].join('\n'), 'utf8');
+
+            runInstall({ targetRoot: projectRoot, bundleRoot, runInit: false, assistantLanguage: 'English',
+                assistantBrevity: 'concise', sourceOfTruth: 'Claude', initAnswersPath: answersPath });
+
+            const lines = fs.readFileSync(gitignorePath, 'utf8').split(/\r?\n/);
+            assert.equal(lines.includes('.claude/settings.local.json'), false);
+            assert.ok(lines.includes('TASK.md'));
+            assert.equal(fs.existsSync(path.join(projectRoot, '.claude', 'settings.local.json')), false);
+        } finally {
+            fs.rmSync(projectRoot, { recursive: true, force: true });
+        }
+    });
+
     it('dry-run does not write any files to disk', () => {
         const { projectRoot, bundleRoot } = setupTestWorkspace(repoRoot);
         try {

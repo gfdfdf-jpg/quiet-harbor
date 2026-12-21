@@ -1,3 +1,4 @@
+import { buildTaskRepairScopeHint } from '../../../../src/gates/next-step/next-step-lifecycle-command-builders';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -35,6 +36,17 @@ it('offers fresh case reports without changing the authenticated chain or droppi
     assert.deepEqual(next.targets, plan.targets);
     assert.ok(!plan.descriptor.invocations[1].argv.includes('--rerun'));
     assert.equal(caseReportSelection('garda', 'T-554', next, true, 'run original')!.route, null);
+});
+
+it('identifies just the unreported command of a mixed selection without replacing it', () => {
+    const paths = ['tests/example.ts', 'scala/src/test/scala/lab/ClockTest.scala'];
+    const plan = buildTaskValidationPlan('node --test tests/example.ts && mvn -f scala/pom.xml test -Dtest=lab.ClockTest',
+        paths.map(path => ({ path, sha256: 'a'.repeat(64) })));
+    const offer = caseReportSelection('garda', 'T-554', plan, false, 'validate')!;
+    assert.equal(offer.route, null);
+    assert.ok(offer.summary.includes('command(s) 1.'));
+    assert.ok(offer.summary.includes('--report-file'));
+    assert.ok(offer.summary.includes('TEST-lab.ClockTest.xml'));
 });
 
 it('keeps Gradle project values and resolves the selected Kotlin class outside package folders', () => {
@@ -150,6 +162,34 @@ describe('next-step full-suite route helper', () => {
             outOfScopeFailure: narrow });
         assert.deepEqual(broad?.commands.map(entry => entry.command),
             [BASE_OPTIONS.command, 'garda narrow', 'garda repair', 'garda widen']);
+    });
+    it('offers only the applicable scope repair guidance and preserves the original files', () => {
+        const mode = { task_summary: 'Fix selection', provider: 'TestAgent', planned_changed_files: ['src/owned.ts'] };
+        const failure = { failure_evidence: { failure_kind: 'assertion' } };
+        const hint = (source: string, overrides = {}, problem: Record<string, unknown> = failure) => buildTaskRepairScopeHint(
+            process.cwd(), 'garda', 'T-123', { ...mode, ...overrides }, source, 'a'.repeat(64), problem);
+        const automatic = hint('explicit_changed_files');
+        assert.match(automatic, /restart-coherent-cycle.*--planned-changed-file.*--allow-plan-drift-reason.*observed/u);
+        assert.doesNotMatch(automatic, /operator-confirmed/u);
+        const upgrade = hint('git_staged_only');
+        assert.match(upgrade, /fresh approval.*--planned-changed-file .*src\/owned.ts.*--upgrade-existing-task-mode/u);
+        assert.doesNotMatch(upgrade, /restart-coherent-cycle/u);
+        assert.equal(hint('git_auto', { workflow_config_work: true }), '');
+        assert.equal(hint('git_auto', { plan: {} }), '');
+        assert.equal(hint('git_auto', {}, { ...failure, harness_failure_detected: true }), '');
+        const route = resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, placement: 'after_compile_before_reviews', gateStatus: 'FAIL', scopeRepairHint: automatic });
+        assert.ok(route?.reason.includes(automatic));
+        assert.ok(resolveTaskTestFailureRoute(BASE_OPTIONS.command, undefined, undefined, undefined, upgrade).reason.includes(upgrade));
+    });
+
+    it('keeps direct repairs in the parent at every placement', () => {
+        const routes = (['after_compile_before_reviews', 'before_test_review'] as const).map(placement =>
+            resolveNextStepFullSuiteValidationRoute({ ...BASE_OPTIONS, placement, gateStatus: 'FAIL' }));
+        for (const route of [...routes, resolveTaskTestFailureRoute(BASE_OPTIONS.command)]) {
+            assert.equal(route?.nextGate, 'implementation');
+            assert.match(route.reason, /directly related test and fixtures in this task/u);
+            assert.deepEqual(route.commands.map(entry => entry.command), [BASE_OPTIONS.command]);
+        }
     });
     it('offers reselection after an opaque failure at every placement without dropping required targets', () => {
         const selection = buildTaskTestSelectionCommand('garda', 'T-123', ['qa/current.case', 'qa/carried.case'], false);
@@ -662,6 +702,12 @@ describe('test selection at the test boundary', () => {
         assert.doesNotMatch(BASE_OPTIONS.testSelectionCommand, /--operator-confirmed/u);
     });
 
+    it('shows the per-target relationship template at the first selection without filling in a changed file', () => {
+        const selection = resolveTestSelectionRoute({ ...BASE_OPTIONS, testSelectionViolations: ['Select task tests'] });
+        assert.ok(selection!.reason.includes(
+            'For each selected test that is not a changed task file, add one --reason clause "<test path> verifies <changed file path>"'));
+    });
+
     it('shows the project command only as a reference and accepts unattributed broad failure routing', () => {
         const projectCommand = 'mvn -pl application -am verify';
         const selection = resolveTestSelectionRoute({ ...BASE_OPTIONS,
@@ -676,6 +722,23 @@ describe('test selection at the test boundary', () => {
         assert.deepEqual(route!.commands.slice(0, 2).map(item => item.command), [BASE_OPTIONS.testSelectionCommand, 'materialize-follow-up']);
         assert.equal(resolveOutOfScopeFullSuiteRoute({ refs: [], followUpCommand: buildCommand('Materialize', 'materialize-follow-up'),
             repairCommand: 'repair', widenScopeCommand: 'widen' })!.nextGate, 'materialize-review-follow-up-tasks');
+    });
+
+    it('keeps literal memory guidance first and strips control characters from the entire reason', () => {
+        const route = resolvePostReviewCloseoutRoute({
+            requiredReviews: { requiredReviewsGatePassed: true, zeroDiffNoReviewCloseout: false,
+                command: { label: 'Review', command: 'review' } },
+            docImpact: { docImpactGatePassed: true, compatibilityHint: '', command: { label: 'Docs', command: 'docs' } },
+            fullSuite: { enabled: false, gatePassed: false, notRequiredForDocsOnly: false, placement: 'before_completion',
+                configPath: 'workflow-config.json', commandText: '', timeoutForecastLine: null, command: { label: '', command: '' } },
+            projectMemory: { required: true, evidenceCurrent: false, visibleSummaryLine: 'x'.repeat(1200),
+                affectedMemoryFiles: ['map\n.md'], violations: ['bad\u001b[0m'], reviewHint: () => 'hint\u2028next',
+                command: { label: 'Memory', command: '' } },
+            completion: { completionGatePassed: false, command: { label: 'Complete', command: 'complete' } }
+        });
+        assert.match(route.reason, /^No copyable project-memory command.*passed literally/u);
+        assert.doesNotMatch(route.reason, /[\p{Cc}\p{Zl}\p{Zp}]/u);
+        assert.deepEqual(route.commands, []);
     });
 
     it('routes before-completion exclusions through the same executable selector', () => {

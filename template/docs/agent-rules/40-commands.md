@@ -15,7 +15,32 @@ User preferences such as "do not run rebuild" or "skip tests" never waive mandat
 Canonical gate surface is `node garda-agent-orchestrator/bin/garda.js gate <name>`.
 Default task loop: run `node garda-agent-orchestrator/bin/garda.js next-step "<task-id>" --repo-root "."` before the first gate and whenever the preceding output gives no current next action. Run its recommended composite command when offered, otherwise its single-step command; do not guess from defaults, stale artifacts, or the static gate list.
 
-For a task test repair handoff, declare one meaningful linked repair task with independent
+Diagnose a failed selected test in the current task. Read its log and compare the assertion
+with the requirement before retrying. Correct environment errors first. Fix a regression in
+the implementation. If the requirement still holds and the test data is stale, include only
+the directly related test and necessary fixtures in the same task, even if absent from the
+initial plan. Record their paths and the reason in the refreshed preflight and test selection.
+Keep assertions, protected paths and other owners' edits intact. Recompile, run the original
+required targets plus new checks, and review the combined change once. No separate approval,
+child or commit is needed for this ordinary adaptation. An earlier failure or a failed
+`targeted-test` probe alone cannot justify a DRAFT. Use the existing recorded failure
+follow-up for a broad command only after retaining all required tests.
+
+For an authenticated selected-test assertion failure, group the diagnosed paths in one
+`gate restart-coherent-cycle --task-id <id>` before editing, with one `--planned-changed-file`
+per unchanged tracked path and `--allow-plan-drift-reason` containing a JSON map from path to
+`{ "test": "<selected test path>", "observed": "<failing case>", "reason": "<why required>", "change": "<specific fix>" }`.
+Preserve the assertions and required targets. Never claim operator consent for this route.
+
+When next-step returns an authenticated failed review to implementation, edit files already
+in scope directly. If the fix needs additional ordinary source or test files, request them
+**before editing** in one `gate restart-coherent-cycle --task-id <id>`. Repeat
+`--planned-changed-file` for each path. Pass `--allow-plan-drift-reason` as a JSON map
+from each path to `{ "preflight": "<current preflight SHA-256>", "reason": "<finding and why required>", "change": "<specific fix>" }`.
+Use only unchanged tracked files or new paths that do not yet exist. Preserve the task's
+intent, unrelated work and required checks. Follow next-step after admission.
+
+For an independent blocking defect requiring a task test repair handoff, declare one meaningful linked repair task with independent
 `Repair scope paths`; add more only for independent repairs. Create these Garda-instructed
 rows without asking the operator, then run the printed materialization command. Parent WIP
 must be preserved and restored after all repair children reach DONE. Strict decomposition
@@ -257,6 +282,7 @@ __COMPILE_GATE_COMMAND_UNCONFIGURED__
 Rules:
 - `garda-agent-orchestrator/live/config/workflow-config.json` `compile_gate.command` is the executable compile-gate command.
 - This markdown block is a human-visible project hint only; compile-gate does not use it as a fallback when workflow config is unconfigured.
+- If a task needs compilation of an additional module, use `gate compile-gate --task-id "<task-id>" --compile-command "<additional-build-command>"`. The gate runs the configured mandatory build and the additional task command, and retains the task declaration for subsequent retries.
 - `__COMPILE_GATE_COMMAND_UNCONFIGURED__` is a blocking sentinel. Replace it during init/agent-init with a project-specific compile/build/type-check command or set `compile_gate.command` with `workflow set`.
 - Command must be non-interactive, must return non-zero exit code on compile failure, and must be a compile/build/type-check command.
 - Do not use test commands here (`npm test`, `mvn test`, `gradle test`, `go test`, `cargo test`, `dotnet test`, `pytest`, or equivalent). Select only the task tests and required regressions, then run them through `task-test-validation`.

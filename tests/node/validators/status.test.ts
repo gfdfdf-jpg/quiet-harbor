@@ -1,9 +1,11 @@
+import { withPublishedFollowUp } from './follow-up-publication-fixture';
 import { readTaskEntryInitializationRefusal } from '../../../src/validators/status';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { readGroupedFollowUpEntryRefusal } from '../../../src/gates/review/review-follow-up-lineage';
 import { seedCompiledRuntimeLayout } from '../bundle-source-fixtures';
 
 import {
@@ -726,35 +728,24 @@ test('getStatusSnapshot recommends the first executable task from TASK.md active
     }
 });
 
-test('getStatusSnapshot recommends an in-progress task before a later todo task', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-test-'));
-    try {
-        seedInitializedWorkspace(tmpDir, 'AGENT_INIT_PROMPT.md', {
-            taskMdContent: makeActiveQueueTaskMd([
-                '| T-722-F1 | 🟨 IN_PROGRESS | P2 | tests | Resume current recommendation test | codex | 2026-06-05 | balanced | first executable row |',
-                '| T-723 | 🟦 TODO | P1 | release | Later task | codex | 2026-06-05 | strict | later TODO row |'
-            ]),
-            agentInitState: {
-                Version: 1,
-                AssistantLanguage: 'English',
-                SourceOfTruth: 'Codex',
-                AssistantLanguageConfirmed: true,
-                ActiveAgentFilesConfirmed: true,
-                ProjectRulesUpdated: true,
-                SkillsPromptCompleted: true,
-                VerificationPassed: true,
-                ManifestValidationPassed: true,
-                ActiveAgentFiles: ['AGENTS.md']
-            }
-        });
-
+test('getStatusSnapshot recommends an in-progress task before a later todo task', async (t: TestContext) => {
+    t.plan(1);
+    await withPublishedFollowUp('T-722', (tmpDir, published) => {
+        const queue = path.join(tmpDir, 'TASK.md');
+        const text = fs.readFileSync(queue, 'utf8');
+        const childRow = text.split(/\r?\n/u).find(row => row.startsWith('| ' + published.id + ' |'));
+        assert.ok(childRow && childRow.includes('TODO'), 'The real publisher must create an open follow-up.');
+        const activeRow = childRow.replace(/^(\|[^|]+\|)[^|]+\|/u, '$1 IN_PROGRESS |');
+        const later = '| T-723 | TODO | P1 | release | Later task | codex | 2026-06-05 | strict | later TODO row |';
+        fs.writeFileSync(queue, text.replace(childRow, activeRow + '\n' + later));
+        assert.equal(readGroupedFollowUpEntryRefusal(tmpDir, published.id, published.notes), null);
         const snapshot = getStatusSnapshot(tmpDir);
         assert.equal(snapshot.readyForTasks, true);
         assert.equal(snapshot.recommendedNextCommand, 'Execute task T-722-F1 from TASK.md strictly through the orchestrator. Use `next-step` as the navigator; when independent review is required, launch a sub-agent using your internal tools.');
         assert.ok(!snapshot.recommendedNextCommand.includes('T-723'));
-    } finally {
-        cleanupStatusTempDir(tmpDir);
-    }
+        fs.unlinkSync(published.report);
+        t.assert.ok(readGroupedFollowUpEntryRefusal(tmpDir, published.id, published.notes));
+    });
 });
 
 test('getStatusSnapshot ignores T-001 outside the active queue ID column', () => {

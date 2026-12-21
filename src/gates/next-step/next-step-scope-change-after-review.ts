@@ -1,12 +1,16 @@
 import { collectRemediationOriginCandidates } from '../review-remediation/review-remediation-origin';
 import type { ReviewArtifactState } from './next-step-review-artifact-readers';
 
+/** The accepted answer for an impact-analysis topic that does not apply; the placeholder must be replaced. */
+export const IMPACT_ANALYSIS_NONE_FORMAT = 'none, because <task-specific explanation>';
+
 /**
- * What restart-review-cycle checks in its impact analysis: the total length and at least one affected file named by
- * its repository-relative path (a bare file name does not match).
+ * What restart-review-cycle checks in its impact analysis: the total length, at least one affected file named by
+ * its repository-relative path (a bare file name does not match) and an explained "none" for a topic that does not apply.
  */
 export const IMPACT_ANALYSIS_LENGTH_AND_PATH_HINT = 'at least 120 characters total; name an affected file by its full '
-    + 'repository-relative path, such as src/module/file.ts, not only its file name';
+    + 'repository-relative path, such as src/module/file.ts, not only its file name; '
+    + `for a topic that does not apply write ${IMPACT_ANALYSIS_NONE_FORMAT}, not a bare none`;
 
 /**
  * Recovery when the workspace changes while reviews of the current cycle are under way (after

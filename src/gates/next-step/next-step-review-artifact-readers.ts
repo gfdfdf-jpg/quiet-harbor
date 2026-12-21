@@ -81,6 +81,7 @@ import {
 } from '../review/review-findings-disposition-artifact';
 import { sha256RedactedJsonPayload } from '../../core/redaction';
 import {
+    parseReviewEvidenceLocation,
     resolveReviewCoverageEvidenceSnapshotCommit,
     type ReviewCoverageContract
 } from '../review/review-coverage-ledger';
@@ -1431,9 +1432,9 @@ function readDeltaInspection(options: Pick<HistoricalGroupedObligationsOptions, 
 
 function wasInspectedInDelta(item: HistoricalObligation, inspections: readonly DeltaInspection[]): boolean {
     if (item.disposition_item.kind !== 'finding' || !item.evidence_locations.length) return false;
-    const files = item.evidence_locations.map(location => location.replace(/:\d+(?::\d+)?$/u, ''));
+    const files = item.evidence_locations.map(location => parseReviewEvidenceLocation(location)?.filePath);
     return inspections.some(inspection => inspection.ids.has(item.disposition_item.id)
-        && files.every(file => inspection.targets.has(file)));
+        && files.every(file => file !== undefined && inspection.targets.has(file)));
 }
 
 function readHistoricalReviewTimeline(repoRoot: string, taskId: string, reviewType: string) {

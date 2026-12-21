@@ -1114,6 +1114,18 @@ describe('managed gitignore block sync', () => {
         assert.equal(result.content, content.replace('.claude/', '.claude/settings.local.json'));
     });
 
+    it('keeps out-of-order Claude ignores after the block as user lines and drops sorted ones when access is off', () => {
+        for (const userLine of ['.claude/settings.local.json', '.claude/']) {
+            const content = ['# garda-agent-orchestrator managed ignores', '.claude/settings.local.json',
+                'TASK.md', 'garda-agent-orchestrator/', userLine, ''].join('\n');
+            const result = syncManagedGitignoreBlockInContent(content, ['TASK.md', 'garda-agent-orchestrator/'], false);
+            assert.equal(result.content, ['# garda-agent-orchestrator managed ignores', 'TASK.md',
+                'garda-agent-orchestrator/', userLine, ''].join('\n'), userLine);
+            assert.deepEqual(syncManagedGitignoreBlockInContent(result.content,
+                ['TASK.md', 'garda-agent-orchestrator/'], false).changed, false, userLine);
+        }
+    });
+
     it('preserves a root-anchored control path without adding its bare variant', () => {
         const content = [
             'node_modules/',

@@ -15,6 +15,9 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
 - If asked about workflow misconduct or integrity defects, disclose the full known set from the current run, not only the latest discovered issue.
 
 ## Available Project Skills
+- `garda-agent-orchestrator/live/skills/api-contract-review`
+- `garda-agent-orchestrator/live/skills/infra-review`
+- `garda-agent-orchestrator/live/skills/performance-review`
 - `garda-agent-orchestrator/live/skills/code-review`
 - `garda-agent-orchestrator/live/skills/db-review`
 - `garda-agent-orchestrator/live/skills/dependency-review`
@@ -26,7 +29,7 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
 ## Optional Skills (Live-Only, On Demand)
 - Optional specialist skills are created only under `garda-agent-orchestrator/live/skills/**`.
 - Template must stay generic; project-specific specialists are not written back into `template/`.
-- Capability flags for optional specialists are managed in:
+- All built-in review skills ship with Garda. Optional packs extend specialist workflows. Manage review availability in:
   `garda-agent-orchestrator/live/config/review-capabilities.json`.
 - Optional custom review-lane declarations are managed in `garda-agent-orchestrator/live/config/review-catalog.json`; absence remains compatible with the built-in review lanes.
 - Profile lane states and review dependency graphs are managed in `garda-agent-orchestrator/live/config/profiles.json` and become immutable for a task when its current task snapshot is created.
@@ -98,10 +101,10 @@ Primary entry point: selected source-of-truth entrypoint for this workspace.
   - `security-review` for `required_reviews.security=true`
   - `refactor-review` for `required_reviews.refactor=true`
   - `test-review` (or `testing-strategy` from the optional `quality-architecture` pack) for `required_reviews.test=true`
-  - optional specialist skills when enabled and required:
+  - built-in review skills when enabled and required:
     - `api-contract-review` (or custom `api-review`) for `required_reviews.api=true`
     - `performance-review` for `required_reviews.performance=true`
-    - `devops-k8s` (or custom `infra-review`) for `required_reviews.infra=true`
+    - `infra-review` (or `devops-k8s` on legacy installations) for `required_reviews.infra=true`
     - `dependency-review` for `required_reviews.dependency=true`
 - `build-review-context` is the canonical proof that the selected review skill and its rule context were loaded; completion for code-changing tasks expects `REVIEW_PHASE_STARTED`, `SKILL_SELECTED`, and `SKILL_REFERENCE_LOADED` in the task timeline.
 - `build-review-context` emits `reviewer_routing` metadata in the review-context artifact; reviewers must be launched as fresh-context sub-agents on every provider, and the orchestrator must populate `reviewer_routing.actual_execution_mode` and `reviewer_routing.reviewer_session_id` after reviewer launch.

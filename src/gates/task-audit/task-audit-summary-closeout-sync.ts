@@ -1,5 +1,5 @@
 import { removeGateIntermediates } from './terminal-intermediates';
-import { readFreshGroupedCompletion } from '../completion/grouped-completion-evidence';
+import { groupedCompletionPaths, readFreshGroupedCompletion } from '../completion/grouped-completion-evidence';
 import { readGroupedCompletionForCloseout } from '../review/review-follow-up-lineage';
 import { readCommittedGroupedCloseoutReport } from './grouped-closeout-report';
 import { readTaskQueueStatus } from '../../cli/commands/gate-flows/task/task-queue-sync';
@@ -28,6 +28,20 @@ export function runFinalCloseoutMaintenance(options: { repoRoot: string; bundleR
     runDailyRetentionMaintenance({ targetRoot: options.repoRoot, bundleRoot: options.bundleRoot });
 }
 
+function readPinnedCompletion(repoRoot: string, taskId: string) {
+    const completion = readFreshGroupedCompletion(repoRoot, taskId, { alreadyDone: true });
+    if (!completion) throw new Error('Grouped completion evidence changed before synchronizing terminal closeout.');
+    const paths = groupedCompletionPaths(repoRoot, taskId);
+    return readCommittedGroupedCloseoutReport(paths.reviewsRoot, paths.timelinePath, taskId, completion.eventSha256);
+}
+
+export function verifyGroupedCloseoutBeforeCommit(repoRoot: string, taskId: string): void {
+    const { timelinePath } = groupedCompletionPaths(repoRoot, taskId);
+    if (!fs.existsSync(timelinePath) || !readGroupedCompletionForCloseout(path.dirname(timelinePath), taskId)) return;
+    if (readTaskQueueStatus(repoRoot, taskId) !== 'DONE') throw new Error('Complete grouped closeout before committing.');
+    readPinnedCompletion(repoRoot, taskId);
+}
+
 export function synchronizeFinalCloseoutArtifacts(
     summary: TaskAuditSummaryResult,
     options: { deferTerminalCleanup?: boolean; deferHistoryLedger?: boolean } = {}
@@ -46,10 +60,7 @@ export function synchronizeFinalCloseoutArtifacts(
     const groupedCompletion = readGroupedCompletionForCloseout(eventsRoot, summary.task_id);
     if (groupedCompletion && readTaskQueueStatus(repoRoot, summary.task_id) === 'DONE' && !options.deferHistoryLedger) {
         if (summary.status !== 'PASS' || summary.final_closeout.status !== 'READY') return summary;
-        const completion = readFreshGroupedCompletion(repoRoot, summary.task_id);
-        if (!completion) throw new Error('Grouped completion evidence changed before synchronizing terminal closeout.');
-        const pinned = readCommittedGroupedCloseoutReport(path.dirname(jsonPath),
-            path.join(eventsRoot, summary.task_id + '.jsonl'), summary.task_id, completion.eventSha256);
+        const pinned = readPinnedCompletion(repoRoot, summary.task_id);
         summary.final_closeout = { ...summary.final_closeout, artifact_state: 'MATERIALIZED' };
         updateEvidenceArtifactState(summary.evidence, 'final-closeout-json', jsonPath, true);
         updateEvidenceArtifactState(summary.evidence, 'final-closeout-markdown', markdownPath, true);

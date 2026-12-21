@@ -93,7 +93,7 @@ import {
     collectRequiredReviewEvidence,
     resolveCompletionReviewTrustSummary
 } from './completion-required-review-evidence';
-import { collectFullSuiteValidationEvidence } from './completion-full-suite-evidence';
+import { collectFullSuiteValidationEvidence, requiredTaskValidationViolations } from './completion-full-suite-evidence';
 
 export { detectCodeChanged, preflightRequiresAnyReview } from '../preflight';
 
@@ -656,6 +656,16 @@ export function runCompletionGate(options: RunCompletionGateOptions) {
         errors.push(violation);
         fullSuiteValidationEvidence.violations.push(violation);
     }
+
+    const taskTest = fullSuiteValidationEvidence.authenticated_task_test;
+    errors.push(...requiredTaskValidationViolations({
+        repoRoot, taskId: String(resolvedTaskId || '').trim(), taskPlan: taskModeEvidence.plan,
+        reviewsRoot, eventsRoot: path.dirname(timelinePath),
+        preflightPath, preflightSha256: validatedPreflight.preflight_hash,
+        taskTestAttempt: taskTest ? { ...taskTest, passed: fullSuiteValidationEvidence.status === 'PASSED'
+            && fullSuiteValidationEvidence.cycle_binding_valid === true && !fullSuiteValidationEvidence.violations.length
+            && taskFullSuite.selection.status === 'current' } : null
+    }));
 
     const projectMemoryImpactEvidence = getProjectMemoryImpactLifecycleEvidence({
         repoRoot,

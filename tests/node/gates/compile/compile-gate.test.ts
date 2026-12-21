@@ -9,6 +9,8 @@ import {
     validateCompileGateCommand,
     retainedTaskCompileDeclaration,
     taskCompileDeclaration,
+    taskCompileCommands,
+    hasConfiguredCompileAuthority,
     getOutputStats,
     getWorkspaceSnapshot,
     extractNewPathFromNumstat
@@ -20,19 +22,26 @@ import { UNCONFIGURED_COMPILE_GATE_COMMAND } from '../../../../src/core/constant
 import { initGitRepo, runGitFixtureCommand } from '../git-fixtures';
 
 describe('gates/compile-gate', () => {
-    it('refuses a task-local substitute for configured mandatory compilation, including after refresh', () => {
+    it('adds task compilation to the configured mandatory build, including after refresh', () => {
         const configured = 'mvn -q compile';
-        const substitute = 'opaque-compiler other/module';
-        assert.throws(() => taskCompileDeclaration(substitute, undefined, configured), /configured mandatory compile command.*mvn -q compile/iu);
+        const additional = 'opaque-compiler other/module';
         assert.deepEqual(taskCompileDeclaration(configured, undefined, configured), { kind: 'command', command: configured });
-        assert.deepEqual(taskCompileDeclaration(substitute, undefined, null), { kind: 'command', command: substitute });
+        const declaration = taskCompileDeclaration(additional, undefined, configured);
+        assert.deepEqual(declaration, { kind: 'command', command: additional });
+        assert.deepEqual(taskCompileCommands(configured, declaration), [configured, additional]);
+        assert.deepEqual(taskCompileCommands(configured, taskCompileDeclaration(configured, undefined, configured)), [configured]);
         const native = { actor: 'gate', event_type: 'COMPILE_GATE_PASSED', integrity: { task_sequence: 10 }, details: {
-            compile_command_source: 'task_local', compile_declaration: { kind: 'command', command: substitute } } };
+            compile_command_source: 'task_local', compile_declaration: declaration } };
         const refreshed = [native, { actor: 'gate', event_type: 'PREFLIGHT_CLASSIFIED' }];
-        // Refresh must validate against the current configured command as well.
-        assert.throws(() => retainedTaskCompileDeclaration(refreshed, configured), /configured mandatory compile command/iu);
-        assert.deepEqual(retainedTaskCompileDeclaration(refreshed, substitute), { kind: 'command', command: substitute });
-        assert.deepEqual(retainedTaskCompileDeclaration(refreshed, null), { kind: 'command', command: substitute });
+        const retained = retainedTaskCompileDeclaration(refreshed, configured);
+        assert.deepEqual(taskCompileCommands(configured, retained), [configured, additional]);
+        assert.deepEqual(taskCompileCommands('mvn -q test-compile', retained), ['mvn -q test-compile', additional]);
+        assert.deepEqual(taskCompileCommands(null, retained), [additional]);
+        const evidence = { ...native.details, compile_commands: [configured, additional] };
+        assert.equal(hasConfiguredCompileAuthority(evidence, configured), true);
+        for (const compile_commands of [[additional], [configured], [additional, configured]])
+            assert.equal(hasConfiguredCompileAuthority({ ...evidence, compile_commands }, configured), false);
+        assert.equal(hasConfiguredCompileAuthority(evidence, 'mvn -q test-compile'), false);
     });
 
     it('retains a native task compile declaration across coherent refreshes without reusing success', () => {

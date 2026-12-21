@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { PRIMARY_PACKAGE_NAME } from '../../core/constants';
 import {
     detectSourceBundleParity,
@@ -5,7 +7,7 @@ import {
     findMainCheckoutWithGardaWorkspace
 } from '../../validators/workspace-layout';
 import { quoteCommandValue } from '../../core/command-quoting';
-import { assertOfflinePolicy } from '../../policy/offline-mode';
+import { evaluateOfflinePolicy } from '../../policy/offline-mode';
 import { EXIT_VALIDATION_FAILURE } from '../exit-codes';
 import { isFailedValidationResult } from './shared-command-utils';
 import type { PackageJsonLike } from './cli-types';
@@ -17,7 +19,7 @@ import {
     printHelpCommand,
     unknownCliCommand
 } from './dispatch/help-routing';
-import { resolveCommandParityPolicy } from './dispatch/parity-policy';
+import { hasRemoteSourceOverride, resolveCommandParityPolicy } from './dispatch/parity-policy';
 
 export interface DispatchCliCommandOptions {
     commandName: string;
@@ -28,6 +30,14 @@ export interface DispatchCliCommandOptions {
         offline: boolean;
         forceNetwork: boolean;
     };
+}
+
+/** An install preview from the complete local package needs no network; otherwise returns why offline install stays blocked. */
+function findOfflineInstallBlocker(commandArgv: string[], packageRoot: string): string | null {
+    if (!commandArgv.includes('--dry-run')) return 'Offline install runs only as --dry-run from the local package.';
+    if (hasRemoteSourceOverride(commandArgv)) return 'Offline install cannot fetch a --repo-url or --branch source.';
+    const missing = ['VERSION', 'template'].filter((name) => !fs.existsSync(path.join(packageRoot, name)));
+    return missing.length > 0 ? `The local package is missing ${missing.join(', ')}.` : null;
 }
 
 export async function dispatchCliCommand(options: DispatchCliCommandOptions): Promise<void> {
@@ -43,12 +53,16 @@ export async function dispatchCliCommand(options: DispatchCliCommandOptions): Pr
     }
 
     if (!isIntrospection) {
-        assertOfflinePolicy({
+        const offlinePolicy = evaluateOfflinePolicy({
             offlineFlag: globalFlags.offline,
             offlineEnv: process.env.GARDA_OFFLINE,
             forceNetwork: globalFlags.forceNetwork,
             commandName
         });
+        if (offlinePolicy.blocked) {
+            const installBlocker = commandName === 'install' ? findOfflineInstallBlocker(commandArgv, packageRoot) : '';
+            if (installBlocker !== null) throw new Error(`${offlinePolicy.reason} ${installBlocker}`.trim());
+        }
     }
 
     const parityPolicy = resolveCommandParityPolicy(commandName, commandArgv);

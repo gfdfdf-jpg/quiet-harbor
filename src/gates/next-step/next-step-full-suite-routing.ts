@@ -64,6 +64,7 @@ export interface NextStepFullSuiteValidationRoutingOptions {
     repeatedTimeoutBlockerAnalysis?: string | null;
     timeoutRepairTaskCommand?: string | null;
     taskRepairCommand?: string;
+    scopeRepairHint?: string;
     timeoutRepairTaskMaterialized?: boolean;
     timedOutRetryAvailable: boolean;
     transientRetryEvidenceAvailable: boolean;
@@ -102,6 +103,7 @@ export const TASK_TEST_SELECTION_GUIDANCE =
     'Choose the tests that verify this task\'s changes and acceptance criteria; the selection applies to this task only. '
     + 'Supply a command that runs only this task\'s tests and relevant regressions. Every changed test and every target carried from a failed selection must run. '
     + 'While fixing, run only narrow tests. Run the full selected set once at the task-test step. '
+    + 'For each selected test that is not a changed task file, add one --reason clause "<test path> verifies <changed file path>" with the real repository-relative paths, separated by semicolons. '
     + 'For opaque entrypoints declare target and helper/data mappings with --task-test-plan (JSON or @file). Several literal commands may be joined by &&; each needs bound targets. ';
 
 const REFERENCE_COMMAND_GUIDANCE = 'Use the configured project command only as a reference to narrow from. ';
@@ -251,8 +253,12 @@ export function caseReportSelection(cliPrefix: string, taskId: string, plan: Tas
     requireConfirmation: boolean, originalGate: string) {
     const cases = taskCaseReports(plan, taskId);
     const files = cases.flatMap(item => item.report_files);
-    if (!files.length) return null;
-    const summary = 'Fresh report_files for test review: ' + JSON.stringify(files);
+    const missing = cases.flatMap((item, index) => !item.report_files.length
+        && plan.targets.some(target => target.invocation === index) ? [index + 1] : []);
+    if (!files.length && (cases.length < 2 || !missing.length)) return null;
+    const summary = (files.length ? 'Fresh report_files for test review: ' + JSON.stringify(files) : '')
+        + (missing.length ? ' No automatic case report for command(s) ' + missing.join(', ')
+            + '. Inspect their project settings and output. If case evidence is needed, use run-intermediate-command with --report-file for those commands only. Keep the selected validation mandatory.' : '');
     if (!cases.some((item, index) => item.proposed.length !== plan.descriptor.invocations[index].argv.length + 1))
         return { summary, route: null };
     const command = cases.map(item => item.proposed.map(arg => !arg || /[\s"'|&;<>\\]/u.test(arg)
@@ -366,14 +372,20 @@ export function buildTaskTestSelectionPrefill(input: {
     return { targets, focusedTargets, previous, declaration, mappingRequired };
 }
 
-export function resolveTaskTestFailureRoute(command: string, repairCommand: string, selectionCommand?: string,
-    declaration?: TaskValidationDeclaration): NextStepFullSuiteValidationRoute & { status: 'BLOCKED'; nextGate: 'implementation' } {
+const SELECTED_TEST_REPAIR = 'Check the failing assertion and its cause. Fix the regression in this task. '
+    + 'If the requirement still holds but test data is stale, include the directly related test and fixtures in this task, '
+    + 'even if omitted from the initial file list. Preserve assertions, scope protections and unrelated edits. '
+    + 'Refresh preflight, compile and reselect all required tests before rerunning validation and review. '
+    + 'Reserve a linked repair child for a separate, independently scoped defect.';
+
+export function resolveTaskTestFailureRoute(command: string, repairCommand?: string, selectionCommand?: string,
+    declaration?: TaskValidationDeclaration, scopeRepairHint = ''): NextStepFullSuiteValidationRoute & { status: 'BLOCKED'; nextGate: 'implementation' } {
     return { status: 'BLOCKED', nextGate: 'implementation',
         title: 'Fix the selected task tests before completion.',
-        reason: 'The selected task tests failed. Fix this task, refresh preflight and compile when implementation changes, then rerun its selected command. Required changed tests and carried regression targets cannot be dropped. A bounded repair handoff may use one meaningful linked child with declared Repair scope paths.',
+        reason: 'The selected task tests failed. Required changed tests and carried regression targets cannot be dropped. ' + scopeRepairHint + ' ' + SELECTED_TEST_REPAIR,
         commands: [buildCommand('Validate selected tests after fixing this task', command),
             ...(selectionCommand ? [buildSelectionAction('Reselect task tests retaining all required targets', selectionCommand, declaration)] : []),
-            buildCommand('Materialize a declared task repair child', repairCommand)] };
+            ...(repairCommand ? [buildCommand('Materialize a declared task repair child', repairCommand)] : [])] };
 }
 
 export function shouldRunFullSuiteAfterCompileBeforeReviews(
@@ -438,8 +450,7 @@ function resolveAfterCompileBeforeReviewsRoute(
             reason:
                 `Task test validation is configured for placement '${options.placement}' and already failed for the current compiled scope. ` +
                 `Do not launch independent reviewers until the selected task test command passes; ` +
-                `fix the failures in the selected task tests, rerun compile-gate if implementation changed, then execute the printed task-test-validation command. `
-                + 'A bounded repair handoff may use one meaningful linked child with declared Repair scope paths.',
+                'fix the failures in the selected task tests. ' + (options.scopeRepairHint ?? '') + ' ' + SELECTED_TEST_REPAIR,
             commands: [
                 buildCommand(
                     'Rerun task test validation after fixing implementation',
@@ -523,8 +534,7 @@ function resolveBeforeTestReviewRoute(
             reason:
                 `Task test validation is enabled and already failed for the current compiled scope. ` +
                 `Do not launch the mandatory test reviewer until the selected task test command passes; ` +
-                `fix the failures in the selected task tests, rerun compile-gate if implementation changed, then execute the printed task-test-validation command. `
-                + 'A bounded repair handoff may use one meaningful linked child with declared Repair scope paths.',
+                'fix the failures in the selected task tests. ' + (options.scopeRepairHint ?? '') + ' ' + SELECTED_TEST_REPAIR,
             commands: [
                 buildCommand(
                     'Rerun task test validation after fixing implementation',

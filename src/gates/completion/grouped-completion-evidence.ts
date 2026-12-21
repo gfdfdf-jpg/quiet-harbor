@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { isPlainRecord } from '../../core/records';
 import { inspectTaskEventFile } from '../../gate-runtime/task-events';
+import { readProtectedControlPlaneManifestEnvelope } from '../protected-control-plane/protected-control-plane';
 import {
     computeProtectedSnapshotDigest, fileSha256, getProtectedControlPlaneRoots, joinOrchestratorPath,
     scanProtectedPathHashes
@@ -79,7 +80,7 @@ const GROUPED_COMPLETION_INVALIDATION_EVENTS = new Set([
 ]);
 
 export function readFreshGroupedCompletion(
-    repoRoot: string, taskId: string, options: { allowPendingAuthorization?: boolean } = {}
+    repoRoot: string, taskId: string, options: { allowPendingAuthorization?: boolean; alreadyDone?: boolean } = {}
 ) {
     const paths = groupedCompletionPaths(repoRoot, taskId);
     let completion: Readonly<Record<string, unknown>> | undefined;
@@ -106,8 +107,11 @@ export function readFreshGroupedCompletion(
     const bound = isPlainRecord(details.grouped_completion_evidence) ? details.grouped_completion_evidence : null;
     if (!bound || bound.timeline_predecessor_sha256 !== integrity.prev_event_sha256) return null;
     const files = captureGroupedCompletionFiles(repoRoot, taskId);
-    if (!files || files.preflight_sha256 !== bound.preflight_sha256 || files.compile_sha256 !== bound.compile_sha256
-        || files.protected_sha256 !== bound.protected_sha256) return null;
+    if (!files || files.preflight_sha256 !== bound.preflight_sha256 || files.compile_sha256 !== bound.compile_sha256) return null;
+    // An update or audited workflow change after DONE can replace the installed control plane.
+    // Pending publication must still match the original snapshot exactly.
+    if (files.protected_sha256 !== bound.protected_sha256 && !(options.alreadyDone && authorizedAtUtc
+        && readProtectedControlPlaneManifestEnvelope(repoRoot).manifest?.protected_snapshot_sha256 === files.protected_sha256)) return null;
     return { eventSha256: integrity.event_sha256, preflightPath: paths.preflightPath,
         authorized: Boolean(authorizedAtUtc), authorizedAtUtc, recoveryVerificationRequired: details.grouped_recovery_verification_required === true };
 }

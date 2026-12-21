@@ -44,7 +44,7 @@ import {
     readQualityChecklistReadiness,
     TRUST_BOUNDARY_CITED_CASE_RUN_NOTE
 } from '../../../../src/gates/next-step/next-step-quality-checklist-readiness';
-import { TRUST_BOUNDARY_ANALYSIS_RULE_ID } from '../../../../src/core/trust-boundary-analysis';
+import { TRUST_BOUNDARY_ANALYSIS_RULE_ID, TRUST_BOUNDARY_NEGATIVE_PATH_KINDS } from '../../../../src/core/trust-boundary-analysis';
 import {
     createNextStepEffectExecutor,
     createNextStepEffectPlanner
@@ -781,6 +781,8 @@ describe('gates/next-step quality checklist routing', () => {
         assert.ok(trustLine >= 0, questionReference);
         assert.equal(lines[trustLine + 1], `  ${TRUST_BOUNDARY_CITED_CASE_RUN_NOTE}`);
         assert.match(TRUST_BOUNDARY_CITED_CASE_RUN_NOTE, /gate run-intermediate-command/u);
+        assert.ok(TRUST_BOUNDARY_CITED_CASE_RUN_NOTE.includes(`negative_paths[].kind — ${TRUST_BOUNDARY_NEGATIVE_PATH_KINDS.join(', ')}`));
+        assert.match(TRUST_BOUNDARY_CITED_CASE_RUN_NOTE, /--selected-case.*--report-file/u);
     });
 
     it('keeps direct quality-checklist readiness inspection side-effect free without an executor', () => {
@@ -1041,6 +1043,45 @@ describe('gates/next-step quality checklist routing', () => {
         assert.match(result.reason, /Correct the answers template and rerun next-step/u);
     });
 
+    it('retains previous answers as drafts when a refreshed scope adds a trust boundary', () => {
+        const repoRoot = makeTempRepo();
+        writeWorkflowConfig(repoRoot);
+        seedStartedTask(repoRoot, TASK_ID);
+        const sensitivePath = 'src/gates/review-context/trust-fix.ts';
+        initializeWorkspaceBaseline(repoRoot, [sensitivePath]);
+        writeWorkspaceChange(repoRoot, 'src/app.ts');
+        const flags = { ...ALL_REVIEW_FLAGS, code: true };
+        const preflightPath = writePreflight(repoRoot, TASK_ID, flags);
+        resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const answersPath = qualityChecklistAnswersPath(repoRoot);
+        const readTemplate = () => JSON.parse(fs.readFileSync(answersPath, 'utf8')) as ReturnType<typeof buildQualityChecklistAnswersTemplate>;
+        const initial = readTemplate();
+        for (const answer of initial.answers) {
+            answer.status = 'PASS';
+            answer.answer = `Checked ${answer.rule_id}.`;
+        }
+        writeJson(answersPath, initial);
+        assert.equal(runQualityChecklistCommand({ repoRoot, taskId: TASK_ID, preflightPath, answersPath, emitMetrics: false }).exitCode, 0);
+
+        writeWorkspaceChange(repoRoot, sensitivePath);
+        writePreflight(repoRoot, TASK_ID, flags, { changedFiles: ['src/app.ts', sensitivePath] });
+        const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const refreshed = readTemplate();
+        assert.equal(result.next_gate, 'quality-checklist', result.reason);
+        assert.equal(result.quality_checklist?.evidence_status, 'stale');
+        assert.equal(result.commands.length, 0);
+        assert.notEqual(refreshed.preflight_sha256, initial.preflight_sha256);
+        const pending = refreshed.answers.filter(answer => !answer.status).map(answer => answer.rule_id);
+        assert.ok(pending.includes(TRUST_BOUNDARY_ANALYSIS_RULE_ID));
+        assert.equal(pending.length, refreshed.answers.length);
+        assert.match(result.reason, /Complete every active answer/u);
+        for (const answer of initial.answers) {
+            const draft = refreshed.answers.find(entry => entry.rule_id === answer.rule_id);
+            assert.equal(draft?.answer, answer.answer);
+            assert.ok(!draft?.status);
+        }
+    });
+
     it('surfaces replacement answer validation failures when prior checklist evidence is stale', () => {
         const repoRoot = makeTempRepo();
         writeWorkflowConfig(repoRoot);
@@ -1069,7 +1110,13 @@ describe('gates/next-step quality checklist routing', () => {
         const refreshedPreflight = JSON.parse(fs.readFileSync(preflightPath, 'utf8')) as Record<string, unknown>;
         refreshedPreflight.timestamp_utc = '2026-01-02T00:00:00.000Z';
         writeJson(preflightPath, refreshedPreflight);
-        resolveNextStep({ taskId: TASK_ID, repoRoot });
+        const refreshed = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.equal(refreshed.quality_checklist?.evidence_status, 'stale');
+        assert.equal(refreshed.next_gate, 'quality-checklist', refreshed.reason);
+        assert.equal(refreshed.commands.length, 0);
+        const drafts = JSON.parse(fs.readFileSync(answersPath, 'utf8')).answers as Array<Record<string, unknown>>;
+        assert.ok(drafts.every((answer) => !answer.status));
+        assert.deepEqual(drafts.map(answer => answer.answer), template.answers.map(answer => answer.answer));
         const answerCount = completeChecklistAnswersWithInvalidFirstStatus(repoRoot);
 
         const result = resolveNextStep({ taskId: TASK_ID, repoRoot });
@@ -1217,12 +1264,18 @@ describe('gates/next-step quality checklist routing', () => {
         const repeated = resolveNextStep({ taskId: TASK_ID, repoRoot });
 
         assert.equal(refreshed.next_gate, 'quality-checklist', refreshed.reason);
-        assert.ok(refreshed.commands[0].command.includes(`--answers-path "${qualityChecklistRepairAnswersCommandPath()}"`));
+        assert.equal(refreshed.commands.length, 0);
         assert.notEqual(reboundTemplate.preflight_sha256, repairTemplate.preflight_sha256);
-        assert.ok(reboundTemplate.answers.every((answer) => answer.status === 'PASS'));
+        assert.ok(reboundTemplate.answers.every((answer) => !answer.status));
         assert.ok(reboundTemplate.answers.every((answer) => String(answer.answer).startsWith('Restart-safe repair answer for ')));
         assert.equal(fs.readFileSync(repairPath, 'utf8'), reboundBytes);
-        assert.ok(repeated.commands[0].command.includes(`--answers-path "${qualityChecklistRepairAnswersCommandPath()}"`));
+        assert.equal(repeated.commands.length, 0);
+        for (const answer of reboundTemplate.answers) {
+            answer.status = 'PASS';
+        }
+        fs.writeFileSync(repairPath, JSON.stringify(reboundTemplate, null, 2) + '\n', 'utf8');
+        const rechecked = resolveNextStep({ taskId: TASK_ID, repoRoot });
+        assert.ok(rechecked.commands[0].command.includes(`--answers-path "${qualityChecklistRepairAnswersCommandPath()}"`));
     });
 
     it('preserves an invalid repair draft and routes repeated navigation to a separate recovery draft', () => {
@@ -1378,7 +1431,7 @@ describe('gates/next-step quality checklist routing', () => {
         };
         assert.notEqual(refreshedTemplate.preflight_sha256, template.preflight_sha256);
         assert.ok(refreshedTemplate.answers.length > 0);
-        assert.ok(refreshedTemplate.answers.every((answer) => answer.status === 'PASS'));
+        assert.ok(refreshedTemplate.answers.every((answer) => !answer.status));
         assert.ok(refreshedTemplate.answers.every((answer) => (
             String(answer.answer || '').startsWith('Filled cadence answer for ')
         )));

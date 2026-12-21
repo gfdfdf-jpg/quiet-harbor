@@ -66,9 +66,12 @@ export interface BuiltinSkillPackDefinition extends SkillPackManifestDefinition 
 const OPTIONAL_SKILL_PLACEHOLDER_PATTERN = /TODO:\s*fill this optional skill\.?/i;
 
 export const BASELINE_SKILL_DIRECTORIES = Object.freeze([
+    'api-contract-review',
     'code-review',
     'db-review',
     'dependency-review',
+    'infra-review',
+    'performance-review',
     'refactor-review',
     'security-review',
     'skill-builder',

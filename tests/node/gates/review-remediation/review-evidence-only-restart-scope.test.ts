@@ -206,6 +206,32 @@ test('a reopened review stays unpassed until a fresh PASS, across every later re
     });
 });
 
+test('two interrupted parallel reviews finish without reopening the four accepted lanes', () => {
+    withTimeline(({ orchestratorRoot, reviewsRoot }) => {
+        const accepted = ['code', 'test', 'refactor', 'performance'];
+        const pending = ['security', 'architecture'];
+        const required = [...accepted, ...pending];
+        const dependencyGraph = compileReviewDependencyGraph({
+            catalogLaneIds: required, activeLaneIds: required, requiredReviewIds: required, mode: 'parallel_all'
+        });
+        const outstanding = () => collectUnpassedRestartInvalidatedReviewTypes({
+            reviewsRoot, taskId: TASK_ID, requiredReviewTypes: required
+        });
+        recordRestart(orchestratorRoot, required);
+        for (const lane of accepted) recordReview(orchestratorRoot, lane, 'PASS');
+        const restart = resolveReviewEvidenceOnlyRestartScope({ reviewType: 'security',
+            requiredReviewTypes: required, carriedReviewTypes: outstanding(), dependencyGraph });
+        assert.deepEqual(restart.reviewTypes, pending);
+        recordRestart(orchestratorRoot, restart.reviewTypes);
+        recordReview(orchestratorRoot, 'architecture', 'PASS');
+        assert.deepEqual(outstanding(), ['security']);
+        recordReview(orchestratorRoot, 'security', 'PASS');
+        assert.deepEqual(outstanding(), []);
+        recordRestart(orchestratorRoot, ['code']);
+        assert.deepEqual(outstanding(), ['code']);
+    });
+});
+
 test('a failed review recorded with the real event shape stays unpassed', () => {
     withTimeline(({ orchestratorRoot, reviewsRoot }) => {
         recordRestart(orchestratorRoot, ['security', 'refactor', 'test']);

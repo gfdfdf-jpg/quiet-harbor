@@ -62,6 +62,8 @@ function writePreflight(repoRoot: string, taskId: string, changedFiles: string[]
     return preflightPath;
 }
 
+const SKIP_TEMPLATE = '<explain why the listed skipped candidates are still accurate for this task>';
+
 function extractRemediationCommand(output: string): string {
     const remediationLine = output
         .split(/\r?\n/)
@@ -96,7 +98,7 @@ test('project-memory-impact CLI writes advisory impact artifact', async () => {
     }
 });
 
-test('project-memory-impact CLI prints a ready-to-run remediation command when affected memory files must be confirmed', async () => {
+test('project-memory-impact CLI requires a real skip rationale before using its remediation template', async () => {
     const repoRoot = createTempRepo();
     try {
         const result = await runCliWithCapturedOutput([
@@ -128,13 +130,21 @@ test('project-memory-impact CLI prints a ready-to-run remediation command when a
         assert.match(output, /MemoryWriteContract:/);
         assert.ok(output.includes(PROJECT_MEMORY_MAP_WRITE_CONTRACT));
 
-        const rerun = childProcess.spawnSync(remediationCommand, {
+        assert.ok(remediationCommand.includes(SKIP_TEMPLATE));
+        assert.match(output, /WritesAllowed: false \(gate only: never edits project-memory files; not an agent permission verdict\)/u);
+        assert.match(output, /Missing, stale, or invalid update evidence blocks this closeout; it does not decide write authorization/u);
+        const unverified = childProcess.spawnSync(remediationCommand, { cwd: repoRoot, shell: true, encoding: 'utf8' });
+        assert.equal(unverified.status, 3);
+        assert.match(unverified.stdout, /rationale must be concrete, not a placeholder/u);
+        const updatePath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'project-memory', 'T-200A-update.json');
+        assert.equal(fs.existsSync(updatePath), false);
+        const rerun = childProcess.spawnSync(remediationCommand.replace(SKIP_TEMPLATE,
+            'Reviewed the four seeded fixture documents: the synthetic source path changes none of the durable contracts they describe.'), {
             cwd: repoRoot,
             shell: true,
             encoding: 'utf8'
         });
         assert.equal(rerun.status, 0, `Remediation command failed.\nSTDOUT:\n${rerun.stdout}\nSTDERR:\n${rerun.stderr}`);
-        const updatePath = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'project-memory', 'T-200A-update.json');
         const update = JSON.parse(fs.readFileSync(updatePath, 'utf8')) as Record<string, unknown>;
         assert.equal(update.status, 'UPDATED');
         assert.deepEqual(update.updated_memory_files, []);
@@ -144,6 +154,23 @@ test('project-memory-impact CLI prints a ready-to-run remediation command when a
             'garda-agent-orchestrator/live/docs/project-memory/decisions.md',
             'garda-agent-orchestrator/live/docs/project-memory/risks.md'
         ]);
+    } finally {
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+});
+
+test('project-memory-impact CLI omits copyable remediation for names outside the literal shell path set', async () => {
+    const repoRoot = createTempRepo();
+    try {
+        const input = "src/cli/commands/Owner's status & notes.ts";
+        const result = await runCliWithCapturedOutput([
+            'gate', 'project-memory-impact', '--task-id', 'T-208',
+            '--mode', 'update', '--changed-file', input, '--repo-root', repoRoot
+        ]);
+        assert.equal(result.exitCode, 3);
+        const output = result.logs.join('\n');
+        assert.match(output, /No copyable project-memory command is provided/u);
+        assert.doesNotMatch(output, /^RemediationCommand:/mu);
     } finally {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     }

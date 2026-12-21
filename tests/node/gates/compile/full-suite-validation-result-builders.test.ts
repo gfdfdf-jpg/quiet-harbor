@@ -32,12 +32,15 @@ describe('gates/full-suite-validation', () => {
                 'not ok 2 - unrelated module', '  ---', "  location: 'tests/module-debt.test.js:4:9'", '  ...'
             ], null, ['tests/current.test.js']);
             assert.equal(result.out_of_scope_failure_detected, true);
+            assert.equal(result.in_scope_failure_detected, true);
+            assert.match(result.violations.join('\n'), /Fix the failure in the current task/u);
             assert.equal(result.status, 'FAILED');
             const ambiguous = buildValidationResult(config, 1, false, [
                 'TAP version 13', 'not ok 1 Unknown failure', '  ---', '  ...',
                 'not ok 2 - unrelated module', '  ---', "  location: 'tests/module-debt.test.js:4:9'", '  ...'
             ], null, ['tests/current.test.js']);
             assert.equal(ambiguous.out_of_scope_failure_detected, true);
+            assert.equal(ambiguous.in_scope_failure_detected, undefined);
             assert.equal(ambiguous.status, 'FAILED');
         });
 

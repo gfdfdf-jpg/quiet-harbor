@@ -56,13 +56,15 @@ interface TaskModeTimelineMetadata {
     start_banner: string | null;
     declares_profile_policy_snapshot: boolean;
     profile_policy_snapshot_hash: string | null;
-    plan_binding: { guided: unknown; path: unknown; sha256: unknown } | null;
+    plan_binding: { guided: unknown; path: unknown; sha256: unknown; has_required_validation_commands?: boolean } | null;
     cycle_key: string;
     scope_binding: unknown;
 }
 
 
-function projectTaskModeTimelineMetadata(parsed: Readonly<Record<string, unknown>>, index: number): TaskModeTimelineMetadata | null {
+function projectTaskModeTimelineMetadata(
+    parsed: Readonly<Record<string, unknown>>, index: number, authenticated = false
+): TaskModeTimelineMetadata | null {
     try {
                 if (String(parsed.event_type || '').trim().toUpperCase() !== 'TASK_MODE_ENTERED') {
                     return null;
@@ -90,6 +92,7 @@ function projectTaskModeTimelineMetadata(parsed: Readonly<Record<string, unknown
                 const validProfilePolicySnapshotHash = /^[a-f0-9]{64}$/u.test(profilePolicySnapshotHash)
                     ? profilePolicySnapshotHash
                     : null;
+                const planRequiresValidation = details?.plan_has_required_validation_commands;
                 return {
                     artifact_path: artifactPath ? normalizePath(artifactPath) : null,
                     cycle_key: JSON.stringify([index, parsed.integrity]),
@@ -102,7 +105,12 @@ function projectTaskModeTimelineMetadata(parsed: Readonly<Record<string, unknown
                     profile_policy_snapshot_hash: validProfilePolicySnapshotHash,
                     plan_binding: ['plan_guided', 'plan_path', 'plan_sha256'].some(key => (
                         Object.prototype.hasOwnProperty.call(details || {}, key)
-                    )) ? { guided: details?.plan_guided, path: details?.plan_path, sha256: details?.plan_sha256 } : null
+                    )) ? {
+                        guided: details?.plan_guided, path: details?.plan_path, sha256: details?.plan_sha256,
+                        ...(authenticated && parsed.integrity && parsed.actor === 'gate' && parsed.outcome === 'PASS'
+                            && typeof planRequiresValidation === 'boolean'
+                            ? { has_required_validation_commands: planRequiresValidation } : {})
+                    } : null
                 };
             } catch {
                 return null;
@@ -148,7 +156,7 @@ function captureLatestTaskModeTimelineMetadata(repoRoot: string, taskId: string)
         }
         if (projection && !projection.query.taskModeNormalizationFailed && projection.query.latestTaskMode) {
             const latest = projection.query.latestTaskMode;
-            const metadata = projectTaskModeTimelineMetadata(latest.event, latest.ordinal);
+            const metadata = projectTaskModeTimelineMetadata(latest.event, latest.ordinal, true);
             if (metadata) return metadata;
         }
         const entries = readTaskTimelineJsonlEntries(timelinePath);
@@ -159,7 +167,17 @@ function captureLatestTaskModeTimelineMetadata(repoRoot: string, taskId: string)
                 continue;
             }
             const metadata = projectTaskModeTimelineMetadata(parsed, index);
-            if (metadata) return metadata;
+            if (!metadata) continue;
+            const details = parsed.details as Readonly<Record<string, unknown>> | undefined;
+            if (!projection && typeof details?.plan_has_required_validation_commands === 'boolean') {
+                // Preserve legacy reads, but never let unverified entry text establish an opt-out.
+                const verified = readTaskTimelineValidationQuery(timelinePath, taskId, true)?.query;
+                const latest = verified?.latestTaskMode;
+                if (latest?.ordinal === index && !verified?.taskModeNormalizationFailed) {
+                    return projectTaskModeTimelineMetadata(latest.event, index, true) ?? metadata;
+                }
+            }
+            return metadata;
         }
 
         return {
@@ -172,6 +190,24 @@ function captureLatestTaskModeTimelineMetadata(repoRoot: string, taskId: string)
             profile_policy_snapshot_hash: null,
             plan_binding: null, scope_binding: undefined
         };
+    });
+}
+
+/** Read the entry artifact named by a verified task-mode event, never a compatibility-only artifact. */
+export function getCurrentTaskModeEvidence(repoRoot: string, taskId: string): TaskModeEvidenceResult {
+    const canonicalTaskId = assertValidTaskId(taskId);
+    const timelinePath = getTaskTimelinePath(repoRoot, canonicalTaskId);
+    return withTaskTimelineReadSnapshot(path.dirname(timelinePath), canonicalTaskId, () => {
+        const query = readTaskTimelineValidationQuery(timelinePath, canonicalTaskId, true)?.query;
+        const latest = query?.latestTaskMode;
+        const entry = latest?.event;
+        const binding = latest && entry?.integrity && entry.actor === 'gate' && entry.outcome === 'PASS'
+            && !query?.taskModeNormalizationFailed
+            ? projectTaskModeTimelineMetadata(entry, latest.ordinal, true) : null;
+        if (!binding?.artifact_path || !binding.plan_binding) {
+            throw new Error('Required task validation cannot be resolved from current task-entry evidence: a verified TASK_MODE_ENTERED plan binding is missing.');
+        }
+        return getTaskModeEvidence(repoRoot, canonicalTaskId, binding.artifact_path);
     });
 }
 
@@ -389,6 +425,9 @@ function captureTaskModeEvidence(
         if (!bindingMatches) {
             result.evidence_status = 'EVIDENCE_PLAN_BINDING_MISMATCH';
             return { evidence: result, resolvedTaskId: taskId, validate: false };
+        }
+        if (result.plan && planBinding.has_required_validation_commands !== undefined) {
+            result.plan.has_required_validation_commands = planBinding.has_required_validation_commands;
         }
     }
     const rawMarkdownWorkingPlan = artifactObject.markdown_working_plan;

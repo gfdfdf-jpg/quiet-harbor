@@ -1546,10 +1546,9 @@ describe('cli/commands/gates — task-start', () => {
         assert.equal(identity.provider_bridge, null);
         assert.deepEqual(identity.violations, []);
 
-        // A different name later in the same task is a contradiction, not a silent switch.
+        // A later client cannot change who opened the task.
         const switched = resolveRuntimeReviewerIdentity({ repoRoot, taskId, executionProvider: 'Muse', allowLegacyFallback: false });
-        assert.equal(switched.identity_status, 'contradictory');
-        assert.match(switched.violations.join(' '), /'Muse' contradicts task-mode provider 'Dot'/u);
+        assert.deepEqual(switched, identity);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

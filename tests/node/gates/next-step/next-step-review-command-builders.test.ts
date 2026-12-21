@@ -30,6 +30,25 @@ function writeTaskMode(repoRoot: string, taskId: string, payload: Record<string,
 }
 
 describe('gates/next-step review command builders', () => {
+    it('preserves staged-only review scope when an unrelated attachment appears', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-staged-'));
+        try {
+            const staged = ['src/cart.ts', 'src/order.ts', 'test/cart.ts', 'test/order.ts'];
+            fs.writeFileSync(path.join(root, 'preflight.json'), JSON.stringify({
+                detection_source: 'git_staged_only', changed_files: staged
+            }));
+            fs.writeFileSync(path.join(root, 'attachment.txt'), 'unrelated');
+            for (const refresh of [[], staged, [...staged, 'attachment.txt']]) {
+                const command = buildRestartReviewCycleCommand(root, 'garda', 'T-100', 'cart', 'preflight.json', null, refresh);
+                assert.match(command, /--use-staged/u);
+                assert.doesNotMatch(command, /--changed-file|attachment.txt/u);
+            }
+            const evidenceOnly = buildRestartReviewCycleCommand(root, 'garda', 'T-100', 'cart', 'preflight.json', null,
+                staged, { includeChangedFileScope: false, reviewEvidenceOnly: true });
+            assert.doesNotMatch(evidenceOnly, /--changed-file|--use-staged/u);
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
     it('keeps refined preflight intent in later restart suggestions', () => {
         const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-refined-restart-'));
         try {

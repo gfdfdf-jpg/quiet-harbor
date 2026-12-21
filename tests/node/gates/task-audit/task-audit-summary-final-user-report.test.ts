@@ -638,7 +638,7 @@ describe('gates/task-audit-summary final user report rendering', () => {
             }
         }));
 
-        assert.ok(renderedReport.includes('Test run: warned'));
+        assert.ok(renderedReport.includes('Full test suite: warned'));
         assert.ok(renderedReport.includes('Process warnings:'));
         assert.ok(renderedReport.includes('status=WARNED; timed\\_out=true; blocker=false'));
         assert.ok(renderedReport.includes('Warning: Full suite validation timed out, but timeout\\_blocker=false.'));

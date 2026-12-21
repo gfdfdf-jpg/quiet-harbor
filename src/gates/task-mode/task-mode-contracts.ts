@@ -26,6 +26,8 @@ export interface TaskModePlanMetadata {
     plan_sha256: string;
     plan_summary: string;
     scope_files?: string[];
+    /** Known at plan admission; read back only from the authenticated task entry. */
+    has_required_validation_commands?: boolean;
 }
 
 export interface TaskModeMarkdownWorkingPlanMetadata {

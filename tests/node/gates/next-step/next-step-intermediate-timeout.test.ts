@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
     readTimedOutIntermediateAttempt,
+    readIntermediateAttempt,
     resolveTimedOutIntermediateRoute,
     type TimedOutIntermediateAttempt
 } from '../../../../src/gates/next-step/next-step-intermediate-timeout';
@@ -89,6 +90,34 @@ describe('gates/next-step intermediate command timeout', () => {
         assert.equal(result.commands[0].command.match(/--group /gu)?.length, 2);
         assert.doesNotMatch(result.commands[0].command, /--timeout-ms/u);
         assert.match(result.reason, /120000 ms.*14 output lines.*task-test-validation/u);
+    });
+
+    it('waits only for an active matching run and releases it on completion, expiry or owner exit', () => {
+        const root = makeTempRepo();
+        tempRoots.push(root);
+        seedStartedTask(root, TASK_ID);
+        writePreflight(root, TASK_ID, { ...ALL_REVIEW_FLAGS, code: true });
+        const details = { command_source: 'targeted-test', command: SLOW_COMMAND, owner_pid: process.pid,
+            deadline_ms: Date.now() + 120000, preflight_sha256: fileSha256(path.join(root, PREFLIGHT)) };
+        const check = (command = offeredCommand) => {
+            const current = route([command]);
+            return resolveTimedOutIntermediateRoute({ route: current, readAttempt: () => readIntermediateAttempt(root, TASK_ID, current),
+                cliPrefix: 'node bin/garda.js', taskId: TASK_ID, preflightCommandPath: PREFLIGHT });
+        };
+        for (const outcome of ['PASSED', 'FAILED']) {
+            const run = { ...details, execution_id: 'active-' + outcome };
+            appendEvent(root, TASK_ID, 'INTERMEDIATE_COMMAND_STARTED', 'STARTED', run);
+            const waiting = check();
+            assert.equal(waiting.nextGate, 'await-project-validation');
+            assert.ok(waiting.reason.includes(run.execution_id));
+            assert.deepEqual(waiting.commands, []);
+            assert.equal(check(offeredCommand.replace('slow-suite', 'other')).nextGate, 'run-intermediate-command');
+            appendEvent(root, TASK_ID, 'INTERMEDIATE_COMMAND_RUN', outcome, run);
+            assert.equal(check().nextGate, 'run-intermediate-command');
+        }
+        appendEvent(root, TASK_ID, 'INTERMEDIATE_COMMAND_STARTED', 'STARTED', { ...details, execution_id: 'old', deadline_ms: 1 });
+        appendEvent(root, TASK_ID, 'INTERMEDIATE_COMMAND_STARTED', 'STARTED', { ...details, execution_id: 'gone', owner_pid: 2147483647 });
+        assert.equal(check().nextGate, 'run-intermediate-command');
     });
 
     it('reads only an authenticated timed-out latest attempt of the current preflight', () => {

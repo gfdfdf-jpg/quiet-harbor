@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { inspectQualityValidationPhases, type QualityValidationPhases } from './quality-checklist-validation-phases';
+import { describeQualityValidationPhases, inspectQualityValidationPhases, type QualityValidationPhases }
+    from './quality-checklist-validation-phases';
 
 import {
     formatOptionalQualityChecksRuleSetDiagnostics,
@@ -20,7 +21,7 @@ import {
     TRUST_BOUNDARY_ANALYSIS_RULE_ID,
     type TrustBoundaryMatrixEntry
 } from '../../core/trust-boundary-analysis';
-import { assertValidTaskId } from '../../gate-runtime/task-events';
+import { assertValidTaskId, inspectTaskEventFile, readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
 import {
     fileSha256,
     joinOrchestratorPath,
@@ -812,7 +813,34 @@ function reusableTemplateAnswersByRuleId(
     return reusableAnswers;
 }
 
+function hasUnchangedChecklistScope(
+    repoRoot: string,
+    current: QualityChecklistAnswersTemplate,
+    previous: QualityChecklistAnswersTemplate
+): boolean {
+    if (current.preflight_sha256 === previous.preflight_sha256) return true;
+    const timeline = joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${current.task_id}.jsonl`));
+    try {
+        if (!['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(inspectTaskEventFile(timeline, current.task_id).status)) return false;
+        const entries = readTaskTimelineJsonlEntries(timeline);
+        const scopeFor = (sha: string) => {
+            const event = [...entries].reverse().find(entry => entry.record?.event_type === 'PREFLIGHT_CLASSIFIED'
+                && entry.record.actor === 'gate' && isRecord(entry.record.details)
+                && entry.record.details.output_sha256 === sha)?.record;
+            const details = event && isRecord(event.details) ? event.details : {};
+            const scope = details.scope_content_sha256;
+            const criteria = details.task_criteria_sha256;
+            return typeof scope === 'string' && /^[a-f0-9]{64}$/u.test(scope)
+                && typeof criteria === 'string' && /^[a-f0-9]{64}$/u.test(criteria) ? { scope, criteria } : null;
+        };
+        const before = scopeFor(previous.preflight_sha256);
+        const after = scopeFor(current.preflight_sha256);
+        return !!before && !!after && before.scope === after.scope && before.criteria === after.criteria;
+    } catch { return false; }
+}
+
 function mergeReusableAnswersIntoTemplate(
+    repoRoot: string,
     currentTemplate: QualityChecklistAnswersTemplate,
     staleTemplate: QualityChecklistAnswersTemplate | null,
     binding: QualityChecklistAnswersTemplateBinding | null
@@ -821,9 +849,15 @@ function mergeReusableAnswersIntoTemplate(
     if (reusableAnswers.size === 0) {
         return currentTemplate;
     }
+    const unchangedScope = staleTemplate !== null && hasUnchangedChecklistScope(repoRoot, currentTemplate, staleTemplate);
     return {
         ...currentTemplate,
-        answers: currentTemplate.answers.map((answer) => reusableAnswers.get(answer.rule_id) ?? answer)
+        answers: currentTemplate.answers.map((answer) => {
+            const previous = reusableAnswers.get(answer.rule_id);
+            if (!previous) return answer;
+            // Keep the text as a draft, but never carry a passing verdict to changed or unproven files.
+            return unchangedScope ? previous : { ...answer, answer: previous.answer };
+        })
     };
 }
 
@@ -910,7 +944,7 @@ export function materializeQualityChecklistAnswersTemplate(options: {
         buildTemplate: buildQualityChecklistAnswersTemplate,
         assessTemplate: assessQualityChecklistAnswersTemplate,
         normalizeReusableAnswer: normalizeReusableTemplateAnswer,
-        mergeReusableAnswers: mergeReusableAnswersIntoTemplate
+        mergeReusableAnswers: (current, previous, binding) => mergeReusableAnswersIntoTemplate(options.repoRoot, current, previous, binding)
     });
 }
 
@@ -938,6 +972,7 @@ export function formatQualityChecklistResult(artifact: QualityChecklistArtifact)
         `ChangedFilesCount: ${artifact.changed_file_evidence.changed_files_count}`,
         `ActionsRequiredCount: ${artifact.actions_required.length}`
     ];
+    if (artifact.status === 'PENDING_VALIDATION' && artifact.validation_phases) lines.push(...describeQualityValidationPhases(artifact.validation_phases));
     if (artifact.actions_required.length > 0) {
         lines.push('ActionsRequired:');
         for (const action of artifact.actions_required) {

@@ -9,7 +9,7 @@ import {
     type NextStepPreflightGateArguments,
     type NextStepQualityChecklistArguments
 } from './next-step-command-execution';
-import { buildCommand, formatNextStepInlineValue } from './next-step-command-formatters';
+import { buildCommand, formatNextStepInlineList, formatNextStepInlineValue } from './next-step-command-formatters';
 import { IMPACT_ANALYSIS_LENGTH_AND_PATH_HINT } from './next-step-scope-change-after-review';
 
 export interface NextStepPreReviewRoute {
@@ -68,6 +68,7 @@ export interface NextStepQualityChecklistRoutingOptions extends NextStepReadines
     required: boolean;
     status: string | null;
     actionRequiredSummary?: string | null;
+    pendingRuleIds?: string[];
     answersTemplatePath?: string | null;
     command: string;
     /** Typed arguments of command, present only once the agent's answers file is complete and valid. */
@@ -448,6 +449,9 @@ export function resolveNextStepQualityChecklistRoute(
 
     const answersTemplatePath = options.answersTemplatePath || '';
     const answersNeedCompletion = !options.command && !!answersTemplatePath;
+    const completionRequest = options.pendingRuleIds?.length
+        ? `Complete only the pending rules ${formatNextStepInlineList(options.pendingRuleIds)}. Recheck existing answers against the current files and correct stale ones in`
+        : 'Complete every active answer in';
     const repairRequired = options.ready && options.status === 'CONFIG_ERROR';
     const label = repairRequired
         ? 'Rerun quality checklist after repairing configuration or answers'
@@ -463,8 +467,8 @@ export function resolveNextStepQualityChecklistRoute(
             ? 'Repair quality checklist evidence.'
             : 'Run optional quality checklist.',
         reason: answersNeedCompletion
-            ? `${options.reason} Complete every active answer in ${formatNextStepInlineValue(answersTemplatePath)} ` +
-                'and rerun next-step; the executable quality-checklist command is emitted only after the answers are valid.'
+            ? `${completionRequest} ${formatNextStepInlineValue(answersTemplatePath)} ` +
+                'and rerun next-step. The executable quality-checklist command is emitted only after the answers are valid. ' + options.reason
             : options.reason,
         commands: options.command
             ? [withMechanicalOperation(buildCommand(label, options.command),

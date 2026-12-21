@@ -27,6 +27,7 @@ function fixture(mutate = false, markExecution = false) {
         "const fs = require('node:fs');",
         `const value = fs.readFileSync(${JSON.stringify(SOURCE)}, 'utf8');`,
         "console.log('observed:' + value.trim());",
+        "if (process.argv.includes('failsPayment')) require('node:assert/strict').equal(1, 2);",
         ...(markExecution ? [
             `fs.mkdirSync(${JSON.stringify(path.posix.dirname(EXECUTION_MARKER))}, { recursive: true });`,
             `fs.writeFileSync(${JSON.stringify(EXECUTION_MARKER)}, 'executed');`
@@ -65,6 +66,22 @@ it('round-trips actual custom project execution through the native proof reader 
     assert.equal('cases' in proof.entries[0], false);
 });
 
+it('keeps repeated failed focused probes in the current task without changing the queue', async t => {
+    const f = fixture(); t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    const queue = () => fs.readFileSync(path.join(f.repoRoot, 'TASK.md'), 'utf8');
+    const before = queue();
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+            commandSource: 'targeted-test', command: `node ${RUNNER} --select failsPayment`, preflightPath: f.preflightPath });
+        assert.notEqual(result.exitCode, 0);
+        assert.match(result.outputLines.join('\n'), /Diagnose this failure in the current task/u);
+        const record = result.outputLines.find(line => line.startsWith('ArtifactPath: '))?.slice('ArtifactPath: '.length);
+        assert.ok(record);
+        assert.equal(JSON.parse(fs.readFileSync(record, 'utf8')).status, 'FAILED');
+        assert.equal(queue(), before);
+    }
+});
+
 it('retains the real process output but rejects source mutation as current execution proof', async t => {
     const f = fixture(true); t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
     const result = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
@@ -82,6 +99,20 @@ it('runs a name-only selector and prints the file selection correction', async t
         preflightPath: f.preflightPath });
     assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
     assert.match(result.outputLines.join('\n'), /No changed test file matched.*--selected-case <file>/u);
+});
+
+it('explains how to retry a filtered test command with the current preflight', async t => {
+    const f = fixture(); t.after(() => fs.rmSync(f.repoRoot, { recursive: true, force: true }));
+    const command = 'node --test --test-name-pattern=unavailable custom/build.test.mjs';
+    fs.writeFileSync(path.join(f.repoRoot, 'custom/build.test.mjs'), "import test from 'node:test'; test('unavailable', () => {});\n");
+    for (const commandSource of ['validation', 'node-test'] as const) {
+        const result = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID, commandSource, command });
+        assert.notEqual(result.exitCode, 0);
+        assert.match(result.outputLines.join('\n'), /No --preflight-path.*next-step.*--test-name-pattern/u);
+    }
+    const retry = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID, commandSource: 'node-test',
+        command, preflightPath: f.preflightPath });
+    assert.equal(retry.exitCode, 0, retry.outputLines.join('\n'));
 });
 
 it('rejects an unfamiliar invocation when no current native preflight authorizes its source scope', async t => {

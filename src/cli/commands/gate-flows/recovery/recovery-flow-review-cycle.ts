@@ -686,8 +686,7 @@ export async function runRestartReviewCycleCommand(
         previousPreflight
     } = runRecoveryFlowPreflightPipeline(options);
     const priorHandshake = getHandshakeEvidence(repoRoot, resolvedTaskId, { taskModePath: resolvedTaskModePath });
-    const retainedDeclaration = priorHandshake.can_launch_subagents && priorHandshake.provider === previousTaskMode.provider
-        ? 'yes' : undefined;
+    const retainedDeclaration = priorHandshake.can_launch_subagents ? 'yes' : undefined;
     // A review restart completes before validation: selection and native evidence
     // belong to the new cycle. Review preparation still enforces those barriers.
     // A write after REVIEW_GATE_PASSED requires the user's approval before any mutation.
@@ -1237,7 +1236,7 @@ export async function runRestartReviewCycleCommand(
 
         if (prePreflightRefreshPlan.rerunHandshakeDiagnostics) {
             ensureStepPassed('handshake-diagnostics', runHandshakeDiagnosticsCommand({
-                canLaunchSubagents: retainedDeclaration,
+                canLaunchSubagents: options.canLaunchSubagents ?? retainedDeclaration,
                 repoRoot,
                 taskId: resolvedTaskId,
                 provider: previousTaskMode.provider || undefined,
@@ -1656,15 +1655,7 @@ export async function runRestartReviewCycleCommand(
                 ? 'partially_prepared_prerequisite_blocked'
                 : 'partially_prepared_dependency_blocked'
             : 'prepared_or_reused';
-        const nextStep = pendingReviewTypes.length > 0
-            ? pendingCaseExecution
-                ? 'Rerun next-step to record current selected-case execution before building review contexts; all pending reviews remain required.'
-                : pendingOnTrustBoundaryPrerequisite
-                ? 'Rerun next-step to refresh the mandatory trust-boundary checklist before building review contexts.'
-                : 'Launch and record the prepared upstream reviews first, then rerun restart-review-cycle to materialize the remaining downstream review contexts.'
-            : launchRequiredReviewTypes.length > 0
-                ? 'Launch and record the prepared review types in dependency-safe order, then rerun required-reviews-check, doc-impact-gate, and completion-gate.'
-                : 'All required review evidence is already current-cycle. Rerun required-reviews-check, doc-impact-gate, and completion-gate.';
+        const nextStep = 'Rerun next-step and follow the current required gate. Prepared review contexts do not authorize a reviewer launch before Navigator permits it.';
         const remediationArtifactPath = writeReviewRemediationCycleArtifact(repoRoot, resolvedTaskId, {
             schema_version: 1,
             task_id: resolvedTaskId,

@@ -1,5 +1,10 @@
 import * as path from 'node:path';
-import { registerParentAtDecomposition } from '../parent-audit/parent-audit-contract';
+import { isDeepStrictEqual } from 'node:util';
+import { inspectParentAutoClose, type NativeAutoCloseContext } from '../parent-audit/parent-audit-state';
+import { registerParentAtDecomposition, readParentQueue } from '../parent-audit/parent-audit-contract';
+import { TASK_QUEUE_FILENAME } from '../../core/orchestration-constants';
+import { withTaskQueueTransaction } from '../../core/task-queue/task-queue-repository';
+import { isTaskQueueDoneStatus } from '../../core/active-task-state';
 
 import {
     appendMandatoryTaskEvent
@@ -18,6 +23,7 @@ import type {
     SplitRequiredLatchEvidence
 } from './next-step-split-required-latch';
 import {
+    buildDecomposedParentBatchStatusSyncResult,
     getDecomposedParentStatusSyncError,
     rollbackDecomposedParentStatusSync,
     syncDecomposedParentsToDone,
@@ -276,40 +282,72 @@ export function transitionDecomposedParentsToDone(params: {
     eventsRoot: string;
     rootTaskId: string;
     taskIds: string[];
+    nativeAutoClose?: NativeAutoCloseContext;
 }): DecomposedParentBatchStatusSyncResult {
-    const syncResult = syncDecomposedParentsToDone(params.repoRoot, params.rootTaskId, params.taskIds);
+    const taskPath = path.join(params.repoRoot, TASK_QUEUE_FILENAME);
+    // Serialize the row and its authority publication with the existing queue transaction.
+    return withTaskQueueTransaction(taskPath, (errorMessage, primaryError) => buildDecomposedParentBatchStatusSyncResult({
+        taskPath, rootTaskId: params.rootTaskId, taskIds: params.taskIds, outcome: 'write_failed', errorMessage, primaryError
+    }), () => publishDecomposedParentCompletion(params));
+}
+
+function publishDecomposedParentCompletion(params: Parameters<typeof transitionDecomposedParentsToDone>[0]): DecomposedParentBatchStatusSyncResult {
+    const syncResult = syncDecomposedParentsToDone(params.repoRoot, params.rootTaskId, params.taskIds, params.nativeAutoClose);
     if (syncResult.outcome === 'updated') {
         const statusEventCommittedTaskIds = new Set<string>();
         try {
             const orchestratorRoot = getOrchestratorRootFromEventsRoot(params.eventsRoot);
             for (const taskId of syncResult.updated_task_ids) {
                 const previousStatus = syncResult.previous_statuses[taskId] || 'DECOMPOSED';
-                appendMandatoryTaskEvent(
-                    orchestratorRoot,
-                    taskId,
-                    'STATUS_CHANGED',
-                    'INFO',
-                    `Task status changed: ${previousStatus} -> DONE.`,
-                    {
-                        previous_status: previousStatus,
-                        new_status: 'DONE',
-                        reason: 'decomposed_explicit_children_done'
-                    },
-                    { actor: 'orchestrator' }
-                );
-                statusEventCommittedTaskIds.add(taskId);
+                const proof = syncResult.native_parent_proofs?.[taskId];
+                const validateBeforeCanonicalAppend = proof ? () => {
+                    const current = inspectParentAutoClose(params.repoRoot, taskId, { ...params.nativeAutoClose, requireChildCompletion: true });
+                    if (!current.ready || !isTaskQueueDoneStatus(readParentQueue(params.repoRoot).entries.get(taskId)?.status ?? null)
+                        || !isDeepStrictEqual(current.childCompletions, proof.childCompletions)
+                        || !isDeepStrictEqual(current.nativeParentPublication, proof.nativeParentPublication)) {
+                        throw new Error('Parent child closeout proof changed before native DONE publication: ' + taskId);
+                    }
+                } : undefined;
+                if (proof?.nativeParentPublication) {
+                    validateBeforeCanonicalAppend?.();
+                    continue; // Only the queue display was stale; preserve the immutable receipt.
+                }
+                if (!proof) {
+                    const source = inspectParentAutoClose(params.repoRoot, taskId, params.nativeAutoClose);
+                    if (!source.ready) throw new Error('Parent SOURCE proof changed before native DONE publication: ' + taskId);
+                    if (source.sourceParentPublication) continue;
+                }
+                if (!proof?.nativeStatusPublished) {
+                    const previous = previousStatus === 'DONE' ? 'DECOMPOSED' : previousStatus;
+                    appendMandatoryTaskEvent(
+                        orchestratorRoot,
+                        taskId,
+                        'STATUS_CHANGED',
+                        'INFO',
+                        `Task status changed: ${previous} -> DONE.`,
+                        {
+                            previous_status: previous,
+                            new_status: 'DONE',
+                            reason: 'decomposed_explicit_children_done'
+                        },
+                        { actor: 'orchestrator', validateBeforeCanonicalAppend }
+                    );
+                    statusEventCommittedTaskIds.add(taskId);
+                }
                 appendMandatoryTaskEvent(
                     orchestratorRoot,
                     taskId,
                     'DECOMPOSED_PARENT_COMPLETED',
                     'INFO',
-                    'Decomposed parent completed because every explicit child task is DONE.',
+                    proof ? 'Decomposed parent completed from its required native child closeouts.'
+                        : 'Decomposed parent completed because every explicit child task is DONE.',
                     {
                         previous_status: previousStatus,
                         new_status: 'DONE',
-                        reason: 'explicit_children_done'
+                        reason: 'explicit_children_done',
+                        ...(proof ? { native_child_completions: proof.childCompletions } : {})
                     },
-                    { actor: 'orchestrator' }
+                    { actor: 'orchestrator', validateBeforeCanonicalAppend }
                 );
             }
         } catch (error: unknown) {

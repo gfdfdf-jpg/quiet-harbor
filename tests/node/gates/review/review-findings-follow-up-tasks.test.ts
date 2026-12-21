@@ -18,6 +18,8 @@ import {
 import { resolveCompletedCloseoutRouteFromState } from '../../../../src/gates/next-step/next-step-closeout-routing';
 import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import { buildReviewRemediationBaselineArtifact } from '../../../../src/gates/review-remediation/review-remediation-baseline';
+import { buildReviewRemediationFindingScope } from '../../../../src/gates/review-remediation/review-remediation-finding-scope';
+import { buildReviewRemediationFindingReconciliation } from '../../../../src/gates/review-remediation/review-remediation-review-contract';
 import { buildReviewRemediationDeltaBase } from '../../../../src/gates/review-remediation/review-remediation-delta-contract';
 import { buildReviewReceiptReviewerInvocationProvenance } from '../../../../src/gate-runtime/review/review-receipt-provenance';
 import type { TaskEventIntegrity } from '../../../../src/gate-runtime/timeline/task-events-io-types';
@@ -868,6 +870,40 @@ function seedPendingGroupedFollowUpForReuse(
     return artifacts;
 }
 
+function publishNavigationFixture(repoRoot: string): SeededReviewArtifacts {
+    seedGroupedPreflight(repoRoot);
+    const paths = groupedCompletionPaths(repoRoot, TASK_ID);
+    const preflight = readJson(paths.preflightPath);
+    preflight.required_reviews = { code: true };
+    (preflight.profile_policy_snapshot as Record<string, unknown>).review_finding_policy = {
+        schema_version: 1, policy_id: 'custom',
+        findings: { critical: 'fix_now', high: 'fix_now', medium: 'create_follow_up', low: 'ignore' }, residual_risk: 'ignore'
+    };
+    writeJson(paths.preflightPath, preflight);
+    const preflightHash = fileSha256(paths.preflightPath);
+    writeJson(paths.compileEvidencePath, { ...readJson(paths.compileEvidencePath), preflight_hash_sha256: preflightHash });
+    appendEvent(repoRoot, TASK_ID, 'COMPILE_GATE_PASSED', 'PASS', {
+        preflight_hash_sha256: preflightHash, task_mode: { profile_policy_snapshot_hash: 'a'.repeat(64) }
+    }, String(readJson(paths.compileEvidencePath).timestamp_utc));
+    const artifacts = seedReviewArtifacts(repoRoot, { nativeLaunch: true, includeReuseScopeBindings: true });
+    persistFollowUpReceiptEvent(repoRoot, artifacts, readJson(artifacts.receiptPath));
+    const queue = path.join(repoRoot, 'TASK.md');
+    fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').replace('| IN_PROGRESS |', '| IN_REVIEW |'));
+    const evidence = captureGroupedCompletionEvidence(repoRoot, TASK_ID);
+    assert.ok(evidence);
+    const completion = appendEvent(repoRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', {
+        grouped_follow_up_closeout: true, grouped_completion_evidence: evidence,
+        preflight_path: paths.preflightPath, timeline_path: paths.timelinePath
+    });
+    appendEvent(repoRoot, TASK_ID, GROUPED_PUBLICATION_AUTHORIZED_EVENT, 'PASS', {
+        task_id: TASK_ID, completion_event_sha256: completion.event_sha256, queue_status_before: 'IN_REVIEW'
+    });
+    const result = materializeReviewFindingsFollowUpTaskBatch({ repoRoot, taskId: TASK_ID, reviewTypes: [REVIEW_TYPE] });
+    assert.equal(result.status, 'MATERIALIZED', result.output_lines.join('\n'));
+    assert.ok(readTaskEventTypes(repoRoot).includes('REVIEW_FOLLOW_UP_CHILD_PUBLISHED'));
+    return artifacts;
+}
+
 function readGroupedFollowUpState(repoRoot: string, reviewType = REVIEW_TYPE) {
     const reviewsRoot = path.join(repoRoot, 'garda-agent-orchestrator', 'runtime', 'reviews');
     const preflightPath = path.join(reviewsRoot, `${TASK_ID}-preflight.json`);
@@ -1081,12 +1117,12 @@ describe('review findings follow-up task materialization', () => {
         try {
             const repoRoot = fixture.clone();
             seedTaskQueue(repoRoot);
-            const artifacts = seedPendingGroupedFollowUpForReuse(repoRoot);
+            const artifacts = publishNavigationFixture(repoRoot);
             const reviews = path.dirname(artifacts.receiptPath);
             const childId = `${TASK_ID}-1`;
             const followUpId = `${TASK_ID}-F1`;
             const queue = path.join(repoRoot, 'TASK.md');
-            fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').replace('| IN_PROGRESS |', '| DONE |')
+            fs.writeFileSync(queue, fs.readFileSync(queue, 'utf8').replace('| IN_REVIEW |', '| DONE |')
                 + `\n| ${childId} | DONE | P1 | field | Component | local | 2026-12-12 | balanced | Parent: ${TASK_ID}. |\n`);
             for (const lane of ['api', 'code', 'refactor', 'test']) {
                 writeJson(path.join(reviews, `${childId}-${lane}-findings-follow-ups.json`), { task_id: childId, review_type: lane });
@@ -2692,17 +2728,24 @@ describe('review findings follow-up task materialization', () => {
         assert.ok(baselineRoute?.commands[0]?.command.includes('--orchestrator-work'));
         assert.ok(baselineRoute?.commands[0]?.command.includes('--planned-changed-file "src/gates/review/example.ts"'));
         assert.ok(baselineRoute?.commands[0]?.command.includes('--operator-confirmed yes'));
-        // Ref-005: the same protected scope is known before the first entry, so its first command declares it.
+        // A pending group is not an authenticated publication, even with usable scope artifacts.
+        assert.equal(resolveNextStep({ repoRoot, taskId: `${TASK_ID}-F1` }).next_gate, 'follow-up-scope-evidence');
+        const publishedRepo = makeRepo();
+        publishNavigationFixture(publishedRepo);
+        const publishedConfig = path.join(publishedRepo, 'garda-agent-orchestrator', 'live', 'config');
+        fs.mkdirSync(publishedConfig, { recursive: true });
+        writeJson(path.join(publishedConfig, 'paths.json'), { protected_control_plane_roots: ['src/'] });
+        // The published child must still take the protected entry route.
         // Under the self-guard of an installed project, entry refuses agent-declared orchestrator work outright.
-        const guardedEntry = resolveNextStep({ repoRoot, taskId: `${TASK_ID}-F1` });
+        const guardedEntry = resolveNextStep({ repoRoot: publishedRepo, taskId: `${TASK_ID}-F1` });
         assert.equal(guardedEntry.next_gate, 'operator-maintenance', guardedEntry.reason);
         assert.match(guardedEntry.reason,
             /The authenticated review follow-up scope includes protected Garda control-plane files: src\/gates\/review\/example\.ts\./u);
         assert.doesNotMatch(guardedEntry.commands[0]?.command || '', /enter-task-mode/u);
         // A Garda source checkout lets the agent declare orchestrator work with the operator's confirmation.
-        const sourceCheckoutMarker = path.join(repoRoot, 'package.json');
+        const sourceCheckoutMarker = path.join(publishedRepo, 'package.json');
         fs.writeFileSync(sourceCheckoutMarker, `${JSON.stringify({ name: 'garda-agent-orchestrator' })}\n`);
-        const freshEntry = resolveNextStep({ repoRoot, taskId: `${TASK_ID}-F1` });
+        const freshEntry = resolveNextStep({ repoRoot: publishedRepo, taskId: `${TASK_ID}-F1` });
         fs.rmSync(sourceCheckoutMarker);
         assert.equal(freshEntry.next_gate, 'enter-task-mode', freshEntry.reason);
         assert.match(freshEntry.reason,
@@ -4847,6 +4890,7 @@ describe('grouped review follow-up batch materialization', () => {
         };
         compileAt('2026-07-17T13:00:00.000Z');
         const first = seedReviewArtifacts(repoRoot, { includeReuseScopeBindings: true,
+            evidenceLocations: ['src/gates/review/example.ts#L10', 'tests/node/gates/review/example.test.ts:20'],
             secondDeferredFinding: true, sameFindingTextAtDifferentLocation: true, residualRisk: true, includeBaselineScope: true });
         const firstReceiptSha256 = fileSha256(first.receiptPath);
         const firstSnapshot = first.receiptPath.replace(/\.json$/u, `-${firstReceiptSha256}.json`);
@@ -4874,7 +4918,9 @@ describe('grouped review follow-up batch materialization', () => {
         });
         const pendingIds = (artifacts: SeededReviewArtifacts) => readPending(artifacts)?.obligations
             .map(item => item.disposition_item.id).sort();
-        const recordInspection = (artifacts: SeededReviewArtifacts) => {
+        const { requiredTargets } = buildReviewRemediationFindingScope(baseline, [relevantFiles[1]], relevantFiles);
+        const { resolvable_finding_ids } = buildReviewRemediationFindingReconciliation(baseline, requiredTargets);
+        const recordInspection = (artifacts: SeededReviewArtifacts, targets = requiredTargets) => {
             appendTaskEvent(path.join(repoRoot, 'garda-agent-orchestrator'), TASK_ID, 'REVIEW_CYCLE_RESTARTED', 'PASS',
                 'Record the historical DELTA scope for the test fixture.', {
                     task_id: TASK_ID, event_type: 'REVIEW_CYCLE_RESTARTED', status: 'PASSED', preflight_sha256: fileSha256(preflightPath),
@@ -4882,15 +4928,20 @@ describe('grouped review follow-up batch materialization', () => {
                         baseline: { artifact_path: baselineFile, artifact_sha256: fileSha256(baselineFile) } } }
                 }, { actor: 'orchestrator' });
             persistFollowUpReceiptEvent(repoRoot, artifacts, { ...readJson(artifacts.receiptPath),
-                review_findings_report: { review_execution: { inspected_prior_finding_ids: ['F-001', 'F-002'],
-                    covered_delta_targets: relevantFiles } } });
+                review_findings_report: { review_execution: { inspected_prior_finding_ids: resolvable_finding_ids,
+                    covered_delta_targets: targets } } });
         };
 
         compileAt('2026-07-17T14:00:00.000Z');
         const empty = seedEmptyDelta();
         assert.deepEqual(pendingIds(empty), ['F-001', 'F-002', 'R-001']);
+        recordInspection(empty, [relevantFiles[1]]);
+        assert.deepEqual(pendingIds(empty), ['F-001', 'F-002', 'R-001']);
         recordInspection(empty);
         assert.deepEqual(pendingIds(empty), ['R-001']);
+        fs.appendFileSync(baselineFile, ' ');
+        assert.equal(readPending(empty), null);
+        writeJson(baselineFile, baseline);
         persistFollowUpReceiptEvent(repoRoot, empty, { ...readJson(empty.receiptPath),
             review_findings_report: { review_execution: { inspected_prior_finding_ids: [], covered_delta_targets: relevantFiles } } });
         compileAt('2026-07-17T14:10:00.000Z');

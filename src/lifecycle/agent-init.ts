@@ -450,7 +450,7 @@ export function runAgentInit(options: RunAgentInitOptions): AgentInitResult {
 
     const serializedAnswers = serializeInitAnswers({
         ...answers,
-        CollectedVia: 'AGENT_INIT_PROMPT.md',
+        CollectedVia: activeAgentFiles == null ? answers.CollectedVia : 'AGENT_INIT_PROMPT.md',
         ActiveAgentFiles: convertActiveAgentEntrypointFilesToString(normalizedActiveFiles)
     });
     const workflowMigration = captureWorkflowConfigMigration(normalizedTargetRoot);

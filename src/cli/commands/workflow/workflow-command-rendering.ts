@@ -443,7 +443,7 @@ export function formatWorkflowShowOutput(result: WorkflowCommandResultBase & { a
     lines.push(`OrchestratorWorkPolicy: ${orchestratorWorkPolicy.mode}`);
     lines.push('');
     lines.push('Hints');
-    lines.push('Tip: compile-gate executes workflow-config compile_gate.command only; unconfigured workspaces fail closed and do not fall back to 40-commands.md.');
+    lines.push('Tip: compile-gate executes workflow-config compile_gate.command and any declared additional task build; unconfigured workspaces require a task declaration and do not fall back to 40-commands.md.');
     lines.push(`Tip: run "workflow set --compile-gate-command \"<compile/build/type-check command>\" ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}" after operator approval to set the compile gate command.`);
     lines.push(`Tip: run "workflow set --task-tests on|off ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}" to change the repo-local mode after operator approval.`);
     lines.push(`Tip: run "workflow set --task-test-timeout-blocker true|false --task-test-timeout-retry-count 1 ${WORKFLOW_SET_CONFIRMATION_EXAMPLE}" to change timeout blocker behavior after operator approval.`);

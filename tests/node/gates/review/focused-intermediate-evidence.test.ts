@@ -12,9 +12,12 @@ import { validationDigest } from '../../../../src/core/project-validation-identi
 import { readValidationEventSnapshot } from '../../../../src/gates/project-validation/attempt-evidence';
 import { readTaskOwnedFocusedIntermediateEvidence } from '../../../../src/gates/review/focused-intermediate-evidence';
 import * as intermediateEvidence from '../../../../src/gates/review/focused-intermediate-evidence';
+import { readFinalCloseoutCheckResults } from '../../../../src/gates/task-audit/task-audit-summary';
 import { runClassifyChangeCommand, runIntermediateCommandCommand } from '../../../../src/cli/commands/gates';
 import { inspectReviewerFocusedValidationCommand } from '../../../../src/gates/review/review-findings-schema';
 import { readNativeCaseObligations } from '../../../../src/gates/review/native-case-semantics';
+import { buildReviewCoverageContract } from '../../../../src/gates/review/review-coverage-ledger';
+import { buildFocusedIntermediateValidationEvidence } from '../../../../src/gates/review-context/review-context-focused-intermediate-evidence';
 import { createTempRepo, initializeGitRepo, loadTaskEntryRulePack, runEnterTaskMode,
     runHandshakeForTask, runShellSmokeForTask, seedInitAnswers, seedTaskQueue } from '../../cli/commands/gates/preflight/gates-preflight-fixtures';
 
@@ -34,6 +37,9 @@ it('current native focused selection visits only the current execution epoch', a
             }
             const current = f.selected().entries[0];
             assert.ok(current, 'The current native execution must be admitted.');
+            const laterReview = f.selected('a'.repeat(64));
+            assert.equal(laterReview.entries[0]?.execution_id, current.execution_id, laterReview.warnings.join('\n'));
+            assert.equal(laterReview.entries[0].coverage_contract_sha256, null);
             const preflight = JSON.parse(fs.readFileSync(f.preflightPath, 'utf8'));
             let measured: NextStepMeasurement | undefined;
             withNextStepMeasurement(() => withInvocationReadObservation(() => {
@@ -120,7 +126,8 @@ async function symbolicFixture(options: { bare?: boolean; bareExecutable?: strin
         } finally { if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath; }
     };
     const execution = await run(); assert.equal(execution.exitCode, 0, execution.outputLines.join('\n'));
-    const selected = () => readTaskOwnedFocusedIntermediateEvidence({ repoRoot, reviewsRoot, eventsRoot,
+    const selected = (expectedCoverageContractSha256?: string) => readTaskOwnedFocusedIntermediateEvidence({
+        repoRoot, reviewsRoot, eventsRoot, expectedCoverageContractSha256,
         taskId: TASK_ID, changedFiles: [source], requiredTestPath: source,
         expectedPreflightPath: preflightPath, expectedPreflightSha256: sha256(preflightPath) });
     return { repoRoot, reviewsRoot, eventsRoot, source, command, preflightPath, selected, run };
@@ -362,6 +369,39 @@ function nativeFixture(options: { source?: string; content?: string; baselineFil
     return { repoRoot, bundleRoot, reviewsRoot, eventsRoot, preflightPath, preflightSha256: sha256(preflightPath), scopeContentSha256 };
 }
 
+it('projects an authenticated run into a fresh review context and retains it after canonical completion', async () => {
+    const source = 'tests/current.test.cjs';
+    const f = nativeFixture({ source, content: "require('node:test')('current', () => require('node:assert/strict').equal(1, 1));\n" });
+    const command = `node --test ${source}`;
+    const coverageContract = buildReviewCoverageContract({ reviewType: 'test', changedFiles: [source] });
+    const review = () => buildFocusedIntermediateValidationEvidence({ ...f, taskId: TASK_ID,
+        reviewType: 'test', changedFiles: [source], coverageContract });
+    const checks = () => readFinalCloseoutCheckResults({ ...f, taskId: TASK_ID, gates: [] }).selected_checks;
+    try {
+        const before = review();
+        assert.equal(before.status, 'NOT_AVAILABLE');
+        const result = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
+            commandSource: 'targeted-test', command, preflightPath: f.preflightPath });
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+        const after = review();
+        assert.equal(after.status, 'AVAILABLE', after.warnings.join('\n'));
+        assert.deepEqual(after.entries.map(entry => entry.command), [command]);
+        assert.equal(after.entries[0].coverage_contract_sha256, null);
+        assert.equal(after.scope_binding.coverage_contract_sha256, coverageContract.contract_sha256);
+        assert.deepEqual(before.entries, []);
+        const confirmed = checks();
+        assert.deepEqual(confirmed, { status: 'CONFIRMED', commands: [command], count_complete: true });
+        seedTaskQueue(f.repoRoot, TASK_ID, 'DONE');
+        assert.equal(checks().status, 'UNAVAILABLE', 'A DONE row alone cannot authenticate retained evidence.');
+        appendTaskEvent(f.bundleRoot, TASK_ID, 'COMPLETION_GATE_PASSED', 'PASS', 'Task completed.',
+            { status: 'PASSED', outcome: 'PASS', preflight_path: f.preflightPath });
+        assert.deepEqual(checks(), confirmed);
+        assert.deepEqual(withInvocationReadObservation(checks), confirmed);
+        fs.appendFileSync(path.join(f.repoRoot, source), '// changed after completion\n');
+        assert.equal(checks().status, 'UNAVAILABLE');
+    } finally { fs.rmSync(f.repoRoot, { recursive: true, force: true }); }
+});
+
 it('keeps every native focused target visible beyond the changed source scope', async () => {
     const source = 'tests/changed.test.cjs', unrelated = 'tests/unrelated.test.cjs';
     const testBody = (name: string) => `require('node:test')(${JSON.stringify(name)}, () => require('node:assert/strict').equal(1, 1));\n`;
@@ -466,6 +506,7 @@ it('retains current selected typecheck observations for focused validation', asy
             changedFiles: [source], expectedPreflightPath: f.preflightPath,
             expectedPreflightSha256: f.preflightSha256 });
         assert.equal(observed.entries.length, 1, observed.warnings.join('\n'));
+        assert.equal(readFinalCloseoutCheckResults({ ...f, taskId: TASK_ID, gates: [] }).selected_checks.status, 'NONE');
         assert.deepEqual(inspectReviewerFocusedValidationCommand(command, f.repoRoot, TASK_ID),
             { syntax_supported: true, target: source, violations: [] });
         const failed = await runIntermediateCommandCommand({ repoRoot: f.repoRoot, taskId: TASK_ID,
@@ -677,6 +718,38 @@ describe('task-owned focused intermediate evidence', () => {
         } finally { fs.rmSync(fixture.repoRoot, { recursive: true, force: true }); }
     });
 
+    it('summarizes final-report selected checks once per module command and never counts failed or stale runs', () => {
+        const fixture = nativeFixture();
+        const { preflightPath, preflightSha256, scopeContentSha256 } = fixture;
+        const bound = { preflightPath, preflightSha256, scopeContentSha256 };
+        const read = () => readFinalCloseoutCheckResults({ ...fixture, ...bound, taskId: TASK_ID,
+            gates: [{ gate: 'compile-gate', status: 'PASS' }] });
+        try {
+            // No checks yet: nothing is claimed.
+            assert.deepEqual(read().selected_checks, { status: 'NONE', commands: [], count_complete: true });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module billing', status: 'FAILED' });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module billing' }); // rerun after the fix
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module orders' });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module orders' }); // repeated run
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module stale',
+                afterScopeContentSha256: 'c'.repeat(64) }); // another file version
+            const results = read();
+            assert.equal(results.compile_gate, 'PASS');
+            assert.equal(results.task_test_gate, 'NOT_REQUIRED');
+            assert.deepEqual(results.selected_checks, { status: 'CONFIRMED',
+                commands: ['custom-runner --module orders', 'custom-runner --module billing'], count_complete: true });
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module billing', status: 'FAILED' });
+            assert.deepEqual(read().selected_checks.commands, ['custom-runner --module orders']);
+            appendEvidence({ ...fixture, ...bound, command: 'custom-runner --module orders', status: 'FAILED' });
+            assert.equal(read().selected_checks.status, 'NONE');
+            // Without the current binding no run is confirmed and no count is reported.
+            const unbound = readFinalCloseoutCheckResults({ ...fixture, ...bound, preflightSha256: 'd'.repeat(64),
+                taskId: TASK_ID, gates: [] });
+            assert.deepEqual(unbound.selected_checks, { status: 'UNAVAILABLE', commands: [], count_complete: false });
+            assert.equal(unbound.compile_gate, 'NOT_REQUIRED');
+        } finally { fs.rmSync(fixture.repoRoot, { recursive: true, force: true }); }
+    });
+
     it('rejects altered output and changed native source scope for opaque command evidence', () => {
         const fixture = nativeFixture();
         const { preflightPath, preflightSha256, scopeContentSha256 } = fixture;
@@ -737,6 +810,38 @@ describe('task-owned focused intermediate evidence', () => {
         }
     });
 
+    it('keeps a successful command result apart from full, incomplete and stale evidence bindings', () => {
+        const fixture = makeFixture();
+        try {
+            appendEvidence(fixture); // stale: recorded before the current task cycle
+            appendTaskEvent(fixture.bundleRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Current cycle.', {});
+            appendEvidence(fixture); // full binding
+            appendEvidence({ ...fixture, omitEventOutputArtifactPath: true }); // incomplete output binding
+            appendTaskEvent(fixture.bundleRoot, TASK_ID, 'INTERMEDIATE_COMMAND_RUN', 'PASSED', 'Focused command.', {
+                command_source: 'targeted-test', command: `node scripts/node-foundation/build-scripts.cjs test.js ${TEST_PATH}`,
+                artifact_path: path.join(fixture.reviewsRoot, 'missing.json'), exit_code: 0 }); // incomplete event binding
+
+            const selection = readTaskOwnedFocusedIntermediateEvidence({ ...fixture, taskId: TASK_ID, changedFiles: [TEST_PATH] });
+
+            // Only the fully bound run is a confirmed PASS.
+            assert.equal(selection.entries.length, 1, selection.warnings.join('\n'));
+            assert.equal(selection.entries[0].status, 'PASSED');
+            assert.equal(selection.entries[0].exit_code, 0);
+            assert.equal(selection.rejected_candidate_count, 3);
+            const unconfirmed = '(recorded run outcome=PASSED, exit_code=0; result not confirmed) rejected: ';
+            const stale = selection.warnings.find(warning => warning.includes(unconfirmed + 'stale or foreign task/cycle binding'));
+            assert.ok(stale, selection.warnings.join('\n'));
+            const missingOutput = selection.warnings.find(warning => warning.includes(unconfirmed)
+                && warning.includes('missing or invalid field(s) output_artifact_path'));
+            assert.ok(missingOutput, selection.warnings.join('\n'));
+            const missingHash = selection.warnings.find(warning => warning.includes(unconfirmed
+                + 'evidence incomplete: missing or invalid event field(s) artifact_sha256'));
+            assert.ok(missingHash, selection.warnings.join('\n'));
+        } finally {
+            fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
+        }
+    });
+
     it('rejects failed, foreign, scope-mismatched, and tampered evidence with actionable warnings', () => {
         const fixture = makeFixture();
         try {
@@ -777,6 +882,8 @@ describe('task-owned focused intermediate evidence', () => {
         const coverageContractSha256 = 'b'.repeat(64);
         try {
             appendTaskEvent(fixture.bundleRoot, TASK_ID, 'TASK_MODE_ENTERED', 'PASS', 'Current cycle.', {});
+            appendEvidence({ ...fixture, preflightPath, preflightSha256 });
+            appendEvidence({ ...fixture, preflightPath, preflightSha256, coverageContractSha256: 'd'.repeat(64) });
             appendEvidence({
                 ...fixture,
                 preflightPath,
@@ -805,8 +912,10 @@ describe('task-owned focused intermediate evidence', () => {
             assert.equal(selection.entries.length, 1);
             assert.equal(selection.entries[0].preflight_sha256, preflightSha256);
             assert.equal(selection.entries[0].coverage_contract_sha256, coverageContractSha256);
-            assert.equal(selection.rejected_candidate_count, 1);
-            assert.ok(selection.warnings.some((warning) => warning.includes('does not match the current review context')));
+            assert.equal(selection.rejected_candidate_count, 3);
+            assert.ok(selection.warnings.some(warning => warning.includes('preflight binding does not match')));
+            assert.ok(selection.warnings.some(warning => warning.includes('coverage binding does not match')));
+            assert.ok(selection.warnings.some(warning => warning.includes('lacks a coverage binding')));
         } finally {
             fs.rmSync(fixture.repoRoot, { recursive: true, force: true });
         }

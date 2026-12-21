@@ -53,6 +53,10 @@ export function resolveCurrentRemediationChangedFiles(
         workspaceChangedFiles,
         dirtyWorkspaceBaseline
     );
+    if (replayScope.useStaged) {
+        const extra = currentTaskChanges.filter(file => !replayScope.plannedChangedFiles.includes(file));
+        if (extra.length) throw new Error('Review restart found staged or untracked files outside the task scope: ' + extra.join(', '));
+    }
     // A named file that exists nowhere (a planned file never created) has nothing to review; once written, it is a
     // workspace change like any other.
     return normalizeChangedFiles([

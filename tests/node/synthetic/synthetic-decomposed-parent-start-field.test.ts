@@ -4,8 +4,13 @@ import * as path from 'node:path';
 import test, { after } from 'node:test';
 
 import { splitCommandLine } from '../../../src/core/command-line';
+import { replaceTaskMdTableCell } from '../../../src/core/task-md-table';
 import { DEFAULT_BUNDLE_NAME } from '../../../src/core/constants';
-import { cli, createCompositeFixture, PROVIDER_ARGS, timelineEvents } from '../cli/commands/task-composite-test-fixture';
+import { cli, createCompositeFixture, PROVIDER_ARGS, timelineEvents, writeTaskEdit } from '../cli/commands/task-composite-test-fixture';
+import { runGit } from '../cli/commands/gate-test-helpers';
+import { appendTaskEvent, getOrchestratorRoot, prepareCurrentReviewPhase, writeCompilePassEvidence,
+    writePreflight, writeReceiptBackedReviewArtifact } from '../cli/commands/gates/review-result/gates-command-review-result-fixtures';
+import { completeAuthenticatedHistoryFixture } from '../gates/next-step/next-step-authenticated-history-fixture';
 
 const fixture = createCompositeFixture();
 after(async () => (await fixture).dispose());
@@ -184,8 +189,29 @@ test('field: ranges preserve declaration order before later literals and respect
     await assertChildRoute(await range('Child tasks: T-17, T-1 to T-20, T-30.'), 'T-17');
 });
 
+async function workspaceWithAcceptedChild(): Promise<string> {
+    const taskId = defaultChildren[0];
+    const { root } = await workspace(`Child tasks: ${taskId}.`, 0, '🟦 TODO', 'ordinary', '🟩 DONE', [taskId]);
+    // TASK.md is local operational state rather than a fixture source change.
+    fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\n/TASK.md\n', 'utf8');
+    if (runGit(root, ['ls-files', '--', 'TASK.md']).stdout.trim()) {
+        runGit(root, ['rm', '--cached', '--', 'TASK.md']);
+        runGit(root, ['commit', '-m', 'test: keep the synthetic queue local']);
+    }
+    writeTaskEdit(root);
+    const preflightPath = writePreflight(root, taskId, { scope_category: 'code', required_reviews: { code: true } });
+    prepareCurrentReviewPhase(root, taskId, preflightPath);
+    appendTaskEvent(getOrchestratorRoot(root), taskId, 'IMPLEMENTATION_STARTED', 'INFO', 'Synthetic child fixture implementation.', {});
+    writeCompilePassEvidence(root, taskId, preflightPath);
+    writeReceiptBackedReviewArtifact(root, taskId, 'code', 'REVIEW PASSED');
+    await completeAuthenticatedHistoryFixture({ repoRoot: root, taskId, preflightPath, lanes: ['code'] });
+    assert.match(statuses(root).get(taskId) ?? '', /\bDONE\b/u);
+    assert.ok(timelineEvents(root, taskId).includes('COMPLETION_GATE_PASSED:PASS'));
+    return root;
+}
+
 test('field: a TODO parent whose children are all DONE becomes DECOMPOSED and DONE in one composite run', async () => {
-    const { root } = await workspace(links, 4, '🟦 TODO', 'ordinary', '🟩 DONE');
+    const root = await workspaceWithAcceptedChild();
     const start = await cli(root, ['task', 'T-117', 'start', ...PROVIDER_ARGS]);
     assert.doesNotMatch(start.text, /enter-task-mode: PASS/u);
     assert.equal(statuses(root).get('T-117'), '🟩 DONE', start.text);
@@ -201,24 +227,37 @@ test('field: a TODO parent whose children are all DONE becomes DECOMPOSED and DO
 });
 
 test('field: plain next-step only plans the DONE write for a DECOMPOSED parent whose children are all DONE', async () => {
-    const { root, childrenUntouched } = await workspace(links, 4, DECOMPOSED, 'ordinary', '🟩 DONE');
+    const root = await workspaceWithAcceptedChild();
+    const queuePath = path.join(root, 'TASK.md');
+    // Set up the preexisting decomposed display without publishing parent acceptance.
+    const lines = fs.readFileSync(queuePath, 'utf8').split('\n');
+    const parentIndex = lines.findIndex(line => /^\|\s*T-117\s*\|/u.test(line));
+    assert.notEqual(parentIndex, -1);
+    lines[parentIndex] = replaceTaskMdTableCell(lines[parentIndex], 1, ` ${DECOMPOSED} `)!;
+    fs.writeFileSync(queuePath, lines.join('\n'), 'utf8');
+    const before = fs.readFileSync(queuePath);
+    const acceptedChildTimeline = timelineEvents(root, defaultChildren[0]);
     const plan = JSON.parse((await cli(root, ['next-step', 'T-117', '--as-json'])).text);
     assert.equal(plan.next_gate, 'next-step-effect', plan.reason);
     assert.ok(plan.reason.includes('Mark completed decomposed task chain for T-117 as DONE'), plan.reason);
-    childrenUntouched();
+    assert.deepEqual(fs.readFileSync(queuePath), before);
     assert.deepEqual(timelineEvents(root, 'T-117'), []);
     // The printed effect command publishes after the navigator's read snapshot and succeeds.
     const executed = await executeParentTransition(root, 'Mark completed decomposed task chain for T-117 as DONE');
     assert.equal(statuses(root).get('T-117'), '🟩 DONE', executed.text);
     assert.deepEqual(timelineEvents(root, 'T-117'), ['STATUS_CHANGED:INFO', 'DECOMPOSED_PARENT_COMPLETED:INFO']);
+    assert.deepEqual(timelineEvents(root, defaultChildren[0]), acceptedChildTimeline);
 });
 
-test('field: a DECOMPOSED parent whose children were all marked DONE by hand is closed by the composite in one run', async () => {
+test('field: a DECOMPOSED parent whose children were all marked DONE by hand is not closed by the composite', async () => {
     const { root } = await workspace(links, 4, DECOMPOSED, 'ordinary', '🟩 DONE');
+    const queue = fs.readFileSync(path.join(root, 'TASK.md'));
     const start = await cli(root, ['task', 'T-117', 'start', ...PROVIDER_ARGS]);
     assert.doesNotMatch(start.text, /enter-task-mode: PASS|repeated-state|snapshot changed while reading/u);
-    assert.equal(statuses(root).get('T-117'), '🟩 DONE', start.text);
-    assert.deepEqual(timelineEvents(root, 'T-117'), ['STATUS_CHANGED:INFO', 'DECOMPOSED_PARENT_COMPLETED:INFO'], start.text);
+    assert.match(start.text, /Task timeline snapshot is unavailable|no authenticated native completion/u);
+    assert.equal(statuses(root).get('T-117'), DECOMPOSED, start.text);
+    assert.deepEqual(fs.readFileSync(path.join(root, 'TASK.md')), queue);
+    assert.deepEqual(timelineEvents(root, 'T-117'), []);
     for (const suffix of ['task-mode', 'preflight']) {
         assert.equal(fs.existsSync(path.join(root, DEFAULT_BUNDLE_NAME, 'runtime', 'reviews', `T-117-${suffix}.json`)), false);
     }

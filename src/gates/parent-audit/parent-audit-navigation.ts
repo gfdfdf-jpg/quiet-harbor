@@ -131,25 +131,29 @@ export function resolveParentAuditNavigation(options: {
         const restoredParentAwaitingPublication = alreadyDone
             && !events.some(event => event.event_type === 'DECOMPOSED_PARENT_COMPLETED')
             && assertFullSuiteRepairParentWipPreserved(root, contract, events);
-        if (!alreadyDone || restoredParentAwaitingPublication) {
+        if (!alreadyDone || restoredParentAwaitingPublication || (inspection.childCompletions && !inspection.nativeParentPublication)) {
             const effects = options.effects ?? createNextStepEffectPlanner();
-            const publicationFailure = effects.run({ kind: 'complete-accepted-parent', summary: `Complete source-qualified parent ${taskId}`,
+            const nativeChildren = inspection.childCompletions;
+            const publicationFailure = effects.run({ kind: 'complete-accepted-parent', summary: nativeChildren ? `Complete accepted parent ${taskId}` : `Complete source-qualified parent ${taskId}`,
                 input: { task_id: taskId, contract_sha256: inspection.contractSha256, result_sha256: inspection.result ? parentRecordDigest(inspection.result) : null,
-                    source_ids: inspection.childSources.map(item => [item.taskId, item.artifactSha256]) },
+                    source_ids: inspection.childSources.map(item => [item.taskId, item.artifactSha256]),
+                    ...(nativeChildren ? { native_child_completions: nativeChildren } : {}) },
                 preview: () => null, execute: (): string | null => {
                     try {
                         if (restoredParentAwaitingPublication) { completeRestoredParentAcceptance(root, taskId); return null; }
-                        const result = transitionDecomposedParentsToDone({ repoRoot: root, eventsRoot: options.eventsRoot, rootTaskId: taskId, taskIds: [taskId] });
-                        if (!['updated', 'unchanged'].includes(result.outcome)) return result.error_message || 'Parent completion publication failed.';
+                        const result = transitionDecomposedParentsToDone({ repoRoot: root, eventsRoot: options.eventsRoot, rootTaskId: taskId, taskIds: [taskId],
+                            nativeAutoClose: nativeChildren ? { requireChildCompletion: true } : undefined });
+                        if (!['updated', 'already_synced'].includes(result.outcome)) return result.error_message || 'Parent completion publication failed.';
                         return null;
                     } catch (error) { return error instanceof Error ? error.message : String(error); }
                 } });
             if (publicationFailure) return { ...route('Accepted parent status publication failed.',
-                `Authenticated child SOURCE and aggregate acceptance remain required. Parent status publication failed: ${publicationFailure}. `
+                `Authenticated child acceptance remains required. Parent status publication failed: ${publicationFailure}. `
                     + 'Repair TASK.md permissions or its task-queue lock, then rerun next-step to retry authenticated publication. '
                     + 'Do not hand-edit status cells or skip parent acceptance.', null),
                 status: 'BLOCKED' as const, nextGate: 'task-status-sync', decision: 'operator' };
-            return route('Complete accepted parent.', 'All required child SOURCE and aggregate correction obligations are accepted.', null);
+            return route('Complete accepted parent.', nativeChildren ? 'All required native child closeouts are accepted.'
+                : 'All required child SOURCE and aggregate correction obligations are accepted.', null);
         }
         return null;
     }

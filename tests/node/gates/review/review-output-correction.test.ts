@@ -96,6 +96,49 @@ describe('review output correction contract', () => {
         assert.equal(verifyCorrectedReviewOutput({ ...verification, producerInvocationEvidence: null }).requires_full_review, true);
         assert.equal(verifyCorrectedReviewOutput({ ...verification, correctedOutput: correctedOutput + ' ' }).requires_full_review, true);
     });
+
+    // after a refusal for a missing evidence line, the same reviewer adds only the line. That correction keeps the
+    // bound findings and is accepted without a full review; a changed meaning or a missing response receipt is not.
+    it('accepts the same reviewer adding only the missing evidence line after the first refusal', () => {
+        const withLocation = (location: string, observation = 'Observed behavior.') => {
+            const report = JSON.parse(findingsOutput()) as { findings: { high: Array<Record<string, unknown>> } };
+            report.findings.high[0].evidence = [{ location, observation }];
+            return `${JSON.stringify(report, null, 2)}\n`;
+        };
+        const rejectedOutput = withLocation('src/app.ts');
+        const artifact = buildReviewOutputCorrectionArtifact({ taskId: 'T-1', reviewType: 'code',
+            rejectedOutputPath: 'rejected.md', rejectedOutputSha256: SHA_A, rejectedOutputContent: rejectedOutput,
+            reviewContextPath: 'context.json', reviewContextSha256: SHA_A, reviewTreeStateSha256: SHA_B,
+            reviewerIdentity: 'agent:reviewer', reviewerAttemptId: 'attempt-1', reviewerInvocationEventSha256: SHA_D,
+            validationArtifactPath: 'validation.json', validationArtifactSha256: SHA_C,
+            violations: ["findings.high[0].evidence[0].location 'src/app.ts' is outside the code review evidence domain; "
+                + 'expected path:line from one of: src/app.ts. Supporting artifacts may inform observations but are not admissible location evidence.'],
+            providerId: 'Claude', providerInvocationId: 'invocation-1' });
+        assert.equal(artifact.state, 'REVIEW_OUTPUT_CORRECTION_REQUIRED');
+        assert.equal(artifact.recovery.selected_transport, 'live_reviewer_continuation');
+        assert.equal(artifact.recovery.handoff?.target_reviewer_identity, 'agent:reviewer');
+        const verify = (correctedOutput: string, respondedOutput = correctedOutput) => verifyCorrectedReviewOutput({
+            artifact, correctedOutput, reviewContextSha256: SHA_A, reviewTreeStateSha256: SHA_B,
+            originalReviewerIdentity: 'agent:reviewer', originalReviewerAttemptId: 'attempt-1', correctionArtifactSha256: SHA_C,
+            producerAttestation: { producer_identity: 'agent:reviewer', provider_invocation_id: 'invocation-1',
+                provider_invocation_event_sha256: SHA_D, attestation_source: 'provider.spawn_agent', launch_input_sha256: SHA_C,
+                fork_context: null },
+            producerInvocationEvidence: { event_type: 'REVIEWER_INVOCATION_ATTESTED', event_sha256: SHA_D,
+                reviewer_identity: 'agent:reviewer', reviewer_attempt_id: 'attempt-1', provider_invocation_id: 'invocation-1',
+                attestation_source: 'provider.spawn_agent', review_context_sha256: SHA_A, launch_input_sha256: SHA_A,
+                delegation_started_event_type: 'REVIEWER_DELEGATION_STARTED', delegation_started_event_sha256: SHA_B,
+                delegation_started_reviewer_identity: 'agent:reviewer', delegation_started_provider_invocation_id: 'invocation-1',
+                correction_launch_artifact_sha256: SHA_A, provider_response_event_type: 'REVIEW_OUTPUT_CORRECTION_LIVE_CONTINUATION',
+                provider_response_event_sha256: SHA_B, provider_response_sha256: computeRawReviewOutputSha256(respondedOutput) }
+        });
+        for (const location of ['src/app.ts:1', 'src/app.ts#L1']) {
+            assert.deepEqual(verify(withLocation(location)).violations, [], location);
+        }
+        assert.match(verify(withLocation('src/app.ts:1', 'Changed observation.')).violations.join(' '),
+            /changed the semantic findings fingerprint/u);
+        assert.match(verify(withLocation('src/app.ts:1'), rejectedOutput).violations.join(' '),
+            /response receipt bound to its bytes/u);
+    });
     it('accepts a bound stateless API response without a registered provider capability', () => {
         const artifact = buildReviewOutputCorrectionArtifact({ taskId: 'T-1', reviewType: 'code',
             rejectedOutputPath: 'rejected.md', rejectedOutputSha256: SHA_A, rejectedOutputContent: findingsOutput(),

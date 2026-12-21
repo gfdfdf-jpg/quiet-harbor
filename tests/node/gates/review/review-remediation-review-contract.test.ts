@@ -26,6 +26,7 @@ import {
     type ReviewFindingsDispositionArtifact
 } from '../../../../src/gates/review/review-findings-disposition-artifact';
 import { resolveLockedReviewFindingPolicyFromPreflight } from '../../../../src/gates/review/review-finding-disposition';
+import { buildReviewRemediationFindingScope } from '../../../../src/gates/review-remediation/review-remediation-finding-scope';
 import { resolvePersistedRemediationReviewExecutionAuthority } from '../../../../src/gates/review-remediation/review-remediation-execution-authority';
 import type { ReviewFindingsValidationArtifact } from '../../../../src/gates/review/review-findings-validation-artifact';
 import {
@@ -514,6 +515,32 @@ function reconciliationBaseline(): ReviewRemediationBaselineArtifact {
 }
 
 describe('review remediation FULL/DELTA execution contract', () => {
+    it('reinspects deferred finding references only within both authenticated scopes', () => {
+        const baseline = reconciliationBaseline();
+        baseline.fix_now_items = [];
+        const source = 'src/task-plan.ts';
+        const test = 'tests/node/schemas/task-plan.test.ts';
+        const both = [source, test];
+        baseline.delta_base!.changed_files = both;
+        baseline.accepted_findings = [
+            { ...baseline.accepted_findings[1], id: 'F-003', severity: 'medium', title: 'Missing coverage for 8 and 9 commands',
+                evidence_locations: [source + ':10', test + ':20'] },
+            { ...baseline.accepted_findings[0], id: 'F-004', severity: 'medium', evidence_locations: [source + ':30'] }
+        ];
+        const changed = [test];
+        const review = buildReviewRemediationFindingScope(baseline, changed, both);
+        assert.deepEqual(review.requiredTargets, both);
+        assert.deepEqual(changed, [test]);
+        assert.deepEqual(review.fullReviewReasons, []);
+        const reconciliation = buildReviewRemediationFindingReconciliation(baseline, review.requiredTargets);
+        assert.deepEqual(reconciliation.resolvable_finding_ids, ['F-003', 'F-004']);
+        const partial = buildReviewRemediationFindingScope(baseline, changed, changed);
+        assert.deepEqual(buildReviewRemediationFindingReconciliation(baseline, partial.requiredTargets).protected_open_finding_ids,
+            ['F-003', 'F-004']);
+        baseline.delta_base!.changed_files = changed;
+        assert.deepEqual(buildReviewRemediationFindingScope(baseline, changed, both).requiredTargets, changed);
+    });
+
     it('builds a deterministic explicit FULL contract with complete-scope lineage', () => {
         const first = fullContract();
         const second = fullContract();
@@ -1961,6 +1988,22 @@ describe('review remediation FULL/DELTA execution contract', () => {
         }, deltaContract);
         assert.ok(incomplete.some((entry) => entry.includes('exhaust every assigned delta target')));
         assert.ok(incomplete.some((entry) => entry.includes('only, and must exhaust, prior findings')));
+        assert.ok(incomplete.some((entry) => entry.includes('Expected inspected_prior_finding_ids: [F-002].')));
+
+        // a DELTA report keeps open prior ids and gives new findings unused ids. A renumbered report that
+        // reuses the protected prior id F-001 is refused with the expected ids, whatever verdict it would derive.
+        const declaration = {
+            mode: 'DELTA', contract_sha256: deltaContract.contract_sha256,
+            covered_delta_targets: ['tests/app.test.ts'], inspected_prior_finding_ids: ['F-002']
+        };
+        assert.deepEqual(getReviewerRemediationCoverageViolations(declaration, deltaContract, ['F-002', 'F-003']), []);
+        assert.deepEqual(getReviewerRemediationCoverageViolations(declaration, deltaContract, ['F-001']), [
+            "Finding id 'F-001' belongs to a protected prior finding outside this DELTA; keep the prior id for each inspected "
+            + 'prior finding that remains open (F-002) and give each new finding an id that no prior finding uses '
+            + '(prior ids: F-001, F-002).'
+        ]);
+        assert.deepEqual(getReviewerRemediationCoverageViolations({ ...declaration, mode: 'FULL' },
+            { ...deltaContract, mode: 'FULL' }, ['F-001']).filter((entry) => entry.includes('protected prior finding')), []);
     });
 
     it('rejects missing or duplicate reviewer coverage arrays even when FULL expects empty sets', () => {

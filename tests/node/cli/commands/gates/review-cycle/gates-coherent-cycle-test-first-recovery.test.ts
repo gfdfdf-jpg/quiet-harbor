@@ -181,11 +181,14 @@ async function verifyRetainedCompileFilters(t: TestContext, kind: 'explicit' | '
     await assert.rejects(runRestartCoherentCycleCommand(request), /compile artifact differs from its current native event/u,
         'Changing only artifact metadata cannot launder the wrong native compile.');
     fs.writeFileSync(compilePath, wrongBytes);
+    const additional = kind === 'explicit' ? `node --check ${SOURCE}` : undefined;
     const correctCompile = await runCompileGateCommand({ ...fixture, outputFiltersPath: expectedFilters,
-        commandsPath: path.join(fixture.repoRoot, 'non-authoritative-legacy-commands.md'), emitMetrics: false });
+        commandsPath: path.join(fixture.repoRoot, 'non-authoritative-legacy-commands.md'), compileCommand: additional, emitMetrics: false });
     assert.equal(correctCompile.exitCode, 0, correctCompile.outputLines.join('\n'));
     const correct = JSON.parse(fs.readFileSync(compilePath, 'utf8'));
-    assert.equal(correct.compile_command_source, 'workflow_config', 'The workflow keeps exclusive compile-command authority.');
+    assert.equal(correct.compile_command_source, additional ? 'task_local' : 'workflow_config');
+    assert.deepEqual(correct.compile_commands, additional ? [...forged.compile_commands, additional] : forged.compile_commands,
+        'The authenticated compile preserves the configured checks and includes any additional task build.');
     assert.equal(correct.commands_path, null, 'Legacy commandsPath cannot replace the configured checks.');
     const completed = await runRestartCoherentCycleCommand(request);
     assert.equal(completed.exitCode, 0, completed.outputLines.join('\n'));

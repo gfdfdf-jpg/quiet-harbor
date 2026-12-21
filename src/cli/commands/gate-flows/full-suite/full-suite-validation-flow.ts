@@ -796,6 +796,7 @@ async function runSelectedTaskTestValidation(
             );
             blockedResult.exit_code = result.exit_code;
             blockedResult.out_of_scope_failure_detected = result.out_of_scope_failure_detected;
+            if (result.in_scope_failure_detected) blockedResult.in_scope_failure_detected = true;
             blockedResult.out_of_scope_failure_refs = result.out_of_scope_failure_refs;
             blockedResult.out_of_scope_failed_tests = result.out_of_scope_failed_tests;
             blockedResult.out_of_scope_audit_verdict = result.out_of_scope_audit_verdict;

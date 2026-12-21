@@ -1245,9 +1245,17 @@ export function buildReviewerRemediationCoverageDeclaration(
     };
 }
 
+/** The prior finding ids a DELTA report keeps for open findings, and the ids a new finding must not take. */
+export function formatDeltaFindingIdExpectation(contract: ReviewRemediationReviewContract): string {
+    const reconciliation = contract.finding_reconciliation;
+    return `keep the prior id for each inspected prior finding that remains open (${reconciliation.resolvable_finding_ids.join(', ') || 'none'}) `
+        + `and give each new finding an id that no prior finding uses (prior ids: ${reconciliation.baseline_finding_ids.join(', ') || 'none'}).`;
+}
+
 export function getReviewerRemediationCoverageViolations(
     declaration: unknown,
-    contract: ReviewRemediationReviewContract
+    contract: ReviewRemediationReviewContract,
+    reportedFindingIds: readonly string[] = []
 ): string[] {
     if (!isPlainRecord(declaration)) {
         return ['review_execution evidence declaration is required.'];
@@ -1293,8 +1301,20 @@ export function getReviewerRemediationCoverageViolations(
     }
     if (JSON.stringify(inspectedFindingIds) !== JSON.stringify(expected.inspected_prior_finding_ids)) {
         violations.push(
-            'review_execution evidence may inspect only, and must exhaust, prior findings covered by the current delta.'
+            'review_execution evidence may inspect only, and must exhaust, prior findings covered by the current delta. '
+            + `Expected inspected_prior_finding_ids: [${expected.inspected_prior_finding_ids.join(', ')}].`
         );
+    }
+    // A protected prior finding stays open outside this delta. Reporting another finding under its id would
+    // rebind that id, so the report is refused before any verdict is derived from it.
+    if (contract.mode === 'DELTA') {
+        const protectedIds = new Set(contract.finding_reconciliation.protected_open_finding_ids);
+        for (const findingId of reportedFindingIds.filter((entry) => protectedIds.has(entry))) {
+            violations.push(
+                `Finding id '${findingId}' belongs to a protected prior finding outside this DELTA; `
+                + formatDeltaFindingIdExpectation(contract)
+            );
+        }
     }
     return violations;
 }

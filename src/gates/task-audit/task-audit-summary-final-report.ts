@@ -318,7 +318,7 @@ function formatAggregateAcceptanceLines(closeout: FinalCloseoutArtifact): string
     if (!acceptance) return [];
     const accepted = acceptance.accepted_children.map((child) => child.basis === 'commit'
         ? `${child.task_id} (commit ${child.commit_sha.slice(0, 12)})`
-        : `${child.task_id} (audited no-op)`);
+        : `${child.task_id} (${child.basis === 'native-completion' ? 'native DONE' : 'audited no-op'})`);
     const acceptedIds = new Set(acceptance.accepted_children.map((child) => child.task_id));
     const pending = acceptance.child_task_ids.filter((taskId) => !acceptedIds.has(taskId));
     const lines = [
@@ -328,24 +328,63 @@ function formatAggregateAcceptanceLines(closeout: FinalCloseoutArtifact): string
         `Accepted children: ${accepted.length > 0 ? accepted.join(', ') : 'none proven'}`
     ];
     if (acceptance.status !== 'ACCEPTED' && pending.length > 0) lines.push(`Not yet proven: ${pending.join(', ')}`);
-    lines.push('Basis: each child\'s own completed task and SOURCE provenance; no direct parent review or parent test run is claimed.');
+    const nativeCompletion = acceptance.accepted_children.some(child => child.basis === 'native-completion');
+    lines.push(nativeCompletion
+        ? 'Basis: authenticated native child closeouts; no SOURCE, direct parent review or parent test run is claimed.'
+        : 'Basis: each child\'s own completed task and SOURCE provenance; no direct parent review or parent test run is claimed.');
     return lines.map((line) => (line ? formatFinalUserReportInlineText(line) : line));
 }
 
 function buildFullSuiteResult(closeout: FinalCloseoutArtifact): string {
     const status = String(closeout.workflow?.full_suite_timeout?.status || '').trim();
+    const gate = closeout.workflow?.check_results?.task_test_gate;
+    // A passing artifact without a current-cycle gate pass belongs to another file version: never report it as passed.
+    if (status.toUpperCase() === 'PASSED' && gate !== 'PASS') {
+        return 'latest passing run is not confirmed for the current files';
+    }
     if (status) {
         return status.toLowerCase();
     }
     if (closeout.aggregate_acceptance) {
         return 'no direct parent run; see child acceptance';
     }
-    if (closeout.workflow?.mandatory_full_suite_enabled !== true) {
+    if (gate === 'PASS') return 'passed';
+    if (gate === 'FAIL') return 'failed';
+    if (closeout.workflow?.mandatory_full_suite_enabled === false) {
         return 'not required';
     }
-    return closeout.status === 'READY' && closeout.audit_status === 'PASS'
-        ? 'passed'
-        : 'result unavailable';
+    return 'result unavailable';
+}
+
+const CHECK_GATE_LABELS: Readonly<Record<string, string>> = {
+    PASS: 'passed', FAIL: 'failed', MISSING: 'not confirmed for the current files', NOT_REQUIRED: 'not required'
+};
+
+/**
+ * Build status and selected checks, apart from the task test run. A count appears only when the bounded read saw
+ * every confirmed run; distinct commands are counted once, so a repeated run never adds to the count.
+ */
+function formatCheckResultLines(closeout: FinalCloseoutArtifact): string[] {
+    const results = closeout.workflow?.check_results;
+    const label = closeout.workflow?.full_suite_timeout?.task_selection === true
+        ? 'Additional targeted tests (current files)'
+        : 'Targeted tests (current files)';
+    if (!results) return closeout.aggregate_acceptance ? [] : ['Build: result unavailable', `${label}: result unavailable`];
+    const selected = results.selected_checks;
+    const build = `Build: ${CHECK_GATE_LABELS[results.compile_gate] ?? 'unknown'}`;
+    if (closeout.workflow?.full_suite_timeout?.task_selection === true && selected.status === 'NONE') {
+        return [build];
+    }
+    const summary = selected.status === 'UNAVAILABLE' ? 'unavailable (no current authenticated binding)'
+        : selected.status === 'NONE' ? 'none confirmed for the current files'
+            : selected.count_complete ? `passed, ${selected.commands.length} distinct command(s)` : 'passed (count unavailable)';
+    const section = createFinalUserReportSection();
+    for (const command of selected.commands) appendFinalUserReportSectionEntry(section, () => command);
+    return [
+        build,
+        `${label}: ${summary}`,
+        ...(section.totalEntries > 0 ? formatFinalUserReportSectionEntries(section, 'command').map(entry => `- ${entry}`) : [])
+    ];
 }
 
 function appendExceptionalFullSuiteLines(
@@ -545,6 +584,7 @@ export function formatFinalUserReport(closeout: FinalCloseoutArtifact): string {
         '',
         `Task: ${formatFinalUserReportInlineText(closeout.task_id)}`,
         `Status: ${taskStatus}`,
+        ...(closeout.opened_by ? [`Opened by: ${formatFinalUserReportInlineText(closeout.opened_by)}`] : []),
         '',
         'Reviews:'
     ];
@@ -567,7 +607,11 @@ export function formatFinalUserReport(closeout: FinalCloseoutArtifact): string {
         );
     }
     lines.push('');
-    lines.push(`Test run: ${formatFinalUserReportInlineText(buildFullSuiteResult(closeout))}`);
+    const testResult = formatFinalUserReportInlineText(buildFullSuiteResult(closeout));
+    if (closeout.workflow?.full_suite_timeout?.task_selection) {
+        lines.push('Selected task tests: ' + testResult, 'Full test suite: not confirmed by task selection');
+    } else lines.push('Full test suite: ' + testResult);
+    lines.push(...formatCheckResultLines(closeout));
     lines.push(...formatAggregateAcceptanceLines(closeout));
     pushReportSection(lines, 'Non-blocking findings', findingSections.nonBlocking, 'finding');
     pushReportSection(lines, 'Follow-ups', findingSections.followUps, 'follow-up');

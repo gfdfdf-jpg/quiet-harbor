@@ -2,6 +2,7 @@ import type { ReviewRemediationScopeBoundary } from '../../../../gates/review-re
 export type { ReviewRemediationScopeBoundary } from '../../../../gates/review-remediation/review-remediation-scope-boundary';
 
 export interface RestartCoherentCycleCommandOptions {
+    canLaunchSubagents?: string;
     resumePendingScope?: string;
     allowPlanDrift?: unknown;
     allowPlanDriftReason?: string;
@@ -27,6 +28,7 @@ export interface RestartCoherentCycleCommandOptions {
 }
 
 export interface RestartReviewCycleCommandOptions {
+    canLaunchSubagents?: string;
     allowPlanDrift?: unknown;
     allowPlanDriftReason?: string;
     repoRoot?: string;

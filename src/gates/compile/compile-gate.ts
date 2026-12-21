@@ -12,6 +12,11 @@ import {
 } from '../../core/validation-command-dispatch';
 import { inspectValidationCommand, type ValidationCommandPurpose } from '../../core/validation-command-contract';
 import { isPlainRecord } from '../../core/records';
+import { parseJsonText } from '../../core/json';
+import { invocationFileExists } from '../../core/invocation-file-observation';
+import { readValidationFile } from '../../core/project-validation-identity';
+import { isPathRealpathInsideRoot } from '../../core/paths';
+import { STACK_SIGNALS } from '../../materialization/project-discovery';
 import { countFileLines, stringSha256, normalizePath, joinOrchestratorPath } from '../shared/helpers';
 import { canonicalPathList, pathListSha256 } from '../shared/canonical-path-list';
 import { DEFAULT_GIT_TIMEOUT_MS, spawnSyncWithTimeout } from '../../core/subprocess';
@@ -27,6 +32,7 @@ import {
     deriveGitChangeClassification,
     normalizeGitRepoRelativePath,
     selectGitChangeClassificationLayers,
+    type GitChangeClassificationEvidence,
     type GitChangeClassificationResult,
     type GitChangeClassificationSnapshot,
     type GitChangeLayer
@@ -41,44 +47,222 @@ import {
     resolveAuthenticatedSplitCheckpointPreflightScope
 } from '../split-required/split-checkpoint-scope';
 
-// A transparent multi-root build can miss a newly added module. An opaque build script
-// supplies no evidence about the roots it covers, so leave it to review.
-export function uncoveredCompileRoots(command: string, files: readonly string[]): string | null {
-    if (!command || !files.length) return null;
-    let tokens: string[];
-    try { tokens = parseCommandChain(command).flat().map(token => token.replace(/\\/gu, '/').replace(/^\.\//u, '')); }
-    catch { return null; }
-    const roots = new Set<string>();
-    for (const [index, token] of tokens.entries()) {
-        const dir = /^(?:--prefix|--project-dir|--package-path|-p|-C)$/u.test(token) ? tokens[index + 1]
-            : /^(?:--prefix|--project-dir|--package-path)=/u.test(token) ? token.split('=')[1]
-            : token.replace(/\/(?:pom\.xml|build\.gradle(?:\.kts)?|Cargo\.toml|package\.json|[^/]+\.csproj)$/u, '');
-        if (dir && dir !== '.' && dir !== token) roots.add(dir.replace(/\/+$/u, ''));
+const ADVISORY_MANIFEST_MAX_BYTES = 1024 * 1024;
+
+// Project current, successful gate evidence into advisory commands; this does not authorize any gate.
+export function currentTaskBuildCoverageCommands(options: {
+    preflightSha256: string | null;
+    compileCurrent: boolean;
+    compileDetails?: Record<string, unknown> | null;
+    testCurrent: boolean;
+    testStatus: unknown;
+    testCommand: unknown;
+}): string[] {
+    const compile = options.compileDetails;
+    const commands = options.compileCurrent && options.preflightSha256
+        && compile?.preflight_hash_sha256 === options.preflightSha256
+        && compile.compile_command_source === 'task_local' && compile.status === 'PASSED' && compile.exit_code === 0
+        && Array.isArray(compile.compile_commands)
+        && compile.compile_commands.every(command => typeof command === 'string')
+        ? [...compile.compile_commands] : [];
+    if (options.testCurrent && options.testStatus === 'PASSED' && typeof options.testCommand === 'string')
+        commands.push(options.testCommand);
+    return commands;
+}
+
+// Advisory only: project manifests identify independent roots; a source file's extension alone does not.
+export function uncoveredCompileRoots(command: string | null, files: readonly string[], repoRoot: string,
+    gitChanges: readonly Pick<GitChangeClassificationEvidence['file_classifications'][number], 'path' | 'change_kind'>[] = [],
+    passedTaskCommands: readonly string[] = []): string | null {
+    const updated = new Map<string, boolean>();
+    for (const change of gitChanges) {
+        const added = ['added', 'untracked', 'copied', 'renamed'].includes(change.change_kind);
+        updated.set(change.path, updated.get(change.path) === true || added);
     }
-    if (!roots.size) return null;
-    const stacks: Record<string, string> = { swift: 'Swift', dart: 'Dart', ex: 'Elixir', exs: 'Elixir',
-        java: 'Java', kt: 'Kotlin', scala: 'Scala', cs: '.NET', go: 'Go', rs: 'Rust', cpp: 'C++',
-        ts: 'TypeScript', tsx: 'TypeScript', js: 'JavaScript', py: 'Python', php: 'PHP', rb: 'Ruby' };
-    const missing = new Set<string>();
-    for (const file of files) {
-        const normalized = file.replace(/\\/gu, '/');
-        const root = normalized.split('/')[0];
-        const stack = stacks[path.posix.extname(normalized).slice(1)];
-        if (!stack || !normalized.includes('/') || !root || ['src', 'test', 'tests', 'scripts'].includes(root)) continue;
-        if ([...roots].some(dir => normalized.startsWith(dir + '/'))) continue;
-        const parts = normalized.split('/');
-        const depth = Math.max(1, ...[...roots].map(dir => {
-            const segments = dir.split('/');
-            const mismatch = segments.findIndex((part, index) => part !== parts[index]);
-            return mismatch + 1;
-        }));
-        const moduleRoot = parts.slice(0, Math.min(depth, parts.length - 1)).join('/');
-        const gradlePath = ':' + moduleRoot.replaceAll('/', ':') + ':';
-        if (tokens.some(token => token === moduleRoot || token.startsWith(moduleRoot + '/') || token.startsWith(gradlePath))) continue;
-        missing.add(stack + ' (' + moduleRoot + ')');
-    }
-    return missing.size ? 'Compile command does not name changed roots: ' + [...missing].join(', ')
-        + '. Check coverage and update with garda workflow set --target-root "." --compile-gate-command "<command>".' : null;
+    const manifestText = (root: string, marker: string): string =>
+        readValidationFile(repoRoot, path.posix.join(root, marker), ADVISORY_MANIFEST_MAX_BYTES).bytes.toString('utf8');
+    const manifestAt = (root: string, marker = 'package.json'): Record<string, unknown> | null => {
+        try {
+            const value = parseJsonText(manifestText(root, marker));
+            return isPlainRecord(value) ? value : null;
+        } catch { return null; }
+    };
+    const localProjectFile = (root: string, file: string): boolean => {
+        const project = path.join(repoRoot, root);
+        const candidate = path.join(project, file);
+        return isPathRealpathInsideRoot(repoRoot, candidate) && isPathRealpathInsideRoot(project, candidate)
+            && invocationFileExists(candidate);
+    };
+    const buildScript = /^(?:build|compile|typecheck)(?::.*)?$/u;
+    const applications = files.flatMap(file => {
+        const manifest = normalizeGitRepoRelativePath(file);
+        if (!manifest || updated.get(manifest) === false) return [];
+        const stack = STACK_SIGNALS.find(signal => signal.pattern.test(manifest));
+        if (!stack || ['Containerization', 'TypeScript'].includes(stack.name)
+            || /(?:^|\/)(?:requirements[^/]*\.txt|settings\.gradle(?:\.kts)?)$/u.test(manifest)) return [];
+        const root = path.posix.dirname(manifest);
+        const marker = path.posix.basename(manifest);
+        if (marker === 'package.json') {
+            const pkg = manifestAt(root);
+            // An uninspectable manifest stays unconfirmed. Script names alone do not identify an application.
+            if (pkg) {
+                const hasEntry = ['bin', 'main', 'exports'].some(key => {
+                    const value = pkg[key];
+                    return (typeof value === 'string' && !!value.trim())
+                        || (isPlainRecord(value) && Object.keys(value).length > 0)
+                        || (key === 'exports' && Array.isArray(value) && value.some(item =>
+                            typeof item === 'string' && !!item.trim()));
+                });
+                if (!hasEntry && !['index.js', 'index.html', 'server.js'].some(entry => localProjectFile(root, entry))) {
+                    const scripts = pkg.scripts;
+                    const namesLocalEntry = isPlainRecord(scripts) && [scripts.start, scripts.dev].some(script => {
+                        if (typeof script !== 'string') return false;
+                        try {
+                            const steps = parsePackageRunnerCommand(script);
+                            if (steps.length !== 1 || steps[0].length < 2 || steps[0][0] !== 'node'
+                                || steps[0][1].startsWith('-')) return false;
+                            const entry = normalizeGitRepoRelativePath(steps[0][1]);
+                            return entry !== null && localProjectFile(root, entry);
+                        } catch { return false; }
+                    });
+                    if (!namesLocalEntry) return [];
+                }
+            }
+        }
+        let cargoCoverageUnconfirmed = false;
+        if (marker === 'Cargo.toml') {
+            try {
+                // Read only literal labels. An escaped key needs TOML semantics, not an affirmative inference.
+                const tokens = [
+                    /^[\t ]*\[[\t ]*(?:(package|"package"|'package')[\t ]*\]|(workspace|"workspace"|'workspace')[\t ]*(?:\]|[.][^\r\n]*\]))[\t ]*(?:#.*)?$/u,
+                    /^[\t ]*(?:(package|"package"|'package')|(workspace|"workspace"|'workspace'))[\t ]*(?:\.|=[\t ]*\{)/u,
+                    /^[\t ]*(?:\[[\t ]*)?("(?:\\[^\r\n]|[^"\\\r\n])*")[\t ]*(?=[.\]=])/u,
+                    /^[\t ]*\[[^\r\n]*\][\t ]*(?:#.*)?$/u,
+                    /"""(?:\\[\s\S]|[^"\\]|"{1,2}(?!"))*"{3,5}|'''[\s\S]*?'{3,5}/u,
+                    /"""|'''|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*/u
+                ].map(pattern => pattern.source).join('|');
+                let explicitPackage = false;
+                let packageKeySeen = false;
+                let workspace = false;
+                let opaque = false;
+                let topLevel = true;
+                for (const [token, packageHeader, workspaceHeader, packageKey, workspaceKey, quotedKey] of
+                    manifestText(root, marker).matchAll(new RegExp(tokens, 'gmu'))) {
+                    if (token === '"""' || token === "'''") { opaque = true; break; }
+                    const table = token.trimStart().startsWith('[');
+                    explicitPackage ||= Boolean(packageHeader);
+                    packageKeySeen ||= topLevel && Boolean(packageKey);
+                    workspace ||= Boolean(workspaceHeader) || (topLevel && Boolean(workspaceKey));
+                    opaque ||= (topLevel || table) && quotedKey?.includes('\\') === true;
+                    if (table) topLevel = false;
+                }
+                if (!explicitPackage && !packageKeySeen && !opaque) return [];
+                cargoCoverageUnconfirmed = !explicitPackage || workspace || opaque;
+            } catch { cargoCoverageUnconfirmed = true; }
+        }
+        return [{ manifest, marker, root, stack: stack.name, cargoCoverageUnconfirmed }];
+    });
+    if (!applications.length) return null;
+    const rootManifest = manifestAt('.') ?? {};
+    // A package script name is not proof: confirm only a literal local compiler/build invocation.
+    const localPackageCompile = (script: unknown, root: string): boolean => {
+        try {
+            const first = Array.isArray(script) ? script
+                : typeof script === 'string' ? parsePackageRunnerCommand(script)[0] : undefined;
+            if (first?.[0] !== 'tsc' || !first.slice(1).every(arg => arg === '--noEmit')) return false;
+            const config = manifestAt(root, 'tsconfig.json');
+            if (!config || config.extends !== undefined || config.references !== undefined
+                || (isPlainRecord(config.compilerOptions) && config.compilerOptions.noCheck === true)) return false;
+            // Explicit files are not changed by include/exclude globs; require the declared entry itself.
+            const main = manifestAt(root)?.main;
+            const entry = typeof main === 'string' ? main.replace(/^\.\//u, '') : '';
+            return /\.(?:tsx?|mts|cts)$/u.test(entry) && !/\.d\.(?:ts|mts|cts)$/u.test(entry)
+                && normalizeGitRepoRelativePath(entry) === entry && localProjectFile(root, entry)
+                && Array.isArray(config.files) && config.files.every(input =>
+                    typeof input === 'string' && normalizeGitRepoRelativePath(input) !== null)
+                && config.files.some(input => input.replace(/^\.\//u, '') === entry);
+        } catch { return false; }
+    };
+    const covers = (text: string, app: typeof applications[number], expandRootScript = true): boolean => {
+        const { manifest, marker, root } = app;
+        let steps: string[][];
+        try { steps = expandRootScript ? parseCommandChain(text) : parsePackageRunnerCommand(text); } catch { return false; }
+        return (expandRootScript ? steps : steps.slice(0, 1)).some(step => {
+            const [executable, ...args] = step;
+            const runner = executable.replace(/\.(?:cmd|exe)$/u, '');
+            const exact = (...expected: string[]) => args.length === expected.length
+                && expected.every((argument, index) => args[index] === argument);
+            if (runner === 'tsc' && root === '.' && marker === 'package.json')
+                return localPackageCompile(step, root);
+            if (runner === 'npm') {
+                // Consume only the documented shapes; extra flags or script operands remain unconfirmed.
+                const operands: string[] = [];
+                const dirs: string[] = [];
+                let all = false;
+                let pretest = false;
+                for (let index = 0; index < args.length; index += 1) {
+                    const arg = args[index];
+                    if (arg === '--prefix') {
+                        const value = args[++index];
+                        if (!value || value.startsWith('-') || operands.length) return false;
+                        dirs.push(value);
+                    } else if (arg === '--workspaces') all = true;
+                    else if (arg === '--ignore-scripts=false' && !operands.length) pretest = true;
+                    else if (arg === '--ignore-scripts' || arg === '--ignore-scripts=true') pretest = false;
+                    else if (arg.startsWith('-')) return false;
+                    else operands.push(arg);
+                }
+                const script = operands.length === 2 && operands[0] === 'run' ? operands[1]
+                    : operands.length === 1 && operands[0] === 'test' ? 'test' : '';
+                if (!script) return false;
+                const child = marker === 'package.json' ? manifestAt(root) ?? {} : {};
+                const scriptText = isPlainRecord(child.scripts) ? child.scripts[script] : undefined;
+                const hasBuild = buildScript.test(script) && typeof scriptText === 'string' && localPackageCompile(scriptText, root);
+                if (dirs.length) return !all && hasBuild && dirs.every(dir => dir === root || dir === root + '/');
+                if (all) {
+                    const patterns = isPlainRecord(rootManifest.workspaces) ? rootManifest.workspaces.packages : rootManifest.workspaces;
+                    try {
+                        return hasBuild && Array.isArray(patterns)
+                            && patterns.every(pattern => typeof pattern === 'string' && !pattern.startsWith('!'))
+                            && patterns.some(pattern => path.posix.matchesGlob(root, pattern.replace(/^\.\//u, '')));
+                    } catch { return false; }
+                }
+                if (root === '.' && hasBuild) return true;
+                const scripts = rootManifest.scripts;
+                return expandRootScript && isPlainRecord(scripts)
+                    && typeof scripts[script] === 'string' && !!scripts[script].trim()
+                    && [scripts[script], ...(pretest && script === 'test' ? [scripts.pretest] : [])]
+                        .some(value => typeof value === 'string' && covers(value, app, false));
+            }
+            // Native tools are recognized only in transparent, exact forms.
+            if (runner === 'swift' && marker === 'Package.swift')
+                return (root === '.' && exact('build')) || exact('build', '--package-path', root);
+            if (runner === 'cargo' && marker === 'Cargo.toml')
+                return root !== '.' && !app.cargoCoverageUnconfirmed
+                    && ['build', 'check'].some(goal => exact(goal, '--manifest-path', manifest));
+            if (/^mvnw?$/u.test(runner) && marker === 'pom.xml')
+                return ['compile', 'test-compile', 'test'].some(goal =>
+                    (root === '.' && exact(goal)) || exact('-f', manifest, goal));
+            if (/^gradlew?(?:\.bat)?$/u.test(runner) && /^build\.gradle(?:\.kts)?$/u.test(marker))
+                return ['build', 'assemble', 'classes'].some(goal =>
+                    (root === '.' && exact(goal)) || exact('-p', root, goal));
+            return runner === 'dotnet' && /\.(?:slnx?|csproj|fsproj|vbproj)$/u.test(marker) && exact('build', manifest);
+        });
+    };
+    const missing = applications.filter(app => !covers(command ?? '', app));
+    if (!missing.length) return null;
+    const names = (roots: typeof applications): string => [...new Set(roots.map(({ root, stack }) => stack + ' (' + root.replace(
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character => '\\u{' + character.codePointAt(0)!.toString(16) + '}') + ')'))].join(', ');
+    const taskOnly = missing.filter(app => passedTaskCommands.some(passed => covers(passed, app)));
+    return 'Configured build coverage is unconfirmed for ' + names(missing) + '. '
+        + (taskOnly.length ? 'Successful build coverage for this task only: ' + names(taskOnly) + '. ' : '')
+        + 'Check workspace scripts and builds run before tests; do not repeat an already completed build. '
+        + (passedTaskCommands.length === 0
+            ? 'Only if coverage is missing, use compile-gate --compile-command "<additional-build-command>". This also runs the configured build again. '
+            : taskOnly.length < missing.length
+                ? 'Check the successful task commands for ' + names(missing.filter(app => !taskOnly.includes(app))) + '. Build only modules still missing. '
+                : '')
+        + 'If needed, update with garda workflow set --target-root "." --compile-gate-command "<command>".';
 }
 
 /**
@@ -166,10 +350,29 @@ export function taskCompileDeclaration(command: unknown, notApplicableReason: un
         return { kind: 'not_applicable', reason };
     }
     if (!declared) return null;
-    if (configuredCommand && configuredCommand !== UNCONFIGURED_COMPILE_GATE_COMMAND && declared !== configuredCommand)
-        throw new Error(`A configured mandatory compile command cannot be replaced by a task-local command. Run compile-gate with --compile-command ${JSON.stringify(configuredCommand)}, or omit --compile-command to use it.`);
     validateCompileGateCommand(declared, 'task-local compile declaration');
     return { kind: 'command', command: declared };
+}
+
+/** A task declaration extends the shared compile command when one is configured. */
+export function taskCompileCommands(configuredCommand: string | null, declaration: TaskCompileDeclaration | null): string[] {
+    if (declaration?.kind === 'not_applicable') return [];
+    const configured = configuredCommand === UNCONFIGURED_COMPILE_GATE_COMMAND ? null : configuredCommand;
+    return [...new Set([configured, declaration?.command].filter((command): command is string => !!command))];
+}
+
+/** Coherent recovery must authenticate the complete mandatory and task-local command list. */
+export function hasConfiguredCompileAuthority(details: Record<string, unknown>, configuredCommand: string | null): boolean {
+    if (!configuredCommand || configuredCommand === UNCONFIGURED_COMPILE_GATE_COMMAND || !Array.isArray(details.compile_commands)) return false;
+    const declaration = details.compile_declaration;
+    if (details.compile_command_source === 'workflow_config')
+        return declaration == null && details.compile_commands.length === 1 && details.compile_commands[0] === configuredCommand;
+    if (details.compile_command_source !== 'task_local' || !isPlainRecord(declaration)
+        || declaration.kind !== 'command' || typeof declaration.command !== 'string') return false;
+    try {
+        const expected = taskCompileCommands(configuredCommand, taskCompileDeclaration(declaration.command, undefined, configuredCommand));
+        return expected.length === details.compile_commands.length && expected.every((command, index) => command === (details.compile_commands as unknown[])[index]);
+    } catch { return false; }
 }
 
 /** Reuse only the declaration from authenticated native history, then execute it again.
@@ -188,7 +391,8 @@ export function retainedTaskCompileDeclaration(events: readonly Readonly<Record<
         if (details.compile_command_source !== 'task_local') return null;
         if (declaration.kind === 'command' && typeof declaration.command === 'string')
             return taskCompileDeclaration(declaration.command, undefined, configuredCommand);
-        if (declaration.kind === 'not_applicable' && typeof declaration.reason === 'string')
+        if (declaration.kind === 'not_applicable' && typeof declaration.reason === 'string'
+            && (!configuredCommand || configuredCommand === UNCONFIGURED_COMPILE_GATE_COMMAND))
             return taskCompileDeclaration(undefined, declaration.reason, configuredCommand);
         return null;
     }

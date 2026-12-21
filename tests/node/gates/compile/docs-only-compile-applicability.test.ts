@@ -74,6 +74,43 @@ it('navigator retries the retained task-local compile after an actual failure wi
     } finally { removeTempRepoWithRetry(f.root); }
 });
 
+it('runs both builds and retains an additional task build across a failed compile and refreshed preflight', async () => {
+    const f = fixture(['src/app.ts']);
+    try {
+        const runtime = path.join(f.root, 'garda-agent-orchestrator/runtime');
+        const marker = path.join(runtime, 'additional-compile-ran');
+        const fail = path.join(runtime, 'additional-compile-fail');
+        const runner = 'garda-agent-orchestrator/runtime/additional-compile.cjs';
+        fs.writeFileSync(path.join(f.root, runner), `const fs = require('node:fs');
+            fs.appendFileSync(${JSON.stringify(marker)}, 'ran\\n');
+            if (fs.existsSync(${JSON.stringify(fail)})) process.exit(4);`);
+        const additional = `node ${runner}`;
+
+        fs.writeFileSync(f.fail, 'fail');
+        const failedRequired = await f.run({ compileCommand: additional });
+        assert.notEqual(failedRequired.exitCode, 0);
+        assert.equal(fs.existsSync(marker), false, 'A successful additional build cannot replace a failed configured build');
+        assert.deepEqual(f.evidence().compile_commands, [f.command, additional]);
+
+        fs.unlinkSync(f.fail);
+        fs.writeFileSync(fail, 'fail');
+        const failedAdditional = await f.run();
+        assert.notEqual(failedAdditional.exitCode, 0);
+        assert.equal(fs.existsSync(marker), true);
+        assert.deepEqual(f.evidence().compile_commands, [f.command, additional]);
+
+        fs.unlinkSync(fail);
+        fs.appendFileSync(path.join(f.root, 'src/app.ts'), 'fixed\n');
+        const refreshedPreflight = f.refresh();
+        const retried = await f.run({ preflightPath: refreshedPreflight });
+        assert.equal(retried.exitCode, 0, retried.outputLines.join('\n'));
+        assert.deepEqual(f.evidence().compile_commands, [f.command, additional]);
+        assert.equal(f.evidence().invocation_executions.length, 2);
+        assert.equal(fs.readFileSync(f.marker, 'utf8'), 'ran\nran\nran\n');
+        assert.equal(fs.readFileSync(marker, 'utf8'), 'ran\nran\n');
+    } finally { removeTempRepoWithRetry(f.root); }
+});
+
 it('still refuses task-local N/A after a required compile actually failed', async () => {
     const f = fixture(['src/app.ts'], false);
     try {
@@ -128,18 +165,21 @@ for (const configured of [true, false]) it(`records bound docs-only evidence wit
 for (const file of ['src/app.ts', 'docs/build.json', 'product/unknown.zsrc']) it(`keeps configured compilation mandatory when ${file} changes`, async () => {
     const f = fixture(['docs/guide.md', file]);
     try {
-        for (const options of [{ compileNotApplicableReason: 'Only documentation has changed in this task.' },
-            { compileCommand: 'node --check docs/guide.md' }]) {
-            const refused = await f.run(options);
-            assert.equal(refused.exitCode, EXIT_GATE_FAILURE, refused.outputLines.join('\n'));
-            assert.match(refused.outputLines.join('\n'), /configured mandatory compile command/iu);
-            assert.equal(fs.existsSync(f.marker), false);
-        }
+        const refused = await f.run({ compileNotApplicableReason: 'Only documentation has changed in this task.' });
+        assert.equal(refused.exitCode, EXIT_GATE_FAILURE, refused.outputLines.join('\n'));
+        assert.match(refused.outputLines.join('\n'), /configured mandatory compile command/iu);
+        assert.equal(fs.existsSync(f.marker), false);
         const result = await f.run();
         assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
         assert.equal(fs.existsSync(f.marker), true);
         assert.equal(f.evidence().compile_applicability.kind, 'applicable');
         assert.equal(f.evidence().invocation_executions.length, 1);
+        const extra = 'node --check garda-agent-orchestrator/runtime/compile-probe.cjs';
+        const extended = await f.run({ compileCommand: extra });
+        assert.equal(extended.exitCode, 0, extended.outputLines.join('\n'));
+        assert.deepEqual(f.evidence().compile_commands, [f.command, extra]);
+        assert.equal(f.evidence().invocation_executions.length, 2);
+        assert.equal(fs.readFileSync(f.marker, 'utf8'), 'ran\nran\n');
     } finally { removeTempRepoWithRetry(f.root); }
 });
 

@@ -414,6 +414,27 @@ test('reviewer instructions and the JSON example explain ordinary and reserved f
     const { reviewer_notes: notes } = JSON.parse(buildReviewerFindingsOutputTemplateJson(options));
     assert.match(notes[0], /Active finding object shape: \{"id":"F-001"/u);
     assert.equal(notes[1], rule);
+    assert.doesNotMatch(prompt, /Do not renumber prior findings/u);
+});
+
+test('DELTA reviewer instructions name the prior finding ids to keep and the ids new findings must avoid', () => {
+    const coverageContract = buildReviewCoverageContract({ reviewType: 'code', changedFiles: ['src/example.ts'] });
+    const reviewExecutionContract = {
+        ...INITIAL_REVIEW_EXECUTION_CONTRACT,
+        mode: 'DELTA' as const,
+        finding_reconciliation: {
+            ...INITIAL_REVIEW_EXECUTION_CONTRACT.finding_reconciliation,
+            baseline_finding_ids: ['F-001', 'F-002', 'F-003'],
+            resolvable_finding_ids: ['F-002', 'F-003'],
+            protected_open_finding_ids: ['F-001']
+        }
+    };
+    const prompt = buildReviewerFindingsPromptContractMarkdown({
+        taskId: 'T-979-1', reviewType: 'code', reviewContextSha256: HASH_A, treeStateSha256: HASH_B,
+        coverageContract, reviewExecutionContract
+    });
+    assert.ok(prompt.includes('Do not renumber prior findings: keep the prior id for each inspected prior finding that remains open '
+        + '(F-002, F-003) and give each new finding an id that no prior finding uses (prior ids: F-001, F-002, F-003).'), prompt);
 });
 
 test('ordinary finding ids accept F-001 through F-999 and reject F-000 without renumbering', () => {

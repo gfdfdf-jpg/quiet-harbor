@@ -83,6 +83,7 @@ export interface AssertTaskModeProtectedEntryAllowedOptions {
     allowedDirtyWorkflowConfigFiles?: unknown;
     taskQueueMetadata: TaskQueueMetadataForProtectedEntry | null;
     protectedContinuation?: ProtectedTaskContinuation | null;
+    continuationFiles?: string[];
     inheritedWorkspaceFiles?: string[];
 }
 
@@ -374,7 +375,7 @@ export function assertTaskModeProtectedEntryAllowed(input: AssertTaskModeProtect
     }
 
     const continuationVerified = isVerifiedProtectedTaskContinuation(input.protectedContinuation, {
-        repoRoot, taskId, plannedChangedFiles, orchestratorWork, workflowConfigWork,
+        repoRoot, taskId, plannedChangedFiles: input.continuationFiles ?? plannedChangedFiles, orchestratorWork, workflowConfigWork,
         taskSummary: String(options.taskSummary || ''), provider: String(options.provider || ''), routedTo: String(options.routedTo || '')
     });
     if ((orchestratorWork || workflowConfigWork) && !continuationVerified) {

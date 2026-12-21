@@ -2266,7 +2266,9 @@ export function validateReviewFindingsReport(
         }
         violations.push(...getReviewerRemediationCoverageViolations(
             reviewExecution,
-            expectedReviewExecutionContract
+            expectedReviewExecutionContract,
+            // F-000 is the reserved evidence marker, not a numbered finding that a prior id can bind.
+            findings ? Object.values(findings).flat().map((finding) => finding.id).filter((id) => id !== 'F-000') : []
         ));
     }
     const residualRisks = parseResidualRisks(value.residual_risks, violations);

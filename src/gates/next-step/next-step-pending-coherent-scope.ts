@@ -23,7 +23,8 @@ export function resolvePendingCoherentScopeRoute(input: {
         return {
             status: 'BLOCKED', nextGate: 'restart-coherent-cycle',
             title: 'Resume the approved coherent scope restart.',
-            reason: 'The admitted scope expansion is waiting for its original recovery request to finish.',
+            reason: 'Resume the existing scope without requesting approval again. If a handshake is needed, append '
+                + '--can-launch-subagents yes or no according to your current session.',
             commands: [attachNextStepCommandExecution(buildCommand('Resume pending scope restart', resume), 'agent')]
         };
     } catch (error) {

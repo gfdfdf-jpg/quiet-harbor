@@ -149,7 +149,7 @@ test('built-in skill pack lifecycle installs, validates, lists, and removes pack
     }
 });
 
-test('addSkillPack synchronizes optional review capabilities for installed specialist skills', () => {
+test('built-in reviews remain available across pack changes and preserve workspace opt-outs', () => {
     const repoRoot = findRepoRoot();
     const bundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gao-skills-'));
 
@@ -163,6 +163,9 @@ test('addSkillPack synchronizes optional review capabilities for installed speci
         fs.copyFileSync(path.join(repoRoot, 'template', 'config', 'review-capabilities.json'), getReviewCapabilitiesConfigPath(bundleRoot));
         writeSkillsIndex(bundleRoot);
 
+        const defaults = syncReviewCapabilities(bundleRoot).capabilities;
+        assert.equal(Object.keys(defaults).length, 9);
+        assert.ok(Object.values(defaults).every(value => value === true));
         const qualityResult = addSkillPack(bundleRoot, 'quality-architecture');
         assert.equal(qualityResult.reviewCapabilities!.api, true);
         assert.equal(qualityResult.reviewCapabilities!.test, true);
@@ -179,10 +182,16 @@ test('addSkillPack synchronizes optional review capabilities for installed speci
         assert.equal(persistedCapabilities.dependency, true);
 
         const removeResult = removeSkillPack(bundleRoot, 'quality-architecture');
-        assert.equal(removeResult.reviewCapabilities!.api, false);
+        assert.equal(removeResult.reviewCapabilities!.api, true);
         // The baseline test-review skill keeps the test lane available without the optional pack.
         assert.equal(removeResult.reviewCapabilities!.test, true);
-        assert.equal(removeResult.reviewCapabilities!.performance, false);
+        assert.equal(removeResult.reviewCapabilities!.performance, true);
+        assert.equal(removeSkillPack(bundleRoot, 'devops-k8s').reviewCapabilities!.infra, true);
+        fs.writeFileSync(getReviewCapabilitiesConfigPath(bundleRoot), JSON.stringify({
+            ...defaults, performance: false, infra: false
+        }));
+        assert.equal(addSkillPack(bundleRoot, 'quality-architecture').reviewCapabilities!.performance, false);
+        assert.equal(addSkillPack(bundleRoot, 'devops-k8s').reviewCapabilities!.infra, false);
         assert.equal(removeResult.reviewCapabilities!.dependency, true);
     } finally {
         fs.rmSync(bundleRoot, { recursive: true, force: true });

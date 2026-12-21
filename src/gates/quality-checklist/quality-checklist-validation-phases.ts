@@ -38,6 +38,35 @@ export interface QualityValidationPhases {
     execution_kind?: 'task-command';
 }
 
+const EXECUTION_PHASE_MEANINGS: Readonly<Record<ExecutionObservation, string>> = Object.freeze({
+    PENDING: 'no run of the selected cases is recorded for the current preflight yet. Garda waits for that run through '
+        + 'gate run-intermediate-command; after it, rerun next-step: this record then goes stale and the checklist is '
+        + 'recorded again with the observed execution',
+    OBSERVED: 'the selected cases ran on the current preflight and their output is retained. This proves execution only, '
+        + 'not what each case checks',
+    REJECTED: 'the recorded run does not count. Garda waits for a genuine fresh run of the selected cases; rerun next-step '
+        + 'for the exact step'
+});
+
+/**
+ * What the recorded phases mean for the agent: what is ready and what Garda still waits for. The checklist never
+ * resolves the semantic phase, so its PENDING_VALIDATION status is never a final PASS, not even after the review.
+ */
+export function describeQualityValidationPhases(phases: QualityValidationPhases): string[] {
+    const structural = phases.structural === 'BOUND'
+        ? 'the source/case references of the trust-boundary matrix are bound to the current preflight'
+        : 'nothing: the source/case references of the trust-boundary matrix are invalid; correct the checklist answers';
+    return [
+        `ValidationPhases: structural=${phases.structural}; execution=${phases.execution}; semantic=${phases.semantic}`,
+        `ValidationReady: ${structural}.`,
+        `ValidationExecution: ${EXECUTION_PHASE_MEANINGS[phases.execution]}.`,
+        'ValidationAwaits: the independent review must still confirm what each selected case proves. It records that '
+            + 'in its own review result; this checklist keeps semantic=PENDING_INDEPENDENT_REVIEW and status '
+            + 'PENDING_VALIDATION, also after the review, so it is not a final PASS. If the preflight or a selected source '
+            + 'changes, this record goes stale: rerun next-step and record the checklist again.'
+    ];
+}
+
 interface QualityValidationPhaseInspectionOptions {
     repoRoot: string; taskId: string; preflight: Record<string, unknown>;
     preflightSha256: string | null; matrixRequired: boolean; matrix: unknown; inspection?: ValidationEvidenceInspection;

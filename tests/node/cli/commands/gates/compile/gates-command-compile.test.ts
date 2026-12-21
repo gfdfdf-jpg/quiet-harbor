@@ -781,6 +781,39 @@ describe('cli/commands/gates compile and post-preflight', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
+    it('ends failed multi-step compile output with the failed step, first error and log path', async () => {
+        const repoRoot = createTempRepo();
+        const taskId = 'T-901-compile-fail-summary';
+        seedTaskQueue(repoRoot, taskId);
+        seedInitAnswers(repoRoot);
+        const typecheck = writeCompileFixture(repoRoot, "console.log('types ok')");
+        const buildRelative = 'garda-agent-orchestrator/runtime/compile-build-fixture.cjs';
+        fs.writeFileSync(path.join(repoRoot, buildRelative), [
+            "console.error('Error: Missing required environment variable DATABASE_URL (password=direct-secret)');",
+            "for (let i = 0; i < 45; i++) console.error('    at frame' + i + ' (build.cjs:' + i + ':1)');",
+            'process.exit(1);'
+        ].join('\n') + '\n', 'utf8');
+        writeWorkflowConfig(repoRoot, { compile_gate: { command: `${typecheck} && node ${buildRelative}` } });
+        const preflightPath = writePreflight(repoRoot, taskId);
+        assert.equal(runEnterTaskMode({ repoRoot, taskId, taskSummary: 'Summarize failed compile step' }).exitCode, 0);
+        assert.equal(loadTaskEntryRulePack(repoRoot, taskId).exitCode, 0);
+        runHandshakeForTask(repoRoot, taskId);
+        runShellSmokeForTask(repoRoot, taskId);
+        assert.equal(loadPostPreflightRulePack(repoRoot, taskId, preflightPath).exitCode, 0);
+
+        const result = await runCompileGateCommand({ repoRoot, taskId, preflightPath,
+            outputFiltersPath: path.resolve('live/config/output-filters.json'), emitMetrics: false });
+
+        const compileOutputPath = path.join(getReviewsRoot(repoRoot), `${taskId}-compile-output.log`).replace(/\\/g, '/');
+        const lastLine = String(result.outputLines.at(-1)).replace(/\\/g, '/');
+        assert.equal(result.exitCode, EXIT_GATE_FAILURE);
+        assert.match(lastLine, /^CompileFailure: step 2\/2 `node garda-agent-orchestrator\/runtime\/compile-build-fixture\.cjs` exited with code 1; first error: Error: Missing required environment variable DATABASE_URL/);
+        assert.ok(lastLine.endsWith(`; full log: ${compileOutputPath}`));
+        assert.equal(result.outputLines.join('\n').includes('direct-secret'), false);
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
+
     it('surfaces infra recovery hints for Testcontainers Docker environment failures', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-compile-infra-hint';
@@ -1655,7 +1688,7 @@ describe('cli/commands/gates compile and post-preflight', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('fails compile gate with explicit unsafe parallelism guidance for a custom task-mode path when a newer preflight supersedes POST_PREFLIGHT rule-pack evidence', async () => {
+    it('identifies stale POST_PREFLIGHT evidence after sequential refresh with a custom task-mode path', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-post-preflight-overlap-custom-task-mode';
         const appPath = path.join(repoRoot, 'src', 'app.ts');
@@ -1719,11 +1752,14 @@ describe('cli/commands/gates compile and post-preflight', () => {
 
         assert.equal(result.exitCode, EXIT_GATE_FAILURE);
         assert.equal(result.outputLines[0], 'COMPILE_GATE_FAILED');
-        assert.ok(result.outputLines.some((line) => line.includes('Unsafe same-task overlap detected')));
+        const output = result.outputLines.join('\n');
+        assert.match(output, /Stale POST_PREFLIGHT rule-pack binding.*RULE_PACK_LOADED.*latest PREFLIGHT_CLASSIFIED/u);
+        assert.match(output, /Re-run load-rule-pack --stage POST_PREFLIGHT after classify-change completes, then rerun compile-gate/u);
+        assert.doesNotMatch(output, /overlap detected/iu);
         assertGateChainDecision(result.outputLines, {
             edgeId: 'post-preflight-rules-to-compile',
             status: 'block',
-            reason: 'Do not parallelize classify-change, load-rule-pack --stage POST_PREFLIGHT, and compile-gate',
+            reason: 'POST_PREFLIGHT RULE_PACK_LOADED is not newer than the latest PREFLIGHT_CLASSIFIED',
             remediation: 'node bin/garda.js gate load-rule-pack --task-id'
         });
         assertCompileFailureIncludesNextStepHint(result.outputLines);
@@ -1896,7 +1932,7 @@ describe('cli/commands/gates compile and post-preflight', () => {
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });
 
-    it('fails compile gate with explicit unsafe parallelism guidance when a newer preflight supersedes POST_PREFLIGHT rule-pack evidence', async () => {
+    it('rejects stale POST_PREFLIGHT evidence after sequential refresh and accepts rules for the current preflight', async () => {
         const repoRoot = createTempRepo();
         const taskId = 'T-901-post-preflight-overlap';
         const appPath = path.join(repoRoot, 'src', 'app.ts');
@@ -1953,14 +1989,38 @@ describe('cli/commands/gates compile and post-preflight', () => {
 
         assert.equal(result.exitCode, EXIT_GATE_FAILURE);
         assert.equal(result.outputLines[0], 'COMPILE_GATE_FAILED');
-        assert.ok(result.outputLines.some((line) => line.includes('Unsafe same-task overlap detected')));
+        const output = result.outputLines.join('\n');
+        assert.match(output, /Stale POST_PREFLIGHT rule-pack binding.*RULE_PACK_LOADED.*latest PREFLIGHT_CLASSIFIED/u);
+        assert.match(output, /Re-run load-rule-pack --stage POST_PREFLIGHT after classify-change completes, then rerun compile-gate/u);
+        assert.doesNotMatch(output, /overlap detected/iu);
         assertGateChainDecision(result.outputLines, {
             edgeId: 'post-preflight-rules-to-compile',
             status: 'block',
-            reason: 'Do not parallelize classify-change, load-rule-pack --stage POST_PREFLIGHT, and compile-gate',
+            reason: 'POST_PREFLIGHT RULE_PACK_LOADED is not newer than the latest PREFLIGHT_CLASSIFIED',
             remediation: 'node bin/garda.js gate load-rule-pack --task-id'
         });
         assertCompileFailureIncludesNextStepHint(result.outputLines);
+
+        assert.equal(loadPostPreflightRulePack(repoRoot, taskId, refreshedPreflightPath).exitCode, 0);
+        const refreshed = await runCompileGateCommand({
+            repoRoot, taskId, preflightPath: refreshedPreflightPath, commandsPath, outputFiltersPath, emitMetrics: false
+        });
+        assert.equal(refreshed.exitCode, 0, refreshed.outputLines.join('\n'));
+
+        const latestPath = runExplicitPreflight(
+            repoRoot, taskId, 'Reject stale POST_PREFLIGHT rule-pack after a newer preflight cycle',
+            ['src/app.ts', 'src/security/auth.ts'], `${taskId}-current-preflight.json`
+        );
+        assert.notEqual(latestPath, refreshedPreflightPath);
+        const superseded = await runCompileGateCommand({
+            repoRoot, taskId, preflightPath: refreshedPreflightPath, commandsPath, outputFiltersPath, emitMetrics: false
+        });
+        assert.equal(superseded.exitCode, EXIT_GATE_FAILURE);
+        const supersededOutput = superseded.outputLines.join('\n');
+        assert.match(supersededOutput, /is not the latest PREFLIGHT_CLASSIFIED evidence/u);
+        assert.ok(supersededOutput.includes(path.basename(latestPath)), supersededOutput);
+        assert.match(supersededOutput, /Use the latest preflight artifact.*load-rule-pack.*compile-gate/u);
+        assert.doesNotMatch(supersededOutput, /parallel same-task overlap|overlap detected/iu);
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

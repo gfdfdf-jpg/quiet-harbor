@@ -272,6 +272,9 @@ async function recordedRejection(t: test.TestContext, malformed: boolean) {
     for (const file of [...files, xml]) fs.mkdirSync(path.dirname(path.join(repoRoot, file)), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, runner), windows ? '@echo off\r\nnode runner.cjs %*\r\n' : '#!/bin/sh\nexec node runner.cjs "$@"\n', { mode: 0o755 });
     fs.writeFileSync(path.join(repoRoot, 'runner.cjs'), "console.log('> Task :test');\n"
+        + "if (process.argv.includes('--rerun')) { const fs = require('node:fs'); const end = Date.now() + 30000;"
+        + "fs.writeFileSync('kotlin-gradle/build/started', '1');"
+        + "while (!fs.existsSync('kotlin-gradle/build/release') && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50); }\n"
         + "if (process.argv.includes('--rerun')) require('node:fs').writeFileSync('" + xml + "', '" + result + "');\n");
     fs.appendFileSync(path.join(repoRoot, '.gitignore'), 'kotlin-gradle/build/\n');
     cycle.initializeGitRepo(repoRoot);
@@ -341,7 +344,23 @@ async function recordedRejection(t: test.TestContext, malformed: boolean) {
     }
     assert.equal(initial.next_gate, 'run-intermediate-command', initial.reason);
     assert.match(initial.reason, /invalidArguments/u);
-    const advanced = await runTaskComposite({ ...opts, mode: 'advance', entryInputs: null });
+    const advance = () => runTaskComposite({ ...opts, mode: 'advance', entryInputs: null });
+    const executing = advance();
+    const marker = path.join(repoRoot, 'kotlin-gradle/build/started');
+    try {
+        for (let i = 0; i < 500 && !fs.existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.ok(fs.existsSync(marker));
+        const waiting = resolveNextStep(opts);
+        assert.equal(waiting.next_gate, 'await-project-validation', waiting.reason);
+        assert.deepEqual(waiting.commands, []);
+        const duplicate = await advance();
+        assert.equal(duplicate.next?.next_gate, 'await-project-validation');
+        assert.equal(duplicate.completed.length, 0);
+    } finally {
+        fs.writeFileSync(path.join(repoRoot, 'kotlin-gradle/build/release'), '1');
+        await executing;
+    }
+    const advanced = await executing;
     assert.equal(advanced.completed[0]?.operation_id, 'run-intermediate-command', JSON.stringify(advanced.failed));
     if (advanced.next?.next_gate === 'quality-checklist') record();
     const next = resolveNextStep(opts);

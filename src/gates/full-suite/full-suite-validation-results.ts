@@ -441,7 +441,9 @@ export function buildValidationResult(
         } else {
             violations.push(`Task-test validation failed with exit code ${exitCode}.`);
         }
-        if (outOfScopeDetected && auditVerdict === 'BLOCKED') {
+        if (failureScope.inside && !timedOut) {
+            violations.push('Fix the failure in the current task before narrowing any broader command. Keep every required test.');
+        } else if (outOfScopeDetected && auditVerdict === 'BLOCKED') {
             violations.push(
                 'Out-of-scope test failures detected. Policy AUDIT_AND_BLOCK requires passing task validation before DONE. Narrow the task test selection and record outside failures in the grouped follow-up, or use the linked repair handoff or operator-approved scope widening. ' +
                 'Review the full output artifact for details.'
@@ -483,6 +485,7 @@ export function buildValidationResult(
         failure_chunks: failureChunks,
         out_of_scope_failure_policy: config.out_of_scope_failure_policy,
         out_of_scope_failure_detected: outOfScopeDetected,
+        ...(failureScope.inside ? { in_scope_failure_detected: true } : {}),
         out_of_scope_failure_refs: failureScope.outsideRefs,
         ...(failureScope.outsideTests.length ? { out_of_scope_failed_tests: failureScope.outsideTests } : {}),
         out_of_scope_audit_verdict: auditVerdict,

@@ -445,7 +445,7 @@ describe('runUpdate', () => {
                 enabled: true,
                 mode: 'update',
                 run_before_final_closeout: true,
-                require_user_approval_for_writes: true,
+                require_user_approval_for_writes: false,
                 max_compact_summary_chars: 12000,
                 read_strategy: 'index_first',
                 impact_artifact_retention_days: 30
@@ -952,7 +952,7 @@ describe('runUpdate', () => {
                 result.workflowConfigMergeStatus,
                 'existing_values_preserved_and_missing_keys_filled path=garda-agent-orchestrator/live/config/workflow-config.json full_suite_validation.enabled=true project_memory_maintenance.enabled=true project_memory_maintenance.mode=update review_cycle_guard.max_failed_non_test_reviews=10 review_cycle_guard.max_total_non_test_reviews=30 review_cycle_guard.limit_status=missing_keys_filled_from_template'
             );
-            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=true');
+            assert.equal(result.projectMemoryMaintenanceSummaryLine, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=false');
 
             const workflowConfig = JSON.parse(fs.readFileSync(workflowConfigPath, 'utf8'));
             assert.equal(workflowConfig.project_memory_maintenance.enabled, true);

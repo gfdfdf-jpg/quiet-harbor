@@ -36,12 +36,13 @@ export interface AuthenticatedHistoryFixture {
     repoRoot: string; taskId: string; preflightPath: string; files: string[]; lanes: string[];
     timelineBytes: number; historicalArtifacts: string[]; artifactCycles: Record<string, number>; correctionProofs: string[]; correctionPackages: Record<string, string>; baselinePath: string; contextPath: string;
     testBaselinePath?: string; testExecution?: ReturnType<typeof buildAuthenticatedRemediationReviewExecution>;
+    reviewExecutionPolicyMode?: 'strict_sequential' | 'parallel_all';
 }
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const verdict = (lane: string, passed: boolean) => (lane === 'code' ? 'REVIEW' : lane.toUpperCase() + ' REVIEW') + (passed ? ' PASSED' : ' FAILED');
 
 /** The returned delegated reviewer's own output, at the path its authenticated launch declared. */
-function writeReturnedReviewerOutput(state: AuthenticatedHistoryFixture, lane: string): string {
+export function writeReturnedReviewerOutput(state: AuthenticatedHistoryFixture, lane: string): string {
     const report = path.join(fixture.getReviewsRoot(state.repoRoot), `${state.taskId}-${lane}.md`);
     const output = path.join(fixture.getOrchestratorRoot(state.repoRoot), 'runtime/tmp/reviews', state.taskId, lane, 'review-output.md');
     fs.mkdirSync(path.dirname(output), { recursive: true });
@@ -118,7 +119,8 @@ function appendRestart(state: AuthenticatedHistoryFixture, cycle: number, expect
     const decision = bindAuthoritativeRemediationDecisionToPreflight(resolveAuthoritativeReviewRemediationDecision({
         taskId: state.taskId, currentReviewType: classified ? 'test' : state.lanes[0], classification,
         modePolicyValidationInputs: classified?.inputs,
-        requiredReviews: Object.fromEntries(state.lanes.map(lane => [lane, true])), reviewExecutionPolicyMode: 'strict_sequential'
+        requiredReviews: Object.fromEntries(state.lanes.map(lane => [lane, true])),
+        reviewExecutionPolicyMode: state.reviewExecutionPolicyMode ?? 'strict_sequential'
     }), fixture.fileSha256(state.preflightPath)!);
     assert.equal(decision.status, 'READY', JSON.stringify(decision));
     if (expectDelta && classified) {
@@ -142,12 +144,14 @@ function appendRestart(state: AuthenticatedHistoryFixture, cycle: number, expect
 }
 
 /** Native validation plus real content-addressed receipts consumed by audit history. */
-export async function createAuthenticatedNextStepHistoryFixture(cycles = 16, laneCount = 3, onActive?: (state: AuthenticatedHistoryFixture) => void, onCycle?: (completed: number) => void): Promise<AuthenticatedHistoryFixture> {
+export async function createAuthenticatedNextStepHistoryFixture(cycles = 16, laneCount = 3, onActive?: (state: AuthenticatedHistoryFixture) => void, onCycle?: (completed: number) => void,
+    options: { reviewExecutionPolicyMode?: 'strict_sequential' | 'parallel_all'; maxFailedNonTestReviews?: number; pendingLanes?: string[] } = {}): Promise<AuthenticatedHistoryFixture> {
     assert.ok(Number.isInteger(cycles) && cycles > 0);
     assert.ok([1, 3, 5].includes(laneCount));
     const repoRoot = fixture.createTempRepo(), taskId = 'T-BENCH-NATIVE';
+    const reviewExecutionPolicyMode = options.reviewExecutionPolicyMode ?? 'strict_sequential';
     const selectedLanes = ['code', 'refactor', 'test', 'performance', 'security'].slice(0, laneCount);
-    const lanes = getReviewExecutionPreparationOrder('strict_sequential').filter(lane => selectedLanes.includes(lane));
+    const lanes = getReviewExecutionPreparationOrder(reviewExecutionPolicyMode).filter(lane => selectedLanes.includes(lane));
     const files = ['src/evidence.ts', fixture.TRUST_BOUNDARY_FIXTURE_EVIDENCE_PATH,
         ...Array.from({ length: 62 }, (_, index) => `tests/benchmark-${index}.test.ts`)];
     fixture.seedRemediationRepoBase(repoRoot);
@@ -167,19 +171,25 @@ export async function createAuthenticatedNextStepHistoryFixture(cycles = 16, lan
     // Keep lane count controlled by the fixture when its validation test imports node:crypto.
     paths.trigger_name_tokens = { ...paths.trigger_name_tokens, security: [] };
     fs.writeFileSync(pathsPath, JSON.stringify(paths));
-    const workflowPath = fixture.writeWorkflowConfig(repoRoot, 'strict_sequential');
+    const workflowPath = fixture.writeWorkflowConfig(repoRoot, reviewExecutionPolicyMode);
     const workflow = readJson(workflowPath);
     // Materialize the unchanged shipped rule baseline before native template and repair production.
     workflow.optional_quality_checks = buildDefaultWorkflowConfig().optional_quality_checks;
     // Fixed finite policy for every history size: the guard still evaluates all
     // evidence; the workload must reach ordinary routes even with 16 x 5 attempts.
     workflow.review_cycle_guard = { ...DEFAULT_REVIEW_CYCLE_GUARD_CONFIG, max_total_non_test_reviews: 128,
-        max_failed_non_test_reviews: 128 };
+        max_failed_non_test_reviews: options.maxFailedNonTestReviews ?? 128 };
     fs.writeFileSync(workflowPath, JSON.stringify(workflow));
     const compile = fixture.writeSimpleCompileCommandsFile(repoRoot, 'authenticated-history');
     for (const file of files) {
         fs.mkdirSync(path.dirname(path.join(repoRoot, file)), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, file), file === 'src/evidence.ts' ? 'export const value = 1;\n' : 'assert.equal(actual, 0);\n');
+    }
+    if (options.maxFailedNonTestReviews !== undefined) {
+        const template = 'template/docs/prompts/review-cycle-auto-split.md';
+        const destination = path.join(fixture.getOrchestratorRoot(repoRoot), template);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.copyFileSync(path.resolve(template), destination);
     }
     fixture.initializeGitRepo(repoRoot);
     for (const file of files) fs.writeFileSync(path.join(repoRoot, file), file === 'src/evidence.ts' ? 'export const value = 2;\n' : 'assert.equal(actual, expected);\n');
@@ -191,7 +201,7 @@ export async function createAuthenticatedNextStepHistoryFixture(cycles = 16, lan
     await fixture.prepareCurrentReviewCycleValidation(repoRoot, taskId, preflightPath);
     fixture.loadPostPreflightRulePack(repoRoot, taskId, preflightPath); fixture.writeCompilePassEvidence(repoRoot, taskId, preflightPath);
     const root = fixture.getReviewsRoot(repoRoot);
-    const state: AuthenticatedHistoryFixture = { repoRoot, taskId, preflightPath, files, lanes, timelineBytes: 0,
+    const state: AuthenticatedHistoryFixture = { repoRoot, taskId, preflightPath, files, lanes, reviewExecutionPolicyMode, timelineBytes: 0,
         historicalArtifacts: [], artifactCycles: {}, correctionProofs: [], correctionPackages: {}, baselinePath: '', contextPath: path.join(root, `${taskId}-code-review-context.json`) };
     for (let cycle = 0; cycle < cycles; cycle += 1) {
         fixture.writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', verdict('code', true), undefined,
@@ -252,6 +262,7 @@ export async function createAuthenticatedNextStepHistoryFixture(cycles = 16, lan
     if (laneCount === 3) assert.ok(readPreservedReviewCoverage({ repoRoot, taskId, reviewsRoot: root,
         preflightPath: state.preflightPath, reviewType: 'code' }), 'Q1 must execute real historical CODE coverage derivation');
     for (const lane of lanes) {
+        if (options.pendingLanes?.includes(lane)) continue;
         if (laneCount === 3 && lane !== 'test') {
             const reused = await fixture.runBuildReviewContextCommand({ ...state, reviewType: lane, depth: 2 });
             assert.equal(reused.reusedReviewEvidence, true, reused.outputLines.join('\n'));

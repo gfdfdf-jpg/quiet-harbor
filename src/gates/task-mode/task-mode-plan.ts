@@ -20,7 +20,10 @@ function buildApprovedPlanMetadata(content: string, planPath: string, taskId: st
     if (validated.plan_sha256 && validated.plan_sha256 !== digest) {
         throw new Error(`Plan plan_sha256 mismatch: embedded '${validated.plan_sha256}' vs computed '${digest}'.`);
     }
-    return { plan_path: normalizePath(planPath), plan_sha256: digest, plan_summary: validated.goal, scope_files: validated.scope_files };
+    return {
+        plan_path: normalizePath(planPath), plan_sha256: digest, plan_summary: validated.goal, scope_files: validated.scope_files,
+        has_required_validation_commands: validated.required_validation_commands !== undefined
+    };
 }
 
 /** Called inside the shared save/entry lock, after existing entry evidence is validated. */
@@ -44,11 +47,17 @@ export function selectTaskModePlan(
             throw new Error('The attached plan path cannot change after task start.');
         }
         const canonicalPath = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews', `${taskId}-task-plan.json`));
-        const content = normalizePath(resolved) === normalizePath(canonicalPath)
+        const canonical = normalizePath(resolved) === normalizePath(canonicalPath);
+        const content = canonical
             ? readBoundedTaskPlanFile(repoRoot, resolved, TASK_PLAN_READ_MAX_BYTES)
             : fs.readFileSync(resolved, 'utf8');
         if (content === null) throw new Error(`PlanPath not found: '${selectedPath}'.`);
         const plan = buildApprovedPlanMetadata(content, resolved, taskId);
+        // Keep legacy advisory attachments compatible; opted-in plans must be readable by the closeout guard.
+        if (!canonical && plan.has_required_validation_commands
+            && readBoundedTaskPlanFile(repoRoot, resolved, TASK_PLAN_READ_MAX_BYTES) !== content) {
+            throw new Error('The required-validation plan attachment changed during admission.');
+        }
         if (previousPlan && plan.plan_sha256 !== previousPlan.plan_sha256) {
             throw new Error('Plan integrity mismatch: the attached plan changed after task start.');
         }

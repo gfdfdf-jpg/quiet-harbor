@@ -278,7 +278,7 @@ function isSafeIgnoredWorkflowConfigCompatibilityBaseline(config: Record<string,
         || !hasExactOwnKeys(projectMemoryMaintenance, COMPATIBILITY_PROJECT_MEMORY_MAINTENANCE_KEYS)
         || (!hasCurrentProjectMemoryMaintenance && !hasLegacyProjectMemoryMaintenance)
         || projectMemoryMaintenance.run_before_final_closeout !== true
-        || projectMemoryMaintenance.require_user_approval_for_writes !== true
+        || typeof projectMemoryMaintenance.require_user_approval_for_writes !== 'boolean'
         || !numberEquals(
             projectMemoryMaintenance,
             'max_compact_summary_chars',

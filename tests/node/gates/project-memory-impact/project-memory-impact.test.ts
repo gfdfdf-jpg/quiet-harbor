@@ -119,12 +119,14 @@ describe('assessProjectMemoryImpact', () => {
                 });
 
                 assert.match(result.artifact.next_step, /existing user approval or the active task instruction requiring project-memory maintenance/);
-                assert.match(result.artifact.next_step, /necessary in-scope updates; do not ask again/);
-                assert.match(result.artifact.next_step, /Obtain user approval before writes outside that authorization/);
-                assert.match(result.artifact.next_step, /Task start, memory-file existence, or suggested candidates alone do not authorize writes/);
+                assert.match(result.artifact.next_step, /current authenticated task and preflight evidence verify their scope and workflow policy allows them; do not ask for the same approval again/);
+                assert.match(result.artifact.next_step, /obtain approval for changes outside existing authority only where policy permits them/);
+                assert.match(result.artifact.next_step, /Task start, memory-file existence, and candidate suggestions alone do not authorize writes/);
+                assert.match(result.artifact.next_step, /Check or read-only mode does not authorize edits/);
                 assert.match(result.artifact.next_step, /--confirm-updated/);
                 assert.equal(result.artifact.writes_allowed, false);
-                assert.equal(result.artifact.require_user_approval_for_writes, true);
+                assert.equal(result.artifact.require_user_approval_for_writes, false);
+                assert.equal(result.artifact.next_step.includes('No additional approval is required'), mode === 'update');
                 assert.equal(result.updateEvidenceToWrite, null);
                 if (mode === 'check') {
                     assert.equal(result.artifact.status, 'UPDATE_NEEDED');
@@ -136,6 +138,7 @@ describe('assessProjectMemoryImpact', () => {
                     assert.equal(result.artifact.outcome, 'FAIL');
                     assert.ok(result.artifact.update_evidence.invalid_reasons.length > 0);
                     assert.match(result.artifact.next_step, /--skip-unchanged-candidates-rationale/);
+                    assert.match(result.artifact.next_step, /update evidence blocks this closeout; it does not decide write authorization/);
                     assert.match(result.artifact.next_step, /Authorization does not replace valid preflight or update evidence/);
                 }
             });
@@ -233,6 +236,8 @@ describe('assessProjectMemoryImpact', () => {
             assert.equal(result.artifact.status, 'BLOCKED');
             assert.equal(result.artifact.outcome, 'FAIL');
             assert.ok(result.artifact.violations.some((violation) => violation.includes('Preflight artifact')));
+            assert.match(result.artifact.next_step, /correct the current preflight/u);
+            assert.doesNotMatch(result.artifact.next_step, /--confirm-updated/u);
         });
     });
 
@@ -376,6 +381,14 @@ describe('assessProjectMemoryImpact', () => {
                 { skipped_file_hashes: {} }
             ]) {
                 persist(patch);
+                assert.equal(assessProjectMemoryImpact(options).artifact.status, 'BLOCKED');
+            }
+            for (const patch of [
+                { skipped_memory_files: candidates.map(file => [file]) },
+                { skipped_file_hashes: Object.fromEntries(Object.entries(evidence.skipped_file_hashes ?? {}).map(([k, v]) => [k, [v]])) },
+                { skip_unchanged_candidates_rationale: { toString: null } }
+            ]) {
+                fs.writeFileSync(confirmed.updateArtifactPath, JSON.stringify({ ...evidence, ...patch }));
                 assert.equal(assessProjectMemoryImpact(options).artifact.status, 'BLOCKED');
             }
             persist({});

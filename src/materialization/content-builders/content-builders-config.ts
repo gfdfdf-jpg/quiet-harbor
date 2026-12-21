@@ -419,6 +419,10 @@ export function syncManagedGitignoreBlockInContent(
             }
             let j = i + 1;
             while (j < lines.length && cleanupEntrySet.has(lines[j])) {
+                // Garda writes the block sorted, so an out-of-order Claude ignore was appended by the user.
+                if (lines[j].startsWith('.claude/') && j > i + 1 && lines[j] <= lines[j - 1]) {
+                    break;
+                }
                 existingManagedEntries.push(lines[j]);
                 j++;
             }

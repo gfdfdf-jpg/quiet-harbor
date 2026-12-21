@@ -6,6 +6,10 @@ import {
     extractGuardedIgnoredRemediationTargets,
     type GuardedIgnoredRemediationTarget
 } from '../../../../gates/review-remediation/ignored-remediation-targets';
+import {
+    IMPACT_ANALYSIS_LENGTH_AND_PATH_HINT,
+    IMPACT_ANALYSIS_NONE_FORMAT
+} from '../../../../gates/next-step/next-step-scope-change-after-review';
 import { normalizeChangedFiles } from './recovery-flow-shared';
 import type {
     RestartReviewCycleCommandOptions,
@@ -27,7 +31,8 @@ const REMEDIATION_IMPACT_ANALYSIS_PLACEHOLDERS = Object.freeze([
     '<replace with main-agent remediation impact analysis>',
     '<analysis>',
     '<reviewer finding; intended fix',
-    'reviewer finding; intended fix; affected files/contracts'
+    'reviewer finding; intended fix; affected files/contracts',
+    '<task-specific explanation>'
 ]);
 const REMEDIATION_IMPACT_ANALYSIS_TOPIC_CHECKS = Object.freeze([
     { topic: 'reviewer finding', pattern: /\b(reviewer\s+finding|finding|reviewer)\b/iu },
@@ -164,7 +169,7 @@ function validateReviewRemediationImpactAnalysis(
         }
         const detail = stripTopicLikeText(matchedClause, check.topic);
         if (detail.length < REMEDIATION_IMPACT_ANALYSIS_DETAIL_MIN_CHARS) {
-            violations.push(`analysis topic '${check.topic}' needs task-specific detail. If it does not apply, write "none, because <task-specific explanation>"`);
+            violations.push(`analysis topic '${check.topic}' needs task-specific detail. If it does not apply, write "${IMPACT_ANALYSIS_NONE_FORMAT}"`);
         }
     }
 
@@ -196,7 +201,8 @@ export function resolveReviewRemediationImpactAnalysis(
     if (violations.length > 0) {
         throw new Error(
             'restart-review-cycle requires main-agent remediation impact analysis before failed-review remediation. ' +
-            `Provide --impact-analysis covering: ${REMEDIATION_IMPACT_ANALYSIS_TOPICS.join('; ')}. ` +
+            `Provide --impact-analysis covering: ${REMEDIATION_IMPACT_ANALYSIS_TOPICS.join('; ')} ` +
+            `(${IMPACT_ANALYSIS_LENGTH_AND_PATH_HINT}). ` +
             `Violations: ${violations.join('; ')}.`
         );
     }

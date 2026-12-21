@@ -42,7 +42,7 @@ Required fields:
 | `risk_level` | enum | `low`, `medium`, or `high` |
 | `steps` | array | Ordered execution steps (each with `id` and `title`) |
 
-Optional schema fields: `acceptance_criteria`, `verification_expectations`, `out_of_scope`, `validation_strategy`, `notes`, `created_by`, `created_at`, `plan_sha256`.
+Optional schema fields: `acceptance_criteria`, `verification_expectations`, `out_of_scope`, `required_validation_commands`, `validation_strategy`, `notes`, `created_by`, `created_at`, `plan_sha256`.
 
 ### Criteria and Verification
 
@@ -53,6 +53,7 @@ Use the existing fields together instead of creating another success-criteria ar
 | `goal` | What result does the existing TASK.md intent ask for? | Validate structured task plans |
 | `acceptance_criteria` | What observable behavior means the goal is met? | Invalid step references are rejected |
 | `verification_expectations` | What evidence will demonstrate those criteria? | Focused tests exercise valid and invalid references |
+| `required_validation_commands` | Which exact commands must have current Garda proof before completion? | `["npm run check:app", "npm run test:integration"]` |
 | `out_of_scope` | What must this task leave for other work? | No new mandatory planning gate |
 | `scope_files` | Which files may the implementation change? | Schema, focused tests and changelog |
 | `validation_strategy` | How should the executor obtain verification evidence? | Focused regression command plus the routed lifecycle checks |
@@ -217,6 +218,12 @@ Legacy Notes fields such as `Depends on: T-1; Reviews: security, api; Lane: B:ap
   "created_at": "2026-04-09T10:00:00Z"
 }
 ```
+
+### Task-specific required validation
+
+Set `required_validation_commands` in the approved JSON plan attached at task entry if a task needs checks beyond its usual validation. List the exact commands as Garda records them. Next Step and Completion require each command's current successful Garda execution for that task. An exact native compile, task-test or intermediate run can satisfy the requirement without another execution. A passing subset, a different command, a handwritten result or an old run does not count. An in-flight task test blocks proof for the same command until it finishes. Older compile records without a linked start and result do not establish success. When attempts are ambiguous, finish any pending work and refresh the current evidence through normal Garda validation.
+
+The declaration never runs commands or enables project-wide tests. Use the existing Garda validation commands with the current preflight to record missing evidence. Markdown instructions and `validation_strategy.commands` remain advisory; plans without the new field have no additional validation requirements.
 
 ## Workflow: Authoring a Plan
 

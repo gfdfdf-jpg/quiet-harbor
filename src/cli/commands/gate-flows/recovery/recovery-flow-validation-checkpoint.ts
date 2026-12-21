@@ -10,7 +10,7 @@ import { readInvocationVerifiedEventIndex, readInvocationVerifiedTaskEventTimeli
 import { readTaskTimelineValidationJsonLinesCompatible } from '../../../../gate-runtime/timeline/task-events-helpers';
 import { appendMandatoryTaskEvent, assertValidTaskId, inspectTaskEventFile } from '../../../../gate-runtime/task-events';
 import { classifiedContentFingerprint, readImmutableValidationEventSnapshot, readValidationEventSnapshot } from '../../../../gates/project-validation/attempt-evidence';
-import { getPreflightContext } from '../../../../gates/compile/compile-gate';
+import { getPreflightContext, hasConfiguredCompileAuthority } from '../../../../gates/compile/compile-gate';
 import { readExpectedRedPreparation, readExpectedRedReviewObligations, taskRequiresExpectedRed } from '../../../../gates/test-first/expected-red-evidence';
 import { hasNonTestCoherentRecoveryChange } from '../../../../gates/test-first/expected-red-scope';
 import type { WorkspaceSnapshotRequest } from '../../../../gates/workspace/workspace-snapshot-cache';
@@ -21,6 +21,7 @@ import { buildFullSuiteValidationEvidence } from '../../../../gates/review-conte
 import { loadFullSuiteValidationConfig } from '../../../../core/full-suite-validation-config';
 import { resolveDefaultReviewsPath } from '../../../gate-cli/gates-artifacts';
 import { resolveOrchestratorRoot } from '../compile/gate-flow-helpers';
+import { readConfiguredCompileGateCommandForCompileGate } from '../compile/compile-flow-shared-evidence';
 import type { RestartCoherentCycleCommandOptions, RestartReviewCycleCommandOptions } from './recovery-flow-types';
 import { resolveOutputFiltersPath } from '../compile/output-budget-filter';
 import { resolveTaskModeEntryScope } from '../task-mode/task-mode-entry-scope';
@@ -415,11 +416,12 @@ export function readCoherentRedCompletionReadiness(repoRoot: string, taskId: str
         || compile.scope_content_sha256 !== snapshot.scope_content_sha256
         || validationDigest(compile.compile_commands) !== validationDigest(compiled.details?.compile_commands))
         throw new Error('Coherent RED recovery compile artifact differs from its current native event.');
-    for (const key of ['commands_path', 'workflow_config_path', 'compile_command_source', 'output_filters_path']) {
+    for (const key of ['commands_path', 'workflow_config_path', 'compile_command_source', 'compile_declaration', 'output_filters_path']) {
         if (validationDigest(compile[key] ?? null) !== validationDigest(compiled.details?.[key] ?? null))
             throw new Error('Coherent RED recovery compile artifact differs from its current native event.');
     }
-    if (compile.compile_command_source !== 'workflow_config' || typeof compile.output_filters_path !== 'string')
+    const configuredCompile = readConfiguredCompileGateCommandForCompileGate(repoRoot);
+    if (!hasConfiguredCompileAuthority(compile, configuredCompile.command) || typeof compile.output_filters_path !== 'string')
         throw new Error('Coherent RED recovery requires native workflow-config compile authority and output-filter identity.');
     if (path.resolve(repoRoot, compile.output_filters_path) !== path.resolve(repoRoot, filters.path))
         return { ready: false, reason: 'Current native compile used a different output-filter source than the retained request.', ...compileAdvice };

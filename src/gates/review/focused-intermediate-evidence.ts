@@ -163,6 +163,21 @@ function readTaskSequence(event: TaskAuditEvent): number | null {
         : null;
 }
 
+function missingFieldNames(fields: Record<string, string>): string[] {
+    return Object.entries(fields).filter(([, value]) => !value).map(([name]) => name);
+}
+
+/**
+ * The process result a rejected candidate recorded, kept apart from its evidence binding:
+ * a recorded PASS without usable evidence stays unconfirmed and never counts as accepted evidence.
+ */
+function recordedRunLabel(event: TaskAuditEvent): string {
+    const details = isPlainRecord(event.details) ? event.details : {};
+    const outcome = String(event.outcome || '').trim().toUpperCase() || 'missing';
+    const exitCode = typeof details.exit_code === 'number' ? String(details.exit_code) : 'missing';
+    return `recorded run outcome=${outcome}, exit_code=${exitCode}; result not confirmed`;
+}
+
 function resolveRequiredArtifact(
     artifactPathText: string,
     repoRoot: string,
@@ -285,8 +300,10 @@ export function readBoundIntermediateCommandEvidence(options: BoundIntermediateC
     if (!INTERMEDIATE_COMMAND_SOURCES.has(commandSource)) {
         return { entry: null, violation: `unsupported command_source '${commandSource || 'missing'}'` };
     }
-    if (!command || !artifactPathText || !/^[0-9a-f]{64}$/u.test(artifactSha256)) {
-        return { entry: null, violation: 'missing command, artifact path, or artifact sha256' };
+    const missingEventFields = missingFieldNames({ command, artifact_path: artifactPathText,
+        artifact_sha256: /^[0-9a-f]{64}$/u.test(artifactSha256) ? artifactSha256 : '' });
+    if (missingEventFields.length) {
+        return { entry: null, violation: `evidence incomplete: missing or invalid event field(s) ${missingEventFields.join(', ')}` };
     }
     const expectedFailureEvent = options.event.event_type === 'TEST_FIRST_EXPECTED_FAILURE_RECORDED'
         && details.expected_failure === true && details.timed_out === false && details.cancelled === false
@@ -294,7 +311,8 @@ export function readBoundIntermediateCommandEvidence(options: BoundIntermediateC
         && (details.recorded_status === 'PENDING_REVIEW' && options.event.outcome === 'PENDING'
             || details.recorded_status === 'EXPECTED_FAILURE' && options.event.outcome === 'PASS');
     if (options.expectedFailure ? !expectedFailureEvent : !isPassedIntermediateCommandEvent(options.event)) {
-        return { entry: null, violation: 'event is not a gate-owned PASSED command with exit_code=0' };
+        return { entry: null, violation: 'event is not a gate-owned PASSED command with exit_code=0'
+            + (typeof details.exit_code === 'number' ? '' : '; missing event field exit_code') };
     }
     if (eventTaskSequence == null || parseUtcTimestamp(eventTimestampUtc) == null) {
         return { entry: null, violation: 'event is missing valid task sequence or timestamp binding' };
@@ -472,7 +490,11 @@ export function readBoundIntermediateCommandEvidence(options: BoundIntermediateC
         || eventOutputArtifactSizeBytes !== recordOutputArtifactSizeBytes
         || eventOutputArtifactPath !== outputArtifactPath
     ) {
-        return { entry: null, violation: 'artifact task, command, status, output, or event binding is inconsistent' };
+        const missingOutputFields = missingFieldNames({ output_artifact: outputArtifactPath ?? '',
+            output_artifact_sha256: /^[0-9a-f]{64}$/u.test(recordOutputArtifactSha256) ? recordOutputArtifactSha256 : '',
+            output_artifact_path: eventOutputArtifactPathText });
+        return { entry: null, violation: 'artifact task, command, status, output, or event binding is inconsistent'
+            + (missingOutputFields.length ? `; missing or invalid field(s) ${missingOutputFields.join(', ')}` : '') };
     }
     if (
         ((recordPreflightPath || eventPreflightPath) && recordPreflightPath !== eventPreflightPath)
@@ -484,9 +506,15 @@ export function readBoundIntermediateCommandEvidence(options: BoundIntermediateC
     if (
         (expectedPreflightPath && path.resolve(options.repoRoot, recordPreflightPath) !== path.resolve(options.repoRoot, expectedPreflightPath))
         || (expectedPreflightSha256 && recordPreflightSha256 !== expectedPreflightSha256 && !equivalentNativePreflight)
-        || (expectedCoverageContractSha256 && recordCoverageContractSha256 !== expectedCoverageContractSha256)
     ) {
-        return { entry: null, violation: 'focused evidence preflight or coverage binding does not match the current review context' };
+        return { entry: null, violation: 'focused evidence preflight binding does not match the current review context' };
+    }
+    // A native run can precede the lane contract. Its authenticated START and preflight lineage prove execution only.
+    if (expectedCoverageContractSha256 && recordCoverageContractSha256 !== expectedCoverageContractSha256
+        && (recordCoverageContractSha256 || !equivalentNativePreflight)) {
+        return { entry: null, violation: recordCoverageContractSha256
+            ? 'focused evidence coverage binding does not match the current review context'
+            : 'focused evidence lacks a coverage binding and authenticated native preflight capture' };
     }
     let reportEvidence: ValidationReportEvidenceBinding | undefined;
     try {
@@ -581,6 +609,9 @@ function appendWarning(warnings: string[], warning: string): void {
 }
 
 interface IntermediateEvidenceOptions {
+    latestPerCommand?: boolean;
+    commandSources?: readonly string[];
+    eventTaskSequences?: ReadonlySet<number>;
     repoRoot: string;
     reviewsRoot: string;
     eventsRoot: string;
@@ -704,6 +735,15 @@ function readIntermediateEvidence(options: IntermediateEvidenceOptions, executio
         ? Number(options.maxEntries)
         : DEFAULT_MAX_ENTRIES;
     const entries: FocusedIntermediateEvidenceEntry[] = [];
+    const seenCommands = options.latestPerCommand ? new Set<string>() : null;
+    // Walk newest first. Even a failed or incomplete rerun supersedes an earlier pass.
+    const skipCommand = (event: TaskAuditEvent): boolean => {
+        if (!isPlainRecord(event.details)) return false;
+        const command = String(event.details.command || '').trim();
+        if (seenCommands?.has(command)) return true;
+        seenCommands?.add(command);
+        return options.commandSources !== undefined && !options.commandSources.includes(String(event.details.command_source));
+    };
     const changedPaths = options.changedFiles.map(normalizePath);
     let candidateCount = 0;
     let rejectedCandidateCount = 0;
@@ -717,8 +757,10 @@ function readIntermediateEvidence(options: IntermediateEvidenceOptions, executio
     // An empty current span cannot erase the native rejection of an older execution.
     // Retain the bounded legacy diagnostic scan in this unavailable-evidence case;
     // successful current evidence still reads only its authenticated current span.
-    const candidates = nativeSnapshot && indexed && epochPosition != null && currentCandidates.length === 0
+    const candidateEvents = nativeSnapshot && indexed && epochPosition != null && currentCandidates.length === 0
         ? events : currentCandidates;
+    const selected = options.eventTaskSequences;
+    const candidates = selected ? candidateEvents.filter(event => selected.has(readTaskSequence(event) ?? -1)) : candidateEvents;
     for (let index = candidates.length - 1; index >= 0; index -= 1) {
         countNextStepWork('visit:focused_intermediate_event');
         const event = candidates[index];
@@ -745,7 +787,8 @@ function readIntermediateEvidence(options: IntermediateEvidenceOptions, executio
             || (options.minimumTimestampExclusive != null && (timestamp == null || timestamp <= options.minimumTimestampExclusive))
         ) {
             rejectedCandidateCount += 1;
-            appendWarning(warnings, `focused intermediate evidence candidate seq=${sequence ?? 'missing'} rejected: stale or foreign task/cycle binding`);
+            appendWarning(warnings, `focused intermediate evidence candidate seq=${sequence ?? 'missing'} (${recordedRunLabel(event)}) `
+                + 'rejected: stale or foreign task/cycle binding');
             continue;
         }
         const historical = carry && sequence <= latestTaskModeSequence && event.event_type === 'INTERMEDIATE_COMMAND_RUN';
@@ -753,9 +796,11 @@ function readIntermediateEvidence(options: IntermediateEvidenceOptions, executio
             ? readCarriedExecutionPreflight(carrySnapshot, carry, event, options.repoRoot) ?? undefined : undefined;
         if (historical && !carried) {
             rejectedCandidateCount += 1;
-            appendWarning(warnings, `focused intermediate evidence candidate seq=${sequence} rejected: carried classification binding differs`);
+            appendWarning(warnings, `focused intermediate evidence candidate seq=${sequence} (${recordedRunLabel(event)}) `
+                + 'rejected: carried classification binding differs');
             continue;
         }
+        if (skipCommand(event)) continue;
         const bound = event.event_type === 'PROJECT_VALIDATION_RESULTS_EVALUATED'
             ? readFocusedRecipeEntry({ repoRoot: options.repoRoot, taskId: options.taskId, event,
                 expectedPreflightSha256: options.expectedPreflightSha256 }) : readBoundIntermediateCommandEvidence({
@@ -772,7 +817,8 @@ function readIntermediateEvidence(options: IntermediateEvidenceOptions, executio
         });
         if (!bound.entry) {
             rejectedCandidateCount += 1;
-            appendWarning(warnings, `focused intermediate evidence candidate seq=${sequence} rejected: ${bound.violation || 'invalid evidence'}`);
+            appendWarning(warnings, `focused intermediate evidence candidate seq=${sequence} (${recordedRunLabel(event)}) `
+                + `rejected: ${bound.violation || 'invalid evidence'}`);
             continue;
         }
         if (!executionOnly && (bound.entry.selected_case_binding || carried)) {
@@ -848,6 +894,7 @@ function readIntermediateEvidence(options: IntermediateEvidenceOptions, executio
                     appendWarning(warnings, `focused intermediate evidence candidate seq=${surplusSequence ?? 'missing'} rejected: stale or foreign task/cycle binding`);
                     continue;
                 }
+                if (skipCommand(surplusEvent)) continue;
                 let surplusEligible: boolean;
                 if (executionOnly) {
                     surplusEligible = isPassedIntermediateCommandEvent(surplusEvent);

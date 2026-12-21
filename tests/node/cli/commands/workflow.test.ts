@@ -1554,7 +1554,7 @@ test('workflow show --json returns valid JSON with compact full-suite line', () 
         assert.equal(parsed.visible_summary_line, 'Mandatory task test validation: true placement=before_test_review mode=standard');
         assert.equal(parsed.review_execution_policy_summary_line, 'Review execution policy: code_first_optional');
         assert.equal(parsed.review_cycle_guard_summary_line, 'Review cycle guard: BLOCK_FOR_OPERATOR_DECISION max_failed_non_test_reviews=10 max_total_non_test_reviews=30 excluded=test auto_split_enabled=true');
-        assert.equal(parsed.project_memory_maintenance_summary_line, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=true');
+        assert.equal(parsed.project_memory_maintenance_summary_line, 'Project memory maintenance: update read_strategy=index_first max_compact_summary_chars=12000 require_user_approval_for_writes=false');
         assert.equal(parsed.task_reset_summary_line, 'Task reset: disabled');
         assert.equal(parsed.optional_quality_checks_summary_line, `Optional quality checks: enabled baseline=${OPTIONAL_QUALITY_CHECKS_BASELINE_VERSION} rules=${DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.length} enabled_rules=${DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.length} cadence_interval=${DEFAULT_OPTIONAL_QUALITY_CHECKS_REVIEW_FAILURE_CADENCE_INTERVAL}`);
         assert.equal(parsed.optional_skill_selection_policy_summary_line, 'Specialist-skill selection: optional status=missing');

@@ -6,7 +6,7 @@ import { isPlainRecord } from '../../core/records';
 import { readValidationFile } from '../../core/project-validation-identity';
 import { readImmutableValidationEventSnapshot } from '../project-validation/attempt-evidence';
 import { buildCommand, quoteCommandValue } from './next-step-command-formatters';
-import { attachNextStepCommandExecution } from './next-step-command-execution';
+import { attachNextStepCommandExecution, readNextStepCommandExecution } from './next-step-command-execution';
 import type { NextStepDecisionRoutePayload } from './next-step-decision-route-groups';
 
 const MINUTE_MS = 60_000;
@@ -21,14 +21,37 @@ export interface TimedOutIntermediateAttempt {
     readonly suggestedTimeoutMs: number;
 }
 
-/**
- * The latest targeted-test attempt of the current preflight when it timed out and nothing ran after it.
- * Only an attempt whose retained artifact still matches its recorded hash and says `timed_out` counts.
- */
+interface RunningAttempt { command: string; executionId: string }
+
 export function readTimedOutIntermediateAttempt(repoRoot: string, taskId: string): TimedOutIntermediateAttempt | null {
+    const attempt = readIntermediateAttempt(repoRoot, taskId);
+    return attempt && 'executionId' in attempt ? null : attempt;
+}
+
+export function readIntermediateAttempt(repoRoot: string, taskId: string, route?: NextStepDecisionRoutePayload):
+    RunningAttempt | TimedOutIntermediateAttempt | null {
     try {
         const snapshot = readImmutableValidationEventSnapshot(repoRoot, taskId);
-        const latest = [...snapshot.events].reverse().find(event => event.event_type === 'INTERMEDIATE_COMMAND_STARTED'
+        const events = [...snapshot.events].reverse();
+        const finished = new Set<string>();
+        for (const event of events) {
+            const d = event.details;
+            if (!isPlainRecord(d) || typeof d.execution_id !== 'string') continue;
+            if (event.event_type === 'INTERMEDIATE_COMMAND_RUN') finished.add(d.execution_id);
+            if (event.event_type !== 'INTERMEDIATE_COMMAND_STARTED' || finished.has(d.execution_id)
+                || d.command_source !== 'targeted-test' || d.preflight_sha256 !== snapshot.preflight_sha256
+                || typeof d.command !== 'string' || typeof d.deadline_ms !== 'number' || d.deadline_ms <= Date.now()
+                || typeof d.owner_pid !== 'number' || !Number.isSafeInteger(d.owner_pid) || d.owner_pid <= 0) continue;
+            if (route?.commands?.length && !route.commands.some(entry => {
+                const op = readNextStepCommandExecution(entry)?.operation;
+                return op?.operation_id === 'run-intermediate-command'
+                    ? op.arguments.command === d.command || op.arguments.groups?.some(group => JSON.parse(group).command === d.command)
+                    : entry.command.includes(`--command ${quoteCommandValue(String(d.command))}`);
+            })) continue;
+            try { process.kill(d.owner_pid, 0); } catch { continue; }
+            return { command: d.command, executionId: d.execution_id };
+        }
+        const latest = events.find(event => event.event_type === 'INTERMEDIATE_COMMAND_STARTED'
             || event.event_type === 'INTERMEDIATE_COMMAND_RUN');
         const details = latest?.details;
         if (latest?.event_type !== 'INTERMEDIATE_COMMAND_RUN' || !isPlainRecord(details)
@@ -74,7 +97,7 @@ function namesAttemptCommand(route: NextStepDecisionRoutePayload, command: strin
 export function resolveTimedOutIntermediateRoute(options: {
     route: NextStepDecisionRoutePayload;
     /** Read only when the route offers the intermediate command. */
-    readAttempt: () => TimedOutIntermediateAttempt | null;
+    readAttempt: () => TimedOutIntermediateAttempt | RunningAttempt | null;
     cliPrefix: string;
     taskId: string;
     preflightCommandPath: string;
@@ -83,6 +106,10 @@ export function resolveTimedOutIntermediateRoute(options: {
     if (!['run-intermediate-command', 'project-validation-evidence'].includes(route.nextGate || '')) return route;
     const attempt = options.readAttempt();
     if (!attempt) return route;
+    if ('executionId' in attempt) return { status: 'BLOCKED', nextGate: 'await-project-validation',
+        title: 'Wait for the running targeted test.',
+        reason: `Attempt ${attempt.executionId} is running. Wait for its result before checking again. Do not start a duplicate.`,
+        commands: [] };
     const offered = (route.commands ?? []).find(entry => entry.command.includes(' gate run-intermediate-command '));
     if (offered ? !namesAttemptCommand(route, attempt.command) : route.nextGate !== 'run-intermediate-command') return route;
     const base = offered?.command ?? `${options.cliPrefix} gate run-intermediate-command --task-id ${quoteCommandValue(options.taskId)}`

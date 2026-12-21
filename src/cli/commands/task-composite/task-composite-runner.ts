@@ -8,6 +8,7 @@ import { buildNextStepInstruction, formatNextStepOperatorDecisionLines, formatNe
 import { selectNextStepHints } from '../../../gates/next-step/next-step-hints';
 import { selectNextStepRecommendedAction } from '../../../gates/next-step/next-step-recommended-action';
 import { quoteCommandValue } from '../../../core/command-quoting';
+import { InvocationFileObservationChangedError } from '../../../core/invocation-file-observation';
 import { resolveGardaCliPrefix } from '../../../core/garda-cli-prefix';
 import { buildDirtyEntryScopeWarning } from '../../../core/onboarding-contract';
 import {
@@ -158,6 +159,31 @@ function projectFailureRecovery(
     return projectNextAction(current);
 }
 
+function isInvocationObservationChange(error: unknown): boolean {
+    let cause = error;
+    for (let depth = 0; depth < 8 && cause instanceof Error; depth++) {
+        if (cause instanceof InvocationFileObservationChangedError) return true;
+        cause = cause.cause;
+    }
+    return false;
+}
+
+/**
+ * A parallel reviewer may publish its report while the navigator reads it. That read is refused, never accepted, and
+ * one fresh resolution reads the settled inputs; every own-lane binding is matched again before anything executes.
+ */
+function resolveSettled(
+    resolve: (options: Parameters<typeof resolveNextStep>[0]) => NextStepResult,
+    options: Parameters<typeof resolveNextStep>[0]
+): NextStepResult {
+    try {
+        return resolve(options);
+    } catch (error: unknown) {
+        if (!options.reviewerLaneRequest || !isInvocationObservationChange(error)) throw error;
+        return resolve(options);
+    }
+}
+
 function suppressStalledAction(next: TaskCompositeNextAction, warning: string | null): void {
     if (warning) next.warnings.push(warning);
     delete next.stated_action;
@@ -167,7 +193,7 @@ function suppressStalledAction(next: TaskCompositeNextAction, warning: string | 
 
 /**
  * Runs mechanical navigator steps until the first boundary. Every step is chosen by a fresh authenticated
- * navigator resolution and executed through the existing gate entry point; nothing is retried or rolled back.
+ * navigator resolution and executed through the existing gate entry point; no gate is retried or rolled back.
  */
 export async function runTaskComposite(options: TaskCompositeRunOptions): Promise<TaskCompositeRunResult> {
     const resolve = options.resolve ?? resolveNextStep;
@@ -209,7 +235,7 @@ export async function runTaskComposite(options: TaskCompositeRunOptions): Promis
         let result: NextStepResult;
         try {
             const reviewer = options.mode === 'advance' && !reviewerBoundary ? options.reviewerInputs : null;
-            result = resolve({
+            result = resolveSettled(resolve, {
                 taskId: options.taskId, repoRoot: options.repoRoot,
                 ...(reviewer ? { reviewerLaneRequest: { reviewType: reviewer.reviewType, phase: reviewer.phase } } : {})
             });

@@ -17,6 +17,7 @@ const sources = ['a/checks/Boundary.java', 'b/checks/Purchase.case'].map(path =>
 for (const [command, target] of [
     ['dotnet test --filter FullyQualifiedName~Acme.Specs.CalculatorTests.Adds', 'checks/CalculatorTests.cs'],
     ['go test -run TestAdd ./pkg/calc', 'pkg/calc/calc_test.go'],
+    ['go -C go test -count=1 -v ./ratelimit', 'go/ratelimit/bucket_test.go'],
     ['python -m pytest -q checks/test_calc.py::test_add', 'checks/test_calc.py'],
     ['pnpm jest tests/calc.test.ts -t adds', 'tests/calc.test.ts'],
     ['npx vitest run tests/calc.test.ts', 'tests/calc.test.ts'],
@@ -82,6 +83,22 @@ test('name selectors bind only changed task tests, never production files with t
         assert.deepEqual(captureIntermediateSelection(root, descriptor, undefined, candidates).sources.map(item => item.path),
             expected, command);
     }
+});
+
+test('a declared run filter must match the argument and the exact package under the working directory', () => {
+    const command = 'go -C go test -v -count=1 . -run ^TestNormalizeTag$';
+    const plan = (path: string, selector: string, cmd = command) =>
+        buildTaskValidationPlan(cmd, [{ path, sha256: 'a'.repeat(64) }], { targets: [{ path, selector }] });
+    const selector = '^TestNormalizeTag$';
+    assert.equal(plan('go/tag_test.go', selector).targets[0].selector, selector);
+    assert.throws(() => plan('go/tag_test.go', 'TestNormalizeTag'), /no exact argv association/u);
+    assert.throws(() => plan('go/tag_test.go', selector, 'go -C go test -run ^TestNormalizeTag$'), /no exact argv association/u);
+    for (const other of ['tag_test.go', 'other/tag_test.go', 'go/sub/tag_test.go', 'go/tag.go'])
+        assert.throws(() => plan(other, selector), /no exact argv association/u);
+    assert.deepEqual(declaredValidationCommandTargets('go -C=go test ./pkg', ['go/pkg/a_test.go', 'pkg/a_test.go']), ['go/pkg/a_test.go']);
+    assert.deepEqual(declaredValidationCommandTargets('go -C ../go test .', ['go/tag_test.go']), []);
+    for (const root of ['/go', 'C:/go'])
+        assert.deepEqual(declaredValidationCommandTargets(`go -C ${root} test .`, ['go/tag_test.go', 'tag_test.go']), []);
 });
 
 test('name-only filters, glob masks and unrelated options do not associate to changed tests', () => {

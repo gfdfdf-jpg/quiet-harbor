@@ -147,9 +147,12 @@ export function syncReviewCapabilities(bundleRoot: string): { configPath: string
     };
 }
 
-/** Capabilities implied by the template and the live skills that are ready, without writing them. */
+/** Respect workspace opt-outs even when a skill pack is installed or removed. */
 export function computeReviewCapabilities(bundleRoot: string): ReviewCapabilities {
-    const capabilities = readTemplateReviewCapabilities(bundleRoot);
+    const configPath = getReviewCapabilitiesConfigPath(bundleRoot);
+    const capabilities = pathExists(configPath)
+        ? readReviewCapabilitiesConfigFile(configPath)
+        : readTemplateReviewCapabilities(bundleRoot);
     const readyLiveSkillDirectorySet = new Set(
         listLiveSkillDirectories(bundleRoot).filter((skillDir) => {
             return hasSkillEntrypoint(path.join(getLiveSkillsRoot(bundleRoot), skillDir));
@@ -158,7 +161,7 @@ export function computeReviewCapabilities(bundleRoot: string): ReviewCapabilitie
 
     for (const capabilityKey of OPTIONAL_REVIEW_CAPABILITY_KEYS) {
         const candidateDirectories = getReviewSkillCandidates(capabilityKey);
-        capabilities[capabilityKey] = candidateDirectories.some((candidate: string) => readyLiveSkillDirectorySet.has(candidate));
+        capabilities[capabilityKey] &&= candidateDirectories.some((candidate: string) => readyLiveSkillDirectorySet.has(candidate));
     }
     return capabilities;
 }

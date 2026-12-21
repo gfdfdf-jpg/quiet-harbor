@@ -391,7 +391,9 @@ Controls which specialist reviews are enabled for the project.
 }
 ```
 
-Each top-level key toggles whether that review type may be required by preflight in this workspace.
+New installations include the skills for all nine built-in reviews. Each top-level key controls whether preflight may require that review in this workspace. The task, profile and changes determine which reviews run.
+
+Optional skill packs extend the implementation tools available to agents. Adding or removing a pack preserves disabled review settings. Upgrades keep existing choices, including reviews disabled automatically by earlier versions. Use `garda review-capabilities list` to check the workspace and `garda review-capabilities enable api performance infra` to enable those three reviews together.
 
 Manage supported optional capability toggles through the CLI:
 - `garda review-capabilities`

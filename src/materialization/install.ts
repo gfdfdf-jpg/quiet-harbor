@@ -135,7 +135,7 @@ export function runInstall(options: RunInstallOptions) {
     }
     const trimmedBrevity = (assistantBrevity || '').trim().toLowerCase();
     const trimmedSourceOfTruth = (sourceOfTruth || '').trim();
-    const runWithLock = <T>(callback: () => T): T => lifecycleLockAlreadyHeld
+    const runWithLock = <T>(callback: () => T): T => dryRun || lifecycleLockAlreadyHeld
         ? callback()
         : withLifecycleOperationLock(normalizedTarget, 'install', callback);
 

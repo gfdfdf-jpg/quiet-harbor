@@ -1,4 +1,4 @@
-import { syncTaskQueueStatusDetailed } from '../../../../src/cli/commands/gate-flows/task/task-queue-sync';
+import { readTaskQueueStatus, syncTaskQueueStatusDetailed } from '../../../../src/cli/commands/gate-flows/task/task-queue-sync';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { syncTaskQueueStatusFromSplitRequiredToDecomposed } from '../../../../src/gates/next-step/next-step-task-queue-status-sync';
@@ -9,6 +9,14 @@ import {
     runGit
 } from '../../cli/commands/gate-test-repo-bootstrap';
 import * as fx from './next-step-review-cycle-fixtures';
+import { appendMandatoryTaskEvent } from '../../../../src/gate-runtime/task-events';
+import { registerParentCompletionContract } from '../../../../src/gates/parent-audit/parent-audit-contract';
+import { inspectParentAutoClose, inspectParentCompletion } from '../../../../src/gates/parent-audit/parent-audit-state';
+import { appendTaskEvent, getOrchestratorRoot, prepareCurrentReviewPhase,
+    writePreflight as writeChildPreflight, writeReceiptBackedReviewArtifact } from '../../cli/commands/gates/review-result/gates-command-review-result-fixtures';
+import { runCompileGateCommand } from '../../../../src/cli/commands/gates';
+import { TEST_COMPILE_GATE_COMMAND, writeTestCompileFixture } from '../../cli/commands/gate-test-repo-bootstrap';
+import { completeAuthenticatedHistoryFixture } from './next-step-authenticated-history-fixture';
 
 const {
     ALL_REVIEW_FLAGS,
@@ -146,30 +154,55 @@ describe('gates/next-step split-required latch finalization', () => {
         assert.equal(events.includes('"event_type":"DECOMPOSED_PARENT_COMPLETED"'), false);
     });
 
-    it('requests original acceptance for nested decomposed parents after their leaf children finish', () => {
-        const repoRoot = makeTempRepo();
+    it('requests original acceptance for nested decomposed parents after their leaf children finish', async () => {
+        const repoRoot = makeTempRepo(), parentId = 'T-700', nestedId = 'T-700-1';
+        const leafIds = ['T-700-1-1', 'T-700-1-2', 'T-700-2'];
+        fs.appendFileSync(path.join(repoRoot, '.gitignore'), '\n/TASK.md\n', 'utf8');
         fs.writeFileSync(path.join(repoRoot, 'TASK.md'), [
-            '# TASK.md',
-            '',
+            '# TASK.md', '',
             '| ID | Status | Priority | Area | Title | Owner | Updated | Profile | Notes |',
             '|---|---|---|---|---|---|---|---|---|',
-            '| T-700 | 🟪 DECOMPOSED | P1 | workflow | Root parent | gpt-5.5 | 2026-05-06 | strict | Execute child tasks `T-700-1` through normal gates. |',
-            '| T-700-1 | 🟪 DECOMPOSED | P1 | workflow | Nested parent | gpt-5.5 | 2026-05-06 | strict | Execute child tasks `T-700-1-1` and `T-700-1-2` through normal gates. |',
-            '| T-700-1-1 | 🟩 DONE | P1 | workflow | First leaf | gpt-5.5 | 2026-05-06 | strict | Complete. |',
-            '| T-700-1-2 | 🟩 DONE | P1 | workflow | Second leaf | gpt-5.5 | 2026-05-06 | strict | Complete. |',
+            `| ${parentId} | DECOMPOSED | P1 | workflow | Root parent | local | 2026-05-06 | balanced | Decomposition source: manual-operator; child tasks: ${nestedId}, ${leafIds[2]}; |`,
+            `| ${nestedId} | DECOMPOSED | P1 | workflow | Nested parent | local | 2026-05-06 | balanced | Child tasks: ${leafIds[0]}, ${leafIds[1]}. |`,
+            ...leafIds.map((id, index) =>
+                `| ${id} | TODO | P1 | workflow | Leaf ${index + 1} | local | 2026-05-06 | balanced | Run checks. |`),
             ''
         ].join('\n'), 'utf8');
-
-        const result = resolveNextStep({ taskId: 'T-700', repoRoot });
-        const taskMd = fs.readFileSync(path.join(repoRoot, 'TASK.md'), 'utf8');
-
-        // The DONE write is published after the navigator's read snapshot; the answer is the next navigation of the
-        // DONE parent, whose aggregate acceptance this fixture does not provide.
-        assert.equal(result.status, 'BLOCKED', result.reason);
-        assert.equal(result.next_gate, 'decomposed-parent-obligations');
-        assert.ok(result.reason.includes('Child completion synchronized the parent queue status'), result.reason);
-        assert.ok(taskMd.includes('| T-700 | 🟩 DONE |'));
-        assert.ok(taskMd.includes('| T-700-1 | 🟩 DONE |'));
+        fs.appendFileSync(path.join(repoRoot, '.gitignore'), 'garda-agent-orchestrator/runtime/\n', 'utf8');
+        // Put the routed entrypoint in the initial fixture baseline, not a later fixture-only setup commit.
+        fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# routed workflow fixture\n', 'utf8');
+        writeTestCompileFixture(repoRoot);
+        initializeGitRepo(repoRoot);
+        fs.appendFileSync(path.join(repoRoot, 'src', 'app.ts'), '// Accepted fixture edit.\n', 'utf8');
+        const bundle = getOrchestratorRoot(repoRoot);
+        // Freeze an original obligation from fixture history; never create a current combined-source pass for it.
+        appendMandatoryTaskEvent(bundle, parentId, 'FULL_SUITE_VALIDATION_PASSED', 'PASS', 'Isolated prior validation fixture.',
+            { command: 'node original-check.cjs' }, { actor: 'gate' });
+        const contract = registerParentCompletionContract(repoRoot, parentId);
+        assert.deepEqual(contract.original_commands, ['node original-check.cjs']);
+        const initialHead = runGit(repoRoot, ['rev-parse', 'HEAD']).stdout.trim();
+        for (const taskId of leafIds) {
+            // Bind the existing fixture profile from task mode instead of replacing its policy config.
+            const preflightPath = writeChildPreflight(repoRoot, taskId, {
+                scope_category: 'code', required_reviews: { code: true }, profile_policy_snapshot: {}
+            });
+            prepareCurrentReviewPhase(repoRoot, taskId, preflightPath);
+            appendTaskEvent(bundle, taskId, 'IMPLEMENTATION_STARTED', 'INFO', 'Native nested child fixture.', {});
+            const compile = await runCompileGateCommand({ repoRoot, taskId, preflightPath, compileCommand: TEST_COMPILE_GATE_COMMAND, emitMetrics: false });
+            assert.equal(compile.exitCode, 0, compile.outputLines.join('\n'));
+            writeReceiptBackedReviewArtifact(repoRoot, taskId, 'code', 'REVIEW PASSED');
+            await completeAuthenticatedHistoryFixture({ repoRoot, taskId, preflightPath, lanes: ['code'] });
+        }
+        const nestedStatus = readTaskQueueStatus(repoRoot, nestedId);
+        assert.equal(nestedStatus, 'DONE', nestedStatus === 'DONE' ? undefined
+            : inspectParentAutoClose(repoRoot, nestedId, { requireChildCompletion: true }).violations.join(' '));
+        assert.equal(readTaskQueueStatus(repoRoot, parentId), 'DECOMPOSED');
+        const inspection = inspectParentCompletion(repoRoot, parentId, { requireChildCompletion: true });
+        assert.equal(inspection?.ready, false);
+        assert.deepEqual(inspection?.violations, ['Parent acceptance requires clean Git source without hidden index flags.']);
+        assert.equal(runGit(repoRoot, ['rev-parse', 'HEAD']).stdout.trim(), initialHead);
+        assert.doesNotMatch(fs.readFileSync(path.join(eventsRoot(repoRoot), parentId + '.jsonl'), 'utf8'),
+            /"event_type":"DECOMPOSED_PARENT_COMPLETED"/u);
     });
 
     it('reuses retained WIP when restoring a reset split-required parent with linked children', () => {

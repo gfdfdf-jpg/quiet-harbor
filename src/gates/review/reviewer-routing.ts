@@ -413,8 +413,10 @@ export function resolveRuntimeReviewerIdentity(options: {
     const taskModeProvider = hasPinnedTaskModeIdentity
         ? normalizeExecutionProviderId(taskMode?.provider)
         : null;
-    const explicitProviderRaw = String(options.executionProvider || '').trim();
-    const explicitProvider = normalizeExecutionProviderId(options.executionProvider);
+    // The client name is declared once at entry. Later commands may come from another client.
+    const entryProvider = taskModeProvider ? undefined : options.executionProvider;
+    const explicitProviderRaw = String(entryProvider || '').trim();
+    const explicitProvider = normalizeExecutionProviderId(entryProvider);
     const explicitRoutedToRaw = String(options.routedTo || '').trim();
     const explicitRoutedTo = normalizeRoutePath(options.routedTo);
     const hasExplicitProviderOverride = explicitProviderRaw.length > 0;
@@ -474,12 +476,6 @@ export function resolveRuntimeReviewerIdentity(options: {
                 `task-mode canonical_source_of_truth '${taskModeCanonicalSourceOfTruth}'.`
             );
         }
-    }
-
-    if (taskModeProvider && explicitProvider && taskModeProvider !== explicitProvider) {
-        violations.push(
-            `Runtime execution provider '${explicitProvider}' contradicts task-mode provider '${taskModeProvider}'.`
-        );
     }
 
     if (routeIdentity.provider && explicitProvider && routeIdentity.provider !== explicitProvider) {

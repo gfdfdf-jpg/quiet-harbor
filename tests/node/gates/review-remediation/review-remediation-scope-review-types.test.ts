@@ -361,6 +361,52 @@ test('security and database names in leaf test fixes do not reach domain reviewe
     assert.deepEqual(fix, ['db', 'test']);
 });
 
+test('45 new lines in a schema test repeat only test, including when its periodic FULL is due', () => {
+    const repoRoot = createTempRepo();
+    try {
+        const taskId = 'T-SCHEMA-TEST';
+        const file = 'tests/node/schemas/task-plan.test.ts';
+        const preflightPath = path.join(repoRoot, 'garda-agent-orchestrator/runtime/reviews', taskId + '-preflight.json');
+        fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
+        fs.writeFileSync(preflightPath, '{}\n');
+        const modePolicy = buildDefaultReviewRemediationModePolicy();
+        const profilePolicySnapshot = { review_remediation_mode_policy: modePolicy,
+            review_remediation_rerun_policy: buildDefaultReviewRemediationRerunPolicy() };
+        const { baseline } = buildLeafTestDeltaClassification({ repoRoot, taskId, reviewType: 'test', changedFile: file,
+            preflightPath, preflightSha256: fileSha256(preflightPath)!, profilePolicySnapshot,
+            currentContent: 'assert.equal(actual, expected);\n' + 'verifyPlan(plan);\n'.repeat(45) });
+        const guards = (files: readonly string[], fileDeltas: readonly ReviewRemediationFileDelta[]) => {
+            const triggers = resolveRemediationDeltaReviewTriggers({ repoRoot, remediationDeltaFiles: files, profilePolicySnapshot });
+            return resolveRuntimeReviewRemediationModeGuards({ repoRoot, remediationDeltaFiles: files,
+                remediationFileDeltas: fileDeltas, remediationDeltaTriggers: triggers.triggersPayload,
+                remediationDeltaClassified: triggers.classified });
+        };
+        for (const consecutiveDeltaReviews of [0, modePolicy.max_consecutive_delta_reviews]) {
+            const delta = classifyReviewRemediationDelta({ repoRoot, taskId, reviewType: 'test', modePolicy, consecutiveDeltaReviews,
+                baselineArtifactPath: baseline.artifact_path, baselineArtifactSha256: baseline.artifact_sha256,
+                currentChangedFiles: [file], resolveModeGuards: (files, _lines, entries) => guards(files, entries) });
+            assert.equal(delta.changed_lines_total, 45);
+            assert.equal(delta.category, 'leaf_test');
+            assert.deepEqual(getReviewRemediationScopeReviewTypesViolations({ repoRoot, delta, profilePolicySnapshot }), []);
+            const decision = resolveAuthoritativeReviewRemediationDecision({ taskId, currentReviewType: 'test',
+                classification: { source: 'delta', delta, profilePolicySnapshot,
+                    baselineProfilePolicySnapshotSha256: sha256RedactedJsonPayload(profilePolicySnapshot) },
+                modePolicyValidationInputs: { ...guards(delta.changed_files, delta.file_deltas), consecutiveDeltaReviews },
+                requiredReviews: { db: true, refactor: true, test: true }, reviewExecutionPolicyMode: 'parallel_all',
+                reusableReceipts: ['db', 'refactor'].map(review_type => ({
+                    review_type, reuse_status: 'ACCEPTED' as const, findings_satisfied: true
+                })) });
+            assert.equal(decision.status, 'READY', decision.blocked_reasons.join(' '));
+            assert.deepEqual(decision.invalidated_review_types, ['test']);
+            assert.equal(decision.lane_decisions.find(lane => lane.review_type === 'test')?.mode,
+                consecutiveDeltaReviews ? 'FULL' : 'DELTA');
+            for (const path of ['tests/migrations/order.test.ts', 'src/schemas/order.sql']) {
+                assert.ok(guards([path], [{ ...delta.file_deltas[0], path }]).protectedBoundarySignals.includes('schema_or_migration'));
+            }
+        }
+    } finally { fs.rmSync(repoRoot, { recursive: true, force: true }); }
+});
+
 test('fixture data alone bypasses refactor review while shared helper code retains it', () => {
     const fixture = { path: 'tests/fixtures/cases.yaml', category: 'leaf_test' } as ReviewRemediationFileDelta;
     const helper = { path: 'tests/fixtures/load-cases.py', category: 'shared_test_helper_or_harness' } as ReviewRemediationFileDelta;

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -10,6 +11,30 @@ import { resolveCurrentRemediationChangedFiles, resolveReviewRemediationClassify
 import { assessReviewRemediationScopeBoundary } from '../../../../../../src/gates/review-remediation/review-remediation-scope-boundary';
 
 describe('remediation task-entry dirty baseline', () => {
+    it('replays only the four staged paths and detects a later change to the index without editing it', t => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'review-index-'));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+        git('init', '-q');
+        git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'initial');
+        const plannedChangedFiles = ['a.ts', 'b.ts', 'c.ts', 'd.ts'];
+        for (const file of plannedChangedFiles) fs.writeFileSync(path.join(root, file), 'export {};\n');
+        git('add', '--', ...plannedChangedFiles);
+        fs.writeFileSync(path.join(root, 'attachment.png'), 'unrelated');
+        const read = () => resolveCurrentRemediationChangedFiles(root, {
+            useStaged: true, includeUntracked: false, plannedChangedFiles, detectionSource: 'git_staged_only'
+        });
+        assert.deepEqual(read(), plannedChangedFiles);
+        assert.throws(() => resolveCurrentRemediationChangedFiles(root, {
+            useStaged: true, includeUntracked: true, plannedChangedFiles, detectionSource: 'git_staged_plus_untracked'
+        }), /untracked files outside the task scope: attachment.png/u);
+        git('add', '--', 'attachment.png');
+        const index = git('write-tree');
+        assert.throws(read, /staged or untracked files outside the task scope: attachment.png/u);
+        assert.equal(git('write-tree'), index);
+        assert.equal(fs.readFileSync(path.join(root, 'attachment.png'), 'utf8'), 'unrelated');
+    });
+
     it('replays the reconciled scope: drops reverted files and keeps new unplanned edits', () => {
         const replay = {
             changedFiles: ['src/planned.ts'], plannedChangedFiles: ['src/planned.ts'],

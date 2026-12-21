@@ -258,7 +258,7 @@ export function getPreflightClassificationBinding(
         violations.push(
             `Current preflight artifact '${normalizedPreflightPath}' is not the latest PREFLIGHT_CLASSIFIED evidence in ` +
             `'${normalizePath(timelinePath)}'. Latest classified preflight path='${latestPreflightPath}'. ` +
-            'Rejecting stale or parallel same-task overlap. Use the latest preflight artifact, then rerun downstream gates sequentially ' +
+            'Use the latest preflight artifact, then rerun downstream gates sequentially ' +
             "(classify-change -> load-rule-pack --stage POST_PREFLIGHT -> compile-gate)."
         );
     }
@@ -378,7 +378,7 @@ export function getPostPreflightSequenceEvidence(
             evidencePaths: [result.timeline_path]
         });
         result.violations.push(
-            `Unsafe same-task overlap detected in '${result.timeline_path}': POST_PREFLIGHT RULE_PACK_LOADED (seq ${latestPostPreflightRulePack.sequence}) ` +
+            `Stale POST_PREFLIGHT rule-pack binding in '${result.timeline_path}': POST_PREFLIGHT RULE_PACK_LOADED (seq ${latestPostPreflightRulePack.sequence}) ` +
             `does not occur after the latest PREFLIGHT_CLASSIFIED (seq ${binding.latest_preflight_sequence}) for '${normalizedPreflightPath}'. ` +
             'Re-run load-rule-pack --stage POST_PREFLIGHT after classify-change completes, then rerun compile-gate. ' +
             'Do not parallelize classify-change, load-rule-pack --stage POST_PREFLIGHT, and compile-gate for the same task cycle. ' +

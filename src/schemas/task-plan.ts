@@ -54,12 +54,15 @@ export interface TaskPlan {
     verification_expectations?: string[];
     out_of_scope?: string[];
     required_reviews?: string[];
+    required_validation_commands?: string[];
     validation_strategy?: TaskPlanValidationStrategy;
     notes?: string;
     created_by?: string;
     created_at?: string;
     plan_sha256?: string;
 }
+
+const REQUIRED_VALIDATION_COMMAND_TEXT = /^(?=.*\S)[^\u0000-\u001f\u007f-\u009f\u2028\u2029]{1,4096}$/u;
 
 export const taskPlanSchema: Record<string, unknown> = Object.freeze({
     $schema: 'http://json-schema.org/draft-07/schema#',
@@ -132,6 +135,13 @@ export const taskPlanSchema: Record<string, unknown> = Object.freeze({
             },
             description: 'Ordered execution steps.',
             minItems: 1
+        },
+        required_validation_commands: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 8,
+            items: { type: 'string', minLength: 1, maxLength: 4096, pattern: REQUIRED_VALIDATION_COMMAND_TEXT.source },
+            description: 'Exact task-local validation commands requiring current successful Garda execution before closeout.'
         },
         validation_strategy: {
             type: 'object',
@@ -319,6 +329,15 @@ export function validateTaskPlan(input: unknown): TaskPlan {
 
     if (raw.required_reviews !== undefined) {
         plan.required_reviews = validateRequiredReviews(raw.required_reviews);
+    }
+
+    if (raw.required_validation_commands !== undefined) {
+        const commands = raw.required_validation_commands;
+        if (!Array.isArray(commands) || commands.length === 0 || commands.length > 8
+            || commands.some(command => typeof command !== 'string' || !REQUIRED_VALIDATION_COMMAND_TEXT.test(command))) {
+            throw new Error('required_validation_commands must contain 1–8 single-line command strings (maximum 4096 characters each).');
+        }
+        plan.required_validation_commands = [...commands];
     }
 
     if (raw.validation_strategy !== undefined) {

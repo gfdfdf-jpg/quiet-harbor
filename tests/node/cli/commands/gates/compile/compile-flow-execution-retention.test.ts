@@ -7,7 +7,9 @@ import * as path from 'node:path';
 import {
     buildCompileOutputPresentation,
     executeCompileCommands,
-    formatCompileOutputRetentionLine
+    formatCompileFailureLine,
+    formatCompileOutputRetentionLine,
+    summarizeCompileFailure
 } from '../../../../../../src/cli/commands/gate-flows/compile/compile-flow-execution-retention';
 import {
     EXIT_GENERAL_FAILURE
@@ -165,6 +167,65 @@ describe('compile-flow execution and retention helpers', () => {
         );
         assert.equal(presentation.selectedOutputProfile, 'compile_success_console');
         assert.equal(presentation.telemetrySummary.original_lines, 1);
+    });
+
+    it('summarizes the failed build step after a passing type check without leaking secrets', async () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-compile-summary-'));
+        try {
+            fs.writeFileSync(path.join(repoRoot, 'typecheck.cjs'), "console.log('types ok');\n");
+            fs.writeFileSync(path.join(repoRoot, 'build.cjs'), [
+                "console.log('bundling with password=direct-secret');",
+                "console.error('Error: Missing required environment variable DATABASE_URL (password=direct-secret)');",
+                "for (let i = 0; i < 45; i++) console.error('    at frame' + i + ' (build.cjs:' + i + ':1)');",
+                'process.exit(1);'
+            ].join('\n'));
+            const result = await executeCompileCommands({ repoRoot, commands: ['node typecheck.cjs && node build.cjs'] });
+            assert.equal(result.exitCode, 1);
+            assert.equal(result.exceptionMessage, 'Compile command #1 exited with code 1.');
+            const summary = result.failureSummary ?? '';
+            assert.match(summary, /^step 2\/2 `node build\.cjs` exited with code 1; first error: Error: Missing required environment variable DATABASE_URL/);
+            assert.doesNotMatch(summary, /direct-secret|types ok|frame|truncated/);
+            assert.equal(formatCompileFailureLine(summary, 'reviews/T-compile-output.log'),
+                `CompileFailure: ${summary}; full log: reviews/T-compile-output.log`);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('prefers a typed exception over the runtime version after the stack trace', () => {
+        const summary = summarizeCompileFailure({ exitCode: 1, outputLines: [
+            'TypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension', '    at checkSyntax', 'Node.js v24'
+        ] }, undefined);
+        assert.match(summary, /first error: TypeError \[ERR_UNKNOWN_FILE_EXTENSION\]/u);
+    });
+
+    it('reports no failure summary for a successful multi-step build', async () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-compile-summary-ok-'));
+        try {
+            fs.writeFileSync(path.join(repoRoot, 'ok.cjs'), "console.log('ok');\n");
+            const result = await executeCompileCommands({ repoRoot, commands: ['node ok.cjs && node ok.cjs'] });
+            assert.equal(result.exitCode, 0);
+            assert.equal(result.failureSummary, null);
+            assert.equal(formatCompileFailureLine(result.failureSummary, 'reviews/log'), null);
+        } finally {
+            fs.rmSync(repoRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('finds the failed step error in truncated output when its header was omitted', () => {
+        const summary = summarizeCompileFailure({
+            exitCode: 2,
+            outputLines: [],
+            outputTruncated: true,
+            invocationOutput: [
+                '==== INVOCATION 1/2 ====', 'ARGV: ["tsc","--noEmit"]', 'Found 0 errors in 0 files',
+                '[... output truncated; omitted 900 bytes ...]',
+                'rendering chunks', 'Error: build failed: token=abc123secret is invalid', '    at run (vite.js:1:1)',
+                'EXIT_CODE: 2', ''
+            ].join('\n')
+        },{ invocationIndex: 2, executable: 'vite', argv: ['build'], exitCode: 2, timedOut: false, cancelled: false });
+        assert.match(summary, /^step 2 `vite build` exited with code 2; first error: Error: build failed: .*; output truncated$/);
+        assert.doesNotMatch(summary, /abc123secret|0 errors/);
     });
 
     it('surfaces timeout output through the same failed-command path', async () => {

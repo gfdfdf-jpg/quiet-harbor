@@ -52,9 +52,11 @@ import {
     toRepoDisplayPath
 } from './next-step-command-formatters';
 import { isPlainRecord } from '../../core/records';
+import { SELECTED_CASE_EVIDENCE_HINT } from '../../core/intermediate-selected-cases';
 import {
     assessTrustBoundaryAnalysisApplicability,
-    TRUST_BOUNDARY_ANALYSIS_RULE_ID
+    TRUST_BOUNDARY_ANALYSIS_RULE_ID,
+    TRUST_BOUNDARY_NEGATIVE_PATH_KINDS
 } from '../../core/trust-boundary-analysis';
 import { readImmutableTaskTimelineEventLikes, readImmutableQualityBindingWitness,
     readImmutableQualityRepairCandidate } from './next-step-review-timeline-evidence';
@@ -482,7 +484,9 @@ function reviewRecordedFailed(details: Record<string, unknown>): boolean {
 }
 
 export const TRUST_BOUNDARY_CITED_CASE_RUN_NOTE = 'Every case you cite in the trust_boundary_matrix must then run through '
-    + '`gate run-intermediate-command` before the checklist is recorded, so cite only the cases you will run.';
+    + '`gate run-intermediate-command` before the checklist is recorded, so cite only the cases you will run. '
+    + 'Use one of these values for negative_paths[].kind — ' + TRUST_BOUNDARY_NEGATIVE_PATH_KINDS.join(', ') + '. '
+    + SELECTED_CASE_EVIDENCE_HINT;
 
 function writeActiveQuestionReference(options: {
     repoRoot: string;

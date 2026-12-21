@@ -481,7 +481,7 @@ describe('cross-provider-router-matrix: GitHub skill bridges', () => {
         { keyword: 'api-review', skillFragment: 'api-contract-review/SKILL.md' },
         { keyword: 'test-review', skillFragment: 'testing-strategy/SKILL.md' },
         { keyword: 'performance-review', skillFragment: 'performance-review/SKILL.md' },
-        { keyword: 'infra-review', skillFragment: 'devops-k8s/SKILL.md' },
+        { keyword: 'infra-review', skillFragment: 'infra-review/SKILL.md' },
         { keyword: 'dependency-review', skillFragment: 'dependency-review/SKILL.md' }
     ];
 

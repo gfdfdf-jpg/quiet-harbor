@@ -7,7 +7,7 @@ import { buildPostDoneWorkspaceDriftBlocker } from '../../../../src/gates/task-a
 import { getWorkspaceSnapshot } from '../../../../src/gates/compile/compile-gate';
 import { initGitRepo, makeTempDir } from './task-audit-summary-fixtures';
 
-function completedScope(t: TestContext) {
+function completedScope(t: TestContext, detection_source?: string) {
     const root = makeTempDir();
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     fs.mkdirSync(path.join(root, 'src'));
@@ -28,10 +28,32 @@ function completedScope(t: TestContext) {
         changed_lines_total: snapshot.changed_lines_total,
         scope_content_sha256: snapshot.scope_content_sha256
     };
-    const preflight = { changed_files: [file], metrics };
-    const inspect = () => buildPostDoneWorkspaceDriftBlocker(root, [file], [file], preflight, finalCloseoutPath);
+    const preflight = { changed_files: [file], metrics, detection_source };
+    const inspect = (siblings?: string[]) => buildPostDoneWorkspaceDriftBlocker(
+        root, [file], [file], preflight, finalCloseoutPath, undefined, undefined, siblings);
     return { root, file, snapshot, metrics, inspect };
 }
+
+test('explicit tasks stay accepted across later unstaged and staged work without a commit', t => {
+    const fixture = completedScope(t, 'explicit_changed_files');
+    fs.appendFileSync(path.join(fixture.root, 'src/app.ts'), 'export const next = 1;\n');
+    assert.equal(fixture.inspect(), null);
+    execFileSync('git', ['add', '--', 'src/app.ts'], { cwd: fixture.root });
+    assert.equal(fixture.inspect(), null);
+    fs.appendFileSync(path.join(fixture.root, fixture.file), 'export const drift = 1;\n');
+    assert.ok(fixture.inspect());
+});
+
+test('accepted sibling changes explain only the specified extra paths, never edits to the completed child', t => {
+    const fixture = completedScope(t);
+    const other = 'src/app.ts';
+    fs.appendFileSync(path.join(fixture.root, other), 'export const sibling = 1;\n');
+    assert.match(fixture.inspect()?.reason ?? '', /outside the completed task/u);
+    assert.ok(fixture.inspect(['src/unrelated.ts']));
+    assert.equal(fixture.inspect([other]), null);
+    fs.appendFileSync(path.join(fixture.root, fixture.file), 'export const changed = true;\n');
+    assert.match(fixture.inspect([other, fixture.file])?.reason ?? '', /changed audited closeout content/u);
+});
 
 test('post-DONE content authentication survives staging and committing an unchanged new file with blank lines', t => {
     const fixture = completedScope(t);

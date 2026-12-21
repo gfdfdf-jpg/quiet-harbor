@@ -1,6 +1,7 @@
-import * as fs from 'node:fs';
+import { readValidationFile } from '../../core/project-validation-identity';
 import * as path from 'node:path';
 import { toRepoPath, uniqueSorted } from './project-memory-impact-common';
+import { PROJECT_MEMORY_WRITE_AUTHORIZATION_GUIDANCE } from './project-memory-impact-next-step';
 
 const MAX_POINTERS = 8;
 const MAX_MEMORY_FILE_BYTES = 512 * 1024;
@@ -42,14 +43,9 @@ export function findProjectMemoryReviewPointers(
     let omitted = 0;
     if (phrases.length === 0) return { pointers, omitted };
     for (const memoryFile of affectedMemoryFiles) {
-        const absolute = path.resolve(repoRoot, memoryFile);
-        const relative = path.relative(path.resolve(repoRoot), absolute);
-        if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
         let text: string;
         try {
-            const stat = fs.lstatSync(absolute);
-            if (!stat.isFile() || stat.size > MAX_MEMORY_FILE_BYTES) continue;
-            text = fs.readFileSync(absolute, 'utf8');
+            text = readValidationFile(repoRoot, memoryFile, MAX_MEMORY_FILE_BYTES).bytes.toString('utf8');
         } catch {
             continue;
         }
@@ -78,15 +74,15 @@ export function buildProjectMemoryReviewHint(options: {
     changedFiles: readonly string[];
 }): string {
     if (options.affectedMemoryFiles.length === 0) return '';
-    const parts: string[] = [];
+    const parts = [PROJECT_MEMORY_WRITE_AUTHORIZATION_GUIDANCE];
     if (options.updatedMemoryFiles.length === 0) {
-        // Detection reads Git status, which never reports an ignored file: no detected edit does not mean unchanged.
-        parts.push(`${NO_DETECTED_MEMORY_EDIT} The command records a review without edits: --confirm-updated `
-            + 'confirms the review evidence, with every candidate listed as --skipped-memory-file and the rationale '
-            + 'that it is still accurate. If a candidate holds an outdated statement, edit that file first and list '
-            + 'it with --updated-memory-file instead. An edit Git status does not show (for example in an ignored file) '
-            + 'is not detected: if you already edited a candidate, list it with --updated-memory-file the same way.');
+        // Git status cannot report ignored edits; an empty detection is not a no-change decision.
+        parts.push(`${NO_DETECTED_MEMORY_EDIT} This does not show that the files remain accurate or that no ignored edits exist.`);
     }
+    parts.push('Review the candidate contents against current scope before confirming. '
+        + 'List actual edits (including ignored local edits) with --updated-memory-file. '
+        + 'Use --skipped-memory-file only after verifying that file is still accurate; replace the template rationale '
+        + 'with a concrete reason covering each skipped file. --confirm-updated records proof, not permission.');
     const { pointers, omitted } = findProjectMemoryReviewPointers(options.repoRoot, options.affectedMemoryFiles,
         options.changedFiles);
     parts.push(pointers.length > 0

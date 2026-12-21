@@ -13,7 +13,7 @@ import { attachNextStepCommandExecution } from './next-step-command-execution';
 import {
     isRestartWorkflowConfigScopeAuthorized,
     omitWorkflowConfigChangedFiles,
-    resolveRestartCommandChangedFiles
+    resolveRestartCommandScope
 } from '../recovery/restart-command-scope';
 import {
     isSourceCheckoutGeneratedRuntimeArtifactPath
@@ -434,9 +434,13 @@ export function buildRestartReviewCycleCommand(
     const isSourceCheckout = isOrchestratorSourceCheckout(repoRoot);
     const includeWorkflowConfigFiles = isRestartWorkflowConfigScopeAuthorized(repoRoot, taskId, taskModePath);
     const includeChangedFileScope = options.includeChangedFileScope !== false;
-    const changedFiles = includeChangedFileScope
+    const prior = includeChangedFileScope
+        ? resolveRestartCommandScope(repoRoot, preflightCommandPath, { includeWorkflowConfigFiles })
+        : null;
+    // Refresh suggestions can include the whole workspace. Explicit paths would override staged replay.
+    const changedFiles = prior && !prior.useStaged
         ? [...new Set([
-            ...resolveRestartCommandChangedFiles(repoRoot, preflightCommandPath, { includeWorkflowConfigFiles }),
+            ...prior.changedFiles,
             ...additionalChangedFiles.map((entry) => normalizePath(entry)).filter(Boolean)
         ])]
             .filter((entry) => includeWorkflowConfigFiles || omitWorkflowConfigChangedFiles([entry]).length > 0)
@@ -450,6 +454,7 @@ export function buildRestartReviewCycleCommand(
         `--preflight-path ${quoteCommandValue(preflightCommandPath)}`,
         `--impact-analysis ${quoteCommandValue(REVIEW_REMEDIATION_IMPACT_ANALYSIS_TEMPLATE)}`,
         ...(options.reviewType ? [`--review-type ${quoteCommandValue(options.reviewType)}`] : []),
+        ...(prior?.useStaged ? ['--use-staged'] : []),
         ...(options.reviewEvidenceOnly ? ['--review-evidence-only'] : []),
         ...(options.reviewRestartApproval
             ? ['--review-restart-approved yes', `--review-restart-approved-at-utc ${quoteCommandValue('<ISO-8601 timestamp of the user approval>')}`]

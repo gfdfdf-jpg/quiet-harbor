@@ -676,6 +676,7 @@ function runTaskResetWithoutOneAction(options: RunTaskResetOptions, oneActionAut
             if (taskResetAvailability.disabledReason) {
                 outputLines.push(`Reason: ${taskResetAvailability.disabledReason}`);
             }
+            outputLines.push('For a single reset with fresh operator approval, see --one-action in gate task-reset --help.');
             return {
                 outcome: 'TASK_RESET_DISABLED',
                 taskId,

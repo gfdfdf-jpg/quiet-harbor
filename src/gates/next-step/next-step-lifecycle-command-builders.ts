@@ -321,6 +321,29 @@ export function buildFreshEnterTaskModeArguments(
     };
 }
 
+export function buildTaskRepairScopeHint(repoRoot: string, cliPrefix: string, taskId: string,
+    taskMode: Record<string, unknown>, detection: string, preflightHash: string | null | undefined,
+    failure: Record<string, unknown> | null): string {
+    if (!preflightHash || taskMode.plan || taskMode.workflow_config_work || failure?.harness_failure_detected
+        || failure?.out_of_scope_failure_detected || !taskMode.provider) return '';
+    const sourceWork = taskMode.orchestrator_work === true && isOrchestratorSourceCheckout(repoRoot);
+    if (taskMode.orchestrator_work && !sourceWork) return '';
+    const byPreflight = sourceWork || !failure;
+    const automatic = byPreflight || (isPlainRecord(failure.failure_evidence) && failure.failure_evidence.failure_kind === 'assertion');
+    if (automatic && (['git_auto', 'explicit_changed_files'].includes(detection) || (byPreflight && detection === 'git_staged_only'))) {
+        const diagnosis = byPreflight ? { preflight: preflightHash } : { test: '<selected test path>', observed: '<failed case>' };
+        const reason = { '<path>': { ...diagnosis, reason: '<why required>', change: '<correction>' } };
+        return ' Before editing, group necessary ' + (byPreflight ? 'new or unchanged source/test' : 'unchanged tracked')
+            + ' paths in one call. Repeat the path flag and JSON entry per file. '
+            + cliPrefix + ' gate restart-coherent-cycle --task-id ' + quoteCommandValue(taskId)
+            + ' --planned-changed-file "<path>" --allow-plan-drift-reason ' + quoteCommandValue(JSON.stringify(reason)) + ' --repo-root "."';
+    }
+    return ' Only with fresh approval covering these exact additional paths, preserve the original baseline. '
+        + 'Never reuse consent for the initial task or ask twice for the same valid approval. '
+        + buildEnterTaskModeCommand(repoRoot, cliPrefix, taskId, null, String(taskMode.provider),
+            taskMode, [], ['<approved repair path>']);
+}
+
 export function buildEnterTaskModeCommand(
     repoRoot: string,
     cliPrefix: string,
@@ -894,7 +917,8 @@ export function buildQualityChecklistInvocation(
     preflightCommandPath: string,
     taskModePath: string | null,
     answersTemplatePath?: string | null
-): { command: string; arguments: NextStepQualityChecklistArguments | null; candidateValidationPhases?: QualityValidationPhases | null } {
+): { command: string; arguments: NextStepQualityChecklistArguments | null; candidateValidationPhases?: QualityValidationPhases | null;
+    pendingRuleIds?: string[] } {
     const absoluteAnswersPath = answersTemplatePath
         ? path.resolve(repoRoot, answersTemplatePath)
         : resolveDefaultQualityChecklistAnswersTemplatePath(repoRoot, taskId);
@@ -915,6 +939,11 @@ export function buildQualityChecklistInvocation(
             })
             : null;
         if (!candidate || candidate.status === 'CONFIG_ERROR') {
+            if (candidate?.answers.length && assessment.template) {
+                const filled = new Set(candidate.answers.map(answer => answer.rule_id));
+                const pendingRuleIds = assessment.template.active_rule_ids.filter(id => !filled.has(id));
+                if (pendingRuleIds.length) return { command: '', arguments: null, pendingRuleIds };
+            }
             return { command: '', arguments: null };
         }
         // Only answers that would record PENDING_VALIDATION wait on a focused run: ACTION_REQUIRED answers record the

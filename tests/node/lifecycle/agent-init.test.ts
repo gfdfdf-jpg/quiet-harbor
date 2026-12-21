@@ -155,7 +155,7 @@ test('runAgentInit writes finalized init answers and agent-init state', () => {
         assert.deepEqual(result.activeAgentFiles, ['CLAUDE.md', 'AGENTS.md']);
 
         const persistedAnswers = JSON.parse(fs.readFileSync(initAnswersPath, 'utf8'));
-        assert.equal(persistedAnswers.CollectedVia, 'AGENT_INIT_PROMPT.md');
+        assert.equal(persistedAnswers.CollectedVia, 'CLI_INTERACTIVE');
         assert.equal(persistedAnswers.ActiveAgentFiles, 'CLAUDE.md, AGENTS.md');
 
         const persistedState = JSON.parse(fs.readFileSync(result.agentInitStatePath, 'utf8'));

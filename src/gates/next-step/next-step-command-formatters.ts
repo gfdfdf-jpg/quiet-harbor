@@ -26,6 +26,11 @@ import { readNextStepHintState, selectNextStepHints } from './next-step-hints';
 import { readNextStepCommandExecution } from './next-step-command-execution';
 import { isNextStepSafeExitCommand } from './next-step-progress-invariant';
 import { formatNextStepRecommendedActionLabel, selectNextStepRecommendedAction } from './next-step-recommended-action';
+import {
+    canRenderProjectMemoryCommand,
+    PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE,
+    PROJECT_MEMORY_WRITE_AUTHORIZATION_GUIDANCE
+} from '../project-memory-impact/project-memory-impact-next-step';
 
 function formatInlineText(value: string): string {
     return value.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim();
@@ -49,14 +54,19 @@ export function buildProjectMemoryImpactCommand(
     preflightCommandPath: string,
     projectMemory: NextStepProjectMemorySummary
 ): string {
+    if (!canRenderProjectMemoryCommand(cliPrefix, [
+        taskId, preflightCommandPath, projectMemory.mode, ...projectMemory.affected_memory_files,
+        ...projectMemory.command_updated_memory_files, ...projectMemory.command_skipped_memory_files
+    ])) return '';
     const parts = [
         `${cliPrefix} gate project-memory-impact`,
-        `--task-id "${taskId}"`,
+        `--task-id ${quoteCommandValue(taskId)}`,
         `--mode ${quoteCommandValue(projectMemory.mode)}`,
-        `--preflight-path "${preflightCommandPath}"`
+        `--preflight-path ${quoteCommandValue(preflightCommandPath)}`
     ];
     if (
         projectMemory.update_needed === true
+        && (projectMemory.mode === 'update' || projectMemory.mode === 'strict')
         && projectMemory.affected_memory_files.length > 0
         && !projectMemory.command_update_inference_error
     ) {
@@ -72,7 +82,9 @@ export function buildProjectMemoryImpactCommand(
         for (const file of skippedMemoryFiles) {
             parts.push(`--skipped-memory-file ${quoteCommandValue(file)}`);
         }
-        parts.push('--skip-unchanged-candidates-rationale "Current project-memory content already covers unedited candidate files; no additional durable map change is needed for this task impact."');
+        if (skippedMemoryFiles.length > 0) {
+            parts.push(`--skip-unchanged-candidates-rationale ${quoteCommandValue(PROJECT_MEMORY_SKIP_RATIONALE_TEMPLATE)}`);
+        }
     }
     parts.push('--repo-root "."');
     return parts.join(' ');
@@ -172,7 +184,7 @@ export function buildNextStepInstruction(
         case 'quality-checklist': {
             // Name the file here: a long Reason can push the path out of view.
             const answersPath = /answer in "?([^\s"]+\.json)"?/u.exec(result.reason || '')?.[1];
-            return `fill "status" (PASS, WARN or ACTION_REQUIRED) and "answer" for every active rule in `
+            return `fill "status" (PASS, WARN or ACTION_REQUIRED) and "answer" only for missing or stale entries after rechecking the current files in `
                 + `${answersPath ? answersPath : 'the answers file named in Reason'}, `
                 + `cite trust-boundary negative-path evidence as "path#exact test name", ${rerun}`;
         }
@@ -642,6 +654,10 @@ export function formatNextStepText(result: NextStepResult): string {
     }
     if (result.project_memory) {
         lines.push(result.project_memory.visible_summary_line);
+        if (result.next_gate === 'project-memory-impact' && result.project_memory.update_needed
+            && result.project_memory.affected_memory_files.length > 0) {
+            lines.push(`ProjectMemoryWriteAuthority: ${PROJECT_MEMORY_WRITE_AUTHORIZATION_GUIDANCE}`);
+        }
         if (result.project_memory.command_updated_memory_files.length > 0) {
             lines.push(`ProjectMemoryCommandUpdatedFiles: ${result.project_memory.command_updated_memory_files.join(', ')}`);
         }

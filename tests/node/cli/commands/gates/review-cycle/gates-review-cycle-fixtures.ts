@@ -616,8 +616,9 @@ async function prepareCurrentReviewCycleValidation(
         'Current selected review-cycle fixture preflight.', {
             output_path: normalizePath(preflightPath),
             ...metrics,
+            output_sha256: fileSha256(preflightPath),
             effective_review_snapshot: preflight.effective_review_snapshot
-        });
+        }, { actor: 'gate' });
     writeCompilePassEvidence(repoRoot, taskId, preflightPath);
     const testContext = process.env.NODE_TEST_CONTEXT;
     let execution: Awaited<ReturnType<typeof runIntermediateCommandCommand>>;

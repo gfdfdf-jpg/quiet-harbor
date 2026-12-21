@@ -58,6 +58,7 @@ import {
     readGitIgnoredPathSet
 } from './next-step-protected-scope';
 import { isPlainRecord } from '../../core/records';
+import { localCommitReceiptPath, resolveLocalCommitAvailability } from '../../core/auth/local-commit-availability';
 import { assertValidTaskId, inspectTaskEventFile, readTaskTimelineJsonlEntries, type TaskTimelineJsonlEntry } from '../../gate-runtime/task-events';
 import { getCurrentNoOpEventSha256, getNoOpEvidence } from '../task-mode/no-op';
 import { getTaskModeEvidence } from '../task-mode/task-mode-evidence';
@@ -81,6 +82,8 @@ function hasCommandOnlyConfigAuditChain(options: {
     preflightHash: string | null;
     taskCycleEntries: readonly TaskTimelineJsonlEntry[];
     taskEntryHash: string;
+    commandField?: string;
+    allowLocalCommitGrant?: boolean;
 }): boolean {
     const currentHash = fileSha256(path.resolve(options.repoRoot, options.relativePath));
     if (!options.baselineHash || !currentHash || currentHash !== options.preflightHash) return false;
@@ -95,12 +98,18 @@ function hasCommandOnlyConfigAuditChain(options: {
         .filter((line) => line.trim()).map((line) => [stringSha256(line), JSON.parse(line) as unknown]));
     let cursor: string | null = null;
     let baselineSeen = false;
-    const preparedRecords = new Set<string>();
+    const preparedRecords = new Map<string, string>();
     const boundRecords = new Set<string>();
+    let activeEntryHash = options.taskEntryHash;
     // Inspect the complete current cycle, including mutations that return to the baseline.
     for (const entry of options.taskCycleEntries) {
         countNextStepWork('visit:next-step-preflight-workspace-readiness:event:99');
         const event = entry.record;
+        if (event?.event_type === 'TASK_MODE_ENTERED') {
+            if (event.actor !== 'gate' || event.outcome !== 'PASS') return false;
+            activeEntryHash = stringSha256(entry.rawLine.trim());
+            continue;
+        }
         const prepared = event?.event_type === 'WORKFLOW_CONFIG_MUTATION_PREPARED';
         if (!prepared && event?.event_type !== 'WORKFLOW_CONFIG_MUTATION_AUDITED') continue;
         const details = isPlainRecord(event.details) ? event.details : {};
@@ -109,13 +118,13 @@ function hasCommandOnlyConfigAuditChain(options: {
             path.relative(options.repoRoot, boundConfigPath)) !== options.relativePath) continue;
         const recordHash = normalizeWorkflowConfigSha256(details.audit_record_sha256);
         const boundAuditPath = resolvePathInsideRepo(String(details.audit_path || ''), options.repoRoot, { enforceInside: true });
-        const stageRecords = prepared ? preparedRecords : boundRecords;
         if (event?.actor !== 'workflow-config-set' || event.outcome !== (prepared ? 'INFO' : 'PASS')
-            || details.task_mode_entry_sha256 !== options.taskEntryHash
+            || details.task_mode_entry_sha256 !== activeEntryHash
             || !boundAuditPath || path.resolve(boundAuditPath) !== path.resolve(auditPath)
-            || !recordHash || stageRecords.has(recordHash)
-            || !prepared && !preparedRecords.has(recordHash)) return false;
-        stageRecords.add(recordHash);
+            || !recordHash || (prepared ? preparedRecords.has(recordHash)
+                : boundRecords.has(recordHash) || preparedRecords.get(recordHash) !== activeEntryHash)) return false;
+        if (prepared) preparedRecords.set(recordHash, activeEntryHash);
+        else boundRecords.add(recordHash);
         const record = records.get(recordHash);
         if (!isPlainRecord(record) || record.event_source !== 'workflow-config-set') return false;
         const auditConfigPath = resolvePathInsideRepo(String(record.config_path || ''), options.repoRoot, {
@@ -124,12 +133,18 @@ function hasCommandOnlyConfigAuditChain(options: {
         if (!auditConfigPath || normalizeWorkspaceRelativePath(options.repoRoot,
             path.relative(options.repoRoot, auditConfigPath)) !== options.relativePath) return false;
         if (!Array.isArray(record.changed_fields) || record.changed_fields.length !== 1
-            || record.changed_fields[0] !== 'full_suite_validation.command'
-            || record.command_only_change !== true
             || !['cli', 'local-ui'].includes(String(record.mutation_source || 'cli'))
             || !Array.isArray(record.active_task_ids)
             || !record.active_task_ids.includes(options.taskId)
             || !Number.isFinite(Date.parse(String(record.timestamp_utc || '')))) return false;
+        const field = record.changed_fields[0];
+        if (field === (options.commandField ?? 'full_suite_validation.command') && record.command_only_change === true) {
+            continue;
+        }
+        if (!options.allowLocalCommitGrant || field !== 'local_commit.enabled'
+            || record.local_commit_enabled !== true || !resolveLocalCommitAvailability(options.repoRoot).enabled) return false;
+        const receipt = JSON.parse(fs.readFileSync(localCommitReceiptPath(options.repoRoot), 'utf8')) as unknown;
+        if (!isPlainRecord(receipt) || receipt.audit_record_sha256 !== recordHash) return false;
     }
     if (preparedRecords.size !== boundRecords.size) return false;
     // Audit publication holds the workflow lock; event publication may interleave after commit.
@@ -153,32 +168,93 @@ function getCurrentAuditTaskMode(repoRoot: string, taskId: string) {
     return taskMode;
 }
 
-function canCloseAuthenticatedNoOpBesideProtectedBaseline(
+/**
+ * A coherent restart can write a new task-mode entry while keeping the frozen
+ * profile and protected dirty baseline. Only a completed, same-scope restart
+ * may retain audit bindings from the immediately preceding entry.
+ */
+export function findCoherentConfigAuditStart(
+    repoRoot: string,
+    entries: readonly TaskTimelineJsonlEntry[],
+    latestIndex: number
+): number {
+    let start = latestIndex;
+    let end = entries.length;
+    const stableFields = ['profile_policy_snapshot_hash', 'dirty_workspace_baseline_sha256',
+        'planned_source_visibility_sha256'] as const;
+    while (start > 0) {
+        const current = entries[start].record;
+        const details = current?.details;
+        if (!isPlainRecord(details)) break;
+        const restart = entries.slice(start + 1, end).find(entry => {
+            const event = entry.record;
+            return event?.event_type === 'COHERENT_CYCLE_RESTARTED'
+                && event.actor === 'orchestrator' && event.outcome === 'PASS'
+                && isPlainRecord(event.details)
+                && normalizeWorkflowConfigSha256(event.details.task_mode_sha256)
+                && normalizeWorkflowConfigSha256(event.details.restart_artifact_sha256);
+        })?.record;
+        if (!restart || !isPlainRecord(restart.details)) break;
+        if (start === latestIndex) {
+            const modePath = resolvePathInsideRepo(String(restart.details.task_mode_path || ''), repoRoot, { enforceInside: true });
+            const restartPath = resolvePathInsideRepo(String(restart.details.restart_artifact_path || ''), repoRoot, { enforceInside: true });
+            const reviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+            const entryModePath = resolvePathInsideRepo(String(details.artifact_path || ''), repoRoot, { enforceInside: true });
+            if (!modePath || modePath !== entryModePath || !restartPath || !isPathRealpathInsideRoot(modePath, reviewsRoot)
+                || !isPathRealpathInsideRoot(restartPath, reviewsRoot)
+                || fileSha256(modePath) !== restart.details.task_mode_sha256
+                || fileSha256(restartPath) !== restart.details.restart_artifact_sha256) break;
+        }
+        let previous = start - 1;
+        while (previous >= 0 && entries[previous].record?.event_type !== 'TASK_MODE_ENTERED') previous -= 1;
+        const prior = entries[previous]?.record;
+        const priorDetails = prior?.details;
+        if (!prior || prior.actor !== 'gate' || prior.outcome !== 'PASS' || !isPlainRecord(priorDetails)
+            || !stableFields.every(field => normalizeWorkflowConfigSha256(details[field])
+                && details[field] === priorDetails[field])) break;
+        const leftTask = entries.slice(previous + 1, start).some(entry => {
+            const event = entry.record;
+            return event?.event_type === 'STATUS_CHANGED' && isPlainRecord(event.details)
+                && ['TODO', 'DONE', 'SPLIT_REQUIRED'].includes(String(event.details.new_status));
+        });
+        if (leftTask) break;
+        end = start;
+        start = previous;
+    }
+    return start;
+}
+
+function hasAuditedCommandBesideProtectedBaseline(
     repoRoot: string,
     preflight: Record<string, unknown>,
     protectedBaselineFiles: readonly string[],
     changedWorkflowConfigFiles: readonly string[]
 ): boolean {
-    if (!isCanonicalZeroDiffNoOpPreflight(preflight)) return false;
+    const noOp = isCanonicalZeroDiffNoOpPreflight(preflight);
+    if (!noOp && (changedWorkflowConfigFiles.length !== 1 || !Array.isArray(preflight.changed_files)
+        || !preflight.changed_files.length)) return false;
     try {
         const taskId = assertValidTaskId(String(preflight.task_id || ''));
-        const evidence = getNoOpEvidence(repoRoot, taskId);
-        const preflightPath = resolvePathInsideRepo(evidence.preflight_path || '', repoRoot);
-        const reviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
-        if (!preflightPath || !isPathRealpathInsideRoot(preflightPath, reviewsRoot)
-            || JSON.stringify(JSON.parse(fs.readFileSync(preflightPath, 'utf8'))) !== JSON.stringify(preflight)) return false;
-        const boundEvidence = getNoOpEvidence(repoRoot, taskId, '', preflightPath);
         const timelinePath = joinOrchestratorPath(repoRoot, path.join('runtime', 'task-events', `${taskId}.jsonl`));
         const integrity = inspectTaskEventFile(timelinePath, taskId);
-        if (!['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(integrity.status)
-            || !getCurrentNoOpEventSha256(repoRoot, taskId, boundEvidence)) return false;
+        if (!['PASS', 'PASS_WITH_LEGACY_PREFIX'].includes(integrity.status)) return false;
+        if (noOp) {
+            const evidence = getNoOpEvidence(repoRoot, taskId);
+            const preflightPath = resolvePathInsideRepo(evidence.preflight_path || '', repoRoot);
+            const reviewsRoot = joinOrchestratorPath(repoRoot, path.join('runtime', 'reviews'));
+            if (!preflightPath || !isPathRealpathInsideRoot(preflightPath, reviewsRoot)
+                || JSON.stringify(JSON.parse(fs.readFileSync(preflightPath, 'utf8'))) !== JSON.stringify(preflight)) return false;
+            const boundEvidence = getNoOpEvidence(repoRoot, taskId, '', preflightPath);
+            if (!getCurrentNoOpEventSha256(repoRoot, taskId, boundEvidence)) return false;
+        }
         const taskMode = getCurrentAuditTaskMode(repoRoot, taskId);
         if (taskMode.evidence_status !== 'PASS') return false;
         const entries = readTaskTimelineJsonlEntries(timelinePath);
         let taskEntryIndex = entries.length - 1;
         while (taskEntryIndex >= 0 && entries[taskEntryIndex].record?.event_type !== 'TASK_MODE_ENTERED') taskEntryIndex -= 1;
         if (taskEntryIndex < 0 || entries[taskEntryIndex].record?.outcome !== 'PASS') return false;
-        const taskEntryHash = stringSha256(entries[taskEntryIndex].rawLine.trim());
+        const auditEntryIndex = noOp ? taskEntryIndex : findCoherentConfigAuditStart(repoRoot, entries, taskEntryIndex);
+        const taskEntryHash = stringSha256(entries[auditEntryIndex].rawLine.trim());
         const baselineHashes = taskMode.dirty_workspace_baseline?.file_hashes || {};
         const triggers = getPreflightTriggers(preflight);
         const protectedHashes = isPlainRecord(triggers.dirty_workspace_protected_file_hashes)
@@ -197,7 +273,9 @@ function canCloseAuthenticatedNoOpBesideProtectedBaseline(
                 ? snapshot?.config_hashes.workflow_config || null : null,
             preflightHash: configHashes[relativePath] || null,
             taskEntryHash,
-            taskCycleEntries: countNextStepArrayCopy('visit:next-step-preflight-workspace-readiness:copy:196', entries.slice(taskEntryIndex + 1))
+            commandField: noOp ? 'full_suite_validation.command' : 'compile_gate.command',
+            allowLocalCommitGrant: !noOp,
+            taskCycleEntries: countNextStepArrayCopy('visit:next-step-preflight-workspace-readiness:copy:196', entries.slice(auditEntryIndex + 1))
         }));
     } catch {
         // Missing or malformed evidence cannot widen the existing protected-scope allowance.
@@ -306,7 +384,7 @@ export function hasAuthenticatedZeroDiffAuditScope(
             ).filter((entry): entry is [string, string] => (countNextStepWork('visit:next-step-preflight-workspace-readiness:event:299'), typeof entry[1] === 'string'))),
             allowDocsOnlyDelta: false, workspaceSnapshotRequest
         }).ready) return false;
-        return canCloseAuthenticatedNoOpBesideProtectedBaseline(repoRoot, preflight,
+        return hasAuditedCommandBesideProtectedBaseline(repoRoot, preflight,
             taskMode.dirty_workspace_baseline?.changed_files || [], []);
     } catch {
         return false;
@@ -652,7 +730,7 @@ function preparePreflightWorkspaceReadiness(
                     unchangedProtectedFiles.has(entry) && !preflightSet.has(entry)
                 ));
                 if (changedWorkflowConfigFiles.length > 0 && uncoveredDirtyBaselineFiles.length > 0
-                    && !(violations.length === 0 && canCloseAuthenticatedNoOpBesideProtectedBaseline(
+                    && !(violations.length === 0 && hasAuditedCommandBesideProtectedBaseline(
                         repoRoot, preflight, uncoveredDirtyBaselineFiles, changedWorkflowConfigFiles
                     ))) {
                     return {

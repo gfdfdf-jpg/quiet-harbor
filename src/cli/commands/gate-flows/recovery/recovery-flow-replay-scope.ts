@@ -152,6 +152,7 @@ export function resolveReviewCycleReplayScope(
     const explicitChangedFilesProvided = options.changedFiles !== undefined;
     const explicitChangedFiles = normalizeChangedFiles(expandValueList(options.changedFiles || [], { splitDelimiters: true }));
     const previousChangedFiles = getTaskOwnedReplayChangedFiles(previousPreflight);
+    const stagedPlan = normalizeChangedFiles([...previousChangedFiles, ...(previousTaskMode.planned_changed_files ?? [])]);
     const taskStartedDirty = !!previousTaskMode.dirty_workspace_baseline?.changed_files.length;
 
     if (explicitChangedFilesProvided) {
@@ -165,7 +166,7 @@ export function resolveReviewCycleReplayScope(
     if (options.useStaged === true) {
         const includeUntracked = parseBooleanOption(options.includeUntracked, previousPreflight.include_untracked);
         return {
-            plannedChangedFiles: previousChangedFiles,
+            plannedChangedFiles: stagedPlan,
             useStaged: true,
             includeUntracked,
             detectionSource: includeUntracked ? 'git_staged_plus_untracked' : 'git_staged_only'
@@ -175,14 +176,14 @@ export function resolveReviewCycleReplayScope(
     switch (previousPreflight.detection_source) {
         case 'git_staged_only':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: stagedPlan,
                 useStaged: true,
                 includeUntracked: false,
                 detectionSource: 'git_staged_only'
             };
         case 'git_staged_plus_untracked':
             return {
-                plannedChangedFiles: previousChangedFiles,
+                plannedChangedFiles: stagedPlan,
                 useStaged: true,
                 includeUntracked: true,
                 detectionSource: 'git_staged_plus_untracked'

@@ -5,7 +5,6 @@ import {
     PROJECT_MEMORY_REFRESH_HANDOFF_PROMPT
 } from '../../core/project-memory-rollout';
 import {
-    buildFullSuiteDisabledGuidance,
     buildNextStepNavigatorGuidance,
     buildTaskStartNavigatorPrompt
 } from '../../core/onboarding-contract';
@@ -48,7 +47,7 @@ import {
     buildSourceInventoryLines,
     collectSourceInventory
 } from './init-filesystem';
-import { getFullSuiteEnabledDiagnostic, hasAnyActiveTask } from './init-config-stage';
+import { hasAnyActiveTask } from './init-config-stage';
 
 interface BuildInitReportOptions {
     timestampIso: string;
@@ -78,7 +77,6 @@ interface BuildUsageOptions {
     brevity: string;
     canonicalEntrypoint: string;
     enforceNoAutoCommit: boolean;
-    fullSuiteValidationEnabled: boolean;
 }
 
 export interface RunInitReportingStageOptions {
@@ -265,16 +263,13 @@ function buildUsageLines(opts: BuildUsageOptions): string[] {
         lang,
         brevity,
         canonicalEntrypoint,
-        enforceNoAutoCommit,
-        fullSuiteValidationEnabled
+        enforceNoAutoCommit
     } = opts;
     const cliCommand = getNodeBundleCliCommand();
     const commitGuardLine = enforceNoAutoCommit
         ? `Hard no-auto-commit guard is enabled. It blocks detected agent-session commits while normal human commits remain available; for intentional manual commits from the same agent shell use: \`${getNodeHumanCommitCommand()}\`.`
         : 'Hard no-auto-commit guard is disabled.';
-    const fullSuiteLine = fullSuiteValidationEnabled
-        ? '- Mandatory task test validation is enabled through `garda-agent-orchestrator/live/config/workflow-config.json`; `next-step` routes `task-test-validation` with the configured command when required.'
-        : `- ${buildFullSuiteDisabledGuidance(cliCommand)}`;
+    const fullSuiteLine = `- Run \`${cliCommand} workflow show --target-root "."\` for current task test settings. Follow \`next-step\` when task-test-validation is required.`;
 
     return [
         '# Usage Instructions', '',
@@ -435,10 +430,7 @@ export function runInitReportingStage(
                 lang: options.lang,
                 brevity: options.brevity,
                 canonicalEntrypoint: options.canonicalEntrypoint,
-                enforceNoAutoCommit: options.enforceNoAutoCommit,
-                fullSuiteValidationEnabled: (
-                    getFullSuiteEnabledDiagnostic(options.materializedWorkflowConfig) === 'true'
-                )
+                enforceNoAutoCommit: options.enforceNoAutoCommit
             });
             writeContainedFile(options.normalizedTarget, usagePath, usageLines.join('\r\n'));
         }

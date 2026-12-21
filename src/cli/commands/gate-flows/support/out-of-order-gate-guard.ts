@@ -8,6 +8,7 @@ import { resolveNextStep } from '../../../../gates/next-step/next-step';
  * the gate, so recovery paths stay available.
  */
 export interface NavigatorRoute {
+    readonly failedReviewType?: string | null;
     readonly nextGate: string | null;
     readonly status: string;
     /** --review-type of the named command, when it has one. */
@@ -67,6 +68,7 @@ export function readNavigatorRoute(repoRoot: string, taskId: string): NavigatorR
         }
     }
     return {
+        failedReviewType: result.review.failed_review_type,
         nextGate: result.next_gate,
         status: result.status,
         lane,

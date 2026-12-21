@@ -163,6 +163,19 @@ describe('workflow config work module boundaries', () => {
             false
         );
 
+        for (const approval of [true, false, 'false']) {
+            const baseline = SAFE_WORKFLOW_CONFIG_COMPATIBILITY_BASELINE;
+            fs.writeFileSync(configPath, JSON.stringify({
+                ...baseline,
+                project_memory_maintenance: {
+                    ...baseline.project_memory_maintenance,
+                    require_user_approval_for_writes: approval
+                }
+            }));
+            assert.equal(hasUnsafeIgnoredWorkflowConfigCompatibilityBaseline(repoRoot, LIVE_CONFIG_PATH),
+                typeof approval !== 'boolean');
+        }
+
         fs.writeFileSync(
             configPath,
             `${JSON.stringify({

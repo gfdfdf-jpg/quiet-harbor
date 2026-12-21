@@ -9,6 +9,7 @@ import {
     resolveFirstActiveTaskLifecycleGate
 } from '../../runtime/task-lifecycle-phase-runtime';
 import type { NextStepRouteDecision } from './next-step-progress-invariant';
+import { PROJECT_MEMORY_MANUAL_COMMAND_GUIDANCE } from '../project-memory-impact/project-memory-impact-next-step';
 
 export interface CloseoutRoutingCommand {
     label: string;
@@ -160,6 +161,8 @@ function buildProjectMemoryImpactRoute(options: PostReviewCloseoutRoutingOptions
         ? ` Violations: ${options.projectMemory.violations.join('; ')}`
         : '';
     const reviewHint = options.projectMemory.reviewHint?.() ?? '';
+    const command = options.projectMemory.command;
+    const hasCopyableCommand = command.command.length > 0;
     const affectedFiles = options.projectMemory.affectedMemoryFiles.length > 0
         ? ` Affected memory files: ${options.projectMemory.affectedMemoryFiles.join(', ')}.`
         : '';
@@ -167,11 +170,12 @@ function buildProjectMemoryImpactRoute(options: PostReviewCloseoutRoutingOptions
         status: 'BLOCKED',
         nextGate: 'project-memory-impact',
         title: 'Record project memory impact.',
-        reason:
+        reason: (
+            (hasCopyableCommand ? '' : PROJECT_MEMORY_MANUAL_COMMAND_GUIDANCE + ' ') +
             `Project memory maintenance is enabled before final closeout (${options.projectMemory.visibleSummaryLine}). ` +
             `Record current project-memory impact evidence after upstream validation and before completion.${affectedFiles}${staleDetails}`
-            + (reviewHint ? ` ${reviewHint}` : ''),
-        commands: [options.projectMemory.command]
+            + (reviewHint ? ` ${reviewHint}` : '')).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' '),
+        commands: hasCopyableCommand ? [command] : []
     };
 }
 

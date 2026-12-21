@@ -6,6 +6,7 @@ import {
 } from '../../../../src/gates/next-step/next-step-command-execution';
 import type { TaskCompositeReviewerInputs } from '../../../../src/gates/next-step/next-step-composite-action';
 import type { NextStepResult } from '../../../../src/gates/next-step/next-step';
+import { InvocationFileObservationChangedError } from '../../../../src/core/invocation-file-observation';
 
 const taskId = 'T-1';
 const inputSha256 = 'c'.repeat(64);
@@ -63,6 +64,56 @@ describe('composite parallel reviewer boundaries', () => {
             execute: async () => ({ passed: true, outputLines: [] })
         });
         assert.equal(result.stop?.reason, 'Wait for the delegated reviewer to return.');
+    });
+
+    it('registers a start once after a sibling report publication interrupts the navigator read', async () => {
+        const startedTest: TaskCompositeReviewerInputs = { ...started, reviewType: 'test' };
+        const siblingWrite = () => new Error('resolution failed', {
+            cause: new InvocationFileObservationChangedError('runtime/reviews/T-1-security.md')
+        });
+        const operationLane = (operation: NextStepCommandOperation) =>
+            (operation.arguments as { review_type?: string }).review_type;
+        const run = async (inputs: TaskCompositeReviewerInputs, settled: NextStepResult[], writes: number) => {
+            const executed: string[] = [];
+            let pendingWrites = writes;
+            const result = await runTaskComposite({
+                taskId, repoRoot: '.', mode: 'advance', entryInputs: null, reviewerInputs: inputs,
+                resolve: () => {
+                    if (pendingWrites-- > 0) throw siblingWrite();
+                    return settled.shift()!;
+                },
+                execute: async (operation) => {
+                    executed.push(`${operation.operation_id}:${operationLane(operation)}`);
+                    return { passed: true, outputLines: [] };
+                }
+            });
+            return { result, executed };
+        };
+
+        const settled = await run(startedTest, [reviewerRoute('record-reviewer-delegation-started', 'test'),
+            reviewerRoute('complete-reviewer-launch', 'test')], 1);
+        assert.equal(settled.result.outcome, 'STOPPED');
+        assert.deepEqual(settled.executed, ['record-reviewer-delegation-started:test'], 'one start, same agent');
+        assert.equal(settled.result.stop?.reason, 'Wait for the delegated reviewer to return.');
+
+        const substituted = await run({ ...startedTest, launchInputSha256: 'd'.repeat(64) },
+            [reviewerRoute('record-reviewer-delegation-started', 'test')], 1);
+        assert.deepEqual(substituted.executed, [], 'a changed own launch input is never registered');
+        assert.match(substituted.result.stop?.reason ?? '', /No current navigator action matches/u);
+
+        const unsettled = await run(startedTest, [reviewerRoute('record-reviewer-delegation-started', 'test')], 2);
+        assert.equal(unsettled.result.outcome, 'FAILED');
+        assert.equal(unsettled.result.failed?.operation_id, 'next-step-resolution');
+        assert.deepEqual(unsettled.executed, []);
+
+        let attempts = 0;
+        const otherFailure = await runTaskComposite({
+            taskId, repoRoot: '.', mode: 'advance', entryInputs: null, reviewerInputs: startedTest,
+            resolve: () => { attempts += 1; throw new Error('preflight unreadable'); },
+            execute: async () => { throw new Error('must not execute'); }
+        });
+        assert.equal(attempts, 1, 'only an observation change is read again');
+        assert.equal(otherFailure.failed?.error, 'preflight unreadable');
     });
 
     it('resolves recovery for the failed lane and never offers another lane as its recovery', async () => {

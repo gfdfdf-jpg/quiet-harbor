@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { getRepoRoot } from '../../../scripts/node-foundation/build';
@@ -17,6 +18,13 @@ import {
 import type { TaskPlan } from '../../../src/schemas/task-plan';
 
 import { validateAgainstSchema } from '../../../src/schemas/config-schemas';
+import { DEFAULT_BUNDLE_NAME } from '../../../src/core/constants';
+import { TASK_PLAN_READ_MAX_BYTES } from '../../../src/core/task-plan-read';
+import { appendMandatoryTaskEvent } from '../../../src/gate-runtime/task-events';
+import { runEnterTaskModeCommand } from '../../../src/cli/commands/gate-flows/task-mode/task-mode-flow';
+import { readRequiredTaskPlanValidationCommands } from '../../../src/gates/diagnostics/task-plan-diagnostics';
+import { getTaskModeEvidence } from '../../../src/gates/task-mode/task-mode-evidence';
+import { initializeGitRepo, seedInitAnswers, seedTaskQueue } from '../cli/commands/gate-test-seed-helpers';
 
 
 function minimalValidPlan(): Record<string, unknown> {
@@ -112,6 +120,187 @@ test('validateTaskPlan accepts full valid plan with optional fields', () => {
     assert.equal(plan.notes, 'Keep it opt-in.');
     assert.equal(plan.created_by, 'planner-agent');
     assert.equal(plan.created_at, '2026-04-08T12:00:00Z');
+});
+
+test('required validation is opt-in and bound to the approved plan digest', () => {
+    const existing = fullValidPlan();
+    assert.equal(validateTaskPlan(existing).required_validation_commands, undefined);
+    const commands = ['npm run check:app', 'npm run test:integration'];
+    const withRequired = { ...existing, required_validation_commands: commands };
+    assert.equal(validateAgainstSchema(withRequired, taskPlanSchema).valid, true);
+    assert.deepEqual(validateTaskPlan(withRequired).required_validation_commands, commands);
+    assert.notEqual(computeTaskPlanDigest(validateTaskPlan(withRequired)), computeTaskPlanDigest(validateTaskPlan(existing)));
+    const exactCommands = ['  npm run check:app', 'npm run test:integration ', '  npm run check:app'];
+    const exactPlan = { ...existing, required_validation_commands: exactCommands };
+    assert.equal(validateAgainstSchema(exactPlan, taskPlanSchema).valid, true);
+    const validatedExactPlan = validateTaskPlan(exactPlan);
+    assert.deepEqual(validatedExactPlan.required_validation_commands, exactCommands);
+    for (const changedCommands of [exactCommands.map(command => command.trim()), exactCommands.slice(0, 2)]) {
+        const changedPlan = validateTaskPlan({ ...existing, required_validation_commands: changedCommands });
+        assert.notEqual(computeTaskPlanDigest(validatedExactPlan), computeTaskPlanDigest(changedPlan));
+    }
+    const maxCommands = Array.from({ length: 8 }, (_, index) => 'npm run check:' + index);
+    assert.equal(validateAgainstSchema({ ...existing, required_validation_commands: maxCommands }, taskPlanSchema).valid, true);
+    assert.deepEqual(validateTaskPlan({ ...existing, required_validation_commands: maxCommands }).required_validation_commands, maxCommands);
+    const tooManyCommands = { ...existing, required_validation_commands: [...maxCommands, 'npm run extra'] };
+    assert.equal(validateAgainstSchema(tooManyCommands, taskPlanSchema).valid, false);
+    assert.throws(() => validateTaskPlan(tooManyCommands), /required_validation_commands/u);
+    const maxLength = 'x'.repeat(4095) + '\u{1f680}';
+    assert.deepEqual(validateTaskPlan({ ...existing, required_validation_commands: [maxLength] }).required_validation_commands, [maxLength]);
+    assert.equal(validateAgainstSchema({ ...existing, required_validation_commands: [maxLength] }, taskPlanSchema).valid, true);
+    assert.equal(validateAgainstSchema({ ...existing, required_validation_commands: [maxLength + 'x'] }, taskPlanSchema).valid, false);
+    assert.throws(() => validateTaskPlan({ ...existing, required_validation_commands: [maxLength + 'x'] }), /required_validation_commands/u);
+    for (const invalid of ['npm test', [], [' '], ['npm test\nnode integration.cjs'],
+        ['npm test\u0085next'], ['npm test\u2028next'], ['npm test\u2029next'], [1]]) {
+        const invalidPlan = { ...existing, required_validation_commands: invalid };
+        assert.equal(validateAgainstSchema(invalidPlan, taskPlanSchema).valid, false);
+        assert.throws(() => validateTaskPlan(invalidPlan), /required_validation_commands/u);
+    }
+});
+
+function taskPlanEntryFixture(t: TestContext) {
+    const taskId = 'T-100';
+    const taskSummary = 'Verify approved required validation compatibility';
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'garda-plan-validation-opt-in-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const bundle = path.join(root, DEFAULT_BUNDLE_NAME);
+    const runtime = path.join(bundle, 'runtime');
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'garda-agent-orchestrator' }));
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), '# Rules\n');
+    fs.writeFileSync(path.join(root, '.gitignore'), `${DEFAULT_BUNDLE_NAME}/runtime/\n`);
+    seedInitAnswers(root);
+    seedTaskQueue(root, taskId);
+    initializeGitRepo(root);
+    fs.mkdirSync(runtime, { recursive: true });
+    const planPath = path.join(runtime, 'approved.json');
+    const enter = (attachment?: string, artifactPath?: string) => runEnterTaskModeCommand({
+        repoRoot: root, taskId, taskSummary, planPath: attachment, artifactPath, entryMode: 'EXPLICIT_TASK_EXECUTION',
+        requestedDepth: 2, provider: 'Codex', emitMetrics: false
+    });
+    const plan = (overrides: Record<string, unknown> = {}) => serializeTaskPlan(validateTaskPlan({
+        ...fullValidPlan(), goal: taskSummary, ...overrides
+    }));
+    return { root, bundle, runtime, taskId, planPath, enter, plan };
+}
+
+test('only authenticated task entry can establish that a lost plan was advisory-only', t => {
+    const command = 'npm run check:app';
+    for (const optIn of [false, true]) {
+        const { root, bundle, runtime, taskId, planPath, enter, plan } = taskPlanEntryFixture(t);
+        const original = plan(optIn ? { required_validation_commands: [command] } : {});
+        fs.writeFileSync(planPath, original);
+        const result = enter(planPath);
+        assert.equal(result.exitCode, 0, result.outputLines.join('\n'));
+
+        const entry = getTaskModeEvidence(root, taskId);
+        assert.equal(entry.evidence_status, 'PASS');
+        assert.equal(entry.plan?.has_required_validation_commands, optIn);
+        assert.deepEqual(readRequiredTaskPlanValidationCommands(root, taskId, entry), optIn ? [command] : []);
+
+        // Neither the mutable artifact nor a raw caller parameter can establish an opt-out.
+        assert.ok(entry.evidence_path);
+        const artifact = JSON.parse(fs.readFileSync(entry.evidence_path, 'utf8'));
+        artifact.plan.has_required_validation_commands = !optIn;
+        fs.writeFileSync(entry.evidence_path, JSON.stringify(artifact));
+        const hint = { plan: artifact.plan, markdown_working_plan: null };
+        const reloaded = getTaskModeEvidence(root, taskId);
+        assert.equal(reloaded.evidence_status, 'PASS');
+        assert.equal(reloaded.plan?.has_required_validation_commands, optIn);
+        for (const [replacement, expected] of [
+            [plan({ required_validation_commands: ['npm run different'] }), /attachment_changed/u],
+            ['{invalid json', /attachment_invalid/u],
+            [JSON.stringify({ ...JSON.parse(original), required_validation_commands: [] }), /attachment_invalid/u]
+        ] as const) {
+            fs.writeFileSync(planPath, replacement);
+            if (optIn) assert.throws(() => readRequiredTaskPlanValidationCommands(root, taskId, hint), expected);
+            else assert.deepEqual(readRequiredTaskPlanValidationCommands(root, taskId, hint), []);
+        }
+        fs.writeFileSync(planPath, original);
+        assert.deepEqual(readRequiredTaskPlanValidationCommands(root, taskId, hint), optIn ? [command] : []);
+        fs.unlinkSync(planPath);
+        if (optIn) assert.throws(() => readRequiredTaskPlanValidationCommands(root, taskId, hint), /attachment_missing/u);
+        else assert.deepEqual(readRequiredTaskPlanValidationCommands(root, taskId, hint), []);
+
+        if (optIn) {
+            // Model a pre-feature authenticated entry with no frozen marker, rather than altering a reader argument.
+            const native = fs.readFileSync(path.join(runtime, 'task-events', `${taskId}.jsonl`), 'utf8')
+                .trim().split(/\r?\n/u).map(line => JSON.parse(line)).find(event => event.event_type === 'TASK_MODE_ENTERED');
+            const details = { ...native.details };
+            delete details.plan_has_required_validation_commands;
+            appendMandatoryTaskEvent(bundle, taskId, 'TASK_MODE_ENTERED', 'PASS', 'Enter a legacy plan fixture.', details);
+            const legacy = getTaskModeEvidence(root, taskId);
+            assert.equal(legacy.evidence_status, 'PASS');
+            assert.equal(legacy.plan?.has_required_validation_commands, undefined);
+            assert.throws(() => readRequiredTaskPlanValidationCommands(root, taskId, hint), /attachment_missing/u);
+            fs.writeFileSync(planPath, original);
+            assert.deepEqual(readRequiredTaskPlanValidationCommands(root, taskId, hint), [command]);
+        }
+    }
+});
+
+test('required validation rejects unverified entry declarations and inconsistent opt-in', t => {
+    for (const scenario of ['wrong-actor', 'failed-entry', 'invalid-marker', 'invalid-integrity', 'inconsistent-opt-in']) {
+        const { root, bundle, runtime, taskId, planPath, enter, plan } = taskPlanEntryFixture(t);
+        const inconsistent = scenario === 'inconsistent-opt-in';
+        fs.writeFileSync(planPath, plan(inconsistent ? {} : { required_validation_commands: ['npm run check:app'] }));
+        assert.equal(enter(planPath).exitCode, 0, scenario);
+        const entry = getTaskModeEvidence(root, taskId);
+        const journal = path.join(runtime, 'task-events', taskId + '.jsonl');
+        const events = fs.readFileSync(journal, 'utf8').trim().split(/\r?\n/u).map(line => JSON.parse(line));
+        const native = events.find(event => event.event_type === 'TASK_MODE_ENTERED');
+        const details = { ...native.details, plan_has_required_validation_commands: inconsistent ? true : scenario === 'invalid-marker' ? 'false' : false };
+        if (scenario === 'invalid-integrity') {
+            native.details = details;
+            fs.writeFileSync(journal, events.map(event => JSON.stringify(event)).join('\n') + '\n');
+        } else {
+            appendMandatoryTaskEvent(bundle, taskId, 'TASK_MODE_ENTERED', scenario === 'failed-entry' ? 'FAIL' : 'PASS',
+                'Record entry declaration test fixture.', details, { actor: scenario === 'wrong-actor' ? 'agent' : 'gate' });
+        }
+        if (inconsistent) {
+            assert.throws(() => readRequiredTaskPlanValidationCommands(root, taskId, entry), /does not match the required validation/u, scenario);
+        } else {
+            fs.unlinkSync(planPath);
+            assert.notEqual(getTaskModeEvidence(root, taskId).plan?.has_required_validation_commands, false, scenario);
+            const expectedError = scenario === 'invalid-marker' ? /attachment_missing/u : /task-entry evidence/u;
+            assert.throws(() => readRequiredTaskPlanValidationCommands(root, taskId, entry), expectedError, scenario);
+        }
+    }
+});
+
+test('missing entry fails closed while actual freeform and no-checks plans still resolve', t => {
+    const none = { plan: null, markdown_working_plan: null };
+    const freeform = taskPlanEntryFixture(t);
+    assert.throws(() => readRequiredTaskPlanValidationCommands(freeform.root, freeform.taskId, none), /task-entry evidence/u);
+    assert.equal(freeform.enter().exitCode, 0);
+    assert.deepEqual(readRequiredTaskPlanValidationCommands(freeform.root, freeform.taskId, none), []);
+
+    const freeformEntry = getTaskModeEvidence(freeform.root, freeform.taskId);
+    const journal = path.join(freeform.runtime, 'task-events', `${freeform.taskId}.jsonl`);
+    fs.unlinkSync(journal);
+    assert.ok(freeformEntry.evidence_path && fs.existsSync(freeformEntry.evidence_path));
+    assert.equal(getTaskModeEvidence(freeform.root, freeform.taskId).evidence_status, 'PASS',
+        'the generic legacy artifact reader remains compatible');
+    assert.throws(() => readRequiredTaskPlanValidationCommands(freeform.root, freeform.taskId, none), /verified TASK_MODE_ENTERED plan binding/u);
+
+    const noChecks = taskPlanEntryFixture(t);
+    const artifactPath = path.join(noChecks.runtime, 'alternate-mode.json');
+    fs.writeFileSync(noChecks.planPath, noChecks.plan({ validation_strategy: undefined }));
+    assert.equal(noChecks.enter(noChecks.planPath, artifactPath).exitCode, 0);
+    const entry = getTaskModeEvidence(noChecks.root, noChecks.taskId, artifactPath);
+    assert.equal(entry.plan?.has_required_validation_commands, false);
+    assert.deepEqual(readRequiredTaskPlanValidationCommands(noChecks.root, noChecks.taskId, entry), []);
+    assert.throws(() => readRequiredTaskPlanValidationCommands(noChecks.root, noChecks.taskId, none), /current task entry/u);
+});
+
+test('oversized explicit opt-in plan is rejected before task entry', t => {
+    const { taskId, runtime, planPath, plan, enter } = taskPlanEntryFixture(t);
+    const padding = ' '.repeat(TASK_PLAN_READ_MAX_BYTES);
+    fs.writeFileSync(planPath, plan({ required_validation_commands: ['npm run check:app'] }) + padding);
+    assert.throws(() => enter(planPath), /exceeds the .*byte limit/u);
+    assert.equal(fs.existsSync(path.join(runtime, 'reviews', `${taskId}-task-mode.json`)), false);
+
+    fs.writeFileSync(planPath, plan() + padding);
+    assert.equal(enter(planPath).exitCode, 0, 'advisory-only explicit plans keep their previous admission compatibility');
 });
 
 test('validateTaskPlan rejects non-object input', () => {

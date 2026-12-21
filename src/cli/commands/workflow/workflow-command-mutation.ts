@@ -85,12 +85,17 @@ export function normalizeWorkflowConfigMutationSource(value: unknown): WorkflowC
     throw new Error('--mutation-source must be one of: cli, local-ui, manual.');
 }
 
-function isCommandOnlyConfigChange(beforeText: string, afterText: string): boolean {
+function isCommandOnlyConfigChange(beforeText: string, afterText: string, fields: string[]): boolean {
     try {
         const before = normalizeWorkflowFileConfig(validateWorkflowConfig(JSON.parse(beforeText)) as WorkflowFileConfigData);
         const after = normalizeWorkflowFileConfig(validateWorkflowConfig(JSON.parse(afterText)) as WorkflowFileConfigData);
-        before.full_suite_validation.command = '';
-        after.full_suite_validation.command = '';
+        if (fields.length !== 1) return false;
+        if (fields[0] === 'compile_gate.command') {
+            if (!before.compile_gate || !after.compile_gate) return false;
+            before.compile_gate.command = after.compile_gate.command;
+        } else if (fields[0] === 'full_suite_validation.command') {
+            before.full_suite_validation.command = after.full_suite_validation.command;
+        } else return false;
         return isDeepStrictEqual(before, after);
     } catch {
         return false;
@@ -147,7 +152,7 @@ export function writeWorkflowConfigAuditRecord(
         after_sha256: sha256Text(afterText),
         ...(options.projectValidationAdmissionSha256 && changedFields.includes('project_validation')
             ? { project_validation_admission_sha256: options.projectValidationAdmissionSha256 } : {}),
-        command_only_change: isCommandOnlyConfigChange(beforeText, afterText),
+        command_only_change: isCommandOnlyConfigChange(beforeText, afterText, changedFields),
         ...(permissionRequested ? { local_commit_enabled: (JSON.parse(afterText) as WorkflowFileConfigData).local_commit?.enabled === true,
             audit_record_byte_offset: auditRecordByteOffset } : {})
     }, permissionRequested);

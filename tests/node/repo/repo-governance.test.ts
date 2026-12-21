@@ -44,8 +44,9 @@ test('reviewer skills keep generated handoffs reviewer-only', () => {
         'template/skills/security-review/SKILL.md',
         'template/skills/test-review/SKILL.md',
         'template/skill-packs/devops-k8s/skills/devops-k8s/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/api-contract-review/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/performance-review/SKILL.md',
+        'template/skills/api-contract-review/SKILL.md',
+        'template/skills/infra-review/SKILL.md',
+        'template/skills/performance-review/SKILL.md',
         'template/skill-packs/quality-architecture/skills/testing-strategy/SKILL.md'
     ];
     for (const relativePath of reviewerSkillFiles) {
@@ -546,9 +547,10 @@ test('reviewer skill templates make generated findings-only handoff authoritativ
         'template/skills/refactor-review/SKILL.md',
         'template/skills/dependency-review/SKILL.md',
         'template/skills/test-review/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/api-contract-review/SKILL.md',
+        'template/skills/api-contract-review/SKILL.md',
         'template/skill-packs/quality-architecture/skills/testing-strategy/SKILL.md',
-        'template/skill-packs/quality-architecture/skills/performance-review/SKILL.md',
+        'template/skills/infra-review/SKILL.md',
+        'template/skills/performance-review/SKILL.md',
         'template/skill-packs/quality-architecture/skills/architecture-review/SKILL.md',
         'template/skill-packs/devops-k8s/skills/devops-k8s/SKILL.md',
         'template/skill-packs/ai-agentic/skills/multi-agent-review/SKILL.md',

@@ -37,8 +37,13 @@ function boundedText(value: unknown): value is string {
     return typeof value === 'string' && !!value.trim() && value.length <= 4096 && !/[\0\r\n]/u.test(value);
 }
 
+export const SELECTED_CASE_EVIDENCE_HINT = 'For each --selected-case, copy a whole --command argument, its value after "=" '
+    + 'or one exact comma-list item into selector. For --filter=Suite use Suite for each case_id in the group. '
+    + 'For --filter=Suite.case use Suite.case. If output omits case results, declare the report the command writes '
+    + `on this run with --report-file '{"path":"reports/results.xml","max_bytes":1048576}' (report_files array inside --group).`;
+
 export const WHOLE_SCRIPT_SELECTOR_HINT = 'If "bash test.sh" runs every case, use "test.sh" as the selector for each real case_id. '
-    + '"all" has no special meaning.';
+    + '"all" has no special meaning. ' + SELECTED_CASE_EVIDENCE_HINT;
 
 // Name the exact token that would satisfy the literal relation, for example a whole dotnet
 // `FullyQualifiedName~X` filter or a Maven `-Dtest=Class#method` value, without loosening it.

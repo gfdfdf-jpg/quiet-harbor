@@ -208,7 +208,7 @@ describe('gates/task-audit-summary', () => {
             const renderedReport = formatFinalUserReport(closeout);
 
             assert.ok(renderedReport.includes('Status: DONE'));
-            assert.ok(renderedReport.includes('Test run: not required'));
+            assert.ok(renderedReport.includes('Full test suite: not required'));
             assert.ok(renderedReport.includes('db(1): passed (0m 11s)'));
             assert.ok(renderedReport.includes('test(1): passed with follow-up (1m 16s)'));
             assert.ok(!renderedReport.includes('PathMode:'));

@@ -174,6 +174,8 @@ describe('cli/commands/gates command help and syntax remediation', () => {
         assert.equal(logs.length, 2);
         assert.ok(logs[0].includes('gate next-step') && logs[0].includes('Usage'), logs[0]);
         assert.ok(logs[1].includes('gate task-reset') && logs[1].includes('Usage'), logs[1]);
+        assert.match(logs[1], /fresh operator approval/u);
+        assert.match(logs[1], /--reopen --one-action --confirm --operator-confirmed yes --operator-confirmed-at-utc/u);
     });
 
     it('documents a single full-suite repair child and the authorized materialization command', () => {

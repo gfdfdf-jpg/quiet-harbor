@@ -29,8 +29,9 @@ import {
 } from '../../../../gate-runtime/lifecycle-events';
 import { resolveTaskHistoryLedgerPath } from '../../../../gate-runtime/task-history-ledger';
 import { collectOrderedTimelineEvents } from '../../../../gates/completion/completion-evidence';
-import { inspectParentCompletion } from '../../../../gates/parent-audit/parent-audit-state';
-import { isCompletedReviewFollowUpBridge, requiresParentCompletionContract } from '../../../../gates/parent-audit/parent-audit-contract';
+import { inspectParentAutoClose } from '../../../../gates/parent-audit/parent-audit-state';
+import { isParentAuditFollowUp } from '../../../../gates/parent-audit/parent-audit-follow-up';
+import { isCompletedReviewFollowUpBridge } from '../../../../gates/parent-audit/parent-audit-contract';
 import {
     extractExplicitLinkedChildTaskIds,
     isDecomposedParentTask,
@@ -350,6 +351,7 @@ function rollbackDecomposedParentAutoCloseArtifacts(params: {
 }
 
 function resolveParentTaskIdsLinkedToCompletedTasks(params: {
+    repoRoot: string;
     taskEntries: Map<string, TaskQueueEntry>;
     completedTaskIds: Set<string>;
     settledParentTaskIds: Set<string>;
@@ -379,7 +381,10 @@ function resolveParentTaskIdsLinkedToCompletedTasks(params: {
             continue;
         }
         const childTaskIds = extractExplicitLinkedChildTaskIds(entry.notes, params.taskEntries.keys(), entry.taskId);
-        if (childTaskIds.some((childTaskId) => params.completedTaskIds.has(childTaskId))) {
+        if (childTaskIds.some((childTaskId) => params.completedTaskIds.has(childTaskId))
+            || [...params.completedTaskIds].some(childId => childId !== entry.taskId
+                && childId.replace(/-F[1-9][0-9]*$/u, '') === entry.taskId
+                && isParentAuditFollowUp(params.repoRoot, childId))) {
             linkedParentTaskIds.push(entry.taskId);
         }
     }
@@ -405,6 +410,8 @@ function closeEligibleDecomposedParentsLinkedToCompletedTask(params: {
     const result = buildEmptyDecomposedParentAutoCloseResult();
     const rollbackState = createDecomposedParentAutoCloseRollbackState(params.eventsRoot);
     const completedTaskIds = new Set<string>([params.completedTaskId]);
+    // Prefer native child closeouts, while letting the registered parent's existing SOURCE path qualify independently.
+    const nativeAutoClose = { finalizingChildId: params.completedTaskId };
     const settledParentTaskIds = new Set<string>();
     let remainingPasses = Number.POSITIVE_INFINITY;
 
@@ -416,6 +423,7 @@ function closeEligibleDecomposedParentsLinkedToCompletedTask(params: {
             }
             remainingPasses -= 1;
             const linkedParentTaskIds = resolveParentTaskIdsLinkedToCompletedTasks({
+                repoRoot: params.repoRoot,
                 taskEntries,
                 completedTaskIds,
                 settledParentTaskIds
@@ -441,12 +449,8 @@ function closeEligibleDecomposedParentsLinkedToCompletedTask(params: {
                     continue;
                 }
                 const syncTaskIds = [...new Set([...completionState.completedDecomposedTaskIds, parentTaskId])];
-                const parentAcceptancePending = syncTaskIds.some(id => {
-                    const entry = taskEntries.get(id);
-                    if (isCompletedReviewFollowUpBridge(params.repoRoot, entry, taskEntries)) return false;
-                    const inspection = inspectParentCompletion(params.repoRoot, id);
-                    return inspection ? !inspection.ready : requiresParentCompletionContract(params.repoRoot, id, entry?.notes ?? null);
-                });
+                const parentAcceptancePending = !isCompletedReviewFollowUpBridge(params.repoRoot, taskEntries.get(parentTaskId), taskEntries)
+                    && !inspectParentAutoClose(params.repoRoot, parentTaskId, nativeAutoClose).ready;
                 if (parentAcceptancePending) continue;
                 captureDecomposedParentAutoCloseTimelineSnapshots({
                     eventsRoot: params.eventsRoot,
@@ -457,7 +461,8 @@ function closeEligibleDecomposedParentsLinkedToCompletedTask(params: {
                     repoRoot: params.repoRoot,
                     eventsRoot: params.eventsRoot,
                     rootTaskId: parentTaskId,
-                    taskIds: syncTaskIds
+                    taskIds: syncTaskIds,
+                    nativeAutoClose
                 });
                 result.outcomes.push({
                     root_task_id: parentTaskId,

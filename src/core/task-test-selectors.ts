@@ -52,6 +52,8 @@ export function indexTaskTestSelectors(tokens: readonly string[], hasExecutable 
     const tool = path.posix.basename(normalize(tokens[0] ?? '')).replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase();
     const rules = SELECTORS.filter(row => !row.tools || row.tools.test(tool));
     const positional = rules.filter(row => !row.option && (!row.tools || tokens.includes('test')));
+    let packageRoot = '.';
+    let runFilter: string | undefined;
     const selectors = new Map<string, Array<{ kind: SelectorKind; literal: string }>>();
     const add = (kind: SelectorKind, value: string, literal: string) => {
         const key = normalize(value);
@@ -67,6 +69,11 @@ export function indexTaskTestSelectors(tokens: readonly string[], hasExecutable 
         const adapter = rules.find(row => row.option?.test(option));
         if (adapter) {
             const value = equals >= 0 ? token.slice(equals + 1) : tokens[++index];
+            if (tool === 'go' && option === '-C') {
+                packageRoot = normalize(value ?? '');
+                if (!isConcrete(packageRoot) || path.win32.isAbsolute(packageRoot)) return { match: () => null };
+            }
+            if (tool === 'go' && option === '-run') runFilter = value;
             if (value !== undefined && adapter.target && isConcrete(value)) {
                 for (const projected of adapter.target.project(normalize(value))) {
                     add(adapter.target.kind, projected, value);
@@ -81,7 +88,7 @@ export function indexTaskTestSelectors(tokens: readonly string[], hasExecutable 
             for (const literal of row.tools ? [token] : literalValidationValues([token])) {
                 if (!isIndexable(row.target.kind, literal.replace(/\\/gu, '/'))) continue;
                 for (const projected of row.target.project(row.tools ? literal.replace(/\\/gu, '/') : literal))
-                    add(row.target.kind, projected, literal);
+                    add(row.target.kind, row.target.kind === 'go' ? path.posix.join(packageRoot, projected) : projected, literal);
             }
         }
     }
@@ -94,6 +101,8 @@ export function indexTaskTestSelectors(tokens: readonly string[], hasExecutable 
                     if (kind !== 'file' && !TARGET_TYPES[kind].test(target)) continue;
                     if (kind === 'file' && !isConcrete(name) && name !== normalize(target)) continue;
                     if (kind === 'go' ? name !== directory : !names.includes(name)) continue;
+                    // A filter can refine an exact package match, never supply one by itself.
+                    if (kind === 'go' && declared && declared === runFilter) return declared;
                     if (declared === undefined || literalValidationValues([literal]).includes(declared)) return declared ?? literal;
                 }
             }

@@ -6,6 +6,7 @@ import {
     formatOptionalQualityChecksRuleSetDiagnostics
 } from '../../../../src/core/optional-quality-checks';
 import { createHash } from 'node:crypto';
+import { appendTaskEvent } from '../../../../src/gate-runtime/task-events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -20,6 +21,7 @@ import {
     buildQualityChecklistArtifact,
     buildQualityChecklistAnswersTemplate,
     buildQualityChecklistCadenceSkipArtifact,
+    formatQualityChecklistResult,
     materializeQualityChecklistAnswersTemplate
 } from '../../../../src/gates/quality-checklist';
 import {
@@ -356,6 +358,39 @@ describe('quality-checklist gate', () => {
             } finally { f.cleanup(); }
         }
         assert.deepEqual(states, [['PENDING', 'OBSERVED'], ['PENDING', 'REJECTED']]);
+    });
+
+    it('explains what is ready and what Garda awaits without presenting review readiness as a final PASS', async () => {
+        const awaitsReview = /^ValidationAwaits: the independent review must still confirm what each selected case proves\. .*semantic=PENDING_INDEPENDENT_REVIEW and status PENDING_VALIDATION, also after the review, so it is not a final PASS\. .*goes stale: rerun next-step and record the checklist again\.$/u;
+        const assertPendingValidationOutput = (lines: string[], execution: string, meaning: RegExp) => {
+            assert.equal(lines[0], 'QUALITY_CHECKLIST_STRUCTURAL_READY_VALIDATION_PENDING');
+            assert.ok(lines.includes('Status: PENDING_VALIDATION'));
+            assert.ok(lines.includes('Outcome: INFO'));
+            assert.ok(!lines.some(line => line === 'QUALITY_CHECKLIST_PASSED' || line === 'Status: PASS' || line === 'Outcome: PASS'));
+            assert.ok(lines.includes(`ValidationPhases: structural=BOUND; execution=${execution}; semantic=PENDING_INDEPENDENT_REVIEW`));
+            assert.ok(lines.includes('ValidationReady: the source/case references of the trust-boundary matrix are bound to the current preflight.'));
+            assert.match(lines.find(line => line.startsWith('ValidationExecution: ')) ?? '', meaning);
+            assert.match(lines.find(line => line.startsWith('ValidationAwaits: ')) ?? '', awaitsReview);
+        };
+        const f = declaredQualityFixture();
+        try {
+            assertPendingValidationOutput(formatQualityChecklistResult(f.artifact()), 'PENDING',
+                /no run of the selected cases is recorded for the current preflight yet\. Garda waits for that run through gate run-intermediate-command; after it, rerun next-step: this record then goes stale/u);
+            await f.execute();
+            assertPendingValidationOutput(formatQualityChecklistResult(f.artifact()), 'OBSERVED',
+                /the selected cases ran on the current preflight and their output is retained\. This proves execution only, not what each case checks\.$/u);
+            fs.appendFileSync(path.join(f.repoRoot, 'RootSuite'), '\nchanged after validation\n');
+            const stale = formatQualityChecklistResult(f.artifact());
+            assert.equal(stale[0], 'QUALITY_CHECKLIST_CONFIG_ERROR');
+            assert.ok(stale.some(line => line.includes('Project validation quality rejected:')));
+            assert.ok(!stale.some(line => line.startsWith('Validation')), 'stale evidence must not report ready phases');
+        } finally { f.cleanup(); }
+        const failed = declaredQualityFixture('failed');
+        try {
+            await failed.execute();
+            assertPendingValidationOutput(formatQualityChecklistResult(failed.artifact()), 'REJECTED',
+                /the recorded run does not count\. Garda waits for a genuine fresh run of the selected cases/u);
+        } finally { failed.cleanup(); }
     });
     it('ships enabled universal baseline prompts and excludes project-local rule classes', () => {
         const rulesById = new Map(DEFAULT_OPTIONAL_QUALITY_CHECK_RULES.map((rule) => [rule.id, rule]));
@@ -1193,7 +1228,7 @@ describe('quality-checklist gate', () => {
         }
     });
 
-    it('preserves filled repair answers across repeated materialization and coherent preflight refresh', () => {
+    it('keeps filled repair drafts across a changed coherent preflight without retaining stale PASS', () => {
         const fixture = createGateFixture({ taskId: 'T-quality-repair-restart-preservation' });
         try {
             const preflightPath = writeGateFixturePreflight(fixture);
@@ -1242,7 +1277,7 @@ describe('quality-checklist gate', () => {
                 answersPath
             });
             assert.equal(rebound.status, 'repair_created');
-            assert.ok(rebound.template.answers.every((answer) => answer.status === 'PASS'));
+            assert.ok(rebound.template.answers.every((answer) => answer.status === ''));
             assert.ok(rebound.template.answers.every((answer) => answer.answer.startsWith('Repair answer for ')));
             const reboundBytes = fs.readFileSync(repairPath, 'utf8');
             const binding = JSON.parse(fs.readFileSync(`${repairPath}.binding.json`, 'utf8')) as {
@@ -1266,7 +1301,7 @@ describe('quality-checklist gate', () => {
                 answersPath: repairPath,
                 emitMetrics: false
             });
-            assert.equal(checklistResult.exitCode, 0);
+            assert.notEqual(checklistResult.exitCode, 0, 'draft answers require fresh confirmation for changed scope');
         } finally {
             fixture.cleanup();
         }
@@ -1600,7 +1635,7 @@ describe('quality-checklist gate', () => {
         }
     });
 
-    it('preserves materialized answers when refreshing a stale preflight binding with the same active rules', () => {
+    it('revalidates materialized answers for changed scope and preserves them for authenticated unchanged scope', () => {
         const fixture = createGateFixture({ taskId: 'T-quality-stale-answers-template' });
         try {
             const preflightPath = writeGateFixturePreflight(fixture);
@@ -1641,11 +1676,28 @@ describe('quality-checklist gate', () => {
             });
             assert.equal(refreshed.status, 'refreshed');
             assert.notEqual(refreshed.template.preflight_sha256, originalTemplate.preflight_sha256);
-            assert.ok(refreshed.template.answers.every((answer) => answer.status === 'PASS'));
+            assert.ok(refreshed.template.answers.every((answer) => answer.status === ''));
             assert.ok(refreshed.template.answers.every((answer) => answer.answer.startsWith('Preserved answer for ')));
-            assert.deepEqual(refreshed.template.answers[0].evidence_files, [
-                'tests/node/gates/quality-checklist/quality-checklist.test.ts'
-            ]);
+            assert.equal(refreshed.template.answers[0].evidence_files, undefined);
+
+            // A new preflight may change metadata without changing code, tests or task criteria.
+            const recordClassification = () => appendTaskEvent(fixture.orchestratorRoot, fixture.taskId,
+                'PREFLIGHT_CLASSIFIED', 'INFO', 'Authenticated classification for the unchanged scope.', {
+                    output_sha256: createHash('sha256').update(fs.readFileSync(preflightPath)).digest('hex'),
+                    scope_content_sha256: 'a'.repeat(64), task_criteria_sha256: 'b'.repeat(64)
+                }, { actor: 'gate', passThru: false });
+            recordClassification();
+            const validated = refreshed.template;
+            validated.answers = validated.answers.map(answer => ({ ...answer, status: 'PASS' }));
+            fs.writeFileSync(answersPath, JSON.stringify(validated, null, 2) + '\n');
+            preflight.timestamp_utc = new Date().toISOString();
+            fs.writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + '\n');
+            recordClassification();
+            const unchanged = materializeQualityChecklistAnswersTemplate({
+                repoRoot: fixture.repoRoot, taskId: fixture.taskId, preflightPath, answersPath
+            });
+            assert.equal(unchanged.status, 'refreshed');
+            assert.ok(unchanged.template.answers.every(answer => answer.status === 'PASS'));
         } finally {
             fixture.cleanup();
         }
@@ -2076,7 +2128,7 @@ describe('quality-checklist gate', () => {
                 answersPath
             });
             assert.equal(refreshed.status, 'refreshed');
-            assert.equal(refreshed.template.answers[0].status, 'PASS');
+            assert.equal(refreshed.template.answers[0].status, '');
             assert.equal(refreshed.template.answers[0].answer, 'This valid stale answer should survive rebinding.');
             assert.equal(refreshed.template.answers[1].status, '');
             assert.equal(refreshed.template.answers[1].answer, '');

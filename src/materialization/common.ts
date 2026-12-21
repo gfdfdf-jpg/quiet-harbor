@@ -273,7 +273,7 @@ export function getGitHubSkillBridgeProfileDefinitions() {
         {
             relativePath: '.github/agents/infra-review.md',
             profileTitle: 'Infra Review Bridge',
-            skillPath: `${resolveBundleName()}/live/skills/devops-k8s/SKILL.md (or custom ${resolveBundleName()}/live/skills/infra-review/SKILL.md when present)`,
+            skillPath: `${resolveBundleName()}/live/skills/infra-review/SKILL.md (legacy fallback ${resolveBundleName()}/live/skills/devops-k8s/SKILL.md)`,
             reviewRequirement: 'required_reviews.infra=true',
             capabilityFlag: 'review-capabilities.infra=true'
         },

@@ -10,7 +10,7 @@ import {
     withTaskTimelineReadSnapshot
 } from '../../../../gate-runtime/task-events';
 import { TASK_EVENT_INTEGRITY_SCHEMA_VERSION } from '../../../../gate-runtime/timeline/task-events-helpers';
-import { getPreflightContext } from '../../../../gates/compile/compile-gate';
+import { getPreflightContext, hasConfiguredCompileAuthority } from '../../../../gates/compile/compile-gate';
 import {
     collectOrderedTimelineEvents,
     findLatestTimelineEvent,
@@ -157,8 +157,7 @@ function readCompileRecoveryBindings(
         || details.scope_content_sha256 !== workspace.scope_content_sha256) return null;
 
     const configured = readConfiguredCompileGateCommandForCompileGate(repoRoot);
-    if (details.compile_command_source !== 'workflow_config' || !configured.command
-        || !isDeepStrictEqual(details.compile_commands, [configured.command])
+    if (!hasConfiguredCompileAuthority(details, configured.command)
         || !pathMatches(details.workflow_config_path, configured.configPath)
         || !pathMatches(details.output_filters_path, resolveOutputFiltersPath(repoRoot, input.outputFiltersPath || ''))
         || !Array.isArray(details.invocation_executions) || details.invocation_executions.length === 0

@@ -52,6 +52,14 @@ export function buildReviewRemediationFindingScope(
         // Mandatory reinspection is not a content change and must not affect lane selection.
         for (const filePath of paths) targets.add(filePath);
     }
+    // Reinspect deferred findings only when the fix touches their evidence. Never expand the write scope.
+    for (const finding of baseline.accepted_findings) {
+        const paths = getReviewRemediationFindingPaths(baseline, finding);
+        if (paths?.some(file => changedTargets.includes(file))
+            && paths.every(file => originalScope.has(file) && currentScope.has(file))) {
+            for (const file of paths) targets.add(file);
+        }
+    }
     return {
         requiredTargets: [...targets].sort(),
         contextFiles: fullReviewScope.filter((filePath) => !targets.has(filePath)).sort(),

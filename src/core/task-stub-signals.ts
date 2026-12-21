@@ -24,15 +24,40 @@ interface HunkLine {
     indent: number;
     line: number;
     added: boolean;
-    removedCodeBefore: boolean;
+    removedBefore: string;
     explanation: string | null;
+}
+
+const HAS_CODE = /[^{};\s]/u;
+
+// An added `name(...) {}` replaced an implementation only when the removed code declared the same name with a body.
+function replacesSameImplementation(code: string, removed: string): boolean {
+    const arrow = /([\p{L}\p{N}_$]+)\s*[:=]\s*(?:async\s*)?\([^)]*\)\s*=>/u.exec(code);
+    const name = arrow?.[1] ?? /([\p{L}\p{N}_$]+)\s*(?:<[^()]*>)?\s*\(/u.exec(code)?.[1];
+    if (!name || !HAS_CODE.test(removed)) return false;
+    const at = removed.search(new RegExp(`(?<![\\p{L}\\p{N}_$])${name.replace(/\$/gu, '\\$')}(?![\\p{L}\\p{N}_$])`, 'u'));
+    if (at < 0) return false;
+    const rest = removed.slice(at + name.length);
+    if (arrow && !/^\s*[:=]\s*(?:async\s*)?\([^)]*\)\s*=>/u.test(rest)) return false;
+    const brace = rest.indexOf('{');
+    return brace >= 0 ? /[^\s{}]/u.test(rest.slice(brace + 1)) : /=>/u.test(rest);
+}
+
+// Code removed between a kept `{` and `}` belongs to that body only if it never closes an outer block.
+function removedInsideBody(removed: string): boolean {
+    let depth = 0;
+    for (const char of removed) {
+        if (char === '{') depth++;
+        else if (char === '}' && --depth < 0) return false;
+    }
+    return HAS_CODE.test(removed);
 }
 
 function readHunkLines(hunk: DiffHunk): HunkLine[] {
     const header = /^@@ -\d+(?:,\d+)? \+(\d+)/u.exec(hunk.header);
     if (!header) return [];
     let line = Number(header[1]);
-    let removedCodeBefore = false;
+    let removedBefore = '';
     let explanation: string | null = null;
     const result: HunkLine[] = [];
     for (const patchLine of hunk.lines) {
@@ -41,7 +66,7 @@ function readHunkLines(hunk: DiffHunk): HunkLine[] {
         const text = source.trim();
         const comment = PATTERNS.comment.exec(text);
         if (sign === '-') {
-            removedCodeBefore ||= /[^{};\s]/u.test(text) && comment?.index !== 0;
+            if (text && comment?.index !== 0) removedBefore += `${text}\n`;
             continue;
         }
         if (sign !== ' ' && sign !== '+') continue;
@@ -51,15 +76,15 @@ function readHunkLines(hunk: DiffHunk): HunkLine[] {
         const nearbyExplanation = commentText ?? explanation;
         if (code) {
             result.push({ code, indent: source.length - source.trimStart().length, line, added: sign === '+',
-                removedCodeBefore, explanation: nearbyExplanation });
+                removedBefore, explanation: nearbyExplanation });
             explanation = null;
-            removedCodeBefore = false;
+            removedBefore = '';
         } else {
             explanation = commentText;
         }
         if (sign === '+' && PATTERNS.placeholder.test(text)) {
             result.push({ code: text, indent: source.length - source.trimStart().length, line,
-                added: true, removedCodeBefore: false, explanation: nearbyExplanation });
+                added: true, removedBefore: '', explanation: nearbyExplanation });
         }
         line++;
     }
@@ -82,8 +107,9 @@ export function scanTaskStubSignals(blocks: readonly DiffFileBlock[]): TaskStubS
                         && PATTERNS.indentedFunction.test(previous.code) && (!next || next.indent < current.indent)))) {
                     reason = 'Pass-only body';
                 } else if (PATTERNS.functionStart.test(current.code)
-                    && ((current.added && current.removedCodeBefore && PATTERNS.emptyBody.test(current.code))
-                        || (current.code.endsWith('{') && next?.code === '}' && next.removedCodeBefore))) {
+                    && ((current.added && PATTERNS.emptyBody.test(current.code)
+                        && replacesSameImplementation(current.code, current.removedBefore))
+                        || (current.code.endsWith('{') && next?.code === '}' && removedInsideBody(next.removedBefore)))) {
                     reason = 'Empty function body replaced code';
                 }
                 if (reason) signals.push({ file: block.filePath, line: current.line, reason, explanation: current.explanation });
