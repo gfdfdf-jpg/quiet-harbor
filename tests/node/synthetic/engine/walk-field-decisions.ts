@@ -1,0 +1,81 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { readRouteInventory, type FieldDecision } from './walk-routes';
+
+// Only these decisions need fixtures outside the normal walk. Never infer a hit from a passing test.
+const checks = [
+    ['validation-inspection', 'Retry next-step with a fresh validation inspection.'],
+    ['restart-coherent-cycle', 'Resume the approved coherent scope restart.'],
+    ['task-reset', 'Ask the operator to reset the task and enter task mode again.'],
+    ['classify-change', "nextGate: 'classify-change', title, reason,"],
+    ['run-intermediate-command', 'Collect missing case evidence before fresh review.'],
+    ['operator-maintenance', 'Grouped review follow-up lanes need operator-confirmed recovery.',
+        'Legacy partial child. Current publication binds all lanes together. Recovery requires confirmation of never-bound lanes.'],
+    ['operator-maintenance', 'Grouped review follow-up lanes use non-standard evidence paths.',
+        'Legacy batch paths. Current writers bind canonical receipts. The compatibility check refuses a nonstandard batch.'],
+    ['materialize-review-follow-up-tasks', "options.reviewType}' deferred items to the grouped follow-up task.",
+        'Legacy single lane with a custom receipt. The current writer uses the canonical batch even for one lane.'],
+    ['build-scoped-diff', 'but scoped diff metadata must be refreshed',
+        'Historic failed specialist receipt followed by a later compile. Current fix_now restarts remediation first. The seeded receipt must request a scoped diff.'],
+    ['build-review-context', 'review context after implementation changes.',
+        'Historic failed upstream receipt followed by a later compile. Current fix_now restarts remediation first. The seeded receipt must request a fresh review context.']
+];
+const journal = 'field-decisions.jsonl';
+
+export function readFieldDecisions(directory: string): FieldDecision[] {
+    const tap = fs.readFileSync(path.join(directory, 'field-decisions.tap'), 'utf8').split(/\r?\n/u);
+    if (!['fail', 'cancelled', 'skipped', 'todo'].every(name => tap.includes('# ' + name + ' 0'))
+        || !['live canonical grouped publication', 'live failed-review lineage is not bypassed'].every(name =>
+            tap.some(line => /^ok \d+ - /u.test(line) && line.includes(' - ' + name)))) {
+        throw new Error('Incomplete field or compatibility checks');
+    }
+    const points = readRouteInventory(process.cwd()).points;
+    const records: FieldDecision[] = [];
+    for (const line of fs.readFileSync(path.join(directory, journal), 'utf8').split('\n').filter(Boolean)) {
+        const { id } = JSON.parse(line) as { id: string };
+        const prefix = /^(field|compatibility)-decision:/u.exec(id);
+        if (!prefix) continue;
+        const decision = JSON.parse(id.slice(prefix[0].length)) as FieldDecision;
+        if (!['READY', 'BLOCKED'].includes(decision.status) || !Array.isArray(decision.routes))
+            throw new Error('Malformed field decision');
+        records.push({ ...decision, compatibility: prefix[1] === 'compatibility' ? 'contract' : undefined });
+    }
+    return checks.map(([gate, signature, compatibility]) => {
+        const matches = points.filter(point => point.blocked && point.gates.includes(gate)
+            && point.expression.includes(signature));
+        if (matches.length !== 1) throw new Error('Ambiguous field route: ' + gate);
+        const route = matches[0].id;
+        const hits = records.filter(record => record.gate === gate && Boolean(record.compatibility) === Boolean(compatibility)
+            && record.routes?.includes(route));
+        if (hits.length !== 1) throw new Error('Expected one returned field decision for ' + route + ', got ' + hits.length);
+        return { gate, status: hits[0].status, routes: [route], compatibility };
+    });
+}
+
+/** Run once on the owner shard. Both the TAP log and the raw journal are sealed by the shard envelope. */
+export function runFieldDecisions(directory: string): FieldDecision[] {
+    const output = path.join(directory, journal);
+    fs.writeFileSync(output, '');
+    const files = ['synthetic-live-validation-inspection',
+        'synthetic-coherent-scope-post-preflight',
+        'synthetic-live-ctest-recovery',
+        '../gates/next-step/next-step-test-first-routing',
+        'synthetic-live-navigator-provenance',
+        '../gates/next-step/next-step-post-review-routes',
+        '../gates/next-step/next-step-review-reuse-stale-context',
+        '../gates/review/review-findings-follow-up-tasks'];
+    const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
+    for (const key of Object.keys(env)) if (key.startsWith('GARDA_SYNTHETIC_WALK_')) delete env[key];
+    const log = fs.openSync(path.join(directory, 'field-decisions.tap'), 'w');
+    try {
+        execFileSync(process.execPath, ['--require', require.resolve('./walk-route-observer'), '--test',
+            '--test-reporter=tap', '--test-concurrency=2',
+            '--test-name-pattern=a concurrent declared-validation edit|live CTest closes|field: a resumed scope expansion|refreshes the same-path preflight|live canonical grouped publication|live failed-review lineage'
+                + '|recovers the field stuck state through an operator-confirmed batch command|blocks grouped batch routing'
+                + '|refreshes scoped diff before rebuilding a stale failed specialist|refreshes review context after a failed upstream',
+            ...files.map(file => path.resolve(__dirname, '..', file + '.test.js'))],
+        { windowsHide: true, stdio: ['ignore', log, log], env: { ...env, GARDA_STAND_CHECK_EVIDENCE: output } });
+    } finally { fs.closeSync(log); }
+    return readFieldDecisions(directory);
+}
