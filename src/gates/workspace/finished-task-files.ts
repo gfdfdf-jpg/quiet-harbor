@@ -1,0 +1,111 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import { isTaskQueueDoneStatus } from '../../core/active-task-state';
+import { TASK_ARCHIVE_FILENAME } from '../../core/orchestration-constants';
+import { isPlainRecord } from '../../core/records';
+import { parseTaskQueueEntriesFromContent, readTaskQueueEntries } from '../../core/task-queue-read';
+import { inspectTaskEventFile, isAuthenticatedTaskHistoryStatus, readTaskTimelineJsonlEntries } from '../../gate-runtime/task-events';
+import { getDocImpactDeclaredDocsUpdated } from '../scope/docs-only-delta-readiness';
+import { fileSha256, joinOrchestratorPath } from '../shared/helpers';
+import { readCurrentRun, readTaskFileClaims } from './task-file-claims';
+import { normalizeWorkspaceRelativePaths, resolveWorkspacePath } from './workspace-relative-paths';
+
+/** Content hash of every file a task finished with; null says the task left the file deleted. */
+export type FinishedFileStates = Record<string, string | null>;
+
+const TIMELINE_TAIL_BYTES = 64 * 1024;
+const REOPENING_EVENTS = new Set(['TASK_MODE_ENTERED', 'TASK_RESET', 'TASK_DISCARDED', 'COMPLETION_GATE_FAILED']);
+
+const fileKey = (file: string): string => process.platform === 'win32' ? file.toLowerCase() : file;
+
+/** Undefined when the path is neither a readable file nor missing: such a state is never recorded or compared. */
+function readFileState(repoRoot: string, file: string): string | null | undefined {
+    const absolutePath = resolveWorkspacePath(repoRoot, file);
+    if (!absolutePath) return undefined;
+    try {
+        if (!fs.lstatSync(absolutePath).isFile()) return undefined;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
+    }
+    return fileSha256(absolutePath) ?? undefined;
+}
+
+/** The state of the files a task finishes with, for its completion event. */
+export function captureFinishedFileStates(repoRoot: string, taskId: string): FinishedFileStates {
+    const files = [
+        ...readTaskFileClaims(repoRoot, taskId).claims.filter(claim => claim.proven && !claim.wide).map(claim => claim.path),
+        ...getDocImpactDeclaredDocsUpdated(joinOrchestratorPath(repoRoot, `runtime/reviews/${taskId}-doc-impact.json`))
+    ];
+    const states: FinishedFileStates = {};
+    for (const file of normalizeWorkspaceRelativePaths(repoRoot, files)) {
+        const state = readFileState(repoRoot, file);
+        if (state !== undefined) states[file] = state;
+    }
+    return states;
+}
+
+function readDoneTaskIds(repoRoot: string, taskId: string): string[] {
+    const rows = [...readTaskQueueEntries(repoRoot).values()];
+    try {
+        rows.push(...parseTaskQueueEntriesFromContent(fs.readFileSync(path.join(repoRoot, TASK_ARCHIVE_FILENAME), 'utf8')).values());
+    } catch {
+        // Most projects have no archive, and an unreadable one attributes nothing.
+    }
+    return [...new Set(rows.filter(row => row.taskId !== taskId && isTaskQueueDoneStatus(row.status)).map(row => row.taskId))];
+}
+
+/** Cheap filter over a long queue: a task whose last event is older than the moment cannot have finished after it. */
+function hasEventSince(timelinePath: string, sinceUtc: string): boolean {
+    try {
+        const { size } = fs.statSync(timelinePath);
+        const buffer = Buffer.alloc(Math.min(size, TIMELINE_TAIL_BYTES));
+        const descriptor = fs.openSync(timelinePath, 'r');
+        try { fs.readSync(descriptor, buffer, 0, buffer.length, size - buffer.length); } finally { fs.closeSync(descriptor); }
+        const times = [...buffer.toString('utf8').matchAll(/"timestamp_utc":\s*"([^"]+)"/gu)].map(match => match[1]);
+        return times.length === 0 || times.some(time => time >= sinceUtc);
+    } catch {
+        return false;
+    }
+}
+
+/** The recorded states of a task that finished at or after the moment and was not opened again; its history has to be intact. */
+function readFinishedFileStates(repoRoot: string, taskId: string, sinceUtc: string): FinishedFileStates | null {
+    const timelinePath = joinOrchestratorPath(repoRoot, `runtime/task-events/${taskId}.jsonl`);
+    if (!hasEventSince(timelinePath, sinceUtc)
+        || !isAuthenticatedTaskHistoryStatus(inspectTaskEventFile(timelinePath, taskId).status)) return null;
+    let finished: FinishedFileStates | null = null;
+    for (const { record } of readTaskTimelineJsonlEntries(timelinePath)) {
+        if (!record) return null;
+        if (REOPENING_EVENTS.has(String(record.event_type))) finished = null;
+        if (record.event_type !== 'COMPLETION_GATE_PASSED' || record.actor !== 'gate' || record.outcome !== 'PASS') continue;
+        const files = isPlainRecord(record.details) ? record.details.finished_files : null;
+        finished = String(record.timestamp_utc ?? '') >= sinceUtc && isPlainRecord(files)
+            ? Object.fromEntries(Object.entries(files).filter((entry): entry is [string, string | null] =>
+                entry[1] === null || typeof entry[1] === 'string'))
+            : null;
+    }
+    return finished;
+}
+
+/**
+ * Files that are exactly as another task left them when it finished after this one had started. It does not matter whether
+ * that state is committed; a file somebody changed afterwards is not among them.
+ */
+export function findFilesOfFinishedTasks(repoRoot: string, taskId: string, files: readonly string[]): Map<string, string> {
+    const found = new Map<string, string>();
+    const candidates = files.length > 0 ? readDoneTaskIds(repoRoot, taskId) : [];
+    const { enteredAtUtc } = candidates.length > 0 ? readCurrentRun(repoRoot, taskId) : { enteredAtUtc: '' };
+    if (!enteredAtUtc) return found;
+    const states = new Map(files.map(file => [file, readFileState(repoRoot, file)]));
+    for (const candidate of candidates) {
+        if (files.every(file => found.has(file))) break;
+        const finished = readFinishedFileStates(repoRoot, candidate, enteredAtUtc);
+        if (!finished) continue;
+        const left = new Map(Object.entries(finished).map(([file, state]) => [fileKey(file), state]));
+        for (const file of files) {
+            if (!found.has(file) && left.has(fileKey(file)) && left.get(fileKey(file)) === states.get(file)) found.set(file, candidate);
+        }
+    }
+    return found;
+}
